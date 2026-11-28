@@ -19,5 +19,11 @@ devmap-query = { path = "../devmap-query", default-features = false }
 devmap-store = { path = "../devmap-store", default-features = false }
 anyhow.workspace = true
 
+[dev-dependencies]
+devmap-analyze = { path = "../devmap-analyze" }
+devmap-extract = { path = "../devmap-extract" }
+devmap-query = { path = "../devmap-query" }
+devmap-resolve = { path = "../devmap-resolve" }
+
 [lints]
 workspace = true
