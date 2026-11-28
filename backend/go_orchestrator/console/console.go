@@ -125,10 +125,36 @@ func Stdout() io.Writer {
 	return os.Stdout
 }
 func Stderr() io.Writer {
+	var base io.Writer = os.Stderr
 	if s := active.Load(); s != nil {
-		return diagnosticWriter{s}
+		base = diagnosticWriter{s}
 	}
-	return os.Stderr
+	if m := stderrMirror.Load(); m != nil {
+		return mirrorWriter{base: base, mirror: *m}
+	}
+	return base
+}
+
+var stderrMirror atomic.Pointer[io.Writer]
+
+// MirrorStderr makes everything written through Stderr (Errorf, Errorln, Error
+// and writers handed out by Stderr) also go to w, until the returned func is
+// called. It exists for the background modes (mcp, hook) whose host discards
+// stderr: their diagnostics are kept in a durable log without touching each
+// call site. A failing or slow mirror never changes what the caller sees: the
+// result is the underlying stderr's.
+func MirrorStderr(w io.Writer) (restore func()) {
+	stderrMirror.Store(&w)
+	return func() { stderrMirror.CompareAndSwap(&w, nil) }
+}
+
+type mirrorWriter struct {
+	base, mirror io.Writer
+}
+
+func (m mirrorWriter) Write(p []byte) (int, error) {
+	_, _ = m.mirror.Write(p)
+	return m.base.Write(p)
 }
 func ChildOutput() io.Writer {
 	if s := active.Load(); s != nil && (s.policy.JSON || s.human) {
@@ -142,6 +168,20 @@ func Print(args ...any) (int, error)                 { return fmt.Fprint(Stdout(
 func Errorf(format string, args ...any) (int, error) { return fmt.Fprintf(Stderr(), format, args...) }
 func Errorln(args ...any) (int, error)               { return fmt.Fprintln(Stderr(), args...) }
 func Error(args ...any) (int, error)                 { return fmt.Fprint(Stderr(), args...) }
+
+// RawJSON writes already-encoded JSON as a machine result, exactly as JSON does
+// for a value, for callers that encode with another package (encoding/json/v2).
+func RawJSON(b []byte) error {
+	var out io.Writer = os.Stdout
+	if s := active.Load(); s != nil {
+		s.clear()
+		s.machine.Store(true)
+		out = rawWriter{s}
+	}
+	_, err := out.Write(b)
+	return err
+}
+
 func JSON(value any) error {
 	// JSON itself is never decorated, including commands whose default format
 	// is a machine receipt even without an explicit --json flag.

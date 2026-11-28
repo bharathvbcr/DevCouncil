@@ -67,6 +67,7 @@ Usage:
   devcouncil skills scaffold [options]                 # Distribute skills into project
   devcouncil task create|status|show …                 # Create, move and show tasks (workbench items)
   devcouncil doctor [--json] [--mcp]                   # Which store next_task reads; --mcp times each MCP server's handshake
+  devcouncil logs [--path] [--tail N] [--hook] [--json] # Durable log of the mcp and hook modes; see [LOGS-devcouncil.md](LOGS-devcouncil.md)
   devcouncil tool list|call NAME [--args JSON|-]       # The devcouncil_* MCP tools from a shell (MCP fallback)
   devcouncil verify TASK_ID [options]                  # Deterministically verify a task diff
   devcouncil grep PATTERN [--json] [--path DIR] [--max N] [--ignore-case]

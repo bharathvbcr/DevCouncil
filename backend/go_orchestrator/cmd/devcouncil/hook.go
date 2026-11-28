@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
 	"os"
+	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/console"
 )
@@ -12,6 +15,32 @@ import (
 // decisions. Even malformed legacy flags and future events are inert. Human
 // management subcommands have explicit validation and failure receipts.
 func runHook(args []string) int {
+	code := runHookEvent(args)
+	logHook(args, code)
+	return code
+}
+
+// logHook records a hook invocation in the durable log only when there is
+// something to say: a non-zero exit, or DEVCOUNCIL_LOG_LEVEL=debug. A retired
+// event that exits 0 stays inert — no goroutine, no file, nothing on any stream
+// — and the hook never prunes the log directory.
+func logHook(args []string, code int) {
+	if code == 0 && !debugLogRequested() {
+		return
+	}
+	lg := openDurableLog("hook")
+	lg.Slog().LogAttrs(context.Background(), hookLevel(code), "hook invocation", slog.String("args", strings.Join(args, " ")), slog.Int("exit", code))
+	closeDurableLog(lg, code)
+}
+
+func hookLevel(code int) slog.Level {
+	if code != 0 {
+		return slog.LevelWarn
+	}
+	return slog.LevelDebug
+}
+
+func runHookEvent(args []string) int {
 	if len(args) == 0 {
 		return 0
 	}

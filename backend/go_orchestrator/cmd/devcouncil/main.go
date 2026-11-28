@@ -24,6 +24,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/mcp"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/skills"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/durablelog"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
@@ -88,6 +89,7 @@ var commands = map[string]func(args []string) int{
 	"review":       runReview,
 	"doctor":       runDoctor,
 	"hook":         runHook,
+	"logs":         runLogs,
 	"spec":         runSpec,
 	"workflow":     runWorkflow,
 	"map":          func(args []string) int { return runDevmap(mapArgs(args)) },
@@ -178,6 +180,9 @@ Usage:
                                    Specification hierarchy, validation, and task export
   devcouncil workflow run|status|resume [args…]
                                    Declarative DAG workflow execution engine
+  devcouncil logs [--path] [--tail N] [--hook] [--json]
+                                   Where the mcp and hook modes keep their durable log (7 days, 64 MiB);
+                                   DEVCOUNCIL_LOG_DIR, DEVCOUNCIL_FILE_LOG=0, DEVCOUNCIL_LOG_LEVEL=debug
   devcouncil gusset-check         Prove the linked Rust engine is dc-glob on Gusset
 
 Presentation: --progress auto|always|never (default: auto). JSON stays on stdout.
@@ -281,7 +286,27 @@ All eight devcouncil_* MCP tools also accept an optional repo_path (alias: root)
 argument so a single global server can serve multiple repositories.
 `
 
+// runMCP runs the MCP stdio server with its durable log: stderr is discarded by
+// the hosts that launch it, so every diagnostic written through console.Stderr
+// is mirrored into the log, and the session is bracketed by start and end
+// markers. Help and usage errors that precede the server are logged too, since
+// a misconfigured host entry is exactly what the log is for.
 func runMCP(args []string) int {
+	for _, a := range args {
+		if a == "-h" || a == "--help" || a == "help" {
+			return runMCPServe(args, nil)
+		}
+	}
+	lg := openDurableLog("mcp")
+	restore := console.MirrorStderr(lg.StderrWriter("stderr"))
+	lg.Slog().Info("starting", "args", strings.Join(args, " "))
+	code := runMCPServe(args, lg)
+	restore()
+	closeDurableLog(lg, code)
+	return code
+}
+
+func runMCPServe(args []string, lg *durablelog.Logger) int {
 	rootFlag := ""
 	sawServe := false
 	for i := 0; i < len(args); i++ {
@@ -330,7 +355,10 @@ func runMCP(args []string) int {
 	defer pool.Close()
 	reg.ResolveRepo = pool.Get
 
-	srv := &mcp.Server{Registry: reg, ResolveRegistry: pool.Get}
+	srv := &mcp.Server{Registry: reg, ResolveRegistry: pool.Get, Err: console.Stderr()}
+	if lg != nil {
+		lg.Slog().Info("serving", "root", root)
+	}
 	if err := srv.Serve(); err != nil {
 		console.Errorf("devcouncil mcp: %v\n", err)
 		return 1
