@@ -443,6 +443,15 @@ func DefaultProtectedHomeRelPaths() []string {
 		".kube",
 		".claude-accounts",
 		".anthropic-accounts",
+		".config/gh",
+		".netrc",
+		".git-credentials",
+		".docker/config.json",
+		".npmrc",
+		".cargo/credentials.toml",
+		".pypirc",
+		".codex/auth.json",
+		".config/gcloud",
 		"Library/Application Support/Waylode",
 		"Library/Application Support/GitPulse",
 		".config/waylode",
@@ -452,12 +461,24 @@ func DefaultProtectedHomeRelPaths() []string {
 
 // ProtectedGitAdminRelPaths returns repository-relative and git-common-dir-relative
 // administrative paths that contained processes must never write, unlink, or clone.
+//
+// Callers must also:
+//   - Resolve `core.hooksPath` (e.g. `.git/gitpulse/hooks`) from git config and deny writes there.
+//   - Deny `file-write*`, `file-write-unlink`, `file-link`, and `file-clone` directly on
+//     `<repo>/.git` when `.git` is a regular pointer file (`gitdir: ...`) in a linked worktree.
+//   - Protect `<git-common-dir>/worktrees/*/config.worktree` and `gitdir` under `worktrees`.
 func ProtectedGitAdminRelPaths() []string {
 	return []string{
 		".git/hooks",
 		".git/config",
+		".git/commondir",
+		".git/modules",
+		".git/worktrees",
 		"hooks",
 		"config",
+		"commondir",
+		"modules",
+		"worktrees",
 	}
 }
 
@@ -1070,7 +1091,11 @@ func touchesSensitiveHomePath(p string) bool {
 		"library/application support/gitpulse",
 		".config/waylode",
 		".config/gitpulse",
+		".config/gh",
+		".config/gcloud",
 		".docker/config.json",
+		".cargo/credentials.toml",
+		".codex/auth.json",
 	} {
 		if strings.Contains(norm, sub) {
 			return true

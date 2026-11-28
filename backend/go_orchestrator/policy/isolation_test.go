@@ -411,6 +411,15 @@ func TestIsolationProtectedPathsDefaults(t *testing.T) {
 		".kube",
 		".claude-accounts",
 		".anthropic-accounts",
+		".config/gh",
+		".netrc",
+		".git-credentials",
+		".docker/config.json",
+		".npmrc",
+		".cargo/credentials.toml",
+		".pypirc",
+		".codex/auth.json",
+		".config/gcloud",
 		"Library/Application Support/Waylode",
 		".config/waylode",
 	} {
@@ -434,7 +443,18 @@ func TestIsolationProtectedPathsDefaults(t *testing.T) {
 	}
 
 	gitAdmin := ProtectedGitAdminRelPaths()
-	wantGit := []string{".git/hooks", ".git/config", "hooks", "config"}
+	wantGit := []string{
+		".git/hooks",
+		".git/config",
+		".git/commondir",
+		".git/modules",
+		".git/worktrees",
+		"hooks",
+		"config",
+		"commondir",
+		"modules",
+		"worktrees",
+	}
 	if !reflect.DeepEqual(gitAdmin, wantGit) {
 		t.Fatalf("ProtectedGitAdminRelPaths = %v, want %v", gitAdmin, wantGit)
 	}
@@ -559,6 +579,16 @@ func TestDevcontainerEvaluation(t *testing.T) {
 		{
 			name:     "mount touching ~/.claude-accounts",
 			spec:     DevcontainerSpec{Image: "ubuntu", RunArgs: []string{"--mount", "type=bind,source=/Users/alice/.claude-accounts,target=/root/.claude-accounts"}},
+			wantRule: "devcontainer.sensitive_home_mount",
+		},
+		{
+			name:     "mount touching ~/.codex/auth.json",
+			spec:     DevcontainerSpec{Image: "ubuntu", RunArgs: []string{"-v", "~/.codex/auth.json:/root/.codex/auth.json:ro"}},
+			wantRule: "devcontainer.sensitive_home_mount",
+		},
+		{
+			name:     "mount touching ~/.config/gh",
+			spec:     DevcontainerSpec{Image: "ubuntu", Mounts: []DevcontainerMount{{Type: "bind", Source: "${localEnv:HOME}/.config/gh", Target: "/root/.config/gh"}}},
 			wantRule: "devcontainer.sensitive_home_mount",
 		},
 		{
