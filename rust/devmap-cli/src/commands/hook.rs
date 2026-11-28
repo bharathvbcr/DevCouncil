@@ -32,6 +32,8 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let Args { event } = args;
     let code = run_hook_command(cli, event)?;
     if code != 0 {
+        // `exit` runs no destructors: flush the durable log first.
+        crate::filelog::finish(code);
         std::process::exit(code);
     }
     Ok(())
@@ -57,6 +59,12 @@ fn hook_diagnostic(message: std::fmt::Arguments<'_>) {
 
 fn run_hook_command(cli: &Cli, event_name: &str) -> anyhow::Result<i32> {
     let Some(event) = hook::HookEvent::parse(event_name) else {
+        // File only: a hook's stderr already carries this line to the host.
+        crate::filelog::event(
+            tracing::Level::WARN,
+            "devmap::hook",
+            &format!("unknown hook event {event_name:?}"),
+        );
         hook_diagnostic(format_args!(
             "devmap hook: unknown event {event_name:?}; expected session-start, \
              pre-tool-use, post-tool-use, or session-end"
@@ -66,6 +74,23 @@ fn run_hook_command(cli: &Cli, event_name: &str) -> anyhow::Result<i32> {
     let stdin = hook::read_stdin_bounded().unwrap_or_default();
     let executable = std::env::current_exe()?;
     let outcome = hook::run_hook(event, &stdin, &executable, cli.root.as_deref());
+    if outcome.exit_code != 0 || outcome.stderr_line.is_some() {
+        // A quiet hook writes nothing here, so the file is opened only when
+        // a hook has something to say.
+        crate::filelog::event(
+            tracing::Level::WARN,
+            "devmap::hook",
+            &format!(
+                "{event_name} ended with exit {}{}",
+                outcome.exit_code,
+                outcome
+                    .stderr_line
+                    .as_deref()
+                    .map(|line| format!(": {line}"))
+                    .unwrap_or_default()
+            ),
+        );
+    }
     if let Some(line) = &outcome.stderr_line {
         hook_diagnostic(format_args!("{line}"));
     }

@@ -423,6 +423,7 @@ devmap skills               # Install embedded DevMap skills
 devmap agents               # Install Antigravity agents/rules from --agents-stdin
 devmap claude               # Emit/validate DevMap Claude Code plugin/hooks
 devmap hook                 # Host-neutral hook entrypoint (stdin JSON)
+devmap logs [--tail N] [--path] [--hook]   # Durable log of mcp/serve/hook, kept 7 days; see LOGS-devmap.md
 ```
 
 Unknown: `query`, `view`, `demo`, `graph-html`, `doctor --fix`, `build --watch`, `build --if-stale`.

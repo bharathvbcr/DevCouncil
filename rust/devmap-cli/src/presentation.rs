@@ -71,6 +71,7 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
         | Commands::Serve(_)
         | Commands::Mcp(_)
         | Commands::Version(_)
+        | Commands::Logs(_)
         | Commands::Hook(_) => return None,
         Commands::Export(crate::commands::export::Args { out, .. })
             if out.as_deref() == Some(std::path::Path::new("-")) =>

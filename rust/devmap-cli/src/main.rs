@@ -9,7 +9,9 @@ use std::time::Instant;
 
 use clap::{CommandFactory, FromArgMatches};
 use tracing::Level;
-use tracing_subscriber::FmtSubscriber;
+use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::{Layer, Registry};
 
 static DIAGNOSTICS: std::sync::OnceLock<progress::DiagnosticSink> = std::sync::OnceLock::new();
 
@@ -98,6 +100,7 @@ mod claude;
 mod cli;
 mod commands;
 mod digest_cache;
+mod filelog;
 mod hook;
 mod installation;
 mod integrate;
@@ -296,15 +299,24 @@ async fn main() -> std::process::ExitCode {
     }
     // No worker or server request can block on a log write. JSON-RPC stdout
     // remains owned by its transport; presentation owns all ANSI styling.
-    let subscriber = FmtSubscriber::builder()
-        .with_max_level(if cli.verbose {
+    //
+    // The durable file log, for the background modes only, is a second layer
+    // beside the stderr one: it takes nothing from stderr's output or level.
+    let stderr_layer = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .with_writer(move || sink.clone())
+        .with_filter(LevelFilter::from_level(if cli.verbose {
             Level::DEBUG
         } else {
             Level::INFO
-        })
-        .with_ansi(false)
-        .with_writer(move || sink.clone())
-        .finish();
+        }))
+        .boxed();
+    let file_layer = cli.command.log_role().and_then(|(role, subcommand)| {
+        filelog::install(role, subcommand, cli.verbose, &filelog::real_env)
+    });
+    let layers: Vec<Box<dyn Layer<Registry> + Send + Sync>> =
+        std::iter::once(stderr_layer).chain(file_layer).collect();
+    let subscriber = tracing_subscriber::registry().with(layers);
     if let Err(error) = tracing::subscriber::set_global_default(subscriber) {
         diagnostic(format_args!("DevMap logging unavailable: {error}"));
     }
@@ -312,6 +324,17 @@ async fn main() -> std::process::ExitCode {
         Ok(()) => commands::run(&cli, progress.as_ref()).await,
         Err(message) => Err(anyhow::anyhow!(message)),
     };
+    // The durable log's last word, before anything below can exit.
+    if let Err(error) = &outcome {
+        filelog::event(Level::ERROR, "devmap::main", &render_error(error));
+    }
+    filelog::finish(match &outcome {
+        Ok(()) => 0,
+        Err(error) if error.is::<devmap_extract::BuildCancelled>() => {
+            i32::from(interrupt::EXIT_SIGINT)
+        }
+        Err(_) => 1,
+    });
     match outcome {
         Ok(()) => {
             if let Some(presentation) = &presentation {

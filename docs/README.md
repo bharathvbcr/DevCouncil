@@ -17,6 +17,7 @@ CLI. [Project overview](../README.md) · [Website](https://devcouncil.vbcr.dev/)
 | Understand DevCouncil's design principles and deliberate refusals | [Engineering philosophy](PHILOSOPHY.md) |
 | Scaffold 7-layer specs, run DAG workflows, or use tasks, leases and verification | [Specifications index](../specs/README.md), [Task workflow](workflow.md) and [MCP task loop](hero-loop.md) |
 | Look up commands and flags | [CLI reference](cli-reference.md) |
+| Find out why `devmap mcp`, `serve` or `hook` failed | [Logs](LOGS-devmap.md) (Go binary: [LOGS-devcouncil.md](LOGS-devcouncil.md)) |
 | Understand limitations and retired commands | [Project status](project-status.md) |
 
 ## Evidence and operations

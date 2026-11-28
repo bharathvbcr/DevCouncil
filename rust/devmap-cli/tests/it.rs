@@ -15,6 +15,7 @@
 //!   as a separate target or silently skipped: `every_test_file_is_a_module`
 //!   fails until it is declared here or isolated.
 
+mod a_background_mode_writes_a_durable_log;
 mod a_budget_refused_file_is_re_extracted_by_the_next_build;
 mod a_build_names_its_parse_budget_outcome;
 mod a_call_blind_file_names_its_hole;

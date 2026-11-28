@@ -390,6 +390,7 @@ dependencies = [
  "anyhow",
  "clap",
  "dc-evidence",
+ "dc-redact",
  "dc-regress",
  "dc-regress-store",
  "devmap-analyze",
