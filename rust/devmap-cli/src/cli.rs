@@ -718,6 +718,15 @@ pub(crate) enum Commands {
     /// or no-op, 1 on failure — never 2 (hosts treat exit 2 as "block").
     Hook(commands::hook::Args),
 
+    /// Where the background modes' durable log lives, and what is in it.
+    ///
+    /// `devmap mcp`, `devmap serve` and `devmap hook` run where the host
+    /// usually discards stderr, so each also appends to a per-user log file
+    /// kept for 7 days. This lists the files and prints a tail of them, which
+    /// is what to paste into an issue or hand to an agent. `--path` prints the
+    /// directory alone; `--json` is the machine form. Reads only.
+    Logs(commands::logs::Args),
+
     /// Emit and check Dev Map's own Claude Code integration.
     ///
     /// Hook specs and a plugin manifest, built and validated here rather than
@@ -1034,6 +1043,7 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
         | Commands::Agents(_)
         | Commands::Integrate(_)
         | Commands::Version(_)
+        | Commands::Logs(_)
         | Commands::Hook(_) => Ok(()),
     }
 }
@@ -1047,6 +1057,19 @@ impl Commands {
     /// installs is the right one. Everything else is a one-shot command.
     pub(crate) fn serves(&self) -> bool {
         matches!(self, Commands::Serve(_) | Commands::Mcp(_))
+    }
+
+    /// The durable-log role of a background run, and the subcommand name the
+    /// session markers carry. `None` for a one-shot command, and for the two
+    /// introspection forms of `mcp` and `serve` that start nothing.
+    pub(crate) fn log_role(&self) -> Option<(crate::filelog::Role, &'static str)> {
+        use crate::filelog::Role;
+        match self {
+            Commands::Mcp(args) if !args.print_config => Some((Role::Serving, "mcp")),
+            Commands::Serve(args) if !args.print_socket_path => Some((Role::Serving, "serve")),
+            Commands::Hook(_) => Some((Role::Hook, "hook")),
+            _ => None,
+        }
     }
 
     /// The command tag of the MCP tool this command is the twin of, for the

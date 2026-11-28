@@ -242,7 +242,7 @@ def main():
             ["repair", "--fts", "--pending", "--page-size"],
             ["ask", "where is needle defined"], ["skeleton", "example.py"],
             ["suspects", "needle", "--since", "HEAD"], ["blast", "--since", "HEAD"],
-            ["literals", "needle"], ["doc-drift"], ["version"],
+            ["literals", "needle"], ["doc-drift"], ["version"], ["logs"],
             # Offline forms only: `cache push`/`pull` need a relay and a token.
             ["cache", "status"],
             ["federate", "status", "--workspace", str(federate_manifest)],

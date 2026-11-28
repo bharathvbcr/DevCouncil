@@ -31,6 +31,7 @@ pub(crate) mod impact;
 pub(crate) mod integrate;
 pub(crate) mod lean_tcb;
 pub(crate) mod literals;
+pub(crate) mod logs;
 pub(crate) mod manifest;
 pub(crate) mod map_html;
 pub(crate) mod mcp;
@@ -131,6 +132,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::ApiImpact(args) => api_impact::run(cli, args),
         Commands::Html(args) => html::run(cli, args),
         Commands::Hook(args) => hook::run(cli, args),
+        Commands::Logs(args) => logs::run(cli, args),
         Commands::Claude(args) => claude::run(cli, args),
         Commands::Skills(args) => skills::run(cli, args),
         Commands::Agents(args) => agents::run(cli, args),

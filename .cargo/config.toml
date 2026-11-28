@@ -5,3 +5,14 @@
 # directory CI runs cargo from.
 [registry]
 global-min-publish-age = "3 days"
+
+# Test hygiene. `devmap mcp`, `serve` and `hook` append to a per-user log
+# (~/Library/Logs/DevCouncil and equivalents), and the integration tests spawn
+# the real binary. With the file log off by default in cargo-run processes, no
+# test writes into the developer's own log directory; the tests that exercise
+# the log set DEVMAP_FILE_LOG and DEVMAP_LOG_DIR on the child themselves, and
+# `a_test_spawned_binary_is_kept_off_the_default_log_directory` fails if this
+# line goes. A value already set in your shell wins (no `force`), so
+# `DEVMAP_FILE_LOG=1 cargo run -p devmap-cli -- mcp` still logs.
+[env]
+DEVMAP_FILE_LOG = "0"
