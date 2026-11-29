@@ -9,8 +9,8 @@ use std::time::{Duration, Instant, SystemTime};
 use tracing::warn;
 
 use devmap_extract::{
-    git_metadata, ignore_rule_files, is_gitignored_reporting, is_ignore_rule_file, is_ignored_path,
-    is_indexable_source, repo_relative_key,
+    git_metadata, ignore_rule_files, is_gitignored_reporting, is_ignore_rule_file,
+    repo_relative_key, PathPolicy,
 };
 
 const MAX_IGNORE_CACHE_ENTRIES: usize = 8_192;
@@ -28,6 +28,15 @@ struct CachedIgnoreVerdict {
     ignored: bool,
 }
 
+#[derive(Debug)]
+struct CachedPathPolicy {
+    root: PathBuf,
+    git_entry_stamp: IgnoreRuleStamp,
+    git_index_stamp: Option<IgnoreRuleStamp>,
+    env_stamp: String,
+    policy: PathPolicy,
+}
+
 #[derive(Debug, Default)]
 struct IgnoreVerdictCache {
     entries: BTreeMap<(PathBuf, bool), CachedIgnoreVerdict>,
@@ -41,6 +50,9 @@ struct IgnoreVerdictCache {
     /// Whether an unreadable/broken root `.git` metadata pointer has already
     /// been warned about on this watcher loop.
     warned_broken_git_metadata: bool,
+    /// Cached `PathPolicy::for_root(root)` invalidated when `.git/index` or
+    /// `DEVMAP_INDEX_EXCLUDES` changes.
+    policy_cache: Option<CachedPathPolicy>,
 }
 
 impl IgnoreVerdictCache {
@@ -118,6 +130,41 @@ impl IgnoreVerdictCache {
             self.reported_rule_problems.clear();
         }
         is_rule
+    }
+
+    fn path_policy(&mut self, root: &Path) -> &PathPolicy {
+        let git_entry_stamp = Self::stamp_rule(root.join(".git")).unwrap_or(IgnoreRuleStamp {
+            path: root.join(".git"),
+            len: None,
+            modified: None,
+        });
+        let git_index_stamp = git_metadata(root)
+            .ok()
+            .flatten()
+            .and_then(|meta| Self::stamp_rule(meta.git_dir.join("index")).ok());
+        let env_stamp = PathPolicy::from_env().rule_set_stamp();
+        let needs_rebuild = !matches!(
+            &self.policy_cache,
+            Some(cached)
+                if cached.root == root
+                    && cached.git_entry_stamp == git_entry_stamp
+                    && cached.git_index_stamp == git_index_stamp
+                    && cached.env_stamp == env_stamp
+        );
+        if needs_rebuild {
+            self.policy_cache = Some(CachedPathPolicy {
+                root: root.to_path_buf(),
+                git_entry_stamp,
+                git_index_stamp,
+                env_stamp,
+                policy: PathPolicy::for_root(root),
+            });
+        }
+        &self
+            .policy_cache
+            .as_ref()
+            .expect("policy_cache populated above")
+            .policy
     }
 
     #[cfg(test)]
@@ -475,11 +522,19 @@ fn admitted_watch_path(
             return None;
         }
     };
-    if is_ignored_path(&relative) {
-        return None;
-    }
     let metadata = std::fs::metadata(path);
     let is_dir = metadata.as_ref().is_ok_and(|metadata| metadata.is_dir());
+    let policy_excluded = {
+        let policy = ignore_cache.path_policy(root);
+        if is_dir {
+            policy.evaluate_dir(&relative).is_some()
+        } else {
+            policy.is_excluded(&relative)
+        }
+    };
+    if policy_excluded {
+        return None;
+    }
     // Fail *open*, for the reason `head_differs_from_last_generation` already
     // states: a redundant re-extract costs time, a dropped one costs
     // correctness. The undecidable cases are real — a symlink loop, a parent
@@ -500,7 +555,13 @@ fn admitted_watch_path(
         return None;
     }
     match metadata {
-        Ok(metadata) if metadata.is_dir() || is_indexable_source(&relative) => {
+        Ok(metadata)
+            if metadata.is_dir()
+                || ignore_cache
+                    .path_policy(root)
+                    .evaluate(&relative)
+                    .is_indexable() =>
+        {
             Some(absolute.to_string())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -598,8 +659,11 @@ fn watch_event_paths(
                 // Checked before the ignore rules, because `.git/` is pruned by
                 // them and this is the one thing inside it the daemon has to
                 // see.
-                match is_git_ref_event_with(root, &path, &mut ignore_cache.warned_broken_git_metadata)
-                {
+                match is_git_ref_event_with(
+                    root,
+                    &path,
+                    &mut ignore_cache.warned_broken_git_metadata,
+                ) {
                     Ok(true) => return Some(GIT_HEAD_SENTINEL.to_string()),
                     Ok(false) => {}
                     Err(error) => {
@@ -2580,9 +2644,8 @@ mod git_head_tests {
         );
 
         let mut cache = IgnoreVerdictCache::default();
-        let dropped_event =
-            notify::Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
-                .add_path(root.join("dropped.ts"));
+        let dropped_event = notify::Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
+            .add_path(root.join("dropped.ts"));
         assert!(
             watch_event_paths(&root, dropped_event, &mut cache).is_empty(),
             "ignored path under broken root .git pointer must stay filtered, not trigger rescan"

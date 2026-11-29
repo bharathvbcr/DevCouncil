@@ -1095,10 +1095,54 @@ struct GitTracked {
     dirs_lower: BTreeSet<String>,
 }
 
+fn has_safe_git_repo(root: &Path) -> bool {
+    if std::env::var_os("GIT_DIR").is_some() {
+        return true;
+    }
+    for dir in root.ancestors() {
+        let dot_git = dir.join(".git");
+        match std::fs::symlink_metadata(&dot_git) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+            Ok(_) => {}
+        }
+        let Ok(kind) = std::fs::metadata(&dot_git) else {
+            return false;
+        };
+        let git_dir = if kind.is_dir() {
+            dot_git
+        } else if kind.is_file() && kind.len() <= 8192 {
+            let Ok(bytes) = std::fs::read(&dot_git) else {
+                return false;
+            };
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return false;
+            };
+            let Some(target) = text
+                .trim()
+                .strip_prefix("gitdir:")
+                .map(str::trim)
+                .filter(|target| !target.is_empty() && !target.contains('\0'))
+            else {
+                return false;
+            };
+            dir.join(target)
+        } else {
+            return false;
+        };
+        let head = git_dir.join("HEAD");
+        return std::fs::metadata(&head).is_ok_and(|meta| meta.is_file());
+    }
+    false
+}
+
 impl GitTracked {
     fn for_root(root: &Path) -> Option<Self> {
         use crate::subprocess::{git, run_bounded, Bounds, GIT_HEAD_DEADLINE};
 
+        if !has_safe_git_repo(root) {
+            return None;
+        }
         let mut cmd = git(root, ["ls-files", "-z"]).ok()?;
         let captured = run_bounded(
             &mut cmd,
@@ -1298,12 +1342,7 @@ impl PathPolicy {
         self.default_or_env_rule(lower, segments, true)
     }
 
-    fn default_or_env_rule(
-        &self,
-        lower: &str,
-        segments: &[&str],
-        is_dir: bool,
-    ) -> Option<String> {
+    fn default_or_env_rule(&self, lower: &str, segments: &[&str], is_dir: bool) -> Option<String> {
         let dir_segments = if is_dir {
             segments
         } else {

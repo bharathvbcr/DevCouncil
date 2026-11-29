@@ -563,7 +563,10 @@ fn manifest_fingerprint_reflects_generation_vendor_files_iff_indexed() {
     let base_map: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&map_path).unwrap()).unwrap();
     let base_indexed = base_map["indexed_hash"].as_str().unwrap().to_string();
-    let base_content = base_map["content_fingerprint"].as_str().unwrap().to_string();
+    let base_content = base_map["content_fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Non-indexable tracked vendor files never enter generation_files, so the
     // generation-derived fingerprint must stay unchanged.
@@ -602,7 +605,10 @@ fn manifest_fingerprint_reflects_generation_vendor_files_iff_indexed() {
     run_json(&root, &["--db", &db, "build", ".", "--manifest", "--force"]);
     let after_vendor_go: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&map_path).unwrap()).unwrap();
-    let vendor_indexed = after_vendor_go["indexed_hash"].as_str().unwrap().to_string();
+    let vendor_indexed = after_vendor_go["indexed_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let vendor_content = after_vendor_go["content_fingerprint"]
         .as_str()
         .unwrap()

@@ -568,11 +568,12 @@ fn unicode_and_odd_paths_resolve() {
     let crlf = body.replace('\n', "\r\n");
     tree.write("naïve/local.go", &crlf);
     tree.write("odd/my file.go", body);
-    // A dotfile under a normal directory is source. A dot path at the walk
-    // root is the tooling-dir rule (`is_ignored_path`), so it is recorded as
-    // NonSource and stays out of the graph.
+    // A dotfile under a normal directory or at the root is source; an explicit
+    // state/VCS dot-dir (`.devcouncil`, `.git`, …) is recorded as NonSource and
+    // stays out of the graph.
     tree.write("pkg/.hidden.go", body);
     tree.write(".hidden.go", body);
+    tree.write(".devcouncil/hidden.go", body);
 
     let scanned = scan_tree(&tree.root).unwrap_or_else(|e| panic!("scan: {e}"));
     let admitted: Vec<&str> = scanned
@@ -586,18 +587,23 @@ fn unicode_and_odd_paths_resolve() {
                 || (suffix.contains('ï') && path.ends_with("local.go") && !path.is_ascii())
         })
     };
-    for suffix in ["naïve/local.go", "odd/my file.go", "pkg/.hidden.go"] {
+    for suffix in [
+        "naïve/local.go",
+        "odd/my file.go",
+        "pkg/.hidden.go",
+        ".hidden.go",
+    ] {
         assert!(has(suffix), "{suffix} was not admitted: {admitted:?}");
     }
     assert!(
-        !admitted.contains(&".hidden.go"),
-        "a root dot path must not be indexed: {admitted:?}"
+        !admitted.contains(&".devcouncil/hidden.go"),
+        "a state dot-dir path must not be indexed: {admitted:?}"
     );
     assert!(
         scanned.report.skipped_paths.iter().any(|(path, reason)| {
-            path == ".hidden.go" && matches!(reason, DiscoverySkipReason::NonSource)
+            path == ".devcouncil" && matches!(reason, DiscoverySkipReason::NonSource)
         }),
-        "a root dot path must be recorded NonSource, not dropped: {:?}",
+        "an explicit state dot-dir must be recorded NonSource, not dropped: {:?}",
         scanned.report.skipped_paths
     );
 
@@ -605,6 +611,7 @@ fn unicode_and_odd_paths_resolve() {
     for (file, who) in [
         ("my file.go", "space"),
         ("pkg/.hidden.go", "nested dotfile"),
+        (".hidden.go", "root dotfile"),
     ] {
         assert!(
             built.resolution.edges.iter().any(|edge| {
@@ -629,12 +636,11 @@ fn unicode_and_odd_paths_resolve() {
     });
     assert!(unicode, "unicode path did not resolve\n{}", dump(&built));
     assert!(
-        built
-            .resolution
-            .edges
-            .iter()
-            .all(|edge| { edge.source_file != ".hidden.go" && edge.target_file != ".hidden.go" }),
-        "the root dot path is in the graph\n{}",
+        built.resolution.edges.iter().all(|edge| {
+            edge.source_file != ".devcouncil/hidden.go"
+                && edge.target_file != ".devcouncil/hidden.go"
+        }),
+        "an explicit state dot-dir path is in the graph\n{}",
         dump(&built)
     );
 }

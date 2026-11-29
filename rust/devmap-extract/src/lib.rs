@@ -578,7 +578,8 @@ const WALK_RULES: WalkRules = WalkRules {
 
 #[derive(Clone)]
 struct GitfileExcludeFilter {
-    cache: std::sync::Arc<std::sync::Mutex<BTreeMap<PathBuf, Option<ignore::gitignore::Gitignore>>>>,
+    cache:
+        std::sync::Arc<std::sync::Mutex<BTreeMap<PathBuf, Option<ignore::gitignore::Gitignore>>>>,
     problems: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
 }
 
@@ -790,9 +791,7 @@ fn walk_target_chain(root_abs: &Path, target_abs: &Path) -> anyhow::Result<(bool
                 }
             }
             Err(err) => {
-                if err.is_io()
-                    && walk_error_path(&err).is_none_or(|path| path == root_abs)
-                {
+                if err.is_io() && walk_error_path(&err).is_none_or(|path| path == root_abs) {
                     return Err(err.into());
                 }
                 push_ignore_error(&mut recover_lock(&problems), &err, None);

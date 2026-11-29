@@ -1024,19 +1024,6 @@ type RoleRule = (
 );
 const GENERIC_ROLE_RULES: &[RoleRule] = &[
     (
-        "tests",
-        &["py", "go", "ts", "tsx", "js", "jsx", "rs"],
-        &[
-            "test_",
-            "_test.",
-            ".test.",
-            ".spec.",
-            "/tests/",
-            "/__tests__/",
-            "/testdata/",
-        ],
-    ),
-    (
         "migrations",
         &[],
         &["/migrations/", "/migrate", "migration_"],
@@ -1115,32 +1102,16 @@ fn path_suffix(lower_name: &str) -> &str {
 /// `backend/go_orchestrator/**`, `benchmarks/` — so a top-only check classifies
 /// none of them. Any path segment counts here.
 fn file_kind(path: &str, language: &str) -> &'static str {
+    if devmap_extract::languages::is_test_path(path) {
+        return "test";
+    }
     let normalized = path.replace('\\', "/");
     let lowered = normalized.to_ascii_lowercase();
     let lower_name = lowered.rsplit('/').next().unwrap_or(&lowered);
 
-    // One pass over the segments rather than one per directory name. This runs
-    // for every file in the generation, and six independent `split('/')` scans
-    // measured as the larger half of a +0.03 s p50 regression on `manifest`.
-    let mut in_test_dir = false;
-    let mut in_doc_dir = false;
-    for segment in lowered.split('/') {
-        match segment {
-            "tests" | "test" | "testdata" | "__tests__" => in_test_dir = true,
-            "docs" | "doc" => in_doc_dir = true,
-            _ => {}
-        }
-    }
-    if in_test_dir {
-        return "test";
-    }
-    if lower_name.starts_with("test_")
-        || lower_name.contains("_test.")
-        || lower_name.contains(".test.")
-        || lower_name.contains(".spec.")
-    {
-        return "test";
-    }
+    let in_doc_dir = lowered
+        .split('/')
+        .any(|segment| matches!(segment, "docs" | "doc"));
     if in_doc_dir {
         return "doc";
     }
@@ -1265,6 +1236,14 @@ fn role_buckets<'paths>(
             unclaimed.push(path);
             continue;
         };
+        if devmap_extract::languages::is_test_path(path) {
+            let bucket = by_role.entry("tests").or_default();
+            if bucket.len() < SUBSYSTEM_ROLE_FILE_CAP {
+                bucket.push((*path).to_string());
+            }
+            *counts.entry("tests").or_default() += 1;
+            continue;
+        }
         let lower_name = lowered.rsplit('/').next().unwrap_or("");
         let suffix = path_suffix(lower_name);
 

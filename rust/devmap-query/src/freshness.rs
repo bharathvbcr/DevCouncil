@@ -269,12 +269,16 @@ pub(crate) fn ls_files(
 /// [`NotRepoRelative`]: devmap_extract::CacheVerdict::NotRepoRelative
 fn keep_indexable(
     root: &Path,
+    policy: &devmap_extract::PathPolicy,
     caches: &mut devmap_extract::CacheDirectoryCache,
     paths: Vec<String>,
 ) -> Result<Vec<String>, String> {
     let mut kept = Vec::new();
     for path in paths {
-        if is_runtime_or_generated_file(&path) {
+        let Ok(normalized) = devmap_extract::repo_relative_key(&path) else {
+            continue;
+        };
+        if !policy.evaluate(&normalized).is_indexable() {
             continue;
         }
         match caches.tagged_ancestor(root, &path) {
@@ -329,8 +333,9 @@ pub fn inventory_with_program(program: &OsStr, root: &Path, limits: InventoryLim
     // `open` per *distinct directory* rather than one per path, and it stops at
     // the first tagged prefix — so a cache directory holding 50,000 files is
     // opened once and its contents are never probed at all.
+    let policy = devmap_extract::PathPolicy::for_root(root);
     let mut caches = devmap_extract::CacheDirectoryCache::default();
-    let mut keep = |paths: Vec<String>| keep_indexable(root, &mut caches, paths);
+    let mut keep = |paths: Vec<String>| keep_indexable(root, &policy, &mut caches, paths);
 
     let tracked = match ls_files(program, root, &["--cached"]).and_then(&mut keep) {
         Ok(paths) => paths,

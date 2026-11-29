@@ -57,8 +57,20 @@ fn tracked_build_dir_and_root_dot_dir_are_indexed_while_untracked_build_is_exclu
     let root = scratch_git_repo("tracked-build");
     write(&root, "src/main.rs", "fn main() {}\n");
     write(&root, "src/build/x.rs", "pub fn tracked_helper() {}\n");
-    write(&root, ".github/scripts/check.py", "def check():\n    return 1\n");
-    run_git(&root, ["add", "src/main.rs", "src/build/x.rs", ".github/scripts/check.py"]);
+    write(
+        &root,
+        ".github/scripts/check.py",
+        "def check():\n    return 1\n",
+    );
+    run_git(
+        &root,
+        [
+            "add",
+            "src/main.rs",
+            "src/build/x.rs",
+            ".github/scripts/check.py",
+        ],
+    );
     run_git(&root, ["commit", "-q", "-m", "initial"]);
 
     // Untracked build directory must still be excluded by policy.
@@ -134,7 +146,10 @@ fn non_git_repo_excludes_build_dir_and_state_dot_dirs_with_policy_reasons() {
     assert!(
         report.skipped_paths.iter().any(|(path, reason)| {
             path == ".devcouncil"
-                && matches!(reason, devmap_extract::model::DiscoverySkipReason::NonSource)
+                && matches!(
+                    reason,
+                    devmap_extract::model::DiscoverySkipReason::NonSource
+                )
         }),
         ".devcouncil state dir must be skipped as NonSource: {:?}",
         report.skipped_paths

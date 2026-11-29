@@ -33,7 +33,11 @@ fn excluded_by_policy_and_rule_set_stamp_persist_and_surface_in_status() {
     std::fs::create_dir_all(repo.join("src")).unwrap();
     std::fs::create_dir_all(repo.join("build")).unwrap();
     std::fs::write(repo.join("src/app.py"), "def main():\n    return 1\n").unwrap();
-    std::fs::write(repo.join("build/gen.py"), "def generated():\n    return 2\n").unwrap();
+    std::fs::write(
+        repo.join("build/gen.py"),
+        "def generated():\n    return 2\n",
+    )
+    .unwrap();
 
     let (sources, report) = collect_sources_with_report(&repo).unwrap();
     assert_eq!(sources.len(), 1);
@@ -90,7 +94,8 @@ fn excluded_by_policy_and_rule_set_stamp_persist_and_surface_in_status() {
     // An incremental write that does not re-evaluate policy preserves the
     // existing policy stamp and excludes, while a build under a changed rule
     // set marks the stamp stale.
-    let stale_stamp = PathPolicy::with_env_excludes(vec!["custom_out".to_string()]).rule_set_stamp();
+    let stale_stamp =
+        PathPolicy::with_env_excludes(vec!["custom_out".to_string()]).rule_set_stamp();
     store
         .save_generation_timed_with_policy(
             &extractions,

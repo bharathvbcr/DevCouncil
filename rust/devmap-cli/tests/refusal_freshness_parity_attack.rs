@@ -19,8 +19,13 @@ fn devmap() -> String {
 }
 
 fn run(root: &Path, args: &[&str]) -> Output {
+    // Parity tests compare the completed lazy verdict against MCP (whose
+    // default budget is 10s). Give the debug binary enough budget for
+    // `PathPolicy::for_root`'s `git ls-files` pass under test load;
+    // `cli_lazy_freshness_walk` covers the default 30ms budget and overrun.
     Command::new(devmap())
         .args(args)
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "2000")
         .current_dir(root)
         .output()
         .unwrap_or_else(|error| panic!("devmap {args:?}: {error}"))
