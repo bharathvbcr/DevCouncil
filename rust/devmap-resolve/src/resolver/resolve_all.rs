@@ -1321,7 +1321,15 @@ impl Resolver {
                                             {
                                                 self.lookup_in_package(target_f, &method)
                                             } else {
-                                                self.lookup_module_member(target_f, &method)
+                                                self.lookup_module_member_from(
+                                                    family,
+                                                    &ext.file_path,
+                                                    super::rust_site_scope::Site::of(
+                                                        call.span.start_byte,
+                                                    ),
+                                                    target_f,
+                                                    &method,
+                                                )
                                             }
                                         }).flatten();
                                         if let Some((resolved_file, resolved_sym)) = member {

@@ -474,14 +474,21 @@ impl Resolver {
         if self.rust_import_rung_declines(family, &ext.file_path, receiver, site) {
             return None;
         }
-        let (module_file, _) = self.import_binding_for_site(
+        let (module_file, imported) = self.import_binding_for_site(
             family,
             &ext.file_path,
             reference.enclosing_symbol.as_deref(),
             receiver,
             site,
         )?;
-        let (resolved_file, resolved_symbol) = self.lookup_in_package(module_file, name)?;
+        let (resolved_file, resolved_symbol) = if family == LangFamily::Rust
+            && !self.imports_a_type(&ext.file_path, receiver)
+            && !self.declares_type_at(None, imported)
+        {
+            self.lookup_module_member_from(family, &ext.file_path, site, module_file, name)?
+        } else {
+            self.lookup_in_package(module_file, name)?
+        };
         if matches!(
             self.rust_path_value_ref_visible_at(
                 family,

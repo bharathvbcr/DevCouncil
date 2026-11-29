@@ -175,7 +175,13 @@ impl Resolver {
     /// `crate::point` mean `geo`'s `mod point`. Each segment must name exactly
     /// one file, so a module two globs bring in is no answer. Empty on any
     /// doubt.
-    pub(super) fn rust_module_through_globs(&self, roots: &[String], tail: &str) -> Vec<String> {
+    pub(super) fn rust_module_through_globs_from(
+        &self,
+        caller: &str,
+        site: super::rust_site_scope::Site,
+        roots: &[String],
+        tail: &str,
+    ) -> Vec<String> {
         let [root] = roots else {
             return Vec::new();
         };
@@ -183,10 +189,30 @@ impl Resolver {
         for segment in tail.split("::") {
             let mut next = Vec::new();
             self.consider_module_rel(&mut next, &self.rust_call_base(&current), segment);
-            // A name the file itself declares shadows anything a glob brings.
-            if next.is_empty() && self.symbol_kind_in(&current, segment).is_none() {
+            // A name the file itself declares shadows anything a glob brings,
+            // and a restricted explicit `use` of the same identifier collides
+            // with globs over it.
+            let collides = Self::glob_name_collides(
+                &self.rust_restricted_claims,
+                &format!("{current}::{segment}"),
+            );
+            if next.is_empty() && !collides && self.symbol_kind_in(&current, segment).is_none() {
                 for glob in self.rust_module_globs.get(&current).into_iter().flatten() {
                     self.consider_module_rel(&mut next, &self.rust_call_base(glob), segment);
+                }
+                for entry in self
+                    .rust_restricted_module_globs
+                    .get(&current)
+                    .into_iter()
+                    .flatten()
+                {
+                    if self.rust_restricted_glob_visible_to(caller, site, entry) {
+                        self.consider_module_rel(
+                            &mut next,
+                            &self.rust_call_base(&entry.target),
+                            segment,
+                        );
+                    }
                 }
             }
             next.sort();
@@ -199,7 +225,12 @@ impl Resolver {
         vec![current]
     }
 
-    pub(super) fn rust_module_targets(&self, file: &str, path: &str) -> Vec<(String, Vec<String>)> {
+    pub(super) fn rust_module_targets_from(
+        &self,
+        file: &str,
+        site: super::rust_site_scope::Site,
+        path: &str,
+    ) -> Vec<(String, Vec<String>)> {
         let mut found = Vec::new();
         if path == "self" {
             if self.file_symbols.contains_key(file) {
@@ -243,7 +274,7 @@ impl Resolver {
             }
             let mut roots = Vec::new();
             self.consider_crate_root_files(&mut roots, file);
-            let glob_hits = self.rust_module_through_globs(&roots, tail);
+            let glob_hits = self.rust_module_through_globs_from(file, site, &roots, tail);
             if !glob_hits.is_empty() {
                 return glob_hits.into_iter().map(|f| (f, Vec::new())).collect();
             }
@@ -331,7 +362,7 @@ impl Resolver {
                     if rel_hits.is_empty() {
                         let mut roots = Vec::new();
                         self.consider_indexed(&mut roots, lib_file);
-                        rel_hits = self.rust_module_through_globs(&roots, tail);
+                        rel_hits = self.rust_module_through_globs_from(file, site, &roots, tail);
                     }
                     return rel_hits.into_iter().map(|f| (f, Vec::new())).collect();
                 } else {
@@ -376,6 +407,15 @@ impl Resolver {
         file: &str,
         path: &str,
     ) -> Option<Result<(String, Vec<String>), ()>> {
+        self.rust_exact_module_target_from(file, super::rust_site_scope::Site::of(0), path)
+    }
+
+    pub(super) fn rust_exact_module_target_from(
+        &self,
+        file: &str,
+        site: super::rust_site_scope::Site,
+        path: &str,
+    ) -> Option<Result<(String, Vec<String>), ()>> {
         if !self.rust_path_within_index(path) || !path.split("::").all(Self::is_plain_ident) {
             return None;
         }
@@ -383,7 +423,7 @@ impl Resolver {
             RustPathRoot::Unknown => None,
             RustPathRoot::Ambiguous => Some(Err(())),
             RustPathRoot::Keyword | RustPathRoot::Crate(_) | RustPathRoot::Child => {
-                let mut hits = self.rust_module_targets(file, path);
+                let mut hits = self.rust_module_targets_from(file, site, path);
                 hits.sort();
                 hits.dedup();
                 match hits.len() {
@@ -471,10 +511,14 @@ impl Resolver {
                 self.rust_item_visible_at(LangFamily::Rust, file, site, target_file, target_symbol)
             }
         };
+        let allowed_kind = |kind: Option<SymbolKind>| {
+            kind == Some(SymbolKind::Function)
+                || (allow_unannotated_private && kind == Some(SymbolKind::Variable))
+        };
         if (bare_root_is_free || !Self::is_plain_ident(receiver))
             && self.names_inline_modules_only(file, receiver)
         {
-            if self.symbol_kind_in(file, callee) != Some(SymbolKind::Function)
+            if !allowed_kind(self.symbol_kind_in(file, callee))
                 || !self.declared_at_file_level(file, callee)
             {
                 return None;
@@ -497,7 +541,7 @@ impl Resolver {
         {
             return None;
         }
-        match self.rust_exact_module_target(file, receiver) {
+        match self.rust_exact_module_target_from(file, site, receiver) {
             Some(Err(())) => return None,
             Some(Ok((module_file, inline_chain))) => {
                 if !inline_chain.is_empty() {
@@ -511,7 +555,7 @@ impl Resolver {
                     if !in_expected_inline {
                         return None;
                     }
-                    if self.symbol_kind_in(&module_file, callee) != Some(SymbolKind::Function) {
+                    if !allowed_kind(self.symbol_kind_in(&module_file, callee)) {
                         return None;
                     }
                     if let RustVisResult::Hidden { reason } = check_vis(&module_file, &decl_symbol)
@@ -525,10 +569,19 @@ impl Resolver {
                         receiver,
                     ));
                 }
-                let (decl_file, decl_name) = self.declaring_site(&module_file, callee);
+                let (decl_file, decl_name) =
+                    self.declaring_site_from(LangFamily::Rust, file, site, &module_file, callee);
+                if decl_file == module_file && !self.rust_declared_file_level(&module_file, callee)
+                {
+                    if let Some(reason) =
+                        self.rust_restricted_hidden_reason(file, site, &module_file, callee)
+                    {
+                        return Some(Resolution::Unresolved { reason });
+                    }
+                }
                 let (target_file, target_symbol) =
                     self.lookup_in_package(&decl_file, &decl_name)?;
-                if self.symbol_kind_in(&target_file, &decl_name) != Some(SymbolKind::Function) {
+                if !allowed_kind(self.symbol_kind_in(&target_file, &decl_name)) {
                     return None;
                 }
                 if let RustVisResult::Hidden { reason } = check_vis(&target_file, &target_symbol) {
@@ -547,11 +600,21 @@ impl Resolver {
         if !Self::is_plain_ident(type_name) {
             return None;
         }
-        let (module_file, _inline_chain) = match self.rust_exact_module_target(file, module_path) {
-            Some(Ok(hit)) => hit,
-            _ => return None,
-        };
-        let (type_file, type_name) = self.declaring_site(&module_file, type_name);
+        let (module_file, _inline_chain) =
+            match self.rust_exact_module_target_from(file, site, module_path) {
+                Some(Ok(hit)) => hit,
+                _ => return None,
+            };
+        let (type_file, type_name_resolved) =
+            self.declaring_site_from(LangFamily::Rust, file, site, &module_file, type_name);
+        if type_file == module_file && !self.rust_declared_file_level(&module_file, type_name) {
+            if let Some(reason) =
+                self.rust_restricted_hidden_reason(file, site, &module_file, type_name)
+            {
+                return Some(Resolution::Unresolved { reason });
+            }
+        }
+        let type_name = type_name_resolved;
         if !self
             .symbol_kind_in(&type_file, &type_name)
             .is_some_and(Self::rust_type_kind)
@@ -604,13 +667,42 @@ impl Resolver {
     /// and refused for a cycle. With neither, `file` and `name` unchanged, so a
     /// caller's own lookup fails exactly as it did before.
     pub(super) fn declaring_site(&self, file: &str, name: &str) -> (String, String) {
-        if self.symbol_kind_in(file, name).is_none() {
+        self.declaring_site_from(
+            LangFamily::JsTs,
+            "",
+            super::rust_site_scope::Site::of(0),
+            file,
+            name,
+        )
+    }
+
+    pub(super) fn declaring_site_from(
+        &self,
+        family: LangFamily,
+        caller_file: &str,
+        caller_site: super::rust_site_scope::Site,
+        file: &str,
+        name: &str,
+    ) -> (String, String) {
+        let declared_here = if family == LangFamily::Rust {
+            self.rust_declared_file_level(file, name)
+        } else {
+            self.symbol_kind_in(file, name).is_some()
+        };
+        if !declared_here {
             if let Some((terminal_file, terminal_name)) = self
                 .reexport_chains
                 .get(&format!("{file}::{name}"))
                 .and_then(|terminal| terminal.rsplit_once("::"))
             {
                 return (terminal_file.to_string(), terminal_name.to_string());
+            }
+            if family == LangFamily::Rust {
+                if let Some((terminal_file, terminal_name)) =
+                    self.rust_restricted_terminal_at(caller_file, caller_site, file, name)
+                {
+                    return (terminal_file, terminal_name);
+                }
             }
         }
         (file.to_string(), name.to_string())

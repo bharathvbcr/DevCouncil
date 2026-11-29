@@ -220,7 +220,6 @@ fn pub_in_path_two_levels_down_binds_inside_that_subtree_only() {
 /// `pub(in crate::x) use y::z::*` lives in `x`, and a caller outside `x` that
 /// writes `crate::x::scoped()` must not bind through it.
 #[test]
-#[ignore = "ft-1b21e9b6 part 2: restricted glob chains are the re-export hop map"]
 fn a_pub_in_path_glob_does_not_publish_outside_its_module() {
     let resolution = resolve(&[
         ("pkg/src/lib.rs", "pub mod x;\npub mod w;\n"),
@@ -377,7 +376,6 @@ fn a_glob_cycle_with_declarations_still_resolves_named_imports() {
 /// `use super::*;` in a child module sees the parent's private items and what
 /// the parent glob-republishes.
 #[test]
-#[ignore = "ft-1b21e9b6 part 2: use super::* glob-import binding; bind_published_rust_reexports"]
 fn use_super_glob_sees_the_parents_private_items_and_its_reexports() {
     let resolution = resolve(&[
         ("pkg/src/lib.rs", "pub mod m;\npub mod other;\n"),
@@ -415,7 +413,6 @@ fn use_super_glob_sees_the_parents_private_items_and_its_reexports() {
 /// `use crate::*;` binds only what the crate root publishes, never an unrelated
 /// namesake the root does not export.
 #[test]
-#[ignore = "ft-1b21e9b6 part 2: glob-import binding of the root surface; bind_published_rust_reexports"]
 fn use_crate_glob_binds_the_root_surface_and_not_a_namesake() {
     let resolution = resolve(&[
         (
@@ -497,7 +494,6 @@ fn a_glob_publishes_the_free_function_not_the_same_named_method() {
 /// Same, with `pub(crate)`: a restricted glob over a file that declares both a
 /// free `run` and a method `S::run` must still publish `run` inside the crate.
 #[test]
-#[ignore = "ft-1b21e9b6 part 2: restricted glob publication beside a same-named method; abstention, the glob-import family"]
 fn a_pub_crate_glob_publishes_a_free_fn_that_shares_its_name_with_a_method() {
     let resolution = resolve(&[
         (
@@ -524,7 +520,6 @@ fn a_pub_crate_glob_publishes_a_free_fn_that_shares_its_name_with_a_method() {
 /// A trait method and a free function share a name; a glob over the file
 /// publishes the free function only.
 #[test]
-#[ignore = "ft-1b21e9b6 part 2: glob publication of a free fn beside a trait method; abstention, the glob-import family"]
 fn a_glob_publishes_the_free_function_not_a_same_named_trait_method() {
     let resolution = resolve(&[
         (
@@ -835,7 +830,6 @@ fn resolve_owned(files: &[(String, String)]) -> ResolutionResult {
 /// A chain of globs well inside the hop cap reaches the declaring file, public
 /// and restricted alike.
 #[test]
-#[ignore = "ft-1b21e9b6 part 2: a restricted glob chain is not followed; the restricted hop map"]
 fn a_five_hop_glob_chain_reaches_the_declaring_file() {
     for vis in ["pub", "pub(crate)"] {
         let resolution = resolve_owned(&chain_files(5, vis));
@@ -868,7 +862,6 @@ fn a_glob_chain_beyond_the_depth_cap_never_binds_a_prefix() {
 /// A restricted glob over 3 000 names stays complete under the hop cap: the
 /// last name is as reachable as the first, and no cutoff is reported.
 #[test]
-#[ignore = "ft-1b21e9b6 part 2: restricted glob fan-out; the restricted hop map"]
 fn a_large_restricted_glob_fan_out_is_complete_under_the_cap() {
     let mut inner = String::new();
     for index in 0..3000 {
@@ -1144,7 +1137,6 @@ fn a_pub_crate_glob_does_not_widen_a_pub_in_path_item() {
 /// the facade that writes `use super::*;` sees the explicit one, so its
 /// `helper()` is `other::helper`, never `inner::helper`.
 #[test]
-#[ignore = "ft-1b21e9b6 part 2: a private use does not shadow its restricted glob; abstention, the glob-import family"]
 fn a_private_use_in_the_facade_shadows_its_restricted_glob() {
     let resolution = resolve(&[
         ("pkg/src/lib.rs", "pub mod facade;\npub mod other;\n"),
@@ -1199,7 +1191,6 @@ fn an_unowned_caller_does_not_see_another_crates_pub_crate_name() {
 /// is opt-in: `cargo test -p devmap-resolve --test it -- --ignored
 /// attack_rust_reexport_r2::`.
 #[test]
-#[ignore = "ft-1b21e9b6 part 2: red on 782b9f16 (a restricted glob over the hop cap binds nothing and reports no cutoff); also about 30 s in a debug build"]
 fn a_restricted_glob_over_the_hop_cap_is_all_or_nothing_and_reports_the_cutoff() {
     const MODULES: usize = 100;
     const PER_MODULE: usize = 2001;

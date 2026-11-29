@@ -21,6 +21,11 @@ impl Resolver {
         self.unexported_symbols.clear();
         self.reexport_chains.clear();
         self.reexport_glob_cutoff = None;
+        self.rust_restricted_reexports.clear();
+        self.rust_restricted_module_globs.clear();
+        self.rust_glob_collisions.clear();
+        self.rust_restricted_claims.clear();
+        self.rust_demoted_chains.clear();
         self.rust_module_globs.clear();
         self.rust_opaque_publishers.clear();
         self.rust_crate_macros.clear();
@@ -766,8 +771,16 @@ impl Resolver {
             &self.rust_manifest_crates,
             &self.rust_site_scope,
         );
-        (self.reexport_chains, self.reexport_glob_cutoff) =
-            self.compute_reexport_chains(extractions);
+        self.rust_restricted_claims = Self::collect_rust_restricted_claims(extractions);
+        let (chains, public_cutoff, glob_collisions) = self.compute_reexport_chains(extractions);
+        self.reexport_chains = chains;
+        self.rust_glob_collisions = glob_collisions;
+        self.demote_restricted_rust_chains();
+        let restricted = self.compute_rust_restricted_reexports(extractions);
+        self.rust_restricted_reexports = restricted.hops;
+        self.rust_restricted_module_globs = restricted.module_globs;
+        self.rust_glob_collisions = restricted.collisions;
+        self.reexport_glob_cutoff = Self::merge_glob_cutoffs(public_cutoff, restricted.cutoff);
         self.rust_module_globs = self.compute_rust_module_globs(extractions);
         self.rust_opaque_publishers = self.compute_rust_opaque_publishers(extractions);
         self.rust_scope_globs = self.compute_rust_scope_globs(extractions);
@@ -782,6 +795,8 @@ impl Resolver {
         // universe built above.
         for ext in extractions {
             let mut file_bindings = BTreeMap::new();
+            let mut rust_glob_proposals: BTreeMap<String, Option<(String, String)>> =
+                BTreeMap::new();
             let mut file_rust_targets: Vec<((usize, String), (String, String))> = Vec::new();
             // The value-binding subset of `file_bindings`; see `value_imports`.
             let mut file_values: Vec<(String, (String, String))> = Vec::new();
@@ -980,10 +995,15 @@ impl Resolver {
                             .flatten();
                         let name = default_local.unwrap_or(name);
                         let declares_name = default_local.is_some()
-                            || direct
-                                .as_deref()
-                                .and_then(|file| self.file_symbols.get(file))
-                                .is_some_and(|symbols| symbols.iter().any(|symbol| symbol == name));
+                            || direct.as_deref().is_some_and(|file| {
+                                if ext.language == "rust" {
+                                    self.rust_declared_file_level(file, name)
+                                } else {
+                                    self.file_symbols
+                                        .get(file)
+                                        .is_some_and(|symbols| symbols.iter().any(|s| s == name))
+                                }
+                            });
                         // The barrel's own statement, used before the
                         // fallbacks. `export { thing } from './impl'` says
                         // where `thing` comes from; without consulting it the
@@ -995,15 +1015,30 @@ impl Resolver {
                         let via_reexport = (!declares_name)
                             .then(|| {
                                 direct.as_deref().and_then(|file| {
-                                    self.reexport_chains.get(&format!("{file}::{name}"))
+                                    self.reexport_chains
+                                        .get(&format!("{file}::{name}"))
+                                        .and_then(|terminal| {
+                                            terminal.rsplit_once("::").map(|(f, declared)| {
+                                                (f.to_string(), declared.to_string())
+                                            })
+                                        })
+                                        .or_else(|| {
+                                            (ext.language == "rust")
+                                                .then(|| {
+                                                    self.rust_restricted_terminal_at(
+                                                        &ext.file_path,
+                                                        super::rust_site_scope::Site::of(
+                                                            imp.span.start_byte,
+                                                        ),
+                                                        file,
+                                                        name,
+                                                    )
+                                                })
+                                                .flatten()
+                                        })
                                 })
                             })
-                            .flatten()
-                            .and_then(|terminal| {
-                                terminal.rsplit_once("::").map(|(file, declared)| {
-                                    (file.to_string(), declared.to_string())
-                                })
-                            });
+                            .flatten();
                         // A renaming re-export (`export { a as b }`, `from impl
                         // import a as b`) publishes `b` and declares `a`; the
                         // binding must name what the terminal file declares,
@@ -1164,42 +1199,46 @@ impl Resolver {
                     if alias == Some(".") {
                         // Rust: an item declared, or imported by name, in the
                         // glob's own scope shadows what the glob brings in under
-                        // that name, so the glob binds nothing for it. One in some
-                        // other scope of the file does not: it is not visible
-                        // where the glob is, and the call-site test
-                        // (`rust_site_scope`) keeps it from shadowing the glob for
-                        // code that cannot see it either.
+                        // that name, so the glob binds nothing for it. Block-scope
+                        // Rust globs bind via `rust_glob_names`, never file-wide
+                        // `import_bindings`.
                         let glob_pos = imp.span.start_byte;
                         let rust_scope = if ext.language == "rust" {
                             self.rust_site_scope.get(&ext.file_path)
                         } else {
                             None
                         };
+                        if ext.language == "rust"
+                            && rust_scope.is_some_and(|scope| {
+                                scope.is_known() && !scope.is_module_scope_at(glob_pos)
+                            })
+                        {
+                            continue;
+                        }
                         let shadowed = |name: &str| {
                             rust_scope.is_some_and(|scope| scope.shadows_glob_at(name, glob_pos))
                         };
+                        let glob_site = super::rust_site_scope::Site::of(glob_pos);
+                        let mut propose_rust = |name: &str, proposal: Option<(String, String)>| {
+                            use std::collections::btree_map::Entry;
+                            match rust_glob_proposals.entry(name.to_string()) {
+                                Entry::Vacant(v) => {
+                                    v.insert(proposal);
+                                }
+                                Entry::Occupied(mut o) => {
+                                    if o.get().as_ref() != proposal.as_ref() {
+                                        o.insert(None);
+                                    }
+                                }
+                            }
+                        };
                         for file in &targets {
-                            // X41. A glob of the file's *own* module —
-                            // `mod tests { use super::*; }` — is skipped, and
-                            // not as an optimisation. `import_bindings` is
-                            // per-file and rung 2a consults it with **no scope
-                            // test**, so binding every symbol of this file into
-                            // it would let a bare `run()` anywhere in the file
-                            // reach `class C: def run(self)` at DETERMINISTIC —
-                            // the fabricated-caller defect rung 2c's
-                            // `bare_name_is_in_scope` exists to stop. The
-                            // same-file rungs already reach everything this
-                            // binding could, and they apply that test.
                             if file == &ext.file_path {
                                 continue;
                             }
                             if let Some(syms) = self.file_symbols.get(file) {
                                 for name in syms {
                                     if ext.language == "rust" {
-                                        // Only what the target declares in its own
-                                        // module and the importer may see; a file
-                                        // whose scopes are unknown publishes nothing
-                                        // at this tier.
                                         let visible = self
                                             .rust_site_scope
                                             .get(file)
@@ -1215,14 +1254,14 @@ impl Resolver {
                                         if shadowed(name) || !visible {
                                             continue;
                                         }
+                                        propose_rust(name, Some((file.clone(), name.clone())));
+                                        continue;
                                     }
                                     file_bindings
                                         .entry(name.clone())
                                         .or_insert_with(|| (file.clone(), name.clone()));
                                 }
                             }
-                            // Rust: a `#[path]` child also sees what its declaring
-                            // parent's private globs brought in.
                             if ext.language == "rust"
                                 && self
                                     .rust_module_graph
@@ -1232,40 +1271,23 @@ impl Resolver {
                                     if shadowed(&name) {
                                         continue;
                                     }
-                                    if let Some(declarer) = declarer {
-                                        file_bindings
-                                            .entry(name.clone())
-                                            .or_insert_with(|| (declarer, name));
-                                    }
+                                    propose_rust(
+                                        &name,
+                                        declarer.map(|declarer| (declarer, name.clone())),
+                                    );
                                 }
                             }
-                            // Rust: what the target publishes through its own
-                            // `pub use m::*;` globs (`use commands::*;` over a
-                            // `commands/mod.rs` that globs `alpha` and `beta`).
-                            // Only a name exactly one declaration publishes
-                            // binds; the importing file's own items still win.
                             if ext.language == "rust" {
                                 let (published, complete) =
-                                    self.rust_glob_published(&ext.file_path, file);
+                                    self.rust_glob_published(&ext.file_path, glob_site, file);
                                 for (name, published_by) in published {
                                     if shadowed(&name) {
                                         continue;
                                     }
                                     if !complete {
-                                        // A chain that may publish a name the
-                                        // index never saw cannot say this is
-                                        // the only declaration of it, so it
-                                        // binds no ImportScoped edge. The name
-                                        // stays open for the corpus-unique rung
-                                        // below, which claims no more than that
-                                        // one declaration exists (0.9).
                                         continue;
                                     }
-                                    if let Some(published_by) = published_by {
-                                        file_bindings
-                                            .entry(name.clone())
-                                            .or_insert_with(|| (published_by, name));
-                                    }
+                                    propose_rust(&name, published_by.map(|p| (p, name.clone())));
                                 }
                             }
                         }
@@ -1370,6 +1392,11 @@ impl Resolver {
             for (scope, names) in file_scoped {
                 self.python_scoped_import_bindings
                     .insert((ext.file_path.clone(), scope), names);
+            }
+            for (name, target_opt) in rust_glob_proposals {
+                if let Some(target) = target_opt {
+                    file_bindings.entry(name).or_insert(target);
+                }
             }
             for ((at, local), target) in file_rust_targets {
                 self.rust_import_targets
@@ -1846,9 +1873,11 @@ impl Resolver {
     ///
     /// Returns the cutoff when the expansion stopped at `max_hops`, so the
     /// partial map is never mistaken for a complete one.
-    pub(super) fn expand_glob_hops(
+    pub(super) fn expand_glob_hops_with_claims(
         hops: &mut BTreeMap<String, (String, String)>,
         globs: &BTreeSet<(String, String)>,
+        claimed: &BTreeSet<String>,
+        collided: &mut BTreeSet<String>,
         file_symbols: &BTreeMap<String, Vec<String>>,
         max_hops: usize,
     ) -> Option<ReexportGlobCutoff> {
@@ -1896,6 +1925,10 @@ impl Resolver {
                     for name in names.iter().filter(|name| **name != container) {
                         let key = format!("{from}::{name}");
                         if poisoned.contains(&key) {
+                            continue;
+                        }
+                        if Self::glob_name_collides(claimed, &key) {
+                            collided.insert(key);
                             continue;
                         }
                         match hops.get(&key) {
@@ -2216,54 +2249,222 @@ impl Resolver {
     pub(super) fn rust_glob_published(
         &self,
         importer: &str,
+        glob_site: super::rust_site_scope::Site,
         file: &str,
     ) -> (BTreeMap<String, Option<String>>, bool) {
+        use super::rust_site_scope::RustVis;
         let mut published: BTreeMap<String, Option<String>> = BTreeMap::new();
         let mut complete = !self.rust_opaque_publishers.contains(file);
-        let mut visited: BTreeSet<&str> = BTreeSet::from([file]);
-        let mut pending: Vec<&str> = self
-            .rust_module_globs
-            .get(file)
-            .into_iter()
-            .flatten()
-            .map(String::as_str)
-            .collect();
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut pending: Vec<String> = Vec::new();
+        let mut root_blocked: BTreeSet<String> = BTreeSet::new();
+
+        let sees_private = |target: &str| {
+            matches!(
+                self.rust_module_graph.check_vis(
+                    importer,
+                    &self.rust_caller_inline_chain(importer, glob_site),
+                    target,
+                    &[],
+                    &RustVis::Private,
+                    target,
+                ),
+                super::rust_site_scope::RustVisResult::Visible
+            )
+        };
+
+        let push_globs_of = |node: &str, out: &mut Vec<String>| {
+            out.extend(
+                self.rust_module_globs
+                    .get(node)
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            );
+            for entry in self
+                .rust_restricted_module_globs
+                .get(node)
+                .into_iter()
+                .flatten()
+            {
+                if self.rust_restricted_glob_visible_to(importer, glob_site, entry) {
+                    out.push(entry.target.clone());
+                }
+            }
+            if sees_private(node) {
+                out.extend(
+                    self.rust_scope_globs
+                        .get(node)
+                        .into_iter()
+                        .flatten()
+                        .cloned(),
+                );
+            }
+        };
+
+        // Explicit `use` statements in `file` (at `scope == 0`) both shadow any
+        // globs inside `file` and expose visible names when `use file::*` is
+        // imported.
+        let record_explicit_of = |holder: &str,
+                                  blocked: &mut BTreeSet<String>,
+                                  pub_map: &mut BTreeMap<String, Option<String>>,
+                                  merge_into_pub: bool| {
+            if sees_private(holder) {
+                for (name, target) in self.rust_scope_named.get(holder).into_iter().flatten() {
+                    blocked.insert(name.clone());
+                    if merge_into_pub {
+                        pub_map
+                            .entry(name.clone())
+                            .and_modify(|seen| {
+                                if seen.as_deref() != Some(target.as_str()) {
+                                    *seen = None;
+                                }
+                            })
+                            .or_insert_with(|| Some(target.clone()));
+                    }
+                }
+            }
+            let prefix = format!("{holder}::");
+            for (full_key, _) in self
+                .rust_restricted_claims
+                .range::<str, _>((
+                    std::ops::Bound::Included(prefix.as_str()),
+                    std::ops::Bound::Unbounded,
+                ))
+                .take_while(|k| k.starts_with(&prefix))
+                .map(|k| (k, ()))
+            {
+                if let Some(name) = full_key.strip_prefix(&prefix) {
+                    if !name.contains("::") {
+                        blocked.insert(name.to_string());
+                    }
+                }
+            }
+            for (k, terminal) in self
+                .reexport_chains
+                .range::<str, _>((
+                    std::ops::Bound::Included(prefix.as_str()),
+                    std::ops::Bound::Unbounded,
+                ))
+                .take_while(|(k, _)| k.starts_with(&prefix))
+            {
+                let Some(name) = k.strip_prefix(&prefix) else {
+                    continue;
+                };
+                if name.is_empty() || name.contains("::") || name == "*" {
+                    continue;
+                }
+                if let Some((term_file, term_name)) = terminal.rsplit_once("::") {
+                    if !self.rust_declared_file_level(term_file, term_name) {
+                        continue;
+                    }
+                    blocked.insert(name.to_string());
+                    if merge_into_pub {
+                        pub_map
+                            .entry(name.to_string())
+                            .and_modify(|seen| {
+                                if seen.as_deref() != Some(term_file) {
+                                    *seen = None;
+                                }
+                            })
+                            .or_insert_with(|| Some(term_file.to_string()));
+                    }
+                }
+            }
+            for (k, _hop) in self
+                .rust_restricted_reexports
+                .range::<str, _>((
+                    std::ops::Bound::Included(prefix.as_str()),
+                    std::ops::Bound::Unbounded,
+                ))
+                .take_while(|(k, _)| k.starts_with(&prefix))
+            {
+                let Some(name) = k.strip_prefix(&prefix) else {
+                    continue;
+                };
+                if name.is_empty() || name.contains("::") {
+                    continue;
+                }
+                blocked.insert(name.to_string());
+                if merge_into_pub {
+                    if let Some((term_file, _)) =
+                        self.rust_restricted_terminal_at(importer, glob_site, holder, name)
+                    {
+                        pub_map
+                            .entry(name.to_string())
+                            .and_modify(|seen| {
+                                if seen.as_deref() != Some(term_file.as_str()) {
+                                    *seen = None;
+                                }
+                            })
+                            .or_insert_with(|| Some(term_file));
+                    }
+                }
+            }
+        };
+
+        visited.insert(file.to_string());
+        record_explicit_of(file, &mut root_blocked, &mut published, true);
+        push_globs_of(file, &mut pending);
+
         while let Some(globbed) = pending.pop() {
-            if !visited.insert(globbed) {
+            if !visited.insert(globbed.clone()) {
                 continue;
             }
-            if self.rust_opaque_publishers.contains(globbed) {
+            if self.rust_opaque_publishers.contains(&globbed) {
                 complete = false;
             }
-            let Some(globbed_scope) = self.rust_site_scope.get(globbed).filter(|s| s.is_known())
+            let Some(globbed_scope) = self.rust_site_scope.get(&globbed).filter(|s| s.is_known())
             else {
-                // Nothing is known about what this file declares.
                 complete = false;
                 continue;
             };
-            for name in self.file_symbols.get(globbed).into_iter().flatten() {
-                let visible = globbed_scope
-                    .root_decl(name)
-                    .is_some_and(|decl| self.rust_decl_is_visible_to(importer, globbed, &decl.vis));
+            for name in self.file_symbols.get(&globbed).into_iter().flatten() {
+                if root_blocked.contains(name)
+                    || Self::glob_name_collides(
+                        &self.rust_restricted_claims,
+                        &format!("{file}::{name}"),
+                    )
+                {
+                    continue;
+                }
+                let visible = globbed_scope.root_decl(name).is_some_and(|decl| {
+                    self.rust_decl_is_visible_to(importer, &globbed, &decl.vis)
+                });
                 if !visible {
                     continue;
                 }
                 published
                     .entry(name.clone())
                     .and_modify(|declarer| {
-                        if declarer.as_deref() != Some(globbed) {
+                        if declarer.as_deref() != Some(globbed.as_str()) {
                             *declarer = None;
                         }
                     })
-                    .or_insert_with(|| Some(globbed.to_string()));
+                    .or_insert_with(|| Some(globbed.clone()));
             }
-            pending.extend(
-                self.rust_module_globs
-                    .get(globbed)
-                    .into_iter()
-                    .flatten()
-                    .map(String::as_str),
-            );
+            let mut sub_blocked = BTreeSet::new();
+            let mut sub_explicit = BTreeMap::new();
+            record_explicit_of(&globbed, &mut sub_blocked, &mut sub_explicit, true);
+            for (name, target_opt) in sub_explicit {
+                if root_blocked.contains(&name)
+                    || Self::glob_name_collides(
+                        &self.rust_restricted_claims,
+                        &format!("{file}::{name}"),
+                    )
+                {
+                    continue;
+                }
+                published
+                    .entry(name)
+                    .and_modify(|declarer| {
+                        if *declarer != target_opt {
+                            *declarer = None;
+                        }
+                    })
+                    .or_insert(target_opt);
+            }
+            push_globs_of(&globbed, &mut pending);
         }
         (published, complete)
     }
@@ -2319,11 +2520,17 @@ impl Resolver {
             .iter()
             .filter(|ext| LangFamily::from_lang(&ext.language) == LangFamily::Rust)
         {
+            let scope = self.rust_site_scope.get(&ext.file_path);
             for import in ext
                 .imports
                 .iter()
                 .filter(|i| i.alias.as_deref() == Some("."))
             {
+                if scope
+                    .is_some_and(|s| s.is_known() && !s.is_root_scope_at(import.span.start_byte))
+                {
+                    continue;
+                }
                 if let Some(target) = self.resolve_import_path(
                     &ext.file_path,
                     &ext.language,
@@ -2349,11 +2556,17 @@ impl Resolver {
             .iter()
             .filter(|ext| LangFamily::from_lang(&ext.language) == LangFamily::Rust)
         {
+            let scope = self.rust_site_scope.get(&ext.file_path);
             for import in ext
                 .imports
                 .iter()
                 .filter(|i| i.alias.as_deref() != Some(".") && !i.imported_names.is_empty())
             {
+                if scope
+                    .is_some_and(|s| s.is_known() && !s.is_root_scope_at(import.span.start_byte))
+                {
+                    continue;
+                }
                 let Some(target) = self.resolve_import_path(
                     &ext.file_path,
                     &ext.language,
@@ -2364,13 +2577,20 @@ impl Resolver {
                 if target == ext.file_path {
                     continue;
                 }
+                let site = super::rust_site_scope::Site::of(import.span.start_byte);
                 for (index, name) in import.imported_names.iter().enumerate() {
                     let local = import.local_names.get(index).filter(|l| !l.is_empty());
                     if local.is_none_or(|local| local == name) {
                         // Follow the module's own re-exports to the file that
                         // declares the name: a module that only `pub use`s it
                         // is not where it lives.
-                        let (declaring_file, declared_as) = self.declaring_site(&target, name);
+                        let (declaring_file, declared_as) = self.declaring_site_from(
+                            LangFamily::Rust,
+                            &ext.file_path,
+                            site,
+                            &target,
+                            name,
+                        );
                         if declared_as == *name {
                             named
                                 .entry(ext.file_path.clone())
@@ -2419,7 +2639,10 @@ impl Resolver {
                     merge(name, Some(globbed.clone()));
                 }
             }
-            for (name, declarer) in self.rust_glob_published(file, globbed).0 {
+            for (name, declarer) in self
+                .rust_glob_published(file, super::rust_site_scope::Site::of(0), globbed)
+                .0
+            {
                 merge(&name, declarer);
             }
         }
@@ -2774,6 +2997,51 @@ impl Resolver {
         Some(names)
     }
 
+    fn rust_export_is_root(
+        &self,
+        ext: &Extraction,
+        export: &devmap_extract::model::ExtractedExport,
+    ) -> bool {
+        if LangFamily::from_lang(&ext.language) != LangFamily::Rust {
+            return true;
+        }
+        let Some(scope) = self
+            .rust_site_scope
+            .get(&ext.file_path)
+            .filter(|s| s.is_known())
+        else {
+            return true;
+        };
+        let Some(spec) = export.module_specifier.as_deref() else {
+            return true;
+        };
+        let mut saw_matching_import = false;
+        for imp in &ext.imports {
+            if imp.module_specifier != spec {
+                continue;
+            }
+            let matches = if export.exported_name == "*" {
+                imp.alias.as_deref() == Some(".")
+            } else {
+                imp.imported_names.iter().enumerate().any(|(i, src)| {
+                    let local = imp
+                        .local_names
+                        .get(i)
+                        .filter(|l| !l.is_empty())
+                        .unwrap_or(src);
+                    local == &export.exported_name
+                })
+            };
+            if matches {
+                saw_matching_import = true;
+                if scope.is_root_scope_at(imp.span.start_byte) {
+                    return true;
+                }
+            }
+        }
+        !saw_matching_import
+    }
+
     /// Every Rust `pub use m::*;` as `(file, the one module file m names)`.
     pub(super) fn compute_rust_module_globs(
         &self,
@@ -2789,6 +3057,9 @@ impl Resolver {
                 .iter()
                 .filter(|export| export.exported_name == "*")
             {
+                if !self.rust_export_is_root(ext, export) {
+                    continue;
+                }
                 let Some(specifier) = export.module_specifier.as_deref() else {
                     continue;
                 };
@@ -2805,7 +3076,11 @@ impl Resolver {
     pub(super) fn compute_reexport_chains(
         &self,
         extractions: &[Extraction],
-    ) -> (BTreeMap<String, String>, Option<ReexportGlobCutoff>) {
+    ) -> (
+        BTreeMap<String, String>,
+        Option<ReexportGlobCutoff>,
+        BTreeSet<String>,
+    ) {
         // One hop per re-export, keyed by the re-exporting file's own name for
         // the symbol.
         let mut hops: BTreeMap<String, (String, String)> = BTreeMap::new();
@@ -2816,6 +3091,9 @@ impl Resolver {
         let mut globs: BTreeSet<(String, String)> = BTreeSet::new();
         for ext in extractions {
             for export in &ext.exports {
+                if !self.rust_export_is_root(ext, export) {
+                    continue;
+                }
                 let Some(specifier) = export.module_specifier.as_deref() else {
                     continue;
                 };
@@ -2865,10 +3143,29 @@ impl Resolver {
         // The expansion cannot happen in the extractor, which sees one file at
         // a time while a glob names whatever *another* file declares. Here the
         // whole-corpus symbol table is in hand.
-        let cutoff = Self::expand_glob_hops(
+        let mut collisions = BTreeSet::new();
+        let glob_symbols: BTreeMap<String, Vec<String>> = self
+            .file_symbols
+            .iter()
+            .map(|(file, names)| {
+                let is_rust = file.ends_with(".rs") || self.rust_site_scope.contains_key(file);
+                if !is_rust {
+                    return (file.clone(), names.clone());
+                }
+                let filtered = names
+                    .iter()
+                    .filter(|name| self.rust_declared_file_level(file, name))
+                    .cloned()
+                    .collect();
+                (file.clone(), filtered)
+            })
+            .collect();
+        let cutoff = Self::expand_glob_hops_with_claims(
             &mut hops,
             &globs,
-            &self.file_symbols,
+            &self.rust_restricted_claims,
+            &mut collisions,
+            &glob_symbols,
             Self::REEXPORT_GLOB_MAX_HOPS,
         );
 
@@ -2909,12 +3206,12 @@ impl Resolver {
                 cursor = next;
             }
             if let Some(terminal) = terminal {
-                if terminal != *key {
+                if terminal != *key && !collisions.contains(key) {
                     chains.insert(key.clone(), terminal);
                 }
             }
         }
-        (chains, cutoff)
+        (chains, cutoff, collisions)
     }
 }
 

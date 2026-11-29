@@ -79,12 +79,12 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use devmap_extract::model::{
-    cfg_canonical, rust_mod_declaration_name, Extraction, RustExternCrate, RustScopeKind,
-    SymbolKind, WiringKind, RUST_MACRO_FACTS_VERSION,
+    cfg_canonical, rust_mod_declaration_name, ExtractedImport, Extraction, RustExternCrate,
+    RustScopeKind, SymbolKind, WiringKind, RUST_MACRO_FACTS_VERSION,
 };
 use devmap_extract::{RustCrateManifest, RustDependency};
 
-use super::{LangFamily, Resolver};
+use super::{LangFamily, ReexportGlobCutoff, Resolver};
 
 /// The crates whose macro of this name is the real one, for the macros taken to
 /// emit no item and no `use` (and, for `thread_local!`, none but the `static`s it
@@ -287,6 +287,8 @@ pub(super) enum RustOrigin {
     /// Neither, but a glob import is in the site's module and may bring the
     /// name in.
     Glob,
+    /// A `mod name;` declaration in scope.
+    Mod,
     /// Nothing in scope binds the name.
     Absent,
     /// The scopes of the file are not known, or are known but not enough to say:
@@ -307,7 +309,7 @@ impl Site {
 }
 
 /// The visibility of an item.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum RustVis {
     /// `pub`: visible everywhere.
     Public,
@@ -440,6 +442,8 @@ pub(super) struct RustFileScope {
     /// Index 0 is the file's own module.
     scopes: Vec<Scope>,
     decls: BTreeMap<String, Vec<RustDecl>>,
+    /// Out-of-line `mod name;` declarations indexed by `name -> [scope_id]`.
+    mod_decls: BTreeMap<String, Vec<usize>>,
     /// Visibility declarations indexed by canonical symbol qualified name (including methods).
     item_vis: BTreeMap<String, Vec<RustDecl>>,
     named: BTreeMap<String, Vec<NamedImport>>,
@@ -627,10 +631,15 @@ impl RustFileScope {
             }
         }
         for imp in &ext.imports {
-            if rust_mod_declaration_name(&imp.raw_import).is_some() {
+            let at = scope.scope_at(imp.span.start_byte);
+            if let Some(mod_name) = rust_mod_declaration_name(&imp.raw_import) {
+                scope
+                    .mod_decls
+                    .entry(mod_name.to_string())
+                    .or_default()
+                    .push(at);
                 continue;
             }
-            let at = scope.scope_at(imp.span.start_byte);
             let supers = leading_supers(&imp.raw_import);
             let climbed = scope.climb(scope.module_of(at), supers);
             if imp.alias.as_deref() == Some(".") {
@@ -879,6 +888,27 @@ impl RustFileScope {
         self.decls.get(name)?.iter().find(|decl| decl.scope == 0)
     }
 
+    pub(super) fn root_decl_vis(&self, file: &str, name: &str) -> Option<&RustVis> {
+        if self.known {
+            self.root_decl(name).map(|decl| &decl.vis)
+        } else {
+            self.item_vis
+                .get(&format!("{file}::{name}"))?
+                .iter()
+                .find(|decl| decl.scope == 0)
+                .map(|decl| &decl.vis)
+        }
+    }
+
+    pub(super) fn is_module_scope_at(&self, pos: usize) -> bool {
+        let scope = self.scope_at(pos);
+        self.scopes[scope].module
+    }
+
+    pub(super) fn is_root_scope_at(&self, pos: usize) -> bool {
+        self.scope_at(pos) == 0
+    }
+
     /// Inline-module path from the file root down to the innermost enclosing module
     /// containing `scope` (`[]` at file root).
     pub(super) fn module_chain_of(&self, scope: usize) -> Vec<String> {
@@ -955,6 +985,13 @@ impl RustFileScope {
             } else {
                 (RustOrigin::Named, Some((import.at, name.to_string())))
             });
+        }
+        if self
+            .mod_decls
+            .get(name)
+            .is_some_and(|scopes| scopes.contains(&level))
+        {
+            return Some((RustOrigin::Mod, None));
         }
         // A module that writes `use super::*;` has its parent's names.
         if self.scopes[level].module && depth < 8 {
@@ -1051,7 +1088,25 @@ impl RustFileScope {
             for g in self.globs.iter().filter(|g| g.scope == level) {
                 match g.in_file_supers {
                     // A module follows `use super::*` through its parent.
-                    Some(_) => unproven |= !module,
+                    Some(n) => {
+                        unproven |= !module;
+                        if module {
+                            if let Some(target) = self.climb(level, n) {
+                                for tg in self.globs.iter().filter(|tg| tg.scope == target) {
+                                    if tg.in_file_supers.is_some() {
+                                        glob_in_module = true;
+                                    } else {
+                                        match glob_answer(tg.at) {
+                                            GlobAnswer::Irrelevant => {}
+                                            GlobAnswer::Provides | GlobAnswer::Unknown => {
+                                                glob_in_module = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     None => match glob_answer(g.at) {
                         GlobAnswer::Irrelevant => {}
                         GlobAnswer::Provides => provides.push(g.at),
@@ -1162,8 +1217,8 @@ impl Resolver {
                 .get(&(file.to_string(), lookup.glob_at?))?
                 .get(name)?
                 .as_ref(),
-            RustOrigin::Glob | RustOrigin::Absent => self.import_bindings.get(file)?.get(name),
-            RustOrigin::Own | RustOrigin::Unknown => None,
+            RustOrigin::Glob | RustOrigin::Mod => self.import_bindings.get(file)?.get(name),
+            RustOrigin::Absent | RustOrigin::Own | RustOrigin::Unknown => None,
         }
     }
 
@@ -1710,9 +1765,35 @@ impl RustModuleGraph {
             } else {
                 continue;
             };
-            let crate_id = match primary_src_crates
-                .get(&src_dir)
-                .copied()
+            let rel = if src_dir == "src" {
+                file.strip_prefix("src/").unwrap_or(file)
+            } else {
+                file.strip_prefix(&format!("{src_dir}/")).unwrap_or(file)
+            };
+            // Unclaimed files under `<src_dir>/bin/<stem>/...` belong to that
+            // binary's crate root `<src_dir>/bin/<stem>.rs` (if present), not
+            // to `lib.rs`.
+            let (crate_id, path_rel) = if let Some(bin_rest) = rel.strip_prefix("bin/") {
+                if let Some((stem, sub_rel)) = bin_rest.split_once('/') {
+                    let bin_flat = format!("{src_dir}/bin/{stem}.rs");
+                    let bin_mod = format!("{src_dir}/bin/{stem}/main.rs");
+                    if let Some(&id) = graph
+                        .crate_id_by_root
+                        .get(&bin_flat)
+                        .or_else(|| graph.crate_id_by_root.get(&bin_mod))
+                    {
+                        (Some(id), sub_rel)
+                    } else {
+                        (None, rel)
+                    }
+                } else {
+                    (None, rel)
+                }
+            } else {
+                (None, rel)
+            };
+            let crate_id = match crate_id
+                .or_else(|| primary_src_crates.get(&src_dir).copied())
                 .or_else(|| graph.fallback_src_crates.get(&src_dir).copied())
             {
                 Some(id) => id,
@@ -1726,15 +1807,10 @@ impl RustModuleGraph {
                     id
                 }
             };
-            let rel = if src_dir == "src" {
-                file.strip_prefix("src/").unwrap_or(file)
-            } else {
-                file.strip_prefix(&format!("{src_dir}/")).unwrap_or(file)
-            };
-            let rel_mod = rel
+            let rel_mod = path_rel
                 .strip_suffix("/mod.rs")
-                .or_else(|| rel.strip_suffix(".rs"))
-                .unwrap_or(rel);
+                .or_else(|| path_rel.strip_suffix(".rs"))
+                .unwrap_or(path_rel);
             let path: Vec<String> = rel_mod
                 .split('/')
                 .filter(|s| !s.is_empty())
@@ -1888,6 +1964,13 @@ impl RustModuleGraph {
             let parent = Self::dir_of(file);
             if !dirs.contains(&parent) {
                 dirs.push(parent);
+            }
+            let stem = Self::file_stem(file);
+            if !matches!(stem, "mod" | "lib" | "main") && !stem.is_empty() {
+                let sub = Self::join_dir(&Self::dir_of(file), stem);
+                if !dirs.contains(&sub) {
+                    dirs.push(sub);
+                }
             }
         }
         dirs
@@ -2066,6 +2149,38 @@ impl RustModuleGraph {
             return Some(segs);
         }
         None
+    }
+
+    /// Whether `vis` at `file` resolves cleanly (no ambiguous `pub(super)` parent
+    /// module and `pub(in path)` names at least one module in an owning crate).
+    pub(super) fn vis_anchors_valid(&self, file: &str, vis: &RustVis) -> bool {
+        match vis {
+            RustVis::Public | RustVis::Crate | RustVis::Unknown => true,
+            RustVis::SelfOnly | RustVis::Private => false,
+            RustVis::Super => {
+                if self.parent_files_of(file).len() > 1 {
+                    return false;
+                }
+                let Some(insts) = self.instances.get(file).filter(|v| !v.is_empty()) else {
+                    return false;
+                };
+                !insts.iter().any(|inst| {
+                    !inst.path.is_empty()
+                        && self
+                            .ambiguous_mod_paths
+                            .contains(&(inst.crate_id, inst.path[..inst.path.len() - 1].to_vec()))
+                })
+            }
+            RustVis::In(path) => {
+                let Some(insts) = self.instances.get(file).filter(|v| !v.is_empty()) else {
+                    return false;
+                };
+                insts.iter().any(|inst| {
+                    self.resolve_in_path_for_instance(inst.crate_id, &inst.path, path)
+                        .is_some()
+                })
+            }
+        }
     }
 
     pub(super) fn check_vis(
@@ -2492,5 +2607,735 @@ impl Resolver {
         env.glob_reexports
             .iter()
             .any(|(file, specifier)| self.rust_glob_brings_in(pass, file, specifier, name, seen))
+    }
+}
+
+/// One visibility constraint along a restricted Rust re-export path.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct RustVisConstraint {
+    pub(super) anchor_file: String,
+    pub(super) vis: RustVis,
+}
+
+/// Restricted Rust re-export terminal and all visibility constraints along its
+/// chain (`pub(crate) use`, `pub(super) use`, `pub(in path) use`, plus demoted
+/// `pub use` hops over restricted declarations).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RustRestrictedHop {
+    pub(super) terminal_file: String,
+    pub(super) terminal_name: String,
+    pub(super) constraints: Vec<RustVisConstraint>,
+}
+
+/// One `pub(…) use target::*;` directive recorded for module-path walks.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct RustRestrictedGlobTarget {
+    pub(super) target: String,
+    pub(super) anchor_file: String,
+    pub(super) vis: RustVis,
+}
+
+/// Outputs of expanding restricted Rust re-exports.
+pub(super) struct RustRestrictedMaps {
+    pub(super) hops: BTreeMap<String, RustRestrictedHop>,
+    pub(super) module_globs: BTreeMap<String, Vec<RustRestrictedGlobTarget>>,
+    pub(super) collisions: BTreeSet<String>,
+    pub(super) cutoff: Option<ReexportGlobCutoff>,
+}
+
+struct RustNamedUse {
+    file: String,
+    local: String,
+    target: String,
+    source_name: String,
+    vis: RustVis,
+}
+
+struct RustGlobUse {
+    file: String,
+    target: String,
+    vis: RustVis,
+}
+
+enum RustExplicitSlot {
+    Unresolved,
+    Unique(RustRestrictedHop),
+    Poison,
+}
+
+fn merge_constraints(
+    mut base: Vec<RustVisConstraint>,
+    extra: RustVisConstraint,
+) -> Vec<RustVisConstraint> {
+    if extra.vis != RustVis::Public {
+        base.push(extra);
+    }
+    base.sort();
+    base.dedup();
+    base
+}
+
+impl Resolver {
+    /// Parse a restricted `use` modifier (`pub(crate)`, `pub(super)`,
+    /// `pub(in path)`). `pub`, private `use`, and `pub(self)` return `None`.
+    pub(super) fn rust_use_restriction(raw: &str) -> Option<RustVis> {
+        let mut text = raw.trim_start();
+        while text.starts_with('#') || text.starts_with("//") {
+            let line_end = text.find('\n')?;
+            text = text[line_end + 1..].trim_start();
+        }
+        let after_pub = text.strip_prefix("pub")?.trim_start();
+        if !after_pub.starts_with('(') {
+            return None;
+        }
+        let close = after_pub.find(')')?;
+        let inner = after_pub[1..close].trim();
+        let rest = after_pub[close + 1..].trim_start();
+        if !rest.starts_with("use ") && !rest.starts_with("use\t") && !rest.starts_with("use\n") {
+            return None;
+        }
+        let vis = RustVis::from_restricted_text(&format!("pub({inner})"));
+        match vis {
+            RustVis::Crate | RustVis::Super | RustVis::In(_) => Some(vis),
+            _ => None,
+        }
+    }
+
+    /// `<file>::<local>` for every name an explicit `pub(crate)`, `pub(super)`
+    /// or `pub(in path)` `use` binds, whether or not its module is indexed or
+    /// its visibility resolves.
+    pub(super) fn collect_rust_restricted_claims(extractions: &[Extraction]) -> BTreeSet<String> {
+        let mut claimed = BTreeSet::new();
+        for ext in extractions
+            .iter()
+            .filter(|ext| LangFamily::from_lang(&ext.language) == LangFamily::Rust)
+        {
+            for imp in &ext.imports {
+                if Self::rust_use_restriction(&imp.raw_import).is_none()
+                    || imp.alias.as_deref() == Some(".")
+                {
+                    continue;
+                }
+                for (index, source_name) in imp.imported_names.iter().enumerate() {
+                    if source_name.is_empty() || source_name == "*" {
+                        continue;
+                    }
+                    claimed.insert(format!(
+                        "{}::{}",
+                        ext.file_path,
+                        Self::rust_imported_local(imp, index, source_name)
+                    ));
+                }
+            }
+        }
+        claimed
+    }
+
+    /// Whether `key` (`<file>::<local>`) is claimed by a restricted explicit
+    /// `use`, which collides with any glob over the same identifier.
+    pub(super) fn glob_name_collides(claims: &BTreeSet<String>, key: &str) -> bool {
+        claims.contains(key)
+    }
+
+    fn rust_imported_local<'a>(
+        imp: &'a ExtractedImport,
+        index: usize,
+        source_name: &'a String,
+    ) -> &'a String {
+        imp.local_names
+            .get(index)
+            .filter(|local| !local.is_empty())
+            .unwrap_or(source_name)
+    }
+
+    /// Root-module visibility of a file-level Rust item `name` in `file`.
+    pub(super) fn rust_root_item_vis(&self, file: &str, name: &str) -> Option<RustVis> {
+        if !self.rust_declared_file_level(file, name) {
+            return None;
+        }
+        let symbol = self.qualified_for(file, name);
+        let scope = self.rust_site_scope.get(file);
+        if let Some(vis) = scope.and_then(|s| s.root_decl_vis(file, name)) {
+            return Some(vis.clone());
+        }
+        if self
+            .unexported_symbols
+            .contains(&(file.to_string(), symbol))
+            || self
+                .unexported_symbols
+                .contains(&(file.to_string(), name.to_string()))
+        {
+            return Some(RustVis::Private);
+        }
+        Some(RustVis::Public)
+    }
+
+    pub(super) fn rust_declared_file_level(&self, file: &str, name: &str) -> bool {
+        let base = file.rsplit('/').next().unwrap_or(file);
+        if name == base || self.symbol_kind_in(file, name) == Some(SymbolKind::File) {
+            return false;
+        }
+        if let Some(scope) = self.rust_site_scope.get(file).filter(|s| s.is_known()) {
+            return scope.root_decl(name).is_some();
+        }
+        self.symbol_kind_in(file, name).is_some() && self.declared_at_file_level(file, name)
+    }
+
+    /// Remove non-`Public` Rust terminals (plus methods / non-file-level
+    /// items / `Private` / `SelfOnly` items) from `reexport_chains`, keeping
+    /// restricted declarations in `rust_demoted_chains`.
+    pub(super) fn demote_restricted_rust_chains(&mut self) {
+        let mut kept = BTreeMap::new();
+        let mut demoted = BTreeMap::new();
+        for (key, terminal) in std::mem::take(&mut self.reexport_chains) {
+            let Some((file, name)) = terminal.rsplit_once("::") else {
+                kept.insert(key, terminal);
+                continue;
+            };
+            let is_rust = file.ends_with(".rs") || self.rust_site_scope.contains_key(file);
+            if !is_rust {
+                kept.insert(key, terminal);
+                continue;
+            }
+            let Some(vis) = self.rust_root_item_vis(file, name) else {
+                // Method, file container, or inline-mod-only item: never a glob/root re-export.
+                continue;
+            };
+            match vis {
+                RustVis::Public => {
+                    kept.insert(key, terminal);
+                }
+                RustVis::Crate | RustVis::Super | RustVis::In(_) | RustVis::Unknown => {
+                    demoted.insert(
+                        key,
+                        RustRestrictedHop {
+                            terminal_file: file.to_string(),
+                            terminal_name: name.to_string(),
+                            constraints: vec![RustVisConstraint {
+                                anchor_file: file.to_string(),
+                                vis,
+                            }],
+                        },
+                    );
+                }
+                RustVis::Private | RustVis::SelfOnly => {
+                    // Never published outside its module by `pub use`.
+                }
+            }
+        }
+        self.reexport_chains = kept;
+        self.rust_demoted_chains = demoted;
+    }
+
+    pub(super) fn merge_glob_cutoffs(
+        public: Option<ReexportGlobCutoff>,
+        restricted: Option<ReexportGlobCutoff>,
+    ) -> Option<ReexportGlobCutoff> {
+        match (public, restricted) {
+            (Some(public), Some(restricted)) => Some(ReexportGlobCutoff {
+                limit: public.limit,
+                dropped_at_least: public
+                    .dropped_at_least
+                    .saturating_add(restricted.dropped_at_least),
+            }),
+            (public, restricted) => public.or(restricted),
+        }
+    }
+
+    pub(super) fn compute_rust_restricted_reexports(
+        &self,
+        extractions: &[Extraction],
+    ) -> RustRestrictedMaps {
+        self.expand_rust_restricted(extractions, Self::REEXPORT_GLOB_MAX_HOPS)
+    }
+
+    fn expand_rust_restricted(
+        &self,
+        extractions: &[Extraction],
+        max_hops: usize,
+    ) -> RustRestrictedMaps {
+        let (named, globs, explicit_root_locals) = self.rust_restricted_uses(extractions);
+        let mut module_globs: BTreeMap<String, Vec<RustRestrictedGlobTarget>> = BTreeMap::new();
+        for glob in &globs {
+            module_globs
+                .entry(glob.file.clone())
+                .or_default()
+                .push(RustRestrictedGlobTarget {
+                    target: glob.target.clone(),
+                    anchor_file: glob.file.clone(),
+                    vis: glob.vis.clone(),
+                });
+        }
+        let seed = &self.rust_demoted_chains;
+        let mut collisions = self.rust_glob_collisions.clone();
+        let mut hops: BTreeMap<String, RustRestrictedHop> = seed.clone();
+        if named.is_empty() && globs.is_empty() {
+            return RustRestrictedMaps {
+                hops,
+                module_globs,
+                collisions,
+                cutoff: None,
+            };
+        }
+        for _ in 0..Self::REEXPORT_CHAIN_MAX_DEPTH {
+            let mut next = self.rust_restricted_round(
+                &named,
+                &globs,
+                &explicit_root_locals,
+                &hops,
+                &mut collisions,
+            );
+            for (key, hop) in seed {
+                match next.get(key) {
+                    None => {
+                        next.insert(key.clone(), hop.clone());
+                    }
+                    Some(round)
+                        if (&round.terminal_file, &round.terminal_name)
+                            != (&hop.terminal_file, &hop.terminal_name) =>
+                    {
+                        next.remove(key);
+                    }
+                    Some(_) => {}
+                }
+            }
+            next.retain(|key, _| !collisions.contains(key));
+            if next.len() > max_hops {
+                return RustRestrictedMaps {
+                    hops,
+                    module_globs,
+                    collisions,
+                    cutoff: Some(ReexportGlobCutoff {
+                        limit: max_hops,
+                        dropped_at_least: next.len() - max_hops,
+                    }),
+                };
+            }
+            if next == hops {
+                break;
+            }
+            hops = next;
+        }
+        RustRestrictedMaps {
+            hops,
+            module_globs,
+            collisions,
+            cutoff: None,
+        }
+    }
+
+    fn rust_restricted_uses(
+        &self,
+        extractions: &[Extraction],
+    ) -> (Vec<RustNamedUse>, Vec<RustGlobUse>, BTreeSet<String>) {
+        let mut named = Vec::new();
+        let mut globs = Vec::new();
+        let mut explicit_root_locals = BTreeSet::new();
+        for ext in extractions
+            .iter()
+            .filter(|ext| LangFamily::from_lang(&ext.language) == LangFamily::Rust)
+        {
+            let scope = self.rust_site_scope.get(&ext.file_path);
+            for imp in &ext.imports {
+                if scope.is_some_and(|s| s.is_known() && !s.is_root_scope_at(imp.span.start_byte)) {
+                    continue;
+                }
+                if imp.alias.as_deref() != Some(".")
+                    && rust_mod_declaration_name(&imp.raw_import).is_none()
+                {
+                    for (index, source_name) in imp.imported_names.iter().enumerate() {
+                        if !source_name.is_empty() && source_name != "*" {
+                            let local = Self::rust_imported_local(imp, index, source_name);
+                            explicit_root_locals.insert(format!("{}::{local}", ext.file_path));
+                        }
+                    }
+                }
+                let Some(vis) = Self::rust_use_restriction(&imp.raw_import) else {
+                    continue;
+                };
+                if !self
+                    .rust_module_graph
+                    .vis_anchors_valid(&ext.file_path, &vis)
+                {
+                    continue;
+                }
+                let resolved =
+                    self.resolve_import_path(&ext.file_path, "rust", &imp.module_specifier);
+                if imp.alias.as_deref() == Some(".") {
+                    if let Some(target) = resolved.filter(|target| target != &ext.file_path) {
+                        globs.push(RustGlobUse {
+                            file: ext.file_path.clone(),
+                            target,
+                            vis,
+                        });
+                    }
+                    continue;
+                }
+                let target = resolved
+                    .filter(|target| target != &ext.file_path)
+                    .unwrap_or_default();
+                for (index, source_name) in imp.imported_names.iter().enumerate() {
+                    if source_name.is_empty() || source_name == "*" {
+                        continue;
+                    }
+                    let local = Self::rust_imported_local(imp, index, source_name);
+                    named.push(RustNamedUse {
+                        file: ext.file_path.clone(),
+                        local: local.clone(),
+                        target: target.clone(),
+                        source_name: source_name.clone(),
+                        vis: vis.clone(),
+                    });
+                }
+            }
+        }
+        (named, globs, explicit_root_locals)
+    }
+
+    fn rust_restricted_round(
+        &self,
+        named: &[RustNamedUse],
+        globs: &[RustGlobUse],
+        explicit_root_locals: &BTreeSet<String>,
+        previous: &BTreeMap<String, RustRestrictedHop>,
+        collisions: &mut BTreeSet<String>,
+    ) -> BTreeMap<String, RustRestrictedHop> {
+        let mut slots: BTreeMap<String, RustExplicitSlot> = BTreeMap::new();
+        for use_ in named {
+            let key = format!("{}::{}", use_.file, use_.local);
+            let followed = if use_.target.is_empty() {
+                None
+            } else {
+                self.rust_follow_published(&use_.file, &use_.target, &use_.source_name, previous)
+            };
+            let updated = match slots.get(&key) {
+                Some(RustExplicitSlot::Poison) => RustExplicitSlot::Poison,
+                None | Some(RustExplicitSlot::Unresolved) => match followed {
+                    None => RustExplicitSlot::Unresolved,
+                    Some((file, name, base_constraints)) => {
+                        RustExplicitSlot::Unique(RustRestrictedHop {
+                            terminal_file: file,
+                            terminal_name: name,
+                            constraints: merge_constraints(
+                                base_constraints,
+                                RustVisConstraint {
+                                    anchor_file: use_.file.clone(),
+                                    vis: use_.vis.clone(),
+                                },
+                            ),
+                        })
+                    }
+                },
+                Some(RustExplicitSlot::Unique(prior)) => match followed {
+                    None => RustExplicitSlot::Poison,
+                    Some((file, name, base_constraints)) => {
+                        let hop = RustRestrictedHop {
+                            terminal_file: file,
+                            terminal_name: name,
+                            constraints: merge_constraints(
+                                base_constraints,
+                                RustVisConstraint {
+                                    anchor_file: use_.file.clone(),
+                                    vis: use_.vis.clone(),
+                                },
+                            ),
+                        };
+                        if prior == &hop {
+                            RustExplicitSlot::Unique(hop)
+                        } else {
+                            RustExplicitSlot::Poison
+                        }
+                    }
+                },
+            };
+            slots.insert(key, updated);
+        }
+
+        let mut next = BTreeMap::new();
+        let mut claimed: BTreeSet<String> = BTreeSet::new();
+        for (key, slot) in slots {
+            claimed.insert(key.clone());
+            if let RustExplicitSlot::Unique(hop) = slot {
+                next.insert(key, hop);
+            }
+        }
+
+        let mut sources: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut vis_of: BTreeMap<String, (String, RustVis)> = BTreeMap::new();
+        for glob in globs {
+            for name in self.rust_published_names(&glob.file, &glob.target, previous) {
+                if self.rust_declared_file_level(&glob.file, &name) {
+                    continue;
+                }
+                let key = format!("{}::{name}", glob.file);
+                if Self::glob_name_collides(&self.rust_restricted_claims, &key) {
+                    collisions.insert(key);
+                    continue;
+                }
+                if claimed.contains(&key)
+                    || next.contains_key(&key)
+                    || explicit_root_locals.contains(&key)
+                {
+                    continue;
+                }
+                sources
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(glob.target.clone());
+                vis_of
+                    .entry(key)
+                    .or_insert_with(|| (glob.file.clone(), glob.vis.clone()));
+            }
+        }
+        for (key, targets) in sources {
+            let Some(target) = (targets.len() == 1)
+                .then(|| targets.iter().next())
+                .flatten()
+            else {
+                continue;
+            };
+            let Some((viewer, name)) = key.rsplit_once("::") else {
+                continue;
+            };
+            let Some((terminal_file, terminal_name, base_constraints)) =
+                self.rust_follow_published(viewer, target, name, previous)
+            else {
+                continue;
+            };
+            let Some((anchor_file, vis)) = vis_of.get(&key).cloned() else {
+                continue;
+            };
+            next.insert(
+                key,
+                RustRestrictedHop {
+                    terminal_file,
+                    terminal_name,
+                    constraints: merge_constraints(
+                        base_constraints,
+                        RustVisConstraint { anchor_file, vis },
+                    ),
+                },
+            );
+        }
+        next
+    }
+
+    fn rust_constraints_visible(
+        &self,
+        caller: &str,
+        caller_chain: &[String],
+        constraints: &[RustVisConstraint],
+        decl_label: &str,
+    ) -> RustVisResult {
+        for c in constraints {
+            if let RustVisResult::Hidden { reason } = self.rust_module_graph.check_vis(
+                caller,
+                caller_chain,
+                &c.anchor_file,
+                &[],
+                &c.vis,
+                decl_label,
+            ) {
+                return RustVisResult::Hidden { reason };
+            }
+        }
+        RustVisResult::Visible
+    }
+
+    fn rust_follow_published(
+        &self,
+        viewer: &str,
+        file: &str,
+        name: &str,
+        hops: &BTreeMap<String, RustRestrictedHop>,
+    ) -> Option<(String, String, Vec<RustVisConstraint>)> {
+        if let Some(vis) = self.rust_root_item_vis(file, name) {
+            if matches!(vis, RustVis::Private | RustVis::SelfOnly) {
+                return None;
+            }
+            if !matches!(
+                self.rust_module_graph
+                    .check_vis(viewer, &[], file, &[], &vis, name),
+                RustVisResult::Visible
+            ) {
+                return None;
+            }
+            let constraints = if vis == RustVis::Public {
+                Vec::new()
+            } else {
+                vec![RustVisConstraint {
+                    anchor_file: file.to_string(),
+                    vis,
+                }]
+            };
+            return Some((file.to_string(), name.to_string(), constraints));
+        }
+        if let Some(terminal) = self.reexport_chains.get(&format!("{file}::{name}")) {
+            return terminal
+                .rsplit_once("::")
+                .filter(|(terminal_file, terminal_name)| {
+                    self.rust_declared_file_level(terminal_file, terminal_name)
+                })
+                .map(|(terminal_file, terminal_name)| {
+                    (
+                        terminal_file.to_string(),
+                        terminal_name.to_string(),
+                        Vec::new(),
+                    )
+                });
+        }
+        let hop = hops.get(&format!("{file}::{name}"))?;
+        matches!(
+            self.rust_constraints_visible(viewer, &[], &hop.constraints, name),
+            RustVisResult::Visible
+        )
+        .then(|| {
+            (
+                hop.terminal_file.clone(),
+                hop.terminal_name.clone(),
+                hop.constraints.clone(),
+            )
+        })
+    }
+
+    fn rust_published_names(
+        &self,
+        viewer: &str,
+        target: &str,
+        hops: &BTreeMap<String, RustRestrictedHop>,
+    ) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        if let Some(symbols) = self.file_symbols.get(target) {
+            for name in symbols {
+                if let Some(vis) = self.rust_root_item_vis(target, name) {
+                    if !matches!(vis, RustVis::Private | RustVis::SelfOnly)
+                        && matches!(
+                            self.rust_module_graph
+                                .check_vis(viewer, &[], target, &[], &vis, name),
+                            RustVisResult::Visible
+                        )
+                    {
+                        names.insert(name.clone());
+                    }
+                }
+            }
+        }
+        let prefix = format!("{target}::");
+        for (name, terminal) in Self::prefixed(&self.reexport_chains, &prefix) {
+            if name.is_empty() || name.contains("::") || name == "*" {
+                continue;
+            }
+            let importable =
+                terminal
+                    .rsplit_once("::")
+                    .is_some_and(|(terminal_file, terminal_name)| {
+                        self.rust_declared_file_level(terminal_file, terminal_name)
+                    });
+            if importable {
+                names.insert(name.to_string());
+            }
+        }
+        for (name, hop) in Self::prefixed(hops, &prefix) {
+            if name.is_empty() || name.contains("::") {
+                continue;
+            }
+            if matches!(
+                self.rust_constraints_visible(viewer, &[], &hop.constraints, name),
+                RustVisResult::Visible
+            ) {
+                names.insert(name.to_string());
+            }
+        }
+        names
+    }
+
+    fn prefixed<'a, V>(
+        map: &'a BTreeMap<String, V>,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a V)> + 'a {
+        map.range::<str, _>((
+            std::ops::Bound::Included(prefix),
+            std::ops::Bound::Unbounded,
+        ))
+        .take_while(move |(key, _)| key.starts_with(prefix))
+        .map(move |(key, value)| (&key[prefix.len()..], value))
+    }
+
+    pub(super) fn rust_caller_inline_chain(&self, caller: &str, site: Site) -> Vec<String> {
+        self.rust_site_scope
+            .get(caller)
+            .map(|scope| scope.inline_chain_at(site.pos))
+            .unwrap_or_default()
+    }
+
+    /// `(terminal_file, terminal_name)` of a restricted hop `caller` at `site`
+    /// can access through `reexport_file::name`.
+    pub(super) fn rust_restricted_terminal_at(
+        &self,
+        caller: &str,
+        site: Site,
+        reexport_file: &str,
+        name: &str,
+    ) -> Option<(String, String)> {
+        let hop = self
+            .rust_restricted_reexports
+            .get(&format!("{reexport_file}::{name}"))?;
+        let caller_chain = self.rust_caller_inline_chain(caller, site);
+        matches!(
+            self.rust_constraints_visible(
+                caller,
+                &caller_chain,
+                &hop.constraints,
+                &format!("{reexport_file}::{name}"),
+            ),
+            RustVisResult::Visible
+        )
+        .then(|| (hop.terminal_file.clone(), hop.terminal_name.clone()))
+    }
+
+    /// When a restricted hop exists at `reexport_file::name` but is hidden from
+    /// `(caller, site)`, return the diagnostic reason.
+    pub(super) fn rust_restricted_hidden_reason(
+        &self,
+        caller: &str,
+        site: Site,
+        reexport_file: &str,
+        name: &str,
+    ) -> Option<String> {
+        let hop = self
+            .rust_restricted_reexports
+            .get(&format!("{reexport_file}::{name}"))?;
+        let caller_chain = self.rust_caller_inline_chain(caller, site);
+        match self.rust_constraints_visible(
+            caller,
+            &caller_chain,
+            &hop.constraints,
+            &format!("{reexport_file}::{name}"),
+        ) {
+            RustVisResult::Visible => None,
+            RustVisResult::Hidden { reason } => Some(reason),
+        }
+    }
+
+    /// Whether a restricted glob target `entry` in `glob_file` is visible from
+    /// `caller` at `site`.
+    pub(super) fn rust_restricted_glob_visible_to(
+        &self,
+        caller: &str,
+        site: Site,
+        entry: &RustRestrictedGlobTarget,
+    ) -> bool {
+        let caller_chain = self.rust_caller_inline_chain(caller, site);
+        matches!(
+            self.rust_module_graph.check_vis(
+                caller,
+                &caller_chain,
+                &entry.anchor_file,
+                &[],
+                &entry.vis,
+                &entry.target,
+            ),
+            RustVisResult::Visible
+        )
     }
 }

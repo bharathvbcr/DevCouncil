@@ -200,8 +200,11 @@ impl Resolver {
     /// (`export { buildTab } from './tabs'`, `export * from './filters'`); the
     /// member path asked the barrel's own declarations and found none, so every
     /// call through a namespace over a barrel was lost.
-    pub(super) fn lookup_module_member(
+    pub(super) fn lookup_module_member_from(
         &self,
+        family: super::LangFamily,
+        caller_file: &str,
+        caller_site: super::rust_site_scope::Site,
         module_file: &str,
         name: &str,
     ) -> Option<(String, String)> {
@@ -213,13 +216,22 @@ impl Resolver {
                 return self.lookup_in_package(module_file, local);
             }
         }
-        self.lookup_in_package(module_file, name).or_else(|| {
-            let terminal = self
-                .reexport_chains
-                .get(&format!("{module_file}::{name}"))?;
-            let (file, declared) = terminal.rsplit_once("::")?;
-            self.lookup_in_package(file, declared)
-        })
+        self.lookup_in_package(module_file, name)
+            .or_else(|| {
+                let terminal = self
+                    .reexport_chains
+                    .get(&format!("{module_file}::{name}"))?;
+                let (file, declared) = terminal.rsplit_once("::")?;
+                self.lookup_in_package(file, declared)
+            })
+            .or_else(|| {
+                if family != super::LangFamily::Rust {
+                    return None;
+                }
+                let (file, declared) =
+                    self.rust_restricted_terminal_at(caller_file, caller_site, module_file, name)?;
+                self.lookup_in_package(&file, &declared)
+            })
     }
 
     pub(super) fn lookup_in_package(&self, file: &str, name: &str) -> Option<(String, String)> {

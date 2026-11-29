@@ -808,7 +808,6 @@ fn k26_a_named_other_crate_pub_crate_fn_is_not_bound() {
 /// rustc: yes. `pub(crate) use` re-exports a `pub(crate)` fn inside the crate; a
 /// sibling module calls it by the facade path.
 #[test]
-#[ignore = "attack: pre-existing, red on 782b9f16 too: crate::f() through a pub(crate) use facade is not resolved"]
 fn k27_a_pub_crate_use_facade_binds_the_pub_crate_fn_inside_its_crate() {
     let resolution = resolve(&[
         (

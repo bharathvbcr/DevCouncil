@@ -382,10 +382,23 @@ pub struct Resolver {
     /// `<file>::<exported name>` -> the file that declares it, for
     /// `export { x } from './m'`. See `compute_reexport_chains`.
     reexport_chains: BTreeMap<String, String>,
-    /// Set when the glob expansion behind `reexport_chains` stopped at
-    /// `REEXPORT_GLOB_MAX_HOPS`, so the chains are a partial map. See
-    /// [`Self::reexport_glob_cutoff`].
+    /// Set when the glob expansion behind `reexport_chains` or restricted
+    /// Rust glob expansion stopped at `REEXPORT_GLOB_MAX_HOPS`, so the chains
+    /// are a partial map. See [`Self::reexport_glob_cutoff`].
     reexport_glob_cutoff: Option<ReexportGlobCutoff>,
+    /// Rust: `<file>::<local>` -> restricted re-export hop (`pub(crate)`,
+    /// `pub(super)`, `pub(in path)`), plus demoted `pub use` hops over
+    /// crate-/module-restricted declarations.
+    rust_restricted_reexports: BTreeMap<String, rust_site_scope::RustRestrictedHop>,
+    /// Rust: `<file>` -> module files glob-imported with restricted visibility.
+    rust_restricted_module_globs: BTreeMap<String, Vec<rust_site_scope::RustRestrictedGlobTarget>>,
+    /// Rust: `<file>::<local>` keys where a restricted explicit `use` and a
+    /// glob in the same file collide (or two globs publish different targets).
+    rust_glob_collisions: BTreeSet<String>,
+    /// Rust: `<file>::<local>` claimed by any restricted explicit `use`.
+    rust_restricted_claims: BTreeSet<String>,
+    /// Rust: demoted public-glob hops over restricted declarations.
+    rust_demoted_chains: BTreeMap<String, rust_site_scope::RustRestrictedHop>,
     /// Rust: `<file>` -> the module files its `pub use m::*;` globs name. A
     /// module path segment that is no child of a file may be a module one of
     /// these publishes (see `rust_module_through_globs`).
@@ -823,6 +836,11 @@ impl Resolver {
             unexported_symbols: BTreeSet::new(),
             reexport_chains: BTreeMap::new(),
             reexport_glob_cutoff: None,
+            rust_restricted_reexports: BTreeMap::new(),
+            rust_restricted_module_globs: BTreeMap::new(),
+            rust_glob_collisions: BTreeSet::new(),
+            rust_restricted_claims: BTreeSet::new(),
+            rust_demoted_chains: BTreeMap::new(),
             rust_module_globs: BTreeMap::new(),
             rust_opaque_publishers: BTreeSet::new(),
             rust_crate_macros: BTreeMap::new(),
