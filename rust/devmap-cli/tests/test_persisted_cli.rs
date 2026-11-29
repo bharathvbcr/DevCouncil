@@ -21,9 +21,12 @@ fn temp_root() -> std::path::PathBuf {
 }
 
 fn staleness_query(root: &std::path::Path, args: &[&str]) -> serde_json::Value {
+    // Debug binary walks can exceed the 30ms default under concurrent load;
+    // `cli_lazy_freshness_walk` covers the default 30ms budget and overrun.
     let output = Command::new(env!("CARGO_BIN_EXE_devmap"))
         .current_dir(root)
         .env("DEVMAP_AUTOSPAWN", "0")
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "2000")
         .args(["--json", "--progress", "never", "--db"])
         .arg(root.join("index.sqlite"))
         .args(args)
