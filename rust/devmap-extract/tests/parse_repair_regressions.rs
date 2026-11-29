@@ -245,3 +245,117 @@ export default {
         );
     }
 }
+
+/// Go 1.26 lets `new` take an expression (`new(25)`, `new(f(x))`), which
+/// `tree-sitter-go` 0.23 rejects: its `new`/`make` argument list must open
+/// with a type. On scholarlm the error recovery swallowed the next top-level
+/// function, so `readBody` was never declared and every call to it was
+/// recorded as `no_namesake`. The repair renames `new` same-width at an error
+/// site only; extractors read the original bytes, so the call stays `new`.
+#[test]
+fn go_new_with_an_expression_operand_parses_clean_and_keeps_the_next_declaration() {
+    let source = "\
+package api
+
+type request struct {
+\tExpand *bool
+\tLimit  *int
+}
+
+func parseBool(v string, def bool) bool { return def }
+
+func resolve(q string) request {
+\treq := request{
+\t\tExpand: new(parseBool(q, true)),
+\t\tLimit:  new(25),
+\t}
+\tif req.Expand == nil {
+\t\treq.Expand = new(parseBool(q, false))
+\t}
+\tswitch q {
+\tcase \"\":
+\t\treturn req
+\tdefault:
+\t\treturn request{}
+\t}
+}
+
+func readBody(q string) (request, error) {
+\treturn resolve(q), nil
+}
+";
+    let ext = extract_file("internal/api/search.go", source);
+    assert!(
+        matches!(ext.parse_outcome, ParseOutcome::Clean),
+        "outcome: {:?}",
+        ext.parse_outcome
+    );
+    assert!(
+        ext.symbols
+            .iter()
+            .any(|s| s.qualified_name == "internal/api/search.go::readBody"),
+        "the declaration after the new(expr) sites must survive: {:?}",
+        ext.symbols
+            .iter()
+            .map(|s| &s.qualified_name)
+            .collect::<Vec<_>>()
+    );
+    let calls_from = |caller: &str, callee: &str| {
+        ext.calls
+            .iter()
+            .filter(|c| {
+                c.callee_name == callee
+                    && c.caller_symbol.as_deref()
+                        == Some(&format!("internal/api/search.go::{caller}"))
+            })
+            .count()
+    };
+    assert_eq!(calls_from("resolve", "parseBool"), 2, "{:?}", ext.calls);
+    // The extractor reads the file's own bytes: the repaired name never leaks.
+    assert_eq!(calls_from("resolve", "new"), 3, "{:?}", ext.calls);
+    assert!(
+        ext.calls.iter().all(|c| !c.callee_name.contains("neW")),
+        "{:?}",
+        ext.calls
+    );
+    assert_eq!(calls_from("readBody", "resolve"), 1, "{:?}", ext.calls);
+}
+
+/// The repair is error-localised: `new(T)` with a type operand, a `new(` in a
+/// string or comment, and a real syntax error elsewhere are left alone, so the
+/// file stays `Partial` on its real error and its type operands still read as
+/// types.
+#[test]
+fn go_new_repair_leaves_type_operands_strings_and_real_errors_alone() {
+    let source = "\
+package policy
+
+type Limits struct{ Max *int; Tags *map[string]int }
+
+// new(5) in a comment is not code
+var note = \"new(5)\"
+
+func defaults() Limits {
+\treturn Limits{Max: new(8), Tags: new(map[string]int)}
+}
+
+func broken( { return [1, )] }
+";
+    let ext = extract_file("internal/policy/search_priority.go", source);
+    let ParseOutcome::Partial { error_ranges, .. } = &ext.parse_outcome else {
+        panic!(
+            "a real syntax error must stay Partial: {:?}",
+            ext.parse_outcome
+        );
+    };
+    let broken_at = source.find("func broken").expect("fixture holds broken");
+    assert!(
+        error_ranges.iter().all(|r| r.end_byte > broken_at),
+        "only the real error may remain, not the new(8) site: {error_ranges:?}"
+    );
+    assert!(
+        ext.symbols.iter().any(|s| s.name == "defaults"),
+        "{:?}",
+        ext.symbols
+    );
+}
