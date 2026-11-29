@@ -261,15 +261,17 @@ impl Resolver {
     /// `example.com/pkg/sub` about `example.com`. All three separators, because
     /// the caller does not know which language wrote the string.
     pub(super) fn path_root(path: &str) -> &str {
-        path.split("::")
+        let trimmed = path.strip_prefix("::").unwrap_or(path);
+        trimmed
+            .split("::")
             .next()
-            .unwrap_or(path)
+            .unwrap_or(trimmed)
             .split('.')
             .next()
-            .unwrap_or(path)
+            .unwrap_or(trimmed)
             .split('/')
             .next()
-            .unwrap_or(path)
+            .unwrap_or(trimmed)
     }
 
     /// Whether any indexed file this family may resolve into declares `name`.
@@ -861,8 +863,10 @@ impl Resolver {
     /// a path — `std::fs::write("out.txt", body)` as the receiver of `unwrap()`
     /// — from being read as one.
     pub(super) fn receiver_is_module_path(receiver: &str) -> bool {
+        let rest = receiver.strip_prefix("::").unwrap_or(receiver);
         receiver.contains("::")
-            && receiver.split("::").all(|segment| {
+            && !rest.is_empty()
+            && rest.split("::").all(|segment| {
                 !segment.is_empty()
                     && segment
                         .chars()

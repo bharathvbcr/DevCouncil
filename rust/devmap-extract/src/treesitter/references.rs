@@ -580,6 +580,24 @@ pub(super) fn is_defining_name(node: Node) -> bool {
     if is_argument_label(node) || name_field_holds_a_use(node) {
         return false;
     }
+    // C++ `using ext::trimx;` and `namespace a = b::c;` inside a function block
+    // are not local variable declarations; treating their `qualified_identifier`
+    // `name` child as a local binding causes `scope_locals` / `local_bindings`
+    // to shadow the `using` as `LocalBinding`.
+    {
+        let mut anc = bounded_parent(node);
+        while let Some(parent) = anc {
+            match parent.kind() {
+                "using_declaration" | "namespace_alias_definition" => return false,
+                "compound_statement"
+                | "function_definition"
+                | "declaration_list"
+                | "field_declaration_list"
+                | "translation_unit" => break,
+                _ => anc = bounded_parent(parent),
+            }
+        }
+    }
     // A grammar's `name` field is not necessarily a declaration. Java/Lua
     // invocation nodes use it for the callee; recording that use as a local
     // binding suppresses the very call it names (RA1).

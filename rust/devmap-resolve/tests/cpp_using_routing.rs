@@ -1,0 +1,550 @@
+//! Track B2 (`ft-b9d21ab4`): C++ `using` declarations/directives, namespace
+//! aliases, enclosing-namespace lookup, qualified-call preservation, and
+//! pre-M2 fail-closed behavior.
+
+use devmap_extract::extract_file;
+use devmap_extract::model::{EdgeKind, Extraction};
+use devmap_resolve::model::{Resolution, ResolutionResult, UnresolvedClass, UnresolvedReference};
+use devmap_resolve::Resolver;
+
+fn resolve_extractions(extractions: &[Extraction]) -> ResolutionResult {
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(extractions);
+    resolver.resolve_all(extractions).unwrap()
+}
+
+fn resolve(all: &[(&str, &str)]) -> ResolutionResult {
+    let extractions: Vec<Extraction> = all
+        .iter()
+        .map(|(path, source)| extract_file(path, source))
+        .collect();
+    resolve_extractions(&extractions)
+}
+
+fn calls_from(result: &ResolutionResult, file: &str) -> Vec<(String, String, String)> {
+    result
+        .edges
+        .iter()
+        .filter(|e| e.edge_kind == EdgeKind::Calls && e.source_file == file)
+        .map(|e| {
+            (
+                e.source_symbol.clone(),
+                e.target_symbol.clone(),
+                e.resolution
+                    .as_ref()
+                    .map(|r| r.kind().label().to_string())
+                    .unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+fn unresolved_from<'a>(
+    result: &'a ResolutionResult,
+    file: &str,
+    callee: &str,
+) -> Vec<&'a UnresolvedReference> {
+    result
+        .unresolved
+        .iter()
+        .filter(|u| u.source_file == file && u.callee_name == callee)
+        .collect()
+}
+
+/// Original `ks2/cpp4` repro (C1 / C1b): `using ext::trimx;` MUST block
+/// `UniqueGlobal 0.9` binding to an in-repo namesake `strs.hpp::mylib.trimx`,
+/// and MUST record an `External` ledger row with an explicit reason naming
+/// `ext`.
+#[test]
+fn external_using_declaration_blocks_unique_global_ks2_cpp4_repro() {
+    let strs = "namespace mylib { int trimx(int v) { return v + 1; } }\n";
+    let app = concat!(
+        "#include \"extlib.hpp\"\n",
+        "#include \"strs.hpp\"\n",
+        "using ext::trimx;\n",
+        "int app(int v) { return trimx(v); }\n",
+    );
+    let result = resolve(&[("repo/strs.hpp", strs), ("repo/app.cpp", app)]);
+    let calls = calls_from(&result, "repo/app.cpp");
+    assert!(
+        calls.is_empty(),
+        "external `using ext::trimx;` must never bind in-repo strs.hpp::mylib.trimx: {calls:?}"
+    );
+    let rows = unresolved_from(&result, "repo/app.cpp", "trimx");
+    assert_eq!(rows.len(), 1, "expected 1 ledger row for trimx: {rows:?}");
+    assert_eq!(
+        rows[0].class,
+        UnresolvedClass::External {
+            module: "ext::trimx".to_string()
+        }
+    );
+    match &rows[0].resolution {
+        Resolution::Unresolved { reason } => {
+            assert!(
+                reason.contains("using-declaration") && reason.contains("ext"),
+                "ledger reason must name external using-declaration and ext: {reason:?}"
+            );
+        }
+        other => panic!("expected Unresolved with reason, got {other:?}"),
+    }
+}
+
+/// C2 / b4: in-repo `using mylib::trimx;` binds `mylib.trimx` deterministically
+/// (`ImportScoped`) even when an unrelated global or other-namespace namesake
+/// exists.
+#[test]
+fn in_repo_using_declaration_binds_matching_namespace_over_other_namesakes() {
+    let strs = "namespace mylib { int trimx(int v) { return v + 1; } }\n";
+    let other = "namespace other { int trimx(int v) { return v + 2; } }\n";
+    let app = concat!(
+        "#include \"strs.hpp\"\n",
+        "#include \"other.hpp\"\n",
+        "using mylib::trimx;\n",
+        "int app(int v) { return trimx(v); }\n",
+    );
+    let result = resolve(&[
+        ("repo/strs.hpp", strs),
+        ("repo/other.hpp", other),
+        ("repo/app.cpp", app),
+    ]);
+    let calls = calls_from(&result, "repo/app.cpp");
+    assert_eq!(
+        calls,
+        vec![(
+            "repo/app.cpp::app".to_string(),
+            "repo/strs.hpp::mylib.trimx".to_string(),
+            "ImportScoped".to_string(),
+        )],
+        "in-repo `using mylib::trimx;` must bind mylib.trimx via ImportScoped: {calls:?}"
+    );
+}
+
+/// C7: block-scoped `using ext::trimx;` shadows inside `app1` only and MUST NOT
+/// leak to sibling function `app2`, which still resolves global `gfun.hpp::trimx`.
+#[test]
+fn block_scoped_using_shadows_only_inside_its_block() {
+    let gfun = "int trimx(int v) { return v + 3; }\n";
+    let app = concat!(
+        "#include \"extlib.hpp\"\n",
+        "#include \"gfun.hpp\"\n",
+        "int app1(int v) { using ext::trimx; return trimx(v); }\n",
+        "int app2(int v) { return trimx(v); }\n",
+    );
+    let result = resolve(&[("repo/gfun.hpp", gfun), ("repo/app.cpp", app)]);
+    let calls = calls_from(&result, "repo/app.cpp");
+    assert!(
+        !calls.iter().any(|(src, _, _)| src == "repo/app.cpp::app1"),
+        "app1 has block-scoped `using ext::trimx;` and must not bind gfun::trimx: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|(src, tgt, _)| src == "repo/app.cpp::app2" && tgt == "repo/gfun.hpp::trimx"),
+        "app2 must still bind global gfun.hpp::trimx: {calls:?}"
+    );
+    let rows = unresolved_from(&result, "repo/app.cpp", "trimx");
+    assert_eq!(
+        rows.len(),
+        1,
+        "app1's blocked call keeps its ledger row: {rows:?}"
+    );
+    assert_eq!(rows[0].source_symbol, "repo/app.cpp::app1");
+    assert_eq!(
+        rows[0].class,
+        UnresolvedClass::External {
+            module: "ext::trimx".to_string()
+        }
+    );
+}
+
+/// C8: class member `C::trimx` hides outer file-scope `using ext::trimx;`.
+#[test]
+fn class_member_hides_outer_using_declaration() {
+    let app = concat!(
+        "#include \"extlib.hpp\"\n",
+        "using ext::trimx;\n",
+        "struct C {\n",
+        "  int trimx(int a, int b) { return a + b; }\n",
+        "  int app(int v) { return trimx(v, 1); }\n",
+        "};\n",
+    );
+    let result = resolve(&[("repo/c8.cpp", app)]);
+    let calls = calls_from(&result, "repo/c8.cpp");
+    assert!(
+        calls
+            .iter()
+            .any(|(s, t, _)| s == "repo/c8.cpp::C.app" && t == "repo/c8.cpp::C.trimx"),
+        "class member C.trimx must hide outer `using ext::trimx;`: {calls:?}"
+    );
+}
+
+/// C3 / C3b: `using namespace ext;` MUST block `UniqueGlobal 0.9` binding to
+/// `strs.hpp::mylib.trimx` and record an explicit unmodelled/external reason.
+#[test]
+fn external_using_directive_blocks_unique_global_with_explicit_reason() {
+    let strs = "namespace mylib { int trimx(int v) { return v + 1; } }\n";
+    let app = concat!(
+        "#include \"extlib.hpp\"\n",
+        "#include \"strs.hpp\"\n",
+        "using namespace ext;\n",
+        "int app(int v) { return trimx(v); }\n",
+    );
+    let result = resolve(&[("repo/strs.hpp", strs), ("repo/app.cpp", app)]);
+    let calls = calls_from(&result, "repo/app.cpp");
+    assert!(
+        calls.is_empty(),
+        "`using namespace ext;` must block UniqueGlobal to mylib.trimx: {calls:?}"
+    );
+    let rows = unresolved_from(&result, "repo/app.cpp", "trimx");
+    assert_eq!(rows.len(), 1, "expected 1 ledger row for trimx: {rows:?}");
+    assert_eq!(
+        rows[0].class,
+        UnresolvedClass::External {
+            module: "ext".to_string()
+        }
+    );
+    match &rows[0].resolution {
+        Resolution::Unresolved { reason } => {
+            assert!(
+                reason.contains("using-directive")
+                    && reason.contains("ext")
+                    && reason.contains("unmodelled"),
+                "reason must explain unmodelled external using-directive: {reason:?}"
+            );
+        }
+        other => panic!("expected Unresolved with reason, got {other:?}"),
+    }
+}
+
+/// C4 & C6: `using namespace ext;` competing with an in-repo global (`gfun.hpp`)
+/// or an in-repo `using namespace mylib;` abstains as ambiguous with explicit
+/// ledger reason.
+#[test]
+fn external_using_directive_competing_with_in_repo_abstains_ambiguous() {
+    let gfun = "int trimx(int v) { return v + 1; }\n";
+    let app_c6 = concat!(
+        "#include \"extlib.hpp\"\n",
+        "#include \"gfun.hpp\"\n",
+        "using namespace ext;\n",
+        "int app(int v) { return trimx(v); }\n",
+    );
+    let res_c6 = resolve(&[("repo/gfun.hpp", gfun), ("repo/c6.cpp", app_c6)]);
+    assert!(
+        calls_from(&res_c6, "repo/c6.cpp").is_empty(),
+        "C6: external using-directive vs cross-file global must abstain"
+    );
+    let rows_c6 = unresolved_from(&res_c6, "repo/c6.cpp", "trimx");
+    assert_eq!(rows_c6.len(), 1);
+    assert_eq!(rows_c6[0].class, UnresolvedClass::Unresolved);
+    match &rows_c6[0].resolution {
+        Resolution::Unresolved { reason } => {
+            assert!(
+                reason.contains("ambiguous") && reason.contains("ext"),
+                "C6 reason must report ambiguity with ext: {reason:?}"
+            );
+        }
+        other => panic!("expected Unresolved, got {other:?}"),
+    }
+}
+
+/// In-repo `using namespace in_repo_ns;` resolves a unique member cleanly and
+/// abstains when two in-repo namespaces both supply the name.
+#[test]
+fn in_repo_using_directive_resolves_unique_and_abstains_on_ambiguity() {
+    let ns_a = "namespace ns_a { int compute(int v) { return v + 1; } }\n";
+    let ns_b = "namespace ns_b { int compute(int v) { return v + 2; } }\n";
+    let unique_app = concat!(
+        "#include \"a.hpp\"\n",
+        "#include \"b.hpp\"\n",
+        "using namespace ns_a;\n",
+        "int app(int v) { return compute(v); }\n",
+    );
+    let res_unique = resolve(&[
+        ("repo/a.hpp", ns_a),
+        ("repo/b.hpp", ns_b),
+        ("repo/unique.cpp", unique_app),
+    ]);
+    assert_eq!(
+        calls_from(&res_unique, "repo/unique.cpp"),
+        vec![(
+            "repo/unique.cpp::app".to_string(),
+            "repo/a.hpp::ns_a.compute".to_string(),
+            "ImportScoped".to_string(),
+        )]
+    );
+
+    let ambig_app = concat!(
+        "#include \"a.hpp\"\n",
+        "#include \"b.hpp\"\n",
+        "using namespace ns_a;\n",
+        "using namespace ns_b;\n",
+        "int app(int v) { return compute(v); }\n",
+    );
+    let res_ambig = resolve(&[
+        ("repo/a.hpp", ns_a),
+        ("repo/b.hpp", ns_b),
+        ("repo/ambig.cpp", ambig_app),
+    ]);
+    assert!(
+        calls_from(&res_ambig, "repo/ambig.cpp").is_empty(),
+        "two competing in-repo `using namespace` directives must abstain"
+    );
+    let rows = unresolved_from(&res_ambig, "repo/ambig.cpp", "compute");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].class, UnresolvedClass::Unresolved);
+    match &rows[0].resolution {
+        Resolution::Unresolved { reason } => {
+            assert!(
+                reason.contains("ambiguous"),
+                "ambiguous directive reason expected: {reason:?}"
+            );
+        }
+        other => panic!("expected Unresolved, got {other:?}"),
+    }
+}
+
+/// `namespace alias = a::b;` expands `alias::f()` to `a::b::f()`, and an alias
+/// pointing to an external namespace (`namespace ext_a = ext::sub;`) abstains
+/// with an explicit `External` ledger row rather than binding an in-repo namesake.
+#[test]
+fn namespace_alias_expands_in_repo_and_abstains_external() {
+    let lib = "namespace a { namespace b { int f(int x) { return x * 2; } } }\n";
+    let app = concat!(
+        "#include \"lib.hpp\"\n",
+        "namespace alias = a::b;\n",
+        "namespace ext_a = ext::sub;\n",
+        "int run_in_repo(int x) { return alias::f(x); }\n",
+        "int run_ext(int x) { return ext_a::f(x); }\n",
+    );
+    let result = resolve(&[("repo/lib.hpp", lib), ("repo/app.cpp", app)]);
+    let calls = calls_from(&result, "repo/app.cpp");
+    assert_eq!(
+        calls,
+        vec![(
+            "repo/app.cpp::run_in_repo".to_string(),
+            "repo/lib.hpp::a.b.f".to_string(),
+            "ImportScoped".to_string(),
+        )],
+        "alias::f() must bind a.b.f, and ext_a::f() must abstain: {calls:?}"
+    );
+    let ext_rows = unresolved_from(&result, "repo/app.cpp", "f");
+    assert_eq!(ext_rows.len(), 1);
+    assert_eq!(ext_rows[0].source_symbol, "repo/app.cpp::run_ext");
+    assert_eq!(
+        ext_rows[0].class,
+        UnresolvedClass::External {
+            module: "ext::sub::f".to_string()
+        }
+    );
+    match &ext_rows[0].resolution {
+        Resolution::Unresolved { reason } => {
+            assert!(
+                reason.contains("namespace alias") && reason.contains("ext::sub"),
+                "external alias reason must name alias and target: {reason:?}"
+            );
+        }
+        other => panic!("expected Unresolved, got {other:?}"),
+    }
+}
+
+/// Enclosing namespace preference (C5): `namespace a { int f(); int g() { return f(); } }`
+/// beside `namespace b { int f(); }` and global `int f();` binds `a.f`.
+#[test]
+fn enclosing_namespace_prefers_own_namespace_over_other_namespaces_and_global() {
+    let src = concat!(
+        "int f(int v) { return v; }\n",
+        "namespace b { int f(int v) { return v + 2; } }\n",
+        "namespace a {\n",
+        "  int f(double v) { return 1; }\n",
+        "  int g() { return f(1); }\n",
+        "}\n",
+    );
+    let result = resolve(&[("repo/c5.cpp", src)]);
+    let calls = calls_from(&result, "repo/c5.cpp");
+    assert_eq!(
+        calls,
+        vec![(
+            "repo/c5.cpp::a.g".to_string(),
+            "repo/c5.cpp::a.f".to_string(),
+            "SameFile".to_string(),
+        )],
+        "enclosing namespace a must bind a.f over global f and b.f: {calls:?}"
+    );
+}
+
+/// Qualified calls `ext::f()` / `a::f()` / `a::b::f()` / `::f()` keep their
+/// full qualifiers (never stripped to bare `f()`).
+#[test]
+fn qualified_calls_keep_qualifier_and_route_accurately() {
+    let lib = concat!(
+        "int f() { return 0; }\n",
+        "namespace a { int f() { return 1; } }\n",
+        "namespace a::b { int f() { return 2; } }\n",
+    );
+    let app = concat!(
+        "#include \"lib.hpp\"\n",
+        "int call_a() { return a::f(); }\n",
+        "int call_ab() { return a::b::f(); }\n",
+        "int call_global() { return ::f(); }\n",
+        "int call_ext() { return ext::sub::f(); }\n",
+    );
+    let result = resolve(&[("repo/lib.hpp", lib), ("repo/app.cpp", app)]);
+    let calls = calls_from(&result, "repo/app.cpp");
+    assert!(
+        calls
+            .iter()
+            .any(|(s, t, _)| s == "repo/app.cpp::call_a" && t == "repo/lib.hpp::a.f"),
+        "a::f() must bind a.f: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|(s, t, _)| s == "repo/app.cpp::call_ab" && t == "repo/lib.hpp::a.b.f"),
+        "a::b::f() must bind a.b.f: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|(s, t, _)| s == "repo/app.cpp::call_global" && t == "repo/lib.hpp::f"),
+        "::f() must bind global f: {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|(s, _, _)| s == "repo/app.cpp::call_ext"),
+        "ext::sub::f() must never bind an in-repo f: {calls:?}"
+    );
+    let ext_rows = unresolved_from(&result, "repo/app.cpp", "f");
+    assert_eq!(ext_rows.len(), 1);
+    assert_eq!(ext_rows[0].source_symbol, "repo/app.cpp::call_ext");
+    assert_eq!(ext_rows[0].receiver.as_deref(), Some("ext::sub"));
+}
+
+/// Pre-M2 payload (`cpp_using_extracted == false`) MUST fail closed cleanly
+/// with an explicit ledger reason rather than fabricating `UniqueGlobal 0.9`
+/// over a missing M2 table.
+#[test]
+fn pre_m2_payload_without_cpp_using_extracted_fails_closed() {
+    let strs = extract_file(
+        "repo/strs.hpp",
+        "namespace mylib { int trimx(int v) { return v + 1; } }\n",
+    );
+    // Simulate a pre-M2 serialized payload where `cpp_usings` and
+    // `cpp_using_extracted` were absent (deserialized to defaults).
+    let mut app = extract_file("repo/app.cpp", "int app(int v) { return trimx(v); }\n");
+    app.cpp_usings.clear();
+    app.cpp_namespace_scopes.clear();
+    app.cpp_using_extracted = false;
+
+    let result = resolve_extractions(&[strs, app]);
+    let calls = calls_from(&result, "repo/app.cpp");
+    assert!(
+        calls.is_empty(),
+        "pre-M2 C++ payload must fail closed instead of fabricating UniqueGlobal: {calls:?}"
+    );
+    let rows = unresolved_from(&result, "repo/app.cpp", "trimx");
+    assert_eq!(rows.len(), 1, "expected 1 pre-M2 ledger row: {rows:?}");
+    match &rows[0].resolution {
+        Resolution::Unresolved { reason } => {
+            assert!(
+                reason.contains("pre-M2") && reason.contains("unmodelled"),
+                "pre-M2 ledger reason must name pre-M2 unmodelled: {reason:?}"
+            );
+        }
+        other => panic!("expected Unresolved with pre-M2 reason, got {other:?}"),
+    }
+}
+
+/// C9 (ADL) & C11 (transitive global include): C++ files with NO `using`
+/// directives/declarations and `cpp_using_extracted == true` MUST NOT regress
+/// legitimate `UniqueGlobal` edges.
+#[test]
+fn no_using_cpp_file_preserves_adl_and_global_include_edges() {
+    let strs = concat!(
+        "namespace mylib {\n",
+        "  struct T {};\n",
+        "  int adl(T t) { return 1; }\n",
+        "}\n",
+    );
+    let gfun = "int gtrim(int v) { return v + 1; }\n";
+    let app = concat!(
+        "#include \"strs.hpp\"\n",
+        "#include \"gfun.hpp\"\n",
+        "int app(mylib::T t, int v) { return adl(t) + gtrim(v); }\n",
+    );
+    let result = resolve(&[
+        ("repo/strs.hpp", strs),
+        ("repo/gfun.hpp", gfun),
+        ("repo/app.cpp", app),
+    ]);
+    let calls = calls_from(&result, "repo/app.cpp");
+    assert!(
+        calls.iter().any(|(s, t, r)| s == "repo/app.cpp::app"
+            && t == "repo/strs.hpp::mylib.adl"
+            && r == "UniqueGlobal"),
+        "C9 ADL call must still resolve via UniqueGlobal: {calls:?}"
+    );
+    assert!(
+        calls.iter().any(|(s, t, r)| s == "repo/app.cpp::app"
+            && t == "repo/gfun.hpp::gtrim"
+            && r == "UniqueGlobal"),
+        "C11 global include call must still resolve via UniqueGlobal: {calls:?}"
+    );
+}
+
+/// Durable store JSON round-trip preserves `cpp_usings`,
+/// `cpp_namespace_scopes`, and `cpp_using_extracted`, producing identical
+/// routing verdicts before and after persistence.
+#[test]
+fn durable_store_json_round_trip_preserves_cpp_usings_and_routing() {
+    let raw_exts = [
+        extract_file(
+            "repo/strs.hpp",
+            "namespace mylib { int trimx(int v) { return v + 1; } }\n",
+        ),
+        extract_file(
+            "repo/app.cpp",
+            concat!(
+                "#include \"extlib.hpp\"\n",
+                "#include \"strs.hpp\"\n",
+                "using ext::trimx;\n",
+                "namespace alias = mylib;\n",
+                "int blocked(int v) { return trimx(v); }\n",
+                "int via_alias(int v) { return alias::trimx(v); }\n",
+            ),
+        ),
+    ];
+
+    let reloaded: Vec<Extraction> = raw_exts
+        .iter()
+        .map(|ext| {
+            let durable = ext.for_durable_store();
+            let json = serde_json::to_string(&durable).expect("serialize durable extraction");
+            serde_json::from_str::<Extraction>(&json).expect("deserialize durable extraction")
+        })
+        .collect();
+
+    assert!(reloaded[0].cpp_using_extracted);
+    assert_eq!(reloaded[0].cpp_namespace_scopes.len(), 1);
+    assert!(reloaded[1].cpp_using_extracted);
+    assert_eq!(reloaded[1].cpp_usings.len(), 2);
+
+    let result = resolve_extractions(&reloaded);
+    let calls = calls_from(&result, "repo/app.cpp");
+    assert_eq!(
+        calls,
+        vec![(
+            "repo/app.cpp::via_alias".to_string(),
+            "repo/strs.hpp::mylib.trimx".to_string(),
+            "ImportScoped".to_string(),
+        )],
+        "durable round-trip must preserve both ext block and alias bind: {calls:?}"
+    );
+    let rows = unresolved_from(&result, "repo/app.cpp", "trimx");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].source_symbol, "repo/app.cpp::blocked");
+    assert_eq!(
+        rows[0].class,
+        UnresolvedClass::External {
+            module: "ext::trimx".to_string()
+        }
+    );
+}

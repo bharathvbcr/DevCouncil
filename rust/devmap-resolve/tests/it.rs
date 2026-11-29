@@ -56,6 +56,8 @@ mod commonjs_member_exports;
 #[cfg(feature = "parse")]
 mod commonjs_require_bindings;
 #[cfg(feature = "parse")]
+mod cpp_using_routing;
+#[cfg(feature = "parse")]
 mod cstyle_family_split;
 #[cfg(feature = "parse")]
 mod cstyle_objc_and_cpp_namespaces;

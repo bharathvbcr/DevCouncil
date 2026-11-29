@@ -66,6 +66,9 @@ pub(super) fn unparsed_extraction(
         recovered_decl_ranges: Vec::new(),
         dynamic_dispatch: Vec::new(),
         tu_private_statics: Vec::new(),
+        cpp_usings: Vec::new(),
+        cpp_namespace_scopes: Vec::new(),
+        cpp_using_extracted: false,
     }
 }
 
@@ -319,6 +322,9 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
         recovered_decl_ranges: Vec::new(),
         dynamic_dispatch: Vec::new(),
         tu_private_statics: Vec::new(),
+        cpp_usings: Vec::new(),
+        cpp_namespace_scopes: Vec::new(),
+        cpp_using_extracted: false,
     }
 }
 

@@ -86,6 +86,7 @@ impl Resolver {
         self.rust_cfg_bodies.clear();
         self.rust_deref_targets.clear();
         self.rust_blanket_methods.clear();
+        self.cpp_index.clear();
         self.rust_crate_of_file = extractions
             .iter()
             .filter(|ext| LangFamily::from_lang(&ext.language) == LangFamily::Rust)
@@ -701,6 +702,7 @@ impl Resolver {
         self.rust_crate_roots = rust_crate_roots;
         self.rust_declared_roots = declared_roots;
         self.rust_declared_libs = declared_libs;
+        self.index_cpp_extractions(extractions);
         // Python packages this corpus indexes, by the name an absolute import
         // would spell: every directory holding an indexed `__init__.py`.
         let python_packages: BTreeSet<String> = self

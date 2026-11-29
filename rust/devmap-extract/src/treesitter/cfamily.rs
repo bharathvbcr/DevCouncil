@@ -467,35 +467,287 @@ pub(super) fn split_qualified_identifier(node: Node, source: &str) -> (Option<St
     (scopes.pop(), name)
 }
 
-/// Enclosing C++ `namespace` path joined by `.` (outermost first), keeping
-/// qualified names strictly to one `::` separator (`<file>::<ns>.<name>`).
+/// Enclosing C++ `namespace` segments (outermost first) plus whether any
+/// enclosing `namespace` is anonymous (`namespace { ... }`).
 ///
-/// Handles nested `namespace a { namespace b { ... } }`, C++17 nested
-/// `namespace mlx::core { ... }`, and anonymous `namespace { ... }` (`"anon"`).
-pub(crate) fn c_enclosing_namespace(node: Node, source: &str) -> Option<String> {
+/// Single canonical namespace walker shared by symbol identity
+/// ([`c_enclosing_namespace`]) and M2/M3 `using` & namespace-scope extraction
+/// ([`collect_cpp_usings_and_namespaces`]).
+pub(crate) fn c_enclosing_namespace_segments(node: Node, source: &str) -> (Vec<String>, bool) {
     let mut parts: Vec<String> = Vec::new();
+    let mut is_anonymous = false;
     let mut ancestor = bounded_parent(node);
     while let Some(parent) = ancestor {
         if parent.kind() == "namespace_definition" {
             let mut local: Vec<String> = match get_child_text(parent, "name", source) {
                 Some(raw) if !raw.trim().is_empty() => raw
                     .split("::")
-                    .map(str::trim)
+                    .map(|seg| {
+                        let trimmed = seg.trim();
+                        trimmed.strip_prefix("inline ").unwrap_or(trimmed).trim()
+                    })
                     .filter(|seg| !seg.is_empty())
                     .map(str::to_string)
                     .collect(),
-                _ => vec!["anon".to_string()],
+                _ => {
+                    is_anonymous = true;
+                    vec!["anon".to_string()]
+                }
             };
             local.reverse();
             parts.extend(local);
         }
         ancestor = bounded_parent(parent);
     }
-    if parts.is_empty() {
-        return None;
-    }
     parts.reverse();
-    Some(parts.join("."))
+    (parts, is_anonymous)
+}
+
+/// Enclosing C++ `namespace` path joined by `.` (outermost first), keeping
+/// qualified names strictly to one `::` separator (`<file>::<ns>.<name>`).
+///
+/// Handles nested `namespace a { namespace b { ... } }`, C++17 nested
+/// `namespace mlx::core { ... }`, and anonymous `namespace { ... }` (`"anon"`).
+pub(crate) fn c_enclosing_namespace(node: Node, source: &str) -> Option<String> {
+    let (parts, _) = c_enclosing_namespace_segments(node, source);
+    (!parts.is_empty()).then(|| parts.join("."))
+}
+
+/// Output of [`collect_cpp_usings_and_namespaces`].
+#[derive(Default)]
+pub(super) struct CppUsingExtraction {
+    pub usings: Vec<CppUsingFact>,
+    pub namespace_scopes: Vec<CppNamespaceScope>,
+    pub diagnostics: Vec<String>,
+    pub capped: bool,
+}
+
+fn cpp_lexical_scope_span(node: Node, source_len: usize) -> (TextRange, bool) {
+    let mut ancestor = bounded_parent(node);
+    while let Some(parent) = ancestor {
+        match parent.kind() {
+            "compound_statement" => {
+                return (
+                    TextRange {
+                        start_byte: parent.start_byte(),
+                        end_byte: parent.end_byte(),
+                    },
+                    false,
+                );
+            }
+            "field_declaration_list" => {
+                return (
+                    TextRange {
+                        start_byte: parent.start_byte(),
+                        end_byte: parent.end_byte(),
+                    },
+                    true,
+                );
+            }
+            "declaration_list" => {
+                // `extern "C" { ... }` wraps declarations in a `declaration_list`
+                // without introducing a new lexical lookup scope.
+                if bounded_parent(parent)
+                    .is_some_and(|grand| grand.kind() == "linkage_specification")
+                {
+                    ancestor = bounded_parent(parent);
+                    continue;
+                }
+                return (
+                    TextRange {
+                        start_byte: parent.start_byte(),
+                        end_byte: parent.end_byte(),
+                    },
+                    false,
+                );
+            }
+            "translation_unit" => {
+                return (
+                    TextRange {
+                        start_byte: 0,
+                        end_byte: source_len,
+                    },
+                    false,
+                );
+            }
+            _ => ancestor = bounded_parent(parent),
+        }
+    }
+    (
+        TextRange {
+            start_byte: 0,
+            end_byte: source_len,
+        },
+        false,
+    )
+}
+
+fn parse_cpp_qualified_path(node: Node, source: &str) -> (bool, Vec<String>) {
+    let raw = get_node_text(node, source);
+    let leading_global = raw.trim_start().starts_with("::");
+    if node.kind() == "qualified_identifier" {
+        let (mut scopes, name) = split_qualified_identifier_parts(node, source);
+        let name = name.trim().to_string();
+        if !name.is_empty() {
+            scopes.push(name);
+        }
+        return (leading_global, scopes);
+    }
+    let segments = raw
+        .split("::")
+        .map(|seg| {
+            let trimmed = seg.trim();
+            trimmed.strip_prefix("inline ").unwrap_or(trimmed).trim()
+        })
+        .filter(|seg| !seg.is_empty())
+        .map(str::to_string)
+        .collect();
+    (leading_global, segments)
+}
+
+/// Collect C++ `using` declarations/directives, `namespace alias = ...`
+/// definitions (M2), and `namespace` block spans (M3) in one bounded walk.
+pub(super) fn collect_cpp_usings_and_namespaces(root: Node, source: &str) -> CppUsingExtraction {
+    let mut out = CppUsingExtraction::default();
+    let mut stack = vec![root];
+    let mut since_check = 0u32;
+
+    while let Some(node) = stack.pop() {
+        since_check += 1;
+        if since_check >= DEADLINE_CHECK_STRIDE {
+            since_check = 0;
+            if walk_deadline_passed() {
+                break;
+            }
+        }
+        if !in_charged_region(node) {
+            match node.kind() {
+                "namespace_definition" => {
+                    if let Some(body) = node.child_by_field_name("body") {
+                        let (path, is_anonymous) = c_enclosing_namespace_segments(body, source);
+                        let mut cursor = node.walk();
+                        let has_inline_kw =
+                            node.children(&mut cursor).any(|c| c.kind() == "inline");
+                        let name_has_inline =
+                            get_child_text(node, "name", source).is_some_and(|raw| {
+                                raw.split("::").any(|s| s.trim().starts_with("inline "))
+                            });
+                        out.namespace_scopes.push(CppNamespaceScope {
+                            span: TextRange {
+                                start_byte: body.start_byte(),
+                                end_byte: body.end_byte(),
+                            },
+                            path,
+                            is_anonymous,
+                            is_inline: has_inline_kw || name_has_inline,
+                        });
+                    }
+                }
+                "using_declaration" => {
+                    let mut cursor = node.walk();
+                    let mut is_directive = false;
+                    let mut is_enum = false;
+                    let mut target: Option<Node> = None;
+                    for child in node.children(&mut cursor) {
+                        match child.kind() {
+                            "namespace" => is_directive = true,
+                            "enum" => is_enum = true,
+                            "identifier" | "qualified_identifier" => target = Some(child),
+                            _ => {}
+                        }
+                    }
+                    if !is_enum {
+                        if let Some(target_node) = target {
+                            let (leading_global, target_path) =
+                                parse_cpp_qualified_path(target_node, source);
+                            if !target_path.is_empty() {
+                                let (scope_span, in_class_scope) =
+                                    cpp_lexical_scope_span(node, source.len());
+                                let (enclosing_namespace, _) =
+                                    c_enclosing_namespace_segments(node, source);
+                                let (kind, local_name) = if is_directive {
+                                    (CppUsingKind::Directive, None)
+                                } else {
+                                    (CppUsingKind::Declaration, target_path.last().cloned())
+                                };
+                                out.usings.push(CppUsingFact {
+                                    kind,
+                                    start_byte: node.start_byte(),
+                                    scope_span,
+                                    enclosing_namespace,
+                                    leading_global,
+                                    target_path,
+                                    local_name,
+                                    in_class_scope,
+                                });
+                            }
+                        }
+                    }
+                }
+                "namespace_alias_definition" => {
+                    let name_node = node.child_by_field_name("name");
+                    let alias_name = name_node
+                        .map(|n| get_node_text(n, source).trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let mut cursor = node.walk();
+                    let target_node = node.named_children(&mut cursor).find(|child| {
+                        name_node.is_none_or(|n| n.id() != child.id())
+                            && matches!(
+                                child.kind(),
+                                "namespace_identifier" | "nested_namespace_specifier"
+                            )
+                    });
+                    if let (Some(alias_name), Some(target_node)) = (alias_name, target_node) {
+                        let (leading_global, target_path) =
+                            parse_cpp_qualified_path(target_node, source);
+                        if !target_path.is_empty() {
+                            let (scope_span, in_class_scope) =
+                                cpp_lexical_scope_span(node, source.len());
+                            let (enclosing_namespace, _) =
+                                c_enclosing_namespace_segments(node, source);
+                            out.usings.push(CppUsingFact {
+                                kind: CppUsingKind::NamespaceAlias,
+                                start_byte: node.start_byte(),
+                                scope_span,
+                                enclosing_namespace,
+                                leading_global,
+                                target_path,
+                                local_name: Some(alias_name),
+                                in_class_scope,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        push_children_reversed(node, &mut stack);
+    }
+
+    out.usings.sort();
+    out.usings.dedup();
+    if out.usings.len() > MAX_CPP_USINGS_PER_FILE {
+        let dropped = out.usings.len() - MAX_CPP_USINGS_PER_FILE;
+        out.usings.truncate(MAX_CPP_USINGS_PER_FILE);
+        out.capped = true;
+        out.diagnostics.push(format!(
+            "cpp usings dropped at single-file ceiling: {dropped} entry(s) exceeded {MAX_CPP_USINGS_PER_FILE}"
+        ));
+    }
+
+    out.namespace_scopes.sort();
+    out.namespace_scopes.dedup();
+    if out.namespace_scopes.len() > MAX_CPP_NAMESPACE_SCOPES_PER_FILE {
+        let dropped = out.namespace_scopes.len() - MAX_CPP_NAMESPACE_SCOPES_PER_FILE;
+        out.namespace_scopes
+            .truncate(MAX_CPP_NAMESPACE_SCOPES_PER_FILE);
+        out.capped = true;
+        out.diagnostics.push(format!(
+            "cpp namespace scopes dropped at single-file ceiling: {dropped} entry(s) exceeded {MAX_CPP_NAMESPACE_SCOPES_PER_FILE}"
+        ));
+    }
+
+    out
 }
 
 fn join_dotted(outer: Option<String>, inner: Option<String>) -> Option<String> {
@@ -1361,14 +1613,18 @@ pub(super) fn extract_c_family_call(
     if callee_name.is_empty() || !is_user_ident(&callee_name.replace(':', "")) {
         return;
     }
-    references.push(extracted_reference(
+    let mut reference = extracted_reference(
         target,
         source,
         file_symbol_name,
         callee_name.clone(),
         reference_kind,
         assignment_binding(node, source),
-    ));
+    );
+    if reference.receiver_expr.is_none() {
+        reference.receiver_expr = receiver_expr.clone();
+    }
+    references.push(reference);
     calls.push(ExtractedCall {
         caller_symbol: enclosing_callable_qualified(node, source, file_symbol_name),
         callee_name,
@@ -1640,6 +1896,8 @@ pub(super) fn recover_objcpp_cpp_fragments(
     references: &mut Vec<ExtractedReference>,
     wiring: &mut Vec<WiringAnnotation>,
     tu_private_static_spans: &mut Vec<(String, Span)>,
+    cpp_usings: &mut Vec<CppUsingFact>,
+    cpp_namespace_scopes: &mut Vec<CppNamespaceScope>,
     deadline: std::time::Instant,
 ) {
     if !is_objcpp_path(path) || !root.has_error() {
@@ -1760,6 +2018,7 @@ pub(super) fn recover_objcpp_cpp_fragments(
         let mut sub_references = Vec::new();
         let mut sub_wiring = Vec::new();
         let mut sub_statics = Vec::new();
+        let mut sub_cpp_facts = CppUsingExtraction::default();
 
         let ok = crate::parent_index::with_index(&cpp_tree, deadline, || {
             let completed = walk_tree(
@@ -1782,6 +2041,7 @@ pub(super) fn recover_objcpp_cpp_fragments(
                     path,
                     file_symbol_name,
                 );
+                sub_cpp_facts = collect_cpp_usings_and_namespaces(cpp_tree.root_node(), slice);
             }
             completed
         });
@@ -1812,6 +2072,15 @@ pub(super) fn recover_objcpp_cpp_fragments(
         for (_, sp) in &mut sub_statics {
             shift_span(sp);
         }
+        for u in &mut sub_cpp_facts.usings {
+            u.start_byte += frag_start;
+            u.scope_span.start_byte += frag_start;
+            u.scope_span.end_byte += frag_start;
+        }
+        for ns in &mut sub_cpp_facts.namespace_scopes {
+            ns.span.start_byte += frag_start;
+            ns.span.end_byte += frag_start;
+        }
 
         symbols.extend(sub_symbols);
         imports.extend(sub_imports);
@@ -1820,6 +2089,8 @@ pub(super) fn recover_objcpp_cpp_fragments(
         references.extend(sub_references);
         wiring.extend(sub_wiring);
         tu_private_static_spans.extend(sub_statics);
+        cpp_usings.extend(sub_cpp_facts.usings);
+        cpp_namespace_scopes.extend(sub_cpp_facts.namespace_scopes);
 
         if cpp_charged == 0 {
             cleanly_recovered.push((frag_start, frag_end));

@@ -896,6 +896,16 @@ pub(super) fn extract_treesitter_before_deadline(
                 } else {
                     Vec::new()
                 };
+                let (mut cpp_using_extraction, cpp_using_extracted) =
+                    if matches!(effective_lang, "cpp" | "cuda") {
+                        let extracted = collect_cpp_usings_and_namespaces(root, source);
+                        let ok = !extracted.capped;
+                        (extracted, ok)
+                    } else if effective_lang == "objc" && is_objcpp_path(path) {
+                        (CppUsingExtraction::default(), true)
+                    } else {
+                        (CppUsingExtraction::default(), false)
+                    };
                 if effective_lang == "objc" {
                     recover_objcpp_cpp_fragments(
                         root,
@@ -910,8 +920,18 @@ pub(super) fn extract_treesitter_before_deadline(
                         &mut references,
                         &mut wiring,
                         &mut tu_private_static_spans,
+                        &mut cpp_using_extraction.usings,
+                        &mut cpp_using_extraction.namespace_scopes,
                         deadline,
                     );
+                    if !cpp_using_extraction.usings.is_empty() {
+                        cpp_using_extraction.usings.sort();
+                        cpp_using_extraction.usings.dedup();
+                    }
+                    if !cpp_using_extraction.namespace_scopes.is_empty() {
+                        cpp_using_extraction.namespace_scopes.sort();
+                        cpp_using_extraction.namespace_scopes.dedup();
+                    }
                 }
                 // After the walk, because a stamped function is a declaration
                 // the walk could not see: it exists only in a macro's
@@ -1164,6 +1184,7 @@ pub(super) fn extract_treesitter_before_deadline(
                     };
                 diagnostics.extend(header_reparse_note);
                 diagnostics.extend(semi_note);
+                diagnostics.extend(cpp_using_extraction.diagnostics);
                 if dropped_references > 0 {
                     diagnostics.push(format!(
                         "references dropped at the single-file ceiling: {dropped_references} reference(s) exceeded the {MAX_FILE_REFERENCES} ceiling"
@@ -1350,6 +1371,9 @@ pub(super) fn extract_treesitter_before_deadline(
                     recovered_decl_ranges: semi_ranges,
                     dynamic_dispatch: py_facts.dynamic_dispatch,
                     tu_private_statics: Vec::new(),
+                    cpp_usings: cpp_using_extraction.usings,
+                    cpp_namespace_scopes: cpp_using_extraction.namespace_scopes,
+                    cpp_using_extracted,
                 };
 
                 // Kotlin only, and only for a file the loss detector charged:

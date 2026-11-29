@@ -925,6 +925,58 @@ pub(super) fn member_access_receiver(node: Node, source: &str) -> Option<String>
         let text = receiver_identity(parent.named_child(0)?, source, 0);
         return (!text.is_empty()).then_some(text);
     }
+    // C++ `qualified_identifier` / `qualified_type_identifier` (`a::b::foo`,
+    // `::ext::foo`, `alias::MyType`): preserve the full `::`-joined qualifier
+    // path across right-nested qualified nodes.
+    if matches!(
+        parent.kind(),
+        "qualified_identifier" | "qualified_type_identifier"
+    ) && parent
+        .child_by_field_name("name")
+        .is_some_and(|member| member.id() == node.id())
+    {
+        let mut parts: Vec<String> = Vec::new();
+        let mut leading_global = false;
+        let mut current = parent;
+        for _ in 0..16 {
+            if let Some(scope) = get_child_text(current, "scope", source)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(scope);
+            } else if get_node_text(current, source)
+                .trim_start()
+                .starts_with("::")
+            {
+                leading_global = true;
+            }
+            let Some(outer) = bounded_parent(current) else {
+                break;
+            };
+            if matches!(
+                outer.kind(),
+                "qualified_identifier" | "qualified_type_identifier"
+            ) && outer
+                .child_by_field_name("name")
+                .is_some_and(|member| member.id() == current.id())
+            {
+                current = outer;
+            } else {
+                break;
+            }
+        }
+        parts.reverse();
+        let joined = if leading_global {
+            if parts.is_empty() {
+                "::".to_string()
+            } else {
+                format!("::{}", parts.join("::"))
+            }
+        } else {
+            parts.join("::")
+        };
+        return (!joined.is_empty()).then_some(joined);
+    }
     // The grammars spell the same shape several ways: `attribute` in Python,
     // `member_expression` in JS/TS, `selector_expression` in Go, Rust's
     // `field_expression` (`self.field`) and `scoped_identifier` (`Self::f`).
