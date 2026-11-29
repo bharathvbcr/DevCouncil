@@ -269,6 +269,7 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
     let mut foreign_derive_names: BTreeSet<String> = BTreeSet::new();
     let mut restricted: Vec<(usize, String)> = Vec::new();
     let mut cfg_spans: Vec<(usize, usize)> = Vec::new();
+    let mut method_impls: Vec<RustMethodImpl> = Vec::new();
     let mut derefs = BTreeSet::new();
     let mut blankets = BTreeSet::new();
     let mut complete = true;
@@ -454,6 +455,10 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
                 if let Some(param) = rust_blanket_impl_param(node, source) {
                     blankets.insert(param);
                 }
+                rust_collect_block_methods(node, source, &mut method_impls);
+            }
+            "trait_item" => {
+                rust_collect_block_methods(node, source, &mut method_impls);
             }
             _ => {}
         }
@@ -501,7 +506,7 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
             });
         }
     }
-    scopes.sort_by_key(|scope| (scope.start, scope.end));
+    sort_rust_scope_spans(&mut scopes);
     scopes.dedup();
     restricted.sort();
     restricted.dedup();
@@ -509,6 +514,8 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
     cfg_spans.dedup();
     macro_calls.sort_by_key(|call| call.start);
     macro_calls.dedup();
+    method_impls.sort();
+    method_impls.dedup();
     RustItemFacts {
         inline_modules: modules.into_iter().collect(),
         scope_facts: complete.then(|| RustScopeFacts {
@@ -527,6 +534,7 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
                 extern_crates,
                 macro_use_mods: macro_use_mods.into_iter().collect(),
             }),
+            method_impls,
         }),
         deref_targets: derefs.into_iter().collect(),
         blanket_impl_params: blankets.into_iter().collect(),
@@ -555,8 +563,57 @@ fn rust_node_declares_names(kind: &str) -> bool {
     )
 }
 
-/// Whether the attributes written directly above `node` include a `cfg` or
-/// `cfg_attr`.
+/// Sort scope spans so outer scopes precede inner scopes, including when two
+/// scopes start at the same byte offset.
+pub(super) fn sort_rust_scope_spans(scopes: &mut [RustScopeSpan]) {
+    scopes.sort_by_key(|scope| (scope.start, std::cmp::Reverse(scope.end)));
+}
+
+/// Record every method declared or implemented inside one `impl` or `trait`
+/// block, aligned with [`rust_block_owner_name`].
+fn rust_collect_block_methods(block: Node, source: &str, out: &mut Vec<RustMethodImpl>) {
+    let Some(body) = block.child_by_field_name("body") else {
+        return;
+    };
+    let Some(owner) = rust_block_owner_name(block, source) else {
+        return;
+    };
+    let kind = if block.kind() == "trait_item" {
+        RustImplKind::TraitDecl
+    } else if let Some(trait_node) = block.child_by_field_name("trait") {
+        let text = get_node_text(trait_node, source);
+        let trait_path = text.split('<').next().unwrap_or(&text).trim().to_string();
+        RustImplKind::TraitImpl { trait_path }
+    } else {
+        RustImplKind::Inherent
+    };
+    let module = rust_inline_module_chain(block, source)
+        .map(|chain| chain.join("::"))
+        .unwrap_or_default();
+    let mut cursor = body.walk();
+    for child in body.named_children(&mut cursor) {
+        if !matches!(child.kind(), "function_item" | "function_signature_item") {
+            continue;
+        }
+        let Some(method_name) = get_child_text(child, "name", source) else {
+            continue;
+        };
+        out.push(RustMethodImpl {
+            owner: owner.clone(),
+            method_name,
+            kind: kind.clone(),
+            module: module.clone(),
+            span: TextRange {
+                start_byte: child.start_byte(),
+                end_byte: child.end_byte(),
+            },
+        });
+    }
+}
+
+/// Whether the attributes written directly above `node` include a `#[cfg(..)]`
+/// gate. `#[cfg_attr(..)]` conditionally attaches an attribute to an item that
+/// still compiles, so it is kept separate and does not enter `cfg_spans`.
 fn rust_item_has_cfg_attribute(node: Node, source: &str) -> bool {
     let mut previous = crate::parent_index::prev_sibling_of(node);
     while let Some(sibling) = previous {
@@ -565,11 +622,11 @@ fn rust_item_has_cfg_attribute(node: Node, source: &str) -> bool {
                 let text = get_node_text(sibling, source);
                 // The attribute's name is the identifier after `#[`, however it
                 // is spaced: `#[cfg (x)]` and `#[ cfg(x) ]` are `cfg` too.
-                let inner = text.trim_start_matches("#[").trim_start();
+                let inner = text.trim_start().trim_start_matches("#[").trim_start();
                 let name_end = inner
                     .find(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
                     .unwrap_or(inner.len());
-                if matches!(&inner[..name_end], "cfg" | "cfg_attr") {
+                if &inner[..name_end] == "cfg" {
                     return true;
                 }
             }
@@ -1696,4 +1753,39 @@ pub(super) fn go_filename_is_constrained(path: &str) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sort_rust_scope_spans;
+    use crate::model::{RustScopeKind, RustScopeSpan};
+
+    #[test]
+    fn same_start_scopes_sort_outer_before_inner() {
+        let mut scopes = vec![
+            RustScopeSpan {
+                kind: RustScopeKind::Block,
+                name: String::new(),
+                start: 10,
+                end: 25,
+            },
+            RustScopeSpan {
+                kind: RustScopeKind::Block,
+                name: String::new(),
+                start: 10,
+                end: 80,
+            },
+            RustScopeSpan {
+                kind: RustScopeKind::Module,
+                name: "inner".to_string(),
+                start: 0,
+                end: 100,
+            },
+        ];
+        sort_rust_scope_spans(&mut scopes);
+        assert_eq!(
+            scopes.iter().map(|s| (s.start, s.end)).collect::<Vec<_>>(),
+            vec![(0, 100), (10, 80), (10, 25)]
+        );
+    }
 }

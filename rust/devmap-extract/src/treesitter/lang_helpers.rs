@@ -1064,37 +1064,7 @@ pub(super) fn enclosing_type_name(node: Node, source: &str) -> Option<String> {
             "class_definition" | "class_declaration" | "abstract_class_declaration" => {
                 return get_child_text(parent, "name", source);
             }
-            "trait_item" => {
-                let name = get_child_text(parent, "name", source)?;
-                return Some(rust_function_local_type(parent, source, &name).unwrap_or(name));
-            }
-            // An impl's methods belong to the TYPE, including in
-            // `impl Trait for Type` (SC11).
-            //
-            // Qualifying them by the trait gave every implementor the same
-            // identity. That is not an exotic case: a single `impl` overriding
-            // a *defaulted* trait method already produced `Trait.method` twice
-            // — the declaration and the override — so the graph held two nodes
-            // no edge could tell apart. A qualified name is the graph's join
-            // key; two things sharing one is a broken key, not a naming
-            // preference. The type is what makes an implementation unique.
-            //
-            // The trait relationship is not lost: `rust_method_structural_reason`
-            // reads the `trait` field directly to exempt trait-impl methods from
-            // dead-code reporting, and does not depend on this name.
-            //
-            // This diverges from the Python incumbent, which also names these by
-            // the trait. The divergence is deliberate and recorded in
-            // DIVERGENCES.md; correctness of the join key outranks bug-for-bug
-            // parity here.
-            "impl_item" => {
-                let owner = parent
-                    .child_by_field_name("type")
-                    .or_else(|| parent.child_by_field_name("trait"))?;
-                let text = get_node_text(owner, source);
-                let bare = text.split('<').next().unwrap_or(&text).trim().to_string();
-                return Some(rust_function_local_type(parent, source, &bare).unwrap_or(bare));
-            }
+            "trait_item" | "impl_item" => return rust_block_owner_name(parent, source),
             // A nested function is not a class method merely because a class
             // occurs farther up the ancestor chain. Rust spells the same node
             // `function_item`; without it a helper declared inside an impl
@@ -1111,6 +1081,47 @@ pub(super) fn enclosing_type_name(node: Node, source: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Owner name for a Rust `trait_item` or `impl_item`, aligned with
+/// [`enclosing_type_name`] so `RustMethodImpl.owner` and `ExtractedSymbol`
+/// parent/qualified names share the exact same key (including pathed types like
+/// `impl<T> m::Store<T>` and function-local types).
+pub(super) fn rust_block_owner_name(block: Node, source: &str) -> Option<String> {
+    match block.kind() {
+        "trait_item" => {
+            let name = get_child_text(block, "name", source)?;
+            Some(rust_function_local_type(block, source, &name).unwrap_or(name))
+        }
+        // An impl's methods belong to the TYPE, including in
+        // `impl Trait for Type` (SC11).
+        //
+        // Qualifying them by the trait gave every implementor the same
+        // identity. That is not an exotic case: a single `impl` overriding
+        // a *defaulted* trait method already produced `Trait.method` twice
+        // — the declaration and the override — so the graph held two nodes
+        // no edge could tell apart. A qualified name is the graph's join
+        // key; two things sharing one is a broken key, not a naming
+        // preference. The type is what makes an implementation unique.
+        //
+        // The trait relationship is not lost: `rust_method_structural_reason`
+        // reads the `trait` field directly to exempt trait-impl methods from
+        // dead-code reporting, and does not depend on this name.
+        //
+        // This diverges from the Python incumbent, which also names these by
+        // the trait. The divergence is deliberate and recorded in
+        // DIVERGENCES.md; correctness of the join key outranks bug-for-bug
+        // parity here.
+        "impl_item" => {
+            let owner = block
+                .child_by_field_name("type")
+                .or_else(|| block.child_by_field_name("trait"))?;
+            let text = get_node_text(owner, source);
+            let bare = text.split('<').next().unwrap_or(&text).trim().to_string();
+            Some(rust_function_local_type(block, source, &bare).unwrap_or(bare))
+        }
+        _ => None,
+    }
 }
 
 /// The interface a `method_signature` belongs to, or `None` when it does not.
