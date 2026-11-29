@@ -92,6 +92,7 @@ pub async fn excluded_path_stays_out(root: &Path, excluded: &str, control: &str)
     })
     .await
     .expect("run_loop neither served nor returned within 60 s");
+    devmap_serve::diag::event("serving", "");
     let reader = Store::open(&store_path).unwrap();
     // Allow the filesystem watcher backend to attach and startup sweep to settle.
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -102,6 +103,7 @@ pub async fn excluded_path_stays_out(root: &Path, excluded: &str, control: &str)
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
+    devmap_serve::diag::event("t0_excluded_write", excluded);
     std::fs::write(root.join(excluded), "export const excluded = 1;\n").unwrap();
     assert!(
         !devmap_extract::collect_sources_with_report(root)
@@ -128,15 +130,24 @@ pub async fn excluded_path_stays_out(root: &Path, excluded: &str, control: &str)
 
     // Positive control: a path the rules admit is drained, so the watcher was
     // live while the excluded one was ignored.
+    devmap_serve::diag::event("t0_control_write", control);
     std::fs::write(root.join(control), "export const control = 1;\n").unwrap();
     let bound = Duration::from_secs(45);
     let started = Instant::now();
     let drained = loop {
         let indexed = reader.latest_file_hashes().unwrap().contains_key(control);
         if indexed && reader.status("").unwrap().pending_count == 0 {
+            devmap_serve::diag::event("t5_observed", "control drained");
             break true;
         }
         if started.elapsed() > bound {
+            devmap_serve::diag::event(
+                "t5_timeout",
+                &format!(
+                    "indexed={indexed} pending={}",
+                    reader.status("").unwrap().pending_count
+                ),
+            );
             break false;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
