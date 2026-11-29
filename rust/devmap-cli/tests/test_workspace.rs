@@ -522,3 +522,66 @@ fn a_store_whose_extractions_will_not_decode_is_a_link_candidates_gap() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// A store that opens but whose search query fails (damaged payload/analysis)
+/// must be recorded in `unavailable` rather than aborting the whole federated
+/// search via `?` and discarding every healthy repository's hits.
+#[test]
+fn a_store_whose_search_fails_is_recorded_in_unavailable_not_aborting_healthy_repos() {
+    let base = scratch("search-damaged");
+    let healthy = base.join("healthy");
+    let damaged = base.join("damaged");
+    build_repo(
+        &healthy,
+        &[(
+            "main.go",
+            "package main\n\nfunc RunHealthy() error {\n\treturn nil\n}\n",
+        )],
+    );
+    build_repo(
+        &damaged,
+        &[(
+            "lib.go",
+            "package lib\n\nfunc RunDamaged() error {\n\treturn nil\n}\n",
+        )],
+    );
+    let db = devmap_extract::paths::store_path(&damaged);
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let changed = conn
+            .execute("UPDATE generations SET analysis_json = 'not json'", [])
+            .unwrap();
+        assert!(changed > 0, "the fixture has a generation row to damage");
+    }
+
+    let workspace = registry(&[("healthy", &healthy), ("damaged", &damaged)]);
+    for semantic in [false, true] {
+        let answer = workspace_search(
+            &OpenedWorkspace::from_registry(&workspace, devmap_query::Freshness::GenerationOnly),
+            "Run",
+            4000,
+            semantic,
+        )
+        .expect("one failing store search must not abort the federated workspace search");
+        assert_eq!(answer.repos_queried, 1, "semantic={semantic}");
+        assert!(
+            answer.items.iter().any(|item| item.repo == "healthy"),
+            "healthy repository hits must survive (semantic={semantic}): {:?}",
+            answer.items
+        );
+        assert!(
+            answer
+                .unavailable
+                .iter()
+                .any(|gap| gap.repo == "damaged" && !gap.reason.is_empty()),
+            "damaged repository must appear in unavailable (semantic={semantic}): {:?}",
+            answer.unavailable
+        );
+        assert!(
+            answer.unavailable.iter().all(|gap| gap.repo != "healthy"),
+            "healthy repository must not appear in unavailable: {:?}",
+            answer.unavailable
+        );
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}

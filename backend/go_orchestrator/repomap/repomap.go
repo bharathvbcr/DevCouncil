@@ -128,8 +128,11 @@ type graph struct {
 	// leaves a missing int at zero and reports no error, which made a document
 	// declaring nothing about its schema indistinguishable from one declaring
 	// the supported version — see Degraded, where that silence was the verdict.
-	SchemaVersion *int `json:"schema_version"`
-	Meta          struct {
+	SchemaVersion      *int   `json:"schema_version"`
+	GeneratedHead      string `json:"generated_head"`
+	IndexedHash        string `json:"indexed_hash"`
+	ContentFingerprint string `json:"content_fingerprint"`
+	Meta               struct {
 		// DevmapRust is the producer's own account of the run that wrote this
 		// file. Every field here was being decoded and discarded, including
 		// the generation stamp that is the only exact way to tell whether the
@@ -143,9 +146,11 @@ type graph struct {
 			// reason SchemaVersion is: the producers that predate the key emit
 			// nothing, and "360 edges naming 0 distinct endpoints" is not a
 			// smaller report but an impossible one.
-			DistinctEdgeEndpointsWithoutNode *int `json:"distinct_edge_endpoints_without_node"`
-			DuplicateEdgesDropped            int  `json:"duplicate_edges_dropped"`
-			DuplicateNodeIDsDropped          int  `json:"duplicate_node_ids_dropped"`
+			DistinctEdgeEndpointsWithoutNode *int              `json:"distinct_edge_endpoints_without_node"`
+			DuplicateEdgesDropped            int               `json:"duplicate_edges_dropped"`
+			DuplicateNodeIDsDropped          int               `json:"duplicate_node_ids_dropped"`
+			InventoryCappedFrom              *int              `json:"inventory_capped_from"`
+			Unavailable                      map[string]string `json:"unavailable"`
 		} `json:"devmap_rust"`
 	} `json:"meta"`
 }
@@ -173,6 +178,13 @@ type Provenance struct {
 	GenerationID   int    `json:"generation_id"`
 	Nodes          int    `json:"nodes"`
 	AnalysisStatus string `json:"analysis_status,omitempty"`
+	// Freshness stamp fields emitted by the producer.
+	GeneratedHead      string `json:"generated_head,omitempty"`
+	IndexedHash        string `json:"indexed_hash,omitempty"`
+	ContentFingerprint string `json:"content_fingerprint,omitempty"`
+	// InventoryCappedFrom is non-nil when the freshness inventory was cut at
+	// max_indexed_files. A capped inventory never proves freshness.
+	InventoryCappedFrom *int `json:"inventory_capped_from,omitempty"`
 	// OrphanEndpoints counts edges the producer wrote whose endpoints are not
 	// nodes in the same file. build skips exactly these, so each is a coupling
 	// this map cannot see.
@@ -215,6 +227,10 @@ type Map struct {
 	// than failing it, and a reduced map that cannot say so is the failure this
 	// package exists to prevent.
 	vocab vocabulary
+	// stampUnavailable records producer `meta.devmap_rust.unavailable` entries
+	// for freshness digests, so Degraded can catch a stamp that claims both
+	// computed and unavailable at once.
+	stampUnavailable map[string]string
 }
 
 // vocabulary is what build observed of the producer's field values, kept so
@@ -436,9 +452,18 @@ func build(g graph) *Map {
 		GenerationID:            rust.GenerationID,
 		Nodes:                   len(g.Nodes),
 		AnalysisStatus:          rust.AnalysisStatus,
+		GeneratedHead:           g.GeneratedHead,
+		IndexedHash:             g.IndexedHash,
+		ContentFingerprint:      g.ContentFingerprint,
 		OrphanEndpoints:         rust.EdgeEndpointsWithoutNode,
 		DuplicateEdgesDropped:   rust.DuplicateEdgesDropped,
 		DuplicateNodeIDsDropped: rust.DuplicateNodeIDsDropped,
+	}
+	if len(rust.Unavailable) > 0 {
+		m.stampUnavailable = make(map[string]string, len(rust.Unavailable))
+		for k, v := range rust.Unavailable {
+			m.stampUnavailable[k] = v
+		}
 	}
 	if g.SchemaVersion != nil {
 		m.prov.SchemaVersion = *g.SchemaVersion
@@ -449,6 +474,10 @@ func build(g graph) *Map {
 		// document would let a caller alter what the next one reads.
 		distinct := *n
 		m.prov.DistinctOrphanEndpoints = &distinct
+	}
+	if c := rust.InventoryCappedFrom; c != nil {
+		capped := *c
+		m.prov.InventoryCappedFrom = &capped
 	}
 
 	// nodeArea covers every node, not only files, because edges join symbols.
@@ -657,6 +686,10 @@ func (m *Map) Provenance() Provenance {
 		distinct := *m.prov.DistinctOrphanEndpoints
 		out.DistinctOrphanEndpoints = &distinct
 	}
+	if m.prov.InventoryCappedFrom != nil {
+		capped := *m.prov.InventoryCappedFrom
+		out.InventoryCappedFrom = &capped
+	}
 	return out
 }
 
@@ -757,6 +790,37 @@ func (m *Map) Degraded() []string {
 		out = append(out, fmt.Sprintf(
 			"the producer dropped %d duplicate edge(s) before writing, so the edge count here "+
 				"is of distinct relations rather than of everything the analysis found", dropped))
+	}
+	if m.prov.InventoryCappedFrom != nil {
+		out = append(out, fmt.Sprintf(
+			"the freshness inventory was capped (inventory_capped_from %d), so this artifact is "+
+				"never fresh and cannot prove the working tree matches the index",
+			*m.prov.InventoryCappedFrom))
+	}
+	if (m.prov.IndexedHash != "") != (m.prov.ContentFingerprint != "") {
+		out = append(out,
+			"the artifact carries a partial freshness stamp (only one of indexed_hash and "+
+				"content_fingerprint is set), so freshness is mismatched and unverified")
+	}
+	if m.prov.ContentFingerprint != "" && !strings.Contains(m.prov.ContentFingerprint, ":") {
+		out = append(out, fmt.Sprintf(
+			"the artifact's content_fingerprint %q has no scheme prefix, so its digest format is "+
+				"mismatched or unrecognised",
+			m.prov.ContentFingerprint))
+	}
+	if m.prov.IndexedHash != "" {
+		if reason, ok := m.stampUnavailable["indexed_hash"]; ok && reason != "" {
+			out = append(out, fmt.Sprintf(
+				"the artifact carries indexed_hash while meta.devmap_rust.unavailable marks it unavailable (%s)",
+				reason))
+		}
+	}
+	if m.prov.ContentFingerprint != "" {
+		if reason, ok := m.stampUnavailable["content_fingerprint"]; ok && reason != "" {
+			out = append(out, fmt.Sprintf(
+				"the artifact carries content_fingerprint while meta.devmap_rust.unavailable marks it unavailable (%s)",
+				reason))
+		}
 	}
 	return out
 }
