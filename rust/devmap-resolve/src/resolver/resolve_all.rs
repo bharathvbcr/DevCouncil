@@ -961,15 +961,29 @@ impl Resolver {
                         if let Some(target_symbol) =
                             self.rust_file_level_function(&ext.file_path, &call.callee_name)
                         {
-                            resolution = Some(Arc::new(Resolution::SameFile {
-                                target_symbol,
-                                target_file: ext.file_path.clone(),
-                            }));
+                            if let super::rust_site_scope::RustVisResult::Hidden { reason } = self
+                                .rust_item_visible_at(
+                                    family,
+                                    &ext.file_path,
+                                    Site::of(call.span.start_byte),
+                                    &ext.file_path,
+                                    &target_symbol,
+                                )
+                            {
+                                resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                            } else {
+                                resolution = Some(Arc::new(Resolution::SameFile {
+                                    target_symbol,
+                                    target_file: ext.file_path.clone(),
+                                }));
+                            }
                         } else if let Some(found) = self.rust_qualified_call(
                             &ext.file_path,
                             "self",
                             &call.callee_name,
                             true,
+                            Site::of(call.span.start_byte),
+                            false,
                         ) {
                             resolution = Some(Arc::new(found));
                         } else {
@@ -1567,11 +1581,25 @@ impl Resolver {
                                             Site::of(call.span.start_byte),
                                         )
                                     {
-                                        resolution = Some(Arc::new(Resolution::ReceiverType {
-                                            target_symbol: target_symbol.to_string(),
-                                            target_file: target_f.to_string(),
-                                            receiver_type: type_name.to_string(),
-                                        }));
+                                        if let super::rust_site_scope::RustVisResult::Hidden {
+                                            reason,
+                                        } = self.rust_type_and_member_visible_at(
+                                            family,
+                                            &ext.file_path,
+                                            Site::of(call.span.start_byte),
+                                            target_f,
+                                            type_name,
+                                            target_symbol,
+                                        ) {
+                                            resolution =
+                                                Some(Arc::new(Resolution::Unresolved { reason }));
+                                        } else {
+                                            resolution = Some(Arc::new(Resolution::ReceiverType {
+                                                target_symbol: target_symbol.to_string(),
+                                                target_file: target_f.to_string(),
+                                                receiver_type: type_name.to_string(),
+                                            }));
+                                        }
                                         break;
                                     }
                                     // A Swift file compiled into several targets
@@ -1689,6 +1717,7 @@ impl Resolver {
                     // local or an import alias shadows the extern crate.
                     if resolution.is_none() && family == LangFamily::Rust {
                         if let Some(recv) = call.receiver_expr.as_deref() {
+                            let site = Site::of(call.span.start_byte);
                             let bare_root_is_free = Self::is_plain_ident(recv)
                                 && !self.root_is_a_value(
                                     &ext.file_path,
@@ -1696,10 +1725,22 @@ impl Resolver {
                                     recv,
                                     ext.local_binding_at(call.span.start_byte, recv),
                                 )
-                                && !self
-                                    .import_bindings
-                                    .get(&ext.file_path)
-                                    .is_some_and(|bindings| bindings.contains_key(recv));
+                                && !self.rust_import_rung_declines(
+                                    family,
+                                    &ext.file_path,
+                                    recv,
+                                    site,
+                                )
+                                && self
+                                    .import_binding_for_site(
+                                        family,
+                                        &ext.file_path,
+                                        read_scope(call.caller_symbol.as_deref(), &call.span)
+                                            .as_deref(),
+                                        recv,
+                                        site,
+                                    )
+                                    .is_none();
                             if !self.rust_self_is_a_value(&ext.file_path, call.caller_symbol.as_deref(), Some(recv))
                                 && !Self::rust_module_self_path(recv)
                             {
@@ -1708,6 +1749,8 @@ impl Resolver {
                                 recv,
                                 &call.callee_name,
                                 bare_root_is_free,
+                                site,
+                                false,
                             ) {
                                 resolution = Some(Arc::new(found));
                             }
@@ -1988,9 +2031,25 @@ impl Resolver {
                                     Site::of(call.span.start_byte),
                                 )
                             {
-                                resolution = Some(Arc::new(Resolution::UniqueGlobal {
-                                    target_symbol: target_identity.clone(), target_file: target_f.clone(), family,
-                                }));
+                                match self.rust_item_visible_at(
+                                    family,
+                                    &ext.file_path,
+                                    Site::of(call.span.start_byte),
+                                    target_f,
+                                    target_identity,
+                                ) {
+                                    super::rust_site_scope::RustVisResult::Hidden { reason } => {
+                                        resolution =
+                                            Some(Arc::new(Resolution::Unresolved { reason }));
+                                    }
+                                    super::rust_site_scope::RustVisResult::Visible => {
+                                        resolution = Some(Arc::new(Resolution::UniqueGlobal {
+                                            target_symbol: target_identity.clone(),
+                                            target_file: target_f.clone(),
+                                            family,
+                                        }));
+                                    }
+                                }
                             }
                         } else if candidates.declarations > 1 {
                             resolution = Some(Arc::new(match &candidates.cap {
@@ -2203,6 +2262,16 @@ impl Resolver {
                     else {
                         continue;
                     };
+                    let caller_sym = conversion
+                        .caller_symbol
+                        .clone()
+                        .unwrap_or_else(|| ext.file_path.clone());
+                    let target_qualified = self.qualified_for(target_f, target_sym);
+                    if (ext.file_path.as_str(), caller_sym.as_str())
+                        == (target_f, target_qualified.as_str())
+                    {
+                        continue;
+                    }
                     let resolution = Arc::new(Resolution::Dispatch {
                         candidates: vec![(target_f.to_string(), target_sym.to_string())].into(),
                         via_file: target_f.to_string(),
@@ -2211,11 +2280,8 @@ impl Resolver {
                     edges.push(ResolvedEdge::resolved(
                         ext.file_path.clone(),
                         target_f.to_string(),
-                        conversion
-                            .caller_symbol
-                            .clone()
-                            .unwrap_or_else(|| ext.file_path.clone()),
-                        self.qualified_for(target_f, target_sym),
+                        caller_sym,
+                        target_qualified,
                         EdgeKind::Calls,
                         resolution,
                         Some("via From.from (`?`)".to_string()),

@@ -405,10 +405,9 @@ pub struct Resolver {
     /// one declaration it comes from (`None` when that is not one declaration).
     /// Present only when the index can prove the set whole.
     rust_glob_names: BTreeMap<(String, usize), rust_site_scope::GlobNames>,
-    /// Rust: a file a `#[path = "x.rs"] mod x;` declaration names -> the one
-    /// file that declares it. That file is the module's parent, whatever the
-    /// directory layout says (see `compute_rust_path_modules`).
-    rust_path_modules: BTreeMap<String, String>,
+    /// Root-down Rust crate-instance and module-parent graph (replaces `rust_path_modules`
+    /// and `rust_crate_src_root`).
+    rust_module_graph: rust_site_scope::RustModuleGraph,
     /// Rust: `<file>` -> the module files its `use m::*;` globs name, private
     /// ones included. A child module sees what its parent's private globs
     /// brought in, which `rust_module_globs` (the `pub use` surface) does not say.
@@ -829,7 +828,7 @@ impl Resolver {
             rust_crate_macros: BTreeMap::new(),
             rust_crate_of_file: BTreeMap::new(),
             rust_glob_names: BTreeMap::new(),
-            rust_path_modules: BTreeMap::new(),
+            rust_module_graph: rust_site_scope::RustModuleGraph::default(),
             rust_scope_globs: BTreeMap::new(),
             rust_scope_named: BTreeMap::new(),
             default_exports: BTreeMap::new(),

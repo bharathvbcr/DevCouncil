@@ -311,6 +311,10 @@ mod attack_resolver_bundle4;
 #[cfg(feature = "parse")]
 mod attack_resolver_bundle5;
 #[cfg(feature = "parse")]
+mod attack_rust_reexport_r2;
+#[cfg(feature = "parse")]
+mod attack_rust_visibility_k;
+#[cfg(feature = "parse")]
 mod attack_swift_residue;
 #[cfg(feature = "parse")]
 mod attack_tsj_edges;
@@ -319,3 +323,5 @@ mod corpus_dump_attack;
 #[cfg(feature = "parse")]
 mod field_declared_type_leak_across_classes;
 mod rust_compile_fail_record;
+#[cfg(feature = "parse")]
+mod rust_item_visibility;

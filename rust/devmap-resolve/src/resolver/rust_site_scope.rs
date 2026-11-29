@@ -79,12 +79,12 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use devmap_extract::model::{
-    rust_mod_declaration_name, Extraction, RustExternCrate, RustScopeKind, SymbolKind,
-    RUST_MACRO_FACTS_VERSION,
+    cfg_canonical, rust_mod_declaration_name, Extraction, RustExternCrate, RustScopeKind,
+    SymbolKind, WiringKind, RUST_MACRO_FACTS_VERSION,
 };
 use devmap_extract::{RustCrateManifest, RustDependency};
 
-use super::Resolver;
+use super::{LangFamily, Resolver};
 
 /// The crates whose macro of this name is the real one, for the macros taken to
 /// emit no item and no `use` (and, for `thread_local!`, none but the `static`s it
@@ -306,23 +306,77 @@ impl Site {
     }
 }
 
-/// The visibility of an item to the module that wants to import it.
+/// The visibility of an item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum RustVis {
-    /// Private or `pub(self)`.
-    Private,
-    /// `pub(super)`.
+    /// `pub`: visible everywhere.
+    Public,
+    /// `pub(crate)` or `pub(in crate)`: visible across the declaring crate(s).
+    Crate,
+    /// `pub(super)` or `pub(in super)`: visible to the parent module and its descendants.
     Super,
-    /// `pub(in path)`, the path as written.
+    /// Explicit `pub(self)` or `pub(in self)`: visible to the declaring module and its descendants.
+    SelfOnly,
+    /// Unannotated non-`pub` item: module-private like `SelfOnly`.
+    Private,
+    /// `pub(in path)`, normalized (`crate::x`, `super::super`, etc.).
     In(String),
-    /// `pub(crate)` or `pub`.
-    Open,
+    /// Restricted by `WiringKind::ModulePrivateScope` without a retained modifier (legacy facts):
+    /// crate-confined.
+    Unknown,
+}
+
+impl RustVis {
+    pub(super) fn from_restricted_text(text: &str) -> Self {
+        let trimmed = text.trim();
+        match trimmed {
+            "pub(crate)" => Self::Crate,
+            "pub(super)" => Self::Super,
+            "pub(self)" => Self::SelfOnly,
+            _ => match trimmed
+                .strip_prefix("pub(in")
+                .and_then(|rest| rest.strip_suffix(')'))
+                .map(str::trim)
+            {
+                Some("self") => Self::SelfOnly,
+                Some("crate") => Self::Crate,
+                Some("super") => Self::Super,
+                Some(path) if !path.is_empty() => Self::In(path.to_string()),
+                _ => Self::SelfOnly,
+            },
+        }
+    }
+
+    pub(super) fn label(&self) -> String {
+        match self {
+            Self::Public => "pub".to_string(),
+            Self::Crate => "pub(crate)".to_string(),
+            Self::Super => "pub(super)".to_string(),
+            Self::SelfOnly | Self::Private => "pub(self)".to_string(),
+            Self::In(path) => format!("pub(in {path})"),
+            Self::Unknown => "restricted".to_string(),
+        }
+    }
+}
+
+/// Three-valued visibility verdict: provably visible, provably hidden (with reason),
+/// or unprovable (missing facts / unresolvable path).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RustVisResult {
+    Visible,
+    Hidden { reason: String },
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct RustDecl {
     scope: usize,
     pub(super) vis: RustVis,
+}
+
+impl RustDecl {
+    pub(super) fn scope_id(&self) -> usize {
+        self.scope
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -386,6 +440,8 @@ pub(super) struct RustFileScope {
     /// Index 0 is the file's own module.
     scopes: Vec<Scope>,
     decls: BTreeMap<String, Vec<RustDecl>>,
+    /// Visibility declarations indexed by canonical symbol qualified name (including methods).
+    item_vis: BTreeMap<String, Vec<RustDecl>>,
     named: BTreeMap<String, Vec<NamedImport>>,
     globs: Vec<GlobImport>,
     cfg_spans: Vec<(usize, usize)>,
@@ -408,6 +464,47 @@ fn leading_supers(raw_import: &str) -> usize {
 }
 
 impl RustFileScope {
+    fn record_legacy_visibility(&mut self, ext: &Extraction) {
+        let mut restricted_targets: BTreeSet<&str> = BTreeSet::new();
+        for annotation in &ext.wiring {
+            if annotation.kind == WiringKind::ModulePrivateScope {
+                restricted_targets.insert(annotation.target_symbol.as_str());
+            }
+        }
+        let file_names: BTreeSet<&str> = ext
+            .symbols
+            .iter()
+            .map(|sym| sym.qualified_name.as_str())
+            .collect();
+        for sym in &ext.symbols {
+            if matches!(
+                sym.kind,
+                SymbolKind::File | SymbolKind::Module | SymbolKind::Field
+            ) {
+                continue;
+            }
+            let vis = if restricted_targets.contains(sym.qualified_name.as_str()) {
+                RustVis::Unknown
+            } else if !sym.is_exported && sym.kind != SymbolKind::Method {
+                RustVis::Private
+            } else {
+                continue;
+            };
+            let decl = RustDecl { scope: 0, vis };
+            self.item_vis
+                .entry(sym.qualified_name.clone())
+                .or_default()
+                .push(decl.clone());
+            let canonical = cfg_canonical(&sym.qualified_name, &file_names);
+            if canonical != sym.qualified_name {
+                self.item_vis
+                    .entry(canonical.to_string())
+                    .or_default()
+                    .push(decl);
+            }
+        }
+    }
+
     /// The structure of the file: its scopes, declarations and imports. Whether
     /// the macro invocations in it can declare names is decided afterwards by
     /// [`Self::apply_macros`], which needs every file and manifest indexed.
@@ -423,6 +520,7 @@ impl RustFileScope {
             ..Self::default()
         };
         let Some(facts) = ext.rust_scope_facts.as_ref() else {
+            scope.record_legacy_visibility(ext);
             return scope;
         };
         // Facts written before macros were recorded, or by an older reading of
@@ -432,6 +530,7 @@ impl RustFileScope {
             .as_ref()
             .filter(|macros| macros.facts_version >= RUST_MACRO_FACTS_VERSION)
         else {
+            scope.record_legacy_visibility(ext);
             return scope;
         };
         scope.known = true;
@@ -470,6 +569,7 @@ impl RustFileScope {
             .iter()
             .map(|sym| (sym.qualified_name.as_str(), sym.kind))
             .collect();
+        let file_names: BTreeSet<&str> = kinds.keys().copied().collect();
         for sym in &ext.symbols {
             if matches!(
                 sym.kind,
@@ -480,41 +580,51 @@ impl RustFileScope {
             let Some((file, within)) = sym.qualified_name.split_once("::") else {
                 continue;
             };
-            // A member of a type or trait is reached through it, never by its
-            // bare name. Anything else filed under a function sits in a block.
-            if let Some((parent, _)) = within.rsplit_once('.') {
+            let is_type_member = if let Some((parent, _)) = within.rsplit_once('.') {
                 let parent_qualified = format!("{file}::{parent}");
-                if !matches!(
+                !matches!(
                     kinds.get(parent_qualified.as_str()),
                     Some(SymbolKind::Function | SymbolKind::Method)
-                ) {
-                    continue;
-                }
-            }
-            let vis = if !sym.is_exported {
-                RustVis::Private
+                )
             } else {
-                match facts
-                    .restricted_visibility
-                    .iter()
-                    .find(|(at, _)| *at == sym.span.start_byte)
-                {
-                    None => RustVis::Open,
-                    Some((_, text)) if text == "pub(crate)" => RustVis::Open,
-                    Some((_, text)) if text == "pub(super)" => RustVis::Super,
-                    Some((_, text)) if text == "pub(self)" => RustVis::Private,
-                    Some((_, text)) => text
-                        .strip_prefix("pub(in")
-                        .and_then(|rest| rest.strip_suffix(')'))
-                        .map_or(RustVis::Private, |path| RustVis::In(path.to_string())),
+                false
+            };
+            let restricted = facts
+                .restricted_visibility
+                .iter()
+                .find(|(at, _)| *at == sym.span.start_byte)
+                .map(|(_, text)| RustVis::from_restricted_text(text));
+            let vis = if let Some(vis) = restricted {
+                vis
+            } else if !sym.is_exported {
+                // Trait-impl methods cannot bear `pub` in Rust; only explicit
+                // restricted modifiers or non-method private items confine reach.
+                if is_type_member && sym.kind == SymbolKind::Method {
+                    RustVis::Public
+                } else {
+                    RustVis::Private
                 }
+            } else {
+                RustVis::Public
             };
             let at = scope.scope_at(sym.span.start_byte);
+            let decl = RustDecl { scope: at, vis };
             scope
-                .decls
-                .entry(sym.name.clone())
+                .item_vis
+                .entry(sym.qualified_name.clone())
                 .or_default()
-                .push(RustDecl { scope: at, vis });
+                .push(decl.clone());
+            let canonical = cfg_canonical(&sym.qualified_name, &file_names);
+            if canonical != sym.qualified_name {
+                scope
+                    .item_vis
+                    .entry(canonical.to_string())
+                    .or_default()
+                    .push(decl.clone());
+            }
+            if !is_type_member {
+                scope.decls.entry(sym.name.clone()).or_default().push(decl);
+            }
         }
         for imp in &ext.imports {
             if rust_mod_declaration_name(&imp.raw_import).is_some() {
@@ -595,7 +705,7 @@ impl RustFileScope {
                 for name in &call.declares {
                     self.decls.entry(name.clone()).or_default().push(RustDecl {
                         scope: at,
-                        vis: RustVis::Private,
+                        vis: RustVis::SelfOnly,
                     });
                 }
             } else {
@@ -767,6 +877,39 @@ impl RustFileScope {
     /// is what a glob import of the file can publish.
     pub(super) fn root_decl(&self, name: &str) -> Option<&RustDecl> {
         self.decls.get(name)?.iter().find(|decl| decl.scope == 0)
+    }
+
+    /// Inline-module path from the file root down to the innermost enclosing module
+    /// containing `scope` (`[]` at file root).
+    pub(super) fn module_chain_of(&self, scope: usize) -> Vec<String> {
+        let mut chain = Vec::new();
+        let mut cur = self.module_of(scope);
+        while cur > 0 {
+            if self.scopes[cur].module && !self.scopes[cur].name.is_empty() {
+                chain.push(self.scopes[cur].name.clone());
+            }
+            match self.scopes[cur].parent {
+                Some(parent) => cur = self.module_of(parent),
+                None => break,
+            }
+        }
+        chain.reverse();
+        chain
+    }
+
+    pub(super) fn inline_chain_at(&self, pos: usize) -> Vec<String> {
+        self.module_chain_of(self.scope_at(pos))
+    }
+
+    pub(super) fn inline_module_chains(&self) -> Vec<Vec<String>> {
+        (1..self.scopes.len())
+            .filter(|&i| self.scopes[i].module && !self.scopes[i].name.is_empty())
+            .map(|i| self.module_chain_of(i))
+            .collect()
+    }
+
+    pub(super) fn item_decls(&self, target_symbol: &str) -> Option<&[RustDecl]> {
+        self.item_vis.get(target_symbol).map(Vec::as_slice)
     }
 
     /// Whether `name` is declared or imported by name in the same scope as
@@ -1075,6 +1218,984 @@ impl Resolver {
             && self
                 .rust_origin_at(file, name, site)
                 .is_some_and(|origin| origin != RustOrigin::Own)
+    }
+
+    /// Three-valued visibility check: can `caller_file` at `caller_site` name `target_symbol`
+    /// declared in `target_file`?
+    pub(super) fn rust_item_visible_at(
+        &self,
+        family: LangFamily,
+        caller_file: &str,
+        caller_site: Site,
+        target_file: &str,
+        target_symbol: &str,
+    ) -> RustVisResult {
+        if family != LangFamily::Rust {
+            return RustVisResult::Visible;
+        }
+        let Some(target_scope) = self.rust_site_scope.get(target_file) else {
+            return RustVisResult::Visible;
+        };
+        let Some(decls) = target_scope.item_decls(target_symbol) else {
+            return RustVisResult::Visible;
+        };
+        if decls.is_empty() {
+            return RustVisResult::Visible;
+        }
+        let caller_inline = self
+            .rust_site_scope
+            .get(caller_file)
+            .map(|s| s.inline_chain_at(caller_site.pos))
+            .unwrap_or_default();
+        let mut last_hidden: Option<RustVisResult> = None;
+        for decl in decls {
+            let target_inline = target_scope.module_chain_of(decl.scope);
+            match self.rust_module_graph.check_vis(
+                caller_file,
+                &caller_inline,
+                target_file,
+                &target_inline,
+                &decl.vis,
+                target_symbol,
+            ) {
+                RustVisResult::Visible => return RustVisResult::Visible,
+                hidden @ RustVisResult::Hidden { .. } => last_hidden = Some(hidden),
+            }
+        }
+        last_hidden.unwrap_or(RustVisResult::Visible)
+    }
+
+    /// Module-path value reference visibility check (allows unannotated `Private`
+    /// items referenced explicitly by path such as macro handler tables, while
+    /// enforcing explicit `pub(...)` visibilities).
+    pub(super) fn rust_path_value_ref_visible_at(
+        &self,
+        family: LangFamily,
+        caller_file: &str,
+        caller_site: Site,
+        target_file: &str,
+        target_symbol: &str,
+    ) -> RustVisResult {
+        if let Some(target_scope) = self.rust_site_scope.get(target_file) {
+            if let Some(decls) = target_scope.item_decls(target_symbol) {
+                if !decls.is_empty() && decls.iter().all(|d| d.vis == RustVis::Private) {
+                    return RustVisResult::Visible;
+                }
+            }
+        }
+        self.rust_item_visible_at(family, caller_file, caller_site, target_file, target_symbol)
+    }
+
+    /// Checks visibility of both a type member (`Type.method`) and its declaring type
+    /// (`Type`) when present in `target_file`.
+    pub(super) fn rust_type_and_member_visible_at(
+        &self,
+        family: LangFamily,
+        caller_file: &str,
+        caller_site: Site,
+        target_file: &str,
+        type_name: &str,
+        member_symbol: &str,
+    ) -> RustVisResult {
+        if family != LangFamily::Rust {
+            return RustVisResult::Visible;
+        }
+        let type_symbol = self.qualified_for(target_file, type_name);
+        if let hidden @ RustVisResult::Hidden { .. } =
+            self.rust_item_visible_at(family, caller_file, caller_site, target_file, &type_symbol)
+        {
+            return hidden;
+        }
+        self.rust_item_visible_at(family, caller_file, caller_site, target_file, member_symbol)
+    }
+
+    /// Whether a file-root item with visibility `vis` in `declarer` is visible to
+    /// `importer` (at file root, e.g. for `use declarer::*;` or `pub use declarer::*;`).
+    pub(super) fn rust_decl_is_visible_to(
+        &self,
+        importer: &str,
+        declarer: &str,
+        vis: &RustVis,
+    ) -> bool {
+        self.rust_module_graph
+            .check_vis(importer, &[], declarer, &[], vis, declarer)
+            == RustVisResult::Visible
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ModuleInstance {
+    pub(super) crate_id: u32,
+    pub(super) path: Vec<String>,
+    pub(super) via_path_attr: bool,
+    pub(super) base_dir: String,
+    pub(super) parent_file: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CrateRootInfo {
+    pub(super) root_file: String,
+    pub(super) src_dir: String,
+}
+
+#[derive(Debug, Clone)]
+struct RawModDecl {
+    mod_name: String,
+    inline_prefix: Vec<String>,
+    specifier_tail: String,
+    is_path_attr: bool,
+}
+
+/// Root-down Rust crate-instance and module-parent graph, built once per
+/// snapshot inside `rust_site_scope`. Replaces both `rust_path_modules` and
+/// `rust_crate_src_root`.
+#[derive(Debug, Clone, Default)]
+pub(super) struct RustModuleGraph {
+    crate_roots: Vec<CrateRootInfo>,
+    crate_id_by_root: BTreeMap<String, u32>,
+    instances: BTreeMap<String, Vec<ModuleInstance>>,
+    /// `(crate_id, module_path)` -> module file path (includes crate root at path `[]`).
+    crate_module_map: BTreeMap<(u32, Vec<String>), String>,
+    /// `(crate_id, module_path)` keys claimed by more than one module file shape (`foo.rs` + `foo/mod.rs`).
+    ambiguous_mod_paths: BTreeSet<(u32, Vec<String>)>,
+    /// `(crate_id, module_path)` -> `(host_file, inline_chain)` for inline modules.
+    inline_module_map: BTreeMap<(u32, Vec<String>), (String, Vec<String>)>,
+    /// Fallback `<pkg>/src` directories that have no indexed crate root file.
+    fallback_src_crates: BTreeMap<String, u32>,
+    crate_sets: Vec<Vec<u32>>,
+    crate_set_of: BTreeMap<String, usize>,
+}
+
+impl RustModuleGraph {
+    fn dir_of(file: &str) -> String {
+        file.rsplit_once('/')
+            .map(|(dir, _)| dir.to_string())
+            .unwrap_or_default()
+    }
+
+    fn join_dir(dir: &str, rest: &str) -> String {
+        if dir.is_empty() {
+            rest.to_string()
+        } else if rest.is_empty() {
+            dir.to_string()
+        } else {
+            format!("{dir}/{rest}")
+        }
+    }
+
+    fn file_stem(file: &str) -> &str {
+        file.rsplit('/')
+            .next()
+            .unwrap_or(file)
+            .strip_suffix(".rs")
+            .unwrap_or_default()
+    }
+
+    fn is_entry_under(rel: &str, prefix: &str) -> bool {
+        let Some(rest) = rel.strip_prefix(prefix) else {
+            return false;
+        };
+        if let Some(stem) = rest.strip_suffix("/main.rs") {
+            !stem.is_empty() && !stem.contains('/')
+        } else {
+            !rest.is_empty() && !rest.contains('/') && rest.ends_with(".rs")
+        }
+    }
+
+    fn matches_cargo_layout(rel: &str) -> bool {
+        matches!(rel, "build.rs" | "src/lib.rs" | "src/main.rs")
+            || Self::is_entry_under(rel, "src/bin/")
+            || Self::is_entry_under(rel, "tests/")
+            || Self::is_entry_under(rel, "examples/")
+            || Self::is_entry_under(rel, "benches/")
+    }
+
+    fn tail_matches_cargo_layout(file: &str) -> bool {
+        for marker in ["src/", "tests/", "examples/", "benches/"] {
+            if file.starts_with(marker) && Self::matches_cargo_layout(file) {
+                return true;
+            }
+            let needle = format!("/{marker}");
+            if let Some(idx) = file.rfind(&needle) {
+                if Self::matches_cargo_layout(&file[idx + 1..]) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn child_dir_for_file(file: &str, is_root: bool, via_path_attr: bool) -> String {
+        let dir = Self::dir_of(file);
+        let stem = Self::file_stem(file);
+        if is_root || via_path_attr || matches!(stem, "mod" | "lib" | "main") || stem.is_empty() {
+            dir
+        } else {
+            Self::join_dir(&dir, stem)
+        }
+    }
+
+    fn resolve_mod_target(
+        rust_files: &BTreeSet<&str>,
+        file_dir: &str,
+        base_dir: &str,
+        decl: &RawModDecl,
+    ) -> Option<String> {
+        if decl.is_path_attr {
+            // In Rust, `#[path = "..."]` is relative to the declaring source file's directory
+            // (+ any enclosing inline `mod` names).
+            let mut dir = file_dir.to_string();
+            for seg in &decl.inline_prefix {
+                dir = Self::join_dir(&dir, seg);
+            }
+            if let Some(joined) = crate::importpath::normalize_rel(&dir, &decl.specifier_tail) {
+                if decl.specifier_tail.ends_with(".rs") {
+                    if rust_files.contains(joined.as_str()) {
+                        return Some(joined);
+                    }
+                } else {
+                    for cand in [format!("{joined}/mod.rs"), format!("{joined}.rs"), joined] {
+                        if rust_files.contains(cand.as_str()) {
+                            return Some(cand);
+                        }
+                    }
+                }
+            }
+            None
+        } else {
+            let mut dir = base_dir.to_string();
+            for seg in &decl.inline_prefix {
+                dir = Self::join_dir(&dir, seg);
+            }
+            let joined = crate::importpath::normalize_rel(&dir, &decl.mod_name)?;
+            let flat = format!("{joined}.rs");
+            let nested = format!("{joined}/mod.rs");
+            match (
+                rust_files.contains(flat.as_str()),
+                rust_files.contains(nested.as_str()),
+            ) {
+                (true, false) => Some(flat),
+                (false, true) => Some(nested),
+                _ => None,
+            }
+        }
+    }
+
+    pub(super) fn build(
+        extractions: &[Extraction],
+        manifests: &[RustCrateManifest],
+        rust_site_scope: &BTreeMap<String, RustFileScope>,
+    ) -> Self {
+        let rust_exts: Vec<&Extraction> = extractions
+            .iter()
+            .filter(|ext| LangFamily::from_lang(&ext.language) == LangFamily::Rust)
+            .collect();
+        let rust_files: BTreeSet<&str> = rust_exts.iter().map(|e| e.file_path.as_str()).collect();
+        if rust_files.is_empty() {
+            return Self::default();
+        }
+
+        let declared_roots: BTreeSet<&str> = manifests
+            .iter()
+            .flat_map(|m| m.lib_path.iter().chain(&m.bin_paths))
+            .map(String::as_str)
+            .collect();
+
+        let mut mod_decls: BTreeMap<&str, Vec<RawModDecl>> = BTreeMap::new();
+        let mut path_attr_targets: BTreeSet<String> = BTreeSet::new();
+        for ext in &rust_exts {
+            let file_scope = rust_site_scope.get(&ext.file_path);
+            let mut list = Vec::new();
+            for imp in &ext.imports {
+                let Some(mod_name) = rust_mod_declaration_name(&imp.raw_import) else {
+                    continue;
+                };
+                let Some(spec) = imp.module_specifier.strip_prefix("self::") else {
+                    continue;
+                };
+                let is_path_attr = spec.ends_with(".rs")
+                    || spec.contains('/')
+                    || spec.starts_with('.')
+                    || (!spec.contains("::") && spec != mod_name);
+                let inline_prefix = if is_path_attr {
+                    file_scope
+                        .map(|s| s.inline_chain_at(imp.span.start_byte))
+                        .unwrap_or_default()
+                } else {
+                    let mut segs: Vec<String> = spec.split("::").map(String::from).collect();
+                    segs.pop();
+                    segs
+                };
+                let decl = RawModDecl {
+                    mod_name: mod_name.to_string(),
+                    inline_prefix,
+                    specifier_tail: spec.to_string(),
+                    is_path_attr,
+                };
+                if is_path_attr {
+                    let file_dir = Self::dir_of(&ext.file_path);
+                    if let Some(target) =
+                        Self::resolve_mod_target(&rust_files, &file_dir, &file_dir, &decl)
+                    {
+                        path_attr_targets.insert(target);
+                    }
+                }
+                list.push(decl);
+            }
+            if !list.is_empty() {
+                mod_decls.insert(ext.file_path.as_str(), list);
+            }
+        }
+
+        // Collect all src/ dirs so we know whether a `<dir>/build.rs` sits beside a crate.
+        let src_parents: BTreeSet<String> = rust_files
+            .iter()
+            .filter_map(|f| {
+                if f.starts_with("src/") {
+                    Some(String::new())
+                } else {
+                    f.rsplit_once("/src/").map(|(p, _)| p.to_string())
+                }
+            })
+            .collect();
+
+        let mut root_files: BTreeSet<String> = BTreeSet::new();
+        for &file in &rust_files {
+            if declared_roots.contains(file) {
+                root_files.insert(file.to_string());
+                continue;
+            }
+            let pkg = rust_crate_key_in(manifests, file);
+            if pkg != NO_MANIFEST {
+                let rel = if pkg.is_empty() {
+                    file
+                } else {
+                    file.strip_prefix(&format!("{pkg}/")).unwrap_or(file)
+                };
+                if Self::matches_cargo_layout(rel) {
+                    root_files.insert(file.to_string());
+                    continue;
+                }
+            } else if Self::tail_matches_cargo_layout(file) {
+                root_files.insert(file.to_string());
+                continue;
+            }
+            let file_name = file.rsplit('/').next().unwrap_or(file);
+            if file_name == "main.rs" && !path_attr_targets.contains(file) {
+                root_files.insert(file.to_string());
+                continue;
+            }
+            if file_name == "build.rs" && src_parents.contains(&Self::dir_of(file)) {
+                root_files.insert(file.to_string());
+            }
+        }
+
+        let mut graph = Self::default();
+        for root in root_files {
+            let crate_id = graph.crate_roots.len() as u32;
+            let src_dir = Self::dir_of(&root);
+            graph.crate_roots.push(CrateRootInfo {
+                root_file: root.clone(),
+                src_dir: src_dir.clone(),
+            });
+            graph.crate_id_by_root.insert(root.clone(), crate_id);
+
+            let mut queue: Vec<(String, Vec<String>, bool, Option<String>)> =
+                vec![(root.clone(), Vec::new(), false, None)];
+            let mut visits_by_file: BTreeMap<String, usize> = BTreeMap::new();
+            let mut seen_nodes: BTreeSet<(String, Vec<String>)> = BTreeSet::new();
+
+            while let Some((file, path, via_path_attr, parent_file)) = queue.pop() {
+                if !seen_nodes.insert((file.clone(), path.clone())) {
+                    continue;
+                }
+                let visits = visits_by_file.entry(file.clone()).or_default();
+                if *visits >= 4 {
+                    continue;
+                }
+                *visits += 1;
+
+                let is_root = path.is_empty();
+                let base_dir = Self::child_dir_for_file(&file, is_root, via_path_attr);
+                graph
+                    .crate_module_map
+                    .entry((crate_id, path.clone()))
+                    .or_insert_with(|| file.clone());
+                graph
+                    .instances
+                    .entry(file.clone())
+                    .or_default()
+                    .push(ModuleInstance {
+                        crate_id,
+                        path: path.clone(),
+                        via_path_attr,
+                        base_dir: base_dir.clone(),
+                        parent_file,
+                    });
+
+                if let Some(scope) = rust_site_scope.get(&file) {
+                    for inline_chain in scope.inline_module_chains() {
+                        let mut full = path.clone();
+                        full.extend(inline_chain.iter().cloned());
+                        graph
+                            .inline_module_map
+                            .entry((crate_id, full))
+                            .or_insert_with(|| (file.clone(), inline_chain));
+                    }
+                }
+
+                if let Some(decls) = mod_decls.get(file.as_str()) {
+                    let file_dir = Self::dir_of(&file);
+                    for decl in decls {
+                        let mut child_path = path.clone();
+                        child_path.extend(decl.inline_prefix.iter().cloned());
+                        child_path.push(decl.mod_name.clone());
+                        let Some(target) =
+                            Self::resolve_mod_target(&rust_files, &file_dir, &base_dir, decl)
+                        else {
+                            // If both `foo.rs` and `foo/mod.rs` exist, mark ambiguous so fallback never picks one.
+                            if !decl.is_path_attr {
+                                let mut dir = base_dir.clone();
+                                for seg in &decl.inline_prefix {
+                                    dir = Self::join_dir(&dir, seg);
+                                }
+                                if let Some(joined) =
+                                    crate::importpath::normalize_rel(&dir, &decl.mod_name)
+                                {
+                                    if rust_files.contains(format!("{joined}.rs").as_str())
+                                        && rust_files.contains(format!("{joined}/mod.rs").as_str())
+                                    {
+                                        graph.ambiguous_mod_paths.insert((crate_id, child_path));
+                                    }
+                                }
+                            }
+                            continue;
+                        };
+                        if target == file {
+                            continue;
+                        }
+                        queue.push((target, child_path, decl.is_path_attr, Some(file.clone())));
+                    }
+                }
+            }
+        }
+
+        // Associate unclaimed files inside `<pkg>/src/` with that `<pkg>/src`'s
+        // primary crate (`lib.rs`, else `main.rs`), or create a synthetic crate
+        // for partial `src/` fixtures that have no root file at all.
+        let mut primary_src_crates: BTreeMap<String, u32> = BTreeMap::new();
+        for (id, info) in graph.crate_roots.iter().enumerate() {
+            if info.src_dir == "src" || info.src_dir.ends_with("/src") {
+                let is_lib =
+                    info.root_file == "src/lib.rs" || info.root_file.ends_with("/src/lib.rs");
+                let is_main =
+                    info.root_file == "src/main.rs" || info.root_file.ends_with("/src/main.rs");
+                if is_lib {
+                    primary_src_crates.insert(info.src_dir.clone(), id as u32);
+                } else if is_main {
+                    primary_src_crates
+                        .entry(info.src_dir.clone())
+                        .or_insert(id as u32);
+                }
+            }
+        }
+        for &file in &rust_files {
+            if graph.instances.contains_key(file) {
+                continue;
+            }
+            let src_dir = if let Some(rest_idx) = file.rfind("/src/") {
+                file[..rest_idx + 4].to_string()
+            } else if file.starts_with("src/") {
+                "src".to_string()
+            } else {
+                continue;
+            };
+            let crate_id = match primary_src_crates
+                .get(&src_dir)
+                .copied()
+                .or_else(|| graph.fallback_src_crates.get(&src_dir).copied())
+            {
+                Some(id) => id,
+                None => {
+                    let id = graph.crate_roots.len() as u32;
+                    graph.crate_roots.push(CrateRootInfo {
+                        root_file: String::new(),
+                        src_dir: src_dir.clone(),
+                    });
+                    graph.fallback_src_crates.insert(src_dir.clone(), id);
+                    id
+                }
+            };
+            let rel = if src_dir == "src" {
+                file.strip_prefix("src/").unwrap_or(file)
+            } else {
+                file.strip_prefix(&format!("{src_dir}/")).unwrap_or(file)
+            };
+            let rel_mod = rel
+                .strip_suffix("/mod.rs")
+                .or_else(|| rel.strip_suffix(".rs"))
+                .unwrap_or(rel);
+            let path: Vec<String> = rel_mod
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            let key = (crate_id, path.clone());
+            if !graph.ambiguous_mod_paths.contains(&key) {
+                match graph.crate_module_map.get(&key) {
+                    Some(existing) if existing != file => {
+                        graph.crate_module_map.remove(&key);
+                        graph.ambiguous_mod_paths.insert(key);
+                    }
+                    Some(_) => {}
+                    None => {
+                        graph.crate_module_map.insert(key, file.to_string());
+                    }
+                }
+            }
+            graph
+                .instances
+                .entry(file.to_string())
+                .or_default()
+                .push(ModuleInstance {
+                    crate_id,
+                    path,
+                    via_path_attr: false,
+                    base_dir: Self::child_dir_for_file(file, false, false),
+                    parent_file: None,
+                });
+        }
+
+        // Intern per-file sorted crate_id sets for O(1) candidate view keys & crate overlap.
+        let mut set_intern: BTreeMap<Vec<u32>, usize> = BTreeMap::new();
+        for (file, insts) in &mut graph.instances {
+            insts.sort_by(|a, b| {
+                a.crate_id
+                    .cmp(&b.crate_id)
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            let mut ids: Vec<u32> = insts.iter().map(|i| i.crate_id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let set_id = *set_intern.entry(ids.clone()).or_insert_with(|| {
+                graph.crate_sets.push(ids);
+                graph.crate_sets.len() - 1
+            });
+            graph.crate_set_of.insert(file.clone(), set_id);
+        }
+
+        graph
+    }
+
+    pub(super) fn crate_view_key(&self, file: &str) -> String {
+        match self.crate_set_of.get(file) {
+            Some(id) => format!("crate-set:{id}"),
+            None => "crate-set:unowned".to_string(),
+        }
+    }
+
+    pub(super) fn shares_crate_or_unowned(&self, caller: &str, callee: &str) -> bool {
+        let Some(&callee_set_id) = self.crate_set_of.get(callee) else {
+            return true;
+        };
+        let Some(&caller_set_id) = self.crate_set_of.get(caller) else {
+            return false;
+        };
+        if callee_set_id == caller_set_id {
+            return true;
+        }
+        let caller_ids = &self.crate_sets[caller_set_id];
+        let callee_ids = &self.crate_sets[callee_set_id];
+        caller_ids.iter().any(|id| callee_ids.contains(id))
+    }
+
+    pub(super) fn crate_roots_of(&self, file: &str) -> Vec<String> {
+        let Some(insts) = self.instances.get(file) else {
+            return Vec::new();
+        };
+        let mut roots: Vec<String> = insts
+            .iter()
+            .filter_map(|inst| {
+                let root = &self.crate_roots[inst.crate_id as usize].root_file;
+                (!root.is_empty()).then(|| root.clone())
+            })
+            .collect();
+        roots.sort();
+        roots.dedup();
+        roots
+    }
+
+    pub(super) fn crate_src_dirs_of(&self, file: &str) -> Vec<String> {
+        let Some(insts) = self.instances.get(file) else {
+            return vec!["src".to_string()];
+        };
+        let mut dirs: Vec<String> = insts
+            .iter()
+            .map(|inst| self.crate_roots[inst.crate_id as usize].src_dir.clone())
+            .collect();
+        dirs.sort();
+        dirs.dedup();
+        if dirs.is_empty() {
+            vec!["src".to_string()]
+        } else {
+            dirs
+        }
+    }
+
+    pub(super) fn parent_files_of(&self, file: &str) -> Vec<String> {
+        let Some(insts) = self.instances.get(file) else {
+            return Vec::new();
+        };
+        let mut parents: Vec<String> = insts
+            .iter()
+            .filter_map(|inst| inst.parent_file.clone())
+            .collect();
+        parents.sort();
+        parents.dedup();
+        parents
+    }
+
+    pub(super) fn is_mod_base_root(&self, file: &str) -> bool {
+        self.crate_id_by_root.contains_key(file)
+            || self
+                .instances
+                .get(file)
+                .is_some_and(|insts| insts.iter().any(|i| i.via_path_attr))
+    }
+
+    pub(super) fn is_path_attr_child(&self, child: &str, parent: &str) -> bool {
+        self.instances.get(child).is_some_and(|insts| {
+            insts
+                .iter()
+                .any(|i| i.via_path_attr && i.parent_file.as_deref() == Some(parent))
+        })
+    }
+
+    pub(super) fn child_base_dirs(&self, file: &str, include_parent_fallback: bool) -> Vec<String> {
+        let mut dirs = Vec::new();
+        if let Some(insts) = self.instances.get(file) {
+            for inst in insts {
+                if !dirs.contains(&inst.base_dir) {
+                    dirs.push(inst.base_dir.clone());
+                }
+            }
+        }
+        if dirs.is_empty() {
+            let via_root = self.crate_id_by_root.contains_key(file);
+            dirs.push(Self::child_dir_for_file(file, via_root, false));
+        }
+        if include_parent_fallback {
+            let parent = Self::dir_of(file);
+            if !dirs.contains(&parent) {
+                dirs.push(parent);
+            }
+        }
+        dirs
+    }
+
+    pub(super) fn is_owned_by_disjoint_crate(&self, caller: &str, candidate: &str) -> bool {
+        let Some(&cand_set_id) = self.crate_set_of.get(candidate) else {
+            return false;
+        };
+        let Some(&caller_set_id) = self.crate_set_of.get(caller) else {
+            return true;
+        };
+        if cand_set_id == caller_set_id {
+            return false;
+        }
+        let caller_ids = &self.crate_sets[caller_set_id];
+        let cand_ids = &self.crate_sets[cand_set_id];
+        !caller_ids.iter().any(|id| cand_ids.contains(id))
+    }
+
+    fn resolve_in_crate_map(
+        &self,
+        crate_id: u32,
+        full_path: Vec<String>,
+    ) -> Option<(String, Vec<String>)> {
+        if let Some(file) = self.crate_module_map.get(&(crate_id, full_path.clone())) {
+            return Some((file.clone(), Vec::new()));
+        }
+        self.inline_module_map.get(&(crate_id, full_path)).cloned()
+    }
+
+    pub(super) fn resolve_crate_path(
+        &self,
+        file: &str,
+        segments: &[&str],
+    ) -> Vec<(String, Vec<String>)> {
+        let Some(insts) = self.instances.get(file) else {
+            return Vec::new();
+        };
+        let full: Vec<String> = segments.iter().map(|s| (*s).to_string()).collect();
+        let mut out = Vec::new();
+        let mut seen_crates = BTreeSet::new();
+        for inst in insts {
+            if !seen_crates.insert(inst.crate_id) {
+                continue;
+            }
+            if let Some(hit) = self.resolve_in_crate_map(inst.crate_id, full.clone()) {
+                if !out.contains(&hit) {
+                    out.push(hit);
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn resolve_from_crate_root_file(
+        &self,
+        root_file: &str,
+        segments: &[&str],
+    ) -> Option<(String, Vec<String>)> {
+        let crate_id = self.crate_id_by_root.get(root_file).copied()?;
+        let full: Vec<String> = segments.iter().map(|s| (*s).to_string()).collect();
+        self.resolve_in_crate_map(crate_id, full)
+    }
+
+    pub(super) fn resolve_rel_path(
+        &self,
+        file: &str,
+        hops: usize,
+        segments: &[&str],
+    ) -> Vec<(String, Vec<String>)> {
+        let Some(insts) = self.instances.get(file) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for inst in insts {
+            if hops > inst.path.len() {
+                continue;
+            }
+            let mut target = inst.path[..inst.path.len() - hops].to_vec();
+            target.extend(segments.iter().map(|s| (*s).to_string()));
+            if let Some(hit) = self.resolve_in_crate_map(inst.crate_id, target) {
+                if !out.contains(&hit) {
+                    out.push(hit);
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn resolve_self_path(
+        &self,
+        file: &str,
+        segments: &[&str],
+    ) -> Vec<(String, Vec<String>)> {
+        self.resolve_rel_path(file, 0, segments)
+    }
+
+    fn resolve_in_path_for_instance(
+        &self,
+        crate_id: u32,
+        decl_path: &[String],
+        in_path: &str,
+    ) -> Option<Vec<String>> {
+        if in_path == "crate" {
+            return Some(Vec::new());
+        }
+        if let Some(tail) = in_path.strip_prefix("crate::") {
+            let p: Vec<String> = tail.split("::").map(String::from).collect();
+            if self.crate_module_map.contains_key(&(crate_id, p.clone()))
+                || self.inline_module_map.contains_key(&(crate_id, p.clone()))
+            {
+                return Some(p);
+            }
+            return None;
+        }
+        if in_path == "self" {
+            return Some(decl_path.to_vec());
+        }
+        if let Some(tail) = in_path.strip_prefix("self::") {
+            let mut p = decl_path.to_vec();
+            p.extend(tail.split("::").map(String::from));
+            if self.crate_module_map.contains_key(&(crate_id, p.clone()))
+                || self.inline_module_map.contains_key(&(crate_id, p.clone()))
+            {
+                return Some(p);
+            }
+            return None;
+        }
+        if in_path == "super" || in_path.starts_with("super::") {
+            let mut hops = 0usize;
+            let mut rest = in_path;
+            while let Some(next) = rest.strip_prefix("super::") {
+                hops += 1;
+                rest = next;
+            }
+            let tail: Vec<&str> = if rest == "super" {
+                hops += 1;
+                Vec::new()
+            } else {
+                rest.split("::").collect()
+            };
+            if hops > decl_path.len() {
+                return None;
+            }
+            let mut p = decl_path[..decl_path.len() - hops].to_vec();
+            p.extend(tail.into_iter().map(String::from));
+            if p.is_empty()
+                || self.crate_module_map.contains_key(&(crate_id, p.clone()))
+                || self.inline_module_map.contains_key(&(crate_id, p.clone()))
+            {
+                return Some(p);
+            }
+            return None;
+        }
+        // Uniform path (`pub(in a::b)`): relative to decl's module or crate root.
+        let segs: Vec<String> = in_path.split("::").map(String::from).collect();
+        let mut from_decl = decl_path.to_vec();
+        from_decl.extend(segs.iter().cloned());
+        if self
+            .crate_module_map
+            .contains_key(&(crate_id, from_decl.clone()))
+            || self
+                .inline_module_map
+                .contains_key(&(crate_id, from_decl.clone()))
+        {
+            return Some(from_decl);
+        }
+        if self
+            .crate_module_map
+            .contains_key(&(crate_id, segs.clone()))
+            || self
+                .inline_module_map
+                .contains_key(&(crate_id, segs.clone()))
+        {
+            return Some(segs);
+        }
+        None
+    }
+
+    pub(super) fn check_vis(
+        &self,
+        caller_file: &str,
+        caller_inline_chain: &[String],
+        target_file: &str,
+        target_inline_chain: &[String],
+        vis: &RustVis,
+        decl_label: &str,
+    ) -> RustVisResult {
+        if *vis == RustVis::Public {
+            return RustVisResult::Visible;
+        }
+
+        let target_insts = self.instances.get(target_file);
+        let caller_insts = self.instances.get(caller_file);
+
+        // Same file with no indexed instances (e.g. standalone unowned script)
+        if caller_file == target_file && target_insts.is_none() {
+            return match vis {
+                RustVis::Public | RustVis::Crate | RustVis::Unknown => RustVisResult::Visible,
+                RustVis::SelfOnly | RustVis::Private => {
+                    if caller_inline_chain.starts_with(target_inline_chain) {
+                        RustVisResult::Visible
+                    } else {
+                        RustVisResult::Hidden {
+                            reason: format!(
+                                "{decl_label} has visibility {} in {target_file}, which is not visible from outside its module",
+                                vis.label()
+                            ),
+                        }
+                    }
+                }
+                RustVis::Super => {
+                    let req = if target_inline_chain.is_empty() {
+                        &[]
+                    } else {
+                        &target_inline_chain[..target_inline_chain.len() - 1]
+                    };
+                    if caller_inline_chain.starts_with(req) {
+                        RustVisResult::Visible
+                    } else {
+                        RustVisResult::Hidden {
+                            reason: format!(
+                                "{decl_label} has visibility pub(super) in {target_file}, which is not visible from outside its parent module"
+                            ),
+                        }
+                    }
+                }
+                RustVis::In(_) => RustVisResult::Visible,
+            };
+        }
+
+        // Unowned callee (e.g. support file included via include! or outside all crates):
+        // keep pub(crate) / restricted visible across crates, hide explicit private/super.
+        let Some(target_insts) = target_insts.filter(|v| !v.is_empty()) else {
+            return match vis {
+                RustVis::Public | RustVis::Crate | RustVis::Unknown => RustVisResult::Visible,
+                _ => RustVisResult::Hidden {
+                    reason: format!(
+                        "{decl_label} has visibility {} in {target_file}, which is not visible from {caller_file}",
+                        vis.label()
+                    ),
+                },
+            };
+        };
+
+        let Some(caller_insts) = caller_insts.filter(|v| !v.is_empty()) else {
+            return RustVisResult::Hidden {
+                reason: format!(
+                    "{decl_label} has visibility {} in {target_file}, which is not visible from unowned {caller_file}",
+                    vis.label()
+                ),
+            };
+        };
+
+        let mut shared_crate = false;
+        for t_inst in target_insts {
+            let mut t_full = t_inst.path.clone();
+            t_full.extend(target_inline_chain.iter().cloned());
+
+            let vis_root: Option<Vec<String>> = match vis {
+                RustVis::Public => return RustVisResult::Visible,
+                RustVis::Crate | RustVis::Unknown => Some(Vec::new()),
+                RustVis::SelfOnly | RustVis::Private => Some(t_full.clone()),
+                RustVis::Super => {
+                    if t_full.is_empty() {
+                        Some(Vec::new())
+                    } else {
+                        Some(t_full[..t_full.len() - 1].to_vec())
+                    }
+                }
+                RustVis::In(path) => {
+                    self.resolve_in_path_for_instance(t_inst.crate_id, &t_full, path)
+                }
+            };
+
+            for c_inst in caller_insts {
+                if c_inst.crate_id != t_inst.crate_id {
+                    continue;
+                }
+                shared_crate = true;
+                if let Some(root) = &vis_root {
+                    let mut c_full = c_inst.path.clone();
+                    c_full.extend(caller_inline_chain.iter().cloned());
+                    if c_full.starts_with(root) {
+                        return RustVisResult::Visible;
+                    }
+                }
+            }
+        }
+
+        let caller_crates = self.crate_roots_of(caller_file).join(",");
+        let target_crates = self.crate_roots_of(target_file).join(",");
+        if !shared_crate {
+            RustVisResult::Hidden {
+                reason: format!(
+                    "{decl_label} has visibility {} in {target_file} (crates [{target_crates}]), which is not visible from {caller_file} (crates [{caller_crates}])",
+                    vis.label()
+                ),
+            }
+        } else {
+            RustVisResult::Hidden {
+                reason: format!(
+                    "{decl_label} has visibility {} in {target_file}, which is not visible from {caller_file}",
+                    vis.label()
+                ),
+            }
+        }
     }
 }
 

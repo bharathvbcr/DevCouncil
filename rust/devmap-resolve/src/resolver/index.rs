@@ -26,7 +26,7 @@ impl Resolver {
         self.rust_crate_macros.clear();
         self.rust_crate_of_file.clear();
         self.rust_glob_names.clear();
-        self.rust_path_modules.clear();
+        self.rust_module_graph = super::rust_site_scope::RustModuleGraph::default();
         self.rust_scope_globs.clear();
         self.rust_scope_named.clear();
         self.default_exports.clear();
@@ -759,14 +759,20 @@ impl Resolver {
                     .map(|local| (ext.file_path.clone(), local))
             })
             .collect();
+        // Build the root-down module/crate graph before reexport chains and
+        // macro passes so `resolve_import_path` and visibility checks share one model.
+        self.rust_module_graph = super::rust_site_scope::RustModuleGraph::build(
+            extractions,
+            &self.rust_manifest_crates,
+            &self.rust_site_scope,
+        );
         (self.reexport_chains, self.reexport_glob_cutoff) =
             self.compute_reexport_chains(extractions);
         self.rust_module_globs = self.compute_rust_module_globs(extractions);
         self.rust_opaque_publishers = self.compute_rust_opaque_publishers(extractions);
-        self.rust_path_modules = self.compute_rust_path_modules(extractions);
         self.rust_scope_globs = self.compute_rust_scope_globs(extractions);
         self.rust_scope_named = self.compute_rust_scope_named(extractions);
-        // After `rust_path_modules`: a `#[macro_use] mod m;` looks for its file
+        // After `rust_module_graph`: a `#[macro_use] mod m;` looks for its file
         // beside the declaring file, wherever that was loaded from.
         self.rust_crate_macros = self.compute_rust_crate_macros(extractions);
         self.apply_rust_macro_facts(extractions);
@@ -1218,7 +1224,9 @@ impl Resolver {
                             // Rust: a `#[path]` child also sees what its declaring
                             // parent's private globs brought in.
                             if ext.language == "rust"
-                                && self.rust_path_modules.get(&ext.file_path) == Some(file)
+                                && self
+                                    .rust_module_graph
+                                    .is_path_attr_child(&ext.file_path, file)
                             {
                                 for (name, declarer) in self.rust_scope_published(file) {
                                     if shadowed(&name) {
@@ -2269,75 +2277,6 @@ impl Resolver {
             .or_else(|| file.strip_suffix(".rs"))
     }
 
-    /// Whether the module of `importer` is `module_dir` or inside it.
-    fn rust_module_is_inside(importer: &str, module_dir: &str) -> bool {
-        Self::rust_module_dir(importer).is_some_and(|dir| {
-            dir == module_dir
-                || dir
-                    .strip_prefix(module_dir)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        })
-    }
-
-    /// Whether an item of `declarer`'s own module with visibility `vis` is
-    /// visible to a glob import written in `importer`. See the model in
-    /// `rust_site_scope`.
-    pub(super) fn rust_decl_is_visible_to(
-        &self,
-        importer: &str,
-        declarer: &str,
-        vis: &super::rust_site_scope::RustVis,
-    ) -> bool {
-        use super::rust_site_scope::RustVis;
-        if importer == declarer {
-            return true;
-        }
-        let Some(own_dir) = Self::rust_module_dir(declarer) else {
-            return false;
-        };
-        // A `#[path]` child is a module of the file that declares it, wherever
-        // the child's file sits.
-        let inside_by_path = |module_file: &str| {
-            let mut parent = self.rust_path_modules.get(importer);
-            for _ in 0..16 {
-                match parent {
-                    Some(file) if file == module_file => return true,
-                    Some(file) => parent = self.rust_path_modules.get(file),
-                    None => return false,
-                }
-            }
-            false
-        };
-        match vis {
-            RustVis::Open => true,
-            RustVis::Private => {
-                Self::rust_module_is_inside(importer, own_dir) || inside_by_path(declarer)
-            }
-            RustVis::Super => match own_dir.rsplit_once('/') {
-                Some((parent_dir, _)) => {
-                    Self::rust_module_is_inside(importer, parent_dir)
-                        || self
-                            .rust_path_modules
-                            .get(declarer)
-                            .is_some_and(|parent| parent == importer || inside_by_path(parent))
-                }
-                None => true,
-            },
-            RustVis::In(path) => {
-                let path = path.trim();
-                match self.resolve_import_path(declarer, "rust", path) {
-                    Some(module_file) => {
-                        Self::rust_module_dir(&module_file)
-                            .is_some_and(|dir| Self::rust_module_is_inside(importer, dir))
-                            || inside_by_path(&module_file)
-                    }
-                    // A path this index cannot follow: do not publish.
-                    None => false,
-                }
-            }
-        }
-    }
-
     /// Rust files whose published names the index cannot be sure it holds
     /// whole. See `rust_opaque_publishers`.
     pub(super) fn compute_rust_opaque_publishers(
@@ -2490,56 +2429,6 @@ impl Resolver {
     /// Every file a Rust `#[path = "x.rs"] mod x;` names, keyed to the file that
     /// declares it.
     ///
-    /// The module system makes the declaring file that module's parent: `super`
-    /// inside `x.rs` is the declaring module, wherever `x.rs` sits. The layout
-    /// rule `rust_module_dirs` applies (a leaf file's `super` is its directory's
-    /// `mod.rs`) is wrong for it, so a test module kept in a sibling file by
-    /// `#[path]` resolved `use super::*;` to the crate root and lost every type
-    /// of the module under test.
-    ///
-    /// The path is relative to the declaring file's directory. A file two
-    /// declarations claim has no single parent and is left out.
-    pub(super) fn compute_rust_path_modules(
-        &self,
-        extractions: &[Extraction],
-    ) -> BTreeMap<String, String> {
-        let mut claimed: BTreeMap<String, Option<String>> = BTreeMap::new();
-        for ext in extractions
-            .iter()
-            .filter(|ext| LangFamily::from_lang(&ext.language) == LangFamily::Rust)
-        {
-            for import in &ext.imports {
-                let declares_mod = rust_mod_declaration_name(&import.raw_import).is_some();
-                let Some(path) = import
-                    .module_specifier
-                    .strip_prefix("self::")
-                    .filter(|path| declares_mod && path.ends_with(".rs"))
-                else {
-                    continue;
-                };
-                let Some(target) = Self::normalize_rel(&Self::parent_dir(&ext.file_path), path)
-                else {
-                    continue;
-                };
-                if target == ext.file_path || !self.file_symbols.contains_key(&target) {
-                    continue;
-                }
-                claimed
-                    .entry(target)
-                    .and_modify(|declarer| {
-                        if declarer.as_deref() != Some(ext.file_path.as_str()) {
-                            *declarer = None;
-                        }
-                    })
-                    .or_insert_with(|| Some(ext.file_path.clone()));
-            }
-        }
-        claimed
-            .into_iter()
-            .filter_map(|(file, declarer)| declarer.map(|declarer| (file, declarer)))
-            .collect()
-    }
-
     /// What could rebind a macro name, per crate. A crate in which some Rust file
     /// does not record its macros is incomplete, and none of its macros is silent.
     ///
@@ -2612,7 +2501,7 @@ impl Resolver {
                 // children in their own directory; any other file in `dir/stem`.
                 let base = if matches!(stem, "lib" | "main" | "mod")
                     || declared_roots.contains(ext.file_path.as_str())
-                    || self.rust_path_modules.contains_key(&ext.file_path)
+                    || self.rust_module_graph.is_mod_base_root(&ext.file_path)
                 {
                     dir
                 } else {

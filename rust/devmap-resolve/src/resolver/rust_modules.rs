@@ -28,79 +28,7 @@ impl Resolver {
     /// file that is not there, so the worst case is the answer this rung gave
     /// before.
     pub(super) fn rust_module_dirs(&self, file: &str) -> Vec<String> {
-        let dir = Self::parent_dir(file);
-        let stem = file
-            .rsplit('/')
-            .next()
-            .unwrap_or(file)
-            .strip_suffix(".rs")
-            .unwrap_or_default();
-        // A directory module's file: its children are its siblings, not its
-        // descendants. A crate root a manifest names (`[lib] path =
-        // "lib/core.rs"`) is one whatever its stem, and that is decidable.
-        if stem.is_empty()
-            || matches!(stem, "mod" | "lib" | "main")
-            || self
-                .rust_declared_roots
-                .get(&dir)
-                .is_some_and(|roots| roots.contains(file))
-        {
-            return vec![dir];
-        }
-        let nested = if dir.is_empty() {
-            stem.to_string()
-        } else {
-            format!("{dir}/{stem}")
-        };
-        if nested == dir {
-            vec![dir]
-        } else {
-            vec![nested, dir]
-        }
-    }
-
-    /// The source root of the crate `file` belongs to — what `crate::` is
-    /// relative to.
-    ///
-    /// The longest ancestor path whose last component is `src`. Cargo requires
-    /// a crate's root to be `src/lib.rs` or `src/main.rs` (or a path named in
-    /// the manifest), so the innermost `src` above a file is its crate's root
-    /// in every layout this resolver can be pointed at, single-crate and
-    /// workspace alike.
-    ///
-    /// A manifest's own word beats the convention: the directory of a root
-    /// file `[lib] path` / `[[bin]] path` names is the root of every file
-    /// under it, unless a `src` nearer the file says otherwise (a deeper crate
-    /// nested inside it).
-    ///
-    /// Falls back to the literal `src`, which is what this rung probed
-    /// unconditionally before: a file with no `src` ancestor and no declared
-    /// root above it — `build.rs`, a `tests/` integration crate, a bare
-    /// script — keeps exactly the behaviour it had rather than gaining a guess.
-    pub(super) fn rust_crate_src_root(&self, file: &str) -> String {
-        let mut components: Vec<&str> = file.split('/').collect();
-        components.pop();
-        let mut by_convention = None;
-        let mut declared = None;
-        while !(by_convention.is_some() && declared.is_some()) {
-            let dir = components.join("/");
-            if declared.is_none() && self.rust_declared_roots.contains_key(&dir) {
-                declared = Some(dir.clone());
-            }
-            let Some(last) = components.last() else {
-                break;
-            };
-            if by_convention.is_none() && *last == "src" {
-                by_convention = Some(dir);
-            }
-            components.pop();
-        }
-        match (by_convention, declared) {
-            (Some(src), Some(declared)) if declared.len() > src.len() => declared,
-            (Some(src), _) => src,
-            (None, Some(declared)) => declared,
-            (None, None) => "src".to_string(),
-        }
+        self.rust_module_graph.child_base_dirs(file, false)
     }
 
     /// `rest` under the repo-relative directory `dir`; the root is `""`.
@@ -196,21 +124,19 @@ impl Resolver {
         }
     }
 
-    /// The root file(s) `crate` names from `file`. A crate root a manifest
-    /// declares is its own `crate`, which matters where two binaries share a
-    /// directory; anything else is every root its crate directory holds.
+    /// The root file(s) `crate` names from `file`.
     pub(super) fn consider_crate_root_files(&self, found: &mut Vec<String>, file: &str) {
-        let src_root = self.rust_crate_src_root(file);
-        if self
-            .rust_declared_roots
-            .get(&src_root)
-            .is_some_and(|roots| roots.contains(file))
-        {
-            self.consider_indexed(found, file.to_string());
+        let roots = self.rust_module_graph.crate_roots_of(file);
+        if !roots.is_empty() {
+            for candidate in roots {
+                self.consider_indexed(found, candidate);
+            }
             return;
         }
-        for candidate in self.rust_root_file_candidates(&src_root) {
-            self.consider_indexed(found, candidate);
+        for src_root in self.rust_module_graph.crate_src_dirs_of(file) {
+            for candidate in self.rust_root_file_candidates(&src_root) {
+                self.consider_indexed(found, candidate);
+            }
         }
     }
 
@@ -273,43 +199,84 @@ impl Resolver {
         vec![current]
     }
 
-    /// Indexed files the whole path names, with no segment popped.
-    ///
-    /// `resolve_import_path` walks a `use` by dropping a trailing type name
-    /// until a file appears. A call must not: `crate::resolver::Resolver`
-    /// would land on `resolver.rs` and then look the callee up there, which
-    /// is a different path from the one the author wrote.
-    pub(super) fn rust_module_files(&self, file: &str, path: &str) -> Vec<String> {
+    pub(super) fn rust_module_targets(&self, file: &str, path: &str) -> Vec<(String, Vec<String>)> {
         let mut found = Vec::new();
         if path == "self" {
-            self.consider_indexed(&mut found, file.to_string());
+            if self.file_symbols.contains_key(file) {
+                found.push((file.to_string(), Vec::new()));
+            }
             return found;
         }
         if path == "crate" {
-            self.consider_crate_root_files(&mut found, file);
-            return found;
+            let mut roots = Vec::new();
+            self.consider_crate_root_files(&mut roots, file);
+            return roots.into_iter().map(|r| (r, Vec::new())).collect();
         }
         if path == "super" {
-            if let Some(declaring) = self.rust_path_modules.get(file) {
-                self.consider_indexed(&mut found, declaring.clone());
-                return found;
+            let graph_hits: Vec<(String, Vec<String>)> = self
+                .rust_module_graph
+                .resolve_rel_path(file, 1, &[])
+                .into_iter()
+                .filter(|(f, _)| self.file_symbols.contains_key(f))
+                .collect();
+            if !graph_hits.is_empty() {
+                return graph_hits;
             }
-            let parent = Self::parent_dir(&self.rust_call_base(file));
-            self.consider_module_dir(&mut found, &parent);
-            return found;
+            if self.rust_module_graph.crate_roots_of(file).is_empty() {
+                let parent = Self::parent_dir(&self.rust_call_base(file));
+                let mut dirs = Vec::new();
+                self.consider_module_dir(&mut dirs, &parent);
+                return dirs.into_iter().map(|d| (d, Vec::new())).collect();
+            }
+            return Vec::new();
         }
         if let Some(tail) = path.strip_prefix("crate::") {
-            self.consider_module_rel(&mut found, &self.rust_crate_src_root(file), tail);
-            if found.is_empty() {
-                let mut roots = Vec::new();
-                self.consider_crate_root_files(&mut roots, file);
-                found = self.rust_module_through_globs(&roots, tail);
+            let segs: Vec<&str> = tail.split("::").collect();
+            let graph_hits: Vec<(String, Vec<String>)> = self
+                .rust_module_graph
+                .resolve_crate_path(file, &segs)
+                .into_iter()
+                .filter(|(f, _)| self.file_symbols.contains_key(f))
+                .collect();
+            if !graph_hits.is_empty() {
+                return graph_hits;
             }
-            return found;
+            let mut roots = Vec::new();
+            self.consider_crate_root_files(&mut roots, file);
+            let glob_hits = self.rust_module_through_globs(&roots, tail);
+            if !glob_hits.is_empty() {
+                return glob_hits.into_iter().map(|f| (f, Vec::new())).collect();
+            }
+            let mut rel_hits = Vec::new();
+            for src_root in self.rust_module_graph.crate_src_dirs_of(file) {
+                self.consider_module_rel(&mut rel_hits, &src_root, tail);
+            }
+            rel_hits.retain(|cand| {
+                !self
+                    .rust_module_graph
+                    .is_owned_by_disjoint_crate(file, cand)
+            });
+            return rel_hits.into_iter().map(|f| (f, Vec::new())).collect();
         }
         if let Some(tail) = path.strip_prefix("self::") {
-            self.consider_module_rel(&mut found, &self.rust_call_base(file), tail);
-            return found;
+            let segs: Vec<&str> = tail.split("::").collect();
+            let graph_hits: Vec<(String, Vec<String>)> = self
+                .rust_module_graph
+                .resolve_self_path(file, &segs)
+                .into_iter()
+                .filter(|(f, _)| self.file_symbols.contains_key(f))
+                .collect();
+            if !graph_hits.is_empty() {
+                return graph_hits;
+            }
+            let mut rel_hits = Vec::new();
+            self.consider_module_rel(&mut rel_hits, &self.rust_call_base(file), tail);
+            rel_hits.retain(|cand| {
+                !self
+                    .rust_module_graph
+                    .is_owned_by_disjoint_crate(file, cand)
+            });
+            return rel_hits.into_iter().map(|f| (f, Vec::new())).collect();
         }
         if let Some(rest) = path.strip_prefix("super::") {
             let mut hops = 1usize;
@@ -318,65 +285,111 @@ impl Resolver {
                 hops += 1;
                 tail = more;
             }
-            // A `#[path]` module's first `super` is its declaring file.
-            let (anchor, hops) = match self.rust_path_modules.get(file) {
-                Some(declaring) => (declaring.as_str(), hops - 1),
-                None => (file, hops),
-            };
-            let mut base = self.rust_call_base(anchor);
-            for _ in 0..hops {
-                base = Self::parent_dir(&base);
-            }
-            if tail.is_empty() {
-                self.consider_module_dir(&mut found, &base);
+            let segs: Vec<&str> = if tail.is_empty() {
+                Vec::new()
             } else {
-                self.consider_module_rel(&mut found, &base, tail);
+                tail.split("::").collect()
+            };
+            let graph_hits: Vec<(String, Vec<String>)> = self
+                .rust_module_graph
+                .resolve_rel_path(file, hops, &segs)
+                .into_iter()
+                .filter(|(f, _)| self.file_symbols.contains_key(f))
+                .collect();
+            if !graph_hits.is_empty() {
+                return graph_hits;
             }
-            return found;
+            if self.rust_module_graph.crate_roots_of(file).is_empty() {
+                let mut base = self.rust_call_base(file);
+                for _ in 0..hops {
+                    base = Self::parent_dir(&base);
+                }
+                let mut rel_hits = Vec::new();
+                if tail.is_empty() {
+                    self.consider_module_dir(&mut rel_hits, &base);
+                } else {
+                    self.consider_module_rel(&mut rel_hits, &base, tail);
+                }
+                return rel_hits.into_iter().map(|f| (f, Vec::new())).collect();
+            }
+            return Vec::new();
         }
         match self.rust_path_root(file, path) {
             RustPathRoot::Crate(src_root) => {
+                let lib_file = self.rust_library_file(&src_root);
                 if let Some((_, tail)) = path.split_once("::") {
-                    self.consider_module_rel(&mut found, &src_root, tail);
-                    if found.is_empty() {
+                    let segs: Vec<&str> = tail.split("::").collect();
+                    if let Some((f, inline)) = self
+                        .rust_module_graph
+                        .resolve_from_crate_root_file(&lib_file, &segs)
+                        .filter(|(f, _)| self.file_symbols.contains_key(f))
+                    {
+                        return vec![(f, inline)];
+                    }
+                    let mut rel_hits = Vec::new();
+                    self.consider_module_rel(&mut rel_hits, &src_root, tail);
+                    if rel_hits.is_empty() {
                         let mut roots = Vec::new();
-                        self.consider_indexed(&mut roots, self.rust_library_file(&src_root));
-                        found = self.rust_module_through_globs(&roots, tail);
+                        self.consider_indexed(&mut roots, lib_file);
+                        rel_hits = self.rust_module_through_globs(&roots, tail);
                     }
+                    return rel_hits.into_iter().map(|f| (f, Vec::new())).collect();
                 } else {
-                    // A crate *name* is the library target. A package with
-                    // both `lib.rs` and `main.rs` is not ambiguous to an
-                    // importer — the binary is not addressable by name — so
-                    // `main.rs` answers only when there is no library.
-                    self.consider_indexed(&mut found, self.rust_library_file(&src_root));
-                    if found.is_empty() {
-                        self.consider_indexed(&mut found, Self::rel_join(&src_root, "main.rs"));
+                    let mut root_hits = Vec::new();
+                    self.consider_indexed(&mut root_hits, lib_file);
+                    if root_hits.is_empty() {
+                        self.consider_indexed(&mut root_hits, Self::rel_join(&src_root, "main.rs"));
                     }
+                    return root_hits.into_iter().map(|f| (f, Vec::new())).collect();
                 }
             }
             RustPathRoot::Child => {
-                self.consider_module_rel(&mut found, &self.rust_call_base(file), path);
+                let graph_hits: Vec<(String, Vec<String>)> = self
+                    .rust_module_graph
+                    .resolve_self_path(file, &[path])
+                    .into_iter()
+                    .filter(|(f, _)| self.file_symbols.contains_key(f))
+                    .collect();
+                if !graph_hits.is_empty() {
+                    return graph_hits;
+                }
+                let mut rel_hits = Vec::new();
+                self.consider_module_rel(&mut rel_hits, &self.rust_call_base(file), path);
+                return rel_hits.into_iter().map(|f| (f, Vec::new())).collect();
             }
             RustPathRoot::Keyword | RustPathRoot::Ambiguous | RustPathRoot::Unknown => {}
         }
-        found
+        Vec::new()
     }
 
     pub(super) fn rust_exact_module(&self, file: &str, path: &str) -> RustModulePlace {
+        match self.rust_exact_module_target(file, path) {
+            None => RustModulePlace::Absent,
+            Some(Err(())) => RustModulePlace::Ambiguous,
+            Some(Ok((target, inline))) if inline.is_empty() => RustModulePlace::Unique(target),
+            Some(Ok(_)) => RustModulePlace::Absent,
+        }
+    }
+
+    pub(super) fn rust_exact_module_target(
+        &self,
+        file: &str,
+        path: &str,
+    ) -> Option<Result<(String, Vec<String>), ()>> {
         if !self.rust_path_within_index(path) || !path.split("::").all(Self::is_plain_ident) {
-            return RustModulePlace::Absent;
+            return None;
         }
         match self.rust_path_root(file, path) {
-            RustPathRoot::Unknown => RustModulePlace::Absent,
-            RustPathRoot::Ambiguous => RustModulePlace::Ambiguous,
+            RustPathRoot::Unknown => None,
+            RustPathRoot::Ambiguous => Some(Err(())),
             RustPathRoot::Keyword | RustPathRoot::Crate(_) | RustPathRoot::Child => {
-                let mut hits = self.rust_module_files(file, path);
+                let mut hits = self.rust_module_targets(file, path);
                 hits.sort();
                 hits.dedup();
                 match hits.len() {
-                    0 => RustModulePlace::Absent,
-                    1 => RustModulePlace::Unique(hits.remove(0)),
-                    _ => RustModulePlace::Ambiguous,
+                    0 => None,
+                    1 => Some(Ok(hits.remove(0))),
+                    _ => Some(Err(())),
                 }
             }
         }
@@ -438,15 +451,26 @@ impl Resolver {
         receiver: &str,
         callee: &str,
         bare_root_is_free: bool,
+        site: super::rust_site_scope::Site,
+        allow_unannotated_private: bool,
     ) -> Option<Resolution> {
+        use super::rust_site_scope::RustVisResult;
         if !Self::is_plain_ident(callee) {
             return None;
         }
-        // `fast_impl::gated()` beside `mod fast_impl { pub fn gated() }`: the
-        // module is this file, and its items are filed under the file's own
-        // namespace, so the path names a function this file declares. Only a
-        // module the extractor saw declared inline qualifies — a crate or a
-        // sibling file spelled the same way is not this file's function.
+        let check_vis = |target_file: &str, target_symbol: &str| {
+            if allow_unannotated_private {
+                self.rust_path_value_ref_visible_at(
+                    LangFamily::Rust,
+                    file,
+                    site,
+                    target_file,
+                    target_symbol,
+                )
+            } else {
+                self.rust_item_visible_at(LangFamily::Rust, file, site, target_file, target_symbol)
+            }
+        };
         if (bare_root_is_free || !Self::is_plain_ident(receiver))
             && self.names_inline_modules_only(file, receiver)
         {
@@ -455,8 +479,12 @@ impl Resolver {
             {
                 return None;
             }
+            let target_symbol = self.qualified_for(file, callee);
+            if let RustVisResult::Hidden { reason } = check_vis(file, &target_symbol) {
+                return Some(Resolution::Unresolved { reason });
+            }
             return Some(Resolution::SameFile {
-                target_symbol: self.qualified_for(file, callee),
+                target_symbol,
                 target_file: file.to_string(),
             });
         }
@@ -469,14 +497,42 @@ impl Resolver {
         {
             return None;
         }
-        match self.rust_exact_module(file, receiver) {
-            RustModulePlace::Ambiguous => return None,
-            RustModulePlace::Unique(module_file) => {
+        match self.rust_exact_module_target(file, receiver) {
+            Some(Err(())) => return None,
+            Some(Ok((module_file, inline_chain))) => {
+                if !inline_chain.is_empty() {
+                    let scope = self.rust_site_scope.get(&module_file)?;
+                    let decl_symbol = self.qualified_for(&module_file, callee);
+                    let in_expected_inline = scope.item_decls(&decl_symbol).is_some_and(|decls| {
+                        decls
+                            .iter()
+                            .any(|d| scope.module_chain_of(d.scope_id()) == inline_chain)
+                    });
+                    if !in_expected_inline {
+                        return None;
+                    }
+                    if self.symbol_kind_in(&module_file, callee) != Some(SymbolKind::Function) {
+                        return None;
+                    }
+                    if let RustVisResult::Hidden { reason } = check_vis(&module_file, &decl_symbol)
+                    {
+                        return Some(Resolution::Unresolved { reason });
+                    }
+                    return Some(Self::rust_module_resolution(
+                        file,
+                        &module_file,
+                        &decl_symbol,
+                        receiver,
+                    ));
+                }
                 let (decl_file, decl_name) = self.declaring_site(&module_file, callee);
                 let (target_file, target_symbol) =
                     self.lookup_in_package(&decl_file, &decl_name)?;
                 if self.symbol_kind_in(&target_file, &decl_name) != Some(SymbolKind::Function) {
                     return None;
+                }
+                if let RustVisResult::Hidden { reason } = check_vis(&target_file, &target_symbol) {
+                    return Some(Resolution::Unresolved { reason });
                 }
                 return Some(Self::rust_module_resolution(
                     file,
@@ -485,15 +541,15 @@ impl Resolver {
                     receiver,
                 ));
             }
-            RustModulePlace::Absent => {}
+            None => {}
         }
         let (module_path, type_name) = receiver.rsplit_once("::")?;
         if !Self::is_plain_ident(type_name) {
             return None;
         }
-        let module_file = match self.rust_exact_module(file, module_path) {
-            RustModulePlace::Unique(module_file) => module_file,
-            RustModulePlace::Ambiguous | RustModulePlace::Absent => return None,
+        let (module_file, _inline_chain) = match self.rust_exact_module_target(file, module_path) {
+            Some(Ok(hit)) => hit,
+            _ => return None,
         };
         let (type_file, type_name) = self.declaring_site(&module_file, type_name);
         if !self
@@ -509,11 +565,17 @@ impl Resolver {
             hits.iter().filter(|(path, _)| path == &type_file).collect();
         matched.sort();
         matched.dedup();
-        // Repeated inherent impls of one method used to share a qualified
-        // name, so dedup left one hit. The later body is `base@<start>`. That
-        // is still one method, and the path is one caller of the unsuffixed
-        // name, not a fan-out and not a miss.
         let (target_file, target_symbol) = Self::one_cfg_identity(&matched)?;
+        if let RustVisResult::Hidden { reason } = self.rust_type_and_member_visible_at(
+            LangFamily::Rust,
+            file,
+            site,
+            target_file,
+            &type_name,
+            target_symbol,
+        ) {
+            return Some(Resolution::Unresolved { reason });
+        }
         Some(Resolution::ReceiverType {
             target_symbol: target_symbol.clone(),
             target_file: target_file.clone(),

@@ -27,7 +27,7 @@ impl Resolver {
             Self::parent_dir(file)
         } else if hidden_somewhere && Self::visibility_hides_from_global_rung(family) {
             match family {
-                LangFamily::Rust => self.rust_crate_src_root(file),
+                LangFamily::Rust => self.rust_module_graph.crate_view_key(file),
                 _ => file.to_string(),
             }
         } else {
@@ -226,8 +226,7 @@ impl Resolver {
         {
             return true;
         }
-        family == LangFamily::Rust
-            && self.rust_crate_src_root(file) == self.rust_crate_src_root(path)
+        family == LangFamily::Rust && self.rust_module_graph.shares_crate_or_unowned(file, path)
     }
 
     /// Swift: whether the member `hit` (a `type_methods` entry) of the type
