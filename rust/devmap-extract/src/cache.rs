@@ -883,7 +883,11 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// including unmodified local factory spreads. A v101 cache row would keep
 /// stale `Partial` outcomes, missing factory methods, and unstripped Rust
 /// line-continuation literals.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "102";
+///
+/// v103 records Rust `impl` / `trait` method metadata (`RustScopeFacts.method_impls`)
+/// for `R-inherent` ranking and `dyn` trait filtering, and separates `#[cfg_attr(...)]`
+/// byte spans (`cfg_attr_spans`) from `#[cfg(...)]` gating spans (`cfg_spans`).
+pub const EXTRACTION_SCHEMA_VERSION: &str = "103";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

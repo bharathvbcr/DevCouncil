@@ -25,7 +25,10 @@ use super::*;
 /// local factory bindings, aliases, chained calls, and composed local-factory
 /// spreads) resolve against `"<factory>()"` object facts while deferring when a
 /// factory declares an explicit nominal class/interface return type.
-pub const RESOLUTION_REUSE_EPOCH: &str = "5";
+/// 6: Rust `Type::assoc_fn()` / `Self::assoc_fn()` / `self.m()` type-path rung
+/// (`R-use-scope`, `R-inline`, `R-cfg`, `R-inherent`), `dyn Trait` dispatch
+/// filtering via `method_impls`, and path-qualified tuple-struct constructors.
+pub const RESOLUTION_REUSE_EPOCH: &str = "6";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
