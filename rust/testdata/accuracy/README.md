@@ -136,7 +136,12 @@ Labels file shape:
   the build is an error (regenerate the labels).
 * `recall` rows are call sites with their true callee; `a|b` in `truth` means
   an edge to any one of them is the call (an interface method or one of its
-  implementations).
+  implementations). **Recall is pair recall.** A row counts as found when
+  the build has any use edge (every kind but `Contains`, `MemberOf`, `Imports`
+  and `Defines`) from `caller` to a `truth` symbol, at any confidence. That edge may come from a different call site in the same
+  caller, because the scorer matches on the (caller, callee) pair and never on
+  the site. So two calls from one caller to one callee are found or missed
+  together, and a found row does not show that DevMap bound that exact site.
 * `oracle` is a type checker's account of a language: every use of an in-repo
   function or method it bound, from every caller it read. Every confident
   Calls/References edge to a function or method from a covered caller is
@@ -275,8 +280,14 @@ Needs `rust-analyzer` and the `rust-src` component for the toolchain that runs
 in the checkout (`rustup component add rust-src`); without std sources every
 call that goes through a std type is unanswerable, so it refuses to start. It
 starts rust-analyzer with `CARGO_NET_OFFLINE` (pass `-online` for a checkout
-whose dependencies are not fetched) and a build directory of its own (the
-checkout is never written; `-target-dir` keeps one between runs).
+whose dependencies are not fetched) and a build directory of its own
+(`-target-dir` keeps one between runs), so build output stays out of the
+checkout. **The checkout is not read-only, though.** rust-analyzer runs
+`cargo metadata` in it, which writes a `Cargo.lock` into a checkout that has
+none (the golden test labels a copy of the fixture for that reason). It also
+runs the checkout's build scripts and proc-macros, which are arbitrary code
+and can write anywhere. Label a clone you can throw away, never a working tree.
+`-no-build-scripts` stops the build scripts.
 `-max-sites`, `-deadline-secs`, `-request-secs` and `-load-secs` bound it; the
 defaults are 2,000,000 sites, 4 h, 30 s and 15 min. `-no-references` labels
 calls only.
@@ -286,7 +297,9 @@ golden test (`cargo test -p devmap-rustlabel --test it golden -- --ignored`,
 `RUSTLABEL_UPDATE=1` to rewrite) keeps the file equal to the labeller; it is
 `#[ignore]`d because it needs rust-analyzer and `rust-src`, so a default run
 reports it as ignored, never as passed, and an explicit run without them
-fails. `the_rust_oracle_labels_name_the_fixture_build_and_score_it` (in
+fails. The `rustlabel-golden` job in `.github/workflows/ignored-tests.yml`
+installs both and runs it weekly and on demand. The job also fails unless
+exactly one test ran and passed. `the_rust_oracle_labels_name_the_fixture_build_and_score_it` (in
 `real_corpus_accuracy.rs`, runs everywhere) scores DevMap against the file:
 every id is one the build has, both recall classes are measured, every labelled
 site has its edge, and the one confident edge the oracle judges wrong is named
@@ -303,13 +316,28 @@ What a label is worth:
   `non_function_target`, `not_in_repo_name`), and `asked` against `-max-sites`
   carries the cap. A session that dies mid-run keeps its labels and counts the
   rest as `session_lost`; a workspace that does not load, or reports
-  `health: error`, produces no file.
+  `health: error`, produces no file. A run cut short (the session died, the
+  deadline passed, or `-max-sites` stopped it) still writes every output, but
+  **exits 3** and says why on stderr, because the labels file cannot show that
+  it covers only part of the checkout. Exit 1 is "could not label", and 2 is
+  usage.
 * "Defined outside the repository" (`external`) is an answer; it labels nothing
   and does not uncover the caller.
 * A site that spells no function name the corpus declares (nor a `use ... as`
   alias) is not asked (`not_in_repo_name`): it cannot bind in the repository.
   A function a macro generates under a name no `fn` item spells is invisible to
   that rule.
+* A call whose answer is not a function name the grammar saw is skipped as
+  `non_function_target`, and its caller **stays covered**. One way to get there
+  is a function a macro defines, when a real `fn` elsewhere has the same name,
+  so the site is asked. Another is a declaration inside a region the grammar
+  could not parse. The call is then in neither `recall` nor the oracle's
+  `uses`, so a confident DevMap edge from that caller for that call is judged
+  wrong, unless another site in the same caller makes the same pair a use. That
+  is fair when DevMap bound the namesake. It is not fair when DevMap
+  has a symbol for the real target, for example one the extractor recovered from
+  a region the grammar could not parse. This is one more reason precision is a
+  **lower bound**.
 * Trait methods: a call bound to a trait method's declaration has `truth`
   `decl|impl|impl...` (`textDocument/implementation`), the same shape as Go's
   interface dispatch; a call bound to a trait implementation's method also

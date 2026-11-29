@@ -379,6 +379,21 @@ fn an_answer_inside_a_function_that_is_not_its_name_is_not_a_function_target() {
     let o = run(&[("c.rs", C)], &mut stub, &limits());
     assert!(o.labels.recall.is_empty(), "{:?}", o.labels.recall);
     assert_eq!(o.report.skipped["non_function_target"], 1, "{:?}", o.report);
+    // The skip leaves the caller covered: its DevMap edges are still judged
+    // against the oracle, which holds no use for this call (the README's
+    // lower-bound caveat).
+    assert!(
+        o.labels.oracle[0]
+            .covered_callers
+            .contains(&"c.rs::caller".to_string()),
+        "{:?}",
+        o.labels.oracle[0].covered_callers
+    );
+    assert!(
+        o.labels.oracle[0].uses.is_empty(),
+        "{:?}",
+        o.labels.oracle[0].uses
+    );
     assert_accounted(&o);
 }
 
