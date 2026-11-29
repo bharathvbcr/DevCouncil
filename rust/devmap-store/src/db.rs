@@ -893,7 +893,6 @@ pub(crate) struct LazyWalk {
     #[cfg(test)]
     pub(crate) probe: Option<WalkProbe>,
     /// Overrides [`SOURCE_FRESHNESS_WALK_BUDGET`].
-    #[cfg(test)]
     pub(crate) budget: Option<std::time::Duration>,
     /// Overrides [`SOURCE_FRESHNESS_WALK_MAX_SOURCE_BYTES`].
     #[cfg(test)]
@@ -1018,6 +1017,12 @@ pub const SOURCE_FRESHNESS_MAX_AGE: std::time::Duration = std::time::Duration::f
 /// Queries beside a running walk never join it.
 pub const SOURCE_FRESHNESS_WALK_BUDGET: std::time::Duration =
     std::time::Duration::from_millis(1500);
+
+/// Walk budget for one-shot CLI queries when lazy source verification is
+/// enabled, so small repositories verify inline while large trees cancel within
+/// the CLI latency bound.
+pub const CLI_SOURCE_FRESHNESS_WALK_BUDGET: std::time::Duration =
+    std::time::Duration::from_millis(30);
 
 /// The most source text one lazy walk may hold in memory. The scan reads every
 /// indexable source into memory (the comparison needs their hashes), outside
@@ -3018,6 +3023,11 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
 ];
 
 impl Store {
+    /// Whether this store's connection mutex was poisoned by an earlier panic.
+    pub fn is_poisoned(&self) -> bool {
+        self.conn.is_poisoned()
+    }
+
     /// Page cache for a write connection, in KiB (negative = KiB, per SQLite).
     ///
     /// 64 MiB against SQLite's 2 MiB default. A generation write is a bulk

@@ -89,6 +89,9 @@ pub(crate) fn open_for_read(cli: &Cli) -> anyhow::Result<ReadStore> {
     if cli.db.is_none() {
         store.validate_repo_root(&cli.root_hint())?;
     }
+    if !cli.freshness_walk_disabled() {
+        store.enable_lazy_source_verification_with_budget(cli.cli_freshness_walk_budget());
+    }
     Ok(ReadStore::Plain(Box::new(store)))
 }
 
