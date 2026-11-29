@@ -123,7 +123,8 @@ fn reduce_to_v28(db: &Path) {
         .unwrap();
     }
     conn.execute_batch(
-        "ALTER TABLE file_payloads DROP COLUMN entry_wiring_json;
+        "ALTER TABLE generations DROP COLUMN policy_rule_set;
+         ALTER TABLE file_payloads DROP COLUMN entry_wiring_json;
          UPDATE reader_compat SET min_reader_schema = 28;
          PRAGMA user_version = 28;",
     )
@@ -802,7 +803,10 @@ fn racing_writers_and_readers_on_a_v28_store_converge_with_no_bad_state() {
             "a reader's refusal must say why: {outcome}"
         );
     }
-    assert_eq!(one::<i64>(&db, "PRAGMA user_version"), 29);
+    assert_eq!(
+        one::<i64>(&db, "PRAGMA user_version"),
+        i64::from(devmap_store::CURRENT_SCHEMA_VERSION)
+    );
     assert_eq!(
         one::<i64>(
             &db,
@@ -969,8 +973,8 @@ fn killing_the_migration_at_any_moment_leaves_the_store_whole() {
                 assert_eq!((blob, has_col), (0, 0), "stamped 28 but partly converted");
                 killed_28 += 1;
             }
-            29 => {
-                assert_eq!(text, 0, "STAMPED 29 WITH TEXT PAYLOADS");
+            v if v == i64::from(devmap_store::CURRENT_SCHEMA_VERSION) => {
+                assert_eq!(text, 0, "STAMPED {v} WITH TEXT PAYLOADS");
                 let null_wiring: i64 = conn
                     .query_row(
                         "SELECT COUNT(*) FROM file_payloads WHERE entry_wiring_json IS NULL",
@@ -986,7 +990,10 @@ fn killing_the_migration_at_any_moment_leaves_the_store_whole() {
         drop(conn);
         // Whatever happened, the next writer open completes it.
         drop(Store::open(&trial).expect("the survivor opens"));
-        assert_eq!(one::<i64>(&trial, "PRAGMA user_version"), 29);
+        assert_eq!(
+            one::<i64>(&trial, "PRAGMA user_version"),
+            i64::from(devmap_store::CURRENT_SCHEMA_VERSION)
+        );
         assert_eq!(
             one::<i64>(
                 &trial,
@@ -1257,7 +1264,10 @@ fn separate_processes_racing_the_migration_all_succeed() {
         failures.is_empty(),
         "racing processes failed: {failures:#?}"
     );
-    assert_eq!(one::<i64>(&db, "PRAGMA user_version"), 29);
+    assert_eq!(
+        one::<i64>(&db, "PRAGMA user_version"),
+        i64::from(devmap_store::CURRENT_SCHEMA_VERSION)
+    );
     assert_eq!(
         one::<i64>(
             &db,
@@ -1407,7 +1417,7 @@ fn a_migrated_store_refuses_a_v28_reader_by_its_floor() {
     drop(Store::open(&db).unwrap());
     assert_eq!(
         one::<i64>(&db, "SELECT min_reader_schema FROM reader_compat"),
-        29,
+        i64::from(devmap_store::MIN_READER_SCHEMA_VERSION),
         "the migration left the floor where a v28 reader would be admitted"
     );
     let _ = fs::remove_dir_all(&dir);

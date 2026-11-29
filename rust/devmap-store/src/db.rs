@@ -1298,6 +1298,11 @@ pub struct StoreStatus {
     /// read once, in the same snapshot. `Err` carries the read failure so a
     /// stamp that could not be read is never taken for current.
     pub resolver_stamp: std::result::Result<ResolverStamp, String>,
+    /// Policy exclusion rule-set stamp recorded on the latest generation.
+    pub policy_rule_set: Option<String>,
+    /// Whether the recorded policy rule-set stamp matches the current
+    /// `DEVMAP_INDEX_EXCLUDES` policy. `None` when no generation or no stamp.
+    pub policy_stamp_current: Option<bool>,
 }
 
 impl StoreStatus {
@@ -2740,7 +2745,14 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     ("paths", &["id", "path"]),
     (
         "generations",
-        &["id", "created_at", "head_sha", "analysis_json", "repo_root"],
+        &[
+            "id",
+            "created_at",
+            "head_sha",
+            "analysis_json",
+            "repo_root",
+            "policy_rule_set",
+        ],
     ),
     (
         "generation_nodes",

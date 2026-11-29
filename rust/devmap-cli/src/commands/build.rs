@@ -550,6 +550,8 @@ fn run_build(
     // daemon's drain carries them forward path by path rather than
     // carrying a number it can only ever raise.
     let discovery_inventory = devmap_store::DiscoveryInventory::of(&scanned.report, &manifests);
+    let excluded_by_policy = devmap_store::excluded_by_policy_inventory(&scanned.report);
+    let policy_rule_set = devmap_extract::PathPolicy::from_env().rule_set_stamp();
     let refused_count = discovery_inventory.refusals.len();
     let refusals_doc = refusals_json(&discovery_inventory);
     let over_limit_files = discovery_inventory.over_limit_files();
@@ -609,7 +611,9 @@ fn run_build(
         // while `status` answered "rebuild required", and the rebuild it
         // asked for came straight back here.
         let unchanged = file_delta.is_unchanged()
-            && discovery_inventory == store.latest_discovery_inventory()?;
+            && discovery_inventory == store.latest_discovery_inventory()?
+            && excluded_by_policy == store.latest_excluded_by_policy()?
+            && store.latest_policy_rule_set()?.as_deref() == Some(policy_rule_set.as_str());
         if unchanged {
             let file_count = scanned.sources.len();
             progress.stage(
@@ -1086,7 +1090,15 @@ fn run_build(
     // so nothing out here can separate them.
     let gen_id = progress.timed_split("persist:write", || {
         store
-            .save_generation_timed(&extractions, &resolution, &analysis, opts, &head_sha)
+            .save_generation_timed_with_policy(
+                &extractions,
+                &resolution,
+                &analysis,
+                opts,
+                &head_sha,
+                Some(&excluded_by_policy),
+                Some(&policy_rule_set),
+            )
             .map(|(gen_id, spent)| {
                 let parts = spent
                     .parts()

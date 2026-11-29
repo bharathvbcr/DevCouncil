@@ -13,8 +13,11 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
-/// v29's one column. A store this build created is reduced with this first and
-/// then [`REDUCE_V28_TO_V27`]: the columns come off in the reverse of the order
+/// v30's one column on `generations`.
+pub const REDUCE_V30_TO_V29: &str = "ALTER TABLE generations DROP COLUMN policy_rule_set;";
+
+/// v29's one column. A store this build created is reduced with [`REDUCE_V30_TO_V29`],
+/// this, and then [`REDUCE_V28_TO_V27`]: the columns come off in the reverse of the order
 /// the ladder adds them, which is also what makes a re-walked store's column
 /// order the fresh store's.
 pub const REDUCE_V29_TO_V28: &str = "ALTER TABLE file_payloads DROP COLUMN entry_wiring_json;";

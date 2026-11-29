@@ -2232,6 +2232,20 @@ generation {latest}; run `devmap status` to re-verify",
             )
         });
         let resolver_stamp = Self::resolver_stamp_on(&snapshot).map_err(|error| error.to_string());
+        let policy_rule_set: Option<String> = match latest {
+            Some(gen_id) => snapshot
+                .query_row(
+                    "SELECT policy_rule_set FROM generations WHERE id = ?1",
+                    params![gen_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten(),
+            None => None,
+        };
+        let policy_stamp_current = policy_rule_set
+            .as_deref()
+            .map(|stamp| stamp == devmap_extract::PathPolicy::from_env().rule_set_stamp());
         Ok(StoreStatus {
             db_path: db_path.to_string(),
             latest_generation: latest,
@@ -2255,6 +2269,8 @@ generation {latest}; run `devmap status` to re-verify",
             repo_root,
             provenance_error,
             resolver_stamp,
+            policy_rule_set,
+            policy_stamp_current,
         })
     }
 
@@ -2497,6 +2513,48 @@ generation {latest}; run `devmap status` to re-verify",
         drop(stmt);
         drop(snapshot);
         Ok(inventory)
+    }
+
+    /// The latest generation's paths excluded by [`devmap_extract::PathPolicy`].
+    pub fn latest_excluded_by_policy(&self) -> Result<Vec<DiscoveryRefusal>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT path, reason FROM generation_coverage_gaps
+             WHERE generation_id = ?1 AND gap = ?2
+             ORDER BY path ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![generation, crate::GAP_EXCLUDED_BY_POLICY], |row| {
+                Ok(DiscoveryRefusal {
+                    path: row.get(0)?,
+                    reason: row.get(1)?,
+                })
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        drop(stmt);
+        drop(snapshot);
+        Ok(rows)
+    }
+
+    /// The latest generation's recorded corpus-policy rule-set stamp, if any.
+    pub fn latest_policy_rule_set(&self) -> Result<Option<String>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+            return Ok(None);
+        };
+        let stamp: Option<String> = snapshot
+            .query_row(
+                "SELECT policy_rule_set FROM generations WHERE id = ?1",
+                params![generation],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        drop(snapshot);
+        Ok(stamp)
     }
 
     /// The partial-parse rows of the latest generation whose reason contains
