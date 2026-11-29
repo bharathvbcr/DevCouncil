@@ -67,6 +67,9 @@ pub(super) fn unparsed_extraction(
         dynamic_dispatch: Vec::new(),
         tu_private_statics: Vec::new(),
         java_facts: None,
+        cpp_usings: Vec::new(),
+        cpp_namespace_scopes: Vec::new(),
+        cpp_using_extracted: false,
     }
 }
 
@@ -321,6 +324,9 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
         dynamic_dispatch: Vec::new(),
         tu_private_statics: Vec::new(),
         java_facts: None,
+        cpp_usings: Vec::new(),
+        cpp_namespace_scopes: Vec::new(),
+        cpp_using_extracted: false,
     }
 }
 

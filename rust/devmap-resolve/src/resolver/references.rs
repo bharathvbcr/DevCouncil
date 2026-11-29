@@ -275,6 +275,15 @@ impl Resolver {
             }
         }
 
+        // C++ namespace-qualified or alias-qualified non-call reference
+        // (`&a::b::foo`, `alias::MyType`).
+        if family == LangFamily::CStyle && cpp_using::is_cpp_extraction(ext) {
+            if let Some(edge) = self.resolve_cpp_qualified_reference(ext, reference, receiver, name)
+            {
+                return Some(edge);
+            }
+        }
+
         // X47. 1b, the reference half of X42: an implicit receiver dispatches
         // on the type the reference is written inside. `bus.subscribe(
         // self.on_done)` names `Service.on_done` — the method used as a value —

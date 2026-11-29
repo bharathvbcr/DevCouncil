@@ -2176,6 +2176,25 @@ pub struct Extraction {
     /// languages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub java_facts: Option<JavaFacts>,
+    /// C++ `using` declarations, `using namespace` directives, and
+    /// `namespace alias = ...` definitions extracted for this file (M2).
+    ///
+    /// Sorted and capped at [`MAX_CPP_USINGS_PER_FILE`]; empty for non-C++
+    /// files and pre-M2 payloads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cpp_usings: Vec<CppUsingFact>,
+    /// C++ `namespace` block spans and canonical paths in this file (M3).
+    ///
+    /// Sorted and capped at [`MAX_CPP_NAMESPACE_SCOPES_PER_FILE`]; empty for
+    /// non-C++ files and pre-M2 payloads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cpp_namespace_scopes: Vec<CppNamespaceScope>,
+    /// Capability marker set to `true` when the C++ `using`/namespace extractor
+    /// completed for this file. Pre-M2 serialized payloads deserialize this as
+    /// `false`, telling the resolver to fail closed (`Unmodelled`) rather than
+    /// assume the file has zero `using` declarations or directives.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cpp_using_extracted: bool,
 }
 
 /// Cap on each side-table vector in [`JavaFacts`], matching the per-file
@@ -2246,6 +2265,76 @@ pub struct JavaFacts {
     /// the Type namespace without turning field accesses into ledger rows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub static_receiver_sites: Vec<usize>,
+}
+
+/// Maximum number of C++ `using` / `namespace alias` facts retained per file.
+pub const MAX_CPP_USINGS_PER_FILE: usize = 4_096;
+
+/// Maximum number of C++ `namespace` block scopes retained per file.
+pub const MAX_CPP_NAMESPACE_SCOPES_PER_FILE: usize = 4_096;
+
+/// What kind of C++ `using` or namespace-alias statement a [`CppUsingFact`] records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CppUsingKind {
+    /// `using ext::trimx;`, `using ::ext::trimx;`, `using ns::a::foo;`
+    Declaration,
+    /// `using namespace ext;`, `using namespace a::b;`
+    Directive,
+    /// `namespace alias = a::b;`, `namespace alias = ::a::b;`
+    NamespaceAlias,
+}
+
+/// One C++ `using` declaration, `using namespace` directive, or
+/// `namespace alias = ...` statement extracted from a C++ translation unit (M2).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CppUsingFact {
+    pub kind: CppUsingKind,
+    /// Byte offset of the statement itself; in non-class scopes lookup only
+    /// sees facts whose `start_byte` precedes the use site.
+    pub start_byte: usize,
+    /// Enclosing lexical scope span (`translation_unit`, namespace body,
+    /// `compound_statement` block, or class body) where this statement applies.
+    pub scope_span: TextRange,
+    /// Enclosing namespace path segments at the site of this statement
+    /// (outermost first; empty at global scope).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enclosing_namespace: Vec<String>,
+    /// Whether the target path starts with `::` (global-qualified).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leading_global: bool,
+    /// Qualified target path segments:
+    /// - `Declaration` (`using a::b::foo;`): `["a", "b", "foo"]`
+    /// - `Directive` (`using namespace a::b;`): `["a", "b"]`
+    /// - `NamespaceAlias` (`namespace x = a::b;`): `["a", "b"]`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_path: Vec<String>,
+    /// Imported bare name for `Declaration` (`"foo"`), alias name for
+    /// `NamespaceAlias` (`"x"`), or `None` for `Directive`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_name: Option<String>,
+    /// True when this `using` sits directly inside a class/struct body
+    /// (`field_declaration_list`, e.g. `using Base::f;`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_class_scope: bool,
+}
+
+/// One C++ `namespace` block's lexical body span and canonical path (M3).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CppNamespaceScope {
+    /// Byte span of the `namespace_definition`'s body (`declaration_list`).
+    pub span: TextRange,
+    /// Full enclosing namespace path segments from outermost to this block
+    /// (e.g. `["a", "b"]`; `"anon"` for an anonymous namespace segment).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<String>,
+    /// True when this namespace block (or an ancestor) is anonymous
+    /// (`namespace { ... }`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_anonymous: bool,
+    /// True when this namespace block is declared `inline namespace ...`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_inline: bool,
 }
 
 /// What a [`JvmDeclFact`] declares. Not the symbol kind: a companion is a fact
@@ -2489,6 +2578,14 @@ pub struct LocalBinding {
 }
 
 impl Extraction {
+    /// The innermost C++ `namespace` block whose body contains `byte`, if any.
+    pub fn cpp_namespace_at(&self, byte: usize) -> Option<&CppNamespaceScope> {
+        self.cpp_namespace_scopes
+            .iter()
+            .filter(|scope| scope.span.start_byte <= byte && byte <= scope.span.end_byte)
+            .min_by_key(|scope| scope.span.end_byte - scope.span.start_byte)
+    }
+
     /// The implicit-`this` expression of the innermost scope-function lambda
     /// containing `byte`, if any.
     pub fn scope_receiver_at(&self, byte: usize) -> Option<&str> {
@@ -2916,6 +3013,27 @@ mod tests {
         assert_eq!(confidence_millis(-1.0), 0, "below 0 clamps to zero");
         assert_eq!(confidence_millis(0.0), 0);
         assert_eq!(confidence_millis(1.0), 1000);
+    }
+
+    #[test]
+    fn pre_m2_extraction_json_defaults_cpp_using_extracted_to_false() {
+        let json = r#"{
+            "file_path": "old.cpp",
+            "language": "cpp",
+            "content_hash": 123,
+            "engine": {"TreeSitter": {"grammar": "cpp", "grammar_version": 14}},
+            "parse_outcome": "Clean",
+            "symbols": [],
+            "imports": [],
+            "calls": [],
+            "exports": [],
+            "references": [],
+            "diagnostics": []
+        }"#;
+        let ext: Extraction = serde_json::from_str(json).expect("pre-M2 json must deserialize");
+        assert!(!ext.cpp_using_extracted);
+        assert!(ext.cpp_usings.is_empty());
+        assert!(ext.cpp_namespace_scopes.is_empty());
     }
 }
 

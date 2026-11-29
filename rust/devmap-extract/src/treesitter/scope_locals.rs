@@ -1530,6 +1530,8 @@ pub(super) fn is_inside_import_or_export(node: Node) -> bool {
                 | "import_clause"
                 | "use_declaration"
                 | "use_list"
+                | "using_declaration"
+                | "namespace_alias_definition"
         ) {
             return true;
         }

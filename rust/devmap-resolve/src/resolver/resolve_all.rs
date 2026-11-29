@@ -586,6 +586,7 @@ impl Resolver {
                     // type that lives outside the index binds nothing in it.
                     // What it cannot tell falls through to the rungs below.
                     let mut go_class: Option<UnresolvedClass> = None;
+                    let mut cpp_class: Option<UnresolvedClass> = None;
                     // A Rust receiver typed to an indexed struct or enum that
                     // declares, derefs to, inherits and is blanket-supplied no
                     // member of this name (set by the typed-receiver rung).
@@ -1419,6 +1420,38 @@ impl Resolver {
                         }
                     }
 
+                    // 2b'''. C++ `using` declarations/directives and enclosing-namespace
+                    // lookup (M2 + M3, `cpp_using.rs`). Runs before `SameFile` so
+                    // block-scoped `using ext::f;` shadows an outer same-file global `f`
+                    // (C7) and enclosing namespace `n::f` hides global `f` (C5), while
+                    // class members still hide outer `using` (C8). Returns `Unmodelled`
+                    // when no `using`/namespace evidence applies so ADL (`C9`) and
+                    // transitive includes (`C11`) keep the existing global ladder.
+                    if resolution.is_none()
+                        && family == LangFamily::CStyle
+                        && call.receiver_expr.is_none()
+                        && cpp_using::is_cpp_extraction(ext)
+                    {
+                        match self.resolve_cpp_bare_call(ext, call) {
+                            cpp_using::CppBareVerdict::Bind(found) => {
+                                resolution = Some(Arc::new(found));
+                            }
+                            cpp_using::CppBareVerdict::External { module, reason } => {
+                                resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                cpp_class = Some(UnresolvedClass::External { module });
+                            }
+                            cpp_using::CppBareVerdict::Ambiguous { class, reason } => {
+                                resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                cpp_class = Some(class);
+                            }
+                            cpp_using::CppBareVerdict::PreM2Unmodelled { reason } => {
+                                resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                cpp_class = Some(self.bare_name_miss(&call.callee_name));
+                            }
+                            cpp_using::CppBareVerdict::Unmodelled => {}
+                        }
+                    }
+
                     // 2c. Same-file symbol resolution.
                     //
                     // Runs *after* the import rungs and only for a call this file
@@ -1538,6 +1571,36 @@ impl Resolver {
                                 resolution = Some(self.dispatch_through_interface(
                                     ext, call, sink, &own, direct, targets,
                                 ));
+                            }
+                        }
+                    }
+
+                    // 2c''. C++ qualified call routing (`ns::f()`, `a::b::f()`,
+                    // `alias::f()`, `::f()`, `a::S::m()`). Runs before Rung 2d so
+                    // namespace-qualified calls and namespace aliases bind to their
+                    // exact namespace rather than falling through to bare type lookup.
+                    if resolution.is_none()
+                        && family == LangFamily::CStyle
+                        && cpp_using::is_cpp_extraction(ext)
+                    {
+                        if let Some(recv) = call.receiver_expr.as_deref() {
+                            match self.resolve_cpp_qualified_call(ext, call, recv) {
+                                cpp_using::CppQualifiedVerdict::Bind(found) => {
+                                    resolution = Some(Arc::new(found));
+                                }
+                                cpp_using::CppQualifiedVerdict::External { module, reason } => {
+                                    resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                    cpp_class = Some(UnresolvedClass::External { module });
+                                }
+                                cpp_using::CppQualifiedVerdict::Ambiguous { reason } => {
+                                    resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                    cpp_class = Some(UnresolvedClass::Unresolved);
+                                }
+                                cpp_using::CppQualifiedVerdict::Unresolved { reason } => {
+                                    resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                    cpp_class = Some(self.bare_name_miss(&call.callee_name));
+                                }
+                                cpp_using::CppQualifiedVerdict::Unmatched => {}
                             }
                         }
                     }
@@ -2148,7 +2211,7 @@ impl Resolver {
                         let class = if typed_member_absent {
                             UnresolvedClass::UnresolvedMember
                         } else {
-                            go_class.unwrap_or_else(|| {
+                            cpp_class.or(go_class).unwrap_or_else(|| {
                                 match self.classify_unresolved(
                                     &ext.file_path,
                                     family,

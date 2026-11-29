@@ -1499,3 +1499,143 @@ fn c_family_cfg_copy_split_only_splits_across_preproc_or_objc_impl_scopes() {
         two_impls.tu_private_statics
     );
 }
+
+#[test]
+fn cpp_using_and_namespace_scopes_extract_all_forms_and_round_trip() {
+    let src = concat!(
+        "using ext::trimx;\n",
+        "using ::global_ns::helper;\n",
+        "using namespace std;\n",
+        "namespace alias = a::b;\n",
+        "enum class Color { Red };\n",
+        "using enum Color;\n",
+        "namespace a {\n",
+        "  inline namespace v1 {\n",
+        "    int f() { return 1; }\n",
+        "  }\n",
+        "  namespace {\n",
+        "    int secret() { return 2; }\n",
+        "  }\n",
+        "  namespace b {\n",
+        "    using namespace inner;\n",
+        "    int run() {\n",
+        "      using local_ext::bar;\n",
+        "      int x = bar();\n",
+        "      int y = a::b::f();\n",
+        "      int z = ::ext::trimx();\n",
+        "      int w = ::top_fn();\n",
+        "      return x + y + z + w;\n",
+        "    }\n",
+        "  }\n",
+        "}\n",
+    );
+    let ext = extract_file("unit.cpp", src);
+    assert!(
+        ext.cpp_using_extracted,
+        "C++ extraction must set cpp_using_extracted = true"
+    );
+
+    // Check extracted `using` facts (Declaration, Directive, NamespaceAlias; `using enum` skipped).
+    assert!(
+        ext.cpp_usings.iter().any(|u| {
+            u.kind == CppUsingKind::Declaration
+                && !u.leading_global
+                && u.target_path == vec!["ext", "trimx"]
+                && u.local_name.as_deref() == Some("trimx")
+                && u.enclosing_namespace.is_empty()
+        }),
+        "missing `using ext::trimx;`: {:?}",
+        ext.cpp_usings
+    );
+    assert!(
+        ext.cpp_usings.iter().any(|u| {
+            u.kind == CppUsingKind::Declaration
+                && u.leading_global
+                && u.target_path == vec!["global_ns", "helper"]
+                && u.local_name.as_deref() == Some("helper")
+        }),
+        "missing `using ::global_ns::helper;`: {:?}",
+        ext.cpp_usings
+    );
+    assert!(
+        ext.cpp_usings.iter().any(|u| {
+            u.kind == CppUsingKind::Directive
+                && u.target_path == vec!["std"]
+                && u.local_name.is_none()
+        }),
+        "missing `using namespace std;`: {:?}",
+        ext.cpp_usings
+    );
+    assert!(
+        ext.cpp_usings.iter().any(|u| {
+            u.kind == CppUsingKind::NamespaceAlias
+                && u.local_name.as_deref() == Some("alias")
+                && u.target_path == vec!["a", "b"]
+        }),
+        "missing `namespace alias = a::b;`: {:?}",
+        ext.cpp_usings
+    );
+    assert!(
+        !ext.cpp_usings
+            .iter()
+            .any(|u| u.local_name.as_deref() == Some("Color")),
+        "`using enum Color;` must not be emitted as a function/namespace using: {:?}",
+        ext.cpp_usings
+    );
+    // Block-scoped `using local_ext::bar;` keeps enclosing namespace `["a", "b"]`
+    // and a narrower scope span than the whole file.
+    let block_u = ext
+        .cpp_usings
+        .iter()
+        .find(|u| u.local_name.as_deref() == Some("bar"))
+        .expect("block-scoped `using local_ext::bar;`");
+    assert_eq!(block_u.enclosing_namespace, vec!["a", "b"]);
+    assert!(block_u.scope_span.end_byte - block_u.scope_span.start_byte < src.len());
+
+    // Check extracted namespace scopes (outer `a`, inline `a::v1`, anonymous `a::anon`, nested `a::b`).
+    assert!(
+        ext.cpp_namespace_scopes
+            .iter()
+            .any(|ns| ns.path == vec!["a", "v1"] && ns.is_inline && !ns.is_anonymous),
+        "inline namespace a::v1 must be recorded: {:?}",
+        ext.cpp_namespace_scopes
+    );
+    assert!(
+        ext.cpp_namespace_scopes
+            .iter()
+            .any(|ns| ns.path == vec!["a", "anon"] && ns.is_anonymous),
+        "anonymous namespace inside a must be recorded: {:?}",
+        ext.cpp_namespace_scopes
+    );
+    assert!(
+        ext.cpp_namespace_scopes
+            .iter()
+            .any(|ns| ns.path == vec!["a", "b"] && !ns.is_anonymous),
+        "nested namespace a::b must be recorded: {:?}",
+        ext.cpp_namespace_scopes
+    );
+
+    // Qualified calls must preserve their full qualifier path (never stripped to bare or inner segment).
+    let receiver_of = |callee: &str| -> Option<String> {
+        ext.calls
+            .iter()
+            .find(|c| c.callee_name == callee)
+            .and_then(|c| c.receiver_expr.clone())
+    };
+    assert_eq!(receiver_of("f").as_deref(), Some("a::b"));
+    assert_eq!(receiver_of("trimx").as_deref(), Some("::ext"));
+    assert_eq!(receiver_of("top_fn").as_deref(), Some("::"));
+
+    // Durable store JSON round-trip preserves `cpp_usings`, `cpp_namespace_scopes`, and `cpp_using_extracted`.
+    let durable = ext.for_durable_store();
+    let json = serde_json::to_string(&durable).expect("serialize durable extraction");
+    let reloaded: Extraction = serde_json::from_str(&json).expect("deserialize durable extraction");
+    assert_eq!(reloaded.cpp_usings, ext.cpp_usings);
+    assert_eq!(reloaded.cpp_namespace_scopes, ext.cpp_namespace_scopes);
+    assert!(reloaded.cpp_using_extracted);
+
+    // Plain C files must keep `cpp_using_extracted == false`.
+    let c_ext = extract_file("plain.c", "int f(void) { return 1; }\n");
+    assert!(!c_ext.cpp_using_extracted);
+    assert!(c_ext.cpp_usings.is_empty());
+}

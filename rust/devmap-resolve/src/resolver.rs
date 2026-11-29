@@ -837,6 +837,9 @@ pub struct Resolver {
     /// the candidates: `None` is the ambiguous case, so an ambiguous basename
     /// costs one entry rather than a growing list.
     unique_basename: BTreeMap<String, Option<String>>,
+    /// Corpus-wide C++ namespace and symbol index for M2/M3 `using` and
+    /// namespace lookup (`cpp_using.rs`).
+    cpp_index: cpp_using::CppIndex,
 }
 
 impl Default for Resolver {
@@ -957,6 +960,7 @@ impl Resolver {
             rust_blanket_methods: BTreeMap::new(),
             max_indexed_path_depth: 0,
             unique_basename: BTreeMap::new(),
+            cpp_index: cpp_using::CppIndex::default(),
         }
     }
 }
@@ -1005,6 +1009,8 @@ pub use resolve_all::{
 };
 
 mod candidates;
+
+mod cpp_using;
 
 mod rust_modules;
 
