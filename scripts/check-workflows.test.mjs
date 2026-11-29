@@ -10,6 +10,7 @@ import {
   membersOutOfScope,
   pipesCurlToShell,
   readWorkflows,
+  rustlabelGoldenMissing,
   cargoStepsMissingLocked,
   structuralFailures,
   testsupportPathsMissing,
@@ -780,6 +781,37 @@ jobs:
       assert.doesNotMatch(job[1], /matrix\.(?:dist_args|install_dist|packages_install)/);
       assert.doesNotMatch(source, /sh\.rustup\.rs/);
       assert.doesNotMatch(source, /cargo-dist-installer\.sh/);
+    });
+  });
+
+  describe("rustlabel golden runner", () => {
+    const ignoredYaml = readFileSync(
+      fileURLToPath(new URL("../.github/workflows/ignored-tests.yml", import.meta.url)),
+      "utf8",
+    );
+
+    it("accepts ignored-tests.yml as committed", () => {
+      assert.deepEqual(rustlabelGoldenMissing(ignoredYaml, "ignored-tests.yml"), []);
+    });
+
+    it("rejects a runner without the components, the exact test, or the one-passed guard", () => {
+      const noInstall = ignoredYaml.replace("rustup component add rust-analyzer rust-src", "true");
+      assert.ok(
+        rustlabelGoldenMissing(noInstall, "w").some((f) => f.includes("rustup component add")),
+      );
+      const notExact = ignoredYaml.replace(" --exact", "");
+      assert.ok(rustlabelGoldenMissing(notExact, "w").some((f) => f.includes("--exact --ignored")));
+      const noGuard = ignoredYaml.replaceAll("1 passed", "passed");
+      assert.ok(rustlabelGoldenMissing(noGuard, "w").some((f) => f.includes("exactly one test")));
+    });
+
+    it("does not count a commented-out step", () => {
+      const commented = ignoredYaml
+        .split("\n")
+        .map((line) => (line.includes("golden::the_fixture_labels") ? `# ${line}` : line))
+        .join("\n");
+      assert.ok(rustlabelGoldenMissing(commented, "w").some((f) => f.includes("--exact --ignored")));
+      assert.equal(rustlabelGoldenMissing("jobs: {}\n", "w").length, 3);
     });
   });
 });

@@ -85,6 +85,46 @@ jobs:
         working-directory: rust
         run: "cargo test --locked -p devmap-query --test it -- tooltip_security:: --ignored --nocapture"
 
+  rustlabel-golden:
+    name: rustlabel labels the Rust fixture as committed
+    # rust/testdata/accuracy/rust.labels.json is rustlabel's output on the Rust
+    # fixture, and the scorer test in devmap-analyze trusts it. Only this job
+    # holds the file equal to the labeller: the golden test needs rust-analyzer
+    # and rust-src, so every other run reports it as ignored.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-on-failure: true
+          workspaces: rust
+      # For the toolchain rust-toolchain.toml pins: the test copies that file
+      # beside the fixture, so the same toolchain runs there.
+      - name: Install rust-analyzer and rust-src
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          rustup component add rust-analyzer rust-src
+          rust-analyzer --version
+          src="$(rustc --print sysroot)/lib/rustlib/src/rust/library"
+          test -d "$src" || { echo "::error::rust-src is not installed: $src is missing"; exit 1; }
+      # The test panics "NOT RUN" when a prerequisite is missing. A filter that
+      # matches nothing exits 0 too, so the job also requires that exactly one
+      # test ran and passed.
+      - name: Golden labels
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/rustlabel-golden.log"
+          cargo test --locked -p devmap-rustlabel --test it -- golden::the_fixture_labels_match_the_committed_file --exact --ignored --nocapture 2>&1 | tee "$log"
+          grep -q '^test result: ok\. 1 passed;' "$log" || { echo "::error::the rustlabel golden test did not run exactly once; that is not a pass"; exit 1; }
+
   claude-plugin:
     name: emitted plugin passes `claude plugin validate --strict`
     runs-on: ubuntu-latest
