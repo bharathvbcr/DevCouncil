@@ -395,7 +395,7 @@ impl Run<'_> {
         let Some(decl) = facts.fn_decls.get(&byte) else {
             return Resolved::NotAFunction;
         };
-        match self.namer.target_at(file, byte) {
+        match self.namer.target_at(file, byte, &decl.name) {
             Some(target) => Resolved::Function {
                 target,
                 name: decl.name.clone(),
