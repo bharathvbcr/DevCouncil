@@ -1236,3 +1236,229 @@ fn section_10_3_static_receiver_generic_annotated_and_anon_member_types_bind() {
         dump(&r)
     );
 }
+
+// ======================================= attacker audit regression pins (#48)
+
+/// J-P02 (BLOCK-3): Per JLS 8.4.8.2, an interface's `static` method is NOT
+/// inherited by an implementing class, so `import static c.Impl.*;` must never
+/// bind `Iface.ifaceOnly`, while direct `import static p.Iface.ifaceOnly;` and
+/// `import static p.Iface.*;` still bind it.
+#[test]
+fn interface_static_method_is_not_inherited_by_static_star_on_implementing_class() {
+    let iface = "package p;\npublic interface Iface {\n  static void ifaceOnly() { }\n}\n";
+    let impl_cls = "package c;\nimport p.Iface;\npublic class Impl implements Iface { }\n";
+    let via_impl_star =
+        "package q;\nimport static c.Impl.*;\npublic class ViaImpl {\n  void f() { ifaceOnly(); }\n}\n";
+    let direct_single =
+        "package q;\nimport static p.Iface.ifaceOnly;\npublic class DirectSingle {\n  void f() { ifaceOnly(); }\n}\n";
+    let direct_star =
+        "package q;\nimport static p.Iface.*;\npublic class DirectStar {\n  void f() { ifaceOnly(); }\n}\n";
+    let r = resolve(&[
+        ("p/Iface.java", iface),
+        ("c/Impl.java", impl_cls),
+        ("q/ViaImpl.java", via_impl_star),
+        ("q/DirectSingle.java", direct_single),
+        ("q/DirectStar.java", direct_star),
+    ]);
+    assert!(
+        !reaches(&r, "q/ViaImpl.java", "p/Iface.java"),
+        "JLS 8.4.8.2: Impl does not inherit Iface.ifaceOnly, so import static c.Impl.* must not bind it: {:#?}",
+        dump(&r)
+    );
+    assert!(
+        r.edges
+            .iter()
+            .any(|e| e.source_file == "q/DirectSingle.java"
+                && e.edge_kind == EdgeKind::Calls
+                && e.target_file == "p/Iface.java"
+                && e.target_symbol.ends_with("ifaceOnly")),
+        "direct single static import on interface must still bind: {:#?}",
+        dump(&r)
+    );
+    assert!(
+        r.edges.iter().any(|e| e.source_file == "q/DirectStar.java"
+            && e.edge_kind == EdgeKind::Calls
+            && e.target_file == "p/Iface.java"
+            && e.target_symbol.ends_with("ifaceOnly")),
+        "direct star static import on interface must still bind: {:#?}",
+        dump(&r)
+    );
+}
+
+/// J-P02b (BLOCK-3): Inside `class Impl implements Iface`, an interface
+/// `static` method `Iface.m` is not inherited and must not shadow
+/// `import static other.Real.m;`, while an interface `default` method `Iface.d`
+/// remains inherited.
+#[test]
+fn interface_static_method_does_not_shadow_static_import_in_implementing_class() {
+    let iface =
+        "package p;\npublic interface Iface {\n  static void m() { }\n  default void d() { }\n}\n";
+    let real = "package other;\npublic class Real {\n  public static void m() { }\n}\n";
+    let impl_cls = "package q;\nimport p.Iface;\nimport static other.Real.m;\npublic class Impl implements Iface {\n  void f() { m(); d(); }\n}\n";
+    let r = resolve(&[
+        ("p/Iface.java", iface),
+        ("other/Real.java", real),
+        ("q/Impl.java", impl_cls),
+    ]);
+    assert!(
+        r.edges.iter().any(|e| e.source_file == "q/Impl.java"
+            && e.edge_kind == EdgeKind::Calls
+            && e.target_file == "other/Real.java"
+            && e.target_symbol.ends_with("Real.m")),
+        "bare m() in Impl must bind other.Real.m, not non-inherited Iface.m: {:#?}\n{:#?}",
+        dump(&r),
+        ledger(&r)
+    );
+    assert!(
+        !r.edges.iter().any(|e| e.source_file == "q/Impl.java"
+            && e.edge_kind == EdgeKind::Calls
+            && e.target_file == "p/Iface.java"
+            && e.target_symbol.ends_with("Iface.m")),
+        "Iface.m (interface static) must never be bound as inherited: {:#?}",
+        dump(&r)
+    );
+    assert!(
+        r.edges.iter().any(|e| e.source_file == "q/Impl.java"
+            && e.edge_kind == EdgeKind::Calls
+            && e.target_file == "p/Iface.java"
+            && e.target_symbol.ends_with("Iface.d")),
+        "interface default method Iface.d must stay inherited: {:#?}",
+        dump(&r)
+    );
+}
+
+/// J-P04b (BLOCK-2): Under unindexed star imports (`import java.util.*;`,
+/// `import ext.*;`), unbound capitalized class qualifiers (`Map` in
+/// `Map.Entry<String, String>`, `Outer` in `extends Outer.Inner`) keep their
+/// unresolved ledger rows, while lowercase package prefixes (`java` in
+/// `java.util.List`) remain suppressed.
+#[test]
+fn ledger_unbound_class_qualifier_under_star_import_keeps_its_row() {
+    let user = concat!(
+        "package q;\n",
+        "import java.util.*;\n",
+        "import ext.*;\n",
+        "public class Use extends Outer.Inner {\n",
+        "  Map.Entry<String, String> entry;\n",
+        "  java.util.List<String> list;\n",
+        "}\n",
+    );
+    let r = resolve(&[("q/Use.java", user)]);
+    assert!(
+        r.unresolved
+            .iter()
+            .any(|row| row.source_file == "q/Use.java" && row.callee_name == "Map"),
+        "unbound class qualifier Map under import java.util.* must keep its ledger row: {:#?}",
+        ledger(&r)
+    );
+    assert!(
+        r.unresolved
+            .iter()
+            .any(|row| row.source_file == "q/Use.java" && row.callee_name == "Outer"),
+        "unbound class qualifier Outer under import ext.* must keep its ledger row: {:#?}",
+        ledger(&r)
+    );
+    assert!(
+        !r.unresolved
+            .iter()
+            .any(|row| row.source_file == "q/Use.java" && row.callee_name == "java"),
+        "package prefix segment java must stay suppressed from the ledger: {:#?}",
+        ledger(&r)
+    );
+}
+
+/// J-P05a (BLOCK-1): `new Box<a.Box>((a.Box) o)` constructs same-package `q.Box`,
+/// NOT `a.Box` from the generic type argument, while `new a.Box<String>()` and
+/// `new a.Box<q.Box>()` still reach `a.Box` and never call `q.Box`.
+#[test]
+fn qualifier_generic_constructor_type_argument_is_not_the_outer_spelling() {
+    let a_box = "package a;\npublic class Box<T> { }\n";
+    let q_box = "package q;\npublic class Box<T> {\n  public Box(Object o) { }\n}\n";
+    let user = concat!(
+        "package q;\n",
+        "public class Use {\n",
+        "  Object f(Object o) { return new Box<a.Box>((a.Box) o); }\n",
+        "  Object g() { return new a.Box<String>(); }\n",
+        "  Object h() { return new a.Box<q.Box>(); }\n",
+        "}\n",
+    );
+    let r = resolve(&[
+        ("a/Box.java", a_box),
+        ("q/Box.java", q_box),
+        ("q/Use.java", user),
+    ]);
+    assert!(
+        r.edges.iter().any(|e| e.source_file == "q/Use.java"
+            && e.source_symbol == "q/Use.java::Use.f"
+            && e.edge_kind == EdgeKind::Calls
+            && e.target_file == "q/Box.java"),
+        "new Box<a.Box>((a.Box) o) must bind Calls to q.Box: {:#?}",
+        dump(&r)
+    );
+    assert!(
+        !r.edges.iter().any(|e| e.source_file == "q/Use.java"
+            && e.source_symbol == "q/Use.java::Use.f"
+            && e.edge_kind == EdgeKind::Calls
+            && e.target_file == "a/Box.java"),
+        "new Box<a.Box>((a.Box) o) must NEVER bind Calls to a.Box: {:#?}",
+        dump(&r)
+    );
+    assert!(
+        r.edges.iter().any(|e| e.source_file == "q/Use.java"
+            && e.source_symbol == "q/Use.java::Use.g"
+            && e.target_file == "a/Box.java"),
+        "new a.Box<String>() must reach a.Box: {:#?}",
+        dump(&r)
+    );
+    assert!(
+        !r.edges.iter().any(|e| e.source_file == "q/Use.java"
+            && e.source_symbol == "q/Use.java::Use.g"
+            && e.target_file == "q/Box.java"),
+        "new a.Box<String>() must NEVER reach q.Box: {:#?}",
+        dump(&r)
+    );
+    assert!(
+        !r.edges.iter().any(|e| e.source_file == "q/Use.java"
+            && e.source_symbol == "q/Use.java::Use.h"
+            && e.edge_kind == EdgeKind::Calls
+            && e.target_file == "q/Box.java"),
+        "new a.Box<q.Box>() must NEVER bind Calls to q.Box: {:#?}",
+        dump(&r)
+    );
+}
+
+/// J-P09 (FIX-1 / J-R6 / probe J10): Java has separate variable and method
+/// namespaces (JLS 6.4.1), so a parameter or local variable named `single`
+/// never shadows the bare static-imported call `single(single)`.
+#[test]
+fn local_variable_same_name_as_static_import_does_not_shadow_bare_call() {
+    let user = concat!(
+        "package q;\n",
+        "import static p.Text.single;\n",
+        "public class Use {\n",
+        "  String f(String single) { return single(single); }\n",
+        "  String g() { String single = \"x\"; return single(single); }\n",
+        "}\n",
+    );
+    let r = resolve(&[("p/Text.java", TEXT), ("q/Use.java", user)]);
+    assert!(
+        r.edges.iter().any(|e| e.source_file == "q/Use.java"
+            && e.source_symbol == "q/Use.java::Use.f"
+            && e.edge_kind == EdgeKind::Calls
+            && e.target_file == "p/Text.java"
+            && e.target_symbol.ends_with("single")),
+        "parameter named single must not shadow bare call single(single): {:#?}\n{:#?}",
+        dump(&r),
+        ledger(&r)
+    );
+    assert!(
+        r.edges.iter().any(|e| e.source_file == "q/Use.java"
+            && e.source_symbol == "q/Use.java::Use.g"
+            && e.edge_kind == EdgeKind::Calls
+            && e.target_file == "p/Text.java"
+            && e.target_symbol.ends_with("single")),
+        "local variable named single must not shadow bare call single(single): {:#?}\n{:#?}",
+        dump(&r),
+        ledger(&r)
+    );
+}

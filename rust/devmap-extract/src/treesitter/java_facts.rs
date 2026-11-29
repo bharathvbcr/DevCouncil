@@ -14,7 +14,7 @@ use crate::model::{
     ExtractedSymbol, JavaAnonymousSubclass, JavaCtorTypeSpan, JavaFacts, JavaQualifiedType,
     JavaTypeParam, MAX_JAVA_FACTS_PER_FILE,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 const MAX_QUALIFIER_SEGMENTS: usize = 64;
@@ -27,6 +27,7 @@ pub(super) fn collect_java_facts(
 ) -> JavaFacts {
     let mut facts = JavaFacts::default();
     let mut private_spans: Vec<(usize, usize)> = Vec::new();
+    let mut interface_static_spans: HashSet<(usize, usize)> = HashSet::new();
     let mut worklist = vec![root];
     let mut since_check = 0u32;
 
@@ -60,12 +61,21 @@ pub(super) fn collect_java_facts(
                     &mut facts.anonymous_subclasses,
                 );
             }
-            "method_declaration"
-            | "class_declaration"
+            "method_declaration" => {
+                if has_modifier(node, "private") {
+                    private_spans.push((node.start_byte(), node.end_byte()));
+                }
+                if has_modifier(node, "static")
+                    && bounded_parent(node).is_some_and(|parent| parent.kind() == "interface_body")
+                {
+                    interface_static_spans.insert((node.start_byte(), node.end_byte()));
+                }
+            }
+            "class_declaration"
             | "interface_declaration"
             | "enum_declaration"
             | "record_declaration" => {
-                if has_private_modifier(node) {
+                if has_modifier(node, "private") {
                     private_spans.push((node.start_byte(), node.end_byte()));
                 }
             }
@@ -103,6 +113,26 @@ pub(super) fn collect_java_facts(
         }
     }
 
+    if !interface_static_spans.is_empty() {
+        // Record a qualified name as interface-static only when every method
+        // symbol sharing that qualified name in the file is an interface static
+        // method (so a mixed `static m()` + `default m(int)` overload set stays
+        // inheritable).
+        let mut counts: HashMap<&str, (usize, usize)> = HashMap::new();
+        for sym in symbols {
+            let entry = counts.entry(sym.qualified_name.as_str()).or_insert((0, 0));
+            entry.0 += 1;
+            if interface_static_spans.contains(&(sym.span.start_byte, sym.span.end_byte)) {
+                entry.1 += 1;
+            }
+        }
+        for (qname, (total, static_count)) in counts {
+            if static_count > 0 && static_count == total {
+                facts.interface_static_methods.push(qname.to_string());
+            }
+        }
+    }
+
     facts.qualified_types.sort();
     facts.qualified_types.dedup();
     facts.qualified_types.truncate(MAX_JAVA_FACTS_PER_FILE);
@@ -124,6 +154,12 @@ pub(super) fn collect_java_facts(
     facts.private_members.sort();
     facts.private_members.dedup();
     facts.private_members.truncate(MAX_JAVA_FACTS_PER_FILE);
+
+    facts.interface_static_methods.sort();
+    facts.interface_static_methods.dedup();
+    facts
+        .interface_static_methods
+        .truncate(MAX_JAVA_FACTS_PER_FILE);
 
     facts.static_receiver_sites.sort_unstable();
     facts.static_receiver_sites.dedup();
@@ -275,7 +311,8 @@ fn collect_scoped_type_parameters(node: Node, source: &str, out: &mut Vec<JavaTy
     }
 }
 
-/// Record the constructed type's span (strictly before `(`) for every
+/// Record the constructed type's leaf segment span (strictly excluding type
+/// arguments like `<a.Box>` and call arguments after `(`) for every
 /// `object_creation_expression`, plus anonymous-subclass heritage when a
 /// `class_body` child is present.
 fn collect_ctor_and_anonymous_subclass(
@@ -287,11 +324,17 @@ fn collect_ctor_and_anonymous_subclass(
     let Some(type_node) = node.child_by_field_name("type") else {
         return;
     };
+    let mut segments = Vec::new();
+    type_segments(type_node, source, &mut segments);
+    let (type_start, type_end) = segments
+        .last()
+        .map(|&(start, end, _)| (start, end))
+        .unwrap_or((type_node.start_byte(), type_node.end_byte()));
     ctor_spans.push(JavaCtorTypeSpan {
         call_start: node.start_byte(),
         call_end: node.end_byte(),
-        type_start: type_node.start_byte(),
-        type_end: type_node.end_byte(),
+        type_start,
+        type_end,
     });
 
     let mut cursor = node.walk();
@@ -301,8 +344,6 @@ fn collect_ctor_and_anonymous_subclass(
     else {
         return;
     };
-    let mut segments = Vec::new();
-    type_segments(type_node, source, &mut segments);
     if segments.is_empty() {
         return;
     }
@@ -319,8 +360,9 @@ fn collect_ctor_and_anonymous_subclass(
     });
 }
 
-/// Whether a Java declaration node carries an explicit `private` modifier.
-fn has_private_modifier(node: Node) -> bool {
+/// Whether a Java declaration node carries an explicit modifier keyword
+/// (`private`, `static`, etc.).
+fn has_modifier(node: Node, keyword: &str) -> bool {
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if child.kind() != "modifiers" {
@@ -328,7 +370,7 @@ fn has_private_modifier(node: Node) -> bool {
         }
         let mut mod_cursor = child.walk();
         for tok in child.children(&mut mod_cursor) {
-            if tok.kind() == "private" {
+            if tok.kind() == keyword {
                 return true;
             }
         }

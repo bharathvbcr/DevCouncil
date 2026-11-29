@@ -231,7 +231,7 @@ impl Resolver {
             None => return false,
         };
         let scope = self.scope_at(site.file, site.byte_offset);
-        !matches!(
+        if !matches!(
             self.resolve_lexical(
                 site.file,
                 "java",
@@ -243,7 +243,23 @@ impl Resolver {
                 false,
             ),
             NameVerdict::Unbound | NameVerdict::Unmodelled
-        )
+        ) {
+            return true;
+        }
+        // Under an unindexed star import (`import java.util.*;`, `import ext.*;`,
+        // `import static ext.Holder.*;`), a capitalized qualifier head (`Map` in
+        // `Map.Entry`, `Outer` in `Outer.Inner`) may be a class imported on
+        // demand rather than a package prefix; keep its ledger row rather than
+        // dropping it silently (J-P04b / BLOCK-2).
+        head.chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_uppercase())
+            && self.jvm_imports.get(site.file).is_some_and(|imports| {
+                imports.stars.iter().any(|star| {
+                    !self.jvm_known_packages.contains(&star.source)
+                        && !self.jvm_decl_by_fqn.contains_key(star.source.as_str())
+                })
+            })
     }
 
     // ------------------------------------------------------------ rank 2
@@ -616,9 +632,15 @@ impl Resolver {
             let own: Vec<&JvmDecl> = self
                 .own_members(file, super_row, name, namespace)
                 .into_iter()
-                // A `private` member of a Java superclass is never inherited
-                // by a subclass (JLS 8.2; b9e26ee7 J7/Q22).
-                .filter(|row| !java_method || !row.private_member)
+                // A `private` member of a Java superclass (JLS 8.2; b9e26ee7
+                // J7/Q22) and a `static` method declared on a Java interface
+                // (JLS 8.4.8.2; J-P02 / J-P02b) are never inherited.
+                .filter(|row| {
+                    !java_method
+                        || (!row.private_member
+                            && !(super_kind == SymbolKind::Interface
+                                && row.interface_static_method))
+                })
                 .collect();
             let found_here = self.verdict_from_rows(file, &own, namespace);
             if let Some(verdict) = found_here {

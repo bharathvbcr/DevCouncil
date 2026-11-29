@@ -200,6 +200,9 @@ pub struct JvmDecl {
     /// A Java member explicitly marked `private`: never inherited by a
     /// subclass (JLS 8.2), distinct from `protected` which is inherited.
     pub(super) private_member: bool,
+    /// A Java `static` method declared on an `interface`: never inherited by
+    /// implementing classes or subinterfaces (JLS 8.4.8.2; J-P02 / J-P02b).
+    pub(super) interface_static_method: bool,
     /// For a type that names supertypes: the byte offset where its header (the
     /// supertype list and any supertype constructor call) ends, else 0. A name
     /// written at or before it is resolved outside the type's body.
@@ -601,6 +604,11 @@ impl Resolver {
             .as_ref()
             .filter(|_| !pre_qualifier)
             .map_or(&[], |facts| facts.private_members.as_slice());
+        let interface_static_methods: &[String] = ext
+            .java_facts
+            .as_ref()
+            .filter(|_| !pre_qualifier)
+            .map_or(&[], |facts| facts.interface_static_methods.as_slice());
 
         if let Some(facts) = ext.java_facts.as_ref().filter(|_| !pre_qualifier) {
             self.jvm_files_with_java_facts.insert(file.clone());
@@ -750,6 +758,10 @@ impl Resolver {
                     && private_members
                         .binary_search(&symbol.qualified_name)
                         .is_ok();
+                let is_interface_static = ext.language == "java"
+                    && interface_static_methods
+                        .binary_search(&symbol.qualified_name)
+                        .is_ok();
                 let index = match found {
                     Some(index) => {
                         let existing = &mut self.jvm_decl_rows[index];
@@ -759,6 +771,9 @@ impl Resolver {
                         }
                         if !is_private_member {
                             existing.private_member = false;
+                        }
+                        if !is_interface_static {
+                            existing.interface_static_method = false;
                         }
                         index
                     }
@@ -798,6 +813,7 @@ impl Resolver {
                                 && !symbol.is_exported
                                 && ext.language == "kotlin",
                             private_member: is_private_member,
+                            interface_static_method: is_interface_static,
                             header_end,
                             copies: 1,
                         });
@@ -851,6 +867,7 @@ impl Resolver {
                     placement: Placement::Certain,
                     private_to_file: false,
                     private_member: false,
+                    interface_static_method: false,
                     header_end: 0,
                     copies: 1,
                 });

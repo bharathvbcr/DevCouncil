@@ -2259,6 +2259,12 @@ pub struct JavaFacts {
     /// inheriting `private` ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub private_members: Vec<String>,
+    /// Qualified symbol names of `static` methods declared on a Java
+    /// `interface`. Per JLS 8.4.8.2, interface `static` methods are never
+    /// inherited by implementing classes or subinterfaces (unlike `default`
+    /// methods and class `static` methods).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interface_static_methods: Vec<String>,
     /// Start byte offsets of bare Java `identifier`s appearing as the `object`
     /// receiver of a `field_access` or `method_invocation` (`Tag.SelfClose`,
     /// `Tag.of(...)`), so the resolver can bind static-receiver class names in

@@ -564,14 +564,18 @@ impl Resolver {
                         } else if let Some(binding) =
                             ext.local_binding_at(call.span.start_byte, &call.callee_name)
                         {
+                            // Java has separate variable and method namespaces
+                            // (JLS 6.4.1 / probe J10): a local variable or
+                            // parameter never shadows a bare method call
+                            // `name(..)` regardless of whether its type is known.
                             // A Kotlin value of a declared, non-function type is
                             // not what `name(..)` calls unless the type declares
                             // `invoke` (asked above): `privacyMode: PrivacyMode =
                             // privacyMode()` and `text(context, text)` both call
                             // the *function* beside a parameter of that name.
-                            // Only a value of unknown or function type shadows.
-                            let typed_non_invokable =
-                                family == LangFamily::Kotlin && binding.declared_type.is_some();
+                            // Only a Kotlin value of unknown or function type shadows.
+                            let typed_non_invokable = family == LangFamily::Java
+                                || (family == LangFamily::Kotlin && binding.declared_type.is_some());
                             if !typed_non_invokable {
                                 resolution = Some(Arc::new(Resolution::Unresolved {
                                     reason: "the callee is a local binding whose value is not known".to_string(),
