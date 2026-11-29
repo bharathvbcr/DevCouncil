@@ -179,3 +179,64 @@ fn durable_json_round_trip_preserves_tu_private_statics() {
         "reloaded extraction must keep static hidden cross-file: {edges:?}"
     );
 }
+
+#[test]
+fn module_handle_import_rung_does_not_bind_cross_file_tu_private_static() {
+    // `#include "lib.cpp"` files `import_bindings["cpp/main.cpp"]["cpp"] -> ("cpp/lib.cpp", "cpp")`.
+    // Calling `cpp::tu_hidden()` hits rung 2b (`resolve_all.rs` module-handle lookup) and must
+    // still decline the TU-private `static` function in `cpp/lib.cpp`.
+    let result = resolve(&[
+        (
+            "cpp/main.cpp",
+            "#include \"lib.cpp\"\nint run() { return cpp::tu_hidden(); }\n",
+        ),
+        ("cpp/lib.cpp", "static int tu_hidden() { return 42; }\n"),
+    ]);
+    let edges = call_edges_from(&result, "cpp/main.cpp");
+    assert!(
+        edges.is_empty(),
+        "module-handle import rung must not bind cross-file static cpp/lib.cpp::tu_hidden: {edges:?}"
+    );
+}
+
+#[test]
+fn reference_and_route_import_rungs_do_not_bind_cross_file_tu_private_static() {
+    use devmap_extract::model::{ExtractedImport, ExtractedReference, ReferenceKind, Span};
+
+    let mut caller = extract_file("c/main.c", "int run(void) { return 0; }\n");
+    caller.imports.push(ExtractedImport {
+        raw_import: "#include \"lib.c\"".to_string(),
+        module_specifier: "lib.c".to_string(),
+        imported_names: vec!["tu_hidden".to_string()],
+        local_names: vec!["tu_hidden".to_string()],
+        alias: None,
+        span: Span {
+            start_byte: 0,
+            end_byte: 1,
+        },
+        path_load: None,
+    });
+    caller.references.push(ExtractedReference {
+        name: "tu_hidden".to_string(),
+        kind: ReferenceKind::Type,
+        span: Span {
+            start_byte: 0,
+            end_byte: 1,
+        },
+        enclosing_symbol: Some("c/main.c::run".to_string()),
+        assigned_to: None,
+        receiver_expr: None,
+    });
+
+    let lib = extract_file("c/lib.c", "static int tu_hidden(void) { return 42; }\n");
+    let result = resolve_extractions(&[caller, lib]);
+    let ref_edges: Vec<_> = result
+        .edges
+        .iter()
+        .filter(|e| e.edge_kind == EdgeKind::References && e.source_file == "c/main.c")
+        .collect();
+    assert!(
+        ref_edges.is_empty(),
+        "reference import rung must not bind cross-file static c/lib.c::tu_hidden: {ref_edges:?}"
+    );
+}

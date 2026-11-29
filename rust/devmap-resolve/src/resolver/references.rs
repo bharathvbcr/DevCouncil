@@ -743,8 +743,17 @@ impl Resolver {
             .filter(|_| receiver.is_none())
         {
             if let Some((target_f, target_sym)) = bindings.get(name) {
-                if let Some((resolved_file, resolved_sym)) =
-                    self.lookup_in_package(target_f, target_sym)
+                if let Some((resolved_file, resolved_sym)) = self
+                    .lookup_in_package(target_f, target_sym)
+                    .filter(|(resolved_file, resolved_sym)| {
+                        family != LangFamily::CStyle
+                            || self.candidate_is_visible_from(
+                                family,
+                                &ext.file_path,
+                                resolved_file,
+                                resolved_sym,
+                            )
+                    })
                 {
                     return Some(self.reference_edge(
                         ext,

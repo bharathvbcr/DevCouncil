@@ -1323,7 +1323,15 @@ impl Resolver {
                                             } else {
                                                 self.lookup_module_member(target_f, &method)
                                             }
-                                        }).flatten();
+                                        }).flatten().filter(|(resolved_file, resolved_sym)| {
+                                            family != LangFamily::CStyle
+                                                || self.candidate_is_visible_from(
+                                                    family,
+                                                    &ext.file_path,
+                                                    resolved_file,
+                                                    resolved_sym,
+                                                )
+                                        });
                                         if let Some((resolved_file, resolved_sym)) = member {
                                             resolution = Some(Arc::new(Resolution::ImportScoped {
                                                 target_symbol: resolved_sym,

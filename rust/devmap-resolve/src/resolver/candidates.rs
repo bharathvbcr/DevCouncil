@@ -670,14 +670,24 @@ impl Resolver {
                 .get(&ext.file_path)
                 .and_then(|bindings| bindings.get(name))
             {
-                return Ok((
-                    target_f.clone(),
-                    Resolution::ImportScoped {
-                        target_symbol: target_symbol.clone(),
-                        target_file: target_f.clone(),
-                        imported_from: name.to_string(),
-                    },
-                ));
+                let target_identity = self.qualified_for(target_f, target_symbol);
+                if family != LangFamily::CStyle
+                    || self.candidate_is_visible_from(
+                        family,
+                        &ext.file_path,
+                        target_f,
+                        &target_identity,
+                    )
+                {
+                    return Ok((
+                        target_f.clone(),
+                        Resolution::ImportScoped {
+                            target_symbol: target_symbol.clone(),
+                            target_file: target_f.clone(),
+                            imported_from: name.to_string(),
+                        },
+                    ));
+                }
             }
         }
         let family_hits: Vec<_> = hits
