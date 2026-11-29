@@ -53,7 +53,7 @@ fn persist_generation(store: &Store, extractions: &[Extraction]) {
 #[test]
 fn reparsed_cpp_header_round_trips_through_store_as_a_cache_hit() {
     let dir = tmp_dir("cpp-header-cache");
-    let store = Store::open(&dir.join("devmap.sqlite")).unwrap();
+    let store = Store::open(dir.join("devmap.sqlite")).unwrap();
 
     let path = "include/event.h";
     let src = r#"
@@ -152,7 +152,7 @@ class Event {
 #[test]
 fn tu_private_statics_survive_store_and_cache_round_trip() {
     let dir = tmp_dir("tu-private-statics");
-    let store = Store::open(&dir.join("devmap.sqlite")).unwrap();
+    let store = Store::open(dir.join("devmap.sqlite")).unwrap();
 
     let hdr_path = "include/hdr.h";
     let hdr_src = "static inline int hdr_helper(void) { return 2; }\n";

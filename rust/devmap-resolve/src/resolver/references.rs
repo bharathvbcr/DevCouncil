@@ -877,7 +877,7 @@ impl Resolver {
         if let Some(hits) = self.symbol_index.get(name) {
             let family_hits: Vec<_> = hits
                 .iter()
-                .filter(|(path, kind, candidate_family, _)| {
+                .filter(|(path, kind, candidate_family, identity)| {
                     family.admits(*candidate_family)
                         && (!prefer_types || is_type(*kind))
                         // X47, the same restriction X42 put on the call
@@ -887,6 +887,13 @@ impl Resolver {
                         && (!implicit_receiver || matches!(kind, SymbolKind::Method))
                         && (*candidate_family != LangFamily::Go
                             || Self::go_symbol_visible_from(&ext.file_path, path, name))
+                        && (*candidate_family != LangFamily::CStyle
+                            || self.candidate_is_visible_from(
+                                family,
+                                &ext.file_path,
+                                path,
+                                identity,
+                            ))
                 })
                 .collect();
             if family_hits.len() == 1 {

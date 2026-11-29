@@ -718,7 +718,13 @@ impl Resolver {
             ) {
                 (Some(caller_package), Some(target_package)) => caller_package == target_package,
                 _ => false,
-            };
+            }
+            // A C/C++ `#include` brings the included header's declarations into
+            // scope without per-type entries in `import_bindings`.
+            || self
+                .cstyle_included_files
+                .get(call_file)
+                .is_some_and(|included| included.contains(target_file.as_str()));
         corroborated.then_some((target_file.as_str(), target_symbol.as_str()))
     }
 

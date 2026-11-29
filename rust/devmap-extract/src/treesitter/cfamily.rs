@@ -123,7 +123,7 @@ pub(super) fn source_has_cpp_markers(source: &str) -> bool {
                     continue;
                 }
             }
-            let after_member_op = prev_punct == b'.' || prev_two_punct == [b'-', b'>'];
+            let after_member_op = prev_punct == b'.' || prev_two_punct == *b"->";
             if !after_member_op {
                 let mut next = i;
                 while next < len && bytes[next].is_ascii_whitespace() {

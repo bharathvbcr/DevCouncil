@@ -25,7 +25,11 @@ use super::*;
 /// local factory bindings, aliases, chained calls, and composed local-factory
 /// spreads) resolve against `"<factory>()"` object facts while deferring when a
 /// factory declares an explicit nominal class/interface return type.
-pub const RESOLUTION_REUSE_EPOCH: &str = "5";
+/// 6: plain-C `.h` callers are gated by effective grammar (`code_language_of`),
+/// C/C++ TU-private `static` free functions are hidden across files, Objective-C
+/// bare C calls inside `@implementation` exclude ObjC methods, and C++
+/// namespaced types normalize their bare type key in `type_methods`/`supertypes`.
+pub const RESOLUTION_REUSE_EPOCH: &str = "6";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -530,6 +534,7 @@ impl Resolver {
                         if let Some(target_symbol) = self.local_extracted_callee(
                             &ext.file_path,
                             family,
+                            &ext.language,
                             call.caller_symbol.as_deref(),
                             &call.callee_name,
                         ) {
@@ -1094,8 +1099,17 @@ impl Resolver {
                             } else {
                                 target_sym
                             };
-                            if let Some((resolved_file, resolved_sym)) =
-                                self.lookup_in_package(target_f, target_sym)
+                            if let Some((resolved_file, resolved_sym)) = self
+                                .lookup_in_package(target_f, target_sym)
+                                .filter(|(resolved_file, resolved_sym)| {
+                                    family != LangFamily::CStyle
+                                        || self.candidate_is_visible_from(
+                                            family,
+                                            &ext.file_path,
+                                            resolved_file,
+                                            resolved_sym,
+                                        )
+                                })
                             {
                                 resolution = Some(Arc::new(Resolution::ImportScoped {
                                     target_symbol: resolved_sym,
@@ -1433,7 +1447,7 @@ impl Resolver {
                     {
                         if call.receiver_expr.is_none() {
                             if let Some(target_symbol) = self
-                                .lexical_call_target(&ext.file_path, family, call.caller_symbol.as_deref(), &call.callee_name)
+                                .lexical_call_target(&ext.file_path, family, &ext.language, call.caller_symbol.as_deref(), &call.callee_name)
                                 .filter(|_| {
                                     !self.rust_same_file_rung_declines(family, &ext.file_path, &call.callee_name, Site::of(call.span.start_byte))
                                 })
@@ -1975,7 +1989,10 @@ impl Resolver {
                             if !out_of_scope
                                 && !self.plain_c_caller_declines_method(
                                     family,
-                                    &ext.file_path,
+                                    devmap_extract::model::code_language_of(
+                                        &ext.language,
+                                        &ext.engine,
+                                    ),
                                     &call.callee_name,
                                     target_f,
                                     target_identity,

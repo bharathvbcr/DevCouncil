@@ -20,7 +20,35 @@ impl Resolver {
         caller: Option<&str>,
         name: &str,
     ) -> Option<String> {
-        self.lexical_scope_target(file, family, caller, name, false)
+        self.lexical_scope_target(file, family, None, caller, name, false)
+    }
+
+    /// Whether `identity` is an Objective-C method that a bare C-syntax call
+    /// (`bar()`) can never invoke.
+    ///
+    /// Objective-C has no implicit `self` for bare calls: methods are reached
+    /// only through `[receiver selector]` (`message_expression`, which sets
+    /// `receiver_expr: Some(...)`), never through a bare `call_expression`.
+    /// In a pure `.m` file every `SymbolKind::Method` is an Objective-C method.
+    /// In an Objective-C++ `.mm` file C++ `struct`/`class` methods coexist
+    /// with Objective-C methods (`T.-bar` / `T.+bar`); only the `-`/`+`
+    /// Objective-C selector methods are excluded, so C++ implicit-`this` calls
+    /// inside `struct W` keep binding.
+    fn is_objc_bare_call_excluded_method(
+        file: &str,
+        language: Option<&str>,
+        kind: SymbolKind,
+        identity: &str,
+    ) -> bool {
+        if language != Some("objc") || kind != SymbolKind::Method {
+            return false;
+        }
+        if !file.ends_with(".mm") {
+            return true;
+        }
+        let tail = identity.rsplit("::").next().unwrap_or(identity);
+        let leaf = tail.rsplit('.').next().unwrap_or(tail);
+        leaf.starts_with('-') || leaf.starts_with('+')
     }
 
     /// [`Self::lexical_target`] for a bare **call**: a Kotlin property of an
@@ -34,16 +62,18 @@ impl Resolver {
         &self,
         file: &str,
         family: LangFamily,
+        language: &str,
         caller: Option<&str>,
         name: &str,
     ) -> Option<String> {
-        self.lexical_scope_target(file, family, caller, name, true)
+        self.lexical_scope_target(file, family, Some(language), caller, name, true)
     }
 
     fn lexical_scope_target(
         &self,
         file: &str,
         family: LangFamily,
+        language: Option<&str>,
         caller: Option<&str>,
         name: &str,
         for_a_call: bool,
@@ -68,6 +98,15 @@ impl Resolver {
                 .flatten()
                 .filter(|(kind, _)| {
                     !Self::family_needs_explicit_receiver(family) || *kind != SymbolKind::Method
+                })
+                .filter(|(kind, identity)| {
+                    !(for_a_call
+                        && Self::is_objc_bare_call_excluded_method(
+                            file,
+                            language,
+                            *kind,
+                            identity.as_ref(),
+                        ))
                 })
                 .filter(|(kind, _)| !(for_a_call && Self::is_kotlin_member_property(family, *kind)))
                 // The right-hand side of `typealias T = pkg.T` names another
@@ -114,11 +153,13 @@ impl Resolver {
     /// names the package function, not the method it sits in, and `delete(m,
     /// k)` inside `func (c *cache) delete` is the builtin. The caller's own
     /// identity matches below (a function calling itself), which for a method
-    /// caller used to answer a self-edge at DETERMINISTIC.
+    /// caller used to answer a self-edge at DETERMINISTIC. The same holds for
+    /// an Objective-C method calling a bare C function of the same name.
     pub(super) fn local_extracted_callee(
         &self,
         file: &str,
         family: LangFamily,
+        language: &str,
         caller: Option<&str>,
         name: &str,
     ) -> Option<String> {
@@ -129,6 +170,12 @@ impl Resolver {
                 return None;
             }
             if (family == LangFamily::Go && *kind == SymbolKind::Method)
+                || Self::is_objc_bare_call_excluded_method(
+                    file,
+                    Some(language),
+                    *kind,
+                    identity.as_ref(),
+                )
                 || Self::never_a_call_target(family, *kind)
             {
                 return None;

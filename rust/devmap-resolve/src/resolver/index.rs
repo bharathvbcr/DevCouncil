@@ -47,6 +47,7 @@ impl Resolver {
         self.python_ambiguous_scoped_imports.clear();
         self.subtypes.clear();
         self.import_bindings.clear();
+        self.cstyle_included_files.clear();
         self.value_imports.clear();
         self.module_value_types.clear();
         self.module_value_members.clear();
@@ -228,6 +229,13 @@ impl Resolver {
                         .parent_symbol
                         .as_deref()
                         .and_then(|parent| parent.rsplit("::").next())
+                        .map(|tail| {
+                            if family == LangFamily::CStyle {
+                                tail.rsplit('.').next().unwrap_or(tail)
+                            } else {
+                                tail
+                            }
+                        })
                     {
                         let member = if sym.is_member_property() {
                             Self::property_member(&sym.name)
@@ -290,6 +298,14 @@ impl Resolver {
                     }
                 }
                 file_syms.push(sym.name.clone());
+            }
+            if family == LangFamily::CStyle {
+                for qname in &ext.tu_private_statics {
+                    let identity =
+                        devmap_extract::model::cfg_canonical(qname.as_str(), &file_names);
+                    self.unexported_symbols
+                        .insert((ext.file_path.clone(), identity.to_string()));
+                }
             }
             self.file_symbols.insert(ext.file_path.clone(), file_syms);
             self.index_entry_names(ext);
@@ -1310,6 +1326,12 @@ impl Resolver {
                     // A Kotlin `import a.b.format as fmt` binds `fmt`, but the
                     // declaration it names is `format`: the binding's second
                     // half is what the target file declares.
+                    if LangFamily::from_lang(&ext.language) == LangFamily::CStyle {
+                        self.cstyle_included_files
+                            .entry(ext.file_path.clone())
+                            .or_default()
+                            .insert(target_f.clone());
+                    }
                     let binding = if LangFamily::from_lang(&ext.language) == LangFamily::JsTs {
                         self.default_binding(&target_f, &local)
                     } else if ext.language == "kotlin" && alias.is_some() {
@@ -1445,6 +1467,13 @@ impl Resolver {
                     .as_deref()
                     .filter(|symbol| *symbol != ext.file_path)
                     .and_then(|symbol| symbol.rsplit("::").next())
+                    .map(|tail| {
+                        if family == LangFamily::CStyle {
+                            tail.rsplit('.').next().unwrap_or(tail)
+                        } else {
+                            tail
+                        }
+                    })
                     .filter(|subtype| !subtype.is_empty())
                 else {
                     continue;

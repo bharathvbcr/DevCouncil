@@ -493,6 +493,12 @@ pub struct Resolver {
     subtypes: BTreeMap<(LangFamily, String), BTreeSet<String>>,
     /// Per-file local import name → (target file, exported symbol) for import-scoped calls (G6).
     import_bindings: BTreeMap<String, BTreeMap<String, (String, String)>>,
+    /// Indexed files each C-family file directly `#include`s / `#import`s.
+    /// Unlike named-import languages, `#include "s.hpp"` imports every
+    /// declaration in `s.hpp` rather than binding each type name in
+    /// `import_bindings`, so `type_method_target` checks this set to
+    /// corroborate `Type::static_method()` calls.
+    cstyle_included_files: BTreeMap<String, BTreeSet<String>>,
     /// `(importing file, local name)` → the `(file, name)` that **declares** the
     /// value a named import binds, for the subset of `import_bindings` that
     /// name a declared value rather than a module.
@@ -847,6 +853,7 @@ impl Resolver {
             python_ambiguous_scoped_imports: BTreeSet::new(),
             subtypes: BTreeMap::new(),
             import_bindings: BTreeMap::new(),
+            cstyle_included_files: BTreeMap::new(),
             value_imports: BTreeMap::new(),
             module_value_types: BTreeMap::new(),
             inert_values: BTreeSet::new(),

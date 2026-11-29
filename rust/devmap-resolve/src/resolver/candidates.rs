@@ -181,16 +181,27 @@ impl Resolver {
     /// `is_exported == false` as well as a `private` one, so hiding them from
     /// the global rung would drop a subclass's reach to a base declared in
     /// another file. See [`Self::visibility_hides_from_global_rung`].
+    ///
+    /// `LangFamily::CStyle` is deliberately **not** in this list: C/C++
+    /// `is_exported` encodes header-API dead-code exemption (every ordinary
+    /// non-`static` definition in a `.c`/`.cpp` file has `is_exported == false`),
+    /// not translation-unit linkage. Instead, `index_extractions` fills
+    /// `unexported_symbols` for `CStyle` solely from `Extraction::tu_private_statics`,
+    /// and [`Self::visibility_hides_from_global_rung`] hides those entries from
+    /// other files.
     pub(super) fn visibility_is_enforced(family: LangFamily) -> bool {
-        Self::visibility_hides_from_global_rung(family) || family == LangFamily::Java
+        matches!(
+            family,
+            LangFamily::Swift | LangFamily::JsTs | LangFamily::Rust | LangFamily::Java
+        )
     }
 
-    /// Families whose unexported declarations the global rung may not offer to
-    /// another file.
+    /// Families whose unexported declarations (or, for `CStyle`, TU-private
+    /// `static` free functions) the global rung may not offer to another file.
     pub(super) fn visibility_hides_from_global_rung(family: LangFamily) -> bool {
         matches!(
             family,
-            LangFamily::Swift | LangFamily::JsTs | LangFamily::Rust
+            LangFamily::Swift | LangFamily::JsTs | LangFamily::Rust | LangFamily::CStyle
         )
     }
 
@@ -338,16 +349,15 @@ impl Resolver {
     }
 
     /// Whether the bare-name rung must decline the one namesake it found
-    /// because the call is written in provably plain C and the namesake is a
-    /// method.
+    /// because the call is written in plain C and the namesake is a method.
     ///
-    /// C has no methods and no implicit `this`, so a bare `name()` in a `.c`
-    /// file never calls a `SymbolKind::Method` of C++, Objective-C or CUDA,
-    /// although `CStyle` is one family for all four. The caller must be a
-    /// lowercase `.c` file: extraction reads every `.h` as C although a header
-    /// may be C++, and `.C` is C++ by convention, so neither proves the caller
-    /// has no implicit `this` (ft-915ee323, an extractor change, owns that
-    /// residual).
+    /// C has no methods and no implicit `this`, so a bare `name()` in plain C
+    /// source never calls a `SymbolKind::Method` of C++, Objective-C or CUDA,
+    /// although `CStyle` is one family for all four. The caller's effective
+    /// language is read from `code_language_of(&ext.language, &ext.engine)`:
+    /// `.c` files and plain-C `.h` headers answer `"c"` (gated), whereas `.C`
+    /// files and C++ `.h` headers re-parsed under `tree-sitter-cpp` answer
+    /// `"cpp"` (not gated, so implicit-`this` calls keep binding).
     ///
     /// This is a post-lookup refusal, never a change to the candidate set: the
     /// set is built and charged exactly as before (one cache entry and one
@@ -359,16 +369,12 @@ impl Resolver {
     pub(super) fn plain_c_caller_declines_method(
         &self,
         family: LangFamily,
-        file: &str,
+        effective_lang: &str,
         name: &str,
         target_file: &str,
         target_identity: &str,
     ) -> bool {
-        if family != LangFamily::CStyle
-            || std::path::Path::new(file)
-                .extension()
-                .is_none_or(|extension| extension != "c")
-        {
+        if family != LangFamily::CStyle || effective_lang != "c" {
             return false;
         }
         let mut kinds = self
@@ -676,10 +682,12 @@ impl Resolver {
         }
         let family_hits: Vec<_> = hits
             .iter()
-            .filter(|(path, _, candidate_family, _)| {
+            .filter(|(path, _, candidate_family, identity)| {
                 family.admits(*candidate_family)
                     && (*candidate_family != LangFamily::Go
                         || Self::go_symbol_visible_from(&ext.file_path, path, name))
+                    && (*candidate_family != LangFamily::CStyle
+                        || self.candidate_is_visible_from(family, &ext.file_path, path, identity))
                     && qualifier.is_none_or(|qualifier| {
                         let dir = Self::parent_dir(path);
                         let stem = path

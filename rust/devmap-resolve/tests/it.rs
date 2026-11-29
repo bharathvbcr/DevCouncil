@@ -46,6 +46,8 @@ mod attack_kotlin_recall;
 #[cfg(feature = "parse")]
 mod audit_regressions;
 #[cfg(feature = "parse")]
+mod c_static_visibility;
+#[cfg(feature = "parse")]
 mod calls_target_callables_only;
 #[cfg(feature = "parse")]
 mod captured_receiver_attribution;
@@ -55,6 +57,8 @@ mod commonjs_member_exports;
 mod commonjs_require_bindings;
 #[cfg(feature = "parse")]
 mod cstyle_family_split;
+#[cfg(feature = "parse")]
+mod cstyle_objc_and_cpp_namespaces;
 #[cfg(feature = "parse")]
 mod dead_hardening_characterization;
 #[cfg(feature = "parse")]

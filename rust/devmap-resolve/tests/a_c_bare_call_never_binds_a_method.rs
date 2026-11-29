@@ -151,17 +151,15 @@ fn a_cpp_method_still_binds_a_sibling_method_by_implicit_this() {
     );
 }
 
-// ---- the gate fires only for provably plain C source (a lowercase `.c`) ------
+// ---- the gate keys on effective grammar (`code_language_of`) -----------------
 //
-// Extraction reads `.h` as C (`languages.rs`, spec "C"), and `detect_language`
-// lowercases the extension, so a `.C` file (conventionally C++) is "c" too.
-// A header can be C++ and a `.C` file is C++, so neither proves the caller has
-// no implicit `this`. The residual (C++ headers read as C) is carded to
-// ft-915ee323 (extractor output, owner-gated); until then these callers bind
-// exactly as before the gate.
+// Plain `.c` files and plain-C `.h` headers parse under `tree-sitter-c`
+// (`code_language_of == "c"`) and decline method namesakes. C++ headers
+// (re-parsed under `tree-sitter-cpp`) and `.C` files (detected as `"cpp"`)
+// answer `"cpp"` and keep their implicit-`this` method bindings.
 
 #[test]
-fn a_h_caller_binds_a_method_namesake_as_before_the_gate() {
+fn a_plain_c_header_caller_does_not_bind_a_method_namesake() {
     let result = resolve(&[
         ("h/main.h", &c_caller("bar")),
         (
@@ -169,10 +167,25 @@ fn a_h_caller_binds_a_method_namesake_as_before_the_gate() {
             "class Widget { public: int bar() { return 1; } };\n",
         ),
     ]);
+    no_call_edge_out_of(&result, "h/main.h");
+}
+
+#[test]
+fn a_cpp_header_caller_binds_a_method_namesake() {
+    let result = resolve(&[
+        (
+            "h/holder.h",
+            "class Holder {\npublic:\n  int caller() { return bar(); }\n};\n",
+        ),
+        (
+            "cpp/w.cpp",
+            "class Widget { public: int bar() { return 1; } };\n",
+        ),
+    ]);
     assert!(
-        calls(&result, "h/main.h", "cpp/w.cpp"),
-        "a .h caller may be C++ (ft-915ee323): {:?}",
-        call_targets(&result, "h/main.h")
+        calls(&result, "h/holder.h", "cpp/w.cpp"),
+        "a C++ .h caller re-parses as cpp and keeps binding: {:?}",
+        call_targets(&result, "h/holder.h")
     );
 }
 
@@ -322,18 +335,21 @@ fn the_gate_does_not_depend_on_which_caller_fills_the_cache_first() {
         "class Widget { public: int bar() { return 1; } };\n",
     );
     let c = ("d/caller_a.c", "int run(void) { return bar(); }\n");
-    let h = ("d/caller_b.h", "int run(void) { return bar(); }\n");
+    let cpp_h = (
+        "d/caller_b.h",
+        "class Holder { public: int run() { return bar(); } };\n",
+    );
     for order in [
-        [method, c, h],
-        [method, h, c],
-        [h, c, method],
-        [c, h, method],
+        [method, c, cpp_h],
+        [method, cpp_h, c],
+        [cpp_h, c, method],
+        [c, cpp_h, method],
     ] {
         let result = resolve(&order);
         no_call_edge_out_of(&result, "d/caller_a.c");
         assert!(
             calls(&result, "d/caller_b.h", "cpp/w.cpp"),
-            "the .h caller keeps its base binding in order {order:?}"
+            "the C++ .h caller keeps its binding in order {order:?}"
         );
     }
 }
