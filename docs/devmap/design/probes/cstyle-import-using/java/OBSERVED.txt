@@ -1,0 +1,243 @@
+javac 21.0.13.0.3
+
+=== J0_no_route
+    | package q;
+    | public class Use {
+    |   String g(String s) { return single(s); }
+    | }
+  $ javac -cp world -d out/J0_no_route q/Use.java
+  (compile error)
+      Use.java:3: error: cannot find symbol
+    symbol:   method single(String)
+    location: class Use
+  1 error
+
+=== J1_single_static_external
+    | package q;
+    | import static lib.Ext.single;
+    | public class Use {
+    |   String g(String s) { return single(s); }
+    | }
+  $ javac -cp world -d out/J1_single_static_external q/Use.java
+  (compiles)
+  $ javap -c -p -cp out/J1_single_static_external 'q.Use' | grep -E 'invoke|new '
+    invokestatic  #7                  // Method lib/Ext.single:(Ljava/lang/String;)Ljava/lang/String;
+
+=== J10_local_variable_does_not_shadow_a_method_name
+    | package q;
+    | import static lib.Ext.single;
+    | public class Use {
+    |   String g(String s) { String single = "x"; return single(s) + single; }
+    | }
+  $ javac -cp world -d out/J10_local_variable_does_not_shadow_a_method_name q/Use.java
+  (compiles)
+  $ javap -c -p -cp out/J10_local_variable_does_not_shadow_a_method_name 'q.Use' | grep -E 'invoke|new '
+    invokestatic  #9                  // Method lib/Ext.single:(Ljava/lang/String;)Ljava/lang/String;
+
+=== J2_single_static_in_repo
+    | package q;
+    | import static p.Text.single;
+    | public class Use {
+    |   String g(String s) { return single(s); }
+    | }
+  $ javac -cp world -d out/J2_single_static_in_repo q/Use.java
+  (compiles)
+  $ javap -c -p -cp out/J2_single_static_in_repo 'q.Use' | grep -E 'invoke|new '
+    invokestatic  #7                  // Method p/Text.single:(Ljava/lang/String;)Ljava/lang/String;
+
+=== J3_static_on_demand_external
+    | package q;
+    | import static lib.Ext.*;
+    | public class Use {
+    |   String g(String s) { return single(s); }
+    | }
+  $ javac -cp world -d out/J3_static_on_demand_external q/Use.java
+  (compiles)
+  $ javap -c -p -cp out/J3_static_on_demand_external 'q.Use' | grep -E 'invoke|new '
+    invokestatic  #7                  // Method lib/Ext.single:(Ljava/lang/String;)Ljava/lang/String;
+
+=== J4_static_on_demand_in_repo
+    | package q;
+    | import static p.Text.*;
+    | public class Use {
+    |   String g(String s) { return single(s); }
+    | }
+  $ javac -cp world -d out/J4_static_on_demand_in_repo q/Use.java
+  (compiles)
+  $ javap -c -p -cp out/J4_static_on_demand_in_repo 'q.Use' | grep -E 'invoke|new '
+    invokestatic  #7                  // Method p/Text.single:(Ljava/lang/String;)Ljava/lang/String;
+
+=== J5a_single_beats_on_demand
+    | package q;
+    | import static p.Text.*;
+    | import static lib.Ext.single;
+    | public class Use {
+    |   String g(String s) { return single(s); }
+    | }
+  $ javac -cp world -d out/J5a_single_beats_on_demand q/Use.java
+  (compiles)
+  $ javap -c -p -cp out/J5a_single_beats_on_demand 'q.Use' | grep -E 'invoke|new '
+    invokestatic  #7                  // Method lib/Ext.single:(Ljava/lang/String;)Ljava/lang/String;
+
+=== J5b_single_beats_on_demand_swapped
+    | package q;
+    | import static lib.Ext.*;
+    | import static p.Text.single;
+    | public class Use {
+    |   String g(String s) { return single(s); }
+    | }
+  $ javac -cp world -d out/J5b_single_beats_on_demand_swapped q/Use.java
+  (compiles)
+  $ javap -c -p -cp out/J5b_single_beats_on_demand_swapped 'q.Use' | grep -E 'invoke|new '
+    invokestatic  #7                  // Method p/Text.single:(Ljava/lang/String;)Ljava/lang/String;
+
+=== J5c_two_on_demand_same_signature
+    | package q;
+    | import static lib.Ext.*;
+    | import static p.Text.*;
+    | public class Use {
+    |   String g(String s) { return single(s); }
+    | }
+  $ javac -cp world -d out/J5c_two_on_demand_same_signature q/Use.java
+  (compile error)
+      Use.java:5: error: reference to single is ambiguous
+    both method single(String) in Ext and method single(String) in Text match
+  1 error
+
+=== J5d_two_on_demand_overloads_merge
+    | package q;
+    | import static lib.Ext.*;
+    | import static p.Ov.*;
+    | public class Use {
+    |   String g(String s) { return ov(s) + ov(s, 1); }
+    | }
+  $ javac -cp world -d out/J5d_two_on_demand_overloads_merge q/Use.java
+  (compiles)
+  $ javap -c -p -cp out/J5d_two_on_demand_overloads_merge 'q.Use' | grep -E 'invoke|new '
+    invokestatic  #7                  // Method lib/Ext.ov:(Ljava/lang/String;)Ljava/lang/String;
+    invokestatic  #13                 // Method p/Ov.ov:(Ljava/lang/String;I)Ljava/lang/String;
+
+=== J6a_own_method_shadows_static_import
+    | package q;
+    | import static lib.Ext.single;
+    | public class Use {
+    |   static String single(String s) { return "own"; }
+    |   String g(String s) { return single(s); }
+    | }
+  $ javac -cp world -d out/J6a_own_method_shadows_static_import q/Use.java
+  (compiles)
+  $ javap -c -p -cp out/J6a_own_method_shadows_static_import 'q.Use' | grep -E 'invoke|new '
+    invokestatic  #9                  // Method single:(Ljava/lang/String;)Ljava/lang/String;
+
+=== J6b_own_method_other_arity_shadows_by_name
+    | package q;
+    | import static lib.Ext.single;
+    | public class Use {
+    |   static String single(String s, int n) { return "own"; }
+    |   String g(String s) { return single(s); }
+    | }
+  $ javac -cp world -d out/J6b_own_method_other_arity_shadows_by_name q/Use.java
+  (compile error)
+      Use.java:5: error: method single in class Use cannot be applied to given types;
+  1 error
+
+=== J7_inherited_method_shadows_static_import
+    | package q;
+    | import static lib.Ext.single;
+    | public class Use extends p.Base {
+    |   String g(String s) { return single(s); }
+    | }
+  $ javac -cp world -d out/J7_inherited_method_shadows_static_import q/Use.java
+  (compiles)
+  $ javap -c -p -cp out/J7_inherited_method_shadows_static_import 'q.Use' | grep -E 'invoke|new '
+    invokestatic  #7                  // Method single:(Ljava/lang/String;)Ljava/lang/String;
+
+=== J8_outer_class_method_shadows_static_import
+    | package q;
+    | import static lib.Ext.single;
+    | public class Use {
+    |   static String single(String s) { return "outer"; }
+    |   class In { String g(String s) { return single(s); } }
+    | }
+  $ javac -cp world -d out/J8_outer_class_method_shadows_static_import q/Use.java
+  (compiles)
+  $ javap -c -p -cp out/J8_outer_class_method_shadows_static_import 'q.Use' | grep -E 'invoke|new '
+  $ javap -c -p -cp out/J8_outer_class_method_shadows_static_import 'q.Use$In' | grep -E 'invoke|new '
+    invokestatic  #7                  // Method q/Use.single:(Ljava/lang/String;)Ljava/lang/String;
+
+=== J9a_single_type_import_beats_same_package
+    | package p;
+    | import lib.Repo;
+    | public class Use {
+    |   Object g() { return new Repo(); }
+    | }
+  $ javac -cp world -d out/J9a_single_type_import_beats_same_package p/Use.java
+  (compiles)
+  $ javap -c -p -cp out/J9a_single_type_import_beats_same_package 'p.Use' | grep -E 'invoke|new '
+    new           #7                  // class lib/Repo
+
+=== J9b_type_on_demand_loses_to_same_package
+    | package p;
+    | import lib.*;
+    | public class Use {
+    |   Object g() { return new Repo(); }
+    | }
+  $ javac -cp world -d out/J9b_type_on_demand_loses_to_same_package p/Use.java
+  (compiles)
+  $ javap -c -p -cp out/J9b_type_on_demand_loses_to_same_package 'p.Use' | grep -E 'invoke|new '
+    new           #7                  // class p/Repo
+
+=== J9c_two_type_on_demand_ambiguous
+    | package q;
+    | import lib.*;
+    | import lib2.*;
+    | public class Use {
+    |   Object g() { return new Repo(); }
+    | }
+  $ javac -cp world -d out/J9c_two_type_on_demand_ambiguous q/Use.java
+  (compile error)
+      Use.java:5: error: reference to Repo is ambiguous
+  1 error
+
+=== J9d_same_package_beats_java_lang
+    | package p;
+    | public class Use {
+    |   Object g() { return new Integer(); }
+    | }
+  $ javac -cp world -d out/J9d_same_package_beats_java_lang p/Use.java
+  (compiles)
+  $ javap -c -p -cp out/J9d_same_package_beats_java_lang 'p.Use' | grep -E 'invoke|new '
+    new           #7                  // class p/Integer
+
+=== J9e_same_package_no_import
+    | package p;
+    | public class Use {
+    |   Object g() { return new Repo(); }
+    | }
+  $ javac -cp world -d out/J9e_same_package_no_import p/Use.java
+  (compiles)
+  $ javap -c -p -cp out/J9e_same_package_no_import 'p.Use' | grep -E 'invoke|new '
+    new           #7                  // class p/Repo
+
+=== J9f_type_in_other_package_without_import
+    | package q;
+    | public class Use {
+    |   Object g() { return new Repo(); }
+    | }
+  $ javac -cp world -d out/J9f_type_in_other_package_without_import q/Use.java
+  (compile error)
+      Use.java:3: error: cannot find symbol
+    symbol:   class Repo
+    location: class Use
+  1 error
+
+=== J9g_single_type_import_external_when_repo_has_same_simple_name
+    | package q;
+    | import lib.Repo;
+    | public class Use {
+    |   Object g() { return new Repo(); }
+    | }
+  $ javac -cp world -d out/J9g_single_type_import_external_when_repo_has_same_simple_name q/Use.java
+  (compiles)
+  $ javap -c -p -cp out/J9g_single_type_import_external_when_repo_has_same_simple_name 'q.Use' | grep -E 'invoke|new '
+    new           #7                  // class lib/Repo

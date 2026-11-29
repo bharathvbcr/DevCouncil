@@ -1,0 +1,156 @@
+Apple clang version 21.0.0 (clang-2100.3.34.2)
+
+=== C0_named_namespace_no_route
+    | #include "strs.hpp"
+    | int app(int v) { return trimx(v); }
+  $ clang++ -std=c++17 -fsyntax-only -I ext -I repo -Xclang -ast-dump -Xclang -ast-dump-filter=app cases/C0_named_namespace_no_route.cpp | grep -E 'DeclRefExpr|error:'
+    C0_named_namespace_no_route.cpp:2:25: error: use of undeclared identifier 'trimx'; did you mean 'mylib::trimx'?
+    DeclRefExpr 'int (int)' lvalue Function 'trimx' 'int (int)'
+    DeclRefExpr 'int' lvalue ParmVar 'v' 'int'
+
+=== C1_using_decl_external_only
+    | #include "extlib.hpp"
+    | using ext::trimx;
+    | int app(int v) { return trimx(v); }
+  $ clang++ -std=c++17 -fsyntax-only -I ext -I repo -Xclang -ast-dump -Xclang -ast-dump-filter=app cases/C1_using_decl_external_only.cpp | grep -E 'DeclRefExpr|error:'
+    DeclRefExpr 'long (int)' lvalue Function 'trimx' 'long (int)' (UsingShadow 'trimx')
+    DeclRefExpr 'int' lvalue ParmVar 'v' 'int'
+
+=== C10_using_in_included_header
+    | #include "usingext.hpp"
+    | int app(int v) { return trimx(v); }
+  $ clang++ -std=c++17 -fsyntax-only -I ext -I repo -Xclang -ast-dump -Xclang -ast-dump-filter=app cases/C10_using_in_included_header.cpp | grep -E 'DeclRefExpr|error:'
+    DeclRefExpr 'long (int)' lvalue Function 'trimx' 'long (int)' (UsingShadow 'trimx')
+    DeclRefExpr 'int' lvalue ParmVar 'v' 'int'
+
+=== C11_global_function_via_include
+    | #include "gfun.hpp"
+    | int app(int v) { return gtrim(v); }
+  $ clang++ -std=c++17 -fsyntax-only -I ext -I repo -Xclang -ast-dump -Xclang -ast-dump-filter=app cases/C11_global_function_via_include.cpp | grep -E 'DeclRefExpr|error:'
+    DeclRefExpr 'char (int)' lvalue Function 'gtrim' 'char (int)'
+    DeclRefExpr 'int' lvalue ParmVar 'v' 'int'
+
+=== C11b_global_function_not_included
+    | int app(int v) { return gtrim(v); }
+  $ clang++ -std=c++17 -fsyntax-only -I ext -I repo -Xclang -ast-dump -Xclang -ast-dump-filter=app cases/C11b_global_function_not_included.cpp | grep -E 'DeclRefExpr|error:'
+    C11b_global_function_not_included.cpp:1:25: error: use of undeclared identifier 'gtrim'
+    DeclRefExpr 'int' lvalue ParmVar 'v' 'int'
+
+=== C1b_using_decl_external_repo_header_also_included
+    | #include "extlib.hpp"
+    | #include "strs.hpp"
+    | using ext::trimx;
+    | int app(int v) { return trimx(v); }
+  $ clang++ -std=c++17 -fsyntax-only -I ext -I repo -Xclang -ast-dump -Xclang -ast-dump-filter=app cases/C1b_using_decl_external_repo_header_also_included.cpp | grep -E 'DeclRefExpr|error:'
+    DeclRefExpr 'long (int)' lvalue Function 'trimx' 'long (int)' (UsingShadow 'trimx')
+    DeclRefExpr 'int' lvalue ParmVar 'v' 'int'
+
+=== C2_using_decl_in_repo
+    | #include "strs.hpp"
+    | using mylib::trimx;
+    | int app(int v) { return trimx(v); }
+  $ clang++ -std=c++17 -fsyntax-only -I ext -I repo -Xclang -ast-dump -Xclang -ast-dump-filter=app cases/C2_using_decl_in_repo.cpp | grep -E 'DeclRefExpr|error:'
+    DeclRefExpr 'int (int)' lvalue Function 'trimx' 'int (int)' (UsingShadow 'trimx')
+    DeclRefExpr 'int' lvalue ParmVar 'v' 'int'
+
+=== C3_using_directive_external
+    | #include "extlib.hpp"
+    | using namespace ext;
+    | int app(int v) { return trimx(v); }
+  $ clang++ -std=c++17 -fsyntax-only -I ext -I repo -Xclang -ast-dump -Xclang -ast-dump-filter=app cases/C3_using_directive_external.cpp | grep -E 'DeclRefExpr|error:'
+    DeclRefExpr 'long (int)' lvalue Function 'trimx' 'long (int)'
+    DeclRefExpr 'int' lvalue ParmVar 'v' 'int'
+
+=== C3b_using_directive_external_repo_header_also_included
+    | #include "extlib.hpp"
+    | #include "strs.hpp"
+    | using namespace ext;
+    | int app(int v) { return trimx(v); }
+  $ clang++ -std=c++17 -fsyntax-only -I ext -I repo -Xclang -ast-dump -Xclang -ast-dump-filter=app cases/C3b_using_directive_external_repo_header_also_included.cpp | grep -E 'DeclRefExpr|error:'
+    DeclRefExpr 'long (int)' lvalue Function 'trimx' 'long (int)'
+    DeclRefExpr 'int' lvalue ParmVar 'v' 'int'
+
+=== C4_two_directives_same_signature
+    | #include "extlib.hpp"
+    | #include "strs.hpp"
+    | using namespace ext;
+    | using namespace mylib;
+    | int app(int v) { return trimx(v); }
+  $ clang++ -std=c++17 -fsyntax-only -I ext -I repo -Xclang -ast-dump -Xclang -ast-dump-filter=app cases/C4_two_directives_same_signature.cpp | grep -E 'DeclRefExpr|error:'
+    C4_two_directives_same_signature.cpp:5:25: error: call to 'trimx' is ambiguous
+    DeclRefExpr 'int' lvalue ParmVar 'v' 'int'
+
+=== C4b_two_directives_overloads_merge
+    | #include "extlib.hpp"
+    | #include "strs.hpp"
+    | using namespace ext;
+    | using namespace mylib;
+    | int app(int v) { return trimx(v, 'c'); }
+  $ clang++ -std=c++17 -fsyntax-only -I ext -I repo -Xclang -ast-dump -Xclang -ast-dump-filter=app cases/C4b_two_directives_overloads_merge.cpp | grep -E 'DeclRefExpr|error:'
+    DeclRefExpr 'int (int, char)' lvalue Function 'trimx' 'int (int, char)'
+    DeclRefExpr 'int' lvalue ParmVar 'v' 'int'
+
+=== C5_inner_namespace_hides_outer_by_name
+    | inline int f(int v) { return v; }
+    | namespace n {
+    | inline int f(double v) { return 0; }
+    | inline int app() { return f(1); }
+    | }
+  $ clang++ -std=c++17 -fsyntax-only -I ext -I repo -Xclang -ast-dump -Xclang -ast-dump-filter=app cases/C5_inner_namespace_hides_outer_by_name.cpp | grep -E 'DeclRefExpr|error:'
+    DeclRefExpr 'int (double)' lvalue Function 'f' 'int (double)'
+
+=== C6_directive_vs_global_same_name
+    | #include "extlib.hpp"
+    | #include "gfun.hpp"
+    | using namespace ext;
+    | int app(int v) { return trimx(v); }
+  $ clang++ -std=c++17 -fsyntax-only -I ext -I repo -Xclang -ast-dump -Xclang -ast-dump-filter=app cases/C6_directive_vs_global_same_name.cpp | grep -E 'DeclRefExpr|error:'
+    C6_directive_vs_global_same_name.cpp:4:25: error: call to 'trimx' is ambiguous
+    DeclRefExpr 'int' lvalue ParmVar 'v' 'int'
+
+=== C7_block_scope_using
+    | #include "extlib.hpp"
+    | #include "gfun.hpp"
+    | int app1(int v) { using ext::trimx; return trimx(v); }
+    | int app2(int v) { return trimx(v); }
+  $ clang++ -std=c++17 -fsyntax-only -I ext -I repo -Xclang -ast-dump -Xclang -ast-dump-filter=app cases/C7_block_scope_using.cpp | grep -E 'DeclRefExpr|error:'
+    DeclRefExpr 'long (int)' lvalue Function 'trimx' 'long (int)' (UsingShadow 'trimx')
+    DeclRefExpr 'int' lvalue ParmVar 'v' 'int'
+    DeclRefExpr 'char (int)' lvalue Function 'trimx' 'char (int)'
+    DeclRefExpr 'int' lvalue ParmVar 'v' 'int'
+
+=== C8_class_member_hides_using
+    | #include "extlib.hpp"
+    | using ext::trimx;
+    | struct C {
+    |   int trimx(int a, int b) { return a + b; }
+    |   int app(int v) { return trimx(v); }
+    | };
+  $ clang++ -std=c++17 -fsyntax-only -I ext -I repo -Xclang -ast-dump -Xclang -ast-dump-filter=app cases/C8_class_member_hides_using.cpp | grep -E 'DeclRefExpr|error:'
+    C8_class_member_hides_using.cpp:5:27: error: too few arguments to function call, expected 2, have 1; did you mean '::trimx'?
+    DeclRefExpr 'int' lvalue ParmVar 'v' 'int'
+
+=== C9_adl_no_using
+    | #include "strs.hpp"
+    | int app(mylib::T t) { return adl(t); }
+  $ clang++ -std=c++17 -fsyntax-only -I ext -I repo -Xclang -ast-dump -Xclang -ast-dump-filter=app cases/C9_adl_no_using.cpp | grep -E 'DeclRefExpr|error:'
+    DeclRefExpr 'int (T)' lvalue Function 'adl' 'int (T)'
+    DeclRefExpr 'mylib::T' lvalue ParmVar 't' 'mylib::T'
+
+=== C9b_adl_beats_using_decl_when_better_match
+    | #include "extlib.hpp"
+    | #include "strs.hpp"
+    | using ext::adl;
+    | int app(mylib::T t) { return adl(t); }
+  $ clang++ -std=c++17 -fsyntax-only -I ext -I repo -Xclang -ast-dump -Xclang -ast-dump-filter=app cases/C9b_adl_beats_using_decl_when_better_match.cpp | grep -E 'DeclRefExpr|error:'
+    DeclRefExpr 'int (T)' lvalue Function 'adl' 'int (T)'
+    DeclRefExpr 'mylib::T' lvalue ParmVar 't' 'mylib::T'
+
+=== C9c_same_using_int_argument_has_no_adl
+    | #include "extlib.hpp"
+    | #include "strs.hpp"
+    | using ext::adl;
+    | int app(int v) { return adl(v); }
+  $ clang++ -std=c++17 -fsyntax-only -I ext -I repo -Xclang -ast-dump -Xclang -ast-dump-filter=app cases/C9c_same_using_int_argument_has_no_adl.cpp | grep -E 'DeclRefExpr|error:'
+    DeclRefExpr 'long (int)' lvalue Function 'adl' 'long (int)' (UsingShadow 'adl')
+    DeclRefExpr 'int' lvalue ParmVar 'v' 'int'
