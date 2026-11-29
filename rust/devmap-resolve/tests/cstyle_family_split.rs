@@ -176,7 +176,10 @@ fn the_c_like_group_still_binds_across_its_languages() {
 #[test]
 fn java_and_csharp_still_bind_within_their_own_language() {
     let result = resolve(&[
-        ("j/A.java", "class A { int go() { return helper(1); } }\n"),
+        (
+            "j/A.java",
+            "class A extends B { int go() { return helper(1); } }\n",
+        ),
         (
             "j/B.java",
             "class B { static int helper(int x) { return x; } }\n",
@@ -316,11 +319,26 @@ fn heritage_corpus() -> ResolutionResult {
         ("adv/Widget.cs", "class Widget { int run(int x){return x;} }\n"),
         ("adv/Widget.java", "class Widget { int run(int x){return x;} }\n"),
         // The same method name in Java and C#, and in Java and C.
-        ("adv/JCall.java", "class JCall { int go(){ return jc_name(1); } }\n"),
-        ("adv/J1.java", "class J1 { static int jc_name(int x){return x;} }\n"),
-        ("adv/J1.cs", "class J1c { static int jc_name(int x){return x;} }\n"),
-        ("adv/JCall2.java", "class JCall2 { int go(){ return jcc_name(1); } }\n"),
-        ("adv/J2.java", "class J2 { static int jcc_name(int x){return x;} }\n"),
+        (
+            "adv/JCall.java",
+            "class JCall extends J1 { int go(){ return jc_name(1); } }\n",
+        ),
+        (
+            "adv/J1.java",
+            "class J1 { static int jc_name(int x){return x;} }\n",
+        ),
+        (
+            "adv/J1.cs",
+            "class J1c { static int jc_name(int x){return x;} }\n",
+        ),
+        (
+            "adv/JCall2.java",
+            "class JCall2 extends J2 { int go(){ return jcc_name(1); } }\n",
+        ),
+        (
+            "adv/J2.java",
+            "class J2 { static int jcc_name(int x){return x;} }\n",
+        ),
         ("adv/j2.c", "int jcc_name(int x){return x;}\n"),
         // A name only C declares, called from Java and from C#: no edge may
         // join the groups (this is what makes the invariant fail before).

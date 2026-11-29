@@ -535,10 +535,6 @@ pub struct Resolver {
     /// name but `default` (ES 15.2.3.5); a file in this set is where a default
     /// import that found nothing is told why.
     star_export_files: BTreeSet<String>,
-    /// `(file, qualified name)` of every Java `record` symbol. A record and its
-    /// canonical constructor are one declaration of the name for a `new Rec(..)`
-    /// lookup; a plain class and its constructors stay what they were.
-    java_records: BTreeSet<(String, String)>,
     /// `(file, name)` → the names a module-scope value's **own declaration**
     /// carries: the shorthand properties of `export const api = { get, post }`
     /// and the methods written inside `export const log = { info() {…} }`.
@@ -723,6 +719,47 @@ pub struct Resolver {
     /// what a Kotlin/Java `import a.b.name` is read against, because a
     /// top-level function or an extension is not in a file named for it.
     jvm_package_symbols: BTreeMap<(String, String), BTreeSet<String>>,
+    /// `package.Container.Chain.name` to every JVM declaration of that name;
+    /// see [`jvm_tables`].
+    jvm_decl_by_fqn: jvm_tables::FxMap<String, jvm_tables::RowList>,
+    /// The rows both JVM tables index into; see [`jvm_tables`].
+    jvm_decl_rows: Vec<JvmDecl>,
+    /// Declaration identity to its row.
+    jvm_decl_index: std::collections::HashMap<Arc<str>, jvm_tables::FxMap<Arc<str>, usize>>,
+    /// Packages with a file that was not cleanly parsed.
+    jvm_unsure_packages: BTreeSet<String>,
+    /// Type rows per file, outermost first: the lexical chain a site sits in.
+    jvm_file_types: std::collections::HashMap<Arc<str>, Vec<usize>>,
+    /// Every package a JVM file declares.
+    jvm_known_packages: std::collections::HashSet<String>,
+    /// Functions and classes local to a callable, per file; see [`jvm_tables`].
+    jvm_local_decls: std::collections::HashMap<Arc<str>, Vec<jvm_tables::LocalDecl>>,
+    /// A type row to the supertypes it names: `(spelling, byte offset)`.
+    jvm_heritage: std::collections::HashMap<usize, Vec<(String, usize)>>,
+    /// The Java types a file wrote with a qualifier, by file; see
+    /// [`jvm_tables::qualified_types`].
+    jvm_qualified_types: std::collections::HashMap<Arc<str>, Vec<jvm_tables::QualifiedType>>,
+    /// Explicit and star imports per JVM file; see [`jvm_imports`].
+    jvm_imports: std::collections::HashMap<Arc<str>, jvm_imports::FileImports>,
+    /// Scoped Java type parameters per file; see [`Extraction::java_facts`].
+    jvm_type_params: std::collections::HashMap<Arc<str>, Vec<devmap_extract::model::JavaTypeParam>>,
+    /// Constructed type spans per Java file (`new T(..)` strictly before `(`).
+    jvm_ctor_type_spans:
+        std::collections::HashMap<Arc<str>, Vec<devmap_extract::model::JavaCtorTypeSpan>>,
+    /// Java files extracted without `TypeQualifier` / `JavaFacts` (fail closed).
+    jvm_pre_qualifier_files: std::collections::HashSet<Arc<str>>,
+    /// Byte-adjacent plain `Type` leaves in pre-`TypeQualifier` Java payloads.
+    jvm_pre_qualifier_adjacent: std::collections::HashMap<Arc<str>, Vec<(usize, usize)>>,
+    /// Java files carrying fresh `JavaFacts` (capability marker).
+    jvm_files_with_java_facts: std::collections::HashSet<Arc<str>>,
+    /// Start byte offsets of bare Java identifiers used as `field_access` /
+    /// `method_invocation` receivers (`Tag.SelfClose`, `Tag.of(...)`).
+    jvm_static_receiver_sites: std::collections::HashMap<Arc<str>, Vec<usize>>,
+    /// `resolve_name` verdicts by `(file, scope, name, namespace, ...)`.
+    name_memo: std::sync::Mutex<std::collections::HashMap<names::MemoKey, NameVerdict>>,
+    /// `(owning declaration, member name)` to the members of that name; see
+    /// [`jvm_tables`].
+    jvm_members: jvm_tables::FxMap<(usize, String), jvm_tables::RowList>,
     /// `{file}:{type}:{field}` to the call shape that initializes a Kotlin
     /// property (`val clock = Clock.create()`), for a field no type annotation
     /// types: its type is what the factory declares it returns.
@@ -858,7 +895,6 @@ impl Resolver {
             module_value_types: BTreeMap::new(),
             inert_values: BTreeSet::new(),
             star_export_files: BTreeSet::new(),
-            java_records: BTreeSet::new(),
             module_value_members: BTreeMap::new(),
             js_objects: BTreeMap::new(),
             return_types: BTreeMap::new(),
@@ -890,6 +926,24 @@ impl Resolver {
             swift_unassigned_type_mentions: BTreeMap::new(),
             swift_type_header_mentions: BTreeSet::new(),
             jvm_package_symbols: BTreeMap::new(),
+            jvm_decl_by_fqn: Default::default(),
+            jvm_decl_rows: Vec::new(),
+            jvm_decl_index: std::collections::HashMap::new(),
+            jvm_unsure_packages: BTreeSet::new(),
+            jvm_file_types: std::collections::HashMap::new(),
+            jvm_known_packages: std::collections::HashSet::new(),
+            jvm_local_decls: std::collections::HashMap::new(),
+            jvm_heritage: std::collections::HashMap::new(),
+            jvm_imports: std::collections::HashMap::new(),
+            jvm_qualified_types: std::collections::HashMap::new(),
+            jvm_type_params: std::collections::HashMap::new(),
+            jvm_ctor_type_spans: std::collections::HashMap::new(),
+            jvm_pre_qualifier_files: std::collections::HashSet::new(),
+            jvm_pre_qualifier_adjacent: std::collections::HashMap::new(),
+            jvm_files_with_java_facts: std::collections::HashSet::new(),
+            jvm_static_receiver_sites: std::collections::HashMap::new(),
+            name_memo: std::sync::Mutex::new(std::collections::HashMap::new()),
+            jvm_members: Default::default(),
             field_initializers: BTreeMap::new(),
             gradle_module_dirs: Vec::new(),
             swift_module_files: BTreeMap::new(),
@@ -969,6 +1023,20 @@ mod imports;
 mod references;
 
 mod import_path;
+
+mod java_routes;
+mod jvm_imports;
+mod jvm_tables;
+pub use jvm_tables::{DeclId, Doubt, JvmDecl, Owner, Package, Placement, Receiver};
+
+mod names;
+pub use names::{NameSite, NameVerdict, Namespace};
+
+#[cfg(all(test, feature = "parse"))]
+mod jvm_tables_tests;
+
+#[cfg(all(test, feature = "parse"))]
+mod jvm_names_tests;
 
 #[cfg(test)]
 mod tests;

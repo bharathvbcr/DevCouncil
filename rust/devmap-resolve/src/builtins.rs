@@ -1430,6 +1430,280 @@ pub const KOTLIN_BUILTINS: &[&str] = &[
 /// `sleep`, `rand`, `gets`, `lambda`, `proc`, `freeze`. Enumerable methods
 /// (`each`, `map`, `select`) are absent for a structural reason instead: they
 /// are called on a receiver, and the builtin rung only ever sees a bare callee.
+/// Kotlin's default imports, as `(package, names)` rows of declarations the
+/// language makes visible in every file with no import: `kotlin.*`,
+/// `kotlin.annotation.*`, `kotlin.collections.*`, `kotlin.comparisons.*`,
+/// `kotlin.io.*`, `kotlin.ranges.*`, `kotlin.sequences.*`, `kotlin.text.*`,
+/// `kotlin.math.*`, and on the JVM `java.lang.*` and `kotlin.jvm.*`
+/// (<https://kotlinlang.org/docs/packages.html>, "Default imports").
+///
+/// **Incomplete on purpose** (design Q7). Each row lists the commonly written
+/// names of its package, not every declaration; a name missing here is
+/// answered `Unbound`, never assumed external, so an incomplete entry costs
+/// recall and never produces a wrong edge. First match wins, so a name two
+/// packages declare (`Long`, `Iterable`) is listed under the package the
+/// language resolves it to.
+pub const KOTLIN_DEFAULT_TYPES: &[(&str, &[&str])] = &[
+    (
+        "kotlin",
+        &[
+            "Any",
+            "Unit",
+            "Nothing",
+            "String",
+            "Int",
+            "Long",
+            "Short",
+            "Byte",
+            "Double",
+            "Float",
+            "Boolean",
+            "Char",
+            "Number",
+            "Array",
+            "ByteArray",
+            "ShortArray",
+            "IntArray",
+            "LongArray",
+            "FloatArray",
+            "DoubleArray",
+            "BooleanArray",
+            "CharArray",
+            "Comparable",
+            "Enum",
+            "Throwable",
+            "Exception",
+            "Error",
+            "RuntimeException",
+            "IllegalArgumentException",
+            "IllegalStateException",
+            "UnsupportedOperationException",
+            "IndexOutOfBoundsException",
+            "NoSuchElementException",
+            "ArithmeticException",
+            "ClassCastException",
+            "NullPointerException",
+            "NumberFormatException",
+            "Pair",
+            "Triple",
+            "Result",
+            "Lazy",
+            "CharSequence",
+            "Annotation",
+            "Function",
+            "Deprecated",
+            "Suppress",
+            "UInt",
+            "ULong",
+            "UByte",
+            "UShort",
+        ],
+    ),
+    (
+        "kotlin.collections",
+        &[
+            "Iterable",
+            "MutableIterable",
+            "Collection",
+            "MutableCollection",
+            "List",
+            "MutableList",
+            "Set",
+            "MutableSet",
+            "Map",
+            "MutableMap",
+            "Iterator",
+            "MutableIterator",
+            "ListIterator",
+            "MutableListIterator",
+            "ArrayList",
+            "HashMap",
+            "HashSet",
+            "LinkedHashMap",
+            "LinkedHashSet",
+            "Grouping",
+            "IndexedValue",
+        ],
+    ),
+    ("kotlin.sequences", &["Sequence"]),
+    (
+        "kotlin.ranges",
+        &[
+            "IntRange",
+            "LongRange",
+            "CharRange",
+            "ClosedRange",
+            "IntProgression",
+            "LongProgression",
+            "CharProgression",
+            "OpenEndRange",
+        ],
+    ),
+    (
+        "kotlin.text",
+        &[
+            "StringBuilder",
+            "Regex",
+            "Charsets",
+            "MatchResult",
+            "Appendable",
+        ],
+    ),
+    (
+        "kotlin.jvm",
+        &[
+            "JvmStatic",
+            "JvmField",
+            "JvmOverloads",
+            "JvmName",
+            "JvmSuppressWildcards",
+            "JvmWildcard",
+            "Volatile",
+            "Transient",
+            "Synchronized",
+            "Strictfp",
+            "JvmInline",
+        ],
+    ),
+    (
+        "java.lang",
+        &[
+            "Object",
+            "Thread",
+            "Runnable",
+            "Class",
+            "ClassLoader",
+            "Math",
+            "StrictMath",
+            "System",
+            "StringBuffer",
+            "Process",
+            "ProcessBuilder",
+            "Runtime",
+            "Cloneable",
+            "AutoCloseable",
+            "InterruptedException",
+            "StackOverflowError",
+            "OutOfMemoryError",
+            "AssertionError",
+            "SecurityException",
+            "CloneNotSupportedException",
+            "Void",
+            "ThreadLocal",
+            "StackTraceElement",
+        ],
+    ),
+];
+
+/// Kotlin's default-imported top-level functions: the same shape and the same
+/// "incomplete on purpose" contract as [`KOTLIN_DEFAULT_TYPES`].
+pub const KOTLIN_DEFAULT_FUNCTIONS: &[(&str, &[&str])] = &[
+    (
+        "kotlin",
+        &[
+            "require",
+            "requireNotNull",
+            "check",
+            "checkNotNull",
+            "error",
+            "TODO",
+            "repeat",
+            "run",
+            "with",
+            "lazy",
+            "synchronized",
+            "assert",
+            "arrayOf",
+            "arrayOfNulls",
+            "intArrayOf",
+            "longArrayOf",
+            "doubleArrayOf",
+            "booleanArrayOf",
+            "charArrayOf",
+            "byteArrayOf",
+            "shortArrayOf",
+            "floatArrayOf",
+            "emptyArray",
+            "to",
+            "also",
+            "let",
+            "apply",
+            "takeIf",
+            "takeUnless",
+        ],
+    ),
+    (
+        "kotlin.comparisons",
+        &["maxOf", "minOf", "compareBy", "compareValues"],
+    ),
+    (
+        "kotlin.collections",
+        &[
+            "listOf",
+            "mutableListOf",
+            "arrayListOf",
+            "emptyList",
+            "mapOf",
+            "mutableMapOf",
+            "emptyMap",
+            "hashMapOf",
+            "linkedMapOf",
+            "setOf",
+            "mutableSetOf",
+            "emptySet",
+            "hashSetOf",
+            "linkedSetOf",
+            "listOfNotNull",
+            "buildList",
+            "buildMap",
+            "buildSet",
+        ],
+    ),
+    (
+        "kotlin.io",
+        &["println", "print", "readLine", "readln", "readlnOrNull"],
+    ),
+    (
+        "kotlin.sequences",
+        &[
+            "sequenceOf",
+            "sequence",
+            "emptySequence",
+            "generateSequence",
+        ],
+    ),
+    ("kotlin.text", &["buildString", "StringBuilder"]),
+];
+
+/// The fully qualified name a language gives a name with no import, if the
+/// default-import tables know it. `types_only` is the type namespace; the value
+/// namespace also admits the default-imported functions (a type name is a
+/// constructor call there).
+///
+/// `None` means "not known to be default-imported", which a caller must read as
+/// `Unbound`, never as "external": the tables are incomplete by design.
+pub fn default_import(lang: &str, name: &str, types_only: bool) -> Option<String> {
+    match lang {
+        "kotlin" => {
+            let found = |table: &[(&'static str, &[&str])]| {
+                table
+                    .iter()
+                    .find(|(_, names)| names.contains(&name))
+                    .map(|(package, _)| format!("{package}.{name}"))
+            };
+            found(KOTLIN_DEFAULT_TYPES).or_else(|| {
+                if types_only {
+                    None
+                } else {
+                    found(KOTLIN_DEFAULT_FUNCTIONS)
+                }
+            })
+        }
+        "java" => is_java_lang_type(name).then(|| format!("java.lang.{name}")),
+        _ => None,
+    }
+}
+
 pub const RUBY_BUILTINS: &[&str] = &[
     "__method__",
     "at_exit",

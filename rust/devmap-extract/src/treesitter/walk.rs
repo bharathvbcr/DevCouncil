@@ -66,6 +66,7 @@ pub(super) fn unparsed_extraction(
         recovered_decl_ranges: Vec::new(),
         dynamic_dispatch: Vec::new(),
         tu_private_statics: Vec::new(),
+        java_facts: None,
     }
 }
 
@@ -319,6 +320,7 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
         recovered_decl_ranges: Vec::new(),
         dynamic_dispatch: Vec::new(),
         tu_private_statics: Vec::new(),
+        java_facts: None,
     }
 }
 

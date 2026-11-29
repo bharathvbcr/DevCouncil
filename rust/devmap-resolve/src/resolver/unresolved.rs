@@ -358,18 +358,19 @@ impl Resolver {
 
     /// Whether a bare type name in `file_path` is a `java.lang` type, as far as
     /// the index can prove: a Java file, a `java.lang` spelling, no JVM-language
-    /// declaration of it, and **no type-parameter list anywhere in the file**.
+    /// declaration of it, and not shadowed by a type parameter.
     ///
-    /// The extractor does not record which names a class's type-parameter list
-    /// declares, so `class Box<Record> { Record held; }` cannot be told from the
-    /// JDK's `Record`. Failing closed means a file that declares any list does
-    /// not claim `java.lang` for any name; the miss keeps the class the name
-    /// would have without this rung.
+    /// On fresh extractions carrying `JavaFacts` (scoped per-name type
+    /// parameters), in-scope type parameters are already classified as
+    /// `LocalBinding` before `classify_unresolved` runs, so `String` in
+    /// `class Holder<T>` is truthfully `java.lang.String`. Pre-`JavaFacts`
+    /// payloads still fail closed on `FILE_DECLARES_TYPE_PARAMETERS`.
     pub(super) fn claims_java_lang(&self, file_path: &str, name: &str) -> bool {
         file_path.ends_with(".java")
             && crate::builtins::is_java_lang_type(name)
             && !self.jvm_source_declares(name)
-            && !self.file_declares_type_parameters(file_path)
+            && (self.file_has_java_facts(file_path)
+                || !self.file_declares_type_parameters(file_path))
     }
 
     /// Whether the extractor saw a Java type-parameter list in `file_path`.

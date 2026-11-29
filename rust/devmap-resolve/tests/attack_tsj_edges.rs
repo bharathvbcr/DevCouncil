@@ -482,7 +482,10 @@ fn control_a_generic_file_never_claims_java_lang() {
         class_of("p/Box.java", "Record"),
         Some(UnresolvedClass::External { .. })
     ));
-    assert!(!matches!(
+    // With scoped per-name type parameters (`JavaFacts::type_parameters`),
+    // `Record` is shadowed by `Box<Record>`, while `Number` is not a type
+    // parameter and truthfully claims `java.lang.Number`.
+    assert!(matches!(
         class_of("p/Box.java", "Number"),
         Some(UnresolvedClass::External { .. })
     ));

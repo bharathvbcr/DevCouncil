@@ -392,7 +392,9 @@ impl Resolver {
             // `util.h` mean this rung abstains — which is the same answer the
             // ambiguity ladder gives elsewhere in this resolver, and the reason
             // it can be trusted at all: it never picks a winner.
-            if !crate::importpath::is_relative_specifier(spec) {
+            if !crate::importpath::is_relative_specifier(spec)
+                && crate::importpath::stem_rung_allowed(lang)
+            {
                 for candidate in &candidates {
                     let basename = candidate.rsplit('/').next().unwrap_or(candidate);
                     if let Some(Some(unique)) = self.unique_basename.get(basename) {

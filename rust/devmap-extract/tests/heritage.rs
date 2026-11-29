@@ -389,3 +389,140 @@ fn a_dotted_python_base_keeps_member_first_then_qualifier_root_down() {
     assert_eq!(names, ["base", "Zed", "mid"], "{bases:?}");
     assert!(bases.iter().all(|(_, start)| *start == bases[0].1));
 }
+
+/// A Java type written with its package or outer class records each qualifier segment
+/// as a `TypeQualifier` reference and only the last segment as a `Type` use. The
+/// resolver reads the spelling the author wrote (`p.Outer.Inner`) from those, so a
+/// qualified supertype or field type keeps its edge; two names that merely sit one
+/// byte apart (`Map<String,Repo>`, `implements A,B`) are never read as one.
+#[test]
+fn a_java_qualified_type_records_its_qualifier_segments_as_qualifiers() {
+    let source = "package q;\nclass W extends p.Base implements p.I,J {\n  p.Outer.Inner f;\n  java.util.Map<String,Repo> m;\n}\n";
+    let extraction = extract_file("q/W.java", source);
+    let names = |kind: ReferenceKind| -> Vec<String> {
+        let mut found: Vec<String> = extraction
+            .references
+            .iter()
+            .filter(|reference| reference.kind == kind)
+            .map(|reference| reference.name.clone())
+            .collect();
+        found.sort();
+        found
+    };
+    assert_eq!(
+        names(ReferenceKind::TypeQualifier),
+        ["Outer", "java", "p", "p", "p", "util"],
+        "{:#?}",
+        extraction.references
+    );
+    for bare in ["Base", "Inner", "Map", "String", "Repo", "J", "I"] {
+        assert!(
+            names(ReferenceKind::Type).iter().any(|name| name == bare),
+            "{bare} stays a Type use: {:?}",
+            names(ReferenceKind::Type)
+        );
+    }
+    for segment in ["p", "Outer", "java", "util"] {
+        assert!(
+            !names(ReferenceKind::Type)
+                .iter()
+                .any(|name| name == segment),
+            "{segment} is a qualifier, not a Type use: {:?}",
+            names(ReferenceKind::Type)
+        );
+    }
+}
+
+/// Generic and annotated qualified types (`AAClass<String>.BBClass`,
+/// `Range.@Nullable Spans`), scoped type parameters, constructor type spans,
+/// anonymous subclass heritage, and `private` member tracking all populate
+/// `Extraction::java_facts` and round-trip cleanly through durable JSON.
+#[test]
+fn java_facts_capture_generic_annotated_types_type_params_ctors_and_anon_subclasses() {
+    let source = concat!(
+        "package q;\n",
+        "public class Box<Node extends Base> extends AAClass<String>.BBClass {\n",
+        "  Range.@Nullable Spans spans;\n",
+        "  private void secret() {}\n",
+        "  protected void visible() {}\n",
+        "  <Item> Object make(Object o) {\n",
+        "    Object a = new Box((a.Box) o);\n",
+        "    return new Base() { public void run() { visible(); } };\n",
+        "  }\n",
+        "}\n",
+    );
+    let extraction = extract_file("q/Box.java", source);
+    let facts = extraction
+        .java_facts
+        .as_ref()
+        .expect("fresh Java extraction sets java_facts");
+
+    let spellings: Vec<&str> = facts
+        .qualified_types
+        .iter()
+        .map(|q| q.spelling.as_str())
+        .collect();
+    assert!(
+        spellings.contains(&"AAClass.BBClass"),
+        "generic qualified type missing: {spellings:?}"
+    );
+    assert!(
+        spellings.contains(&"Range.Spans"),
+        "annotated qualified type missing: {spellings:?}"
+    );
+    assert!(
+        spellings.contains(&"a.Box"),
+        "cast qualified type missing: {spellings:?}"
+    );
+
+    let tp_names: Vec<&str> = facts
+        .type_parameters
+        .iter()
+        .map(|tp| tp.name.as_str())
+        .collect();
+    assert_eq!(tp_names, ["Node", "Item"], "{:?}", facts.type_parameters);
+    // Class type param spans the class; method type param spans only the method.
+    assert!(facts.type_parameters[0].scope_start < facts.type_parameters[1].scope_start);
+    assert!(facts.type_parameters[1].scope_end < facts.type_parameters[0].scope_end);
+
+    // `new Box((a.Box) o)` constructor type span covers only `Box`, strictly before `(`.
+    let new_box_start = source.find("new Box(").unwrap();
+    let ctor = facts
+        .constructor_type_spans
+        .iter()
+        .find(|c| c.call_start == new_box_start)
+        .expect("ctor type span for new Box");
+    assert_eq!(&source[ctor.type_start..ctor.type_end], "Box");
+
+    // Anonymous subclass `new Base() { ... }` records supertype `Base`.
+    assert_eq!(facts.anonymous_subclasses.len(), 1);
+    assert_eq!(facts.anonymous_subclasses[0].supertype, "Base");
+    let body_text =
+        &source[facts.anonymous_subclasses[0].body_start..facts.anonymous_subclasses[0].body_end];
+    assert!(body_text.contains("visible()"), "{body_text:?}");
+
+    // `private` method is tracked; `protected` method is not.
+    assert!(
+        facts
+            .private_members
+            .iter()
+            .any(|m| m.ends_with("Box.secret")),
+        "{:?}",
+        facts.private_members
+    );
+    assert!(
+        !facts
+            .private_members
+            .iter()
+            .any(|m| m.ends_with("Box.visible")),
+        "{:?}",
+        facts.private_members
+    );
+
+    // Durable store JSON round-trip preserves `java_facts`.
+    let durable = extraction.for_durable_store();
+    let json = serde_json::to_string(&durable).expect("serialize");
+    let reloaded: devmap_extract::model::Extraction =
+        serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(reloaded.java_facts.as_ref(), Some(facts));
+}

@@ -32,7 +32,6 @@ impl Resolver {
         self.default_exports.clear();
         self.inert_values.clear();
         self.star_export_files.clear();
-        self.java_records.clear();
         self.receiver_types.clear();
         self.scoped_receiver_types.clear();
         self.poisoned_receiver_keys.clear();
@@ -76,6 +75,15 @@ impl Resolver {
         self.swift_unassigned_type_mentions.clear();
         self.swift_type_header_mentions.clear();
         self.jvm_package_symbols.clear();
+        self.clear_jvm_tables();
+        let jvm_symbols: usize = extractions
+            .iter()
+            .filter(|ext| ext.jvm_package.is_some() || ext.language == "java")
+            .map(|ext| ext.symbols.len())
+            .sum();
+        self.jvm_decl_rows.reserve(jvm_symbols);
+        self.jvm_decl_by_fqn.reserve(jvm_symbols);
+        self.jvm_members.reserve(jvm_symbols);
         self.field_initializers.clear();
         self.swift_module_files.clear();
         self.swift_module_symbols.clear();
@@ -313,15 +321,6 @@ impl Resolver {
                 self.scope_locals
                     .insert((ext.file_path.clone(), scope.clone(), local.clone()));
             }
-            self.java_records.extend(
-                ext.symbols
-                    .iter()
-                    .filter(|symbol| {
-                        symbol.signature.as_deref()
-                            == Some(devmap_extract::model::JAVA_RECORD_SIGNATURE)
-                    })
-                    .map(|symbol| (ext.file_path.clone(), symbol.qualified_name.clone())),
-            );
             if LangFamily::from_lang(&ext.language) == LangFamily::JsTs
                 && ext
                     .exports
@@ -504,6 +503,13 @@ impl Resolver {
                             .insert(ext.file_path.clone());
                     }
                 }
+                if let Some(package) = Package::new(package) {
+                    self.index_jvm_decls(ext, &package);
+                }
+            } else if ext.language == "java" {
+                // No `package` header: the Java unnamed package. Its types are
+                // reachable by simple name from the same package, and by no import.
+                self.index_jvm_decls(ext, &Package::unnamed());
             }
             if ext.language == "swift" {
                 let modules = self.swift_modules_of(&ext.file_path);
@@ -928,7 +934,11 @@ impl Resolver {
                     }
                     continue;
                 }
-                if !imp.imported_names.is_empty() {
+                // A Java static import carries its member in `imported_names`
+                // (extract-v98 M1) for the Java route verdict; the generic named-import
+                // binder below would resolve `a.B.m` as a path and could stem-bind it,
+                // so Java takes the whole-module branch it always took.
+                if !imp.imported_names.is_empty() && ext.language != "java" {
                     for (idx, name) in imp.imported_names.iter().enumerate() {
                         // A legacy singular alias is safe only for a single
                         // imported symbol. Applying it to every entry would
@@ -1140,6 +1150,16 @@ impl Resolver {
                             });
                         if let Some(scope) = &nested_python {
                             note_scoped(scope, &local, None);
+                        }
+                        // A Java static import of one member names that member, so the
+                        // evidence is also filed under the name a call mentions: the
+                        // class handle above is not a name any call uses.
+                        if ext.language == "java" {
+                            if let [member] = imp.imported_names.as_slice() {
+                                if member != STAR_IMPORT {
+                                    unresolved_import(member.clone(), &imp.module_specifier);
+                                }
+                            }
                         }
                         unresolved_import(local, &imp.module_specifier);
                         continue;
@@ -2078,7 +2098,11 @@ impl Resolver {
             })
         };
         for imp in &ext.imports {
-            if imp.path_load.is_some() || imp.imported_names.is_empty() || enclosed(&imp.span) {
+            if imp.path_load.is_some()
+                || imp.imported_names.is_empty()
+                || ext.language == "java"
+                || enclosed(&imp.span)
+            {
                 continue;
             }
             for (index, name) in imp.imported_names.iter().enumerate() {

@@ -128,6 +128,42 @@ fn a_java_wildcard_import_is_marked_as_a_package() {
     );
 }
 
+/// extract-v98 M1: a Java static import names its member in `imported_names`,
+/// the existing field, and nothing else changes: the specifier still drops it,
+/// and a type import or a type-on-demand import still names no member.
+#[test]
+fn a_static_java_import_names_its_member_in_imported_names() {
+    let extraction = extract_file(
+        "src/App.java",
+        "package app;\n\nimport static com.foo.Bar.baz;\nimport static com.foo.Bar.*;\nimport static /* c */ com.foo.Util.$run_2;\nimport com.foo.Plain;\nimport com.foo.pkg.*;\n\nclass App {}\n",
+    );
+    assert!(
+        !extraction.is_parse_failure(),
+        "{:?}",
+        extraction.parse_outcome
+    );
+    let seen: Vec<(String, Vec<String>)> = extraction
+        .imports
+        .iter()
+        .map(|import| {
+            (
+                import.module_specifier.clone(),
+                import.imported_names.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            ("com.foo.Bar".to_string(), vec!["baz".to_string()]),
+            ("com.foo.Bar.*".to_string(), vec!["*".to_string()]),
+            ("com.foo.Util".to_string(), vec!["$run_2".to_string()]),
+            ("com.foo.Plain".to_string(), Vec::new()),
+            ("com.foo.pkg.*".to_string(), Vec::new()),
+        ]
+    );
+}
+
 #[test]
 fn kotlin_import_keeps_the_dotted_name() {
     assert_specifiers(

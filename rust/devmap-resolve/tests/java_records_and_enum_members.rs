@@ -524,8 +524,8 @@ fn a_class_type_parameter_named_like_a_jdk_type_is_not_java_lang() {
     let rows = type_row_reasons(&result, "p/Box.java", "Record");
     assert!(!rows.is_empty(), "the field's type is a row");
     for (class, reason) in &rows {
-        assert_eq!(class, &UnresolvedClass::Unresolved, "{reason}");
-        assert!(reason.contains("possibly a type parameter"), "{reason}");
+        assert_eq!(class, &UnresolvedClass::LocalBinding, "{reason}");
+        assert!(reason.contains("in-scope type parameter"), "{reason}");
     }
 }
 
@@ -570,9 +570,9 @@ fn a_method_type_parameter_stays_a_local_binding() {
 }
 
 #[test]
-fn a_generic_file_does_not_claim_java_lang_for_any_name() {
-    // The cost of failing closed without per-name facts: `T` is not `String`,
-    // but nothing here says so.
+fn a_generic_file_claims_java_lang_for_non_type_parameter_names() {
+    // With scoped per-name type parameters in `JavaFacts`, `T` does not shadow
+    // `String`, so `String` is truthfully `java.lang.String`.
     let (_, result) = resolve(&[
         (
             "p/Holder.java",
@@ -583,8 +583,11 @@ fn a_generic_file_does_not_claim_java_lang_for_any_name() {
     let rows = type_row_reasons(&result, "p/Holder.java", "String");
     assert!(!rows.is_empty());
     assert!(
-        rows.iter().all(|(class, reason)| {
-            *class == UnresolvedClass::Unresolved && reason.contains("possibly a type parameter")
+        rows.iter().all(|(class, _)| {
+            *class
+                == UnresolvedClass::External {
+                    module: "java.lang.String".to_string(),
+                }
         }),
         "{rows:?}"
     );
@@ -615,7 +618,7 @@ fn new_of_a_record_with_a_compact_constructor_binds() {
             ("a/Bounds.java", BOUNDS),
             (
                 "b/U.java",
-                "package b;\nimport a.*;\npublic class U {\n  void go() { new Bounds(1, 2); }\n}\n",
+                "package b;\nimport p.*;\npublic class U {\n  void go() { new Bounds(1, 2); }\n}\n",
             ),
         ],
         "b/U.java::U.go",
@@ -628,9 +631,10 @@ fn new_of_a_record_with_a_compact_constructor_binds() {
 }
 
 #[test]
-fn new_of_a_plain_class_with_a_written_constructor_stays_what_base_made_it() {
-    // Only a record collapses with its constructor. A plain class and its
-    // constructors are two declarations of the name, as on base.
+fn new_of_a_plain_class_with_one_written_constructor_binds_once() {
+    // J-T1 (Java route verdict): `new Plain(1)` names the type `Plain`, which a
+    // type-on-demand import brings in; the constructor `Plain.Plain` is not a second
+    // declaration of the name for a `new`.
     let got = new_call_targets(
         &[
             (
@@ -644,11 +648,10 @@ fn new_of_a_plain_class_with_a_written_constructor_stays_what_base_made_it() {
         ],
         "b/U.java::U.go",
     );
-    assert!(got.is_empty(), "{got:?}");
+    assert_eq!(got, ["a/Plain.java::Plain"]);
 }
 
 #[test]
-#[ignore = "plain-class constructor binding is carded to cstyle Java step 2 (J-T1)"]
 fn new_of_a_class_with_a_written_constructor_binds_once() {
     let got = new_call_targets(
         &[

@@ -1350,7 +1350,12 @@ pub(super) fn extract_treesitter_before_deadline(
                     recovered_decl_ranges: semi_ranges,
                     dynamic_dispatch: py_facts.dynamic_dispatch,
                     tu_private_statics: Vec::new(),
+                    java_facts: None,
                 };
+                if lang == "java" {
+                    extraction.java_facts =
+                        Some(collect_java_facts(root, source, &extraction.symbols));
+                }
 
                 // Kotlin only, and only for a file the loss detector charged:
                 // re-derive the declarations the grammar read as expressions.

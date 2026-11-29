@@ -543,6 +543,33 @@ impl Resolver {
         if name.is_empty() {
             return None;
         }
+        // Java type, heritage, constructor, and qualifier references are answered
+        // directly by the Java route verdict in exact JLS rank order (rank 1
+        // qualified -> rank 2 local/type-param -> rank 3 enclosing/inherited ->
+        // rank 4 explicit import -> rank 5 same package -> rank 6 star -> rank 7
+        // java.lang), before the generic same-file / import_bindings rungs below
+        // can preempt rank 2/3 or bind a bare qualifier segment.
+        if ext.language == "java"
+            && matches!(
+                reference.kind,
+                ReferenceKind::Type
+                    | ReferenceKind::Heritage
+                    | ReferenceKind::HeritageInterface
+                    | ReferenceKind::Constructor
+                    | ReferenceKind::TypeQualifier
+            )
+        {
+            let resolution = self.java_type_reference_resolution(ext, reference)?;
+            let (target_file, target_symbol) = resolution.target()?;
+            let (target_file, target_symbol) = (target_file.to_string(), target_symbol.to_string());
+            return Some(self.reference_edge(
+                ext,
+                &target_file,
+                &target_symbol,
+                reference,
+                resolution,
+            ));
+        }
         if matches!(
             reference.kind,
             ReferenceKind::Name | ReferenceKind::Call | ReferenceKind::Constructor
@@ -864,6 +891,25 @@ impl Resolver {
         // `a_bare_name_still_does_not_reach_another_package` holds the other
         // half, so moving this cannot quietly become deleting it.
         if matches!(reference.kind, ReferenceKind::Name) {
+            // §10.3: a bare Java class name used as a static receiver
+            // (`Tag.SelfClose`, `Tag.of(...)`) resolves through the Java Type
+            // namespace (same package + imports + enclosing types) when not
+            // shadowed by a local binding.
+            if ext.language == "java" && reference.receiver_expr.is_none() {
+                if let Some(resolution) = self.java_static_receiver_resolution(ext, reference) {
+                    if let Some((target_file, target_symbol)) = resolution.target() {
+                        let (target_file, target_symbol) =
+                            (target_file.to_string(), target_symbol.to_string());
+                        return Some(self.reference_edge(
+                            ext,
+                            &target_file,
+                            &target_symbol,
+                            reference,
+                            resolution,
+                        ));
+                    }
+                }
+            }
             return None;
         }
 

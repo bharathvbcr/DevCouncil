@@ -2164,6 +2164,88 @@ pub struct Extraction {
     /// deduplicated; empty for every other language.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tu_private_statics: Vec<String>,
+    /// Extracted Java-only semantic facts used by the Java route verdict
+    /// (`docs/devmap/design/cstyle-import-using-lookup-rules.md`, §10.2–§10.3).
+    ///
+    /// Presence of `Some(_)` is also the capability marker proving that
+    /// `TypeQualifier` extraction, scoped type parameters, qualified type
+    /// spellings, constructor type spans, anonymous-subclass heritage, and
+    /// `private` member tracking ran for this Java file. Pre-Track-B payloads
+    /// deserialize as `None` and fail closed on qualified types rather than
+    /// falling through to `SamePackage 1.00`. Empty (`None`) for all other
+    /// languages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub java_facts: Option<JavaFacts>,
+}
+
+/// Cap on each side-table vector in [`JavaFacts`], matching the per-file
+/// boundedness of the other side tables on [`Extraction`].
+pub const MAX_JAVA_FACTS_PER_FILE: usize = 4096;
+
+/// One segment of a written Java qualified type (`scoped_type_identifier`),
+/// recording the leaf segment's byte span and the normalized dotted spelling
+/// up to and including that segment (stripping generic type arguments and
+/// type-use annotations: `AAClass<String>.BBClass` -> `"AAClass.BBClass"`,
+/// `Range.@Nullable Spans` -> `"Range.Spans"`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct JavaQualifiedType {
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub spelling: String,
+}
+
+/// A Java type parameter bound by an enclosing class, interface, record, enum,
+/// constructor, or method declaration (`scope_start..scope_end`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct JavaTypeParam {
+    pub scope_start: usize,
+    pub scope_end: usize,
+    pub name: String,
+}
+
+/// The byte span of the constructed `type` node (strictly before `(`) for a
+/// Java `object_creation_expression`, keyed by the expression's own span.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct JavaCtorTypeSpan {
+    pub call_start: usize,
+    pub call_end: usize,
+    pub type_start: usize,
+    pub type_end: usize,
+}
+
+/// An anonymous subclass (`new Base() { ... }`), recording its `class_body`
+/// span and the normalized dotted spelling of its supertype/superinterface.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct JavaAnonymousSubclass {
+    pub body_start: usize,
+    pub body_end: usize,
+    pub supertype: String,
+    pub type_start: usize,
+}
+
+/// Additive Java-only side tables collected during tree-sitter extraction.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JavaFacts {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub qualified_types: Vec<JavaQualifiedType>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_parameters: Vec<JavaTypeParam>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constructor_type_spans: Vec<JavaCtorTypeSpan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anonymous_subclasses: Vec<JavaAnonymousSubclass>,
+    /// Qualified symbol names of `private` Java members (methods and nested
+    /// types). Separate from `is_exported` (which is `false` for both `private`
+    /// and `protected`), so subclasses inherit `protected` members while never
+    /// inheriting `private` ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_members: Vec<String>,
+    /// Start byte offsets of bare Java `identifier`s appearing as the `object`
+    /// receiver of a `field_access` or `method_invocation` (`Tag.SelfClose`,
+    /// `Tag.of(...)`), so the resolver can bind static-receiver class names in
+    /// the Type namespace without turning field accesses into ledger rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub static_receiver_sites: Vec<usize>,
 }
 
 /// What a [`JvmDeclFact`] declares. Not the symbol kind: a companion is a fact

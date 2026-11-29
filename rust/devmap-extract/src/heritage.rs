@@ -205,20 +205,81 @@ fn supertype_name(raw: &str) -> Option<String> {
         Some((head, _)) => head,
         None => name,
     };
-    let name = match name.split_once('<') {
-        Some((head, _)) => head,
-        None => name,
+    // Strip balanced generic type argument clauses (`<...>`) rather than
+    // truncating at the first `<`: `AAClass<String>.BBClass` names `BBClass`,
+    // while `Base<String>` still yields `Base`.
+    let stripped_generics;
+    let name = if name.contains('<') {
+        stripped_generics = strip_angle_brackets(name);
+        stripped_generics.as_str()
+    } else {
+        name
     };
     let name = name.trim();
     // Keep the last segment of a qualified name: the resolver indexes symbols
     // by their own name, so `com.example.Base` must be looked up as `Base`.
     let name = name.rsplit(['.', ':']).next().unwrap_or(name).trim();
+    // Strip leading type-use annotations on the final segment (e.g. Java
+    // `Range.@Nullable Spans` -> `Spans`).
+    let name = strip_leading_type_annotations(name);
     (!name.is_empty()
         && name
             .chars()
             .next()
             .is_some_and(|c| c.is_alphabetic() || c == '_'))
     .then(|| name.to_string())
+}
+
+/// Remove balanced `<...>` generic argument clauses while keeping any `.Inner`
+/// segment that follows a closing `>`.
+fn strip_angle_brackets(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut depth = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Strip leading `@Annotation` / `@Annotation(...)` prefixes on a type segment.
+fn strip_leading_type_annotations(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        let Some(rest) = s.strip_prefix('@') else {
+            return s;
+        };
+        let after_ident =
+            rest.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$');
+        let after_ws = after_ident.trim_start();
+        if let Some(after_open) = after_ws.strip_prefix('(') {
+            let mut depth = 1usize;
+            let mut end = None;
+            for (idx, ch) in after_open.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(idx + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match end {
+                Some(idx) => s = &after_open[idx..],
+                None => return s,
+            }
+        } else {
+            s = after_ident;
+        }
+    }
 }
 
 /// Node kinds inside a heritage clause that name a modifier, not a supertype.

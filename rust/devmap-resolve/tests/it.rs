@@ -305,6 +305,8 @@ mod every_test_file_is_a_module {
     }
 }
 #[cfg(feature = "parse")]
+mod attack_cstyle_java;
+#[cfg(feature = "parse")]
 mod attack_resolver_bundle;
 #[cfg(feature = "parse")]
 mod attack_resolver_bundle2;
@@ -322,4 +324,6 @@ mod attack_tsj_edges;
 mod corpus_dump_attack;
 #[cfg(feature = "parse")]
 mod field_declared_type_leak_across_classes;
+#[cfg(feature = "parse")]
+mod java_route_verdict;
 mod rust_compile_fail_record;
