@@ -1,0 +1,40 @@
+[package]
+name = "devmap-tslabel"
+version.workspace = true
+edition = "2021"
+rust-version.workspace = true
+license.workspace = true
+description = "Dev-only TypeScript-checker oracle: writes the TypeScript half of a DevMap accuracy labels file"
+publish = false
+autotests = false
+
+[lib]
+name = "tslabel"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tslabel"
+path = "src/main.rs"
+
+[[test]]
+name = "it"
+path = "tests/it.rs"
+
+[dependencies]
+# Nothing new enters the lockfile but this package. devmap-extract owns
+# DevMap's symbol ids, its file discovery and the bounded subprocess runner;
+# devmap-rustlabel owns the labels file shape and the namer both oracles share.
+# The one new dependency is the TypeScript compiler, pinned in shim/package.json
+# and shim/package-lock.json and run by node, never linked.
+devmap-extract = { path = "../../devmap-extract" }
+devmap-rustlabel = { path = "../rustlabel" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
+
+# A measuring instrument, not a product binary: cargo-dist must not ship it,
+# and nothing in the released `devmap` links it.
+[package.metadata.dist]
+dist = false

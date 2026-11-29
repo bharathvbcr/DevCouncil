@@ -21,6 +21,7 @@ members = [
     "devmap-cli",
     "tools/soak",
     "tools/rustlabel",
+    "tools/tslabel",
 ]
 
 # The kernel is built rarely and run on every agent turn. Its hot loops —

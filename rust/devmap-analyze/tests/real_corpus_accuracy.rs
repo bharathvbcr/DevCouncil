@@ -3097,6 +3097,132 @@ fn the_rust_oracle_labels_name_the_fixture_build_and_score_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The committed TypeScript oracle labels (`ts.labels.json`, written by
+/// `rust/tools/tslabel -root rust/testdata/accuracy/ts`) scored against the
+/// TypeScript fixture build. Every id the oracle names is one the build has,
+/// so the labeller's symbol ids and DevMap's agree.
+#[test]
+fn the_ts_oracle_labels_name_the_fixture_build_and_score_it() {
+    let (dir, _) = fixture_checkout("ts", "tslabel");
+    let built = common::build(&dir);
+    let path = accuracy_root().join("ts.labels.json");
+    let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let labels = parse_labels(&raw).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+
+    let known: BTreeSet<&str> = built
+        .extractions
+        .iter()
+        .flat_map(|x| {
+            std::iter::once(x.file_path.as_str())
+                .chain(x.symbols.iter().map(|s| s.qualified_name.as_str()))
+        })
+        .collect();
+    let mut unknown: BTreeSet<&str> = BTreeSet::new();
+    for l in &labels.recall {
+        assert_eq!(l.language, "typescript", "{l:?}");
+        unknown.extend(
+            std::iter::once(l.caller.as_str())
+                .chain(l.truth.split('|'))
+                .filter(|id| !known.contains(id)),
+        );
+    }
+    for o in &labels.oracle {
+        assert_eq!(o.language, "typescript");
+        unknown.extend(
+            o.covered_callers
+                .iter()
+                .map(String::as_str)
+                .filter(|id| !known.contains(id)),
+        );
+        unknown.extend(
+            o.uses
+                .iter()
+                .map(|(_, callee)| callee.as_str())
+                .filter(|id| !known.contains(id)),
+        );
+    }
+    assert!(
+        unknown.is_empty(),
+        "the oracle names ids the build does not have, so its id scheme and DevMap's disagree: {unknown:#?}"
+    );
+
+    let scored = score_labels("Fixture", &built, &labels, &["typescript".to_string()]).unwrap();
+    let ts = &scored["typescript"];
+    eprintln!("ts fixture scored against tslabel: {ts:#}");
+
+    // The confident edges the oracle judges wrong, and the recall rows DevMap
+    // misses, by name: each is one the fixture was written to hold.
+    let callable: BTreeSet<&str> = built
+        .extractions
+        .iter()
+        .flat_map(|x| &x.symbols)
+        .filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    let oracle = &labels.oracle[0];
+    let wrong: BTreeSet<String> = built
+        .resolution
+        .edges
+        .iter()
+        .filter(|e| {
+            matches!(e.edge_kind, EdgeKind::Calls | EdgeKind::References)
+                && e.confidence.to_millis() >= HIGH_MILLIS
+                && callable.contains(e.target_symbol.as_str())
+                && language_of(&e.source_file) == "typescript"
+                && oracle.covered_callers.contains(&e.source_symbol)
+                && !oracle
+                    .uses
+                    .contains(&(e.source_symbol.clone(), e.target_symbol.clone()))
+        })
+        .map(|e| format!("{} -> {}", e.source_symbol, e.target_symbol))
+        .collect();
+    let any_edge: BTreeSet<(&str, &str)> = built
+        .resolution
+        .edges
+        .iter()
+        .filter(|e| is_use(e.edge_kind))
+        .map(|e| (e.source_symbol.as_str(), e.target_symbol.as_str()))
+        .collect();
+    let missed: BTreeSet<String> = labels
+        .recall
+        .iter()
+        .filter(|l| {
+            !l.truth
+                .split('|')
+                .any(|t| any_edge.contains(&(l.caller.as_str(), t)))
+        })
+        .map(|l| format!("{} {} -> {}", l.construct, l.caller, l.truth))
+        .collect();
+    eprintln!("judged wrong: {wrong:#?}\nmissed: {missed:#?}");
+    let precision = &ts["confident_edge_precision"];
+    assert!(precision["total"].as_u64().unwrap() > 50, "{ts}");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert_eq!(precision["correct"], precision["total"], "{ts}");
+    assert!(ts["recall"]["total"].as_u64().unwrap() > 90, "{ts}");
+    // DevMap misses three labelled sites, each a row the fixture states:
+    // * `FlHolderB.go`: `engine;` has no annotation, and the checker types it
+    //   from the constructor's `new FlOther()`. DevMap abstains (`ts.FL1.not`
+    //   forbids the namesake `FlEngine.run`), so the true edge is missing.
+    // * `useUnknown`: `{ ...spreadCore, ...spreadMake() }` where `spreadMake()`
+    //   returns `object`. The checker trusts the type and binds `info` to
+    //   `spreadCore.info`; the fixture (`ts.SP8`) has DevMap abstain, because
+    //   the call's result may define `info` at run time. The oracle's limit,
+    //   not DevMap's.
+    // * `spreadbuild.ts`: `{ spreadClear }` at module level names the function
+    //   as a value; DevMap binds the later calls through it (`ts.SP5`) but
+    //   records no reference from the file.
+    assert_eq!(
+        missed,
+        BTreeSet::from([
+            "typed_receiver apps/web/src/v/fieldleak.ts::FlHolderB.go -> apps/web/src/v/fieldleak.ts::FlOther.run".to_string(),
+            "typed_receiver apps/web/src/v/spreaduser.ts::useUnknown -> apps/web/src/v/spreadcore.ts::spreadCore.info".to_string(),
+            "value apps/web/src/v/spreadbuild.ts -> apps/web/src/v/spreadcore.ts::spreadClear".to_string(),
+        ]),
+        "{ts}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An oracle judges every confident Calls/References edge from a caller it
 /// read, right when it bound the same pair and wrong when it did not; an edge
 /// from a caller it did not read is not judged at all.

@@ -32,33 +32,60 @@ struct Callable {
     is_method: bool,
 }
 
-/// Every callable of every file read, by file.
+/// Every callable of every file read, by file, and every class.
 #[derive(Debug, Default)]
 pub struct Namer {
     by_file: BTreeMap<String, Vec<Callable>>,
+    /// Classes, for a language whose calls can target one (`new C()`, a JSX
+    /// class component in TypeScript). Never a caller.
+    classes: BTreeMap<String, Vec<Callable>>,
 }
 
 impl Namer {
-    /// Extract every `(path, source)` pair and index its functions and methods.
+    /// Extract every `(path, source)` pair and index its functions, methods
+    /// and classes.
     pub fn new(files: &[(String, String)]) -> Self {
         let mut by_file = BTreeMap::new();
+        let mut classes = BTreeMap::new();
+        let entry = |s: &devmap_extract::model::ExtractedSymbol| Callable {
+            start: s.span.start_byte,
+            end: s.span.end_byte,
+            id: s.qualified_name.clone(),
+            name: s.name.clone(),
+            is_method: s.kind == SymbolKind::Method,
+        };
         for (path, source) in files {
             let extraction = devmap_extract::extract_file(path, source);
             let callables = extraction
                 .symbols
                 .iter()
                 .filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
-                .map(|s| Callable {
-                    start: s.span.start_byte,
-                    end: s.span.end_byte,
-                    id: s.qualified_name.clone(),
-                    name: s.name.clone(),
-                    is_method: s.kind == SymbolKind::Method,
-                })
+                .map(entry)
                 .collect();
             by_file.insert(path.clone(), callables);
+            let declared: Vec<Callable> = extraction
+                .symbols
+                .iter()
+                .filter(|s| s.kind == SymbolKind::Class)
+                .map(entry)
+                .collect();
+            if !declared.is_empty() {
+                classes.insert(path.clone(), declared);
+            }
         }
-        Self { by_file }
+        Self { by_file, classes }
+    }
+
+    /// The class declared with `name` at `byte`, the start of its name token:
+    /// the innermost class whose span holds it, when its name is `name`.
+    pub fn class_at(&self, file: &str, byte: usize, name: &str) -> Option<String> {
+        self.classes
+            .get(file)?
+            .iter()
+            .filter(|c| c.start <= byte && byte < c.end)
+            .min_by_key(|c| c.end - c.start)
+            .filter(|c| c.name == name)
+            .map(|c| c.id.clone())
     }
 
     fn innermost(&self, file: &str, byte: usize) -> Option<&Callable> {

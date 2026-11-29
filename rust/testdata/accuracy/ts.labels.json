@@ -1,0 +1,1310 @@
+{
+  "recall": [
+    {
+      "language": "typescript",
+      "construct": "jsx",
+      "caller": "apps/web/src/App.tsx::App",
+      "name": "PaperList",
+      "truth": "apps/web/src/components/PaperList.tsx::PaperList"
+    },
+    {
+      "language": "typescript",
+      "construct": "jsx",
+      "caller": "apps/web/src/App.tsx::App",
+      "name": "AuthProvider",
+      "truth": "apps/web/src/ctx/AuthContext.tsx::AuthProvider"
+    },
+    {
+      "language": "typescript",
+      "construct": "typed_receiver",
+      "caller": "apps/web/src/App.tsx::runHeavy",
+      "name": "heavyCompute",
+      "truth": "apps/web/src/pages/heavy.ts::heavyCompute"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/components/Button.tsx::FancyInput",
+      "name": "fancyValue",
+      "truth": "apps/web/src/components/Button.tsx::fancyValue"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/components/Button.tsx::MemoBadge",
+      "name": "badgeText",
+      "truth": "apps/web/src/components/Button.tsx::badgeText"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/components/Button.tsx::Parts.Header",
+      "name": "headerText",
+      "truth": "apps/web/src/components/Button.tsx::headerText"
+    },
+    {
+      "language": "typescript",
+      "construct": "jsx",
+      "caller": "apps/web/src/components/PaperList.tsx::PaperList",
+      "name": "Button",
+      "truth": "apps/web/src/components/Button.tsx::Button"
+    },
+    {
+      "language": "typescript",
+      "construct": "jsx",
+      "caller": "apps/web/src/components/PaperList.tsx::PaperList",
+      "name": "FancyInput",
+      "truth": "apps/web/src/components/Button.tsx::FancyInput"
+    },
+    {
+      "language": "typescript",
+      "construct": "jsx",
+      "caller": "apps/web/src/components/PaperList.tsx::PaperList",
+      "name": "MemoBadge",
+      "truth": "apps/web/src/components/Button.tsx::MemoBadge"
+    },
+    {
+      "language": "typescript",
+      "construct": "jsx",
+      "caller": "apps/web/src/components/PaperList.tsx::PaperList",
+      "name": "Header",
+      "truth": "apps/web/src/components/Button.tsx::Parts.Header"
+    },
+    {
+      "language": "typescript",
+      "construct": "value",
+      "caller": "apps/web/src/components/PaperList.tsx::PaperList",
+      "name": "handleSave",
+      "truth": "apps/web/src/components/PaperList.tsx::PaperList.handleSave"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/components/PaperList.tsx::PaperList",
+      "name": "useAuth",
+      "truth": "apps/web/src/ctx/AuthContext.tsx::useAuth"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/components/PaperList.tsx::PaperList",
+      "name": "usePapers",
+      "truth": "apps/web/src/hooks/usePapers.ts::usePapers"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/components/PaperList.tsx::PaperList",
+      "name": "jsDouble",
+      "truth": "apps/web/src/legacy/jsutil.js::jsDouble"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/components/PaperList.tsx::PaperList",
+      "name": "aliasDefaultA",
+      "truth": "apps/web/src/lib/a.ts::defaultA"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/components/PaperList.tsx::PaperList",
+      "name": "defaultA",
+      "truth": "apps/web/src/lib/a.ts::defaultA"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/components/PaperList.tsx::PaperList",
+      "name": "namedA",
+      "truth": "apps/web/src/lib/a.ts::namedA"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/components/PaperList.tsx::PaperList",
+      "name": "starB",
+      "truth": "apps/web/src/lib/b.ts::starB"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/components/PaperList.tsx::PaperList",
+      "name": "fmt",
+      "truth": "apps/web/src/lib/format.ts::formatTitle"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/components/PaperList.tsx::PaperList",
+      "name": "ft",
+      "truth": "apps/web/src/lib/format.ts::formatTitle"
+    },
+    {
+      "language": "typescript",
+      "construct": "module_qualified",
+      "caller": "apps/web/src/components/PaperList.tsx::PaperList",
+      "name": "loadAll",
+      "truth": "apps/web/src/services/api.ts::loadAll"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/components/PaperList.tsx::PaperList",
+      "name": "sharedFormat",
+      "truth": "packages/shared/src/index.ts::sharedFormat"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/components/PaperList.tsx::PaperList.handleSave",
+      "name": "savePaper",
+      "truth": "apps/web/src/components/PaperList.tsx::savePaper"
+    },
+    {
+      "language": "typescript",
+      "construct": "module_qualified",
+      "caller": "apps/web/src/components/PaperList.tsx::savePaper",
+      "name": "postNote",
+      "truth": "apps/web/src/services/api.ts::postNote"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/ctx/AuthContext.tsx::AuthProvider",
+      "name": "makeAuth",
+      "truth": "apps/web/src/ctx/AuthContext.tsx::makeAuth"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/ctx/AuthContext.tsx::makeAuth.signOut",
+      "name": "doSignOut",
+      "truth": "apps/web/src/ctx/AuthContext.tsx::doSignOut"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/hooks/usePapers.ts::usePapers",
+      "name": "computeRank",
+      "truth": "apps/web/src/hooks/usePapers.ts::computeRank"
+    },
+    {
+      "language": "typescript",
+      "construct": "value",
+      "caller": "apps/web/src/hooks/usePapers.ts::usePapers",
+      "name": "reload",
+      "truth": "apps/web/src/hooks/usePapers.ts::usePapers.reload"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/hooks/usePapers.ts::usePapers",
+      "name": "identity",
+      "truth": "apps/web/src/lib/format.ts::identity"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/hooks/usePapers.ts::usePapers.reload",
+      "name": "getPapers",
+      "truth": "apps/web/src/services/api.ts::getPapers"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/lib/format.test.ts",
+      "name": "formatTitle",
+      "truth": "apps/web/src/lib/format.ts::formatTitle"
+    },
+    {
+      "language": "typescript",
+      "construct": "jsx",
+      "caller": "apps/web/src/main.tsx",
+      "name": "App",
+      "truth": "apps/web/src/App.tsx::App"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/pages/AboutPage.tsx::AboutPage",
+      "name": "aboutText",
+      "truth": "apps/web/src/pages/AboutPage.tsx::aboutText"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/services/api.ts::loadAll",
+      "name": "getPapers",
+      "truth": "apps/web/src/services/api.ts::getPapers"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/services/api.ts::loadAll",
+      "name": "logIt",
+      "truth": "apps/web/src/services/api.ts::logIt"
+    },
+    {
+      "language": "typescript",
+      "construct": "value",
+      "caller": "apps/web/src/services/api.ts::loadAll",
+      "name": "parseBody",
+      "truth": "apps/web/src/services/api.ts::parseBody"
+    },
+    {
+      "language": "typescript",
+      "construct": "constructor",
+      "caller": "apps/web/src/services/store.ts::MemClient.create",
+      "name": "MemClient",
+      "truth": "apps/web/src/services/store.ts::MemClient"
+    },
+    {
+      "language": "typescript",
+      "construct": "self_method",
+      "caller": "apps/web/src/services/store.ts::MemClient.get",
+      "name": "norm",
+      "truth": "apps/web/src/services/store.ts::MemClient.norm"
+    },
+    {
+      "language": "typescript",
+      "construct": "self_method",
+      "caller": "apps/web/src/services/store.ts::MemClient.handle",
+      "name": "get",
+      "truth": "apps/web/src/services/store.ts::MemClient.get"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/services/store.ts::paperService.fetchOne",
+      "name": "svcHelper",
+      "truth": "apps/web/src/services/store.ts::svcHelper"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/services/store.ts::paperService.remove",
+      "name": "svcHelper",
+      "truth": "apps/web/src/services/store.ts::svcHelper"
+    },
+    {
+      "language": "typescript",
+      "construct": "typed_receiver",
+      "caller": "apps/web/src/services/store.ts::useClient",
+      "name": "get",
+      "truth": "apps/web/src/services/store.ts::Client.get|apps/web/src/services/store.ts::MemClient.get"
+    },
+    {
+      "language": "typescript",
+      "construct": "typed_receiver",
+      "caller": "apps/web/src/services/store.ts::useService",
+      "name": "fetchOne",
+      "truth": "apps/web/src/services/store.ts::paperService.fetchOne"
+    },
+    {
+      "language": "typescript",
+      "construct": "typed_receiver",
+      "caller": "apps/web/src/services/store.ts::useService",
+      "name": "remove",
+      "truth": "apps/web/src/services/store.ts::paperService.remove"
+    },
+    {
+      "language": "typescript",
+      "construct": "constructor",
+      "caller": "apps/web/src/services/store.ts::viaConcrete",
+      "name": "MemClient",
+      "truth": "apps/web/src/services/store.ts::MemClient"
+    },
+    {
+      "language": "typescript",
+      "construct": "typed_receiver",
+      "caller": "apps/web/src/services/store.ts::viaConcrete",
+      "name": "get",
+      "truth": "apps/web/src/services/store.ts::MemClient.get"
+    },
+    {
+      "language": "typescript",
+      "construct": "static",
+      "caller": "apps/web/src/services/store.ts::viaStatic",
+      "name": "create",
+      "truth": "apps/web/src/services/store.ts::MemClient.create"
+    },
+    {
+      "language": "typescript",
+      "construct": "typed_receiver",
+      "caller": "apps/web/src/services/store.ts::viaStatic",
+      "name": "handle",
+      "truth": "apps/web/src/services/store.ts::MemClient.handle"
+    },
+    {
+      "language": "typescript",
+      "construct": "self_method",
+      "caller": "apps/web/src/v/ClassComp.tsx::Legacy.componentDidMount",
+      "name": "load",
+      "truth": "apps/web/src/v/ClassComp.tsx::Legacy.load"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/ClassComp.tsx::Legacy.load",
+      "name": "legacyHelper",
+      "truth": "apps/web/src/v/ClassComp.tsx::legacyHelper"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/api.test.ts",
+      "name": "loadAll",
+      "truth": "apps/web/src/services/api.ts::loadAll"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/arrowuser.ts::useArrow",
+      "name": "heavyCompute",
+      "truth": "apps/web/src/pages/heavy.ts::heavyCompute"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/arrowuser.ts::useArrow",
+      "name": "exportedArrow",
+      "truth": "apps/web/src/v/arrows.ts::exportedArrow"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/arrowuser.ts::useArrow",
+      "name": "modeName",
+      "truth": "apps/web/src/v/arrows.ts::modeName"
+    },
+    {
+      "language": "typescript",
+      "construct": "value",
+      "caller": "apps/web/src/v/defaults.ts::withDeps",
+      "name": "defaultSleep",
+      "truth": "apps/web/src/v/defaults.ts::defaultSleep"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/defaults.ts::withDeps",
+      "name": "repoRoot",
+      "truth": "apps/web/src/v/defaults.ts::repoRoot"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/defaults.ts::withPlain",
+      "name": "plainDefault",
+      "truth": "apps/web/src/v/defaults.ts::plainDefault"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/effects.tsx::EffectUser",
+      "name": "usePapers",
+      "truth": "apps/web/src/hooks/usePapers.ts::usePapers"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/effects.tsx::EffectUser",
+      "name": "effectLoad",
+      "truth": "apps/web/src/v/effects.tsx::effectLoad"
+    },
+    {
+      "language": "typescript",
+      "construct": "constructor",
+      "caller": "apps/web/src/v/external.ts::makeEditor",
+      "name": "GhostWidget",
+      "truth": "apps/web/src/v/external.ts::GhostWidget"
+    },
+    {
+      "language": "typescript",
+      "construct": "constructor",
+      "caller": "apps/web/src/v/fieldleak.ts",
+      "name": "FlEngine",
+      "truth": "apps/web/src/v/fieldleak.ts::FlEngine"
+    },
+    {
+      "language": "typescript",
+      "construct": "typed_receiver",
+      "caller": "apps/web/src/v/fieldleak.ts::FlHolderA.go",
+      "name": "run",
+      "truth": "apps/web/src/v/fieldleak.ts::FlEngine.run"
+    },
+    {
+      "language": "typescript",
+      "construct": "constructor",
+      "caller": "apps/web/src/v/fieldleak.ts::FlHolderB.constructor",
+      "name": "FlOther",
+      "truth": "apps/web/src/v/fieldleak.ts::FlOther"
+    },
+    {
+      "language": "typescript",
+      "construct": "typed_receiver",
+      "caller": "apps/web/src/v/fieldleak.ts::FlHolderB.go",
+      "name": "run",
+      "truth": "apps/web/src/v/fieldleak.ts::FlOther.run"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/grammar.ts::afterAbstract",
+      "name": "afterHelper",
+      "truth": "apps/web/src/v/grammar.ts::afterHelper"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/grammar.ts::afterAbstract",
+      "name": "beforeHelper",
+      "truth": "apps/web/src/v/grammar.ts::beforeHelper"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/grammar2.test.ts::callsHelper",
+      "name": "testHelperAfterTypeofImport",
+      "truth": "apps/web/src/v/grammar2.test.ts::testHelperAfterTypeofImport"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/importtype.tsx::ImportTypeProvider",
+      "name": "importTypeHelper",
+      "truth": "apps/web/src/v/importtype.tsx::importTypeHelper"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/importtype.tsx::useImportType",
+      "name": "importTypeHelper",
+      "truth": "apps/web/src/v/importtype.tsx::importTypeHelper"
+    },
+    {
+      "language": "typescript",
+      "construct": "jsx",
+      "caller": "apps/web/src/v/importtypeuser.tsx::ImportTypeUser",
+      "name": "ImportTypeProvider",
+      "truth": "apps/web/src/v/importtype.tsx::ImportTypeProvider"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/importtypeuser.tsx::ImportTypeUser",
+      "name": "useImportType",
+      "truth": "apps/web/src/v/importtype.tsx::useImportType"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/lazyroute.tsx::Component",
+      "name": "lazyText",
+      "truth": "apps/web/src/v/lazyroute.tsx::lazyText"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/lexicalthis.ts::Gateway.open",
+      "name": "connect",
+      "truth": "apps/web/src/v/lexicalthis.ts::Gateway.open.connect"
+    },
+    {
+      "language": "typescript",
+      "construct": "self_method",
+      "caller": "apps/web/src/v/lexicalthis.ts::Gateway.open.connect",
+      "name": "buildUrl",
+      "truth": "apps/web/src/v/lexicalthis.ts::Gateway.buildUrl"
+    },
+    {
+      "language": "typescript",
+      "construct": "value",
+      "caller": "apps/web/src/v/logger.ts",
+      "name": "getLogs",
+      "truth": "apps/web/src/v/logger.ts::getLogs"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/logger.ts::logger.clear",
+      "name": "clearLogs",
+      "truth": "apps/web/src/v/logger.ts::clearLogs"
+    },
+    {
+      "language": "typescript",
+      "construct": "typed_receiver",
+      "caller": "apps/web/src/v/loggeruser.ts::useLogger",
+      "name": "log",
+      "truth": "apps/web/src/v/logger.ts::core.log"
+    },
+    {
+      "language": "typescript",
+      "construct": "typed_receiver",
+      "caller": "apps/web/src/v/loggeruser.ts::useLogger",
+      "name": "getLogs",
+      "truth": "apps/web/src/v/logger.ts::getLogs"
+    },
+    {
+      "language": "typescript",
+      "construct": "typed_receiver",
+      "caller": "apps/web/src/v/loggeruser.ts::useLogger",
+      "name": "clear",
+      "truth": "apps/web/src/v/logger.ts::logger.clear"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/onlyfmt.ts::useFmtOnly",
+      "name": "fmt",
+      "truth": "apps/web/src/lib/format.ts::formatTitle"
+    },
+    {
+      "language": "typescript",
+      "construct": "jsx",
+      "caller": "apps/web/src/v/router.tsx",
+      "name": "RoutedPage",
+      "truth": "apps/web/src/v/router.tsx::RoutedPage"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/router.tsx::RoutedPage",
+      "name": "routedText",
+      "truth": "apps/web/src/v/router.tsx::routedText"
+    },
+    {
+      "language": "typescript",
+      "construct": "value",
+      "caller": "apps/web/src/v/spreadbuild.ts",
+      "name": "spreadClear",
+      "truth": "apps/web/src/v/spreadcore.ts::spreadClear"
+    },
+    {
+      "language": "typescript",
+      "construct": "typed_receiver",
+      "caller": "apps/web/src/v/spreaduser.ts::useAlias",
+      "name": "info",
+      "truth": "apps/web/src/v/spreadcore.ts::spreadCore.info"
+    },
+    {
+      "language": "typescript",
+      "construct": "typed_receiver",
+      "caller": "apps/web/src/v/spreaduser.ts::useAssign",
+      "name": "info",
+      "truth": "apps/web/src/v/spreadcore.ts::spreadCore.info"
+    },
+    {
+      "language": "typescript",
+      "construct": "typed_receiver",
+      "caller": "apps/web/src/v/spreaduser.ts::useForward",
+      "name": "clear",
+      "truth": "apps/web/src/v/spreadcore.ts::spreadClear"
+    },
+    {
+      "language": "typescript",
+      "construct": "typed_receiver",
+      "caller": "apps/web/src/v/spreaduser.ts::useLayered",
+      "name": "info",
+      "truth": "apps/web/src/v/spreadcore.ts::spreadLater.info"
+    },
+    {
+      "language": "typescript",
+      "construct": "typed_receiver",
+      "caller": "apps/web/src/v/spreaduser.ts::useOverridden",
+      "name": "info",
+      "truth": "apps/web/src/v/spreadbuild.ts::overriddenW.info"
+    },
+    {
+      "language": "typescript",
+      "construct": "typed_receiver",
+      "caller": "apps/web/src/v/spreaduser.ts::useShorthand",
+      "name": "spreadClear",
+      "truth": "apps/web/src/v/spreadcore.ts::spreadClear"
+    },
+    {
+      "language": "typescript",
+      "construct": "typed_receiver",
+      "caller": "apps/web/src/v/spreaduser.ts::useSpread",
+      "name": "info",
+      "truth": "apps/web/src/v/spreadcore.ts::spreadCore.info"
+    },
+    {
+      "language": "typescript",
+      "construct": "typed_receiver",
+      "caller": "apps/web/src/v/spreaduser.ts::useUnknown",
+      "name": "info",
+      "truth": "apps/web/src/v/spreadcore.ts::spreadCore.info"
+    },
+    {
+      "language": "typescript",
+      "construct": "typed_receiver",
+      "caller": "apps/web/src/v/typedparam.ts::viaArrowParam",
+      "name": "get",
+      "truth": "apps/web/src/services/store.ts::MemClient.get"
+    },
+    {
+      "language": "typescript",
+      "construct": "typed_receiver",
+      "caller": "apps/web/src/v/typedparam.ts::viaIface",
+      "name": "get",
+      "truth": "apps/web/src/services/store.ts::Client.get|apps/web/src/services/store.ts::MemClient.get"
+    },
+    {
+      "language": "typescript",
+      "construct": "typed_receiver",
+      "caller": "apps/web/src/v/typedparam.ts::viaParam",
+      "name": "get",
+      "truth": "apps/web/src/services/store.ts::MemClient.get"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/typeofimport.tsx::TypeofProvider",
+      "name": "innerHelper",
+      "truth": "apps/web/src/v/typeofimport.tsx::innerHelper"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/typeofimport.tsx::useTypeof",
+      "name": "innerHelper",
+      "truth": "apps/web/src/v/typeofimport.tsx::innerHelper"
+    },
+    {
+      "language": "typescript",
+      "construct": "jsx",
+      "caller": "apps/web/src/v/typeofuser.tsx::TypeofUser",
+      "name": "TypeofProvider",
+      "truth": "apps/web/src/v/typeofimport.tsx::TypeofProvider"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/typeofuser.tsx::TypeofUser",
+      "name": "useTypeof",
+      "truth": "apps/web/src/v/typeofimport.tsx::useTypeof"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/view2user.ts::consumeWorkspace",
+      "name": "useWorkspace",
+      "truth": "apps/web/src/v/store2.ts::useWorkspace"
+    },
+    {
+      "language": "typescript",
+      "construct": "value",
+      "caller": "apps/web/src/v/widgets/Card.tsx",
+      "name": "Card",
+      "truth": "apps/web/src/v/widgets/Card.tsx::Card"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/widgets/Card.tsx::Card",
+      "name": "cardText",
+      "truth": "apps/web/src/v/widgets/Card.tsx::cardText"
+    }
+  ],
+  "oracle": [
+    {
+      "language": "typescript",
+      "covered_callers": [
+        "apps/web/src/App.tsx",
+        "apps/web/src/App.tsx::runHeavy",
+        "apps/web/src/components/Button.tsx",
+        "apps/web/src/components/Button.tsx::Button",
+        "apps/web/src/components/Button.tsx::FancyInput",
+        "apps/web/src/components/Button.tsx::MemoBadge",
+        "apps/web/src/components/Button.tsx::Parts.Header",
+        "apps/web/src/components/Button.tsx::badgeText",
+        "apps/web/src/components/Button.tsx::fancyValue",
+        "apps/web/src/components/Button.tsx::headerText",
+        "apps/web/src/components/PaperList.tsx",
+        "apps/web/src/components/PaperList.tsx::PaperList.handleSave",
+        "apps/web/src/components/PaperList.tsx::savePaper",
+        "apps/web/src/ctx/AuthContext.tsx",
+        "apps/web/src/ctx/AuthContext.tsx::AuthProvider",
+        "apps/web/src/ctx/AuthContext.tsx::doSignOut",
+        "apps/web/src/ctx/AuthContext.tsx::makeAuth",
+        "apps/web/src/ctx/AuthContext.tsx::makeAuth.signOut",
+        "apps/web/src/ctx/AuthContext.tsx::useAuth",
+        "apps/web/src/hooks/usePapers.ts",
+        "apps/web/src/hooks/usePapers.ts::computeRank",
+        "apps/web/src/hooks/usePapers.ts::usePapers",
+        "apps/web/src/hooks/usePapers.ts::usePapers.reload",
+        "apps/web/src/legacy/jsutil.js",
+        "apps/web/src/legacy/jsutil.js::jsDouble",
+        "apps/web/src/lib/a.ts",
+        "apps/web/src/lib/a.ts::defaultA",
+        "apps/web/src/lib/a.ts::namedA",
+        "apps/web/src/lib/b.ts",
+        "apps/web/src/lib/b.ts::starB",
+        "apps/web/src/lib/casefile.ts",
+        "apps/web/src/lib/casefile.ts::caseHelper",
+        "apps/web/src/lib/format.test.ts",
+        "apps/web/src/lib/format.ts",
+        "apps/web/src/lib/format.ts::formatTitle",
+        "apps/web/src/lib/format.ts::identity",
+        "apps/web/src/lib/format.ts::unusedLibFn",
+        "apps/web/src/lib/index.ts",
+        "apps/web/src/main.tsx",
+        "apps/web/src/pages/AboutPage.tsx",
+        "apps/web/src/pages/AboutPage.tsx::AboutPage",
+        "apps/web/src/pages/AboutPage.tsx::aboutText",
+        "apps/web/src/pages/heavy.ts",
+        "apps/web/src/pages/heavy.ts::heavyCompute",
+        "apps/web/src/services/api.ts",
+        "apps/web/src/services/api.ts::getPapers",
+        "apps/web/src/services/api.ts::loadAll",
+        "apps/web/src/services/api.ts::logIt",
+        "apps/web/src/services/api.ts::parseBody",
+        "apps/web/src/services/api.ts::postNote",
+        "apps/web/src/services/store.ts",
+        "apps/web/src/services/store.ts::Client.get",
+        "apps/web/src/services/store.ts::MemClient.create",
+        "apps/web/src/services/store.ts::MemClient.get",
+        "apps/web/src/services/store.ts::MemClient.handle",
+        "apps/web/src/services/store.ts::MemClient.norm",
+        "apps/web/src/services/store.ts::paperService.fetchOne",
+        "apps/web/src/services/store.ts::paperService.remove",
+        "apps/web/src/services/store.ts::svcHelper",
+        "apps/web/src/services/store.ts::useClient",
+        "apps/web/src/services/store.ts::useService",
+        "apps/web/src/services/store.ts::viaConcrete",
+        "apps/web/src/services/store.ts::viaStatic",
+        "apps/web/src/v/ClassComp.tsx",
+        "apps/web/src/v/ClassComp.tsx::Legacy.componentDidMount",
+        "apps/web/src/v/ClassComp.tsx::Legacy.load",
+        "apps/web/src/v/ClassComp.tsx::Legacy.render",
+        "apps/web/src/v/ClassComp.tsx::legacyHelper",
+        "apps/web/src/v/ambient.d.ts",
+        "apps/web/src/v/api.test.ts",
+        "apps/web/src/v/arrows.ts",
+        "apps/web/src/v/arrows.ts::exportedArrow",
+        "apps/web/src/v/arrows.ts::modeName",
+        "apps/web/src/v/arrowuser.ts",
+        "apps/web/src/v/arrowuser.ts::useArrow",
+        "apps/web/src/v/augment.ts",
+        "apps/web/src/v/deadlocal.ts",
+        "apps/web/src/v/deadlocal.ts::liveEntry",
+        "apps/web/src/v/deadlocal.ts::neverCalledArrow",
+        "apps/web/src/v/deadlocal.ts::neverCalledLocal",
+        "apps/web/src/v/defaults.ts",
+        "apps/web/src/v/defaults.ts::defaultSleep",
+        "apps/web/src/v/defaults.ts::plainDefault",
+        "apps/web/src/v/defaults.ts::repoRoot",
+        "apps/web/src/v/defaults.ts::withDeps",
+        "apps/web/src/v/defaults.ts::withPlain",
+        "apps/web/src/v/effects.tsx",
+        "apps/web/src/v/effects.tsx::effectLoad",
+        "apps/web/src/v/extbarrel.ts",
+        "apps/web/src/v/extbarreluser.ts",
+        "apps/web/src/v/extbarreluser.ts::describeWidget",
+        "apps/web/src/v/external.ts",
+        "apps/web/src/v/external.ts::GhostWidget.toDOM",
+        "apps/web/src/v/external.ts::makeEditor",
+        "apps/web/src/v/external.ts::parser.startState",
+        "apps/web/src/v/external.ts::parser.token",
+        "apps/web/src/v/fieldleak.ts",
+        "apps/web/src/v/fieldleak.ts::FlEngine.run",
+        "apps/web/src/v/fieldleak.ts::FlHolderA.go",
+        "apps/web/src/v/fieldleak.ts::FlHolderB.constructor",
+        "apps/web/src/v/fieldleak.ts::FlHolderB.go",
+        "apps/web/src/v/fieldleak.ts::FlOther.run",
+        "apps/web/src/v/grammar.ts",
+        "apps/web/src/v/grammar.ts::afterAbstract",
+        "apps/web/src/v/grammar.ts::afterHelper",
+        "apps/web/src/v/grammar.ts::beforeHelper",
+        "apps/web/src/v/grammar2.test.ts",
+        "apps/web/src/v/grammar2.test.ts::callsHelper",
+        "apps/web/src/v/grammar2.test.ts::testHelperAfterTypeofImport",
+        "apps/web/src/v/importtype.tsx",
+        "apps/web/src/v/importtype.tsx::ImportTypeProvider",
+        "apps/web/src/v/importtype.tsx::importTypeHelper",
+        "apps/web/src/v/importtype.tsx::useImportType",
+        "apps/web/src/v/importtypeuser.tsx",
+        "apps/web/src/v/importtypeuser.tsx::ImportTypeUser",
+        "apps/web/src/v/lazyroute.tsx",
+        "apps/web/src/v/lazyroute.tsx::Component",
+        "apps/web/src/v/lazyroute.tsx::lazyText",
+        "apps/web/src/v/lexicalthis.ts",
+        "apps/web/src/v/lexicalthis.ts::Gateway.buildUrl",
+        "apps/web/src/v/lexicalthis.ts::Gateway.open",
+        "apps/web/src/v/lexicalthis.ts::Gateway.open.connect",
+        "apps/web/src/v/logger.ts",
+        "apps/web/src/v/logger.ts::clearLogs",
+        "apps/web/src/v/logger.ts::core.log",
+        "apps/web/src/v/logger.ts::getLogs",
+        "apps/web/src/v/logger.ts::logger.clear",
+        "apps/web/src/v/loggeruser.ts",
+        "apps/web/src/v/loggeruser.ts::useLogger",
+        "apps/web/src/v/npmcollide.ts",
+        "apps/web/src/v/npmcollide.ts::callsNpm",
+        "apps/web/src/v/onlyfmt.ts",
+        "apps/web/src/v/onlyfmt.ts::useFmtOnly",
+        "apps/web/src/v/router.tsx",
+        "apps/web/src/v/router.tsx::RoutedPage",
+        "apps/web/src/v/router.tsx::routedText",
+        "apps/web/src/v/spreadbuild.ts",
+        "apps/web/src/v/spreadbuild.ts::overriddenW.info",
+        "apps/web/src/v/spreadcore.ts",
+        "apps/web/src/v/spreadcore.ts::spreadClear",
+        "apps/web/src/v/spreadcore.ts::spreadCore.info",
+        "apps/web/src/v/spreadcore.ts::spreadCore.warn",
+        "apps/web/src/v/spreadcore.ts::spreadLater.info",
+        "apps/web/src/v/spreaduser.ts",
+        "apps/web/src/v/spreaduser.ts::useAlias",
+        "apps/web/src/v/spreaduser.ts::useAssign",
+        "apps/web/src/v/spreaduser.ts::useForward",
+        "apps/web/src/v/spreaduser.ts::useLayered",
+        "apps/web/src/v/spreaduser.ts::useOverridden",
+        "apps/web/src/v/spreaduser.ts::useShorthand",
+        "apps/web/src/v/spreaduser.ts::useSpread",
+        "apps/web/src/v/spreaduser.ts::useUnknown",
+        "apps/web/src/v/store2.ts",
+        "apps/web/src/v/store2.ts::useWorkspace",
+        "apps/web/src/v/thingservice.ts",
+        "apps/web/src/v/thingservice.ts::fetchThing",
+        "apps/web/src/v/typedparam.ts",
+        "apps/web/src/v/typedparam.ts::viaArrowParam",
+        "apps/web/src/v/typedparam.ts::viaIface",
+        "apps/web/src/v/typedparam.ts::viaParam",
+        "apps/web/src/v/typeofimport.tsx",
+        "apps/web/src/v/typeofimport.tsx::TypeofProvider",
+        "apps/web/src/v/typeofimport.tsx::innerHelper",
+        "apps/web/src/v/typeofimport.tsx::useTypeof",
+        "apps/web/src/v/typeofuser.tsx",
+        "apps/web/src/v/typeofuser.tsx::TypeofUser",
+        "apps/web/src/v/view2.ts",
+        "apps/web/src/v/view2user.ts",
+        "apps/web/src/v/view2user.ts::consumeWorkspace",
+        "apps/web/src/v/widgets/Card.tsx",
+        "apps/web/src/v/widgets/Card.tsx::Card",
+        "apps/web/src/v/widgets/Card.tsx::cardText",
+        "apps/web/src/v/widgets/index.ts",
+        "packages/shared/src/index.ts",
+        "packages/shared/src/index.ts::sharedFormat"
+      ],
+      "uses": [
+        {
+          "caller": "apps/web/src/App.tsx::runHeavy",
+          "callee": "apps/web/src/pages/heavy.ts::heavyCompute",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/components/Button.tsx::FancyInput",
+          "callee": "apps/web/src/components/Button.tsx::fancyValue",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/components/Button.tsx::MemoBadge",
+          "callee": "apps/web/src/components/Button.tsx::badgeText",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/components/Button.tsx::Parts.Header",
+          "callee": "apps/web/src/components/Button.tsx::headerText",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/components/PaperList.tsx::PaperList.handleSave",
+          "callee": "apps/web/src/components/PaperList.tsx::savePaper",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/components/PaperList.tsx::savePaper",
+          "callee": "apps/web/src/services/api.ts::postNote",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/ctx/AuthContext.tsx::AuthProvider",
+          "callee": "apps/web/src/ctx/AuthContext.tsx::makeAuth",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/ctx/AuthContext.tsx::makeAuth.signOut",
+          "callee": "apps/web/src/ctx/AuthContext.tsx::doSignOut",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/hooks/usePapers.ts::usePapers",
+          "callee": "apps/web/src/hooks/usePapers.ts::computeRank",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/hooks/usePapers.ts::usePapers",
+          "callee": "apps/web/src/hooks/usePapers.ts::usePapers.reload",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/hooks/usePapers.ts::usePapers",
+          "callee": "apps/web/src/lib/format.ts::identity",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/hooks/usePapers.ts::usePapers.reload",
+          "callee": "apps/web/src/services/api.ts::getPapers",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/lib/format.test.ts",
+          "callee": "apps/web/src/lib/format.ts::formatTitle",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/main.tsx",
+          "callee": "apps/web/src/App.tsx::App",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/pages/AboutPage.tsx::AboutPage",
+          "callee": "apps/web/src/pages/AboutPage.tsx::aboutText",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/services/api.ts::loadAll",
+          "callee": "apps/web/src/services/api.ts::getPapers",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/services/api.ts::loadAll",
+          "callee": "apps/web/src/services/api.ts::logIt",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/services/api.ts::loadAll",
+          "callee": "apps/web/src/services/api.ts::parseBody",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/services/store.ts::MemClient.create",
+          "callee": "apps/web/src/services/store.ts::MemClient",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/services/store.ts::MemClient.get",
+          "callee": "apps/web/src/services/store.ts::MemClient.norm",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/services/store.ts::MemClient.handle",
+          "callee": "apps/web/src/services/store.ts::MemClient.get",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/services/store.ts::paperService.fetchOne",
+          "callee": "apps/web/src/services/store.ts::svcHelper",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/services/store.ts::paperService.remove",
+          "callee": "apps/web/src/services/store.ts::svcHelper",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/services/store.ts::useClient",
+          "callee": "apps/web/src/services/store.ts::Client.get",
+          "impls": [
+            "apps/web/src/services/store.ts::MemClient.get"
+          ]
+        },
+        {
+          "caller": "apps/web/src/services/store.ts::useService",
+          "callee": "apps/web/src/services/store.ts::paperService.fetchOne",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/services/store.ts::useService",
+          "callee": "apps/web/src/services/store.ts::paperService.remove",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/services/store.ts::viaConcrete",
+          "callee": "apps/web/src/services/store.ts::MemClient",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/services/store.ts::viaConcrete",
+          "callee": "apps/web/src/services/store.ts::MemClient.get",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/services/store.ts::viaStatic",
+          "callee": "apps/web/src/services/store.ts::MemClient.create",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/services/store.ts::viaStatic",
+          "callee": "apps/web/src/services/store.ts::MemClient.handle",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/ClassComp.tsx::Legacy.componentDidMount",
+          "callee": "apps/web/src/v/ClassComp.tsx::Legacy.load",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/ClassComp.tsx::Legacy.load",
+          "callee": "apps/web/src/v/ClassComp.tsx::legacyHelper",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/api.test.ts",
+          "callee": "apps/web/src/services/api.ts::loadAll",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/arrowuser.ts::useArrow",
+          "callee": "apps/web/src/pages/heavy.ts::heavyCompute",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/arrowuser.ts::useArrow",
+          "callee": "apps/web/src/v/arrows.ts::exportedArrow",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/arrowuser.ts::useArrow",
+          "callee": "apps/web/src/v/arrows.ts::modeName",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/defaults.ts::withDeps",
+          "callee": "apps/web/src/v/defaults.ts::defaultSleep",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/defaults.ts::withDeps",
+          "callee": "apps/web/src/v/defaults.ts::repoRoot",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/defaults.ts::withPlain",
+          "callee": "apps/web/src/v/defaults.ts::plainDefault",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/external.ts::makeEditor",
+          "callee": "apps/web/src/v/external.ts::GhostWidget",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/fieldleak.ts",
+          "callee": "apps/web/src/v/fieldleak.ts::FlEngine",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/fieldleak.ts::FlHolderA.go",
+          "callee": "apps/web/src/v/fieldleak.ts::FlEngine.run",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/fieldleak.ts::FlHolderB.constructor",
+          "callee": "apps/web/src/v/fieldleak.ts::FlOther",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/fieldleak.ts::FlHolderB.go",
+          "callee": "apps/web/src/v/fieldleak.ts::FlOther.run",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/grammar.ts::afterAbstract",
+          "callee": "apps/web/src/v/grammar.ts::afterHelper",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/grammar.ts::afterAbstract",
+          "callee": "apps/web/src/v/grammar.ts::beforeHelper",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/grammar2.test.ts::callsHelper",
+          "callee": "apps/web/src/v/grammar2.test.ts::testHelperAfterTypeofImport",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/importtype.tsx::ImportTypeProvider",
+          "callee": "apps/web/src/v/importtype.tsx::importTypeHelper",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/importtype.tsx::useImportType",
+          "callee": "apps/web/src/v/importtype.tsx::importTypeHelper",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/importtypeuser.tsx::ImportTypeUser",
+          "callee": "apps/web/src/v/importtype.tsx::ImportTypeProvider",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/importtypeuser.tsx::ImportTypeUser",
+          "callee": "apps/web/src/v/importtype.tsx::useImportType",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/lazyroute.tsx::Component",
+          "callee": "apps/web/src/v/lazyroute.tsx::lazyText",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/lexicalthis.ts::Gateway.open",
+          "callee": "apps/web/src/v/lexicalthis.ts::Gateway.open.connect",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/lexicalthis.ts::Gateway.open.connect",
+          "callee": "apps/web/src/v/lexicalthis.ts::Gateway.buildUrl",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/logger.ts",
+          "callee": "apps/web/src/v/logger.ts::getLogs",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/logger.ts::logger.clear",
+          "callee": "apps/web/src/v/logger.ts::clearLogs",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/loggeruser.ts::useLogger",
+          "callee": "apps/web/src/v/logger.ts::core.log",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/loggeruser.ts::useLogger",
+          "callee": "apps/web/src/v/logger.ts::getLogs",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/loggeruser.ts::useLogger",
+          "callee": "apps/web/src/v/logger.ts::logger.clear",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/onlyfmt.ts::useFmtOnly",
+          "callee": "apps/web/src/lib/format.ts::formatTitle",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/router.tsx",
+          "callee": "apps/web/src/v/router.tsx::RoutedPage",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/router.tsx::RoutedPage",
+          "callee": "apps/web/src/v/router.tsx::routedText",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/spreadbuild.ts",
+          "callee": "apps/web/src/v/spreadcore.ts::spreadClear",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/spreaduser.ts::useAlias",
+          "callee": "apps/web/src/v/spreadcore.ts::spreadCore.info",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/spreaduser.ts::useAssign",
+          "callee": "apps/web/src/v/spreadcore.ts::spreadCore.info",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/spreaduser.ts::useForward",
+          "callee": "apps/web/src/v/spreadcore.ts::spreadClear",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/spreaduser.ts::useLayered",
+          "callee": "apps/web/src/v/spreadcore.ts::spreadLater.info",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/spreaduser.ts::useOverridden",
+          "callee": "apps/web/src/v/spreadbuild.ts::overriddenW.info",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/spreaduser.ts::useShorthand",
+          "callee": "apps/web/src/v/spreadcore.ts::spreadClear",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/spreaduser.ts::useSpread",
+          "callee": "apps/web/src/v/spreadcore.ts::spreadCore.info",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/spreaduser.ts::useUnknown",
+          "callee": "apps/web/src/v/spreadcore.ts::spreadCore.info",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/typedparam.ts::viaArrowParam",
+          "callee": "apps/web/src/services/store.ts::MemClient.get",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/typedparam.ts::viaIface",
+          "callee": "apps/web/src/services/store.ts::Client.get",
+          "impls": [
+            "apps/web/src/services/store.ts::MemClient.get"
+          ]
+        },
+        {
+          "caller": "apps/web/src/v/typedparam.ts::viaParam",
+          "callee": "apps/web/src/services/store.ts::MemClient.get",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/typeofimport.tsx::TypeofProvider",
+          "callee": "apps/web/src/v/typeofimport.tsx::innerHelper",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/typeofimport.tsx::useTypeof",
+          "callee": "apps/web/src/v/typeofimport.tsx::innerHelper",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/typeofuser.tsx::TypeofUser",
+          "callee": "apps/web/src/v/typeofimport.tsx::TypeofProvider",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/typeofuser.tsx::TypeofUser",
+          "callee": "apps/web/src/v/typeofimport.tsx::useTypeof",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/view2.ts",
+          "callee": "apps/web/src/v/store2.ts::useWorkspace",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/view2user.ts::consumeWorkspace",
+          "callee": "apps/web/src/v/store2.ts::useWorkspace",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/widgets/Card.tsx",
+          "callee": "apps/web/src/v/widgets/Card.tsx::Card",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/v/widgets/Card.tsx::Card",
+          "callee": "apps/web/src/v/widgets/Card.tsx::cardText",
+          "impls": []
+        }
+      ]
+    }
+  ],
+  "dead": []
+}

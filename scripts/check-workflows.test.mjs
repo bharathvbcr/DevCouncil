@@ -11,6 +11,7 @@ import {
   pipesCurlToShell,
   readWorkflows,
   rustlabelGoldenMissing,
+  tslabelGoldenMissing,
   cargoStepsMissingLocked,
   structuralFailures,
   testsupportPathsMissing,
@@ -812,6 +813,37 @@ jobs:
         .join("\n");
       assert.ok(rustlabelGoldenMissing(commented, "w").some((f) => f.includes("--exact --ignored")));
       assert.equal(rustlabelGoldenMissing("jobs: {}\n", "w").length, 3);
+    });
+  });
+
+  describe("tslabel golden runner", () => {
+    const ignoredYaml = readFileSync(
+      fileURLToPath(new URL("../.github/workflows/ignored-tests.yml", import.meta.url)),
+      "utf8",
+    );
+
+    it("accepts ignored-tests.yml as committed", () => {
+      assert.deepEqual(tslabelGoldenMissing(ignoredYaml, "ignored-tests.yml"), []);
+    });
+
+    it("rejects a runner without the locked install, the env, the tests, or the two-passed guard", () => {
+      const noInstall = ignoredYaml.replace('npm ci --prefix "$tools"', 'npm install --prefix "$tools"');
+      assert.ok(tslabelGoldenMissing(noInstall, "w").some((f) => f.includes("npm ci")));
+      const noEnv = ignoredYaml.replace("TSLABEL_NODE_MODULES=", "TSLABEL_MODULES=");
+      assert.ok(tslabelGoldenMissing(noEnv, "w").some((f) => f.includes("TSLABEL_NODE_MODULES")));
+      const notIgnored = ignoredYaml.replace("-p devmap-tslabel --test it -- golden:: --ignored", "-p devmap-tslabel --test it -- golden::");
+      assert.ok(tslabelGoldenMissing(notIgnored, "w").some((f) => f.includes("--ignored")));
+      const noGuard = ignoredYaml.replaceAll("2 passed", "passed");
+      assert.ok(tslabelGoldenMissing(noGuard, "w").some((f) => f.includes("both tests")));
+    });
+
+    it("does not count a commented-out step", () => {
+      const commented = ignoredYaml
+        .split("\n")
+        .map((line) => (line.includes("-p devmap-tslabel") ? `# ${line}` : line))
+        .join("\n");
+      assert.ok(tslabelGoldenMissing(commented, "w").some((f) => f.includes("golden:: tests")));
+      assert.equal(tslabelGoldenMissing("jobs: {}\n", "w").length, 4);
     });
   });
 });

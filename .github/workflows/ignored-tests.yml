@@ -125,6 +125,53 @@ jobs:
           cargo test --locked -p devmap-rustlabel --test it -- golden::the_fixture_labels_match_the_committed_file --exact --ignored --nocapture 2>&1 | tee "$log"
           grep -q '^test result: ok\. 1 passed;' "$log" || { echo "::error::the rustlabel golden test did not run exactly once; that is not a pass"; exit 1; }
 
+  tslabel-golden:
+    name: tslabel labels the TypeScript fixture as committed
+    # rust/testdata/accuracy/ts.labels.json is tslabel's output on the
+    # TypeScript fixture, and the scorer test in devmap-analyze trusts it. Only
+    # this job holds the file equal to the labeller: the golden tests need node
+    # and the pinned TypeScript compiler, so every other run reports them as
+    # ignored.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-on-failure: true
+          workspaces: rust
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "20"
+      # The compiler is installed outside the repository from the shim's own
+      # lockfile (`npm ci`: the pinned version and integrity, or nothing), so
+      # no node_modules lands in the checkout.
+      - name: Install the pinned TypeScript compiler
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/tslabel"
+          mkdir -p "$tools"
+          cp rust/tools/tslabel/shim/package.json rust/tools/tslabel/shim/package-lock.json "$tools/"
+          npm ci --prefix "$tools" --ignore-scripts --no-audit --no-fund
+          test -f "$tools/node_modules/typescript/package.json" || { echo "::error::typescript was not installed in $tools"; exit 1; }
+          echo "TSLABEL_NODE_MODULES=$tools/node_modules" >> "$GITHUB_ENV"
+      # The tests panic "NOT RUN" when a prerequisite is missing. A filter that
+      # matches nothing exits 0 too, so the job also requires that exactly two
+      # tests ran and passed.
+      - name: Golden labels
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/tslabel-golden.log"
+          cargo test --locked -p devmap-tslabel --test it -- golden:: --ignored --nocapture 2>&1 | tee "$log"
+          grep -q '^test result: ok\. 2 passed;' "$log" || { echo "::error::the tslabel golden tests did not both run; that is not a pass"; exit 1; }
+
   claude-plugin:
     name: emitted plugin passes `claude plugin validate --strict`
     runs-on: ubuntu-latest

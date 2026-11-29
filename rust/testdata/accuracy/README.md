@@ -460,6 +460,133 @@ What a label is worth:
 `-trace` writes one line per site (`file:line name outcome`); it names private
 symbols, so keep it beside the corpus.
 
+**TypeScript labels** come from `rust/tools/tslabel` (workspace member
+`devmap-tslabel`, `publish = false`, `dist = false`). The TypeScript checker
+only exists as JavaScript with a stable API (TypeScript 7, the Go port,
+publishes its API as `unstable/*` exports only), so the work is split where the
+platform forces it: a node shim (`shim/tslabel-shim.mjs`, `typescript@6.0.3`
+pinned in `shim/package.json` and `shim/package-lock.json` with its integrity
+hash; scholarlm itself pins TypeScript 6) binds every site to declaration
+positions, and the Rust host does everything else. It reads the files DevMap
+indexes (`collect_sources_with_report`, the TypeScript, TSX, JavaScript and JSX
+files the runner scores as `typescript`), names every position with DevMap's
+own extractor through rustlabel's `Namer`, buckets each site, and writes the
+same file `golabel` writes. The only dependency it adds is the compiler, run by
+node and never linked.
+
+```text
+npm ci --prefix rust/tools/tslabel/shim
+cargo run --release -p devmap-tslabel --manifest-path rust/Cargo.toml -- \
+  -root <checkout> [-dead <dead.json>] \
+  -o <checkout>/.devmap-accuracy/labels.json \
+  -report <checkout>/.devmap-accuracy/tslabel-report.json \
+  -trace <checkout>/.devmap-accuracy/tslabel-trace.txt
+```
+
+`-modules <node_modules>` (or `TSLABEL_NODE_MODULES`) points at a compiler
+installed elsewhere; the shim refuses a `typescript` whose version is not the
+pinned one. `-max-sites` and `-deadline-secs` bound it (defaults 5,000,000 and
+2 h). It never writes into the checkout: every program is created with
+`noEmit` and without incremental build info, nothing calls emit, the request
+goes to the system temp directory, and the golden test compares the checkout's
+listing (sizes and modification times) before and after. Exit codes are
+rustlabel's: 1 could not label (no node, no pinned compiler, a `tsconfig.json`
+the checker cannot read), 2 usage, 3 a partial run (the deadline passed,
+`-max-sites` stopped it, or the shim stopped partway), with every output still
+written and the reason on stderr.
+
+`ts.labels.json` beside this README is its output on the TypeScript fixture.
+Its golden tests (`cargo test -p devmap-tslabel --test it golden --
+--ignored`, `TSLABEL_UPDATE=1` to rewrite) keep the file equal to the labeller
+and check that positions after a BOM and two-, three- and four-byte characters
+name the right symbols (the checker counts UTF-16 units, DevMap bytes). They
+are `#[ignore]`d because they need node and the compiler; the
+`tslabel-golden` job in `.github/workflows/ignored-tests.yml` installs the
+compiler with `npm ci` from the shim's lockfile, outside the checkout, and
+fails unless both ran and passed. `every_fixture_call_is_attributed_to_the_caller_devmap_records`
+(runs everywhere) holds the namer's caller for every call the extractor reads
+in the fixture equal to the caller the extractor records.
+`the_ts_oracle_labels_name_the_fixture_build_and_score_it` (in
+`real_corpus_accuracy.rs`) scores DevMap against the file and fails on any id
+the build does not have.
+
+How it reads a checkout:
+
+* **Projects.** Every `tsconfig.json` under the root (and every project it
+  references) is a program with its own options, `paths` included; a file
+  belongs to the deepest project that lists it, and a file no project lists is
+  bound by one fallback program (`allowJs`, `jsx: react-jsx`, bundler
+  resolution). A `tsconfig.json` whose options the checker reports errors for
+  refuses the run, because its files would be bound under the wrong options.
+  TypeScript 6's deprecation errors are answered with `ignoreDeprecations`.
+* **No `node_modules`.** The checkout is labelled as it is committed. An import
+  of a package no checkout `package.json` names is outside the repository, so
+  what it brings (and any value derived from it) is `external`. An import of a
+  checkout package (`@acme/shared`) resolves to that package's directory as a
+  workspace install would link it. Resolution is case-exact on every disk, so
+  the labels do not depend on the file system they were made on.
+* **Sites.** A call, `new`, `super(...)`, tagged template, bare decorator and
+  capitalised JSX tag is a call site; a function or method named without being
+  called (passed, stored, returned, `{ f }`) is a `value` site. `export { f }`
+  and `export default f` are uses the oracle records, never recall sites.
+  Dynamic `import()` and immediately invoked function expressions are not
+  sites.
+* **Binding** is the checker's symbol for the name, through import aliases, to
+  its declaration (an overload set to its implementation). `const f = g` and
+  `{ clear: spreadClear }` rename a function and are followed to it (a `let` or
+  `var` is not). A call of an interface or abstract method, or of a method of a
+  class some checkout class extends, has `truth` `decl|impl...` from the
+  language service's own implementation search. `new C()` and `<C/>` on a class
+  accept `C` or `C.constructor`.
+
+What a label is worth:
+
+* A site the checker cannot answer (no symbol, an import that does not
+  resolve, a declaration DevMap has no callable for, targets inside and
+  outside the repository at once) is **unknown, never a label**, and its caller
+  is left out of `covered_callers`. So is a call with no name to bind
+  (`f()()`, `handlers[k]()`) and every caller in a file with syntax errors. The
+  report counts every call and value site once: `labelled + external + unknown
+  + skipped = sites_enumerated`, by reason (`no_symbol`, `no_declaration`,
+  `unresolved_import`, `mixed_targets`, `alias_unanswered`, `wrapped_value`,
+  `target_unnamed`; skipped `not_in_repo_name`, `non_function_target`,
+  `over_cap`), and lists the in-repo imports that did not resolve.
+* A site that spells no name the checkout declares as something callable is
+  not asked (`not_in_repo_name`): it cannot bind in the repository.
+* A name bound to something that is not a function (a parameter, a
+  destructured binding, a plain variable, a property typed as a callback) is
+  skipped as `non_function_target`, and its caller **stays covered**, as in
+  rustlabel. So a DevMap edge that sees through a callback is judged wrong
+  without being wrong; precision is a **lower bound**.
+* A binding to a call's result (`const reload = useCallback(...)`, `export
+  default memo(Card)`, `lazy(() => import(...))`) is labelled only when DevMap
+  holds a callable symbol for the binding itself; otherwise the site is
+  `wrapped_value`, unknown, because what the wrapper calls is the wrapper's
+  business.
+* **Implicit calls are not seen**: getters and setters, `toString` and
+  `valueOf`, iterator protocols, `await` reaching `then`, and framework calls
+  (React rendering a component it was handed). A union of two function values
+  is bound to whatever the checker's symbol names. Structural implementers of
+  an interface that the language service's implementation search does not
+  find are missing from `truth`.
+* Symbol ids are DevMap's own (the extractor's qualified names), so a naming
+  defect in the extractor is on both sides of a label and is not caught by it;
+  a binding defect is.
+* **Recall rows are one per (caller, name, truth).** Two calls of one function
+  from one caller are found or missed together anyway, because the scorer
+  matches the (caller, callee) pair, and `labelmerge` refuses a site repeated
+  within one file. The report counts the collapsed repeats.
+* **No dead rows.** Whether a TypeScript symbol is dead is a judgement the
+  checker cannot make soundly (framework entry points, dynamic `import()`,
+  exports consumed outside the checkout), so `-dead` merges hand-labelled rows
+  verbatim, as for Go and Rust.
+
+For TypeScript, `construct` is how the site is written: `bare` (`f()`),
+`module_qualified` (`ns.f()` on a namespace import), `self_method`
+(`this.m()`, `super.m()`), `static` (`C.m()`), `typed_receiver` (any other
+receiver), `constructor` (`new C()`, `super(...)`), `jsx`, `decorator` and
+`value`. The TypeScript recall gates read the overall rate.
+
 For Rust, `construct` is `free_self` or `non_self`, the two classes the recall
 floors (Rust 91 / 46) are set on. The gates: confident precision >= 0.95,
 honest-miss >= 98%, 0.9-tier dead false positives <= 5%, no regression against the
