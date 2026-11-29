@@ -684,11 +684,12 @@ pub(super) fn is_defining_name(node: Node) -> bool {
         };
         // A path segment is a use, not a declaration. `Self::stamp_rule` as a
         // value (`.map(Self::stamp_rule)`) puts `stamp_rule` on the `name`
-        // field of `scoped_identifier`; treating that as a binding suppressed
-        // the only reference the function had.
+        // field of `scoped_identifier`, and C++ `ns::f(x)` puts `f` on the
+        // `name` field of `qualified_identifier`; treating either as a binding
+        // both suppressed the reference and filed `f` into `scope_locals`.
         if matches!(
             parent.kind(),
-            "scoped_identifier" | "scoped_type_identifier"
+            "scoped_identifier" | "scoped_type_identifier" | "qualified_identifier"
         ) {
             return false;
         }

@@ -315,6 +315,29 @@ impl Resolver {
                     self.unexported_symbols
                         .insert((ext.file_path.clone(), identity.to_string()));
                 }
+                // C++ anonymous-namespace declarations (`namespace { ... }`) in
+                // non-header translation units have internal linkage and must
+                // never bind cross-file via `UniqueGlobal` or `import_bindings`.
+                if !ext.cpp_namespace_scopes.is_empty()
+                    && !cpp_using::is_cpp_header_file(&ext.file_path)
+                {
+                    for sym in &ext.symbols {
+                        if sym.kind != SymbolKind::File
+                            && ext
+                                .cpp_namespace_at(sym.span.start_byte)
+                                .is_some_and(|scope| {
+                                    scope.is_anonymous || scope.path.iter().any(|seg| seg == "anon")
+                                })
+                        {
+                            let identity = devmap_extract::model::cfg_canonical(
+                                sym.qualified_name.as_str(),
+                                &file_names,
+                            );
+                            self.unexported_symbols
+                                .insert((ext.file_path.clone(), identity.to_string()));
+                        }
+                    }
+                }
             }
             self.file_symbols.insert(ext.file_path.clone(), file_syms);
             self.index_entry_names(ext);

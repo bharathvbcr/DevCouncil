@@ -46,10 +46,15 @@ pub(super) struct CppIndex {
     /// Parent namespace path (`""` for global) -> inline child full namespace
     /// paths (`"foo::v1"`).
     inline_namespaces: BTreeMap<String, Vec<String>>,
-    /// `(namespace_path, bare_name)` -> declarations directly visible in
-    /// `namespace_path` (including inline children and same-TU anonymous
-    /// namespace members, distinguished via `tu_private`).
+    /// `(namespace_path, bare_name)` -> non-anonymous declarations directly
+    /// visible in `namespace_path` (including inline children; TU-private
+    /// `static` free functions are tagged via `tu_private`).
     ns_symbols: BTreeMap<(String, String), Vec<CppSymbolEntry>>,
+    /// `(file_path, non_anon_enclosing_ns, bare_name)` -> TU-private
+    /// anonymous-namespace declarations (`namespace { ... }`), kept separate
+    /// from `ns_symbols` so they never collide with cross-file symbols in the
+    /// enclosing named namespace or leak across translation units.
+    anon_symbols: BTreeMap<(String, String, String), Vec<CppSymbolEntry>>,
     /// `(namespace_path, type_name, member_name)` -> class/struct methods
     /// reachable via `ns::Type::member()`.
     ns_type_members: BTreeMap<(String, String, String), Vec<(String, String)>>,
@@ -65,6 +70,7 @@ impl CppIndex {
         self.known_namespaces.clear();
         self.inline_namespaces.clear();
         self.ns_symbols.clear();
+        self.anon_symbols.clear();
         self.ns_type_members.clear();
         self.type_names.clear();
         self.type_identities.clear();
@@ -124,6 +130,36 @@ fn is_objc_selector_identity(identity: &str) -> bool {
     let tail = identity.rsplit("::").next().unwrap_or(identity);
     let leaf = tail.rsplit('.').next().unwrap_or(tail);
     leaf.starts_with('-') || leaf.starts_with('+')
+}
+
+/// Whether `path` is a C/C++/CUDA header file (`.h`/`.hh`/`.hpp`/`.hxx`/`.cuh`).
+pub(super) fn is_cpp_header_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    matches!(
+        lower.rsplit_once('.').map(|(_, ext)| ext),
+        Some("h" | "hh" | "hpp" | "hxx" | "cuh")
+    )
+}
+
+/// Within a single `(namespace, name)` bucket, when header declaration(s)
+/// coexist with a unique non-header implementation definition (e.g.
+/// `mlx/ops.h::mlx.core.zeros` + `mlx/ops.cpp::mlx.core.zeros`), prefer the
+/// unique implementation definition. Multi-definition collisions (2+ `.cpp`
+/// files, or 2+ headers with no unique `.cpp` definition) remain ambiguous.
+fn prefer_unique_cpp_impl_over_headers(hits: Vec<(String, String)>) -> Vec<(String, String)> {
+    if hits.len() <= 1 {
+        return hits;
+    }
+    let impls: Vec<(String, String)> = hits
+        .iter()
+        .filter(|(file, _)| !is_cpp_header_file(file))
+        .cloned()
+        .collect();
+    if hits.len() > impls.len() && impls.len() == 1 {
+        impls
+    } else {
+        hits
+    }
 }
 
 /// Whether `ext` is a C++ / CUDA / Metal / Objective-C++ file governed by C++
@@ -265,7 +301,10 @@ impl Resolver {
 
                 let scope_opt = ext.cpp_namespace_at(sym.span.start_byte);
                 let (ns_segs, is_anon) = match scope_opt {
-                    Some(scope) => (non_anon_segments(&scope.path), scope.is_anonymous),
+                    Some(scope) => (
+                        non_anon_segments(&scope.path),
+                        scope.is_anonymous || scope.path.iter().any(|seg| seg == "anon"),
+                    ),
                     None => (Vec::new(), false),
                 };
                 let tu_private = is_tu_static || is_anon;
@@ -379,6 +418,25 @@ impl Resolver {
                             }
                         }
                     }
+                } else if is_anon {
+                    for ns_path in visible_ns_paths(&ns_segs) {
+                        let entries = self
+                            .cpp_index
+                            .anon_symbols
+                            .entry((ext.file_path.clone(), ns_path, sym.name.clone()))
+                            .or_default();
+                        if !entries
+                            .iter()
+                            .any(|e| e.file == ext.file_path && e.qualified_name == identity)
+                        {
+                            entries.push(CppSymbolEntry {
+                                file: ext.file_path.clone(),
+                                qualified_name: identity.clone(),
+                                kind: sym.kind,
+                                tu_private: true,
+                            });
+                        }
+                    }
                 } else {
                     for ns_path in visible_ns_paths(&ns_segs) {
                         let entries = self
@@ -451,6 +509,8 @@ impl Resolver {
     }
 
     /// Expand a leading `namespace alias = ...` segment if active at `site_byte`.
+    /// Each chained hop resolves at the preceding alias's own `start_byte` so an
+    /// inner shadowing alias cannot hijack an outer alias definition.
     /// Returns `(leading_global, expanded_segments, alias_name_if_expanded)`.
     fn cpp_expand_namespace_alias(
         &self,
@@ -459,15 +519,16 @@ impl Resolver {
         mut leading_global: bool,
         mut segments: Vec<String>,
     ) -> (bool, Vec<String>, Option<String>) {
-        let active = Self::cpp_active_usings_at(ext, site_byte);
+        let mut cur_byte = site_byte;
         let mut expanded_alias: Option<String> = None;
         for _ in 0..8 {
             if leading_global || segments.is_empty() {
                 break;
             }
+            let active = Self::cpp_active_usings_at(ext, cur_byte);
             let head = &segments[0];
             // Pick innermost lexical scope; within the same scope pick the
-            // latest declaration preceding `site_byte`.
+            // latest declaration preceding `cur_byte`.
             let found = active
                 .iter()
                 .copied()
@@ -502,6 +563,7 @@ impl Resolver {
             };
             next.extend(rest);
             segments = next;
+            cur_byte = alias.start_byte;
         }
         (leading_global, segments, expanded_alias)
     }
@@ -553,16 +615,39 @@ impl Resolver {
             .collect();
         out.sort();
         out.dedup();
+        prefer_unique_cpp_impl_over_headers(out)
+    }
+
+    /// Lookup TU-private anonymous-namespace targets declared in `caller_file`
+    /// under `ns_path` for `name`.
+    fn cpp_anon_call_targets(
+        &self,
+        caller_file: &str,
+        ns_path: &str,
+        name: &str,
+    ) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .cpp_index
+            .anon_symbols
+            .get(&(
+                caller_file.to_string(),
+                ns_path.to_string(),
+                name.to_string(),
+            ))
+            .into_iter()
+            .flatten()
+            .filter(|entry| !Self::never_a_call_target(LangFamily::CStyle, entry.kind))
+            .map(|entry| (entry.file.clone(), entry.qualified_name.clone()))
+            .collect();
+        out.sort();
+        out.dedup();
         out
     }
 
     /// Evaluate a single `using Q::N;` declaration fact.
-    fn cpp_eval_using_declaration(
-        &self,
-        ext: &Extraction,
-        site_byte: usize,
-        fact: &CppUsingFact,
-    ) -> UsingDeclEval {
+    /// Namespace aliases inside `Q` are expanded at `fact.start_byte` (the
+    /// point of the `using` declaration), never at a later call site.
+    fn cpp_eval_using_declaration(&self, ext: &Extraction, fact: &CppUsingFact) -> UsingDeclEval {
         let Some((member, ns_raw)) = fact.target_path.split_last() else {
             return UsingDeclEval::default();
         };
@@ -580,8 +665,12 @@ impl Resolver {
                 ..UsingDeclEval::default()
             };
         }
-        let (leading_global, expanded_ns, _) =
-            self.cpp_expand_namespace_alias(ext, site_byte, fact.leading_global, ns_raw.to_vec());
+        let (leading_global, expanded_ns, _) = self.cpp_expand_namespace_alias(
+            ext,
+            fact.start_byte,
+            fact.leading_global,
+            ns_raw.to_vec(),
+        );
         let encl = non_anon_segments(&fact.enclosing_namespace);
         let (resolved_ns, is_in_repo) =
             self.cpp_resolve_namespace_path(&encl, leading_global, &expanded_ns);
@@ -695,7 +784,7 @@ impl Resolver {
                 .into_iter()
                 .filter(|u| u.scope_span.end_byte - u.scope_span.start_byte == min_width)
                 .collect();
-            return self.cpp_verdict_from_using_decls(ext, site_byte, callee, &innermost);
+            return self.cpp_verdict_from_using_decls(ext, callee, &innermost);
         }
 
         // 2. Enclosing class/struct members (C-R3, C8): a member of the
@@ -766,7 +855,7 @@ impl Resolver {
                     })
                     .collect();
                 if !class_decls.is_empty() {
-                    return self.cpp_verdict_from_using_decls(ext, site_byte, callee, &class_decls);
+                    return self.cpp_verdict_from_using_decls(ext, callee, &class_decls);
                 }
             }
         }
@@ -776,7 +865,9 @@ impl Resolver {
         let caller_ns = self.cpp_caller_namespace_at(ext, site_byte, call.caller_symbol.as_deref());
 
         // Pre-resolve active `using namespace Q;` directives with their LCP
-        // injection namespace (C-R2).
+        // injection namespace (C-R2). Expand any namespace alias at the
+        // directive's own declaration site (`u.start_byte`), not the later
+        // call site, so inner block aliases never rewrite an outer directive.
         let resolved_directives: Vec<(Vec<String>, String, bool)> = active
             .iter()
             .copied()
@@ -785,7 +876,7 @@ impl Resolver {
                 let encl = non_anon_segments(&u.enclosing_namespace);
                 let (leading_global, expanded, _) = self.cpp_expand_namespace_alias(
                     ext,
-                    site_byte,
+                    u.start_byte,
                     u.leading_global,
                     u.target_path.clone(),
                 );
@@ -805,8 +896,11 @@ impl Resolver {
             let ns_segs = &caller_ns[..depth];
             let ns_str = ns_segs.join("::");
 
-            // (a) Direct declarations in this namespace.
+            // (a) Direct declarations in this namespace, plus TU-private
+            // anonymous-namespace declarations in the caller's file at this
+            // enclosing namespace level.
             let direct_hits = self.cpp_ns_call_targets(&ext.file_path, &ns_str, callee);
+            let anon_hits = self.cpp_anon_call_targets(&ext.file_path, &ns_str, callee);
 
             // (b) Namespace/file-scope `using_declaration`s at this level.
             let mut using_decl_hits: Vec<(String, String)> = Vec::new();
@@ -821,7 +915,7 @@ impl Resolver {
                     && u.local_name.as_deref() == Some(callee)
                     && non_anon_segments(&u.enclosing_namespace) == ns_segs
             }) {
-                let eval = self.cpp_eval_using_declaration(ext, site_byte, u);
+                let eval = self.cpp_eval_using_declaration(ext, u);
                 if !eval.in_repo_hits.is_empty() && using_decl_source.is_none() {
                     using_decl_source = Some(u.target_path.join("::"));
                 }
@@ -856,10 +950,36 @@ impl Resolver {
 
             let mut all_hits: Vec<(String, String)> = Vec::new();
             all_hits.extend(direct_hits.iter().cloned());
+            all_hits.extend(anon_hits.iter().cloned());
             all_hits.extend(using_decl_hits.iter().cloned());
             all_hits.extend(directive_hits.iter().cloned());
             all_hits.sort();
             all_hits.dedup();
+
+            // When no explicit `using` declaration or in-repo directive
+            // participates at this level, a unique same-file declaration (an
+            // anonymous-namespace helper or a same-file `static`/helper) wins
+            // over cross-file ambiguity (`SameFile`).
+            let no_using_override = external_decls.is_empty()
+                && unindexed_decls.is_empty()
+                && using_decl_hits.is_empty()
+                && directive_hits.is_empty();
+            let unique_same_file_target = if no_using_override {
+                let same_file_direct: Vec<(String, String)> = direct_hits
+                    .iter()
+                    .filter(|(file, _)| file == &ext.file_path)
+                    .cloned()
+                    .collect();
+                if anon_hits.len() == 1 && same_file_direct.is_empty() {
+                    Some(anon_hits[0].clone())
+                } else if anon_hits.is_empty() && same_file_direct.len() == 1 {
+                    Some(same_file_direct[0].clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
             // 1. External `using_declaration` (C1 / C1b / ks2/cpp4).
             if let Some((qualified, ext_ns)) = external_decls.first() {
@@ -897,12 +1017,7 @@ impl Resolver {
                 // `using namespace metal;`), a function defined directly in
                 // this very file at this scope does not conflict with the
                 // external namespace (else the TU would not compile).
-                if direct_hits.len() == 1
-                    && direct_hits[0].0 == ext.file_path
-                    && using_decl_hits.is_empty()
-                    && directive_hits.is_empty()
-                {
-                    let (target_file, target_symbol) = direct_hits[0].clone();
+                if let Some((target_file, target_symbol)) = unique_same_file_target {
                     return CppBareVerdict::Bind(Resolution::SameFile {
                         target_symbol,
                         target_file,
@@ -933,6 +1048,12 @@ impl Resolver {
 
             // 4. In-repo hits found at this namespace level.
             if !all_hits.is_empty() {
+                if let Some((target_file, target_symbol)) = unique_same_file_target {
+                    return CppBareVerdict::Bind(Resolution::SameFile {
+                        target_symbol,
+                        target_file,
+                    });
+                }
                 if all_hits.len() == 1 {
                     let (target_file, target_symbol) = all_hits.into_iter().next().unwrap();
                     let via_using = !using_decl_hits.is_empty() || !directive_hits.is_empty();
@@ -999,7 +1120,6 @@ impl Resolver {
     fn cpp_verdict_from_using_decls(
         &self,
         ext: &Extraction,
-        site_byte: usize,
         callee: &str,
         decls: &[&CppUsingFact],
     ) -> CppBareVerdict {
@@ -1009,7 +1129,7 @@ impl Resolver {
         let mut unindexed_decls: Vec<(String, String)> = Vec::new();
 
         for fact in decls {
-            let eval = self.cpp_eval_using_declaration(ext, site_byte, fact);
+            let eval = self.cpp_eval_using_declaration(ext, fact);
             if !eval.in_repo_hits.is_empty() && source_label.is_none() {
                 source_label = Some(fact.target_path.join("::"));
             }
@@ -1190,6 +1310,7 @@ impl Resolver {
                     let mut uniq = members.clone();
                     uniq.sort();
                     uniq.dedup();
+                    let uniq = prefer_unique_cpp_impl_over_headers(uniq);
                     return match uniq.len() {
                         1 => {
                             let (target_file, target_symbol) = uniq.into_iter().next().unwrap();

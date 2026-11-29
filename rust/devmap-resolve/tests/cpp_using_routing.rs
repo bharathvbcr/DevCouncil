@@ -548,3 +548,290 @@ fn durable_store_json_round_trip_preserves_cpp_usings_and_routing() {
         }
     );
 }
+
+/// C-P06b: outer `namespace al = a::b; using al::f;` (and `using namespace al;`)
+/// binds at the using-statement's own declaration site, so an inner block
+/// `namespace al = ext;` must NOT rewrite the outer `using` to `ext::f`.
+#[test]
+fn inner_alias_rebind_does_not_rewrite_outer_in_repo_using_declaration_or_directive() {
+    let lib = "namespace a { namespace b { int f(int x) { return x + 1; } int g(int x) { return x + 2; } } }\n";
+    let app = concat!(
+        "namespace al = a::b;\n",
+        "using al::f;\n",
+        "int main_decl(int x) {\n",
+        "  namespace al = ext;\n",
+        "  return f(x) + al::f(x);\n",
+        "}\n",
+    );
+    let exts = [
+        extract_file("repo/lib.hpp", lib),
+        extract_file("repo/app.cpp", app),
+    ];
+    let result = resolve_extractions(&exts);
+    let calls = calls_from(&result, "repo/app.cpp");
+    assert_eq!(
+        calls,
+        vec![(
+            "repo/app.cpp::main_decl".to_string(),
+            "repo/lib.hpp::a.b.f".to_string(),
+            "ImportScoped".to_string(),
+        )],
+        "C-P06b: bare f() must still bind a.b.f via outer `using al::f;`, while al::f() abstains: calls={calls:?}, usings={:?}, scope_locals={:?}, raw_calls={:?}, unresolved={:?}",
+        exts[1].cpp_usings,
+        exts[1].scope_locals,
+        exts[1].calls,
+        unresolved_from(&result, "repo/app.cpp", "f"),
+    );
+    let rows = unresolved_from(&result, "repo/app.cpp", "f");
+    assert_eq!(rows.len(), 1, "only al::f() should be unresolved: {rows:?}");
+    assert_eq!(
+        rows[0].class,
+        UnresolvedClass::External {
+            module: "ext::f".to_string()
+        }
+    );
+
+    // Same invariant for `using namespace al;`:
+    let app_dir = concat!(
+        "namespace al = a::b;\n",
+        "using namespace al;\n",
+        "int main_dir(int x) {\n",
+        "  namespace al = ext;\n",
+        "  return g(x);\n",
+        "}\n",
+    );
+    let res_dir = resolve(&[("repo/lib.hpp", lib), ("repo/app_dir.cpp", app_dir)]);
+    assert_eq!(
+        calls_from(&res_dir, "repo/app_dir.cpp"),
+        vec![(
+            "repo/app_dir.cpp::main_dir".to_string(),
+            "repo/lib.hpp::a.b.g".to_string(),
+            "ImportScoped".to_string(),
+        )],
+        "C-P06b directive: inner `namespace al = ext;` must not rewrite outer `using namespace al;`"
+    );
+}
+
+/// C-P06c: outer `namespace al = ext; using al::f;` (and `using namespace al;`)
+/// stays bound to external `ext` even when an inner block rebinds
+/// `namespace al = a::b;`. Bare `f()` must remain blocked as `External`.
+#[test]
+fn inner_alias_rebind_does_not_leak_outer_external_using_to_in_repo_target() {
+    let lib = "namespace a { namespace b { int f(int x) { return x + 1; } int g(int x) { return x + 2; } } }\n";
+    let app = concat!(
+        "namespace al = ext;\n",
+        "using al::f;\n",
+        "int main_decl(int x) {\n",
+        "  namespace al = a::b;\n",
+        "  return f(x) + al::f(x);\n",
+        "}\n",
+    );
+    let exts = [
+        extract_file("repo/lib.hpp", lib),
+        extract_file("repo/app.cpp", app),
+    ];
+    let result = resolve_extractions(&exts);
+    let calls = calls_from(&result, "repo/app.cpp");
+    assert_eq!(
+        calls,
+        vec![(
+            "repo/app.cpp::main_decl".to_string(),
+            "repo/lib.hpp::a.b.f".to_string(),
+            "ImportScoped".to_string(),
+        )],
+        "C-P06c: only qualified al::f() may bind a.b.f; bare f() must stay blocked: {calls:?}"
+    );
+    let rows = unresolved_from(&result, "repo/app.cpp", "f");
+    assert_eq!(
+        rows.len(),
+        1,
+        "C-P06c: bare f() must be blocked as External ext::f: {rows:?}"
+    );
+    assert_eq!(
+        rows[0].class,
+        UnresolvedClass::External {
+            module: "ext::f".to_string()
+        },
+        "C-P06c row={:?}, usings={:?}, scope_locals={:?}, raw_calls={:?}",
+        rows[0],
+        exts[1].cpp_usings,
+        exts[1].scope_locals,
+        exts[1].calls,
+    );
+
+    // Same invariant for `using namespace al;` targeting external `ext`:
+    let app_dir = concat!(
+        "namespace al = ext;\n",
+        "using namespace al;\n",
+        "int main_dir(int x) {\n",
+        "  namespace al = a::b;\n",
+        "  return g(x);\n",
+        "}\n",
+    );
+    let res_dir = resolve(&[("repo/lib.hpp", lib), ("repo/app_dir.cpp", app_dir)]);
+    assert!(
+        calls_from(&res_dir, "repo/app_dir.cpp").is_empty(),
+        "C-P06c directive: bare g() must remain blocked by outer external `using namespace al;`"
+    );
+    let dir_rows = unresolved_from(&res_dir, "repo/app_dir.cpp", "g");
+    assert_eq!(dir_rows.len(), 1);
+    assert_eq!(
+        dir_rows[0].class,
+        UnresolvedClass::External {
+            module: "ext".to_string()
+        }
+    );
+}
+
+/// C-P11: anonymous-namespace declarations (`namespace { ... }`) in non-header
+/// `.cpp` files are TU-private: a bare call in the same file binds `SameFile`,
+/// while a cross-file bare call in `main.cpp` NEVER binds `a.cpp::anon.anon_secret`
+/// at `UniqueGlobal 0.90`.
+#[test]
+fn anonymous_namespace_function_is_tu_private_and_never_binds_cross_file() {
+    let tu_a = concat!(
+        "namespace {\n",
+        "  int anon_secret() { return 42; }\n",
+        "}\n",
+        "int local_caller() { return anon_secret(); }\n",
+    );
+    let main_cpp = "int main() { return anon_secret(); }\n";
+    let result = resolve(&[("repo/a.cpp", tu_a), ("repo/main.cpp", main_cpp)]);
+
+    assert_eq!(
+        calls_from(&result, "repo/a.cpp"),
+        vec![(
+            "repo/a.cpp::local_caller".to_string(),
+            "repo/a.cpp::anon.anon_secret".to_string(),
+            "SameFile".to_string(),
+        )],
+        "same-file call to anonymous-namespace helper must bind SameFile"
+    );
+    assert!(
+        calls_from(&result, "repo/main.cpp").is_empty(),
+        "C-P11: cross-file bare call must NEVER bind a.cpp::anon.anon_secret at UniqueGlobal 0.90"
+    );
+}
+
+/// BLOCK-5 (same-file TU-private helpers in a shared namespace): inside
+/// `namespace mlx::core`, a file's own `static` or anonymous-namespace helper
+/// resolves as `SameFile` even when another file defines a same-named function
+/// in `namespace mlx::core`, and a third file resolves cleanly to the unique
+/// non-private definition without colliding on the TU-private helpers.
+#[test]
+fn same_file_static_and_anon_helpers_beat_cross_file_namespace_namesake() {
+    let public_tu = "namespace mlx { namespace core { int helper(int v) { return v + 1; } } }\n";
+    let static_tu = concat!(
+        "namespace mlx { namespace core {\n",
+        "  static int helper(int v) { return v + 2; }\n",
+        "  int run_static(int v) { return helper(v); }\n",
+        "} }\n",
+    );
+    let anon_tu = concat!(
+        "namespace mlx { namespace core {\n",
+        "  namespace { int helper(int v) { return v + 3; } }\n",
+        "  int run_anon(int v) { return helper(v); }\n",
+        "} }\n",
+    );
+    let caller_tu = concat!(
+        "namespace mlx { namespace core {\n",
+        "  int run_public(int v) { return helper(v); }\n",
+        "} }\n",
+    );
+    let result = resolve(&[
+        ("mlx/public.cpp", public_tu),
+        ("mlx/static_user.cpp", static_tu),
+        ("mlx/anon_user.cpp", anon_tu),
+        ("mlx/caller.cpp", caller_tu),
+    ]);
+
+    assert_eq!(
+        calls_from(&result, "mlx/static_user.cpp"),
+        vec![(
+            "mlx/static_user.cpp::mlx.core.run_static".to_string(),
+            "mlx/static_user.cpp::mlx.core.helper".to_string(),
+            "SameFile".to_string(),
+        )],
+        "same-file static helper must bind SameFile over cross-file namesake"
+    );
+    assert_eq!(
+        calls_from(&result, "mlx/anon_user.cpp"),
+        vec![(
+            "mlx/anon_user.cpp::mlx.core.run_anon".to_string(),
+            "mlx/anon_user.cpp::mlx.core.anon.helper".to_string(),
+            "SameFile".to_string(),
+        )],
+        "same-file anonymous-namespace helper must bind SameFile over cross-file namesake"
+    );
+    assert_eq!(
+        calls_from(&result, "mlx/caller.cpp"),
+        vec![(
+            "mlx/caller.cpp::mlx.core.run_public".to_string(),
+            "mlx/public.cpp::mlx.core.helper".to_string(),
+            "SamePackage".to_string(),
+        )],
+        "cross-file caller must resolve uniquely to non-private mlx/public.cpp::mlx.core.helper"
+    );
+}
+
+/// BLOCK-5 (`.h` declaration + `.cpp` definition pair in the same namespace):
+/// `mlx/ops.h::mlx.core.zeros` + `mlx/ops.cpp::mlx.core.zeros` resolves
+/// uniquely to the `.cpp` definition (`mlx/ops.cpp::mlx.core.zeros`), while two
+/// competing `.cpp` definitions stay honestly ambiguous for a third file.
+#[test]
+fn header_decl_plus_unique_cpp_def_pair_resolves_to_cpp_def_but_multi_cpp_stays_ambiguous() {
+    let ops_h = "namespace mlx { namespace core { int zeros(int n); } }\n";
+    let ops_cpp = "namespace mlx { namespace core { int zeros(int n) { return n; } } }\n";
+    let caller_cpp = concat!(
+        "namespace mlx { namespace core {\n",
+        "  int use_zeros(int n) { return zeros(n); }\n",
+        "} }\n",
+    );
+    let pair_res = resolve(&[
+        ("mlx/ops.h", ops_h),
+        ("mlx/ops.cpp", ops_cpp),
+        ("mlx/caller.cpp", caller_cpp),
+    ]);
+    assert_eq!(
+        calls_from(&pair_res, "mlx/caller.cpp"),
+        vec![(
+            "mlx/caller.cpp::mlx.core.use_zeros".to_string(),
+            "mlx/ops.cpp::mlx.core.zeros".to_string(),
+            "SamePackage".to_string(),
+        )],
+        ".h decl + unique .cpp def pair must resolve cleanly to .cpp def"
+    );
+
+    // Genuine multi-definition collision (two `.cpp` files defining the same
+    // `(namespace, name)`): a third file stays honestly ambiguous, while each
+    // defining `.cpp` still resolves its own local call as `SameFile`.
+    let ops_cpu = concat!(
+        "namespace mlx { namespace core {\n",
+        "  int zeros(int n) { return n; }\n",
+        "  int cpu_self(int n) { return zeros(n); }\n",
+        "} }\n",
+    );
+    let ops_metal = "namespace mlx { namespace core { int zeros(int n) { return n * 2; } } }\n";
+    let multi_res = resolve(&[
+        ("mlx/ops.h", ops_h),
+        ("mlx/ops_cpu.cpp", ops_cpu),
+        ("mlx/ops_metal.cpp", ops_metal),
+        ("mlx/caller.cpp", caller_cpp),
+    ]);
+    assert!(
+        calls_from(&multi_res, "mlx/caller.cpp").is_empty(),
+        "two .cpp definitions must remain ambiguous for a third file"
+    );
+    let rows = unresolved_from(&multi_res, "mlx/caller.cpp", "zeros");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].class, UnresolvedClass::Unresolved);
+    assert_eq!(
+        calls_from(&multi_res, "mlx/ops_cpu.cpp"),
+        vec![(
+            "mlx/ops_cpu.cpp::mlx.core.cpu_self".to_string(),
+            "mlx/ops_cpu.cpp::mlx.core.zeros".to_string(),
+            "SameFile".to_string(),
+        )],
+        "same-file caller in ops_cpu.cpp still binds SameFile"
+    );
+}
