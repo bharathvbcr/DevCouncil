@@ -784,9 +784,7 @@ impl FallbackState {
             None
         };
         if enabled {
-            info!(
-                "engaging read-only metadata fallback watcher for {root:?} (force={force})"
-            );
+            info!("engaging read-only metadata fallback watcher for {root:?} (force={force})");
             if crate::diag::enabled() {
                 crate::diag::event("fallback_state", &format!("engaged=true force={force}"));
             }
@@ -1047,8 +1045,9 @@ fn diff_stamp_maps(
             None => events.push(
                 notify::Event::new(EventKind::Create(CreateKind::File)).add_path(path.clone()),
             ),
-            Some(old_stamp) if old_stamp != new_stamp => events
-                .push(notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path.clone())),
+            Some(old_stamp) if old_stamp != new_stamp => events.push(
+                notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path.clone()),
+            ),
             Some(_) => {}
         }
     }
@@ -1159,7 +1158,10 @@ fn run_fseventsd_canary() -> bool {
     if crate::diag::enabled() {
         crate::diag::event(
             "fsevents_canary",
-            &format!("degraded={degraded} elapsed_ms={}", start.elapsed().as_millis()),
+            &format!(
+                "degraded={degraded} elapsed_ms={}",
+                start.elapsed().as_millis()
+            ),
         );
     }
     degraded
@@ -1346,7 +1348,10 @@ fn run_watch_loop_with_fallback<F: Fn(Vec<String>)>(
                             "fseventsd canary timed out; engaged metadata fallback watcher for {root:?}"
                         );
                         if crate::diag::enabled() {
-                            crate::diag::event("fallback_state", "engaged=true reason=canary_timeout");
+                            crate::diag::event(
+                                "fallback_state",
+                                "engaged=true reason=canary_timeout",
+                            );
                         }
                     }
                     None => continue,
@@ -1354,7 +1359,9 @@ fn run_watch_loop_with_fallback<F: Fn(Vec<String>)>(
             } else if !now_degraded && fallback.enabled {
                 fallback.enabled = false;
                 fallback.snapshot = None;
-                info!("fseventsd canary recovered; disengaged metadata fallback watcher for {root:?}");
+                info!(
+                    "fseventsd canary recovered; disengaged metadata fallback watcher for {root:?}"
+                );
                 if crate::diag::enabled() {
                     crate::diag::event("fallback_state", "engaged=false reason=canary_recovered");
                 }
@@ -1408,8 +1415,11 @@ fn run_watch_loop_with_fallback<F: Fn(Vec<String>)>(
 
         let mut wait_budget = WATCH_LOOP_POLL_SLICE;
         if fallback.enabled {
-            wait_budget =
-                wait_budget.min(fallback.next_scan_at.saturating_duration_since(Instant::now()));
+            wait_budget = wait_budget.min(
+                fallback
+                    .next_scan_at
+                    .saturating_duration_since(Instant::now()),
+            );
         }
         if buffer.holds_paths() {
             wait_budget = wait_budget.min(debounce.max(Duration::from_millis(10)));
@@ -1480,7 +1490,14 @@ pub fn start_file_watcher_observed<P: AsRef<Path>, F: Fn(Vec<String>) + Send + '
     callback: F,
     backlog: WatchBacklog,
 ) -> anyhow::Result<WatcherHandle> {
-    start_file_watcher_inner(root_path, callback, backlog, Duration::from_secs(2), false, false)
+    start_file_watcher_inner(
+        root_path,
+        callback,
+        backlog,
+        Duration::from_secs(2),
+        false,
+        false,
+    )
 }
 
 #[cfg(test)]
