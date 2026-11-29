@@ -460,6 +460,8 @@ pub(super) struct RustImplRecord {
     pub(super) kind: devmap_extract::model::RustImplKind,
     /// The inline module path the block sits in; empty for the file module.
     pub(super) module: String,
+    /// True when the inherent `impl`'s self type has generic type arguments.
+    pub(super) specialized: bool,
 }
 
 /// Result of picking a Rust method under `R-inherent`.
@@ -538,6 +540,7 @@ pub(super) struct RustFileScope {
     globs: Vec<GlobImport>,
     cfg_spans: Vec<(usize, usize)>,
     cfg_attr_spans: Vec<(usize, usize)>,
+    absorbed_super_sites: Vec<(usize, usize)>,
     /// Scopes that hold a macro invocation which may emit items or `use`s.
     macro_scopes: BTreeSet<usize>,
     /// Names the file re-exports from elsewhere (`pub use a::b;`,
@@ -635,6 +638,7 @@ impl RustFileScope {
         scope.known = true;
         scope.cfg_spans = facts.cfg_spans.clone();
         scope.cfg_attr_spans = facts.cfg_attr_spans.clone();
+        scope.absorbed_super_sites = facts.absorbed_super_sites.clone();
         scope.exports = ext
             .exports
             .iter()
@@ -693,6 +697,14 @@ impl RustFileScope {
             .map(|sym| (sym.qualified_name.as_str(), sym.kind))
             .collect();
         let file_names: BTreeSet<&str> = kinds.keys().copied().collect();
+        let sym_chain: BTreeMap<&str, Vec<String>> = ext
+            .symbols
+            .iter()
+            .map(|sym| {
+                let chain = scope.inline_chain_at(sym.span.start_byte);
+                (sym.qualified_name.as_str(), chain)
+            })
+            .collect();
         for sym in &ext.symbols {
             if matches!(
                 sym.kind,
@@ -744,7 +756,9 @@ impl RustFileScope {
                 .or_default()
                 .push(decl.clone());
             let canonical = cfg_canonical(&sym.qualified_name, &file_names);
-            if canonical != sym.qualified_name {
+            if canonical != sym.qualified_name
+                && sym_chain.get(canonical) == sym_chain.get(sym.qualified_name.as_str())
+            {
                 scope
                     .item_vis
                     .entry(canonical.to_string())
@@ -1060,6 +1074,37 @@ impl RustFileScope {
         self.known
     }
 
+    /// True when `scope_id`'s enclosing module has at least one glob import
+    /// and every such glob is `#[cfg]`-gated, with no intervening block globs
+    /// or item/statement macros (e.g. `#[cfg(unix)] use unixy::*; #[cfg(android)] use android::*;`).
+    pub(super) fn has_only_cfg_module_globs(&self, mut scope_id: usize) -> bool {
+        let mod_scope = self.module_of(scope_id);
+        while scope_id != mod_scope {
+            if self.macro_scopes.contains(&scope_id)
+                || self.globs.iter().any(|g| g.scope == scope_id)
+            {
+                return false;
+            }
+            let Some(parent) = self.scopes[scope_id].parent else {
+                return false;
+            };
+            scope_id = parent;
+        }
+        if self.macro_scopes.contains(&mod_scope) {
+            return false;
+        }
+        let mut saw_glob = false;
+        for g in &self.globs {
+            if g.scope == mod_scope {
+                if !self.is_under_cfg(g.at) {
+                    return false;
+                }
+                saw_glob = true;
+            }
+        }
+        saw_glob
+    }
+
     /// Whether the start byte of an item (a function, impl, module or `use`) sits
     /// under `#[cfg]`.
     pub(super) fn is_under_cfg(&self, start: usize) -> bool {
@@ -1126,6 +1171,12 @@ impl RustFileScope {
 
     pub(super) fn item_decls(&self, target_symbol: &str) -> Option<&[RustDecl]> {
         self.item_vis.get(target_symbol).map(Vec::as_slice)
+    }
+
+    pub(super) fn absorbed_super_at(&self, pos: usize) -> usize {
+        self.absorbed_super_sites
+            .binary_search_by_key(&pos, |(at, _)| *at)
+            .map_or(0, |idx| self.absorbed_super_sites[idx].1)
     }
 
     /// Whether `name` is declared or imported by name in the same scope as
@@ -1848,6 +1899,27 @@ impl Resolver {
         scope.has_decl_named(name) || scope.has_named_import(name)
     }
 
+    pub(super) fn rust_symbol_in_scope(
+        &self,
+        file: &str,
+        scope_id: usize,
+        name: &str,
+    ) -> Option<(String, SymbolKind)> {
+        let scope = self.rust_site_scope.get(file)?;
+        for (path, kind, family, identity) in self.symbol_index.get(name)? {
+            if path != file || *family != LangFamily::Rust {
+                continue;
+            }
+            if scope
+                .item_decls(identity)
+                .is_some_and(|decls| decls.iter().any(|d| d.scope_id() == scope_id))
+            {
+                return Some((identity.to_string(), *kind));
+            }
+        }
+        None
+    }
+
     pub(super) fn rust_symbol_kind_at(
         &self,
         file: &str,
@@ -1879,6 +1951,8 @@ impl Resolver {
         self.rust_origin_walk(file, scope_id, name, accept, 0, &mut walk);
         if let Some(reason) = walk.abstain {
             RustOriginOutcome::Abstain(reason)
+        } else if walk.shadows {
+            RustOriginOutcome::Unknown
         } else if walk.found.len() == 1 {
             walk.found
                 .into_iter()
@@ -1927,7 +2001,7 @@ impl Resolver {
             0,
             &mut walk,
         );
-        if walk.abstain.is_none() && walk.found.len() == 1 {
+        if walk.abstain.is_none() && !walk.shadows && walk.found.len() == 1 {
             walk.found.into_iter().next()
         } else {
             None
@@ -2248,17 +2322,30 @@ impl Resolver {
             .get(impl_file)
             .and_then(|s| s.module_scope_for_path_str(impl_module))
             .unwrap_or(0);
-        let origin = if qualified {
-            let mut declared = self
-                .symbol_index
-                .get(name)
-                .into_iter()
-                .flatten()
-                .filter(|(_, kind, family, _)| *family == LangFamily::Rust && is_trait(*kind))
-                .map(|(path, _, _, _)| (path.clone(), name.to_string()));
-            match (declared.next(), declared.next()) {
-                (Some(only), None) => RustOriginOutcome::One(only),
-                _ => RustOriginOutcome::Unknown,
+        let origin = if let Some((mod_path, tail)) = trait_path.rsplit_once("::") {
+            if mod_path == "self" {
+                self.rust_item_origin(impl_file, impl_scope_id, tail, &is_trait)
+            } else {
+                let site_pos = self
+                    .rust_site_scope
+                    .get(impl_file)
+                    .and_then(|s| s.scopes.get(impl_scope_id))
+                    .map_or(0, |s| s.start);
+                if let Some(Ok((target_mod_file, inline_chain))) =
+                    self.rust_exact_module_target_from(impl_file, Site::of(site_pos), mod_path)
+                {
+                    if let Some(target_scope_id) = self
+                        .rust_site_scope
+                        .get(&target_mod_file)
+                        .and_then(|s| s.module_scope_for_chain(&inline_chain))
+                    {
+                        self.rust_item_origin(&target_mod_file, target_scope_id, tail, &is_trait)
+                    } else {
+                        RustOriginOutcome::Unknown
+                    }
+                } else {
+                    RustOriginOutcome::Unknown
+                }
             }
         } else {
             self.rust_item_origin(impl_file, impl_scope_id, name, &is_trait)
@@ -2270,28 +2357,18 @@ impl Resolver {
             }
             RustOriginOutcome::Unknown => {
                 (!qualified && RUST_PRELUDE_TRAITS.contains(&name))
-                    || (self.rust_binds_externally(site_file, site_scope_id, name, 0)
-                        && (self.rust_indexes_trait_named(name) || {
-                            let impl_module_path = if qualified {
-                                trait_path.rsplit_once("::").map(|(m, _)| m)
-                            } else {
-                                self.rust_external_import_module(impl_file, name)
-                            };
-                            impl_module_path.is_some()
-                                && impl_module_path
-                                    == self.rust_external_import_module(site_file, name)
-                        }))
+                    || (self.rust_binds_externally(site_file, site_scope_id, name, 0) && {
+                        let impl_module_path = if qualified {
+                            trait_path.rsplit_once("::").map(|(m, _)| m)
+                        } else {
+                            self.rust_external_import_module(impl_file, name)
+                        };
+                        impl_module_path.is_some()
+                            && impl_module_path == self.rust_external_import_module(site_file, name)
+                    })
             }
             RustOriginOutcome::Abstain(_) => false,
         }
-    }
-
-    fn rust_indexes_trait_named(&self, name: &str) -> bool {
-        self.symbol_index.get(name).is_some_and(|hits| {
-            hits.iter().any(|(_, kind, family, _)| {
-                *family == LangFamily::Rust && *kind == SymbolKind::Trait
-            })
-        })
     }
 
     fn rust_external_import_module(&self, file: &str, name: &str) -> Option<&str> {
@@ -2541,7 +2618,12 @@ impl Resolver {
             .map(|(file, sym, _)| (*file, *sym))
             .collect();
         if !inherent.is_empty() {
-            return pick(&inherent, false)
+            let require_cfg = candidates.iter().any(|(_, _, rec)| {
+                rec.is_some_and(|r| {
+                    matches!(r.kind, devmap_extract::model::RustImplKind::Inherent) && r.specialized
+                })
+            });
+            return pick(&inherent, require_cfg)
                 .unwrap_or_else(|| RustPick::Abstain("rust_two_inherent_candidates".to_string()));
         }
         let declared: BTreeSet<(&str, &str)> = candidates
@@ -2710,7 +2792,13 @@ impl Resolver {
                             && scope.scopes[d.scope].start <= call.span.start_byte
                             && call.span.start_byte < scope.scopes[d.scope].end
                     }) {
-                        let _ = local_decl;
+                        if local_decl.cfg_gated {
+                            match self.rust_type_origin(file, home_scope_id, &lookup_name) {
+                                RustOriginOutcome::Abstain(reason) => return unresolved(reason),
+                                RustOriginOutcome::Unknown => return None,
+                                RustOriginOutcome::One(_) => {}
+                            }
+                        }
                         if let Some(fn_short) = caller_sym.rsplit("::").next() {
                             let scoped_owner = format!("{fn_short}.{lookup_name}");
                             if let Some(hits) = self.type_methods.get(&(
@@ -2820,6 +2908,65 @@ impl Resolver {
         match self.rust_pick_method(&home, hits, method, file, site_scope_id) {
             RustPick::One(only) => Some(only),
             _ => None,
+        }
+    }
+
+    /// Resolve a `Type::assoc_fn` value reference through `R-use-scope` and
+    /// `R-inherent`, so trait impls require the trait in scope just like calls.
+    pub(super) fn rust_type_value_target(
+        &self,
+        file: &str,
+        receiver: &str,
+        method: &str,
+        site: Site,
+    ) -> Option<(String, String)> {
+        if self.rust_interim_files.contains_key(file) {
+            return None;
+        }
+        let scope = self.rust_site_scope.get(file).filter(|s| s.is_known())?;
+        let site_scope_id = scope.scope_at(site.pos);
+        if scope.is_in_gated_twin_module(site_scope_id) {
+            return None;
+        }
+        let home = self.rust_type_origin(file, site_scope_id, receiver).one()?;
+        let tail = home.1.rsplit("::").next().unwrap_or(&home.1);
+        let hits =
+            self.type_methods
+                .get(&(LangFamily::Rust, tail.to_string(), method.to_string()))?;
+        match self.rust_pick_method(&home, hits, method, file, site_scope_id) {
+            RustPick::One(only) => Some(only),
+            _ => None,
+        }
+    }
+
+    /// Whether a default trait method reached through `supertype_method` for
+    /// `self.m()` is provably in scope at the call site.
+    pub(super) fn rust_self_supertype_trait_in_scope(
+        &self,
+        file: &str,
+        site_pos: usize,
+        enclosing: &str,
+        target_file: &str,
+        trait_name: &str,
+    ) -> bool {
+        if self.rust_interim_files.contains_key(file) {
+            return false;
+        }
+        let Some(scope) = self.rust_site_scope.get(file).filter(|s| s.is_known()) else {
+            return false;
+        };
+        if self.symbol_kind_in(file, enclosing) == Some(SymbolKind::Trait) {
+            return true;
+        }
+        let site_scope_id = scope.scope_at(site_pos);
+        match self.rust_item_origin(file, site_scope_id, trait_name, &|kind| {
+            kind == SymbolKind::Trait
+        }) {
+            RustOriginOutcome::One((decl_file, decl_sym)) => {
+                decl_file == target_file && decl_sym == trait_name
+            }
+            RustOriginOutcome::Unknown => RUST_PRELUDE_TRAITS.contains(&trait_name),
+            RustOriginOutcome::Abstain(_) => false,
         }
     }
 }

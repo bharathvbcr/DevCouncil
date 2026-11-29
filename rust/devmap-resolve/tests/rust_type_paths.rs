@@ -575,3 +575,233 @@ fn go() {
         calls(&result)
     );
 }
+
+fn simulate_schema_102_payload(ext: &mut Extraction) {
+    if let Some(facts) = ext.rust_scope_facts.as_mut() {
+        facts.method_impls.clear();
+        facts.cfg_attr_spans.clear();
+        if let Some(macros) = facts.macros.as_mut() {
+            macros.facts_version = 1;
+        }
+    }
+}
+
+#[test]
+fn legacy_schema_102_payload_must_not_fail_open_on_trait_or_dyn_dispatch() {
+    let mut assoc_exts = vec![
+        extract_file(
+            "src/a.rs",
+            "pub struct Store;\npub trait Hidden {\n    fn secret() -> u8;\n}\nimpl Hidden for Store {\n    fn secret() -> u8 { 7 }\n}\n",
+        ),
+        extract_file(
+            "src/lib.rs",
+            "mod a;\nuse crate::a::Store;\npub fn caller() -> u8 {\n    Store::secret()\n}\n",
+        ),
+    ];
+    simulate_schema_102_payload(&mut assoc_exts[0]);
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&assoc_exts);
+    let assoc_res = resolver.resolve_all(&assoc_exts).unwrap();
+    assert!(
+        calls(&assoc_res).is_empty(),
+        "schema-102 payload must abstain instead of binding Hidden::secret: {:?}",
+        calls(&assoc_res)
+    );
+
+    let mut dyn_ext = extract_file(
+        "src/lib.rs",
+        "pub trait TA { fn m(&self) -> u8; }\n\
+         pub trait TB { fn m(&self) -> u8; }\n\
+         pub struct S;\n\
+         impl TA for S { fn m(&self) -> u8 { 1 } }\n\
+         impl TB for S { fn m(&self) -> u8 { 2 } }\n\
+         pub fn caller(x: &dyn TA) -> u8 { x.m() }\n",
+    );
+    simulate_schema_102_payload(&mut dyn_ext);
+    let dyn_exts = vec![dyn_ext];
+    let mut dyn_resolver = Resolver::new();
+    dyn_resolver.index_extractions(&dyn_exts);
+    let dyn_res = dyn_resolver.resolve_all(&dyn_exts).unwrap();
+    assert!(
+        !calls(&dyn_res).iter().any(|(_, t)| t.contains('@')),
+        "schema-102 payload must not dispatch dyn TA to impl TB: {:?}",
+        calls(&dyn_res)
+    );
+}
+
+#[test]
+fn glob_shadowing_abstains_regardless_of_block_or_module_glob_order() {
+    let r1 = resolve(&[
+        ("src/a.rs", "pub struct S;\nimpl S { pub fn new() {} }\n"),
+        (
+            "src/lib.rs",
+            "mod a;\npub fn caller() {\n    use crate::a::*;\n    use external_dep::*;\n    S::new();\n}\n",
+        ),
+    ]);
+    let r2 = resolve(&[
+        ("src/a.rs", "pub struct S;\nimpl S { pub fn new() {} }\n"),
+        (
+            "src/lib.rs",
+            "mod a;\npub fn caller() {\n    use external_dep::*;\n    use crate::a::*;\n    S::new();\n}\n",
+        ),
+    ]);
+    assert_eq!(calls(&r1), calls(&r2));
+    assert!(calls(&r1).is_empty(), "got {:?}", calls(&r1));
+
+    let mod_glob = resolve(&[
+        ("src/a.rs", "pub struct S;\nimpl S { pub fn new() {} }\n"),
+        (
+            "src/b.rs",
+            "macro_rules! mk { () => { pub struct S; }; }\nmk!();\n",
+        ),
+        (
+            "src/lib.rs",
+            "mod a;\nmod b;\nuse crate::a::*;\nuse crate::b::*;\npub fn caller() {\n    S::new();\n}\n",
+        ),
+    ]);
+    assert!(
+        calls(&mod_glob).is_empty(),
+        "module glob beside incomplete macro glob must abstain: {:?}",
+        calls(&mod_glob)
+    );
+}
+
+#[test]
+fn cfg_gated_local_struct_beside_outer_use_abstains() {
+    let res = resolve(&[
+        (
+            "src/other.rs",
+            "pub struct Store;\nimpl Store { pub fn tag() -> u8 { 2 } }\n",
+        ),
+        (
+            "src/lib.rs",
+            "mod other;\nuse crate::other::Store;\n\
+             pub fn caller() -> u8 {\n\
+                 #[cfg(feature = \"x\")]\n\
+                 struct Store;\n\
+                 #[cfg(feature = \"x\")]\n\
+                 impl Store { fn tag() -> u8 { 1 } }\n\
+                 Store::tag()\n\
+             }\n",
+        ),
+    ]);
+    assert!(
+        calls(&res).is_empty(),
+        "cfg-gated local struct conflicting with outer `use other::Store` must abstain: {:?}",
+        calls(&res)
+    );
+}
+
+#[test]
+fn non_cfg_generic_inherent_impls_do_not_collapse() {
+    let res = resolve(&[(
+        "src/lib.rs",
+        "pub struct Foo<T>(T);\n\
+         impl Foo<u8> {\n    pub fn make() -> Self { Foo(0) }\n}\n\
+         impl Foo<u16> {\n    pub fn make() -> Self { Foo(0) }\n}\n\
+         pub fn caller() {\n    let _ = Foo::<u16>::make();\n}\n",
+    )]);
+    assert!(
+        calls(&res).is_empty(),
+        "two non-cfg inherent impls must not collapse via one_cfg_identity: {:?}",
+        calls(&res)
+    );
+}
+
+#[test]
+fn qualified_external_trait_and_unknown_trait_with_external_glob_do_not_match() {
+    let ext_trait = resolve(&[
+        ("src/a.rs", "pub trait MyTrait { fn make() -> u8; }\n"),
+        (
+            "src/s.rs",
+            "pub struct S;\nimpl external_crate::MyTrait for S {\n    fn make() -> u8 { 9 }\n}\n",
+        ),
+        (
+            "src/lib.rs",
+            "mod a;\nmod s;\nuse crate::a::MyTrait;\nuse crate::s::S;\npub fn caller() -> u8 {\n    S::make()\n}\n",
+        ),
+    ]);
+    assert!(calls(&ext_trait).is_empty(), "got {:?}", calls(&ext_trait));
+
+    let ext_glob = resolve(&[
+        ("src/a.rs", "pub trait Make { fn make() -> u8; }\n"),
+        ("src/b.rs", "pub trait Make { fn make() -> u8; }\n"),
+        (
+            "src/s.rs",
+            "pub struct S;\nimpl crate::a::Make for S {\n    fn make() -> u8 { 1 }\n}\n",
+        ),
+        (
+            "src/lib.rs",
+            "mod a;\nmod b;\nmod s;\nuse external_dep::*;\nuse crate::s::S;\npub fn caller() -> u8 {\n    S::make()\n}\n",
+        ),
+    ]);
+    assert!(calls(&ext_glob).is_empty(), "got {:?}", calls(&ext_glob));
+}
+
+#[test]
+fn value_ref_to_assoc_fn_checks_trait_in_scope() {
+    let res = resolve(&[
+        (
+            "src/a.rs",
+            "pub struct Store;\npub trait SecretTrait {\n    fn build() -> Self;\n}\nimpl SecretTrait for Store {\n    fn build() -> Self { Store }\n}\n",
+        ),
+        (
+            "src/lib.rs",
+            "mod a;\nuse crate::a::Store;\npub fn caller() -> fn() -> Store {\n    Store::build\n}\n",
+        ),
+    ]);
+    let refs: Vec<_> = res
+        .edges
+        .iter()
+        .filter(|e| e.edge_kind == EdgeKind::References && e.source_symbol == "src/lib.rs::caller")
+        .collect();
+    assert!(
+        !refs.iter().any(|e| e.target_symbol.ends_with("Store.build")),
+        "value-ref Store::build must not bind SecretTrait::build when SecretTrait is out of scope: {refs:?}"
+    );
+}
+
+#[test]
+fn self_dot_m_prefers_cross_file_inherent_and_checks_trait_default_scope() {
+    let r_inherent = resolve(&[
+        ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+        (
+            "src/a.rs",
+            "pub struct S;\n\
+             pub trait T { fn helper(&self); }\n\
+             impl T for S {\n    fn helper(&self) {}\n}\n\
+             impl S {\n    pub fn caller(&self) {\n        self.helper();\n    }\n}\n",
+        ),
+        (
+            "src/b.rs",
+            "use crate::a::S;\nimpl S {\n    pub fn helper(&self) {}\n}\n",
+        ),
+    ]);
+    assert!(
+        has_call(&r_inherent, "src/a.rs::S.caller", "src/b.rs::S.helper")
+            && !has_call(&r_inherent, "src/a.rs::S.caller", "src/a.rs::S.helper"),
+        "expected inherent b.rs::S.helper, got {:?}",
+        calls(&r_inherent)
+    );
+
+    let r_default = resolve(&[
+        ("src/lib.rs", "pub mod a;\npub mod b;\npub mod traits;\n"),
+        (
+            "src/traits.rs",
+            "pub trait HiddenTrait {\n    fn helper(&self) {}\n}\n",
+        ),
+        (
+            "src/b.rs",
+            "use crate::a::S;\nuse crate::traits::HiddenTrait;\nimpl HiddenTrait for S {}\n",
+        ),
+        (
+            "src/a.rs",
+            "pub struct S;\nimpl S {\n    pub fn caller(&self) {\n        self.helper();\n    }\n}\n",
+        ),
+    ]);
+    assert!(
+        calls(&r_default).is_empty(),
+        "self.helper() must not dispatch to HiddenTrait default when HiddenTrait is not in scope: {:?}",
+        calls(&r_default)
+    );
+}

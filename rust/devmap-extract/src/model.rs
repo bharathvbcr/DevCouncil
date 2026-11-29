@@ -1772,7 +1772,11 @@ pub struct RustMacroFacts {
 /// meets a lower number must not trust the absence of anything in them. The
 /// comparison is `>=`, so a resolver that meets a *higher* number trusts the
 /// facts as they are: a downgraded binary reads facts newer than it understands.
-pub const RUST_MACRO_FACTS_VERSION: u32 = 1;
+///
+/// v2 adds [`RustScopeFacts::method_impls`], [`RustScopeFacts::cfg_attr_spans`],
+/// and `cfg_spans` coverage for `struct_item` / `enum_item` / `trait_item` /
+/// `type_item`.
+pub const RUST_MACRO_FACTS_VERSION: u32 = 2;
 
 /// The module a Rust `mod` declaration names, read from the declaration's own
 /// text (`ExtractedImport::raw_import`, which for a `mod_item` is the whole item
@@ -1886,6 +1890,11 @@ pub struct RustMethodImpl {
     /// the file module or a function-local block.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub module: String,
+    /// True when an inherent `impl` carries generic type arguments on its self
+    /// type (`impl Foo<u8>`), distinguishing separate specializations from
+    /// plain repeated/cfg blocks (`impl Resolver`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub specialized: bool,
     pub span: TextRange,
 }
 
@@ -1925,6 +1934,10 @@ pub struct RustScopeFacts {
     /// belongs to an inherent impl, a trait impl, or a trait declaration.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub method_impls: Vec<RustMethodImpl>,
+    /// `(call start byte, spent_supers)` for `super::..` call receivers inside
+    /// inline modules whose leading `super`s were absorbed into `self::..`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absorbed_super_sites: Vec<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

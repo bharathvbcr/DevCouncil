@@ -675,7 +675,9 @@ impl Resolver {
                                     if matches_protocol {
                                         candidates.insert((hit_file.clone(), hit_symbol.clone()));
                                     }
-                                } else if !self.rust_impl_row_files.contains(hit_file.as_str()) {
+                                } else if !self.rust_impl_row_files.contains(hit_file.as_str())
+                                    && !self.rust_interim_files.contains_key(hit_file.as_str())
+                                {
                                     candidates.insert((hit_file.clone(), hit_symbol.clone()));
                                 }
                             }

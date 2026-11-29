@@ -206,47 +206,43 @@ impl Resolver {
             && binding.is_none()
         {
             let site = Site::of(reference.span.start_byte);
-            let skip_other_scope = self.rung_enabled(super::RUST_TYPE_PATH_RUNG)
-                && self
-                    .rust_site_scope
-                    .get(&ext.file_path)
-                    .is_some_and(|scope| {
-                        let scope_id = scope.scope_at(site.pos);
-                        self.rust_bound_only_in_other_scopes(&ext.file_path, scope_id, receiver)
-                    });
-            let key = (family, receiver.to_string(), name.to_string());
-            if !skip_other_scope {
-                if let Some((target_file, target_symbol)) = self
-                    .type_methods
+            let picked = if self.rung_enabled(super::RUST_TYPE_PATH_RUNG) {
+                self.rust_type_value_target(&ext.file_path, receiver, name, site)
+            } else {
+                let key = (family, receiver.to_string(), name.to_string());
+                self.type_methods
                     .get(&key)
                     .and_then(|hits| self.type_method_target(&ext.file_path, receiver, hits, site))
-                {
-                    if matches!(
-                        self.rust_type_and_member_visible_at(
-                            family,
-                            &ext.file_path,
-                            site,
-                            target_file,
-                            receiver,
-                            target_symbol,
-                        ),
-                        super::rust_site_scope::RustVisResult::Hidden { .. }
-                    ) {
-                        return None;
-                    }
-                    return Some(self.reference_edge(
-                        ext,
-                        target_file,
-                        target_symbol,
-                        reference,
-                        Resolution::ReceiverType {
-                            target_symbol: self.qualified_for(target_file, target_symbol),
-                            target_file: target_file.to_string(),
-                            receiver_type: receiver.to_string(),
-                        },
-                    ));
+                    .map(|(f, s)| (f.to_string(), s.to_string()))
+            };
+            if let Some((target_file, target_symbol)) = picked {
+                if matches!(
+                    self.rust_type_and_member_visible_at(
+                        family,
+                        &ext.file_path,
+                        site,
+                        &target_file,
+                        receiver,
+                        &target_symbol,
+                    ),
+                    super::rust_site_scope::RustVisResult::Hidden { .. }
+                ) {
+                    return None;
                 }
+                let qualified = self.qualified_for(&target_file, &target_symbol);
+                return Some(self.reference_edge(
+                    ext,
+                    &target_file,
+                    &target_symbol,
+                    reference,
+                    Resolution::ReceiverType {
+                        target_symbol: qualified,
+                        target_file: target_file.clone(),
+                        receiver_type: receiver.to_string(),
+                    },
+                ));
             }
+            return None;
         }
 
         // Swift: `Meter.privDouble` passed by name is a member of the type the
@@ -1101,7 +1097,11 @@ impl Resolver {
         let identity = self.qualified_for(file, symbol);
         let tail = identity.rsplit("::").next().unwrap_or(&identity);
         let bare = tail.rsplit('.').next().unwrap_or(tail);
-        let Some(hits) = self.symbol_index.get(bare) else {
+        let Some(hits) = self
+            .symbol_index
+            .get(symbol)
+            .or_else(|| self.symbol_index.get(bare))
+        else {
             return false;
         };
         let mut seen = false;

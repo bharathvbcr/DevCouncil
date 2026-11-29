@@ -601,6 +601,13 @@ fn run_build(
         // payload is the machine's load at that build, not the file. Falling
         // through re-extracts it; `affected_closure` marks it affected.
         && store.latest_budget_refusals()?.is_none_or(|refused| refused.total == 0)
+        // Likewise, a generation resolved with a rung switched off cannot stand
+        // in for a real build on an unchanged tree, nor can a real generation
+        // satisfy a build invoked with `DEVMAP_DISABLE_RUNG`.
+        && Resolver::new().degraded_reason().is_none()
+        && store
+            .latest_analysis_status()?
+            .is_none_or(|status| !previous_resolution_disabled_rung(&status))
     {
         // The refusals as well as the hashes, which is the proof `status`
         // and the drain already ask for. Hashes cover only the files that
@@ -929,6 +936,9 @@ fn run_build(
         format_args!("resolving {}", progress::count(extractions.len(), "file")),
     );
     let limits: ResolutionLimits = (*resolve_limits).into();
+    let disabled_rung = resolver
+        .degraded_reason()
+        .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
     let mut loaded = load_resolution_reuse(
         path,
         &store,
@@ -936,6 +946,7 @@ fn run_build(
         affected.as_ref(),
         *full,
         *lsp,
+        disabled_rung,
         &limits,
     )?;
     for line in &loaded.diagnostics {
@@ -1111,7 +1122,19 @@ fn run_build(
     // Timed as its own sub-phase. It writes one JSON blob per resolved file,
     // 168 MB for this repository's 1,297 files, and as an untimed span it
     // showed up only as 0.9-1.0 s that "persisting" took beyond its parts.
-    if let Err(error) = progress.timed("persist:reuse_cache", || {
+    if disabled_rung {
+        // Never write or bind degraded blobs from a `DEVMAP_DISABLE_RUNG` run
+        // into the reuse cache; unbind any prior binding so the next build
+        // resolves every file cleanly.
+        let binding = reuse_binding_path(&reuse_dir(path));
+        if let Err(error) = std::fs::remove_file(&binding) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                progress.display.diagnostic(format_args!(
+                    "resolution reuse: could not unbind reuse cache during degraded build: {error}"
+                ));
+            }
+        }
+    } else if let Err(error) = progress.timed("persist:reuse_cache", || {
         persist_resolution_reuse(
             path,
             &store,
@@ -1658,6 +1681,16 @@ fn previous_resolution_was_capped(status: &devmap_analyze::AnalysisStatus) -> bo
     }
 }
 
+fn previous_resolution_disabled_rung(status: &devmap_analyze::AnalysisStatus) -> bool {
+    match status {
+        devmap_analyze::AnalysisStatus::Partial { reason } => {
+            reason.contains("DEVMAP_DISABLE_RUNG")
+        }
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn load_resolution_reuse(
     repo: &std::path::Path,
     store: &Store,
@@ -1665,6 +1698,7 @@ fn load_resolution_reuse(
     affected: Option<&std::collections::BTreeSet<String>>,
     full: bool,
     lsp: bool,
+    disabled_rung: bool,
     limits: &ResolutionLimits,
 ) -> anyhow::Result<LoadedReuse> {
     let mut loaded = LoadedReuse {
@@ -1678,12 +1712,18 @@ fn load_resolution_reuse(
     let Some(affected) = affected.filter(|set| !set.is_empty() && !full && !lsp) else {
         return Ok(loaded);
     };
-    if store
-        .latest_analysis_status()?
-        .is_some_and(|status| previous_resolution_was_capped(&status))
-    {
+    if disabled_rung {
         loaded.diagnostics.push(
-            "resolution reuse: previous generation was capped by a budget, so every file is resolved"
+            "resolution reuse: build runs with DEVMAP_DISABLE_RUNG, so every file is resolved"
+                .to_string(),
+        );
+        return Ok(loaded);
+    }
+    if store.latest_analysis_status()?.is_some_and(|status| {
+        previous_resolution_was_capped(&status) || previous_resolution_disabled_rung(&status)
+    }) {
+        loaded.diagnostics.push(
+            "resolution reuse: previous generation was capped or degraded, so every file is resolved"
                 .to_string(),
         );
         return Ok(loaded);

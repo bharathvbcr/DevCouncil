@@ -34,23 +34,18 @@ impl Resolver {
             .type_methods
             .get(&(family, enclosing.clone(), method.to_string()))
         {
-            let local: Vec<_> = hits.iter().filter(|(path, _)| path == file).collect();
-            if local.len() == 1 {
-                return Some(self.implicit_receiver_unique(
-                    family,
-                    &enclosing,
-                    method,
-                    local[0].0.clone(),
-                    local[0].1.clone(),
-                    enclosing.clone(),
-                ));
-            }
-            if local.len() > 1 {
-                return None;
-            }
-            // Rust: the `impl` that declares the method may sit in another file
-            // of the crate. The type is the caller's own, read as its file reads it.
-            if family == LangFamily::Rust {
+            // Rust: for concrete types under R-use-scope / R-inherent, rank all
+            // impls across files via `rust_pick_method` so a local trait impl
+            // never outranks a cross-file inherent impl. Inside a trait's own
+            // default body (`Template::hook`), `local.len() == 1` stays exact.
+            if family == LangFamily::Rust
+                && self.rung_enabled(super::RUST_TYPE_PATH_RUNG)
+                && self.symbol_kind_in(file, &enclosing) != Some(SymbolKind::Trait)
+                && self
+                    .rust_site_scope
+                    .get(file)
+                    .is_some_and(|scope| scope.is_known())
+            {
                 if let Some((target_file, target_symbol)) =
                     self.rust_self_method_elsewhere(file, site_pos, &enclosing, method, hits)
                 {
@@ -62,6 +57,35 @@ impl Resolver {
                         target_symbol,
                         enclosing.clone(),
                     ));
+                }
+            } else {
+                let local: Vec<_> = hits.iter().filter(|(path, _)| path == file).collect();
+                if local.len() == 1 {
+                    return Some(self.implicit_receiver_unique(
+                        family,
+                        &enclosing,
+                        method,
+                        local[0].0.clone(),
+                        local[0].1.clone(),
+                        enclosing.clone(),
+                    ));
+                }
+                if local.len() > 1 {
+                    return None;
+                }
+                if family == LangFamily::Rust {
+                    if let Some((target_file, target_symbol)) =
+                        self.rust_self_method_elsewhere(file, site_pos, &enclosing, method, hits)
+                    {
+                        return Some(self.implicit_receiver_unique(
+                            family,
+                            &enclosing,
+                            method,
+                            target_file,
+                            target_symbol,
+                            enclosing.clone(),
+                        ));
+                    }
                 }
             }
         }
@@ -101,6 +125,18 @@ impl Resolver {
             }
         }
         let (target_file, target_symbol, receiver_type) = flat?;
+        if family == LangFamily::Rust
+            && self.rung_enabled(super::RUST_TYPE_PATH_RUNG)
+            && !self.rust_self_supertype_trait_in_scope(
+                file,
+                site_pos,
+                &enclosing,
+                &target_file,
+                &receiver_type,
+            )
+        {
+            return None;
+        }
         Some(self.implicit_receiver_unique(
             family,
             &enclosing,

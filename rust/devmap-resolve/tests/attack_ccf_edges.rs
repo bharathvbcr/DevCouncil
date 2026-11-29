@@ -182,6 +182,35 @@ mod sub {
 }
 
 #[test]
+fn rust_tuple_struct_self_path_inside_inline_module_shadows_root() {
+    let result = resolve(&[(
+        "src/lib.rs",
+        "pub mod a {\n    pub struct Wrapper(pub i32);\n}\n\
+         pub mod sub {\n\
+             pub mod a {\n\
+                 pub struct Wrapper(pub i32);\n\
+             }\n\
+             pub fn make(x: i32) -> self::a::Wrapper {\n\
+                 self::a::Wrapper(x)\n\
+             }\n\
+         }\n",
+    )]);
+    let edges = edges_from(&result, "make");
+    assert!(
+        !edges.iter().any(|e| e.target_symbol == "src/lib.rs::Wrapper"),
+        "self::a::Wrapper inside `mod sub` must resolve to sub::a::Wrapper, not root a::Wrapper: {:?}",
+        describe(&edges)
+    );
+    assert!(
+        edges.iter().any(|e| e.edge_kind == EdgeKind::References
+            && e.details.as_deref() == Some("Constructor")
+            && e.target_symbol.starts_with("src/lib.rs::Wrapper@")),
+        "expected Constructor ref to sub::a::Wrapper, got {:?}",
+        describe(&edges)
+    );
+}
+
+#[test]
 fn rust_tuple_struct_self_construction_is_referenced() {
     let src = "pub struct Store;\n\
 pub struct Wrapper(Store);\n\

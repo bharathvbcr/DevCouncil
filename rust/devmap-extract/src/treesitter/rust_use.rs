@@ -211,7 +211,16 @@ pub(super) fn collect_rust_use_leaves(
 /// file-level qualified name, so every `super` that stays inside the file lands
 /// in the one namespace the file has.
 pub(super) fn rust_absorb_inline_super(node: Node, receiver: Option<String>) -> Option<String> {
-    let receiver = receiver?;
+    rust_absorb_inline_super_with_spent(node, receiver).0
+}
+
+fn rust_absorb_inline_super_with_spent(
+    node: Node,
+    receiver: Option<String>,
+) -> (Option<String>, usize) {
+    let Some(receiver) = receiver else {
+        return (None, 0);
+    };
     let depth = rust_inline_module_depth(node);
     if depth == 0
         || !receiver.split("::").all(|segment| {
@@ -221,11 +230,11 @@ pub(super) fn rust_absorb_inline_super(node: Node, receiver: Option<String>) -> 
                     .all(|c| c.is_ascii_alphanumeric() || c == '_')
         })
     {
-        return Some(receiver);
+        return (Some(receiver), 0);
     }
     let mut segments: Vec<&str> = receiver.split("::").collect();
     if segments.first() != Some(&"super") {
-        return Some(receiver);
+        return (Some(receiver), 0);
     }
     let mut spent = 0usize;
     while spent < depth && segments.first() == Some(&"super") {
@@ -233,18 +242,18 @@ pub(super) fn rust_absorb_inline_super(node: Node, receiver: Option<String>) -> 
         spent += 1;
     }
     if spent == 0 {
-        return Some(receiver);
+        return (Some(receiver), 0);
     }
     if segments.is_empty() {
         // `self::`, not `self`. The bare word is the value (`self.helper()`).
         // This path names the file's own module after the inline `super`s are
         // spent, and a method in that module must not receive it as `self`.
-        return Some("self::".to_string());
+        return (Some("self::".to_string()), spent);
     }
     if segments.first() == Some(&"super") {
-        return Some(segments.join("::"));
+        return (Some(segments.join("::")), spent);
     }
-    Some(format!("self::{}", segments.join("::")))
+    (Some(format!("self::{}", segments.join("::"))), spent)
 }
 
 /// The inline `mod name { … }` blocks and the `impl Deref for T { type Target
@@ -271,6 +280,7 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
     let mut cfg_spans: Vec<(usize, usize)> = Vec::new();
     let mut cfg_attr_spans: Vec<(usize, usize)> = Vec::new();
     let mut method_impls: Vec<RustMethodImpl> = Vec::new();
+    let mut absorbed_super_sites: Vec<(usize, usize)> = Vec::new();
     let mut derefs = BTreeSet::new();
     let mut blankets = BTreeSet::new();
     let mut complete = true;
@@ -308,12 +318,34 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
                     });
                 }
             }
+            "call_expression" => {
+                if let Some(func) = node.child_by_field_name("function") {
+                    if let Some((_, receiver_expr)) =
+                        super::cfamily::split_call_target(func, source)
+                    {
+                        let (_, spent) = rust_absorb_inline_super_with_spent(node, receiver_expr);
+                        if spent > 0 {
+                            absorbed_super_sites.push((node.start_byte(), spent));
+                            if func.start_byte() != node.start_byte() {
+                                absorbed_super_sites.push((func.start_byte(), spent));
+                            }
+                        }
+                    }
+                }
+            }
             // An invocation that stands where an item would: its parent is an
             // item list, or the `;`-terminated statement the grammar wraps it
             // in at that position. One that stands as a statement of a block
             // can declare items and `use`s for that block as well. One inside
             // an expression cannot.
             "macro_invocation" => {
+                for (_, receiver_expr) in super::calls::rust_macro_calls(node, source, "") {
+                    let (_, spent) = rust_absorb_inline_super_with_spent(node, receiver_expr);
+                    if spent > 0 {
+                        absorbed_super_sites.push((node.start_byte(), spent));
+                        break;
+                    }
+                }
                 let as_item = rust_macro_stands_as_item(node);
                 if as_item || rust_macro_stands_as_statement(node) {
                     if let Some(path) = node.child_by_field_name("macro") {
@@ -492,7 +524,14 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
         }
         if matches!(
             node.kind(),
-            "function_item" | "impl_item" | "mod_item" | "use_declaration"
+            "function_item"
+                | "impl_item"
+                | "mod_item"
+                | "use_declaration"
+                | "struct_item"
+                | "enum_item"
+                | "trait_item"
+                | "type_item"
         ) {
             if let Some(kind) = rust_item_cfg_kind(node, source) {
                 match kind {
@@ -525,6 +564,8 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
     macro_calls.dedup();
     method_impls.sort();
     method_impls.dedup();
+    absorbed_super_sites.sort_unstable();
+    absorbed_super_sites.dedup();
     RustItemFacts {
         inline_modules: modules.into_iter().collect(),
         scope_facts: complete.then(|| RustScopeFacts {
@@ -545,6 +586,7 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
                 macro_use_mods: macro_use_mods.into_iter().collect(),
             }),
             method_impls,
+            absorbed_super_sites,
         }),
         deref_targets: derefs.into_iter().collect(),
         blanket_impl_params: blankets.into_iter().collect(),
@@ -600,6 +642,10 @@ fn rust_collect_block_methods(block: Node, source: &str, out: &mut Vec<RustMetho
     let module = rust_inline_module_chain(block, source)
         .map(|chain| chain.join("::"))
         .unwrap_or_default();
+    let specialized = matches!(kind, RustImplKind::Inherent)
+        && block
+            .child_by_field_name("type")
+            .is_some_and(|ty| ty.kind() == "generic_type");
     let mut cursor = body.walk();
     for child in body.named_children(&mut cursor) {
         if !matches!(child.kind(), "function_item" | "function_signature_item") {
@@ -613,6 +659,7 @@ fn rust_collect_block_methods(block: Node, source: &str, out: &mut Vec<RustMetho
             method_name,
             kind: kind.clone(),
             module: module.clone(),
+            specialized,
             span: TextRange {
                 start_byte: child.start_byte(),
                 end_byte: child.end_byte(),

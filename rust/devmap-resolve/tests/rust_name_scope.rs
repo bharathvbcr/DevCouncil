@@ -873,20 +873,22 @@ fn two_inherent_candidates_abstain() {
     );
 }
 
-/// Two inherent blocks of one type in ONE file give the method one graph
-/// identity: the edge to it is the same whichever block was meant.
+/// Two cfg-gated inherent blocks of one type in ONE file give the method one
+/// graph identity; non-cfg generic inherent blocks stay distinct.
 #[test]
 fn two_inherent_blocks_in_one_file_are_one_target() {
     let result = resolve(&[(
         "src/lib.rs",
         "\
-pub struct W<T>(T);
-impl W<u8> {
+pub struct W;
+#[cfg(unix)]
+impl W {
     pub fn f() -> u8 {
         1
     }
 }
-impl W<u16> {
+#[cfg(not(unix))]
+impl W {
     pub fn f() -> u8 {
         2
     }

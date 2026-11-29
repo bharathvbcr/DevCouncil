@@ -1580,6 +1580,16 @@ impl Resolver {
                     // not evidence about what `recv` means at this call site.
                     if resolution.is_none() {
                         if let Some(recv) = &call.receiver_expr {
+                            let bare_rust_type_path = family == LangFamily::Rust
+                                && !implicit_candidate
+                                && self.rung_enabled(super::RUST_TYPE_PATH_RUNG)
+                                && !self.rust_interim_files.contains_key(&ext.file_path)
+                                && Self::is_plain_ident(recv)
+                                && recv.starts_with(|ch: char| ch.is_ascii_uppercase())
+                                && !self.rust_site_scope.get(&ext.file_path).is_some_and(|s| {
+                                    s.has_only_cfg_module_globs(s.scope_at(call.span.start_byte))
+                                });
+                            if !bare_rust_type_path {
                             // `Renderer.shared.isScalable()` writes the type at
                             // the call site and then a member; the receiver
                             // text is `Renderer.shared`, which is not itself a
@@ -1684,6 +1694,7 @@ impl Resolver {
                                         break;
                                     }
                                 }
+                            }
                             }
                         }
                     }

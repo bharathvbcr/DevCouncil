@@ -36,7 +36,10 @@ pub(super) fn split_rust_cfg_copies(extraction: &mut Extraction) -> bool {
         if index.is_multiple_of(DEADLINE_CHECK_STRIDE as usize) && walk_deadline_passed() {
             return false;
         }
-        if matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method) {
+        if matches!(
+            symbol.kind,
+            SymbolKind::Function | SymbolKind::Method | SymbolKind::Struct | SymbolKind::Enum
+        ) {
             groups
                 .entry(symbol.qualified_name.clone())
                 .or_default()

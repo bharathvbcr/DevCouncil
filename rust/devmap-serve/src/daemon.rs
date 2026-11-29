@@ -1658,7 +1658,17 @@ impl Daemon {
         // pay for a new generation or a full resolve. An empty store has no
         // generation to restamp — empty hashes matching empty hashes is not
         // that case.
-        if payload_is_current && self.store.latest_generation_id()?.is_some() {
+        if payload_is_current
+            && self.store.latest_generation_id()?.is_some()
+            && Resolver::new().degraded_reason().is_none()
+            && self.store.latest_analysis_status()?.is_none_or(|status| {
+                !matches!(
+                    status,
+                    devmap_analyze::model::AnalysisStatus::Partial { reason }
+                        if reason.contains("DEVMAP_DISABLE_RUNG")
+                )
+            })
+        {
             let batch_hashes: std::collections::BTreeMap<String, u64> = extractions
                 .iter()
                 .map(|extraction| (extraction.file_path.clone(), extraction.content_hash))

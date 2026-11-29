@@ -177,6 +177,22 @@ impl Resolver {
                 .iter()
                 .map(|symbol| symbol.qualified_name.as_str())
                 .collect();
+            let rust_scope =
+                (ext.language == "rust").then(|| super::rust_site_scope::RustFileScope::build(ext));
+            let sym_chains: BTreeMap<&str, Vec<String>> = rust_scope
+                .as_ref()
+                .map(|scope| {
+                    ext.symbols
+                        .iter()
+                        .map(|sym| {
+                            (
+                                sym.qualified_name.as_str(),
+                                scope.inline_chain_at(sym.span.start_byte),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             for sym in &ext.symbols {
                 if family == LangFamily::Rust {
                     if let Some(signature) = &sym.signature {
@@ -195,12 +211,18 @@ impl Resolver {
                 }
                 // A later `#[cfg]` copy is `base@<start>`. Callers of the bare
                 // name still mean the one function, so the lookup identity is
-                // the base when that base is also declared here. Signatures,
-                // parents, and the type-method list keep the real name.
-                let identity: Arc<str> = Arc::from(devmap_extract::model::cfg_canonical(
-                    sym.qualified_name.as_str(),
-                    &file_names,
-                ));
+                // the base when that base is also declared in the same module
+                // chain. Distinct inline modules keep their own identity.
+                let canonical =
+                    devmap_extract::model::cfg_canonical(sym.qualified_name.as_str(), &file_names);
+                let identity: Arc<str> = if canonical != sym.qualified_name
+                    && !sym_chains.is_empty()
+                    && sym_chains.get(canonical) != sym_chains.get(sym.qualified_name.as_str())
+                {
+                    Arc::from(sym.qualified_name.as_str())
+                } else {
+                    Arc::from(canonical)
+                };
                 // A Python redefinition, a Rust impl of two traits, or a local
                 // function of the same name in two different functions are not
                 // siblings of one id.
@@ -363,8 +385,7 @@ impl Resolver {
                     }
                 }
             }
-            if ext.language == "rust" {
-                let scope = super::rust_site_scope::RustFileScope::build(ext);
+            if let Some(scope) = rust_scope {
                 if !scope.is_known() {
                     self.rust_interim_files
                         .insert(ext.file_path.clone(), "rust_scope_facts_missing");
@@ -406,6 +427,7 @@ impl Resolver {
                                     symbol,
                                     kind: impl_entry.kind.clone(),
                                     module: impl_entry.module.clone(),
+                                    specialized: impl_entry.specialized,
                                 });
                         }
                     }
