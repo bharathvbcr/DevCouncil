@@ -163,7 +163,7 @@ flowchart TD
    worktree delta overlays (`StackedStore`, `stack_lease.json` + `delta.sqlite`
    over immutable `0444` bases) with roaring bitmaps and tombstones (`overlay.rs`),
    bounded unresolved-namesake site lists (`sites_omitted`), and file-hit prefix reads.
-5. `devmap-serve` watches and updates state; `devmap-cli` exposes CLI/MCP (21 tools),
+5. `devmap-serve` watches and updates state; `devmap-cli` exposes CLI/MCP (24 tools),
    remote store/CSR cache relay (`devmap cache`), Codex plugin preflight &
    FIFO-safe host config checks, and integration surfaces.
 

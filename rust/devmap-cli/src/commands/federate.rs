@@ -26,6 +26,7 @@ pub(crate) enum FederateAction {
         #[arg(long, value_parser = root_parser())]
         workspace: Option<PathBuf>,
         /// Allow repository roots outside the workspace manifest's parent directory.
+        /// Not needed for this repository's own registry while Git does not track it.
         #[arg(long, default_value_t = false)]
         allow_external_roots: bool,
     },
@@ -43,14 +44,19 @@ pub(crate) enum FederateAction {
         #[arg(long, default_value_t = DEFAULT_FEDERATE_LIMIT)]
         limit: usize,
         /// Allow repository roots outside the workspace manifest's parent directory.
+        /// Not needed for this repository's own registry while Git does not track it.
         #[arg(long, default_value_t = false)]
         allow_external_roots: bool,
     },
 }
 
-fn resolve_workspace_path(cli: &Cli, explicit: Option<&PathBuf>) -> PathBuf {
+/// The manifest to read, and — when it is this repository's own registry
+/// rather than a path the caller named — the repository that owns it. Only
+/// the owned registry can be trusted to name repositories outside its
+/// directory, and only while Git does not track it.
+fn resolve_workspace_path(cli: &Cli, explicit: Option<&PathBuf>) -> (PathBuf, Option<PathBuf>) {
     if let Some(p) = explicit {
-        return p.clone();
+        return (p.clone(), None);
     }
     let root = match &cli.db {
         Some(db) => devmap_extract::paths::repo_root_from_store(db)
@@ -58,7 +64,7 @@ fn resolve_workspace_path(cli: &Cli, explicit: Option<&PathBuf>) -> PathBuf {
         None => cli.root_hint().to_path_buf(),
     };
     let root = root.canonicalize().unwrap_or(root);
-    workspace_path(&root)
+    (workspace_path(&root), Some(root))
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -67,9 +73,10 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             workspace,
             allow_external_roots,
         } => {
-            let ws_path = resolve_workspace_path(cli, workspace.as_ref());
+            let (ws_path, registry_owner) = resolve_workspace_path(cli, workspace.as_ref());
             let opts = FederateOptions {
                 allow_external_roots: *allow_external_roots,
+                registry_owner,
             };
             let report = federate_status_with_opts(&ws_path, opts)?;
             if cli.json {
@@ -82,6 +89,15 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                     report.repos_total,
                     report.repos_degraded.len(),
                     report.walk_incomplete
+                );
+                outln!(
+                    "roots {}: {}",
+                    if report.root_confinement.confined {
+                        "confined"
+                    } else {
+                        "not confined"
+                    },
+                    report.root_confinement.reason
                 );
                 for repo in &report.repos {
                     if repo.healthy {
@@ -110,9 +126,10 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             limit,
             allow_external_roots,
         } => {
-            let ws_path = resolve_workspace_path(cli, workspace.as_ref());
+            let (ws_path, registry_owner) = resolve_workspace_path(cli, workspace.as_ref());
             let opts = FederateOptions {
                 allow_external_roots: *allow_external_roots,
+                registry_owner,
             };
             let report =
                 federate_impact_with_opts(&ws_path, symbol, source_repo.as_deref(), *limit, opts)?;

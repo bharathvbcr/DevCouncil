@@ -1,0 +1,285 @@
+//! The workspace tools over MCP: `devmap_workspace_search`,
+//! `devmap_workspace_links` and `devmap_federate_impact`.
+//!
+//! They are the one deliberate exception to "a call never reads outside its
+//! repository", so what bounds them is pinned here: the registry comes from the
+//! call's own repository and nowhere else; a registry Git tracks confines its
+//! roots; no argument can widen either; a repository with no registry is told
+//! so; and every row names the repository root it came from.
+
+mod workspace_fixture;
+
+use std::sync::Arc;
+
+use devmap_serve::mcp::{handle_line, StoreSlot};
+use serde_json::{json, Value};
+use workspace_fixture::Fixture;
+
+async fn call(tool: &str, arguments: Value) -> Value {
+    // Any slot: `repo_path` selects the repository, and the store at its
+    // standard path, for every call here.
+    let slot = Arc::new(StoreSlot::new(
+        std::env::temp_dir().join("devmap-ws-tools-unused.sqlite"),
+    ));
+    let frame = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": tool, "arguments": arguments},
+    });
+    handle_line(&slot, &frame.to_string())
+        .await
+        .expect("a request must produce a response frame")["result"]
+        .clone()
+}
+
+fn ok(result: &Value) -> &Value {
+    assert_eq!(result["isError"], json!(false), "{result}");
+    &result["structuredContent"]
+}
+
+fn fixture(label: &str) -> Fixture {
+    Fixture::new(label).expect("git is required to decide whether the registry is trusted")
+}
+
+#[tokio::test]
+async fn an_untracked_registry_answers_across_its_repositories_with_every_root_named() {
+    let ws = fixture("untracked");
+    let app = ws.app.display().to_string();
+    let lib = ws.lib.display().to_string();
+
+    let search = call(
+        "devmap_workspace_search",
+        json!({"repo_path": app, "query": "shared_helper"}),
+    )
+    .await;
+    let search = ok(&search);
+    assert_eq!(search["registry_root"], json!(app), "{search}");
+    assert_eq!(search["repository"]["root"], json!(app), "{search}");
+    assert_eq!(
+        search["root_confinement"]["confined"],
+        json!(false),
+        "{search}"
+    );
+    assert_eq!(search["complete"], json!(true), "{search}");
+    assert!(
+        search["source_freshness"]["fresh"].is_null(),
+        "no tree was walked, so freshness is not claimed: {search}"
+    );
+    assert_eq!(search["repos_queried"], json!(2), "{search}");
+    let from_lib = search["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["repo"] == "lib")
+        .unwrap_or_else(|| panic!("no hit from lib: {search}"));
+    assert_eq!(from_lib["repository"]["root"], json!(lib), "{search}");
+
+    let links = call("devmap_workspace_links", json!({"repo_path": app})).await;
+    let links = ok(&links);
+    let import = links["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|link| link["from_repo"] == "app" && link["to_repo"] == "lib")
+        .unwrap_or_else(|| panic!("no app -> lib import: {links}"));
+    assert_eq!(import["from_repository"]["root"], json!(app));
+    assert_eq!(import["to_repository"]["root"], json!(lib));
+    assert_eq!(links["total"], links["shown"], "{links}");
+    assert!(links["evidence_tiers"]["import"].is_string(), "{links}");
+
+    let impact = call(
+        "devmap_federate_impact",
+        json!({"repo_path": app, "symbol": "shared_helper"}),
+    )
+    .await;
+    let impact = ok(&impact);
+    let proven = impact["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hit| hit["repo"] == "app" && hit["kind"] == "import_and_call")
+        .unwrap_or_else(|| panic!("no proven call from app: {impact}"));
+    assert_eq!(proven["repository"]["root"], json!(app), "{impact}");
+    assert_eq!(impact["complete"], json!(true), "{impact}");
+    assert!(impact["evidence_tiers"]["defining_repo_import_and_call"].is_string());
+}
+
+#[tokio::test]
+async fn a_tracked_registry_is_confined_to_its_own_repository() {
+    let ws = fixture("tracked");
+    assert!(ws.track_registry(), "could not commit the registry");
+    let app = ws.app.display().to_string();
+
+    let search = call(
+        "devmap_workspace_search",
+        json!({"repo_path": app, "query": "shared_helper"}),
+    )
+    .await;
+    let search = ok(&search);
+    assert_eq!(
+        search["root_confinement"]["confined"],
+        json!(true),
+        "{search}"
+    );
+    assert!(
+        search["root_confinement"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("tracked by git"),
+        "{search}"
+    );
+    assert_eq!(search["complete"], json!(false), "{search}");
+    let refused = search["unavailable"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["repo"] == "lib")
+        .unwrap_or_else(|| panic!("lib was not reported unavailable: {search}"));
+    assert!(
+        refused["reason"].as_str().unwrap().contains("lies outside"),
+        "{search}"
+    );
+    assert!(
+        search["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["repo"] != "lib"),
+        "a refused repository answered: {search}"
+    );
+}
+
+#[tokio::test]
+async fn a_repository_with_no_registry_is_told_so() {
+    let ws = fixture("no-registry");
+    std::fs::remove_file(ws.registry()).unwrap();
+    for (tool, args) in [
+        ("devmap_workspace_search", json!({"query": "shared_helper"})),
+        ("devmap_workspace_links", json!({})),
+        ("devmap_federate_impact", json!({"symbol": "shared_helper"})),
+    ] {
+        let mut args = args;
+        args["repo_path"] = json!(ws.app.display().to_string());
+        let result = call(tool, args).await;
+        assert_eq!(result["isError"], json!(true), "{tool}: {result}");
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("no workspace registry at"),
+            "{tool}: {result}"
+        );
+    }
+}
+
+/// No argument names another manifest or lifts the confinement: the only
+/// registry a call can reach is its own repository's.
+#[tokio::test]
+async fn no_argument_widens_what_a_workspace_call_reads() {
+    let ws = fixture("no-widening");
+    let app = ws.app.display().to_string();
+    for (tool, extra) in [
+        (
+            "devmap_workspace_links",
+            json!({"workspace": "/elsewhere/workspace.json"}),
+        ),
+        (
+            "devmap_workspace_links",
+            json!({"allow_external_roots": true}),
+        ),
+        (
+            "devmap_federate_impact",
+            json!({"symbol": "x", "workspace": "/elsewhere/workspace.json"}),
+        ),
+    ] {
+        let mut args = extra;
+        args["repo_path"] = json!(app);
+        let result = call(tool, args).await;
+        assert_eq!(result["isError"], json!(true), "{tool}: {result}");
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("unknown argument"),
+            "{tool}: {result}"
+        );
+    }
+}
+
+/// The other tools keep answering from the one repository a call names.
+#[tokio::test]
+async fn the_single_repository_tools_still_read_only_their_own_store() {
+    let ws = fixture("scope");
+    let result = call(
+        "devmap_search",
+        json!({"repo_path": ws.app.display().to_string(), "query": "unrelated"}),
+    )
+    .await;
+    let found = ok(&result);
+    assert_eq!(
+        found["total"],
+        json!(0),
+        "devmap_search over app found lib's `unrelated`: {found}"
+    );
+}
+
+async fn call_on(slot: &Arc<StoreSlot>, tool: &str, arguments: Value) -> Value {
+    let frame = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": tool, "arguments": arguments},
+    });
+    handle_line(slot, &frame.to_string())
+        .await
+        .expect("a request must produce a response frame")["result"]
+        .clone()
+}
+
+/// A server pinned with `--root` was registered under the promise that it
+/// answers for that repository. It reads the registry's other repositories
+/// only when started with `--workspace-tools`, and says so when it refuses.
+#[tokio::test]
+async fn a_pinned_server_reads_other_repositories_only_when_opted_in() {
+    let ws = fixture("pinned");
+    let app = ws.app.display().to_string();
+    let calls = [
+        (
+            "devmap_workspace_search",
+            json!({"repo_path": app, "query": "shared_helper"}),
+        ),
+        ("devmap_workspace_links", json!({"repo_path": app})),
+        (
+            "devmap_federate_impact",
+            json!({"repo_path": app, "symbol": "shared_helper"}),
+        ),
+    ];
+
+    let pinned = Arc::new(StoreSlot::resolving(
+        None,
+        ws.app.clone(),
+        Some(ws.app.clone()),
+    ));
+    for (tool, args) in &calls {
+        let result = call_on(&pinned, tool, args.clone()).await;
+        assert_eq!(result["isError"], json!(true), "{tool}: {result}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("refused_by_pin") && text.contains("--workspace-tools"),
+            "{tool}: the refusal must name the pin and the flag: {text}"
+        );
+    }
+    // The pin still answers for its own repository.
+    let own = call_on(
+        &pinned,
+        "devmap_search",
+        json!({"repo_path": app, "query": "run"}),
+    )
+    .await;
+    assert_eq!(own["isError"], json!(false), "{own}");
+
+    let opted = Arc::new(
+        StoreSlot::resolving(None, ws.app.clone(), Some(ws.app.clone())).with_workspace_tools(true),
+    );
+    for (tool, args) in &calls {
+        let result = call_on(&opted, tool, args.clone()).await;
+        assert_eq!(result["isError"], json!(false), "{tool}: {result}");
+    }
+}

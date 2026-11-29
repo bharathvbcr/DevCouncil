@@ -35,10 +35,25 @@ pub(crate) struct Args {
     /// what has not happened.
     #[arg(long)]
     pub(crate) print_config: bool,
+
+    /// Let a server pinned with `--root` answer the three workspace tools
+    /// (`devmap_workspace_search`, `devmap_workspace_links`,
+    /// `devmap_federate_impact`), which read every repository the pinned
+    /// repository's own untracked registry lists.
+    ///
+    /// Off by default: a pinned registration otherwise answers for its one
+    /// repository and nothing else. An unpinned server answers the workspace
+    /// tools without this flag.
+    #[arg(long)]
+    pub(crate) workspace_tools: bool,
 }
 
 pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
-    let Args { http, print_config } = args;
+    let Args {
+        http,
+        print_config,
+        workspace_tools,
+    } = args;
     // Nothing but JSON-RPC frames may reach stdout on this transport.
     // `main` installs the tracing subscriber before this match, and
     // `FmtSubscriber::builder()` writes to stdout by default — see the
@@ -80,11 +95,10 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let cwd = std::env::current_dir()
         .ok()
         .unwrap_or_else(|| PathBuf::from("."));
-    let slot = std::sync::Arc::new(devmap_serve::StoreSlot::resolving(
-        cli.db.clone(),
-        cwd,
-        cli.root.clone(),
-    ));
+    let slot = std::sync::Arc::new(
+        devmap_serve::StoreSlot::resolving(cli.db.clone(), cwd, cli.root.clone())
+            .with_workspace_tools(*workspace_tools),
+    );
     match http {
         Some(address) => {
             // A bare port means loopback. Spelling the default out here

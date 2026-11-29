@@ -827,18 +827,45 @@ devmap serve .    # index over IPC, watching the tree for changes
 devmap mcp        # speak MCP on stdin/stdout, for an agent host
 ```
 
-`devmap mcp` publishes twenty-one read-only tools: `devmap_status`, `devmap_search`,
+`devmap mcp` publishes twenty-four read-only tools: `devmap_status`, `devmap_search`,
 `devmap_ask`, `devmap_ask_evidence`, `devmap_dependencies`, `devmap_impact`,
 `devmap_trace`, `devmap_neighbors`, `devmap_dead_symbols`, `devmap_skeleton`,
 `devmap_clones`, `devmap_preview`, `devmap_explore`, `devmap_literals`,
 `devmap_doc_drift`, `devmap_affected_tests`, `devmap_blast`, `devmap_suspects`, `devmap_routes`, `devmap_api_impact` and
-`devmap_cypher`. Every one declares an `outputSchema`, and the
+`devmap_cypher`, plus the three workspace tools below. Every one declares an `outputSchema`, and the
 server validates its own answers against the schema it published before emitting them.
 `devmap_dependencies`, `devmap_impact`, `devmap_trace` and `devmap_neighbors` take
 `min_rung` (`deterministic`, `high`, `speculative`) to keep weaker rungs — an
 `AmbiguousGlobal` fan-out — out of the walk; an unknown rung is refused.
 `devmap_dead_symbols` carries `dead_clusters`, the component pass that finds
 subsystems whose functions only call each other.
+
+`devmap_workspace_search`, `devmap_workspace_links` and `devmap_federate_impact`
+answer across the repositories the calling repository's own registry declares
+(`devmap workspace add` writes it). They are the only tools that read outside the
+calling repository, and they take no manifest path and no `allow_external_roots`:
+the registry is the call's own, every store is opened read-only by the guarded
+loader `devmap federate` uses, and a registry Git tracks has its roots confined to
+the repository's directory. One runs at a time per server, each stops starting
+repositories 20 s in, and whatever was not examined is listed in `unavailable`
+with the reason (`complete` is false). `queued_ms` says how much of that budget
+went to waiting for another workspace call. Every row carries the repository root
+it came from, and `evidence_tiers` names what each hit kind proves.
+
+A server pinned with `--root` answers these three only when started with
+`devmap mcp --root <repo> --workspace-tools`; otherwise it refuses them with
+`refused_by_pin`, because a pinned registration answers for its one repository.
+
+A Python import is credited to another repository through a package directory
+(`pkg/__init__.py`, or `src/pkg/__init__.py`), never through a top-level module
+file such as `lib.py`: names like `utils`, `config` and `conftest` exist in most
+repositories, so a file name would claim imports for whichever registered
+repository happens to have one. `from lib import f` against a top-level `lib.py`
+is therefore reported as a namesake, or at the 0.6 `defining_repo_*` tier when
+the file also imports one of that repository's packages, and the evidence says
+why. A package the importing repository declares itself is its own, so two
+repositories that each have a `scripts/` package never claim each other's
+imports.
 
 ### Reading a dead answer
 

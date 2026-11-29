@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use devmap_extract::collect_project_manifests;
 use devmap_extract::gomod::{parse_cargo_manifest, CargoManifest};
 use devmap_extract::model::DiscoverySkipReason;
-use devmap_extract::RustCrateManifest;
+use devmap_extract::{owning_rust_crate, RustCrateManifest, RustDependencyPath};
 
 fn reason_text(reason: &DiscoverySkipReason) -> String {
     match reason {
@@ -264,5 +264,71 @@ fn declared_paths_that_do_not_exist_are_recorded_and_the_rest_is_kept() {
         engine_crate.bin_paths,
         vec!["engine/cli/a.rs".to_string(), "engine/cli/b.rs".to_string()]
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A `path` dependency is recorded with the manifest Cargo anchors it at: the
+/// member's own for a direct entry, the workspace root's for one inherited
+/// through `workspace = true`. Anchored at the member, `../gus` from
+/// `[workspace.dependencies]` would name `app/../gus` — a sibling of the
+/// member — instead of the checkout beside the workspace.
+#[test]
+fn a_path_dependency_is_anchored_where_cargo_anchors_it() {
+    let root = scratch("path-deps");
+    write(
+        &root,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"app\"]\n\n[workspace.dependencies]\n\
+         gus = { package = \"gusset\", path = \"../gus/crates/gusset\" }\nserde = \"1\"\n",
+    );
+    write(
+        &root,
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\n\n[dependencies]\ngus = { workspace = true }\n\
+         serde = { workspace = true }\nlocal = { path = \"../vendor/local\" }\n",
+    );
+    write(&root, "app/src/main.rs", "fn main() {}\n");
+    let manifests = collect_project_manifests(&root).unwrap();
+    let app = manifests
+        .rust_crates
+        .iter()
+        .find(|krate| krate.dir == "app")
+        .expect("app crate read");
+    let by_name = |name: &str| {
+        app.dependencies
+            .iter()
+            .find(|dependency| dependency.name == name)
+            .unwrap_or_else(|| panic!("{name} missing: {:?}", app.dependencies))
+    };
+    assert_eq!(
+        by_name("gus").path,
+        Some(RustDependencyPath {
+            base: String::new(),
+            path: "../gus/crates/gusset".to_string(),
+            inherited: true,
+        })
+    );
+    assert_eq!(by_name("gus").package_name(), Some("gusset"));
+    assert_eq!(
+        by_name("local").path,
+        Some(RustDependencyPath {
+            base: "app".to_string(),
+            path: "../vendor/local".to_string(),
+            inherited: false,
+        })
+    );
+    assert_eq!(
+        by_name("serde").path,
+        None,
+        "a registry dependency has no path"
+    );
+
+    // Membership is the nearest manifest above the file.
+    assert_eq!(
+        owning_rust_crate(&manifests.rust_crates, "app/src/main.rs")
+            .map(|krate| krate.dir.as_str()),
+        Some("app")
+    );
+    assert!(owning_rust_crate(&manifests.rust_crates, "application/src/x.rs").is_none());
     let _ = std::fs::remove_dir_all(&root);
 }

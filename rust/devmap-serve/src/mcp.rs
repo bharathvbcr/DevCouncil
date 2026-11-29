@@ -123,9 +123,40 @@ pub struct StoreSlot {
     /// built — which `devmap mcp` does before it reads a frame. See
     /// [`Self::binary_replaced`].
     started_as: crate::binary_identity::ExecutableIdentity,
+    /// Whether a `--root`-pinned server answers the workspace tools. Off by
+    /// default: every pinned registration was made under the promise that it
+    /// answers for that one repository, and the workspace tools read every
+    /// repository its registry lists. `devmap mcp --workspace-tools` opts in.
+    /// An unpinned server is not affected.
+    workspace_tools_on_pin: bool,
 }
 
 impl StoreSlot {
+    /// Let a `--root`-pinned server answer the workspace tools
+    /// (`devmap mcp --workspace-tools`). No effect on an unpinned server, which
+    /// answers them already.
+    pub fn with_workspace_tools(mut self, enabled: bool) -> Self {
+        self.workspace_tools_on_pin = enabled;
+        self
+    }
+
+    /// Why this server refuses the workspace tools, when it does: it is pinned
+    /// with `--root` and was not started with `--workspace-tools`.
+    pub(crate) fn workspace_tools_refusal(&self) -> Option<String> {
+        let pin = self.explicit_root()?;
+        if self.workspace_tools_on_pin {
+            return None;
+        }
+        Some(format!(
+            "refused_by_pin: this server is pinned to {} with --root, and a pinned server does not \
+read other repositories unless it was started with --workspace-tools. Re-register it as \
+`devmap mcp --root {} --workspace-tools` to let it read the repositories that repository's own \
+untracked registry lists, or call through an unpinned server.",
+            pin.display(),
+            pin.display()
+        ))
+    }
+
     /// Pin this slot to one store path. Used by tests and by callers that have
     /// already decided where the index lives.
     pub fn new(db_path: impl Into<PathBuf>) -> Self {
@@ -139,6 +170,7 @@ impl StoreSlot {
             unusable_mcp_roots: Mutex::new(0),
             roots_list_seq: Mutex::new(0),
             started_as: crate::binary_identity::executable_identity(),
+            workspace_tools_on_pin: false,
         }
     }
 
@@ -172,6 +204,7 @@ impl StoreSlot {
             unusable_mcp_roots: Mutex::new(0),
             roots_list_seq: Mutex::new(0),
             started_as: crate::binary_identity::executable_identity(),
+            workspace_tools_on_pin: false,
         }
     }
 
@@ -194,6 +227,7 @@ impl StoreSlot {
             unusable_mcp_roots: Mutex::new(0),
             roots_list_seq: Mutex::new(0),
             started_as: crate::binary_identity::executable_identity(),
+            workspace_tools_on_pin: false,
         }
     }
 
@@ -705,7 +739,9 @@ with an absolute repository path."
                 {
                     return Err(format!(
                         "repo_path {} does not match this server's --root pin {}. \
-A pinned MCP registration only answers for that repository (and its registered git worktrees); \
+A pinned MCP registration only answers for that repository (and its registered git worktrees) — \
+started with --workspace-tools, it also reads the repositories that repository's own untracked \
+registry lists, through the three workspace tools only; \
 pass the pin path, a registered worktree of that repository, or use an unpinned shared server \
 and select with repo_path.",
                         requested_root.display(),
@@ -1089,6 +1125,9 @@ const TOOLS: &[(&str, &str)] = &[
     ("devmap_routes", "routes"),
     ("devmap_api_impact", "api_impact"),
     ("devmap_cypher", "cypher"),
+    ("devmap_workspace_search", "workspace_search"),
+    ("devmap_workspace_links", "workspace_links"),
+    ("devmap_federate_impact", "federate_impact"),
 ];
 
 /// The declared tool names, in published order.
@@ -1720,6 +1759,51 @@ writes nothing.",
                 "additionalProperties": false
             }),
         ),
+        "workspace_search" => (
+            "Search every repository this repository's own workspace registry declares (`devmap workspace add` writes it), ranked across all of them. The one family of tools that reads outside the calling repository: only the repositories its registry names, each store opened read-only and guarded, roots confined to this repository's directory when Git tracks the registry. `registry_root` names whose registry was read; every item carries `repository.root`. Read `unavailable` before treating a missing repository's silence as 'no match' — a refused store, an unreadable one, or one the call's time budget did not reach is listed there with the reason, and `complete` is false. `stale` names repositories whose index is behind their tree. No registry is an error, never an empty answer.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Symbol name or prefix, as for `devmap_search`."},
+                    "budget": budget_prop(2000)
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+        ),
+        "workspace_links" => (
+            "Candidate links between the repositories this repository's own workspace registry declares: an import in one that another declares the module for (a go.mod module path, a Python package, a package.json name) or reaches through a Cargo `path` dependency, and strings naming another repository's Metal entry point. Candidates with evidence, not resolved edges — `evidence_tiers` says what each kind proves. Every link carries `from_repository` and `to_repository` with their roots. `total` is every candidate and `shown` what `limit` kept. `unavailable` names each repository whose imports were not examined, and why.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "minimum": 1,
+                        "maximum": crate::workspace_tools::MAX_WORKSPACE_ROWS,
+                        "default": crate::workspace_tools::DEFAULT_WORKSPACE_ROWS,
+                        "description": "Links to return; `total` still counts all of them."}
+                },
+                "additionalProperties": false
+            }),
+        ),
+        "federate_impact" => (
+            "Where the repositories in this repository's own workspace registry use a symbol: which declare it, and the imports, calls and references to it elsewhere, each with a confidence and the evidence for it. A call is proven (0.85-0.90) only when its file imports the package or module that holds a definition; an import of the defining repository that misses the defining module is the lower `defining_repo_*` tier (0.6), and a bare name match is a namesake (0.45-0.5) — `evidence_tiers` spells them out. Every hit carries `repository.root`. Read `unavailable` and `walk_incomplete_reasons` before treating an empty `hits` as unused.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "symbol": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Exported symbol, bare or qualified (`CalculateTotal`, `pkg::Foo`)."},
+                    "source_repo": {"type": "string", "maxLength": 4096,
+                        "description": "The registered repository to treat as the symbol's origin. \
+            Absent, every registered repository is searched for definitions."},
+                    "limit": {"type": "integer", "minimum": 1,
+                        "maximum": crate::workspace_tools::MAX_WORKSPACE_ROWS,
+                        "default": crate::workspace_tools::DEFAULT_WORKSPACE_ROWS,
+                        "description": "Hits to return; `total` still counts all of them."}
+                },
+                "required": ["symbol"],
+                "additionalProperties": false
+            }),
+        ),
         "literals" => (
             "Where a string constant is written. Matches the literal text, not a symbol name. \
 By default the value contains the query anywhere, so sky-time matches --sky-time and session. \
@@ -2284,6 +2368,124 @@ Candidate list to verify, not a delete list.",
                     "description": "True when a LIMIT above the server ceiling was cut to it."}
             },
             "required": ["ok", "rows", "shown", "total", "truncated", "limit_applied"],
+            "additionalProperties": true
+        }),
+        "workspace_search" => json!({
+            "type": "object",
+            "properties": {
+                "items": {"type": "array",
+                    "description": "Hits ranked across the workspace, each with `repo`, \
+        `repository` (`name`, `root`) and the hit."},
+                "shown": {"type": "integer"},
+                "hidden": {"type": "integer"},
+                "total": {"type": "integer",
+                    "description": "Matches in every examined repository before the budget."},
+                "truncated": {"type": "boolean"},
+                "repos_queried": {"type": "integer"},
+                "stale": {"type": "array",
+                    "description": "Repositories whose store has pending unindexed changes. \
+        Read from each store's generation and pending queue; the working tree is not walked \
+        (see `source_freshness`)."},
+                "registry_root": {"type": "string",
+                    "description": "The repository whose own registry was read."},
+                "registry": {"type": "string", "description": "The registry file."},
+                "root_confinement": {"type": "object",
+                    "description": "`confined` and `reason`: whether roots outside the registry \
+        owner's directory were refused, and why."},
+                "repos_total": {"type": "integer",
+                    "description": "Repositories the registry declares."},
+                "unavailable": {"type": "array",
+                    "description": "`{repo, root, reason}` for each repository not examined. \
+        Non-empty means every list here is a lower bound."},
+                "complete": {"type": "boolean",
+                    "description": "True only when every declared repository was examined."},
+                "source_freshness": {"type": "object",
+                    "description": "`fresh` is null: no working tree was walked, so an edit \
+        since a repository's last build with no watcher running is not seen. `reason` says so."},
+                "queued_ms": {"type": "integer",
+                    "description": "Time spent waiting for another workspace call in this \
+        server (one runs at a time). It comes out of the call's time budget."}
+            },
+            "required": ["items", "shown", "total", "truncated", "registry_root",
+                         "root_confinement", "unavailable", "complete"],
+            "additionalProperties": true
+        }),
+        "workspace_links" => json!({
+            "type": "object",
+            "properties": {
+                "links": {"type": "array",
+                    "description": "Candidates, each with `kind`, `from_repository`, \
+        `to_repository`, the file, the specifier or string, and its evidence."},
+                "shown": {"type": "integer"},
+                "total": {"type": "integer"},
+                "truncated": {"type": "boolean"},
+                "stale": {"type": "array",
+                    "description": "Repositories whose store has pending unindexed changes; the \
+        working tree is not walked (see `source_freshness`)."},
+                "evidence_tiers": {"type": "object"},
+                "registry_root": {"type": "string",
+                    "description": "The repository whose own registry was read."},
+                "registry": {"type": "string", "description": "The registry file."},
+                "root_confinement": {"type": "object",
+                    "description": "`confined` and `reason`: whether roots outside the registry \
+        owner's directory were refused, and why."},
+                "repos_total": {"type": "integer",
+                    "description": "Repositories the registry declares."},
+                "unavailable": {"type": "array",
+                    "description": "`{repo, root, reason}` for each repository not examined. \
+        Non-empty means every list here is a lower bound."},
+                "complete": {"type": "boolean",
+                    "description": "True only when every declared repository was examined."},
+                "source_freshness": {"type": "object",
+                    "description": "`fresh` is null: no working tree was walked, so an edit \
+        since a repository's last build with no watcher running is not seen. `reason` says so."},
+                "queued_ms": {"type": "integer",
+                    "description": "Time spent waiting for another workspace call in this \
+        server (one runs at a time). It comes out of the call's time budget."}
+            },
+            "required": ["links", "shown", "total", "truncated", "registry_root",
+                         "root_confinement", "unavailable", "complete"],
+            "additionalProperties": true
+        }),
+        "federate_impact" => json!({
+            "type": "object",
+            "properties": {
+                "target": {"type": "string"},
+                "defining_repos": {"type": "array"},
+                "hits": {"type": "array",
+                    "description": "Each with `kind`, `confidence`, `evidence`, `repo` and \
+        `repository` (`name`, `root`)."},
+                "repos_queried": {"type": "integer"},
+                "repos_degraded": {"type": "array",
+                    "description": "Repositories not examined, or examined from a stale index."},
+                "walk_incomplete": {"type": "boolean"},
+                "walk_incomplete_reasons": {"type": "array"},
+                "shown": {"type": "integer"},
+                "total": {"type": "integer"},
+                "truncated": {"type": "boolean"},
+                "evidence_tiers": {"type": "object"},
+                "registry_root": {"type": "string",
+                    "description": "The repository whose own registry was read."},
+                "registry": {"type": "string", "description": "The registry file."},
+                "root_confinement": {"type": "object",
+                    "description": "`confined` and `reason`: whether roots outside the registry \
+        owner's directory were refused, and why."},
+                "repos_total": {"type": "integer",
+                    "description": "Repositories the registry declares."},
+                "unavailable": {"type": "array",
+                    "description": "`{repo, root, reason}` for each repository not examined. \
+        Non-empty means every list here is a lower bound."},
+                "complete": {"type": "boolean",
+                    "description": "True only when every declared repository was examined."},
+                "source_freshness": {"type": "object",
+                    "description": "`fresh` is null: no working tree was walked, so an edit \
+        since a repository's last build with no watcher running is not seen. `reason` says so."},
+                "queued_ms": {"type": "integer",
+                    "description": "Time spent waiting for another workspace call in this \
+        server (one runs at a time). It comes out of the call's time budget."}
+            },
+            "required": ["hits", "shown", "total", "truncated", "walk_incomplete",
+                         "registry_root", "root_confinement", "unavailable", "complete"],
             "additionalProperties": true
         }),
         "literals" => json!({
@@ -3151,6 +3353,15 @@ async fn call_tool(
         log_err(&PathBuf::new(), &reason);
         return Ok(tool_error(reason));
     }
+    // Before any store is opened: a pinned server that was not asked to read
+    // other repositories refuses, as an error naming the flag — never as an
+    // empty answer.
+    if crate::workspace_tools::is_workspace_command(&request.command) {
+        if let Some(reason) = store.workspace_tools_refusal() {
+            log_err(&PathBuf::new(), &reason);
+            return Ok(tool_error(reason));
+        }
+    }
 
     // The engine is synchronous and holds a mutex; running it on the runtime
     // thread would stall every other connection task for the duration. The
@@ -3569,6 +3780,11 @@ fn dispatch_with_stacked_overlay(
     // The lane opens its own base and delta, never the cached `engine`, and the
     // open reads both files: damage met there (a corrupt delta fails the open)
     // is attributed like damage met later, so the open is inside the naming.
+    // Answered from the call's own repository, before any lane: a lane's base
+    // store belongs to another worktree, and the registry is this one's.
+    if crate::workspace_tools::is_workspace_command(&request.command) {
+        return crate::workspace_tools::answer(attr_root, &request.command, cancel);
+    }
     let stacked = match crate::repo_scope::open_lane_for_call(attr_root) {
         Ok(Some(stacked)) => stacked,
         Ok(None) => return dispatch(engine, request, cancel, unapplied),

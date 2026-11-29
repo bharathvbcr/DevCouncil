@@ -94,7 +94,13 @@ fn a_search_spans_every_registered_repository() {
     );
 
     let workspace = registry(&[("svca", &a), ("libb", &b)]);
-    let result = workspace_search(&workspace, "Run", 4000, false).unwrap();
+    let result = workspace_search(
+        &OpenedWorkspace::from_registry(&workspace, devmap_query::Freshness::GenerationOnly),
+        "Run",
+        4000,
+        false,
+    )
+    .unwrap();
 
     assert_eq!(result.repos_queried, 2);
     assert!(result.unavailable.is_empty(), "{:?}", result.unavailable);
@@ -118,7 +124,13 @@ fn a_repository_with_no_store_is_reported_not_skipped() {
     std::fs::create_dir_all(&never_built).unwrap();
 
     let workspace = registry(&[("svca", &a), ("svcc", &never_built)]);
-    let result = workspace_search(&workspace, "Run", 4000, false).unwrap();
+    let result = workspace_search(
+        &OpenedWorkspace::from_registry(&workspace, devmap_query::Freshness::GenerationOnly),
+        "Run",
+        4000,
+        false,
+    )
+    .unwrap();
 
     assert_eq!(result.repos_queried, 1);
     assert_eq!(result.unavailable.len(), 1, "{:?}", result.unavailable);
@@ -157,7 +169,12 @@ fn an_import_of_another_repos_go_module_is_a_link_candidate() {
     );
 
     let workspace = registry(&[("svca", &a), ("libb", &b)]);
-    let links = link_candidates(&workspace).unwrap().links;
+    let links = link_candidates(&OpenedWorkspace::from_registry(
+        &workspace,
+        devmap_query::Freshness::GenerationOnly,
+    ))
+    .unwrap()
+    .links;
 
     let link = links
         .iter()
@@ -201,7 +218,12 @@ fn a_python_path_load_is_not_a_cross_repo_link() {
     build_repo(&b, &[("scripts/__init__.py", "")]);
 
     let workspace = registry(&[("svca", &a), ("libb", &b)]);
-    let links = link_candidates(&workspace).unwrap().links;
+    let links = link_candidates(&OpenedWorkspace::from_registry(
+        &workspace,
+        devmap_query::Freshness::GenerationOnly,
+    ))
+    .unwrap()
+    .links;
     assert!(
         links.is_empty(),
         "a path load was reported as a cross-repo link: {links:?}"
@@ -236,7 +258,12 @@ fn shared_symbol_names_alone_do_not_make_a_link() {
     );
 
     let workspace = registry(&[("svca", &a), ("libb", &b)]);
-    let links = link_candidates(&workspace).unwrap().links;
+    let links = link_candidates(&OpenedWorkspace::from_registry(
+        &workspace,
+        devmap_query::Freshness::GenerationOnly,
+    ))
+    .unwrap()
+    .links;
     assert!(
         links.is_empty(),
         "a shared symbol name was reported as a cross-repo link: {links:?}"
@@ -291,12 +318,15 @@ fn a_kernel_name_another_repo_declares_is_a_link_candidate() {
     );
 
     let workspace = registry(&[("tessl", &kernels), ("ojas", &host), ("mlx", &other)]);
-    let links: Vec<_> = link_candidates(&workspace)
-        .unwrap()
-        .links
-        .into_iter()
-        .filter(|link| link.kind == LinkKind::EntryName)
-        .collect();
+    let links: Vec<_> = link_candidates(&OpenedWorkspace::from_registry(
+        &workspace,
+        devmap_query::Freshness::GenerationOnly,
+    ))
+    .unwrap()
+    .links
+    .into_iter()
+    .filter(|link| link.kind == LinkKind::EntryName)
+    .collect();
     assert_eq!(links.len(), 1, "{links:?}");
     let link = &links[0];
     assert_eq!(link.from_repo, "ojas");
@@ -338,7 +368,11 @@ fn link_candidates_record_what_they_could_not_examine() {
     std::fs::write(unbuilt.join("go.mod"), "go 1.22\n").unwrap();
 
     let workspace = registry(&[("built", &built), ("unbuilt", &unbuilt)]);
-    let answer = link_candidates(&workspace).unwrap();
+    let answer = link_candidates(&OpenedWorkspace::from_registry(
+        &workspace,
+        devmap_query::Freshness::GenerationOnly,
+    ))
+    .unwrap();
     let gaps: Vec<(&str, &str)> = answer
         .coverage_gaps
         .iter()
@@ -377,8 +411,11 @@ fn a_store_that_will_not_open_is_a_link_candidates_gap() {
     std::fs::write(&db, b"this is not an SQLite database, and never was\n").unwrap();
 
     let workspace = registry(&[("built", &built), ("corrupt", &corrupt)]);
-    let answer = link_candidates(&workspace)
-        .expect("one unreadable store is a gap in the answer, not a failed answer");
+    let answer = link_candidates(&OpenedWorkspace::from_registry(
+        &workspace,
+        devmap_query::Freshness::GenerationOnly,
+    ))
+    .expect("one unreadable store is a gap in the answer, not a failed answer");
     let gaps: Vec<(&str, &str)> = answer
         .coverage_gaps
         .iter()
@@ -454,8 +491,11 @@ fn a_store_whose_extractions_will_not_decode_is_a_link_candidates_gap() {
         ("provider", &provider),
         ("damaged", &damaged),
     ]);
-    let answer = link_candidates(&workspace)
-        .expect("one undecodable store is a gap in the answer, not a failed answer");
+    let answer = link_candidates(&OpenedWorkspace::from_registry(
+        &workspace,
+        devmap_query::Freshness::GenerationOnly,
+    ))
+    .expect("one undecodable store is a gap in the answer, not a failed answer");
     assert!(
         answer
             .links
