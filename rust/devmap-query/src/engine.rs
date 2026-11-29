@@ -1563,9 +1563,12 @@ impl<'a> StoreQueryEngine<'a> {
                         continue;
                     }
                 }
-                if !families.is_empty() && !families.contains(&family_of_path(&row.source_file)) {
-                    namesakes.other_language_sites += 1;
-                    continue;
+                if !families.is_empty() {
+                    let site_family = family_of_path(&row.source_file);
+                    if !families.iter().any(|target| site_family.admits(*target)) {
+                        namesakes.other_language_sites += 1;
+                        continue;
+                    }
                 }
                 let withheld = devmap_extract::secret::is_secret_path(&row.source_file)
                     .then(|| devmap_extract::secret::WITHHELD_SECRET_PATH.to_string());
@@ -2115,9 +2118,14 @@ impl<'a> StoreQueryEngine<'a> {
         // `None` when the generation holds no row for the file — a definition
         // whose language was never recorded must not be labelled with a guess.
         for definition in &mut definitions.items {
-            definition.language = self
-                .latest_file(&definition.file_path)?
-                .map(|file| file.language);
+            definition.language = self.latest_file(&definition.file_path)?.map(|file| {
+                if file.language == "c" {
+                    devmap_extract::model::code_language_of(&file.language, &file.engine)
+                        .to_string()
+                } else {
+                    file.language
+                }
+            });
         }
 
         self.cancel.check()?;
