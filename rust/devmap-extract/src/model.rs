@@ -1858,6 +1858,37 @@ mod rust_mod_declaration_name_tests {
     }
 }
 
+/// Which kind of block a Rust method is written in.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum RustImplKind {
+    /// `impl Type { fn f() }`.
+    Inherent,
+    /// `impl Trait for Type { fn f() }`.
+    TraitImpl {
+        /// The trait path as written (`Make`, `crate::m::Make`), generics stripped.
+        trait_path: String,
+    },
+    /// `trait Trait { fn f(); }`, with or without a default body.
+    TraitDecl,
+}
+
+/// One method of an `impl` or `trait` block, for telling inherent methods
+/// apart from trait implementations and trait declarations (`R-inherent`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RustMethodImpl {
+    /// The block's owner aligned with `enclosing_type_name`: the `impl`'s type
+    /// (generics stripped, e.g. `Store` or `m::Store`), the trait's name for a
+    /// `trait` block, or `fn_name.Type` for a function-local type.
+    pub owner: String,
+    pub method_name: String,
+    pub kind: RustImplKind,
+    /// The inline module path (`outer::inner`) holding the block; empty for
+    /// the file module or a function-local block.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub module: String,
+    pub span: TextRange,
+}
+
 /// Rust facts the symbol table cannot carry. See [`Extraction::rust_scope_facts`].
 ///
 /// The extractor files an inline module's items, and the items of a function
@@ -1884,6 +1915,10 @@ pub struct RustScopeFacts {
     /// reader must treat as unknown, never as "no macros".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macros: Option<RustMacroFacts>,
+    /// Every method written in an `impl` or `trait` block, carrying whether it
+    /// belongs to an inherent impl, a trait impl, or a trait declaration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub method_impls: Vec<RustMethodImpl>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -155,3 +155,24 @@ Each row names the test that pins it; a row marked **Deferred** names the condit
 | **R-1 — Ruby `attr_*` / `define_method` declare methods** | A bare send of an attribute had no declaration and bound a namesake at `UniqueGlobal` (Homebrew: 26 of the first 126 new cross-class edges) | One `Method` symbol per literal name in the class the macro sits in (`attr_writer :x` declares `x=`; `attr_accessor` both); a `def` of the same name wins. `alias_method`, `def_delegators`, `delegate`, a splat and a `class << self` macro still declare nothing and stay refused | `an_attribute_macro_declares_a_method_per_literal_name`, `a_bare_send_of_the_classes_own_attribute_binds_to_it_not_a_namesake` |
 | **R-2 — Ruby inherited and mixin attributes resolve through the ancestor chain** | `CaskInvalidError#to_s` → `reason` bound to `Denylist.reason` | `include` / `prepend` of a constant in a class or module body is heritage; a Ruby bare send is asked of the enclosing type and its ancestors before the global tier. `extend` puts a module on the singleton and is not an ancestor | `an_inherited_or_mixed_in_attribute_resolves_through_the_ancestor_chain` |
 | **S-1 — Scala `def entry = helper` is call-blind, by decision** | Refused as a call; the name is a reference | Unchanged and now pinned: `def` and `val` share one `identifier`, so telling them apart needs the template's member table (resolution). The callee is not reported dead (it has the reference); `helper()` is recorded. Reopen with the Scala resolver card | `scala_a_parenless_nullary_def_call_is_refused_not_guessed` |
+
+## Lappi Rust call-resolution bar (`ft-5ec7b111`, closed)
+
+Standing rule: any "no callers" claim in a language whose measured net call-resolution rate sits below full coverage requires a second signal (such as `rg` or `devmap search`) before acting on absence. On `Lappi-decision`, Rust measured **52.8% net (528 permille)** on CLI `0.2.4` (store schema `27`, up from `28.9%` at generation `3460`), and the struct-literal reference miss (`FileRecord { .. }` / `Self { .. }`) is already fixed in `ec243008` (extraction schema `73`). Neither `ft-5ec7b111` nor `ec243008` remains open. See [rust/testdata/accuracy/README.md](../../rust/testdata/accuracy/README.md).
+
+## `tree-sitter-rust` 0.23.3 vs 0.24.2 offline evaluation (measured on `155f2e82`)
+
+`rust/Cargo.toml` stays on `tree-sitter-rust = "0.23"` (`0.23.3`, ABI 14) on `155f2e82`, paired with `parse_repair::repair_rust` (`rust/devmap-extract/src/parse_repair.rs`). An offline evaluation bumping `tree-sitter-rust` to the cached `0.24.2` crate (ABI 15) measured:
+
+- **Direct grammar parsing vs `extract_file` (`parse_repair_regressions`):**
+  - `unsafe extern "C" { ... }`: `0.24.2` parses natively (`raw_has_error=false`, `Clean`).
+  - `&raw` (borrowing variable `raw`): `0.24.2` parses natively (`raw_has_error=false`, `Clean`).
+  - `&raw const *x` and `&raw mut *x`: `0.24.2` parses natively (`raw_has_error=false`, `Clean`).
+  - `#[cfg(unix)]` inside struct destructuring patterns (`let E { a, #[cfg(unix)] b } = e;`): `0.24.2` still produces a native parse error (`raw_has_error=true`) and still relies on `parse_repair::repair_rust` Pass 2 for `Clean`.
+- **Test suites under `0.24.2`:**
+  - `accuracy_fixtures`: **12 passed, 0 failed**.
+  - `resolution_rate_baseline`: **2 passed, 0 failed**; all four Rust entries in `rust/testdata/resolution_baseline.json` (`accuracy/rust: 925`, `accuracy/rust-cargopaths: 1000`, `accuracy/rust-rootcrate: 714`, `rust_app: 1000`) remained identical (the only change across all fixtures was `accuracy/ts/typescript` `929 -> 928`, within the 10-permille tolerance).
+  - `parse_repair` + `mutation_fuzz`: **9 passed, 0 failed** (`micro_and_33_grammars`: `invoked=510, ok=510, bails=0, failed=0`).
+  - `devmap-extract --lib`: **485 passed, 1 failed** — `cache::tests::the_committed_grammar_identities_are_the_compiled_ones` fails as expected until `PAYLOAD_GRAMMAR_IDENTITIES` in `rust/devmap-extract/src/languages.rs` updates `rust` (`tree-sitter-rust@0.23.3:rust:abi14` -> `tree-sitter-rust@0.24.2:rust:abi15`) and `notebook` embedded `rust`.
+  - `dc-verify`: `dc_verify` lib **48 passed, 0 failed**, `dcjsoncheck` **16 passed**, `attack2_round2` **41 passed** (under concurrent debug-build host load, timing-budget tests in `devmap-extract --test it` [5 tests] and `dc-verify --test attack3_round3` [1 test] exceeded debug wall-clock thresholds).
+- **Remaining gates before adopting `0.24.2`:** requires updating `PAYLOAD_GRAMMAR_IDENTITIES`, bumping `EXTRACTION_SCHEMA_VERSION`, updating `rust/Cargo.toml`/`Cargo.lock`, and syncing `Manvi/crates/Cargo.toml` (`tree-sitter-rust = "0.23"`, guarded by `manvi/devcouncil/crate_pins_test.go`).
