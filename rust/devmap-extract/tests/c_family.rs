@@ -1265,3 +1265,237 @@ fn c_family_id_collisions_and_objcpp_containers_stay_unique_and_accurate() {
         symbol_names(&mm_ext)
     );
 }
+
+/// Regression #1 (`mlx/primitives.h` root-ERROR tie): comparing
+/// `(charged_error_bytes, charged_error_region_count)` switches to C++ when
+/// C++ strictly improves the score (fewer bytes, or equal bytes with fewer
+/// charged error regions — also directly unit-tested in `cfamily::tests`),
+/// while a genuine tie (equal bytes AND equal regions) still keeps C.
+#[test]
+fn c_header_reparse_breaks_root_error_byte_ties_by_region_count() {
+    // Reduced `mlx/primitives.h` shape: C++ header with multi-line macro
+    // definitions and namespace-scoped classes must re-parse as C++ and match
+    // `.hpp` symbol extraction.
+    let primitives_like = concat!(
+        "#pragma once\n",
+        "#define DEFINE_VMAP() \\\n",
+        "  virtual int vmap() override;\n",
+        "#define DEFINE_NAME(P) \\\n",
+        "  const char* name() const override { return #P; }\n",
+        "namespace mlx::core {\n",
+        "class Primitive {\n",
+        " public:\n",
+        "  explicit Primitive(int s) : s_(s) {}\n",
+        "  int stream() const { return s_; }\n",
+        " private:\n",
+        "  int s_;\n",
+        "};\n",
+        "class Abs : public Primitive {\n",
+        " public:\n",
+        "  explicit Abs(int s) : Primitive(s) {}\n",
+        "  int eval() const { return stream(); }\n",
+        "};\n",
+        "} // namespace mlx::core\n",
+    );
+    let h_ext = extract_file("primitives.h", primitives_like);
+    let hpp_ext = extract_file("primitives.hpp", primitives_like);
+    assert_eq!(
+        h_ext.code_language(),
+        "cpp",
+        "C++ header must re-parse as cpp; diagnostics={:?}",
+        h_ext.diagnostics
+    );
+    assert!(
+        h_ext
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("re-parsed as cpp")),
+        "expected re-parse diagnostic: {:?}",
+        h_ext.diagnostics
+    );
+    let h_names = symbol_names(&h_ext);
+    let hpp_names: Vec<String> = symbol_names(&hpp_ext)
+        .into_iter()
+        .map(|s| s.replace("primitives.hpp", "primitives.h"))
+        .collect();
+    let h_names_owned: Vec<String> = h_names.iter().map(|s| (*s).to_string()).collect();
+    assert_eq!(
+        h_names_owned, hpp_names,
+        "`.h` re-parse must match `.hpp` symbol set"
+    );
+    assert!(
+        h_names.contains(&"primitives.h::mlx.core.Primitive"),
+        "expected recovered C++ class Primitive: {h_names:?}"
+    );
+    assert!(
+        h_names.contains(&"primitives.h::mlx.core.Abs"),
+        "expected recovered C++ class Abs: {h_names:?}"
+    );
+
+    // Genuine tie: equal merged charged bytes AND equal charged error region
+    // count must STILL keep C (diagnostic reports `(N (R) -> N (R))`).
+    let genuine_tie = "int p = nullptr;\nint f(void) { return 1 + 2 3; }\n";
+    let tie_ext = extract_file("genuine_tie.h", genuine_tie);
+    assert_eq!(
+        tie_ext.code_language(),
+        "c",
+        "genuine (bytes, regions) tie must keep C; diagnostics={:?}",
+        tie_ext.diagnostics
+    );
+    let kept_diag = tie_ext
+        .diagnostics
+        .iter()
+        .find(|d| d.contains("c header kept as c"))
+        .unwrap_or_else(|| panic!("expected kept-as-c diagnostic: {:?}", tie_ext.diagnostics));
+    let (_, after_open) = kept_diag
+        .split_once("bytes/regions (")
+        .unwrap_or_else(|| panic!("unexpected kept-as-c diagnostic format: {kept_diag}"));
+    let inner = after_open
+        .strip_suffix(')')
+        .unwrap_or_else(|| panic!("unexpected kept-as-c diagnostic format: {kept_diag}"));
+    let (lhs, rhs) = inner
+        .split_once(" -> ")
+        .unwrap_or_else(|| panic!("unexpected kept-as-c diagnostic format: {kept_diag}"));
+    assert_eq!(
+        lhs.trim(),
+        rhs.trim(),
+        "genuine tie fixture must have identical (bytes, regions) in C and C++: {kept_diag}"
+    );
+}
+
+/// Regression #2 (`split_cfg_copies` scope gating for C-family):
+/// - C++ function & method overloads in the same scope stay unified (NO `@<byte>` split).
+/// - C forward-decl + definition pairs (`typedef struct TSLanguage TSLanguage;
+///   struct TSLanguage { ... };`) stay unified (NO `@<byte>` split).
+/// - `#if`/`#else` variants AND same-name C functions in distinct Objective-C
+///   `@implementation` blocks STILL split onto distinct `@<byte>` IDs.
+#[test]
+fn c_family_cfg_copy_split_only_splits_across_preproc_or_objc_impl_scopes() {
+    // (a) C++ class method overloads AND free function overloads stay unified.
+    let overloads = extract_file(
+        "array.cpp",
+        concat!(
+            "#ifndef ARRAY_H\n",
+            "#define ARRAY_H\n",
+            "class array {\n",
+            " public:\n",
+            "  void set_data(int x) { use_i(x); }\n",
+            "  void set_data(float x) { use_f(x); }\n",
+            "};\n",
+            "int convert(int a) { return a; }\n",
+            "double convert(double a) { return a; }\n",
+            "#endif\n",
+        ),
+    );
+    let set_data_ids: Vec<&str> = overloads
+        .symbols
+        .iter()
+        .filter(|s| s.name == "set_data")
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    assert!(
+        !set_data_ids.is_empty()
+            && set_data_ids
+                .iter()
+                .all(|id| *id == "array.cpp::array.set_data"),
+        "C++ method overloads in same scope must stay unified (no @<byte> split): {set_data_ids:?}"
+    );
+    let convert_ids: Vec<&str> = overloads
+        .symbols
+        .iter()
+        .filter(|s| s.name == "convert")
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    assert!(
+        !convert_ids.is_empty() && convert_ids.iter().all(|id| *id == "array.cpp::convert"),
+        "C++ free overloads in same scope must stay unified (no @<byte> split): {convert_ids:?}"
+    );
+
+    // (b) C forward-decl + struct definition pair stays unified.
+    let fwd_pair = extract_file(
+        "api.h",
+        concat!(
+            "#ifndef API_H\n",
+            "#define API_H\n",
+            "typedef struct TSLanguage TSLanguage;\n",
+            "struct TSLanguage { int x; };\n",
+            "#endif\n",
+        ),
+    );
+    let ts_ids: Vec<&str> = fwd_pair
+        .symbols
+        .iter()
+        .filter(|s| s.name == "TSLanguage")
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    assert!(
+        !ts_ids.is_empty() && ts_ids.iter().all(|id| *id == "api.h::TSLanguage"),
+        "C typedef forward-decl + struct definition must stay unified (no @<byte> split): {ts_ids:?}"
+    );
+
+    // (c1) `#if`/`#else` variants STILL split into distinct IDs.
+    let if_else = extract_file(
+        "branch.c",
+        concat!(
+            "#if USE_FAST\n",
+            "int compute(int x) { return fast(x); }\n",
+            "#else\n",
+            "int compute(int x) { return slow(x); }\n",
+            "#endif\n",
+        ),
+    );
+    assert_unique_single_colon_ids(&if_else);
+    let compute_ids: Vec<&str> = if_else
+        .symbols
+        .iter()
+        .filter(|s| s.name == "compute")
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    assert_eq!(
+        compute_ids.len(),
+        2,
+        "both #if/#else branches kept: {compute_ids:?}"
+    );
+    assert_eq!(compute_ids[0], "branch.c::compute");
+    assert!(
+        compute_ids[1].starts_with("branch.c::compute@"),
+        "#else branch must split onto @<byte>: {compute_ids:?}"
+    );
+
+    // (c2) Two separate Objective-C `@implementation` blocks (even without
+    // `#if`) containing same-name C functions STILL split into distinct IDs.
+    let two_impls = extract_file(
+        "two_impls.m",
+        concat!(
+            "@implementation Alpha\n",
+            "static int local_helper(void) { return helper_a(); }\n",
+            "@end\n",
+            "@implementation Beta\n",
+            "static int local_helper(void) { return helper_b(); }\n",
+            "@end\n",
+        ),
+    );
+    assert_unique_single_colon_ids(&two_impls);
+    let helper_ids: Vec<&str> = two_impls
+        .symbols
+        .iter()
+        .filter(|s| s.name == "local_helper")
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    assert_eq!(
+        helper_ids.len(),
+        2,
+        "both @implementation C functions kept: {helper_ids:?}"
+    );
+    assert_eq!(helper_ids[0], "two_impls.m::local_helper");
+    assert!(
+        helper_ids[1].starts_with("two_impls.m::local_helper@"),
+        "second @implementation C function must split onto @<byte>: {helper_ids:?}"
+    );
+    assert_eq!(
+        two_impls.tu_private_statics.len(),
+        2,
+        "both split static copies tracked in tu_private_statics: {:?}",
+        two_impls.tu_private_statics
+    );
+}

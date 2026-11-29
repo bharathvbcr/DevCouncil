@@ -618,8 +618,8 @@ pub(super) fn extract_treesitter_before_deadline(
                     false,
                     &crate::kotlinloss::LostScan::default(),
                 );
-                let c_charged = charged_error_bytes(&c_outcome);
-                if c_charged > 0 {
+                let c_score = charged_error_score(&c_outcome);
+                if c_score.0 > 0 {
                     if let Some((cpp_grammar, cpp_ts_l)) = grammar_for("cpp") {
                         let mut cpp_parser = Parser::new();
                         let cpp_deadline = c_header_reparse_deadline(deadline);
@@ -641,20 +641,22 @@ pub(super) fn extract_treesitter_before_deadline(
                                     false,
                                     &crate::kotlinloss::LostScan::default(),
                                 );
-                                let cpp_charged = charged_error_bytes(&cpp_outcome);
-                                if cpp_charged < c_charged {
+                                let cpp_score = charged_error_score(&cpp_outcome);
+                                if cpp_score < c_score {
                                     effective_lang = "cpp";
                                     effective_grammar = cpp_grammar;
                                     effective_ts_l = cpp_ts_l;
                                     header_reparse_note = Some(format!(
-                                        "c header re-parsed as cpp: charged error bytes fell \
-                                         {c_charged} -> {cpp_charged}"
+                                        "c header re-parsed as cpp: charged error bytes/regions \
+                                         fell {} ({}) -> {} ({})",
+                                        c_score.0, c_score.1, cpp_score.0, cpp_score.1
                                     ));
                                     ParseAttempt::Parsed(cpp_tree)
                                 } else {
                                     header_reparse_note = Some(format!(
                                         "c header kept as c: cpp re-parse did not reduce charged \
-                                         error bytes ({c_charged} -> {cpp_charged})"
+                                         error bytes/regions ({} ({}) -> {} ({}))",
+                                        c_score.0, c_score.1, cpp_score.0, cpp_score.1
                                     ));
                                     ParseAttempt::Parsed(tree)
                                 }
@@ -1431,6 +1433,7 @@ pub(super) fn extract_treesitter_before_deadline(
                     && !super::cfg_copies::split_cfg_copies(
                         &mut extraction,
                         effective_lang,
+                        Some(root),
                         &mut tu_private_static_spans,
                     )
                 {

@@ -200,11 +200,19 @@ pub(super) fn source_has_cpp_markers(source: &str) -> bool {
     false
 }
 
-/// Merged byte count of charged (non-empty, non-nameless) error regions in
-/// `outcome`, used to compare a C parse against a C++ re-parse on a `.h` file.
-pub(super) fn charged_error_bytes(outcome: &ParseOutcome) -> usize {
+/// `(charged_error_bytes, charged_error_region_count)` for `outcome`, used to
+/// compare a C parse against a C++ re-parse on a `.h` file.
+///
+/// The primary key is the merged byte count of charged (non-empty,
+/// non-nameless) error regions. When both parses have a root-spanning `ERROR`
+/// node covering the same merged byte span (as happens on C++ headers with
+/// multi-line macro definitions like `mlx/primitives.h`), the secondary key
+/// breaks the tie by counting distinct charged error regions: a C++ re-parse
+/// with fewer error regions strictly improves the parse, while a genuine tie
+/// (equal merged bytes AND equal region count) keeps C.
+pub(super) fn charged_error_score(outcome: &ParseOutcome) -> (usize, usize) {
     match outcome {
-        ParseOutcome::Clean => 0,
+        ParseOutcome::Clean => (0, 0),
         ParseOutcome::Partial {
             error_ranges,
             nameless_ranges,
@@ -215,9 +223,11 @@ pub(super) fn charged_error_bytes(outcome: &ParseOutcome) -> usize {
                 .map(|r| (r.start_byte, r.end_byte))
                 .collect();
             if intervals.is_empty() {
-                return 0;
+                return (0, 0);
             }
             intervals.sort_unstable();
+            intervals.dedup();
+            let region_count = intervals.len();
             let mut total = 0usize;
             let (mut cur_start, mut cur_end) = intervals[0];
             for (start, end) in intervals.into_iter().skip(1) {
@@ -229,12 +239,19 @@ pub(super) fn charged_error_bytes(outcome: &ParseOutcome) -> usize {
                     cur_end = end;
                 }
             }
-            total + (cur_end - cur_start)
+            (total + (cur_end - cur_start), region_count)
         }
         ParseOutcome::Failed { .. }
         | ParseOutcome::Skipped { .. }
-        | ParseOutcome::Fallback { .. } => usize::MAX,
+        | ParseOutcome::Fallback { .. } => (usize::MAX, usize::MAX),
     }
+}
+
+/// Merged byte count of charged (non-empty, non-nameless) error regions in
+/// `outcome`.
+#[allow(dead_code)]
+pub(super) fn charged_error_bytes(outcome: &ParseOutcome) -> usize {
+    charged_error_score(outcome).0
 }
 
 /// Whether `path` is a C-family header rather than an implementation file.
@@ -1826,5 +1843,64 @@ pub(super) fn recover_objcpp_cpp_fragments(
                 *parse_outcome = ParseOutcome::Clean;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn range(start_byte: usize, end_byte: usize) -> TextRange {
+        TextRange {
+            start_byte,
+            end_byte,
+        }
+    }
+
+    #[test]
+    fn charged_error_score_breaks_root_error_byte_ties_by_region_count_and_keeps_genuine_ties() {
+        // Root-spanning ERROR (0..1000) in both C and C++, with C having more
+        // nested error regions than C++ (as observed on `mlx/primitives.h`).
+        let c_outcome = ParseOutcome::Partial {
+            error_ranges: vec![
+                range(0, 1000),
+                range(100, 150),
+                range(200, 260),
+                range(300, 340),
+                range(400, 450),
+            ],
+            nameless_ranges: vec![],
+        };
+        let cpp_outcome = ParseOutcome::Partial {
+            error_ranges: vec![range(0, 1000), range(200, 260)],
+            nameless_ranges: vec![],
+        };
+        let c_score = charged_error_score(&c_outcome);
+        let cpp_score = charged_error_score(&cpp_outcome);
+        assert_eq!(c_score, (1000, 5));
+        assert_eq!(cpp_score, (1000, 2));
+        assert!(
+            cpp_score < c_score,
+            "same merged bytes with fewer charged error regions must switch to C++"
+        );
+
+        // Genuine tie: identical merged bytes AND identical region count keeps C.
+        let tie_cpp = ParseOutcome::Partial {
+            error_ranges: vec![
+                range(0, 1000),
+                range(100, 150),
+                range(200, 260),
+                range(300, 340),
+                range(400, 450),
+                range(500, 501), // nameless range excluded from both bytes and count
+            ],
+            nameless_ranges: vec![range(500, 501)],
+        };
+        let tie_score = charged_error_score(&tie_cpp);
+        assert_eq!(tie_score, c_score);
+        assert!(
+            !(tie_score < c_score),
+            "genuine (bytes, regions) tie must keep C"
+        );
     }
 }
