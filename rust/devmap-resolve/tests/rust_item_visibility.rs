@@ -511,3 +511,47 @@ fn references_respect_rust_site_scope_for_block_imports_and_visibility() {
         "block `use crate::db::shared_fn` must shadow file-level `use crate::da::*` on value references"
     );
 }
+
+#[test]
+fn unknown_origin_declines_unique_global_for_both_calls_and_references() {
+    let resolution = resolve(&[
+        ("pkg/src/lib.rs", "pub mod a;\npub mod user;\n"),
+        (
+            "pkg/src/a.rs",
+            "pub fn unique_ext_fn() {}\npub struct UniqueExtType;\n",
+        ),
+        (
+            "pkg/src/user.rs",
+            r#"
+macro_rules! local_mac {
+    () => {};
+}
+fn other_fn() {
+    fn same_file_block_fn() {}
+}
+fn take(_f: fn()) {}
+pub fn caller() {
+    local_mac!();
+    unique_ext_fn();
+    take(unique_ext_fn);
+    take(same_file_block_fn);
+    let _a: Option<UniqueExtType> = None;
+}
+"#,
+        ),
+    ]);
+    let leaked: Vec<_> = resolution
+        .edges
+        .iter()
+        .filter(|edge| {
+            edge.source_symbol == "pkg/src/user.rs::caller"
+                && (edge.target_symbol.contains("unique_ext_fn")
+                    || edge.target_symbol.contains("UniqueExtType")
+                    || edge.target_symbol.contains("same_file_block_fn"))
+        })
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "Unknown origin (unknown macro in caller scope) must decline UniqueGlobal for both calls and references: {leaked:?}"
+    );
+}

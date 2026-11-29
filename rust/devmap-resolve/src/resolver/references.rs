@@ -982,21 +982,24 @@ impl Resolver {
                 .collect();
             if family_hits.len() == 1 {
                 let (target_f, _, _, target_identity) = family_hits[0];
-                if !self.candidate_is_visible_from(
-                    family,
-                    &ext.file_path,
-                    target_f,
-                    target_identity,
-                ) || matches!(
-                    self.rust_item_visible_at(
+                if self.rust_unique_rung_declines(family, &ext.file_path, name, target_f, site)
+                    || !self.candidate_is_visible_from(
                         family,
                         &ext.file_path,
-                        site,
                         target_f,
                         target_identity,
-                    ),
-                    super::rust_site_scope::RustVisResult::Hidden { .. }
-                ) {
+                    )
+                    || matches!(
+                        self.rust_item_visible_at(
+                            family,
+                            &ext.file_path,
+                            site,
+                            target_f,
+                            target_identity,
+                        ),
+                        super::rust_site_scope::RustVisResult::Hidden { .. }
+                    )
+                {
                     return None;
                 }
                 // A Swift type nested in another type is named bare only from

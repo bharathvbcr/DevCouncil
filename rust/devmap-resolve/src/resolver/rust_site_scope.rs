@@ -1033,6 +1033,36 @@ impl RustFileScope {
         !self.scopes[scope].module && self.module_of(scope) == 0
     }
 
+    /// When `pos`'s non-module block chain holds no macro invocation and exactly
+    /// one cross-file glob import, return that glob's module specifier.
+    pub(super) fn sole_block_glob_specifier_if_unmacroed(&self, pos: usize) -> Option<&str> {
+        if !self.known {
+            return None;
+        }
+        let mut level = self.scope_at(pos);
+        let mut found: Option<&str> = None;
+        loop {
+            if self.macro_scopes.contains(&level)
+                || (self.scopes[level].module && self.super_levels_hold_macro(level, 0))
+            {
+                return None;
+            }
+            if !self.scopes[level].module {
+                for g in self.globs.iter().filter(|g| g.scope == level) {
+                    if g.in_file_supers.is_some() || found.is_some() {
+                        return None;
+                    }
+                    found = Some(g.specifier.as_str());
+                }
+            }
+            if self.scopes[level].module {
+                break;
+            }
+            level = self.scopes[level].parent?;
+        }
+        found
+    }
+
     /// Whether `at` starts a glob import that names another file.
     pub(super) fn has_cross_file_glob_at(&self, at: usize) -> bool {
         self.globs
@@ -1222,11 +1252,12 @@ impl Resolver {
         }
     }
 
-    /// Whether the corpus-unique rung must not bind a bare Rust call to a
-    /// declaration of `target_file`: the origin of the name is unknown here, and
-    /// the one namesake lies in the call's own file, which is the declaration a
-    /// nearer macro or glob would be shadowing. A namesake in another file is
-    /// the unique rung's ordinary guess and stays at its tier.
+    /// Whether the corpus-unique rung must not bind a bare Rust call or
+    /// reference to a declaration of `target_file`: the origin of the name is
+    /// `Unknown` here (unknown macro in scope, missing `rust_scope_facts`, or
+    /// unprovable block glob), so a `>= 0.9` `UniqueGlobal` guess must abstain
+    /// unless `target_file` itself is directly glob-imported in an unmacroed
+    /// sole block glob and plainly declares the visible item (`rs.s35c`).
     pub(super) fn rust_unique_rung_declines(
         &self,
         family: super::LangFamily,
@@ -1235,9 +1266,33 @@ impl Resolver {
         target_file: &str,
         site: Site,
     ) -> bool {
-        family == super::LangFamily::Rust
-            && target_file == file
-            && self.rust_origin_at(file, name, site) == Some(RustOrigin::Unknown)
+        if family != super::LangFamily::Rust {
+            return false;
+        }
+        if self.rust_origin_at(file, name, site) != Some(RustOrigin::Unknown) {
+            return false;
+        }
+        if target_file != file {
+            if let Some(spec) = self
+                .rust_site_scope
+                .get(file)
+                .and_then(|scope| scope.sole_block_glob_specifier_if_unmacroed(site.pos))
+            {
+                if self.resolve_import_path(file, "rust", spec).as_deref() == Some(target_file)
+                    && self
+                        .rust_site_scope
+                        .get(target_file)
+                        .filter(|s| s.is_known())
+                        .and_then(|s| s.root_decl(name))
+                        .is_some_and(|decl| {
+                            self.rust_decl_is_visible_to(file, target_file, &decl.vis)
+                        })
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Whether the import rung must stand aside for a bare Rust call: a
