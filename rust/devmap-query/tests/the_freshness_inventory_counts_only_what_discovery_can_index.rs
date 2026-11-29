@@ -368,3 +368,149 @@ fn a_backslash_name_on_unix_is_absent_from_the_inventory_as_from_the_index() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_tracked_file_under_vendor_changes_the_freshness_fingerprint_iff_it_changes_the_index() {
+    let root = std::env::temp_dir().join(format!(
+        "devmap-vendor-freshness-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/app.py"), "def app():\n    return 1\n").unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .expect("git runs");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "vendor@example.invalid"]);
+    git(&["config", "user.name", "vendor"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "base"]);
+
+    let base_digests = devmap_query::freshness::compute(&root, InventoryLimits::default(), false);
+    assert!(base_digests.unavailable_reason.is_empty());
+
+    // 1. Tracked non-indexable files under `vendor/` (excluded `vendor/grammars/`
+    // and generic binary `vendor/blob.bin`) do NOT enter the index, so they
+    // must NOT change the freshness fingerprint.
+    std::fs::create_dir_all(root.join("vendor/grammars/cobol")).unwrap();
+    std::fs::write(
+        root.join("vendor/grammars/cobol/parser.c"),
+        "void cobol_parse(void) {}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("vendor/blob.bin"), [0u8, 1, 2, 3]).unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "non-indexable vendor files"]);
+
+    let walked_non_indexable = discovered(&root);
+    assert!(
+        !walked_non_indexable
+            .iter()
+            .any(|p| p.starts_with("vendor/")),
+        "premise: non-indexable vendor files are absent from discovery: {walked_non_indexable:?}"
+    );
+    let after_non_indexable =
+        devmap_query::freshness::compute(&root, InventoryLimits::default(), false);
+    assert_eq!(
+        after_non_indexable.indexed_hash, base_digests.indexed_hash,
+        "non-indexable tracked vendor files must not move indexed_hash"
+    );
+    assert_eq!(
+        after_non_indexable.content_fingerprint, base_digests.content_fingerprint,
+        "non-indexable tracked vendor files must not move content_fingerprint"
+    );
+
+    // 2. A tracked source file under `vendor/` (`vendor/lib.go`) IS indexed by
+    // discovery, so it MUST change the freshness fingerprint.
+    std::fs::create_dir_all(root.join("vendor")).unwrap();
+    std::fs::write(
+        root.join("vendor/lib.go"),
+        "package vendor\n\nfunc Helper() int { return 1 }\n",
+    )
+    .unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "tracked indexable vendor source"]);
+
+    let walked_with_vendor = discovered(&root);
+    assert!(
+        walked_with_vendor.iter().any(|p| p == "vendor/lib.go"),
+        "premise: discovery indexes tracked vendor/lib.go: {walked_with_vendor:?}"
+    );
+    let after_vendor_go =
+        devmap_query::freshness::compute(&root, InventoryLimits::default(), false);
+    assert_ne!(
+        after_vendor_go.indexed_hash, base_digests.indexed_hash,
+        "indexed tracked vendor/lib.go must change indexed_hash"
+    );
+    assert_ne!(
+        after_vendor_go.content_fingerprint, base_digests.content_fingerprint,
+        "indexed tracked vendor/lib.go must change content_fingerprint"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_capped_inventory_digest_carries_inventory_capped_from_and_is_never_fresh() {
+    let root = std::env::temp_dir().join(format!(
+        "devmap-capped-freshness-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    for name in ["a.py", "b.py", "c.py"] {
+        std::fs::write(root.join("src").join(name), "def f():\n    return 1\n").unwrap();
+    }
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .expect("git runs");
+        assert!(output.status.success());
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "capped@example.invalid"]);
+    git(&["config", "user.name", "capped"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "three files"]);
+
+    let digests = devmap_query::freshness::compute(
+        &root,
+        InventoryLimits {
+            include_untracked: true,
+            max_indexed_files: 1,
+        },
+        false,
+    );
+    let json = serde_json::to_value(&digests).unwrap();
+    assert_eq!(
+        json.get("inventory_capped_from"),
+        Some(&serde_json::json!(3)),
+        "capped digests must record inventory_capped_from: {json}"
+    );
+    assert!(
+        !digests.unavailable_reason.is_empty() && digests.unavailable_reason.contains("capped"),
+        "a capped inventory digest must never read as fresh/complete: {digests:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

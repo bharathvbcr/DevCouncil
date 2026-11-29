@@ -2,10 +2,9 @@ use std::path::{Path, PathBuf};
 
 use devmap_query::freshness::InventoryLimits;
 use devmap_query::{
-    freshness, generate_code_graph_encodings, generate_manifest_with_edges,
-    resolve_manifest_output, resolved_edge_from_stored, write_code_graph_atomically,
-    write_manifest_atomically, write_verbose_code_graph_atomically, ArtifactStamp, FreshnessInfo,
-    StampedFreshness, CODE_GRAPH_SCHEMA_VERSION,
+    freshness, generate_manifest_with_edges, resolve_manifest_output, resolved_edge_from_stored,
+    write_code_graph_atomically, write_manifest_atomically, write_verbose_code_graph_atomically,
+    ArtifactStamp, FreshnessInfo, StampedFreshness, CODE_GRAPH_SCHEMA_VERSION,
 };
 use devmap_store::Store;
 
@@ -301,29 +300,37 @@ pub(crate) fn write_consumer_artifacts(
     // early generation is skipped entirely unless guides were asked for.
     let guides = write_guides_if_requested(store, &request, &tree)?;
 
-    let (stamped, freshness_source, freshness_unavailable_reason) = match request.stamps.supplied()
-    {
-        Some(supplied) => (supplied, "caller", String::new()),
-        None => {
-            let digests = phase(request.progress, "artifacts:freshness", || {
-                Ok(freshness::compute(&tree, request.inventory, true))
-            })?;
-            let source = if digests.unavailable_reason.is_empty() {
-                "kernel"
-            } else {
-                "unavailable"
-            };
-            (
-                StampedFreshness {
-                    generated_head: digests.generated_head,
-                    indexed_hash: digests.indexed_hash,
-                    content_fingerprint: digests.content_fingerprint,
-                },
-                source,
-                digests.unavailable_reason,
-            )
-        }
-    };
+    let (stamped, freshness_source, freshness_unavailable_reason, inventory_capped_from) =
+        match request.stamps.supplied() {
+            Some(supplied) => (supplied, "caller", String::new(), None),
+            None => {
+                let file_hashes = phase(request.progress, "artifacts:file_hashes", || {
+                    Ok(store.latest_file_hashes()?)
+                })?;
+                let digests = phase(request.progress, "artifacts:freshness", || {
+                    Ok(freshness::compute_from_generation(
+                        &tree,
+                        &file_hashes,
+                        request.inventory,
+                    ))
+                })?;
+                let source = if digests.unavailable_reason.is_empty() {
+                    "kernel"
+                } else {
+                    "unavailable"
+                };
+                (
+                    StampedFreshness {
+                        generated_head: digests.generated_head,
+                        indexed_hash: digests.indexed_hash,
+                        content_fingerprint: digests.content_fingerprint,
+                    },
+                    source,
+                    digests.unavailable_reason,
+                    digests.inventory_capped_from,
+                )
+            }
+        };
 
     let dest = resolve_manifest_output(repo_root.as_deref(), request.output);
     let graph_dest = resolve_manifest_output(repo_root.as_deref(), request.graph_output);
@@ -353,6 +360,7 @@ pub(crate) fn write_consumer_artifacts(
         "content_fingerprint".into(),
         stamped.content_fingerprint.clone().into(),
     );
+    inputs.insert("inventory_capped_from".into(), inventory_capped_from.into());
     inputs.insert("code_graph_schema".into(), CODE_GRAPH_SCHEMA_VERSION.into());
     // The one input that moves with the clock rather than the tree: churn is
     // `git log --since=90.days`, relative to now, so the same repository on a
@@ -435,22 +443,26 @@ pub(crate) fn write_consumer_artifacts(
     };
     let (json_str, graph_json, compact_graph_json) =
         phase(request.progress, "artifacts:render", || {
-            let (_manifest, json_str) = generate_manifest_with_edges(
-                &extractions,
-                &analysis,
-                freshness.clone(),
-                &edges,
-                Some(tree.as_path()),
-            );
-            let (graph_json, compact_graph_json) = if request.include_code_graph {
-                let (graph, compact) = generate_code_graph_encodings(
+            let (_manifest, json_str) =
+                devmap_query::manifest::generate_manifest_with_edges_and_inventory_cap(
                     &extractions,
                     &analysis,
+                    freshness.clone(),
                     &edges,
-                    &freshness,
-                    repo_root.as_deref(),
-                    compact_dest.is_some(),
-                )?;
+                    Some(tree.as_path()),
+                    inventory_capped_from,
+                );
+            let (graph_json, compact_graph_json) = if request.include_code_graph {
+                let (graph, compact) =
+                    devmap_query::code_graph::generate_code_graph_encodings_with_inventory_cap(
+                        &extractions,
+                        &analysis,
+                        &edges,
+                        &freshness,
+                        repo_root.as_deref(),
+                        compact_dest.is_some(),
+                        inventory_capped_from,
+                    )?;
                 (Some(graph), compact)
             } else {
                 (None, None)

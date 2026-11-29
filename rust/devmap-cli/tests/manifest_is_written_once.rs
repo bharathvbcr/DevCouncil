@@ -502,3 +502,199 @@ fn a_skipped_content_check_says_it_was_skipped() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn freshness_never_reports_fresh_when_inventory_is_capped() {
+    let root = fixture("capped-freshness");
+    let capped = run_json(&root, &["freshness", ".", "--max-indexed-files", "1"]);
+    assert_eq!(capped["inventory_capped_from"], serde_json::json!(2));
+    assert!(
+        capped["reason"].as_str().unwrap_or("").contains("capped"),
+        "capped inventory must explain why it cannot prove freshness: {capped}"
+    );
+
+    let head = capped["generated_head"].as_str().unwrap().to_string();
+    let indexed = capped["indexed_hash"].as_str().unwrap().to_string();
+    let content = capped["content_fingerprint"].as_str().unwrap().to_string();
+    let verified = run_json(
+        &root,
+        &[
+            "freshness",
+            ".",
+            "--max-indexed-files",
+            "1",
+            "--expect-head",
+            &head,
+            "--expect-indexed-hash",
+            &indexed,
+            "--expect-content-fingerprint",
+            &content,
+        ],
+    );
+    assert_eq!(
+        verified["stale"],
+        serde_json::json!(true),
+        "even matching digests from a capped inventory must never read fresh: {verified}"
+    );
+    assert_eq!(verified["inventory_capped_from"], serde_json::json!(2));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn manifest_fingerprint_reflects_generation_vendor_files_iff_indexed() {
+    let root = fixture("vendor-generation");
+    let db = db(&root);
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_json(&root, &["--db", &db, "build", ".", "--manifest", "--force"]);
+    let map_path = devmap_extract::paths::repo_map_path(&root);
+    let base_map: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&map_path).unwrap()).unwrap();
+    let base_indexed = base_map["indexed_hash"].as_str().unwrap().to_string();
+    let base_content = base_map["content_fingerprint"].as_str().unwrap().to_string();
+
+    // Non-indexable tracked vendor files never enter generation_files, so the
+    // generation-derived fingerprint must stay unchanged.
+    std::fs::create_dir_all(root.join("vendor/grammars/cobol")).unwrap();
+    std::fs::write(
+        root.join("vendor/grammars/cobol/parser.c"),
+        "void cobol_parse(void) {}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("vendor/blob.bin"), [0u8, 1, 2, 3]).unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "non-indexable vendor files"]);
+
+    run_json(&root, &["--db", &db, "build", ".", "--manifest", "--force"]);
+    let after_non_indexable: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&map_path).unwrap()).unwrap();
+    assert_eq!(
+        after_non_indexable["indexed_hash"].as_str().unwrap(),
+        base_indexed
+    );
+    assert_eq!(
+        after_non_indexable["content_fingerprint"].as_str().unwrap(),
+        base_content
+    );
+
+    // An indexable tracked source under vendor/ enters generation_files and moves
+    // both indexed_hash and content_fingerprint.
+    std::fs::write(
+        root.join("vendor/lib.go"),
+        "package vendor\n\nfunc Helper() int { return 1 }\n",
+    )
+    .unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "tracked indexable vendor source"]);
+
+    run_json(&root, &["--db", &db, "build", ".", "--manifest", "--force"]);
+    let after_vendor_go: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&map_path).unwrap()).unwrap();
+    let vendor_indexed = after_vendor_go["indexed_hash"].as_str().unwrap().to_string();
+    let vendor_content = after_vendor_go["content_fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(vendor_indexed, base_indexed);
+    assert_ne!(vendor_content, base_content);
+
+    // Changing only vendor/lib.go contents keeps indexed_hash identical and moves
+    // content_fingerprint via the generation's content_hash.
+    std::fs::write(
+        root.join("vendor/lib.go"),
+        "package vendor\n\nfunc Helper() int { return 2 }\n",
+    )
+    .unwrap();
+    run_json(&root, &["--db", &db, "build", ".", "--manifest", "--force"]);
+    let edited_vendor: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&map_path).unwrap()).unwrap();
+    assert_eq!(
+        edited_vendor["indexed_hash"].as_str().unwrap(),
+        vendor_indexed
+    );
+    assert_ne!(
+        edited_vendor["content_fingerprint"].as_str().unwrap(),
+        vendor_content
+    );
+
+    // A capped manifest/stamp writes inventory_capped_from to repo_map.json,
+    // code_graph.json, and <db>.artifacts.json, and never skips as fresh.
+    let capped_build = run_json(
+        &root,
+        &[
+            "--db",
+            &db,
+            "build",
+            ".",
+            "--manifest",
+            "--max-indexed-files",
+            "1",
+            "--force",
+        ],
+    );
+    assert_eq!(
+        capped_build["manifest"]["freshness_source"],
+        serde_json::json!("unavailable")
+    );
+    assert!(
+        capped_build["manifest"]["freshness_unavailable_reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("capped"),
+        "{}",
+        capped_build["manifest"]
+    );
+    let capped_map: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&map_path).unwrap()).unwrap();
+    assert_eq!(
+        capped_map["meta"]["devmap_rust"]["inventory_capped_from"],
+        serde_json::json!(3)
+    );
+    let capped_graph: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(devmap_extract::paths::code_graph_path(&root)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        capped_graph["meta"]["devmap_rust"]["inventory_capped_from"],
+        serde_json::json!(3)
+    );
+    let stamp_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(format!("{db}.artifacts.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        stamp_json["inputs"]["inventory_capped_from"],
+        serde_json::json!(3)
+    );
+    let second_capped = run_json(
+        &root,
+        &[
+            "--db",
+            &db,
+            "build",
+            ".",
+            "--manifest",
+            "--max-indexed-files",
+            "1",
+            "--force",
+        ],
+    );
+    assert_eq!(
+        second_capped["manifest"]["artifacts_unchanged"],
+        serde_json::json!(false),
+        "a capped stamp must never short-circuit as current: {second_capped}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

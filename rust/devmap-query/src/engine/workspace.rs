@@ -54,15 +54,34 @@ pub fn workspace_search(
         // Each repository is asked for the *whole* budget's worth of hits; the
         // union is trimmed once at the end. Asking each for a slice would rank
         // within repositories instead of across them.
-        let response = if semantic {
-            engine.search_semantic(query, token_budget)?
+        //
+        // A store that opens but fails to answer `search` / `search_semantic`
+        // (e.g. damaged payload or malformed analysis JSON) is a gap in this
+        // repository, not a failure for the whole workspace: matching
+        // `link_candidates`, record it in `unavailable` so healthy repos still
+        // answer.
+        let search_result = if semantic {
+            engine.search_semantic(query, token_budget)
         } else {
             engine.search(Request {
                 query: query.to_string(),
                 token_budget,
                 min_confidence: 0.0,
                 max_depth: 1,
-            })?
+            })
+        };
+        let response = match search_result {
+            Ok(response) => response,
+            Err(error) => {
+                unavailable.push(RepoUnavailable {
+                    repo: name.clone(),
+                    reason: format!(
+                        "search against {} could not be completed ({error}), so none of its symbols were examined",
+                        opened.db_path.display()
+                    ),
+                });
+                continue;
+            }
         };
         if let ResolutionAvailability::Unavailable { reason } = &response.resolution {
             unavailable.push(RepoUnavailable {
