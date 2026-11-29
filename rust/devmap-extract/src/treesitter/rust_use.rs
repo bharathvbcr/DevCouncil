@@ -269,6 +269,7 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
     let mut foreign_derive_names: BTreeSet<String> = BTreeSet::new();
     let mut restricted: Vec<(usize, String)> = Vec::new();
     let mut cfg_spans: Vec<(usize, usize)> = Vec::new();
+    let mut cfg_attr_spans: Vec<(usize, usize)> = Vec::new();
     let mut method_impls: Vec<RustMethodImpl> = Vec::new();
     let mut derefs = BTreeSet::new();
     let mut blankets = BTreeSet::new();
@@ -492,9 +493,15 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
         if matches!(
             node.kind(),
             "function_item" | "impl_item" | "mod_item" | "use_declaration"
-        ) && rust_item_has_cfg_attribute(node, source)
-        {
-            cfg_spans.push((node.start_byte(), node.end_byte()));
+        ) {
+            if let Some(kind) = rust_item_cfg_kind(node, source) {
+                match kind {
+                    RustCfgKind::Cfg => cfg_spans.push((node.start_byte(), node.end_byte())),
+                    RustCfgKind::CfgAttr => {
+                        cfg_attr_spans.push((node.start_byte(), node.end_byte()))
+                    }
+                }
+            }
         }
         push_named_children(node, &mut stack);
     }
@@ -512,6 +519,8 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
     restricted.dedup();
     cfg_spans.sort();
     cfg_spans.dedup();
+    cfg_attr_spans.sort();
+    cfg_attr_spans.dedup();
     macro_calls.sort_by_key(|call| call.start);
     macro_calls.dedup();
     method_impls.sort();
@@ -523,6 +532,7 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
             item_macros: macros.into_iter().collect(),
             restricted_visibility: restricted,
             cfg_spans,
+            cfg_attr_spans,
             macros: Some(RustMacroFacts {
                 facts_version: RUST_MACRO_FACTS_VERSION,
                 no_std,
@@ -611,10 +621,17 @@ fn rust_collect_block_methods(block: Node, source: &str, out: &mut Vec<RustMetho
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RustCfgKind {
+    Cfg,
+    CfgAttr,
+}
+
 /// Whether the attributes written directly above `node` include a `#[cfg(..)]`
-/// gate. `#[cfg_attr(..)]` conditionally attaches an attribute to an item that
-/// still compiles, so it is kept separate and does not enter `cfg_spans`.
-fn rust_item_has_cfg_attribute(node: Node, source: &str) -> bool {
+/// gate or a `#[cfg_attr(..)]` conditional attribute, kept distinct so
+/// `#[cfg_attr(..)]` does not poison `cfg_spans` for `R-cfg`.
+fn rust_item_cfg_kind(node: Node, source: &str) -> Option<RustCfgKind> {
+    let mut has_cfg_attr = false;
     let mut previous = crate::parent_index::prev_sibling_of(node);
     while let Some(sibling) = previous {
         match sibling.kind() {
@@ -626,16 +643,18 @@ fn rust_item_has_cfg_attribute(node: Node, source: &str) -> bool {
                 let name_end = inner
                     .find(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
                     .unwrap_or(inner.len());
-                if &inner[..name_end] == "cfg" {
-                    return true;
+                match &inner[..name_end] {
+                    "cfg" => return Some(RustCfgKind::Cfg),
+                    "cfg_attr" => has_cfg_attr = true,
+                    _ => {}
                 }
             }
             "line_comment" | "block_comment" => {}
-            _ => return false,
+            _ => break,
         }
         previous = crate::parent_index::prev_sibling_of(sibling);
     }
-    false
+    has_cfg_attr.then_some(RustCfgKind::CfgAttr)
 }
 
 /// The std derives that emit an `impl` and nothing else.

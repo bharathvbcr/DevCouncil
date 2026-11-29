@@ -1683,7 +1683,13 @@ impl Daemon {
             extractions.iter().map(|ext| ext.file_path.as_str()),
         ));
         let resolution = resolver.resolve_all(&extractions)?;
-        let analysis = analyze_with_discovery(&extractions, &resolution, discovery);
+        let mut analysis = analyze_with_discovery(&extractions, &resolution, discovery);
+        // What `devmap build` records about its own resolver run, recorded the
+        // same way: this resolver read `DEVMAP_DISABLE_RUNG` too, and meets the
+        // same old payloads.
+        if let Some(reason) = resolver.degraded_reason() {
+            analysis.status = std::mem::take(&mut analysis.status).qualified_by(&reason);
+        }
         // The reading the carry-forward decision was made against, not a fresh
         // one: a checkout that landed while the resolve above was running must
         // leave the generation stamped at the HEAD it actually describes, so

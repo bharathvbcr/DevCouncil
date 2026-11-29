@@ -205,41 +205,47 @@ impl Resolver {
             && receiver.starts_with(|ch: char| ch.is_ascii_uppercase())
             && binding.is_none()
         {
+            let site = Site::of(reference.span.start_byte);
+            let skip_other_scope = self.rung_enabled(super::RUST_TYPE_PATH_RUNG)
+                && self
+                    .rust_site_scope
+                    .get(&ext.file_path)
+                    .is_some_and(|scope| {
+                        let scope_id = scope.scope_at(site.pos);
+                        self.rust_bound_only_in_other_scopes(&ext.file_path, scope_id, receiver)
+                    });
             let key = (family, receiver.to_string(), name.to_string());
-            if let Some((target_file, target_symbol)) =
-                self.type_methods.get(&key).and_then(|hits| {
-                    self.type_method_target(
-                        &ext.file_path,
-                        receiver,
-                        hits,
-                        Site::of(reference.span.start_byte),
-                    )
-                })
-            {
-                if matches!(
-                    self.rust_type_and_member_visible_at(
-                        family,
-                        &ext.file_path,
-                        Site::of(reference.span.start_byte),
+            if !skip_other_scope {
+                if let Some((target_file, target_symbol)) = self
+                    .type_methods
+                    .get(&key)
+                    .and_then(|hits| self.type_method_target(&ext.file_path, receiver, hits, site))
+                {
+                    if matches!(
+                        self.rust_type_and_member_visible_at(
+                            family,
+                            &ext.file_path,
+                            site,
+                            target_file,
+                            receiver,
+                            target_symbol,
+                        ),
+                        super::rust_site_scope::RustVisResult::Hidden { .. }
+                    ) {
+                        return None;
+                    }
+                    return Some(self.reference_edge(
+                        ext,
                         target_file,
-                        receiver,
                         target_symbol,
-                    ),
-                    super::rust_site_scope::RustVisResult::Hidden { .. }
-                ) {
-                    return None;
+                        reference,
+                        Resolution::ReceiverType {
+                            target_symbol: self.qualified_for(target_file, target_symbol),
+                            target_file: target_file.to_string(),
+                            receiver_type: receiver.to_string(),
+                        },
+                    ));
                 }
-                return Some(self.reference_edge(
-                    ext,
-                    target_file,
-                    target_symbol,
-                    reference,
-                    Resolution::ReceiverType {
-                        target_symbol: self.qualified_for(target_file, target_symbol),
-                        target_file: target_file.to_string(),
-                        receiver_type: receiver.to_string(),
-                    },
-                ));
             }
         }
 
@@ -337,7 +343,13 @@ impl Resolver {
                 Self::read_members(family, name)
                     .into_iter()
                     .find_map(|member| {
-                        self.implicit_receiver_target(&ext.file_path, family, caller, &member)
+                        self.implicit_receiver_target(
+                            &ext.file_path,
+                            family,
+                            caller,
+                            &member,
+                            reference.span.start_byte,
+                        )
                     })
             })?;
             match answer {
@@ -803,8 +815,13 @@ impl Resolver {
                         target_file,
                         target_symbol,
                         receiver_type,
-                    }) = self.implicit_receiver_target(&ext.file_path, family, caller, &member)
-                    {
+                    }) = self.implicit_receiver_target(
+                        &ext.file_path,
+                        family,
+                        caller,
+                        &member,
+                        reference.span.start_byte,
+                    ) {
                         return Some(self.reference_edge(
                             ext,
                             &target_file,

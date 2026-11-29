@@ -232,6 +232,11 @@ impl Resolver {
         path: &str,
     ) -> Vec<(String, Vec<String>)> {
         let mut found = Vec::new();
+        let inline_chain = self
+            .rust_site_scope
+            .get(file)
+            .map(|s| s.inline_chain_at(site.pos))
+            .unwrap_or_default();
         if path == "self" {
             if self.file_symbols.contains_key(file) {
                 found.push((file.to_string(), Vec::new()));
@@ -299,6 +304,30 @@ impl Resolver {
                 .collect();
             if !graph_hits.is_empty() {
                 return graph_hits;
+            }
+            if !inline_chain.is_empty() {
+                let scoped_hits: Vec<(String, Vec<String>)> = self
+                    .rust_module_graph
+                    .resolve_self_path_from(file, &inline_chain, &segs)
+                    .into_iter()
+                    .filter(|(f, _)| self.file_symbols.contains_key(f))
+                    .collect();
+                if !scoped_hits.is_empty() {
+                    return scoped_hits;
+                }
+            }
+            if let Some(scope) = self.rust_site_scope.get(file) {
+                let root_chain: Vec<String> = segs.iter().map(|s| (*s).to_string()).collect();
+                if scope.module_scope_for_chain(&root_chain).is_some() {
+                    return vec![(file.to_string(), root_chain)];
+                }
+                if !inline_chain.is_empty() {
+                    let mut candidate_chain = inline_chain.clone();
+                    candidate_chain.extend(root_chain);
+                    if scope.module_scope_for_chain(&candidate_chain).is_some() {
+                        return vec![(file.to_string(), candidate_chain)];
+                    }
+                }
             }
             let mut rel_hits = Vec::new();
             self.consider_module_rel(&mut rel_hits, &self.rust_call_base(file), tail);
@@ -390,6 +419,13 @@ impl Resolver {
             }
             RustPathRoot::Keyword | RustPathRoot::Ambiguous | RustPathRoot::Unknown => {}
         }
+        if let Some(scope) = self.rust_site_scope.get(file) {
+            let mut candidate = inline_chain;
+            candidate.extend(path.split("::").map(String::from));
+            if scope.module_scope_for_chain(&candidate).is_some() {
+                return vec![(file.to_string(), candidate)];
+            }
+        }
         Vec::new()
     }
 
@@ -420,7 +456,16 @@ impl Resolver {
             return None;
         }
         match self.rust_path_root(file, path) {
-            RustPathRoot::Unknown => None,
+            RustPathRoot::Unknown => {
+                if let Some(scope) = self.rust_site_scope.get(file) {
+                    let mut candidate = scope.inline_chain_at(site.pos);
+                    candidate.extend(path.split("::").map(String::from));
+                    if scope.module_scope_for_chain(&candidate).is_some() {
+                        return Some(Ok((file.to_string(), candidate)));
+                    }
+                }
+                None
+            }
             RustPathRoot::Ambiguous => Some(Err(())),
             RustPathRoot::Keyword | RustPathRoot::Crate(_) | RustPathRoot::Child => {
                 let mut hits = self.rust_module_targets_from(file, site, path);
@@ -512,10 +557,11 @@ impl Resolver {
             }
         };
         let allowed_kind = |kind: Option<SymbolKind>| {
-            kind == Some(SymbolKind::Function)
+            matches!(kind, Some(SymbolKind::Function | SymbolKind::Struct))
                 || (allow_unannotated_private && kind == Some(SymbolKind::Variable))
         };
-        if (bare_root_is_free || !Self::is_plain_ident(receiver))
+        if self.rust_interim_files.contains_key(file)
+            && (bare_root_is_free || !Self::is_plain_ident(receiver))
             && self.names_inline_modules_only(file, receiver)
         {
             if !allowed_kind(self.symbol_kind_in(file, callee))
@@ -535,9 +581,17 @@ impl Resolver {
         let bare_crate = bare_root_is_free
             && Self::is_plain_ident(receiver)
             && matches!(self.rust_path_root(file, receiver), RustPathRoot::Crate(_));
+        let bare_inline = bare_root_is_free
+            && Self::is_plain_ident(receiver)
+            && self.rust_site_scope.get(file).is_some_and(|s| {
+                let mut chain = s.inline_chain_at(site.pos);
+                chain.push(receiver.to_string());
+                s.module_scope_for_chain(&chain).is_some()
+            });
         if !Self::receiver_is_module_path(receiver)
             && !matches!(receiver, "crate" | "self" | "super")
             && !bare_crate
+            && !bare_inline
         {
             return None;
         }
@@ -546,16 +600,39 @@ impl Resolver {
             Some(Ok((module_file, inline_chain))) => {
                 if !inline_chain.is_empty() {
                     let scope = self.rust_site_scope.get(&module_file)?;
+                    let target_scope_id = scope.module_scope_for_chain(&inline_chain)?;
                     let decl_symbol = self.qualified_for(&module_file, callee);
-                    let in_expected_inline = scope.item_decls(&decl_symbol).is_some_and(|decls| {
-                        decls
-                            .iter()
-                            .any(|d| scope.module_chain_of(d.scope_id()) == inline_chain)
-                    });
+                    let in_expected_inline = scope
+                        .item_decls(&decl_symbol)
+                        .is_some_and(|decls| decls.iter().any(|d| d.scope_id() == target_scope_id));
                     if !in_expected_inline {
+                        if let Some(origin) = self
+                            .rust_item_origin(&module_file, target_scope_id, callee, &|kind| {
+                                allowed_kind(Some(kind))
+                            })
+                            .one()
+                        {
+                            let (target_file, target_name) = origin;
+                            let target_symbol = self.qualified_for(&target_file, &target_name);
+                            if let RustVisResult::Hidden { reason } =
+                                check_vis(&target_file, &target_symbol)
+                            {
+                                return Some(Resolution::Unresolved { reason });
+                            }
+                            return Some(Self::rust_module_resolution(
+                                file,
+                                &target_file,
+                                &target_symbol,
+                                receiver,
+                            ));
+                        }
                         return None;
                     }
-                    if !allowed_kind(self.symbol_kind_in(&module_file, callee)) {
+                    if !allowed_kind(self.rust_symbol_kind_at(
+                        &module_file,
+                        callee,
+                        target_scope_id,
+                    )) {
                         return None;
                     }
                     if let RustVisResult::Hidden { reason } = check_vis(&module_file, &decl_symbol)
@@ -569,7 +646,7 @@ impl Resolver {
                         receiver,
                     ));
                 }
-                let (decl_file, decl_name) =
+                let (mut decl_file, mut decl_name) =
                     self.declaring_site_from(LangFamily::Rust, file, site, &module_file, callee);
                 if decl_file == module_file && !self.rust_declared_file_level(&module_file, callee)
                 {
@@ -578,10 +655,22 @@ impl Resolver {
                     {
                         return Some(Resolution::Unresolved { reason });
                     }
+                    if let Some((barrel_file, barrel_name)) =
+                        self.rust_import_through_barrel(file, &module_file, callee)
+                    {
+                        decl_file = barrel_file;
+                        decl_name = barrel_name;
+                    } else if self
+                        .rust_site_scope
+                        .get(&module_file)
+                        .is_some_and(|s| s.is_known())
+                    {
+                        return None;
+                    }
                 }
                 let (target_file, target_symbol) =
                     self.lookup_in_package(&decl_file, &decl_name)?;
-                if !allowed_kind(self.symbol_kind_in(&target_file, &decl_name)) {
+                if !allowed_kind(self.rust_symbol_kind_at(&target_file, &decl_name, 0)) {
                     return None;
                 }
                 if let RustVisResult::Hidden { reason } = check_vis(&target_file, &target_symbol) {
@@ -600,49 +689,93 @@ impl Resolver {
         if !Self::is_plain_ident(type_name) {
             return None;
         }
-        let (module_file, _inline_chain) =
+        let (module_file, inline_chain) =
             match self.rust_exact_module_target_from(file, site, module_path) {
                 Some(Ok(hit)) => hit,
                 _ => return None,
             };
-        let (type_file, type_name_resolved) =
-            self.declaring_site_from(LangFamily::Rust, file, site, &module_file, type_name);
-        if type_file == module_file && !self.rust_declared_file_level(&module_file, type_name) {
-            if let Some(reason) =
-                self.rust_restricted_hidden_reason(file, site, &module_file, type_name)
-            {
-                return Some(Resolution::Unresolved { reason });
+        let home = if !inline_chain.is_empty() {
+            let scope = self.rust_site_scope.get(&module_file)?;
+            let target_scope_id = scope.module_scope_for_chain(&inline_chain)?;
+            let decl_symbol = self.qualified_for(&module_file, type_name);
+            let in_expected_inline = scope
+                .item_decls(&decl_symbol)
+                .is_some_and(|decls| decls.iter().any(|d| d.scope_id() == target_scope_id))
+                && self
+                    .rust_symbol_kind_at(&module_file, type_name, target_scope_id)
+                    .is_some_and(Self::rust_type_kind);
+            if in_expected_inline {
+                (module_file, type_name.to_string())
+            } else {
+                self.rust_item_origin(
+                    &module_file,
+                    target_scope_id,
+                    type_name,
+                    &Self::rust_type_kind,
+                )
+                .one()?
             }
-        }
-        let type_name = type_name_resolved;
-        if !self
-            .symbol_kind_in(&type_file, &type_name)
-            .is_some_and(Self::rust_type_kind)
-        {
-            return None;
-        }
+        } else {
+            let (type_file, type_name_resolved) =
+                self.declaring_site_from(LangFamily::Rust, file, site, &module_file, type_name);
+            if type_file == module_file && !self.rust_declared_file_level(&module_file, type_name) {
+                if let Some(reason) =
+                    self.rust_restricted_hidden_reason(file, site, &module_file, type_name)
+                {
+                    return Some(Resolution::Unresolved { reason });
+                }
+                self.rust_import_through_barrel(file, &module_file, type_name)
+                    .filter(|(f, n)| {
+                        self.rust_symbol_kind_at(f, n, 0)
+                            .is_some_and(Self::rust_type_kind)
+                    })?
+            } else {
+                if !self
+                    .rust_symbol_kind_at(&type_file, &type_name_resolved, 0)
+                    .is_some_and(Self::rust_type_kind)
+                {
+                    return None;
+                }
+                (type_file, type_name_resolved)
+            }
+        };
         let hits =
             self.type_methods
-                .get(&(LangFamily::Rust, type_name.clone(), callee.to_string()))?;
-        let mut matched: Vec<&(String, String)> =
-            hits.iter().filter(|(path, _)| path == &type_file).collect();
-        matched.sort();
-        matched.dedup();
-        let (target_file, target_symbol) = Self::one_cfg_identity(&matched)?;
+                .get(&(LangFamily::Rust, home.1.clone(), callee.to_string()))?;
+        let (target_file, target_symbol) = if self.rung_enabled(super::RUST_TYPE_PATH_RUNG) {
+            let site_scope_id = self
+                .rust_site_scope
+                .get(file)
+                .map_or(0, |s| s.scope_at(site.pos));
+            match self.rust_pick_method(&home, hits, callee, file, site_scope_id) {
+                super::rust_site_scope::RustPick::One(only) => only,
+                super::rust_site_scope::RustPick::None => return None,
+                super::rust_site_scope::RustPick::Abstain(reason) => {
+                    return Some(Resolution::Unresolved { reason });
+                }
+            }
+        } else {
+            let mut matched: Vec<&(String, String)> =
+                hits.iter().filter(|(path, _)| path == &home.0).collect();
+            matched.sort();
+            matched.dedup();
+            let (tf, ts) = Self::one_cfg_identity(&matched)?;
+            (tf.clone(), ts.clone())
+        };
         if let RustVisResult::Hidden { reason } = self.rust_type_and_member_visible_at(
             LangFamily::Rust,
             file,
             site,
-            target_file,
-            &type_name,
-            target_symbol,
+            &target_file,
+            &home.1,
+            &target_symbol,
         ) {
             return Some(Resolution::Unresolved { reason });
         }
         Some(Resolution::ReceiverType {
-            target_symbol: target_symbol.clone(),
-            target_file: target_file.clone(),
-            receiver_type: type_name,
+            target_symbol,
+            target_file,
+            receiver_type: home.1,
         })
     }
 

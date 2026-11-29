@@ -646,7 +646,42 @@ impl Resolver {
                         self.type_methods
                             .get(&(family, sub.clone(), method.to_string()))
                     {
-                        candidates.extend(hits.iter().cloned());
+                        if family == LangFamily::Rust {
+                            for (hit_file, hit_symbol) in hits {
+                                if let Some(records) = self.rust_method_impls.get(&(
+                                    hit_file.clone(),
+                                    sub.clone(),
+                                    method.to_string(),
+                                )) {
+                                    let matching: Vec<_> = records
+                                        .iter()
+                                        .filter(|r| r.symbol.is_empty() || r.symbol == *hit_symbol)
+                                        .collect();
+                                    let check = if matching.is_empty() {
+                                        records.iter().collect::<Vec<_>>()
+                                    } else {
+                                        matching
+                                    };
+                                    let matches_protocol =
+                                        check.iter().any(|rec| match &rec.kind {
+                                            devmap_extract::model::RustImplKind::TraitImpl {
+                                                trait_path,
+                                            } => {
+                                                trait_path.rsplit("::").next().unwrap_or(trait_path)
+                                                    == protocol
+                                            }
+                                            _ => false,
+                                        });
+                                    if matches_protocol {
+                                        candidates.insert((hit_file.clone(), hit_symbol.clone()));
+                                    }
+                                } else if !self.rust_impl_row_files.contains(hit_file.as_str()) {
+                                    candidates.insert((hit_file.clone(), hit_symbol.clone()));
+                                }
+                            }
+                        } else {
+                            candidates.extend(hits.iter().cloned());
+                        }
                     }
                     next.push(sub.clone());
                 }

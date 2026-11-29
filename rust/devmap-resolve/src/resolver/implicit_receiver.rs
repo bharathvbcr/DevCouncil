@@ -25,6 +25,7 @@ impl Resolver {
         family: LangFamily,
         caller_symbol: &str,
         method: &str,
+        site_pos: usize,
     ) -> Option<ImplicitReceiverAnswer> {
         let enclosing = self.self_type_at(file, family, caller_symbol)?;
         // The caller's declaring type is an exact identity even when another
@@ -46,6 +47,22 @@ impl Resolver {
             }
             if local.len() > 1 {
                 return None;
+            }
+            // Rust: the `impl` that declares the method may sit in another file
+            // of the crate. The type is the caller's own, read as its file reads it.
+            if family == LangFamily::Rust {
+                if let Some((target_file, target_symbol)) =
+                    self.rust_self_method_elsewhere(file, site_pos, &enclosing, method, hits)
+                {
+                    return Some(self.implicit_receiver_unique(
+                        family,
+                        &enclosing,
+                        method,
+                        target_file,
+                        target_symbol,
+                        enclosing.clone(),
+                    ));
+                }
             }
         }
         let flat = self.supertype_method(family, vec![enclosing.clone()], method);

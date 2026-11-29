@@ -189,43 +189,55 @@ impl S {
 mod always_mod {}
 "#;
 
-    let spans = scope_facts(source).cfg_spans;
-    let in_cfg = |needle: &str| {
+    let facts = scope_facts(source);
+    let spans = &facts.cfg_spans;
+    let attr_spans = &facts.cfg_attr_spans;
+    let in_spans = |haystack: &[(usize, usize)], needle: &str| {
         let pos = source.find(needle).unwrap();
-        spans.iter().any(|(start, end)| *start <= pos && pos < *end)
+        haystack
+            .iter()
+            .any(|(start, end)| *start <= pos && pos < *end)
     };
 
     assert!(
-        in_cfg("use a::b"),
+        in_spans(spans, "use a::b"),
         "cfg use must be in cfg_spans: {spans:?}"
     );
     assert!(
-        in_cfg("fn gated"),
+        in_spans(spans, "fn gated"),
         "spaced cfg fn must be in cfg_spans: {spans:?}"
     );
     assert!(
-        in_cfg("impl S {\n    fn unix_only"),
+        in_spans(spans, "impl S {\n    fn unix_only"),
         "spaced cfg impl must be in cfg_spans: {spans:?}"
     );
     assert!(
-        in_cfg("mod tests"),
+        in_spans(spans, "mod tests"),
         "cfg mod must be in cfg_spans: {spans:?}"
     );
 
     assert!(
-        !in_cfg("use c::d"),
+        !in_spans(spans, "use c::d"),
         "cfg_attr must not poison cfg_spans on use: {spans:?}"
     );
     assert!(
-        !in_cfg("fn docs_cfg_attr"),
+        !in_spans(spans, "fn docs_cfg_attr"),
         "cfg_attr must not poison cfg_spans on fn: {spans:?}"
     );
     assert!(
-        !in_cfg("impl S {\n    fn always_compiled"),
+        !in_spans(spans, "impl S {\n    fn always_compiled"),
         "cfg_attr must not poison cfg_spans on impl: {spans:?}"
     );
     assert!(
-        !in_cfg("mod always_mod"),
+        !in_spans(spans, "mod always_mod"),
         "cfg_attr must not poison cfg_spans on mod: {spans:?}"
+    );
+    assert!(
+        in_spans(attr_spans, "use c::d"),
+        "cfg_attr use must be recorded separately in cfg_attr_spans: {attr_spans:?}"
+    );
+    assert!(
+        in_spans(attr_spans, "fn docs_cfg_attr"),
+        "cfg_attr fn must be recorded separately in cfg_attr_spans: {attr_spans:?}"
     );
 }

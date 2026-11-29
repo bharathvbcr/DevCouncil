@@ -88,6 +88,11 @@ impl Resolver {
         self.rust_site_scope.clear();
         self.rust_import_targets.clear();
         self.rust_cfg_bodies.clear();
+        self.rust_interim_files.clear();
+        self.rust_method_impls.clear();
+        self.rust_impl_row_files.clear();
+        self.rust_aliased_names.clear();
+        self.uppercase_local_names.clear();
         self.rust_deref_targets.clear();
         self.rust_blanket_methods.clear();
         self.rust_crate_of_file = extractions
@@ -299,6 +304,10 @@ impl Resolver {
             self.file_symbols.insert(ext.file_path.clone(), file_syms);
             self.index_entry_names(ext);
             for (scope, local) in &ext.scope_locals {
+                if local.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    self.uppercase_local_names
+                        .insert((ext.file_path.clone(), local.clone()));
+                }
                 self.scope_locals
                     .insert((ext.file_path.clone(), scope.clone(), local.clone()));
             }
@@ -356,6 +365,51 @@ impl Resolver {
             }
             if ext.language == "rust" {
                 let scope = super::rust_site_scope::RustFileScope::build(ext);
+                if !scope.is_known() {
+                    self.rust_interim_files
+                        .insert(ext.file_path.clone(), "rust_scope_facts_missing");
+                } else if let Some(facts) = ext.rust_scope_facts.as_ref() {
+                    if !facts.method_impls.is_empty() {
+                        self.rust_impl_row_files.insert(ext.file_path.clone());
+                        let by_span: BTreeMap<(usize, usize), &str> = ext
+                            .symbols
+                            .iter()
+                            .filter(|sym| sym.kind == SymbolKind::Method)
+                            .map(|sym| {
+                                (
+                                    (sym.span.start_byte, sym.span.end_byte),
+                                    sym.qualified_name.as_str(),
+                                )
+                            })
+                            .collect();
+                        for impl_entry in &facts.method_impls {
+                            let tail = impl_entry
+                                .owner
+                                .rsplit("::")
+                                .next()
+                                .unwrap_or(&impl_entry.owner)
+                                .to_string();
+                            let symbol = by_span
+                                .get(&(impl_entry.span.start_byte, impl_entry.span.end_byte))
+                                .copied()
+                                .unwrap_or("")
+                                .to_string();
+                            self.rust_method_impls
+                                .entry((
+                                    ext.file_path.clone(),
+                                    tail,
+                                    impl_entry.method_name.clone(),
+                                ))
+                                .or_default()
+                                .push(super::rust_site_scope::RustImplRecord {
+                                    owner: impl_entry.owner.clone(),
+                                    symbol,
+                                    kind: impl_entry.kind.clone(),
+                                    module: impl_entry.module.clone(),
+                                });
+                        }
+                    }
+                }
                 for sym in &ext.symbols {
                     if scope.is_under_cfg(sym.span.start_byte) {
                         self.rust_cfg_bodies
@@ -950,6 +1004,9 @@ impl Resolver {
                                     .flatten()
                             })
                             .unwrap_or(name.as_str());
+                        if ext.language == "rust" && local != name && local != "." && local != "_" {
+                            self.rust_aliased_names.insert(local.to_string());
+                        }
                         let spec = Self::import_spec_for_name(&imp.module_specifier, name);
                         // A Swift kinded import (`import struct Foundation.Date`)
                         // names a **module**, not a file. `resolve_import_path`
@@ -1592,6 +1649,10 @@ impl Resolver {
                     ReferenceKind::Type | ReferenceKind::TypeQualifier
                 ) && !reference.name.is_empty()
                 {
+                    if receiver.starts_with(|c: char| c.is_ascii_uppercase()) {
+                        self.uppercase_local_names
+                            .insert((ext.file_path.clone(), receiver.clone()));
+                    }
                     // Qualifiers are namespaced apart from bare type names so a
                     // package called `Foo` and a type called `Foo` cannot
                     // overwrite one another.

@@ -1023,11 +1023,19 @@ fn run_build(
     // a later `devmap manifest` reading the store inherits it rather
     // than recomputing a clean answer. The inventory is the one taken
     // beside the scan, manifests included.
-    let analysis = devmap_analyze::analyze_with_discovery(
+    let mut analysis = devmap_analyze::analyze_with_discovery(
         &extractions,
         &resolution,
         discovery_inventory.coverage(),
     );
+    // What the resolver knows about its own run and the analysis cannot see: a
+    // rung switched off (`DEVMAP_DISABLE_RUNG`) makes a measurement, not a map,
+    // and Rust files that carry payloads from before the scope facts abstain.
+    // The persisted status says so, so neither can pass as a complete store.
+    if let Some(reason) = resolver.degraded_reason() {
+        progress.display.diagnostic(format_args!("{reason}"));
+        analysis.status = std::mem::take(&mut analysis.status).qualified_by(&reason);
+    }
 
     let opts = GenerationWriteOpts {
         affected_paths: match (&affected, split_csv(affected_flag)) {
@@ -2215,7 +2223,45 @@ fn affected_closure(
         }
     }
 
-    let mut affected = changed;
+    let mut affected = changed.clone();
+    // Adding, removing, or retargeting a `mod foo;` / `#[path = "..."] mod foo;`
+    // changes the crate membership and `pub(super)`/`pub(crate)` visibility of
+    // the target module without changing any symbol names in the declaring file.
+    let by_path: BTreeMap<&str, &devmap_extract::model::Extraction> = extractions
+        .iter()
+        .map(|ext| (ext.file_path.as_str(), ext))
+        .collect();
+    let mut mod_targets: Vec<String> = Vec::new();
+    for file in changed.iter().filter(|path| path.ends_with(".rs")) {
+        let current_mods = by_path
+            .get(file.as_str())
+            .map(|ext| rust_mod_decls_of(ext))
+            .unwrap_or_default();
+        let previous_mods = store
+            .latest_extraction_for_path(file)?
+            .map(|ext| rust_mod_decls_of(&ext))
+            .unwrap_or_default();
+        if current_mods == previous_mods {
+            continue;
+        }
+        for (mod_name, spec) in current_mods
+            .symmetric_difference(&previous_mods)
+            .chain(current_mods.iter())
+        {
+            for candidate in rust_mod_target_candidates(file, mod_name, spec) {
+                if by_path.contains_key(candidate.as_str()) {
+                    mod_targets.push(candidate);
+                }
+            }
+        }
+    }
+    for target in mod_targets {
+        if affected.insert(target.clone()) {
+            if let Some(names) = current_symbols.get(target.as_str()) {
+                changed_names.extend(names.iter().map(|s| (*s).to_string()));
+            }
+        }
+    }
     if !changed_names.is_empty() {
         for extraction in extractions {
             if affected.contains(&extraction.file_path) {
@@ -2246,6 +2292,56 @@ fn affected_closure(
         return Ok(None);
     }
     Ok(Some(affected))
+}
+
+fn rust_mod_decls_of(
+    ext: &devmap_extract::model::Extraction,
+) -> std::collections::BTreeSet<(String, String)> {
+    ext.imports
+        .iter()
+        .filter_map(|imp| {
+            let name = devmap_extract::model::rust_mod_declaration_name(&imp.raw_import)?;
+            Some((name.to_string(), imp.module_specifier.clone()))
+        })
+        .collect()
+}
+
+fn rust_mod_target_candidates(declarer: &str, mod_name: &str, spec: &str) -> Vec<String> {
+    let dir = declarer.rsplit_once('/').map_or("", |(d, _)| d);
+    let file_name = declarer.rsplit('/').next().unwrap_or(declarer);
+    let join = |base: &str, rel: &str| {
+        let mut parts: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
+        for seg in rel.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                s => parts.push(s),
+            }
+        }
+        parts.join("/")
+    };
+    let mut out = Vec::new();
+    let tail = spec.strip_prefix("self::").unwrap_or(spec);
+    if tail.contains('/') || tail.ends_with(".rs") || tail.starts_with('.') {
+        out.push(join(dir, tail));
+        return out;
+    }
+    let is_mod_root = matches!(file_name, "lib.rs" | "main.rs" | "mod.rs");
+    let base = if is_mod_root {
+        dir.to_string()
+    } else {
+        let stem = file_name.strip_suffix(".rs").unwrap_or(file_name);
+        if dir.is_empty() {
+            stem.to_string()
+        } else {
+            format!("{dir}/{stem}")
+        }
+    };
+    out.push(join(&base, &format!("{mod_name}.rs")));
+    out.push(join(&base, &format!("{mod_name}/mod.rs")));
+    out
 }
 
 /// The summary rows for calls the resolver could not tie to a definition.
@@ -2742,6 +2838,61 @@ mod tests {
         assert!(
             reuse_must_fall_back(&reused, Some(&saved), &gapped, &limits),
             "a budget gap while files were reused resolves every file again"
+        );
+    }
+
+    #[test]
+    fn affected_closure_invalidates_rust_mod_and_path_targets_without_symbol_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-mod-closure-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let db = dir.join("devmap.sqlite");
+        let store = Store::open(&db).unwrap();
+
+        let ext_sub = devmap_extract::extract_file("src/sub.rs", "pub(super) fn f() {}\n");
+        let ext_alt = devmap_extract::extract_file("src/alt.rs", "pub(super) fn f() {}\n");
+        let ext_lib_v1 = devmap_extract::extract_file("src/lib.rs", "mod sub;\n");
+        let mut exts_v1 = vec![ext_lib_v1, ext_sub.clone(), ext_alt.clone()];
+        let mut exts_v2_rest = vec![ext_sub, ext_alt];
+        for i in 0..6 {
+            let filler = devmap_extract::extract_file(
+                &format!("src/u{i}.rs"),
+                &format!("pub fn unused_{i}() {{}}\n"),
+            );
+            exts_v1.push(filler.clone());
+            exts_v2_rest.push(filler);
+        }
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts_v1);
+        let resolution = resolver.resolve_all(&exts_v1).unwrap();
+        let analysis =
+            devmap_analyze::analyze_with_discovery(&exts_v1, &resolution, Default::default());
+        store
+            .save_generation(&exts_v1, &resolution, &analysis)
+            .unwrap();
+
+        let ext_lib_v2 =
+            devmap_extract::extract_file("src/lib.rs", "#[path = \"alt.rs\"] mod sub;\n");
+        let mut exts_v2 = vec![ext_lib_v2];
+        exts_v2.extend(exts_v2_rest);
+        let affected = affected_closure(&store, &exts_v2)
+            .unwrap()
+            .expect("narrowed closure");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(affected.contains("src/lib.rs"), "{affected:?}");
+        assert!(
+            affected.contains("src/sub.rs"),
+            "previous mod target must be invalidated: {affected:?}"
+        );
+        assert!(
+            affected.contains("src/alt.rs"),
+            "new #[path] mod target must be invalidated: {affected:?}"
         );
     }
 }

@@ -189,6 +189,8 @@ mod rust_missing_scope_facts;
 #[cfg(feature = "parse")]
 mod rust_module_paths;
 #[cfg(feature = "parse")]
+mod rust_name_scope;
+#[cfg(feature = "parse")]
 mod rust_qualified_path_calls;
 #[cfg(feature = "parse")]
 mod rust_qualified_super_calls;
@@ -198,6 +200,8 @@ mod rust_same_file_typed_receiver;
 mod rust_self_type;
 #[cfg(feature = "parse")]
 mod rust_trait_dispatch;
+#[cfg(feature = "parse")]
+mod rust_type_paths;
 #[cfg(feature = "parse")]
 mod same_file_type_position;
 #[cfg(feature = "parse")]

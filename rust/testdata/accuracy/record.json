@@ -1696,7 +1696,7 @@
         "found": 2,
         "truly_dead": 2
       },
-      "devmap_commit": "ee8f4212551e7d6ba6a7d59d3bf0edbe50bdfe3f",
+      "devmap_commit": "73224a6aaa5aa08a98a00579bd240e59447c7e44",
       "expected_edge_rows": 52,
       "forbid_any_tier_rows": 3,
       "forbid_rows": 7,
@@ -1718,7 +1718,7 @@
         "found": 1,
         "truly_dead": 1
       },
-      "devmap_commit": "ee8f4212551e7d6ba6a7d59d3bf0edbe50bdfe3f",
+      "devmap_commit": "73224a6aaa5aa08a98a00579bd240e59447c7e44",
       "expected_edge_rows": 70,
       "forbid_any_tier_rows": 5,
       "forbid_rows": 13,
@@ -1740,7 +1740,7 @@
         "found": 102,
         "truly_dead": 102
       },
-      "devmap_commit": "ee8f4212551e7d6ba6a7d59d3bf0edbe50bdfe3f",
+      "devmap_commit": "73224a6aaa5aa08a98a00579bd240e59447c7e44",
       "expected_edge_rows": 79,
       "forbid_any_tier_rows": 30,
       "forbid_rows": 44,
@@ -1762,20 +1762,20 @@
         "found": 1,
         "truly_dead": 1
       },
-      "devmap_commit": "ee8f4212551e7d6ba6a7d59d3bf0edbe50bdfe3f",
+      "devmap_commit": "73224a6aaa5aa08a98a00579bd240e59447c7e44",
       "expected_edge_rows": 203,
       "forbid_any_tier_rows": 69,
       "forbid_rows": 82,
-      "high_edges_correct": 192,
-      "high_edges_false": 3,
+      "high_edges_correct": 193,
+      "high_edges_false": 2,
       "honest_miss": {
-        "absent": 2,
+        "absent": 1,
         "rate": 1.0,
-        "recorded": 2
+        "recorded": 1
       },
-      "precision_at_0.9": 0.985,
-      "present": 201,
-      "recall": 0.99
+      "precision_at_0.9": 0.99,
+      "present": 202,
+      "recall": 0.995
     },
     "swift": {
       "dead": {
@@ -1784,7 +1784,7 @@
         "found": 2,
         "truly_dead": 2
       },
-      "devmap_commit": "ee8f4212551e7d6ba6a7d59d3bf0edbe50bdfe3f",
+      "devmap_commit": "73224a6aaa5aa08a98a00579bd240e59447c7e44",
       "expected_edge_rows": 117,
       "forbid_any_tier_rows": 10,
       "forbid_rows": 17,
@@ -1806,7 +1806,7 @@
         "found": 4,
         "truly_dead": 4
       },
-      "devmap_commit": "ee8f4212551e7d6ba6a7d59d3bf0edbe50bdfe3f",
+      "devmap_commit": "73224a6aaa5aa08a98a00579bd240e59447c7e44",
       "expected_edge_rows": 111,
       "forbid_any_tier_rows": 31,
       "forbid_rows": 33,

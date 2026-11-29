@@ -210,6 +210,7 @@ impl Resolver {
                     }
                 }
                 let mut local_candidates: BTreeMap<(&str, bool), Arc<GlobalCandidates>> = BTreeMap::new();
+                let mut rust_cache = super::rust_site_scope::RustPathCache::default();
                 let mut edges: Vec<ResolvedEdge> = Vec::new();
                 let mut unresolved: Vec<UnresolvedReference> = Vec::new();
                 let mut package_groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -1011,6 +1012,7 @@ impl Resolver {
                                 family,
                                 caller,
                                 &call.callee_name,
+                                call.span.start_byte,
                             ) {
                                 Some(ImplicitReceiverAnswer::Unique {
                                     target_file,
@@ -1539,6 +1541,20 @@ impl Resolver {
                         }
                     }
 
+                    // 2d0. Rust: `Type::assoc_fn()` / `Self::assoc_fn()`, asked
+                    // before 2d. Scope names the declaration (`R-use-scope`),
+                    // and the method is picked by `R-inherent` (inherent >
+                    // trait decl > trait impl in scope).
+                    if resolution.is_none() && family == LangFamily::Rust && !implicit_candidate {
+                        if let Some(recv) = call.receiver_expr.as_deref() {
+                            if let Some(found) =
+                                self.rust_type_path_call(ext, call, recv, &mut rust_cache)
+                            {
+                                resolution = Some(Arc::new(found));
+                            }
+                        }
+                    }
+
                     // 2d. A receiver that *is* a type names it directly:
                     // `PdgBuilder::new()`, `Config.default()`. There is no
                     // binding to look up because nothing was bound — the type is
@@ -1577,7 +1593,24 @@ impl Resolver {
                                                 .is_some_and(|ch| ch.is_uppercase())
                                     }),
                             );
+                            let rust_site_scope_id = (family == LangFamily::Rust
+                                && self.rung_enabled(super::RUST_TYPE_PATH_RUNG))
+                            .then(|| {
+                                self.rust_site_scope
+                                    .get(&ext.file_path)
+                                    .map(|s| s.scope_at(call.span.start_byte))
+                            })
+                            .flatten();
                             for type_name in type_spellings {
+                                if let Some(scope_id) = rust_site_scope_id {
+                                    if self.rust_bound_only_in_other_scopes(
+                                        &ext.file_path,
+                                        scope_id,
+                                        type_name,
+                                    ) {
+                                        continue;
+                                    }
+                                }
                                 let key =
                                     (family, type_name.to_string(), call.callee_name.clone());
                                 if let Some(hits) = self.type_methods.get(&key) {
@@ -1866,6 +1899,7 @@ impl Resolver {
                                 family,
                                 caller,
                                 &call.callee_name,
+                                call.span.start_byte,
                             ) {
                                 if family == LangFamily::Swift
                                     || self.jvm_bare_member_is_provable(
@@ -1954,6 +1988,7 @@ impl Resolver {
                                 family,
                                 caller,
                                 &call.callee_name,
+                                call.span.start_byte,
                             ) {
                                 resolution = Some(Arc::new(Resolution::ReceiverType {
                                     target_symbol,

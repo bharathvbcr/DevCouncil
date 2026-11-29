@@ -1910,6 +1910,12 @@ pub struct RustScopeFacts {
     /// attribute: two bodies of one method that both sit in such spans are
     /// alternatives, not two impls.
     pub cfg_spans: Vec<(usize, usize)>,
+    /// Spans of the functions, impl blocks, modules and `use` items carrying
+    /// `#[cfg_attr(..)]` directly above them, kept separate from `cfg_spans`
+    /// so `#[cfg_attr]` does not gate `R-cfg` while macro-rebinding checks
+    /// continue to observe it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cfg_attr_spans: Vec<(usize, usize)>,
     /// The macros invoked in item or statement position and the ones defined.
     /// `None` is "not recorded" (a payload written before they were), which a
     /// reader must treat as unknown, never as "no macros".

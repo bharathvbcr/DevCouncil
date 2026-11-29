@@ -19,9 +19,9 @@
   },
   "rust": {
     "forbid_any_tier_rows": 69,
-    "known_failing": 5,
+    "known_failing": 3,
     "positive_rows": 203,
-    "present": 201
+    "present": 202
   },
   "swift": {
     "forbid_any_tier_rows": 10,
