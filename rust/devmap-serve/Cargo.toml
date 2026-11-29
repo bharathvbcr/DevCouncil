@@ -33,6 +33,10 @@ anyhow.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# Lets `mcp` tests trigger a panic while `Store.conn` is held via
+# `devmap_store::db::set_generation_read_pause`. Resolver 3 keeps this out of
+# non-test builds.
+devmap-store = { path = "../devmap-store", default-features = false, features = ["test-hooks"] }
 # The upgrade test has to age a stored generation's payload identity, which is
 # what installing a new kernel over an old store does. There is no equivalent on
 # the public Store API and adding a raw-SQL escape hatch to it purely for tests
