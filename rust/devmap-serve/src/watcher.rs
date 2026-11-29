@@ -38,6 +38,9 @@ struct IgnoreVerdictCache {
     /// with the verdicts whenever a rule file changes — so an edit that fixes
     /// the line stops the message, and one that breaks a new line prints it.
     reported_rule_problems: BTreeSet<String>,
+    /// Whether an unreadable/broken root `.git` metadata pointer has already
+    /// been warned about on this watcher loop.
+    warned_broken_git_metadata: bool,
 }
 
 impl IgnoreVerdictCache {
@@ -375,10 +378,35 @@ pub const GIT_HEAD_SENTINEL: &str = "\u{0}devmap:git-head-changed";
 ///
 /// `.git/index` is excluded on purpose: it changes on `git add` with no change
 /// to the working tree, and the working tree is what the graph describes.
+#[cfg(test)]
 fn is_git_ref_event(root: &Path, path: &Path) -> anyhow::Result<bool> {
-    let dirs = match git_metadata(root)? {
-        Some(metadata) => vec![metadata.git_dir, metadata.common_dir],
-        None => vec![root.join(".git")],
+    let mut warned = false;
+    is_git_ref_event_with(root, path, &mut warned)
+}
+
+fn is_git_ref_event_with(
+    root: &Path,
+    path: &Path,
+    warned_broken_git: &mut bool,
+) -> anyhow::Result<bool> {
+    let dirs = match git_metadata(root) {
+        Ok(Some(metadata)) => {
+            *warned_broken_git = false;
+            vec![metadata.git_dir, metadata.common_dir]
+        }
+        Ok(None) => {
+            *warned_broken_git = false;
+            vec![root.join(".git")]
+        }
+        Err(error) => {
+            if !*warned_broken_git {
+                *warned_broken_git = true;
+                warn!(
+                    "cannot resolve Git metadata for {root:?}: {error}; falling back to local .git ref matching"
+                );
+            }
+            vec![root.join(".git")]
+        }
     };
     Ok(dirs.iter().any(|dir| {
         let Ok(relative) = path.strip_prefix(dir) else {
@@ -570,7 +598,8 @@ fn watch_event_paths(
                 // Checked before the ignore rules, because `.git/` is pruned by
                 // them and this is the one thing inside it the daemon has to
                 // see.
-                match is_git_ref_event(root, &path) {
+                match is_git_ref_event_with(root, &path, &mut ignore_cache.warned_broken_git_metadata)
+                {
                     Ok(true) => return Some(GIT_HEAD_SENTINEL.to_string()),
                     Ok(false) => {}
                     Err(error) => {
@@ -624,10 +653,16 @@ fn offer_watch_event(
     backlog: &WatchBacklog,
     event: notify::Result<notify::Event>,
 ) {
+    if crate::diag::enabled() {
+        crate::diag::event("t1_raw", &format!("{event:?}"));
+    }
     // Counted before the send so the consumer's decrement can never run first.
     backlog.0.queued.fetch_add(1, Ordering::SeqCst);
     if tx.try_send(event).is_err() {
         backlog.0.queued.fetch_sub(1, Ordering::SeqCst);
+        if crate::diag::enabled() {
+            crate::diag::event("overflow_refused", "");
+        }
         overflowed.store(true, Ordering::SeqCst);
     }
 }
@@ -736,12 +771,26 @@ fn run_watch_loop<F: Fn(Vec<String>)>(
         }
         let now = Instant::now();
         if let Some(paths) = buffer.take_ready(now) {
+            if crate::diag::enabled() {
+                crate::diag::event("t2b_flush", &format!("{paths:?}"));
+            }
             callback(paths);
         }
         backlog.buffer_changed(&buffer);
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(Ok(event)) => {
+                let diag_desc = if crate::diag::enabled() {
+                    format!("{:?}/{:?}", event.kind, event.paths)
+                } else {
+                    String::new()
+                };
                 let admitted = watch_event_paths(root, event, &mut ignore_cache);
+                if crate::diag::enabled() {
+                    crate::diag::event(
+                        "t2_filter",
+                        &format!("{diag_desc} -> admitted={admitted:?}"),
+                    );
+                }
                 buffer.push(admitted, Instant::now());
                 backlog.event_consumed(&buffer);
             }
@@ -752,6 +801,9 @@ fn run_watch_loop<F: Fn(Vec<String>)>(
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if let Some(paths) = buffer.take_ready(Instant::now()) {
+                    if crate::diag::enabled() {
+                        crate::diag::event("t2b_flush", &format!("{paths:?}"));
+                    }
                     callback(paths);
                 }
                 backlog.buffer_changed(&buffer);
@@ -809,30 +861,38 @@ pub fn start_file_watcher_observed<P: AsRef<Path>, F: Fn(Vec<String>) + Send + '
     watcher
         .watch(&root, RecursiveMode::Recursive)
         .map_err(|error| explain_watch_error(error, "watch", &root, &read_watch_limits()))?;
-    if let Some(metadata) = git_metadata(&root)? {
-        // Linked worktrees keep HEAD and shared refs/excludes outside the source
-        // root. Watch only metadata surfaces, never shared object storage.
-        let mut watched = BTreeSet::new();
-        for (path, recursive) in [
-            (metadata.git_dir, false),
-            (metadata.common_dir.clone(), false),
-            (metadata.common_dir.join("refs"), true),
-            (metadata.common_dir.join("info"), true),
-        ] {
-            if !path.starts_with(&root) && path.exists() && watched.insert(path.clone()) {
-                watcher
-                    .watch(
-                        &path,
-                        if recursive {
-                            RecursiveMode::Recursive
-                        } else {
-                            RecursiveMode::NonRecursive
-                        },
-                    )
-                    .map_err(|error| {
-                        explain_watch_error(error, "watch", &path, &read_watch_limits())
-                    })?;
+    match git_metadata(&root) {
+        Ok(Some(metadata)) => {
+            // Linked worktrees keep HEAD and shared refs/excludes outside the source
+            // root. Watch only metadata surfaces, never shared object storage.
+            let mut watched = BTreeSet::new();
+            for (path, recursive) in [
+                (metadata.git_dir, false),
+                (metadata.common_dir.clone(), false),
+                (metadata.common_dir.join("refs"), true),
+                (metadata.common_dir.join("info"), true),
+            ] {
+                if !path.starts_with(&root) && path.exists() && watched.insert(path.clone()) {
+                    watcher
+                        .watch(
+                            &path,
+                            if recursive {
+                                RecursiveMode::Recursive
+                            } else {
+                                RecursiveMode::NonRecursive
+                            },
+                        )
+                        .map_err(|error| {
+                            explain_watch_error(error, "watch", &path, &read_watch_limits())
+                        })?;
+                }
             }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            warn!(
+                "cannot resolve Git metadata for {root:?}: {error}; watching {root:?} without external gitdir watches"
+            );
         }
     }
 
@@ -1921,12 +1981,18 @@ mod tests {
         // quiet far longer than the debounce.
         std::thread::sleep(Duration::from_millis(300));
         let edit_at = Instant::now();
+        if crate::diag::enabled() {
+            crate::diag::event("t0_main_py_write", "");
+        }
         std::fs::write(root.join("main.py"), "def second(): pass\n").unwrap();
 
         let deadline = edit_at + Duration::from_secs(6);
         let mut delivered = false;
         while Instant::now() < deadline {
             if let Ok(paths) = rx.recv_timeout(Duration::from_millis(250)) {
+                if crate::diag::enabled() {
+                    crate::diag::event("t5_batch_seen", &format!("{paths:?}"));
+                }
                 if paths.iter().any(|path| path.ends_with("main.py")) {
                     delivered = true;
                     break;
@@ -2486,5 +2552,53 @@ mod git_head_tests {
         for path in ["src/main.rs", "docs/.gitignore", "vendor/git/HEAD.rs"] {
             assert!(!is_git_ref_event(&root(), &root().join(path)), "{path}");
         }
+    }
+
+    /// A broken `.git` pointer at the repository root must not refuse watcher
+    /// startup or collapse ignored-file events into whole-tree rescans.
+    #[test]
+    fn broken_root_git_pointer_starts_watcher_and_honors_ignore_verdicts() {
+        let root = std::env::temp_dir().join(format!(
+            "devmap-broken-root-git-ptr-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join(".git"), "gitdir: /nonexistent/devmap/gitdir\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "dropped.ts\n").unwrap();
+        std::fs::write(root.join("dropped.ts"), "export const v = 1;\n").unwrap();
+        std::fs::write(root.join("kept.ts"), "export const v = 1;\n").unwrap();
+
+        assert!(
+            !is_git_ref_event(&root, &root.join("dropped.ts")),
+            "broken root .git pointer must not fail is_git_ref_event"
+        );
+
+        let mut cache = IgnoreVerdictCache::default();
+        let dropped_event =
+            notify::Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
+                .add_path(root.join("dropped.ts"));
+        assert!(
+            watch_event_paths(&root, dropped_event, &mut cache).is_empty(),
+            "ignored path under broken root .git pointer must stay filtered, not trigger rescan"
+        );
+
+        let kept_event = notify::Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
+            .add_path(root.join("kept.ts"));
+        assert_eq!(
+            watch_event_paths(&root, kept_event, &mut cache),
+            vec![root.join("kept.ts").to_string_lossy().into_owned()],
+            "non-ignored path under broken root .git pointer must be admitted"
+        );
+
+        let handle = start_file_watcher(&root, |_| {})
+            .expect("watcher startup must tolerate broken root .git pointer");
+        handle.shutdown().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

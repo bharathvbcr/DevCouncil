@@ -223,6 +223,7 @@ async fn the_daemon_envelope_never_lies_about_freshness_across_edit_rebuild_cycl
         }
 
         let before_generation = generation(&reader);
+        devmap_serve::diag::event("t0_edit", &format!("cycle {cycle}"));
         edit(&root, cycle);
         let differs_before = tree_differs(&root, &reader);
         assert!(
@@ -245,6 +246,7 @@ async fn the_daemon_envelope_never_lies_about_freshness_across_edit_rebuild_cycl
             && generation(&reader) == before_generation
         {
             if noticed.elapsed() >= Duration::from_secs(45) {
+                devmap_serve::diag::event("t5_timeout", &format!("cycle {cycle} never noticed"));
                 panic!(
                     "cycle {cycle}: the daemon never noticed the edit within 45 s! before_gen={before_generation}, gen_now={}, pending={:?}, differs={}",
                     generation(&reader),
@@ -256,6 +258,7 @@ async fn the_daemon_envelope_never_lies_about_freshness_across_edit_rebuild_cycl
             // a 50 ms poll oversleeps the window on a fast host.
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+        devmap_serve::diag::event("t5_noticed", &format!("cycle {cycle}"));
         let g0 = generation(&reader);
         let differs0 = tree_differs(&root, &reader);
         let envelope = ipc(&socket, query).await;

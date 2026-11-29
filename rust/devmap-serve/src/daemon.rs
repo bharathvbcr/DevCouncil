@@ -1351,6 +1351,17 @@ impl Daemon {
         &self,
         read_head: &dyn Fn(&std::path::Path) -> anyhow::Result<String>,
     ) -> anyhow::Result<usize> {
+        // Idle ticks must not create or rewrite `devmap.sqlite.writer.lock`
+        // inside the watched tree or open a write transaction when there is no
+        // claimable work. When work is present we acquire the writer lock and
+        // re-claim below so a racing `devmap build` cannot invalidate our base.
+        if self
+            .store
+            .claim_pending_batch(self.batch_limit.min(1))?
+            .is_empty()
+        {
+            return Ok(0);
+        }
         // Serialize the complete read/compute/publish cycle. Taking this only
         // at persistence lets a competing build replace the base generation
         // after this drain has read it, invalidating its carry-forward.
@@ -1364,6 +1375,15 @@ impl Daemon {
         let claims = self.store.claim_pending_batch(self.batch_limit)?;
         if claims.is_empty() {
             return Ok(0);
+        }
+        if crate::diag::enabled() {
+            crate::diag::event(
+                "t3_claimed",
+                &format!(
+                    "{:?}",
+                    claims.iter().map(|c| c.path.clone()).collect::<Vec<_>>()
+                ),
+            );
         }
         let batch: Vec<String> = claims.iter().map(|claim| claim.path.clone()).collect();
         // Timed from the moment real work starts, so the history row reflects
@@ -1933,6 +1953,9 @@ impl Daemon {
                 if paths.is_empty() {
                     return;
                 }
+                if crate::diag::enabled() {
+                    crate::diag::event("t2c_callback", &format!("{paths:?}"));
+                }
                 watcher_state.activity.touch();
                 // K1(a): the watcher emits *absolute* paths while the connect-time
                 // sweep emits repo-relative ones, and the queue used to store both
@@ -1943,6 +1966,9 @@ impl Daemon {
                 note_watch_batch(&paths, &watcher_state.unapplied, |paths| {
                     Ok(store.enqueue_pending_paths_under_root(&enqueue_root, paths)?)
                 });
+                if crate::diag::enabled() {
+                    crate::diag::event("t2d_enqueued", &format!("{paths:?}"));
+                }
             },
             watch_backlog,
         )?;
@@ -2012,6 +2038,9 @@ impl Daemon {
         let maintenance_store = Arc::clone(&self.store);
         let _maintenance_task = AbortTaskOnDrop(tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(300));
+            // Skip the immediate t=0 tick so daemon startup does not emit a
+            // checkpoint and writer-lock write alongside initial reconcile.
+            interval.tick().await;
             loop {
                 interval.tick().await;
                 match maintenance_store.checkpoint_wal() {
@@ -2372,6 +2401,29 @@ impl Daemon {
                         }
                     };
                     next_attempt = tokio::time::Instant::now() + pause;
+                    if crate::diag::enabled() {
+                        if let Ok(n) = &drain_result {
+                            if *n > 0 {
+                                crate::diag::event(
+                                    "t4_drain_done",
+                                    &format!(
+                                        "drained={n} took_ms={} pause_ms={}",
+                                        drain_started.elapsed().as_millis(),
+                                        pause.as_millis()
+                                    ),
+                                );
+                            }
+                        } else if let Err(err) = &drain_result {
+                            crate::diag::event(
+                                "t4_drain_err",
+                                &format!(
+                                    "err={err} took_ms={} pause_ms={}",
+                                    drain_started.elapsed().as_millis(),
+                                    pause.as_millis()
+                                ),
+                            );
+                        }
+                    }
                     match drain_result {
                         // The drain read the shutdown flag before this loop's
                         // own shutdown arm won the select. That is the
@@ -6903,6 +6955,93 @@ mod tests {
         assert!(
             resumed.is_ok(),
             "no walk ran after the queue went quiet; the verdict would stay null"
+        );
+    }
+
+    /// Idle ticks must not create or rewrite `devmap.sqlite.writer.lock` (or
+    /// open SQLite write transactions) inside the watched repository tree.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_drain_and_ticks_emit_zero_watched_path_writes() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("devmap-idle-zero-write-{stamp}"));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join("a.py"), "def a():\n    return 1\n").unwrap();
+        let root = root.canonicalize().unwrap();
+
+        let db_path = devmap_extract::paths::store_path(&root);
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let store = Store::open(&db_path).unwrap();
+        let lock_path = Store::writer_lock_path(&db_path);
+        let socket = std::path::PathBuf::from("/tmp").join(format!(
+            "devmap-idle-zw-{}-{}.sock",
+            std::process::id(),
+            stamp % 1_000_000
+        ));
+        let _ = fs::remove_file(&socket);
+
+        let daemon = Daemon::new(store, root.clone())
+            .with_store_path(db_path.clone())
+            .with_ipc_path(socket.clone())
+            .with_idle_poll(Duration::from_millis(20))
+            .with_max_idle(None);
+
+        // Drain the initial connect-time reconcile work first, then verify an
+        // idle `drain_pending_batch` does not create or touch the writer lock.
+        assert_eq!(daemon.reconcile_connect_time().unwrap(), 1);
+        assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+        let _ = fs::remove_file(&lock_path);
+        assert!(!lock_path.exists());
+        assert_eq!(daemon.drain_pending_batch().unwrap(), 0);
+        assert!(
+            !lock_path.exists(),
+            "idle drain_pending_batch must not create or touch {lock_path:?}"
+        );
+
+        let handle = daemon.clone();
+        let mut running = tokio::spawn(async move { daemon.run_loop().await });
+        tokio::select! {
+            biased;
+            () = handle.wait_until_serving() => {}
+            ended = &mut running => panic!("daemon exited before serving: {ended:?}"),
+        }
+        // Let startup reconcile settle before measuring idle ticks.
+        let settle = std::time::Instant::now();
+        let reader = Store::open(&db_path).unwrap();
+        while !reader.get_pending_paths().unwrap().is_empty()
+            && settle.elapsed() < Duration::from_secs(10)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = fs::remove_file(&lock_path);
+        let wal_path = db_path.with_extension("sqlite-wal");
+        let wal_before = fs::metadata(&wal_path)
+            .ok()
+            .and_then(|m| Some((m.len(), m.modified().ok()?)));
+
+        // Run ~15+ idle_poll ticks (20 ms each -> 400 ms).
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let lock_exists_after_idle = lock_path.exists();
+        let wal_after = fs::metadata(&wal_path)
+            .ok()
+            .and_then(|m| Some((m.len(), m.modified().ok()?)));
+
+        handle.request_shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(10), running).await;
+        let _ = fs::remove_file(&socket);
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(
+            !lock_exists_after_idle,
+            "idle run_loop ticks must not create or write {lock_path:?}"
+        );
+        assert_eq!(
+            wal_before, wal_after,
+            "idle run_loop ticks must not write to the WAL"
         );
     }
 }
