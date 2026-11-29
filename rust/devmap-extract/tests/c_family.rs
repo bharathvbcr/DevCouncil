@@ -248,8 +248,8 @@ fn an_out_of_line_member_definition_is_owned_by_its_type() {
         "an out-of-line member belongs to its type: {names:?}"
     );
     assert!(
-        names.contains(&"outofline.cpp::T.q"),
-        "the innermost scope owns the member, not the namespace: {names:?}"
+        names.contains(&"outofline.cpp::ns.T.q"),
+        "a namespaced out-of-line member keeps its dot-joined namespace and type: {names:?}"
     );
     for name in &names {
         assert!(
@@ -530,12 +530,12 @@ fn objective_c_methods_are_identified_by_their_full_selector() {
     );
     let names = symbol_names(&extraction);
     assert!(
-        names.contains(&"sel.m::Foo.a:b:"),
-        "a keyword method is named by its whole selector: {names:?}"
+        names.contains(&"sel.m::Foo.-a:b:"),
+        "a keyword method is named by its sigil and whole selector: {names:?}"
     );
     assert!(
-        names.contains(&"sel.m::Foo.run"),
-        "a zero-argument selector carries no colon: {names:?}"
+        names.contains(&"sel.m::Foo.-run"),
+        "a zero-argument selector carries its sigil and no colon: {names:?}"
     );
     assert!(
         callees(&extraction).contains(&"a:b:"),
@@ -589,7 +589,7 @@ fn runtime_entry_points_are_annotated() {
         (
             "obj.m",
             "@implementation Foo\n- (int)run { return 1; }\n@end\n",
-            "obj.m::Foo.run",
+            "obj.m::Foo.-run",
             "Objective-C method reachable by runtime selector dispatch",
         ),
     ] {
@@ -717,7 +717,7 @@ fn a_c_function_inside_an_objc_implementation_is_a_free_function() {
         symbol_names(&extraction)
     );
     assert_eq!(
-        kind_of("o/T.m::T.x"),
+        kind_of("o/T.m::T.-x"),
         Some(SymbolKind::Method),
         "the ObjC method keeps its class: {:?}",
         symbol_names(&extraction)
@@ -731,5 +731,537 @@ fn a_c_function_inside_an_objc_implementation_is_a_free_function() {
             .any(|symbol| symbol.kind == SymbolKind::Method),
         "an in-class C++ definition stays a member: {:?}",
         symbol_names(&cpp)
+    );
+}
+
+fn assert_unique_single_colon_ids(extraction: &Extraction) {
+    let mut seen = HashSet::new();
+    for sym in &extraction.symbols {
+        assert!(
+            seen.insert(sym.qualified_name.as_str()),
+            "{}: duplicate qualified_name {:?}",
+            extraction.file_path,
+            sym.qualified_name
+        );
+        assert!(
+            sym.qualified_name.matches("::").count() <= 1,
+            "{}: nested `::` in {:?}",
+            extraction.file_path,
+            sym.qualified_name
+        );
+    }
+    for call in &extraction.calls {
+        if let Some(caller) = call.caller_symbol.as_deref() {
+            assert!(
+                seen.contains(caller),
+                "{}: call to {:?} has orphaned caller_symbol {:?}; symbols: {:?}",
+                extraction.file_path,
+                call.callee_name,
+                caller,
+                seen
+            );
+        }
+    }
+}
+
+/// Reduced `mlx/event.h` and `mlx/dtype.h` C++ headers named `.h` re-parse as
+/// `cpp` and yield the exact same relative symbol set as identical text named `.hpp`.
+#[test]
+fn cpp_dot_h_headers_reparse_as_cpp_matching_hpp() {
+    let event_h = r#"
+#pragma once
+#include <cstdint>
+#include "mlx/error.h"
+namespace mlx::core {
+using EventId = uint64_t;
+class Event {
+ public:
+  Event() {}
+  void wait();
+  void set_error(Error& err) { error().store(&err); }
+  bool valid() const { return event_ != nullptr; }
+ private:
+  void* event_ = nullptr;
+};
+}
+"#;
+    let dtype_h = r#"
+#pragma once
+#include <cstdint>
+namespace mlx::core {
+struct Dtype {
+  enum class Val { bool_, float32, float64 };
+  enum class Kind { b, f };
+  constexpr explicit Dtype(Val val, uint8_t size) : val_(val), size_(size) {}
+  constexpr Val val() const { return val_; }
+  constexpr uint8_t size() const { return size_; }
+ private:
+  Val val_;
+  uint8_t size_;
+};
+using DtypeVal = Dtype::Val;
+}
+"#;
+
+    for (base, src) in [("mlx/event", event_h), ("mlx/dtype", dtype_h)] {
+        let h_path = format!("{base}.h");
+        let hpp_path = format!("{base}.hpp");
+        devmap_extract::treesitter::reset_file_parse_count();
+        let h_ext = extract_file(&h_path, src);
+        let parses = devmap_extract::treesitter::take_file_parse_count();
+        let hpp_ext = extract_file(&hpp_path, src);
+
+        assert_eq!(parses, 2, "{h_path}: expected 1 C parse + 1 C++ re-parse");
+        assert_eq!(
+            h_ext.language, "c",
+            "{h_path}: cache container language stays c"
+        );
+        assert_eq!(
+            h_ext.code_language(),
+            "cpp",
+            "{h_path}: code_language is cpp"
+        );
+        assert!(
+            matches!(
+                h_ext.engine,
+                devmap_extract::model::ExtractionEngine::TreeSitter { ref grammar, .. }
+                    if grammar == "cpp"
+            ),
+            "{h_path}: engine must stamp cpp grammar: {:?}",
+            h_ext.engine
+        );
+        assert!(
+            matches!(
+                h_ext.parse_outcome,
+                devmap_extract::model::ParseOutcome::Clean
+            ),
+            "{h_path}: expected Clean after C++ re-parse: {:?}",
+            h_ext.parse_outcome
+        );
+        assert!(
+            h_ext
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("re-parsed as cpp")),
+            "{h_path}: expected re-parse diagnostic, got {:?}",
+            h_ext.diagnostics
+        );
+        assert_unique_single_colon_ids(&h_ext);
+
+        let normalize = |ext: &Extraction, prefix: &str| {
+            let mut rows: Vec<(String, SymbolKind, String, bool)> = ext
+                .symbols
+                .iter()
+                .filter(|s| s.kind != SymbolKind::File)
+                .map(|s| {
+                    (
+                        s.name.clone(),
+                        s.kind,
+                        s.qualified_name
+                            .strip_prefix(prefix)
+                            .unwrap_or(&s.qualified_name)
+                            .to_string(),
+                        s.is_exported,
+                    )
+                })
+                .collect();
+            rows.sort_by(|a, b| a.2.cmp(&b.2));
+            rows
+        };
+        assert_eq!(
+            normalize(&h_ext, &h_path),
+            normalize(&hpp_ext, &hpp_path),
+            "{h_path} must emit identical symbols to {hpp_path}"
+        );
+    }
+}
+
+/// Plain C headers (including those with `#ifdef __cplusplus extern "C"`) perform
+/// exactly 1 parse and never trigger a second `cpp` parse.
+#[test]
+fn plain_c_header_never_triggers_second_parse() {
+    let plain_h = r#"
+#ifndef API_H
+#define API_H
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef struct Node {
+  int value;
+  struct Node* next;
+} Node;
+int api_run(Node* n);
+#ifdef __cplusplus
+}
+#endif
+#endif
+"#;
+    devmap_extract::treesitter::reset_file_parse_count();
+    let ext = extract_file("include/api.h", plain_h);
+    let parses = devmap_extract::treesitter::take_file_parse_count();
+    assert_eq!(parses, 1, "plain C header must do 1 parse, not 2");
+    assert_eq!(ext.code_language(), "c");
+}
+
+/// On a tie (`cpp_charged == c_charged`), the `.h` header keeps C and logs why.
+/// On a deadline overrun during C++ re-parse, the file is NOT failed — it keeps
+/// the C `Partial` parse and logs the deadline fallback.
+#[test]
+fn cpp_header_tie_and_deadline_fallback_keep_c() {
+    // `nullptr` is a positive C++ marker (valid identifier in C too, 0 errors
+    // in either), while the invalid token sequence inside the body charges the
+    // exact same error bytes in both C and C++ -> tie MUST keep C.
+    let tie_src = "int p = nullptr;\nint broken_decl foo bar baz;\n";
+    let tie = extract_file("tie.h", tie_src);
+    assert_eq!(tie.code_language(), "c", "tie or worse must keep C");
+    assert!(
+        tie.diagnostics
+            .iter()
+            .any(|d| d.contains("c header kept as c")),
+        "tie must record diagnostic: {:?}",
+        tie.diagnostics
+    );
+
+    // Forced deadline on the C++ re-parse must preserve the C `Partial` parse.
+    let cpp_hdr = "namespace a { class Box { public: int f() { return 1; } }; }\n";
+    devmap_extract::treesitter::set_force_c_header_reparse_deadline(true);
+    let fallback = extract_file("deadline.h", cpp_hdr);
+    devmap_extract::treesitter::set_force_c_header_reparse_deadline(false);
+
+    assert_eq!(fallback.code_language(), "c", "deadline fallback keeps C");
+    assert!(
+        matches!(
+            fallback.parse_outcome,
+            devmap_extract::model::ParseOutcome::Partial { .. }
+        ),
+        "deadline fallback must keep C Partial (not Failed): {:?}",
+        fallback.parse_outcome
+    );
+    assert!(
+        fallback
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("parse deadline")),
+        "deadline fallback must record diagnostic: {:?}",
+        fallback.diagnostics
+    );
+}
+
+/// Uppercase `.C` routes to C++ while lowercase `.c` stays C, and
+/// `grammar_version_for("c")` / `grammar_version_for("objc")` include `tree-sitter-cpp`.
+#[test]
+fn uppercase_c_routes_to_cpp_and_grammar_identities_name_cpp() {
+    assert_eq!(
+        devmap_extract::detect_language(std::path::Path::new("src/unit.C")),
+        "cpp"
+    );
+    assert_eq!(
+        devmap_extract::detect_language(std::path::Path::new("src/unit.c")),
+        "c"
+    );
+    let ext = extract_file(
+        "src/unit.C",
+        "class Box { public: int f() { return 1; } };\n",
+    );
+    assert_eq!(ext.language, "cpp");
+    assert_eq!(ext.code_language(), "cpp");
+    assert!(symbol_names(&ext).contains(&"src/unit.C::Box.f"));
+
+    let c_id = devmap_extract::cache::grammar_version_for("c");
+    assert!(
+        c_id.contains("tree-sitter-cpp"),
+        "grammar_version_for(\"c\") must name tree-sitter-cpp: {c_id}"
+    );
+    let objc_id = devmap_extract::cache::grammar_version_for("objc");
+    assert!(
+        objc_id.contains("tree-sitter-cpp"),
+        "grammar_version_for(\"objc\") must name tree-sitter-cpp: {objc_id}"
+    );
+}
+
+/// `typedef` and C++ `using` aliases emit `Struct` symbols without duplicating
+/// same-named tagged structs or creating self-references.
+#[test]
+fn typedef_and_cpp_using_emit_struct_symbols_without_duplicates() {
+    let c_ext = extract_file(
+        "types.h",
+        concat!(
+            "typedef struct X { int a; } X;\n",
+            "typedef struct { int b; } Foo;\n",
+            "typedef int (*fn_t)(int);\n",
+            "typedef int my_int;\n",
+            "typedef int MultiA, *MultiB;\n",
+        ),
+    );
+    assert_unique_single_colon_ids(&c_ext);
+    let c_names = symbol_names(&c_ext);
+    for expected in [
+        "types.h::X",
+        "types.h::Foo",
+        "types.h::fn_t",
+        "types.h::my_int",
+        "types.h::MultiA",
+        "types.h::MultiB",
+    ] {
+        assert!(
+            c_names.contains(&expected),
+            "missing typedef symbol {expected}: {c_names:?}"
+        );
+    }
+    assert_eq!(
+        c_ext.symbols.iter().filter(|s| s.name == "X").count(),
+        1,
+        "`typedef struct X {{...}} X;` must emit exactly one `X`"
+    );
+
+    let cpp_ext = extract_file(
+        "aliases.hpp",
+        concat!(
+            "using TopAlias = int;\n",
+            "using namespace std;\n",
+            "namespace a { using Shared = int; }\n",
+            "namespace b { using Shared = double; }\n",
+            "using a::Shared;\n",
+        ),
+    );
+    assert_unique_single_colon_ids(&cpp_ext);
+    let cpp_names = symbol_names(&cpp_ext);
+    for expected in [
+        "aliases.hpp::TopAlias",
+        "aliases.hpp::a.Shared",
+        "aliases.hpp::b.Shared",
+    ] {
+        assert!(
+            cpp_names.contains(&expected),
+            "missing C++ using alias {expected}: {cpp_names:?}"
+        );
+    }
+    assert!(
+        !cpp_names.contains(&"aliases.hpp::std"),
+        "`using namespace std;` must not emit a symbol: {cpp_names:?}"
+    );
+}
+
+/// Sub-card 4: non-header `static` free functions populate `tu_private_statics`,
+/// while headers (`static inline`) and C++ `static` class methods are excluded.
+#[test]
+fn tu_private_statics_records_only_non_header_static_free_functions() {
+    let c_ext = extract_file(
+        "unit.c",
+        concat!(
+            "static int priv_a(void) { return 1; }\n",
+            "static inline int priv_b(void) { return 2; }\n",
+            "int pub_fn(void) { static int local_counter = 0; return priv_a() + priv_b() + local_counter; }\n",
+        ),
+    );
+    assert_eq!(
+        c_ext.tu_private_statics,
+        vec!["unit.c::priv_a".to_string(), "unit.c::priv_b".to_string(),]
+    );
+
+    let h_ext = extract_file(
+        "unit.h",
+        "static inline int hdr_helper(void) { return 1; }\nstatic int hdr_static(void) { return 2; }\n",
+    );
+    assert!(
+        h_ext.tu_private_statics.is_empty(),
+        "header statics must remain cross-file visible: {:?}",
+        h_ext.tu_private_statics
+    );
+
+    let cpp_ext = extract_file(
+        "unit.cpp",
+        concat!(
+            "struct S { static int class_static() { return 1; } };\n",
+            "namespace ns { static int ns_priv() { return 2; } }\n",
+            "static int top_priv() { return 3; }\n",
+            "int top_pub() { return 4; }\n",
+        ),
+    );
+    assert_eq!(
+        cpp_ext.tu_private_statics,
+        vec![
+            "unit.cpp::ns.ns_priv".to_string(),
+            "unit.cpp::top_priv".to_string(),
+        ]
+    );
+}
+
+/// Sub-card 6: C type-vs-callable collision, C++ namespaces, ObjC `-x`/`+x` &
+/// categories, `#if` duplicate C functions inside `@implementation`, and ObjC++
+/// `.mm` `struct W` inline & out-of-line `W::inl2` inside `@implementation`.
+#[test]
+fn c_family_id_collisions_and_objcpp_containers_stay_unique_and_accurate() {
+    // (a) C `struct X` + `int X()` + non-colliding `struct Y`
+    let c_coll = extract_file(
+        "coll.c",
+        "struct X { int a; };\nstruct Y { int b; };\nint X(void) { return 1; }\n",
+    );
+    assert_unique_single_colon_ids(&c_coll);
+    let c_names = symbol_names(&c_coll);
+    assert!(c_names.contains(&"coll.c::struct.X"), "{c_names:?}");
+    assert!(c_names.contains(&"coll.c::X"), "{c_names:?}");
+    assert!(
+        c_names.contains(&"coll.c::Y"),
+        "non-colliding struct keeps bare id: {c_names:?}"
+    );
+
+    // (b) C++ namespaces: free functions stay `Function` (NOT `Method`)
+    let ns_ext = extract_file(
+        "ns.cpp",
+        concat!(
+            "namespace a { int init() { return 1; } }\n",
+            "namespace b { int init() { return 2; } }\n",
+            "namespace a::inner { class Outer { struct W { int f() { return init(); } }; }; }\n",
+        ),
+    );
+    assert_unique_single_colon_ids(&ns_ext);
+    for id in ["ns.cpp::a.init", "ns.cpp::b.init"] {
+        let sym = ns_ext
+            .symbols
+            .iter()
+            .find(|s| s.qualified_name == id)
+            .unwrap_or_else(|| panic!("missing {id}: {:?}", symbol_names(&ns_ext)));
+        assert_eq!(sym.kind, SymbolKind::Function, "{id} must stay Function");
+        assert_eq!(sym.name, "init");
+        assert_eq!(sym.parent_symbol.as_deref(), Some("ns.cpp"));
+    }
+    let wf = ns_ext
+        .symbols
+        .iter()
+        .find(|s| s.qualified_name == "ns.cpp::a.inner.Outer.W.f")
+        .expect("nested C++ struct method");
+    assert_eq!(wf.kind, SymbolKind::Method);
+    assert_eq!(wf.parent_symbol.as_deref(), Some("ns.cpp::a.inner.Outer.W"));
+
+    // (c) ObjC `-x` vs `+x` and categories
+    let objc_ext = extract_file(
+        "cls.m",
+        concat!(
+            "@implementation Foo\n",
+            "- (int)x { return 1; }\n",
+            "+ (int)x { return 2; }\n",
+            "@end\n",
+            "@implementation Foo (Cat1)\n",
+            "- (int)catOne { return [self x]; }\n",
+            "@end\n",
+            "@implementation Foo (Cat2)\n",
+            "- (int)catTwo { return [Foo x]; }\n",
+            "@end\n",
+        ),
+    );
+    assert_unique_single_colon_ids(&objc_ext);
+    let objc_names = symbol_names(&objc_ext);
+    for expected in [
+        "cls.m::Foo",
+        "cls.m::Foo.-x",
+        "cls.m::Foo.+x",
+        "cls.m::Foo(Cat1)",
+        "cls.m::Foo(Cat2)",
+        "cls.m::Foo.-catOne",
+        "cls.m::Foo.-catTwo",
+    ] {
+        assert!(
+            objc_names.contains(&expected),
+            "missing {expected}: {objc_names:?}"
+        );
+    }
+    for id in ["cls.m::Foo.-x", "cls.m::Foo.+x"] {
+        let sym = objc_ext
+            .symbols
+            .iter()
+            .find(|s| s.qualified_name == id)
+            .unwrap();
+        assert_eq!(sym.name, "x", "sym.name must stay bare selector");
+        assert_eq!(sym.kind, SymbolKind::Method);
+    }
+
+    // (d) Two `@implementation` blocks with same-name C function `x` under `#if`
+    let ifdef_m = extract_file(
+        "ifdef.m",
+        concat!(
+            "#if TARGET_A\n",
+            "@implementation T\n",
+            "static int x(void) { return helper_a(); }\n",
+            "@end\n",
+            "#else\n",
+            "@implementation T\n",
+            "static int x(void) { return helper_b(); }\n",
+            "@end\n",
+            "#endif\n",
+        ),
+    );
+    assert_unique_single_colon_ids(&ifdef_m);
+    let xs: Vec<&str> = ifdef_m
+        .symbols
+        .iter()
+        .filter(|s| s.name == "x" && s.kind == SymbolKind::Function)
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    assert_eq!(xs.len(), 2, "both #if branches kept: {xs:?}");
+    assert_eq!(xs[0], "ifdef.m::x");
+    assert!(
+        xs[1].starts_with("ifdef.m::x@"),
+        "later #if copy gets @<start_byte>: {xs:?}"
+    );
+    assert_eq!(
+        ifdef_m.tu_private_statics.len(),
+        2,
+        "both static #if copies retargeted in tu_private_statics: {:?}",
+        ifdef_m.tu_private_statics
+    );
+
+    // (e) ObjC++ `.mm`: inline `struct W { int inl() {} };` and out-of-line
+    // `int W::inl2() {}` inside `@implementation T` alongside plain C fn & ObjC method
+    let mm_ext = extract_file(
+        "objcpp.mm",
+        concat!(
+            "@implementation T\n",
+            "struct W {\n",
+            "  int inl() { return helper(); }\n",
+            "};\n",
+            "int W::inl2() { return helper(); }\n",
+            "int plain_c(void) { return 3; }\n",
+            "- (int)x { return plain_c(); }\n",
+            "@end\n",
+        ),
+    );
+    assert_unique_single_colon_ids(&mm_ext);
+    let kind_of = |q: &str| {
+        mm_ext
+            .symbols
+            .iter()
+            .find(|s| s.qualified_name == q)
+            .map(|s| s.kind)
+    };
+    assert_eq!(
+        kind_of("objcpp.mm::W"),
+        Some(SymbolKind::Struct),
+        "{:?}",
+        symbol_names(&mm_ext)
+    );
+    assert_eq!(
+        kind_of("objcpp.mm::W.inl"),
+        Some(SymbolKind::Method),
+        "{:?}",
+        symbol_names(&mm_ext)
+    );
+    assert_eq!(
+        kind_of("objcpp.mm::W.inl2"),
+        Some(SymbolKind::Method),
+        "{:?}",
+        symbol_names(&mm_ext)
+    );
+    assert_eq!(
+        kind_of("objcpp.mm::plain_c"),
+        Some(SymbolKind::Function),
+        "{:?}",
+        symbol_names(&mm_ext)
+    );
+    assert_eq!(
+        kind_of("objcpp.mm::T.-x"),
+        Some(SymbolKind::Method),
+        "{:?}",
+        symbol_names(&mm_ext)
     );
 }

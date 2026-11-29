@@ -372,6 +372,50 @@ pub(super) fn parse_within_budget(
     }
 }
 
+thread_local! {
+    /// Thread-local count of top-level file parses (`parse_within_budget` calls
+    /// on the primary parse plus any `.h` C→C++ conditional re-parse). Exposed
+    /// via `#[doc(hidden)]` helpers so integration tests can pin that plain C
+    /// headers perform 1 parse (never 2).
+    static FILE_PARSE_COUNT: Cell<usize> = const { Cell::new(0) };
+    /// Optional test override forcing the `.h` C→C++ re-parse deadline to expire
+    /// immediately without exhausting the outer file deadline, so integration
+    /// tests can deterministically verify the deadline fallback keeps the C
+    /// `Partial` parse and records a diagnostic.
+    static FORCE_C_HEADER_REPARSE_DEADLINE: Cell<bool> = const { Cell::new(false) };
+}
+
+fn note_file_parse() {
+    FILE_PARSE_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+}
+
+#[doc(hidden)]
+pub fn reset_file_parse_count() {
+    FILE_PARSE_COUNT.with(|count| count.set(0));
+}
+
+#[doc(hidden)]
+pub fn take_file_parse_count() -> usize {
+    FILE_PARSE_COUNT.with(|count| count.replace(0))
+}
+
+#[doc(hidden)]
+pub fn set_force_c_header_reparse_deadline(force: bool) {
+    FORCE_C_HEADER_REPARSE_DEADLINE.with(|flag| flag.set(force));
+}
+
+fn c_header_reparse_deadline(outer_deadline: std::time::Instant) -> std::time::Instant {
+    let now = std::time::Instant::now();
+    if FORCE_C_HEADER_REPARSE_DEADLINE.with(|flag| flag.get()) {
+        return now;
+    }
+    // Bounded strictly within the outer `deadline` (reusing the same budget
+    // envelope) while leaving headroom to walk the already-parsed C tree if
+    // the C++ re-parse times out.
+    let remaining = outer_deadline.saturating_duration_since(now);
+    now + (remaining / 2)
+}
+
 #[cfg(test)]
 thread_local! {
     pub(super) static EXTRACTION_FINISH_HOOK: Cell<Option<fn()>> = const { Cell::new(None) };
@@ -499,6 +543,7 @@ pub(super) fn extract_treesitter_before_deadline(
             );
         }
         let attempt = if parser.set_language(&ts_l).is_ok() {
+            note_file_parse();
             parse_within_budget(&mut parser, source, deadline)
         } else {
             ParseAttempt::GrammarLoadFailed
@@ -549,6 +594,94 @@ pub(super) fn extract_treesitter_before_deadline(
             }
             ParseAttempt::Parsed(_) => {}
         }
+        // Ambiguous `.h` headers default to `c`. When the C parse has charged
+        // error bytes AND the source carries positive C++ markers outside
+        // comments/strings, re-parse once with `cpp` under the same deadline.
+        // Keep `cpp` strictly when charged error bytes drop (`cpp < c`); a tie
+        // or deadline overrun keeps the C tree and records a diagnostic.
+        let mut effective_lang = lang;
+        let mut effective_grammar = grammar;
+        let mut effective_ts_l = ts_l;
+        let mut header_reparse_note: Option<String> = None;
+        let attempt = match attempt {
+            ParseAttempt::Parsed(tree)
+                if lang == "c"
+                    && is_dot_h_header(path)
+                    && tree.root_node().has_error()
+                    && source_has_cpp_markers(source) =>
+            {
+                let c_outcome = parse_outcome_of(
+                    tree.root_node(),
+                    source,
+                    false,
+                    false,
+                    false,
+                    &crate::kotlinloss::LostScan::default(),
+                );
+                let c_charged = charged_error_bytes(&c_outcome);
+                if c_charged > 0 {
+                    if let Some((cpp_grammar, cpp_ts_l)) = grammar_for("cpp") {
+                        let mut cpp_parser = Parser::new();
+                        let cpp_deadline = c_header_reparse_deadline(deadline);
+                        let cpp_attempt = if std::time::Instant::now() >= cpp_deadline {
+                            ParseAttempt::Budget(std::time::Duration::ZERO)
+                        } else if cpp_parser.set_language(&cpp_ts_l).is_ok() {
+                            note_file_parse();
+                            parse_within_budget(&mut cpp_parser, source, cpp_deadline)
+                        } else {
+                            ParseAttempt::GrammarLoadFailed
+                        };
+                        match cpp_attempt {
+                            ParseAttempt::Parsed(cpp_tree) => {
+                                let cpp_outcome = parse_outcome_of(
+                                    cpp_tree.root_node(),
+                                    source,
+                                    false,
+                                    false,
+                                    false,
+                                    &crate::kotlinloss::LostScan::default(),
+                                );
+                                let cpp_charged = charged_error_bytes(&cpp_outcome);
+                                if cpp_charged < c_charged {
+                                    effective_lang = "cpp";
+                                    effective_grammar = cpp_grammar;
+                                    effective_ts_l = cpp_ts_l;
+                                    header_reparse_note = Some(format!(
+                                        "c header re-parsed as cpp: charged error bytes fell \
+                                         {c_charged} -> {cpp_charged}"
+                                    ));
+                                    ParseAttempt::Parsed(cpp_tree)
+                                } else {
+                                    header_reparse_note = Some(format!(
+                                        "c header kept as c: cpp re-parse did not reduce charged \
+                                         error bytes ({c_charged} -> {cpp_charged})"
+                                    ));
+                                    ParseAttempt::Parsed(tree)
+                                }
+                            }
+                            ParseAttempt::Budget(elapsed) => {
+                                header_reparse_note = Some(format!(
+                                    "c header kept as c: cpp re-parse exceeded parse deadline \
+                                     ({elapsed:?}); kept C partial parse"
+                                ));
+                                ParseAttempt::Parsed(tree)
+                            }
+                            ParseAttempt::GrammarLoadFailed | ParseAttempt::NoTree => {
+                                header_reparse_note = Some(
+                                    "c header kept as c: cpp re-parse returned no tree".to_string(),
+                                );
+                                ParseAttempt::Parsed(tree)
+                            }
+                        }
+                    } else {
+                        ParseAttempt::Parsed(tree)
+                    }
+                } else {
+                    ParseAttempt::Parsed(tree)
+                }
+            }
+            other => other,
+        };
         // Kotlin only: a one-line class body is a whole-file grammar error
         // that a `;` written over a space repairs without moving a byte. The
         // rewritten tree replaces the failed one only if it is fully clean.
@@ -723,7 +856,7 @@ pub(super) fn extract_treesitter_before_deadline(
                 let walk_completed = walk_tree(
                     root,
                     source,
-                    lang,
+                    effective_lang,
                     &file_symbol_name,
                     &mut symbols,
                     &mut imports,
@@ -756,21 +889,44 @@ pub(super) fn extract_treesitter_before_deadline(
                         over_budget("walking the syntax tree"),
                     );
                 }
+                let mut tu_private_static_spans = if is_c_family_grammar(effective_lang) {
+                    collect_c_tu_private_statics(root, source, path, &file_symbol_name)
+                } else {
+                    Vec::new()
+                };
+                if effective_lang == "objc" {
+                    recover_objcpp_cpp_fragments(
+                        root,
+                        source,
+                        path,
+                        &file_symbol_name,
+                        &mut parse_outcome,
+                        &mut symbols,
+                        &mut imports,
+                        &mut calls,
+                        &mut exports,
+                        &mut references,
+                        &mut wiring,
+                        &mut tu_private_static_spans,
+                        deadline,
+                    );
+                }
                 // After the walk, because a stamped function is a declaration
                 // the walk could not see: it exists only in a macro's
                 // expansion. Its overrun is caught by the check below, the one
                 // every phase between here and assembly shares.
-                if is_c_family_grammar(lang) {
+                if is_c_family_grammar(effective_lang) {
                     crate::cmacro::stamp_macro_instantiations(
                         root,
                         source,
-                        lang,
+                        effective_lang,
                         &file_symbol_name,
                         is_metal_path(path),
                         &mut symbols,
                         &mut calls,
                         &mut references,
                         &mut wiring,
+                        &mut tu_private_static_spans,
                         deadline,
                     );
                 }
@@ -800,7 +956,7 @@ pub(super) fn extract_treesitter_before_deadline(
                 if !crate::entry_names::collect(
                     root,
                     source,
-                    lang,
+                    effective_lang,
                     &file_symbol_name,
                     &mut references,
                     deadline,
@@ -999,10 +1155,12 @@ pub(super) fn extract_treesitter_before_deadline(
                 // failure cannot retroactively turn a successful grammar
                 // parse into a failed parse outcome, but it must remain
                 // visible to downstream diagnostics.
-                let (routes, mut diagnostics) = match extract_framework_routes(lang, source) {
-                    Ok(routes) => (routes, Vec::new()),
-                    Err(reason) => (Vec::new(), vec![reason]),
-                };
+                let (routes, mut diagnostics) =
+                    match extract_framework_routes(effective_lang, source) {
+                        Ok(routes) => (routes, Vec::new()),
+                        Err(reason) => (Vec::new(), vec![reason]),
+                    };
+                diagnostics.extend(header_reparse_note);
                 diagnostics.extend(semi_note);
                 if dropped_references > 0 {
                     diagnostics.push(format!(
@@ -1062,7 +1220,7 @@ pub(super) fn extract_treesitter_before_deadline(
                 let local_bindings = collect_site_bindings(
                     root,
                     source,
-                    lang,
+                    effective_lang,
                     &file_symbol_name,
                     &binding_calls,
                     &references,
@@ -1122,8 +1280,8 @@ pub(super) fn extract_treesitter_before_deadline(
                     language: lang.to_string(),
                     content_hash,
                     engine: ExtractionEngine::TreeSitter {
-                        grammar: grammar.to_string(),
-                        grammar_version: ts_l.abi_version() as u32,
+                        grammar: effective_grammar.to_string(),
+                        grammar_version: effective_ts_l.abi_version() as u32,
                     },
                     parse_outcome,
                     symbols,
@@ -1159,7 +1317,12 @@ pub(super) fn extract_treesitter_before_deadline(
                     // After `walk_tree`, so the per-scope cache it warmed is
                     // reused rather than every callable's subtree being walked
                     // a second time.
-                    scope_locals: collect_scope_locals(root, source, &file_symbol_name, lang),
+                    scope_locals: collect_scope_locals(
+                        root,
+                        source,
+                        &file_symbol_name,
+                        effective_lang,
+                    ),
                     rust_inline_modules,
                     rust_scope_facts,
                     rust_deref_targets,
@@ -1184,6 +1347,7 @@ pub(super) fn extract_treesitter_before_deadline(
                     decl_gaps: jvm_facts.decl_gaps,
                     recovered_decl_ranges: semi_ranges,
                     dynamic_dispatch: py_facts.dynamic_dispatch,
+                    tu_private_statics: Vec::new(),
                 };
 
                 // Kotlin only, and only for a file the loss detector charged:
@@ -1250,12 +1414,26 @@ pub(super) fn extract_treesitter_before_deadline(
                 // after one registry lookup for every language whose entry
                 // permits neither `css` nor `html` inside it.
                 crate::markup::merge_markup(&mut extraction, root, source, lang);
+                // C-family type-vs-callable disambiguation (`struct X` vs
+                // `int X()`) runs before conditional-compilation copy splitting
+                // so a same-name struct and function are settled by kind tag
+                // rather than treated as `#if` copies, and before literals are
+                // indexed so literal attribution sees final symbol IDs.
+                if is_c_family_grammar(effective_lang) {
+                    settle_c_family_type_collisions(&mut extraction, source);
+                }
                 // After every symbol, call, and local exists, and before
                 // literals are attributed to the qualified name that contains
-                // them. Rust only. A deadline here refuses the file: the split
-                // is pure CPU on the walk's clock, and a partial rename is not
-                // a complete read.
-                if lang == "rust" && !super::cfg_copies::split_rust_cfg_copies(&mut extraction) {
+                // them. Runs for Rust (`#[cfg]`) and C-family (`#if`) copies.
+                // A deadline here refuses the file: the split is pure CPU on
+                // the walk's clock, and a partial rename is not a complete read.
+                if (effective_lang == "rust" || is_c_family_grammar(effective_lang))
+                    && !super::cfg_copies::split_cfg_copies(
+                        &mut extraction,
+                        effective_lang,
+                        &mut tu_private_static_spans,
+                    )
+                {
                     return refused_extraction(
                         path,
                         lang,
@@ -1263,10 +1441,19 @@ pub(super) fn extract_treesitter_before_deadline(
                         over_budget("splitting cfg copies"),
                     );
                 }
+                if !tu_private_static_spans.is_empty() {
+                    let mut statics: Vec<String> = tu_private_static_spans
+                        .into_iter()
+                        .map(|(qname, _)| qname)
+                        .collect();
+                    statics.sort();
+                    statics.dedup();
+                    extraction.tu_private_statics = statics;
+                }
                 let (literals, mut notes) = crate::literals::index_literals(
                     root,
                     source,
-                    lang,
+                    effective_lang,
                     &extraction.symbols,
                     deadline,
                 );

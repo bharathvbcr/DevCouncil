@@ -2152,6 +2152,18 @@ pub struct Extraction {
     /// Sorted and deduplicated; empty for every other language.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dynamic_dispatch: Vec<DynamicDispatch>,
+    /// Qualified names of C/C++/ObjC/CUDA file-private `static` free functions
+    /// defined in non-header translation units (internal linkage).
+    ///
+    /// Kept separate from `ExtractedSymbol::is_exported` because C-family
+    /// `is_exported` intentionally returns `false` for non-`static` definitions
+    /// in implementation files so dead-code analysis can inspect them. Header
+    /// `static` / `static inline` definitions are excluded because `#include`
+    /// callers legitimately call them across files, and C++ `static` class
+    /// methods (`owner.is_some()`) have external linkage. Sorted and
+    /// deduplicated; empty for every other language.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tu_private_statics: Vec<String>,
 }
 
 /// What a [`JvmDeclFact`] declares. Not the symbol kind: a companion is a fact
@@ -2691,6 +2703,14 @@ pub fn capabilities_of(
 pub fn code_language_of<'a>(language: &'a str, engine: &'a ExtractionEngine) -> &'a str {
     match engine {
         ExtractionEngine::Notebook { kernel_language } => kernel_language,
+        // A `.h` header keeps `language == "c"` so store/cache identity stays
+        // aligned with `detect_language(path)`, while `engine` records `"cpp"`
+        // when the conditional C→C++ re-parse won. Scoped strictly to `"c"` +
+        // `"cpp"` so Metal (`"metal"`/`"cpp"`) and ArkTS (`"arkts"`/`"typescript"`)
+        // keep their own `code_language`.
+        ExtractionEngine::TreeSitter { grammar, .. } if language == "c" && grammar == "cpp" => {
+            "cpp"
+        }
         _ => language,
     }
 }

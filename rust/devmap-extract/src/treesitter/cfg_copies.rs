@@ -24,8 +24,26 @@ struct Rename {
 /// Returns false when the extraction deadline passes. The caller refuses the
 /// file: a half-applied split is not a complete read. No IO. The clock is the
 /// one the walk already armed.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn split_rust_cfg_copies(extraction: &mut Extraction) -> bool {
-    if extraction.language != "rust" {
+    let mut statics = Vec::new();
+    let lang = extraction.language.clone();
+    split_cfg_copies(extraction, &lang, &mut statics)
+}
+
+/// Split later conditional-compilation copies (`#[cfg]` in Rust, `#if` in
+/// C/C++/Objective-C/CUDA) onto their own qualified names (`name@<start_byte>`).
+///
+/// Earliest non-overlapping span keeps the bare name; each later copy gets
+/// `@<start_byte>` and its calls, references, local bindings, scope locals,
+/// wiring annotations, and TU-private static entries are retargeted to match.
+pub(super) fn split_cfg_copies(
+    extraction: &mut Extraction,
+    effective_lang: &str,
+    tu_private_static_spans: &mut [(String, crate::model::Span)],
+) -> bool {
+    let is_c_family = super::is_c_family_grammar(effective_lang);
+    if effective_lang != "rust" && !is_c_family {
         return true;
     }
     if walk_deadline_passed() {
@@ -36,7 +54,13 @@ pub(super) fn split_rust_cfg_copies(extraction: &mut Extraction) -> bool {
         if index.is_multiple_of(DEADLINE_CHECK_STRIDE as usize) && walk_deadline_passed() {
             return false;
         }
-        if matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method) {
+        let splittable = matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method)
+            || (is_c_family
+                && matches!(
+                    symbol.kind,
+                    SymbolKind::Struct | SymbolKind::Class | SymbolKind::Enum
+                ));
+        if splittable {
             groups
                 .entry(symbol.qualified_name.clone())
                 .or_default()
@@ -81,7 +105,47 @@ pub(super) fn split_rust_cfg_copies(extraction: &mut Extraction) -> bool {
     if !retarget_bindings(extraction, &renames) {
         return false;
     }
+    retarget_wiring(extraction, &renames);
+    retarget_tu_private_statics(tu_private_static_spans, &renames);
     duplicate_scope_locals(extraction, &renames)
+}
+
+fn retarget_wiring(extraction: &mut Extraction, renames: &[Rename]) {
+    let mut extra = Vec::new();
+    for annotation in &extraction.wiring {
+        for rename in renames {
+            if annotation.target_symbol == rename.old {
+                extra.push(crate::model::WiringAnnotation {
+                    kind: annotation.kind,
+                    target_symbol: rename.new_name.clone(),
+                    details: annotation.details.clone(),
+                });
+            }
+        }
+    }
+    for item in extra {
+        if !extraction.wiring.iter().any(|existing| {
+            existing.kind == item.kind
+                && existing.target_symbol == item.target_symbol
+                && existing.details == item.details
+        }) {
+            extraction.wiring.push(item);
+        }
+    }
+}
+
+fn retarget_tu_private_statics(
+    tu_private_static_spans: &mut [(String, crate::model::Span)],
+    renames: &[Rename],
+) {
+    for (qname, span) in tu_private_static_spans.iter_mut() {
+        if let Some(rename) = renames
+            .iter()
+            .find(|r| *qname == r.old && r.start == span.start_byte && r.end == span.end_byte)
+        {
+            qname.clone_from(&rename.new_name);
+        }
+    }
 }
 
 fn plan_group(

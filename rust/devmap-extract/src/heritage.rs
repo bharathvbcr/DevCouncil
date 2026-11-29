@@ -665,19 +665,35 @@ pub(crate) fn push_heritage_references(
     }
 
     // Rust attributes the impl to the type, not to the `impl` block, which has
-    // no name of its own.
-    let declarer = if lang == "rust" {
-        node.child_by_field_name("type").map(|n| text(n, source))
+    // no name of its own. For C++/CUDA/ObjC, reuse `c_family_declaration` so
+    // namespace-qualified types (`file::mlx.core.Derived`) and nested types
+    // match the emitted symbol identity exactly.
+    let (declarer, enclosing) = if crate::treesitter::is_c_family_grammar(lang) {
+        if let Some(decl) = crate::treesitter::c_family_declaration(node, source) {
+            let enclosing = decl.qualified(file_symbol_name);
+            (decl.name, enclosing)
+        } else {
+            let Some(declarer) = declared_type_name(node, source).and_then(supertype_name) else {
+                return;
+            };
+            let enclosing = format!("{file_symbol_name}::{declarer}");
+            (declarer, enclosing)
+        }
     } else {
-        declared_type_name(node, source)
+        let declarer = if lang == "rust" {
+            node.child_by_field_name("type").map(|n| text(n, source))
+        } else {
+            declared_type_name(node, source)
+        };
+        let Some(declarer) = declarer.and_then(supertype_name) else {
+            // No declaring type means an edge with one endpoint, which is not an
+            // edge. Dropping is the honest outcome; inventing a source symbol would
+            // attribute the supertype to the file and claim the file extends it.
+            return;
+        };
+        let enclosing = format!("{file_symbol_name}::{declarer}");
+        (declarer, enclosing)
     };
-    let Some(declarer) = declarer.and_then(supertype_name) else {
-        // No declaring type means an edge with one endpoint, which is not an
-        // edge. Dropping is the honest outcome; inventing a source symbol would
-        // attribute the supertype to the file and claim the file extends it.
-        return;
-    };
-    let enclosing = format!("{file_symbol_name}::{declarer}");
 
     for (relation, clause) in clauses {
         let names = if lang == "python" {

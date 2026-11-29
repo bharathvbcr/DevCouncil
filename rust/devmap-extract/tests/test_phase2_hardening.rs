@@ -43,6 +43,15 @@ const EMBEDDED_DIVERGENCES: &[(&str, &[&str], &str)] = &[(
      and an Astro `<script>` is plain JS/TS.",
 )];
 
+/// Deliberate divergences from the frozen registry's `extensions` lists (R3).
+/// Every row must also appear in `docs/devmap/DIVERGENCES.md`.
+const EXTENSION_DIVERGENCES: &[(&str, &[&str], &str)] = &[(
+    "C++",
+    &[".cc", ".cpp", ".cxx", ".C", ".hh", ".hpp", ".hxx"],
+    "C-1: POSIX/GCC/Clang treat uppercase `.C` as C++, whereas the frozen \
+     Python list omitted `.C` and case-folded it into `.c`.",
+)];
+
 #[test]
 fn test_x8_language_authority_matches_frozen_python_registry() {
     let frozen: Vec<FrozenLanguageSpec> =
@@ -53,7 +62,13 @@ fn test_x8_language_authority_matches_frozen_python_registry() {
     for (rust, python) in LANGUAGE_SPECS.iter().zip(frozen.iter()) {
         assert_eq!(rust.name, python.name);
         assert_eq!(rust.grammar, python.grammar);
-        assert_eq!(rust.extensions, python.extensions);
+        match EXTENSION_DIVERGENCES
+            .iter()
+            .find(|(name, _, _)| *name == python.name)
+        {
+            Some((_, expected, reason)) => assert_eq!(rust.extensions, *expected, "{reason}"),
+            None => assert_eq!(rust.extensions, python.extensions, "{}", python.name),
+        }
         // Strict everywhere except where a divergence is declared by name, so
         // an *undeclared* change to any `embedded` list still fails loudly.
         match EMBEDDED_DIVERGENCES

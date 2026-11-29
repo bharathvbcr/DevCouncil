@@ -65,6 +65,7 @@ pub(super) fn unparsed_extraction(
         decl_gaps: Vec::new(),
         recovered_decl_ranges: Vec::new(),
         dynamic_dispatch: Vec::new(),
+        tu_private_statics: Vec::new(),
     }
 }
 
@@ -317,6 +318,7 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
         decl_gaps: Vec::new(),
         recovered_decl_ranges: Vec::new(),
         dynamic_dispatch: Vec::new(),
+        tu_private_statics: Vec::new(),
     }
 }
 
@@ -540,14 +542,12 @@ pub(crate) fn enclosing_callable_qualified(
             ancestor = bounded_parent(parent);
             continue;
         }
-        // Use the symbol emitter's owner/name pair for C-family out-of-line
-        // definitions; their owner is not necessarily an ancestor node.
+        // Use the symbol emitter's canonical `Declaration` for C-family
+        // callables so namespace, owner, and Objective-C `-`/`+` prefix match
+        // `extract_node` by construction.
         if is_c_family_callable(parent) {
-            if let Some((owner, name)) = c_callable_identity(parent, source) {
-                base = Some(match owner {
-                    Some(type_name) => format!("{file_symbol_name}::{type_name}.{name}"),
-                    None => format!("{file_symbol_name}::{name}"),
-                });
+            if let Some(declaration) = c_family_declaration(parent, source) {
+                base = Some(declaration.qualified(file_symbol_name));
                 break;
             }
         }

@@ -883,7 +883,16 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// including unmodified local factory spreads. A v101 cache row would keep
 /// stale `Partial` outcomes, missing factory methods, and unstripped Rust
 /// line-continuation literals.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "102";
+/// v103 adds conditional C→C++ `.h` header re-parsing (with `tree-sitter-cpp`
+/// composed into `"c"` and `"objc"` payload grammar identities), `.C` C++
+/// extension routing, C/C++/ObjC `typedef` and C++ `using` alias `Struct`
+/// symbols, the `tu_private_statics` side table for non-header `static` free
+/// functions, C-family type-vs-callable and `#if` copy ID disambiguation,
+/// C++ namespace-qualified IDs, Objective-C `-`/`+` selector & category IDs,
+/// and Objective-C++ `.mm` C++ member recovery inside `@implementation`. A
+/// v102 cache row would serve C-parsed C++ headers, miss typedef/using
+/// symbols, omit `tu_private_statics`, and keep colliding C-family IDs.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "103";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
@@ -978,6 +987,13 @@ pub fn grammar_version_for(language: &str) -> String {
     // the key so upgrading a linked kernel grammar invalidates warm payloads.
     if language == "notebook" {
         embedded.extend(crate::notebook::kernel_grammars());
+    }
+    // `.h` headers detected as `"c"` conditionally re-parse with `cpp`, and
+    // `.mm` Objective-C++ files sub-parse C++ fragments inside
+    // `@implementation` with `cpp`. Composing `cpp` into both keys ensures a
+    // `tree-sitter-cpp` bump invalidates warm payloads for `.h` and `.mm`.
+    if matches!(language, "c" | "objc") {
+        embedded.push("cpp");
     }
     if embedded.is_empty() {
         return base;

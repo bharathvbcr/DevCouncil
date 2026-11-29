@@ -3149,6 +3149,10 @@ fn record_ambiguous(set: &mut HashSet<(String, String)>, file: &str, symbol: &st
         set.insert((file.to_string(), short_name.to_string()));
         if let Some(member) = short_name.rsplit('.').next() {
             set.insert((file.to_string(), member.to_string()));
+            let bare = member.trim_start_matches(['-', '+']);
+            if bare != member && !bare.is_empty() {
+                set.insert((file.to_string(), bare.to_string()));
+            }
         }
     }
 }

@@ -1127,8 +1127,12 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // repairs, error-localized TS/Rust/Shell parse repairs, Rust string
     // line-continuation whitespace stripping, and JS/TS factory-returned object
     // methods + factory return shape facts (see cache.rs).
+    // v103 adds conditional C->C++ `.h` re-parse, `.C` C++ routing,
+    // `typedef`/`using` Struct symbols, `tu_private_statics`, C-family
+    // type-vs-callable and `#if` copy disambiguation, C++ namespace IDs,
+    // ObjC `-`/`+` & category IDs, and `.mm` C++ member recovery (see cache.rs).
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "102",
+        EXTRACTION_SCHEMA_VERSION, "103",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );
