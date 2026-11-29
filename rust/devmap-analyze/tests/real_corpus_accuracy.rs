@@ -88,7 +88,7 @@ const RECALL_KEYS: [&str; 7] = [
 /// change; nothing lowers one. Lowering `corpora.json` below this fails
 /// `no_recall_floor_or_card_target_is_ever_lowered`.
 const MIN_RECALL_FLOORS_PERCENT: [(&str, f64); 7] = [
-    ("go", 88.0),
+    ("go", 95.0),
     ("python", 78.0),
     ("typescript", 67.0),
     ("rust_free_self", 91.0),
@@ -2725,22 +2725,22 @@ fn a_gate_that_held_must_keep_holding_and_one_that_did_not_may_only_stay_put() {
     );
 
     // Met the floor once, must meet it again.
-    let good = row((97, 100), (90, 100), (99, 100), (0, 10));
+    let good = row((97, 100), (97, 100), (99, 100), (0, 10));
     assert!(regression_gates("go", Some(&good), &good, &floors()).is_empty());
-    let slipped = row((94, 100), (90, 100), (99, 100), (0, 10));
+    let slipped = row((94, 100), (97, 100), (99, 100), (0, 10));
     let found = regression_gates("go", Some(&good), &slipped, &floors());
     assert!(
         found.iter().any(|f| f.contains("no longer meets")),
         "{found:?}"
     );
 
-    // Recall under the Go floor (88) that previously held.
-    let low_recall = row((97, 100), (80, 100), (99, 100), (0, 10));
+    // Recall under the Go floor (95) that previously held.
+    let low_recall = row((97, 100), (90, 100), (99, 100), (0, 10));
     let found = regression_gates("go", Some(&good), &low_recall, &floors());
     assert!(found.iter().any(|f| f.contains("recall")), "{found:?}");
 
     // Dead false positives rising is a regression with zero tolerance.
-    let dead_worse = row((97, 100), (90, 100), (99, 100), (1, 10));
+    let dead_worse = row((97, 100), (97, 100), (99, 100), (1, 10));
     let found = regression_gates("go", Some(&good), &dead_worse, &floors());
     assert!(
         found.iter().any(|f| f.contains("dead false-positive")),
@@ -2939,14 +2939,15 @@ fn unique_global_precision_is_gated_at_095_and_vacuous_only_with_no_unique_globa
 
 #[test]
 fn a_card_target_is_absolute_and_separate_from_the_baseline_floor() {
-    // 90% clears the Go floor (88) but not the Go card's target (95).
+    // 85% clears the Python floor (78) but not the Python card's target (88).
+    // (Go's floor has risen to its target, so it no longer shows the gap.)
     let mut r = meeting_go_claims();
-    r["recall"] = json!({ "present": 90, "total": 100, "rate": 0.9, "by_construct": {} });
-    assert!(regression_gates("go", None, &r, &floors()).is_empty());
-    let found = claim_gates("go", &r, Some(&measured(0, 20)), &gates());
+    r["recall"] = json!({ "present": 85, "total": 100, "rate": 0.85, "by_construct": {} });
+    assert!(regression_gates("python", None, &r, &floors()).is_empty());
+    let found = claim_gates("python", &r, Some(&measured(0, 20)), &gates());
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(
-        found[0].contains("recall 0.900 is below the card target 0.950"),
+        found[0].contains("recall 0.850 is below the card target 0.880"),
         "{found:?}"
     );
 
