@@ -705,6 +705,12 @@ impl RustFileScope {
                 (sym.qualified_name.as_str(), chain)
             })
             .collect();
+        let inherent_method_spans: BTreeSet<(usize, usize)> = facts
+            .method_impls
+            .iter()
+            .filter(|m| matches!(m.kind, devmap_extract::model::RustImplKind::Inherent))
+            .map(|m| (m.span.start_byte, m.span.end_byte))
+            .collect();
         for sym in &ext.symbols {
             if matches!(
                 sym.kind,
@@ -732,9 +738,12 @@ impl RustFileScope {
             let vis = if let Some(vis) = restricted {
                 vis
             } else if !sym.is_exported {
-                // Trait-impl methods cannot bear `pub` in Rust; only explicit
-                // restricted modifiers or non-method private items confine reach.
-                if is_type_member && sym.kind == SymbolKind::Method {
+                // Trait-impl and trait-decl methods cannot bear `pub` in Rust;
+                // non-exported inherent methods are module-private.
+                if is_type_member
+                    && sym.kind == SymbolKind::Method
+                    && !inherent_method_spans.contains(&(sym.span.start_byte, sym.span.end_byte))
+                {
                     RustVis::Public
                 } else {
                     RustVis::Private
@@ -1827,6 +1836,38 @@ impl Resolver {
         self.rust_item_visible_at(family, caller_file, caller_site, target_file, member_symbol)
     }
 
+    /// Check visibility of a resolved Rust type `(home_file, home_type)` and
+    /// its resolved method `(target_file, target_symbol)` separately, so cross-
+    /// file `impl`s and renamed type aliases (`use a::Hidden as Alias`) check
+    /// the real declaring file and symbol.
+    pub(super) fn rust_home_and_member_visible_at(
+        &self,
+        caller_file: &str,
+        caller_site: Site,
+        home_file: &str,
+        home_type: &str,
+        target_file: &str,
+        target_symbol: &str,
+    ) -> RustVisResult {
+        let type_symbol = self.qualified_for(home_file, home_type);
+        if let hidden @ RustVisResult::Hidden { .. } = self.rust_item_visible_at(
+            LangFamily::Rust,
+            caller_file,
+            caller_site,
+            home_file,
+            &type_symbol,
+        ) {
+            return hidden;
+        }
+        self.rust_item_visible_at(
+            LangFamily::Rust,
+            caller_file,
+            caller_site,
+            target_file,
+            target_symbol,
+        )
+    }
+
     /// Whether a file-root item with visibility `vis` in `declarer` is visible to
     /// `importer` (at file root, e.g. for `use declarer::*;` or `pub use declarer::*;`).
     pub(super) fn rust_decl_is_visible_to(
@@ -2865,11 +2906,23 @@ impl Resolver {
             site_scope_id,
         );
         match picked {
-            RustPick::One((target_file, target_symbol)) => Some(Resolution::ReceiverType {
-                target_symbol,
-                target_file,
-                receiver_type: home.1,
-            }),
+            RustPick::One((target_file, target_symbol)) => {
+                if let RustVisResult::Hidden { reason } = self.rust_home_and_member_visible_at(
+                    file,
+                    Site::of(call.span.start_byte),
+                    &home.0,
+                    &home.1,
+                    &target_file,
+                    &target_symbol,
+                ) {
+                    return unresolved(&reason);
+                }
+                Some(Resolution::ReceiverType {
+                    target_symbol,
+                    target_file,
+                    receiver_type: home.1,
+                })
+            }
             RustPick::None => None,
             RustPick::Abstain(reason) => unresolved(&reason),
         }
@@ -2906,7 +2959,21 @@ impl Resolver {
             .rust_type_origin(file, module_scope_id, enclosing)
             .one()?;
         match self.rust_pick_method(&home, hits, method, file, site_scope_id) {
-            RustPick::One(only) => Some(only),
+            RustPick::One((target_file, target_symbol)) => {
+                if matches!(
+                    self.rust_item_visible_at(
+                        LangFamily::Rust,
+                        file,
+                        Site::of(site_pos),
+                        &target_file,
+                        &target_symbol,
+                    ),
+                    RustVisResult::Hidden { .. }
+                ) {
+                    return None;
+                }
+                Some((target_file, target_symbol))
+            }
             _ => None,
         }
     }
@@ -2934,7 +3001,22 @@ impl Resolver {
             self.type_methods
                 .get(&(LangFamily::Rust, tail.to_string(), method.to_string()))?;
         match self.rust_pick_method(&home, hits, method, file, site_scope_id) {
-            RustPick::One(only) => Some(only),
+            RustPick::One((target_file, target_symbol)) => {
+                if matches!(
+                    self.rust_home_and_member_visible_at(
+                        file,
+                        site,
+                        &home.0,
+                        &home.1,
+                        &target_file,
+                        &target_symbol,
+                    ),
+                    RustVisResult::Hidden { .. }
+                ) {
+                    return None;
+                }
+                Some((target_file, target_symbol))
+            }
             _ => None,
         }
     }

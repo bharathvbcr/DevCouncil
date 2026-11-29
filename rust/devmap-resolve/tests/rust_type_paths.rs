@@ -805,3 +805,80 @@ fn self_dot_m_prefers_cross_file_inherent_and_checks_trait_default_scope() {
         calls(&r_default)
     );
 }
+
+#[test]
+fn type_path_self_method_and_aliased_value_ref_enforce_visibility() {
+    let r_method_vis = resolve(&[
+        (
+            "crate_a/src/lib.rs",
+            "pub struct Store;\nimpl Store {\n    pub(crate) fn secret() -> u8 { 1 }\n    fn private_only() -> u8 { 2 }\n}\n",
+        ),
+        (
+            "crate_b/src/lib.rs",
+            "use crate_a::Store;\npub fn caller() -> u8 {\n    Store::secret() + Store::private_only()\n}\n",
+        ),
+    ]);
+    assert!(
+        calls(&r_method_vis).is_empty(),
+        "2d0 must enforce method visibility across crates: {:?}",
+        calls(&r_method_vis)
+    );
+
+    let r_type_vis = resolve(&[
+        (
+            "crate_a/src/lib.rs",
+            "pub(crate) struct HiddenStore;\nimpl HiddenStore {\n    pub fn open() -> u8 { 1 }\n}\n",
+        ),
+        (
+            "crate_b/src/lib.rs",
+            "use crate_a::HiddenStore;\npub fn caller() -> u8 {\n    HiddenStore::open()\n}\n",
+        ),
+    ]);
+    assert!(
+        calls(&r_type_vis).is_empty(),
+        "2d0 must enforce type visibility across crates: {:?}",
+        calls(&r_type_vis)
+    );
+
+    let r_self_vis = resolve(&[
+        ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+        (
+            "src/a.rs",
+            "pub struct S;\nimpl S {\n    pub fn caller(&self) {\n        self.restricted();\n    }\n}\n",
+        ),
+        ("src/b.rs", "mod sub;\n"),
+        (
+            "src/b/sub.rs",
+            "use crate::a::S;\nimpl S {\n    pub(super) fn restricted(&self) {}\n}\n",
+        ),
+    ]);
+    assert!(
+        calls(&r_self_vis).is_empty(),
+        "self.restricted() must enforce pub(super) visibility: {:?}",
+        calls(&r_self_vis)
+    );
+
+    let r_alias_ref = resolve(&[
+        (
+            "crate_a/src/lib.rs",
+            "pub(crate) struct HiddenStore;\nimpl HiddenStore {\n    pub fn open() -> u8 { 1 }\n}\n",
+        ),
+        (
+            "crate_b/src/lib.rs",
+            "use crate_a::HiddenStore as Alias;\npub fn caller() -> fn() -> u8 {\n    Alias::open\n}\n",
+        ),
+    ]);
+    let alias_refs: Vec<_> = r_alias_ref
+        .edges
+        .iter()
+        .filter(|e| {
+            e.edge_kind == EdgeKind::References && e.source_symbol == "crate_b/src/lib.rs::caller"
+        })
+        .collect();
+    assert!(
+        !alias_refs
+            .iter()
+            .any(|e| e.target_symbol.ends_with("HiddenStore.open")),
+        "aliased value-ref Alias::open must enforce target type visibility: {alias_refs:?}"
+    );
+}

@@ -760,12 +760,12 @@ impl Resolver {
             let (tf, ts) = Self::one_cfg_identity(&matched)?;
             (tf.clone(), ts.clone())
         };
-        if let RustVisResult::Hidden { reason } = self.rust_type_and_member_visible_at(
-            LangFamily::Rust,
+        if let RustVisResult::Hidden { reason } = self.rust_home_and_member_visible_at(
             file,
             site,
-            &target_file,
+            &home.0,
             &home.1,
+            &target_file,
             &target_symbol,
         ) {
             return Some(Resolution::Unresolved { reason });
