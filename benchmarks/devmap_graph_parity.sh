@@ -9,7 +9,7 @@
 #                 (b) partial_parse listed total and per-language split, plus
 #                     the other coverage_gaps kinds
 #                 (c) row counts and sha256 of the three ordered dumps
-#   nodes.tsv edges.tsv unresolved.tsv   ordered dumps (valid_to IS NULL),
+#   nodes.tsv edges.tsv unresolved.tsv dead.tsv   ordered dumps (valid_to IS NULL / latest gen),
 #                 first column is the path so a path-level diff is a `cut`
 #   partial.tsv   the listed partial_parse files (path, language)
 # The scratch DB is deleted at the end; the dumps are what is kept.
@@ -55,6 +55,16 @@ WHERE u.valid_to IS NULL
 ORDER BY p.path, u.source_symbol, u.callee_name, ifnull(u.receiver,''), r.text, c.text;" > "$OUT/unresolved.tsv" 2> "$OUT/unresolved.err"
 
 sqlite3 -separator "$TAB" "$DB" "
+SELECT $(esc 'd.file_path'), $(esc 'd.symbol_name'), printf('%.4f', d.confidence),
+       d.is_exempt, $(esc "ifnull(d.exemption_reason,'')"),
+       ifnull(d.evidence_sites,''), $(esc "ifnull(d.evidence_path,'')"), ifnull(d.evidence_byte,'')
+FROM generation_dead_symbols d
+WHERE d.generation_id = $GEN
+ORDER BY d.file_path, d.symbol_name, printf('%.4f', d.confidence), d.is_exempt,
+         ifnull(d.exemption_reason,''), ifnull(d.evidence_sites,''),
+         ifnull(d.evidence_path,''), ifnull(d.evidence_byte,'');" > "$OUT/dead.tsv" 2> "$OUT/dead.err"
+
+sqlite3 -separator "$TAB" "$DB" "
 SELECT g.path, ifnull(f.language,'?')
 FROM generation_coverage_gaps g JOIN paths p ON p.path = g.path
 LEFT JOIN generation_files f ON f.file_id = p.id AND f.generation_id = g.generation_id
@@ -65,7 +75,7 @@ REASON=$(jq -r '.degraded_reason // ""' "$OUT/status.json")
 CHARGED=$(printf '%s' "$REASON" | grep -oE '[0-9]+ file[(]s[)] parsed with ERROR' | grep -oE '^[0-9]+')
 {
   echo "binary: $("$BIN" --version 2>&1 | head -1)"
-  echo "nodes=$(wc -l < "$OUT/nodes.tsv" | tr -d ' ') edges=$(wc -l < "$OUT/edges.tsv" | tr -d ' ') unresolved=$(wc -l < "$OUT/unresolved.tsv" | tr -d ' ')"
+  echo "nodes=$(wc -l < "$OUT/nodes.tsv" | tr -d ' ') edges=$(wc -l < "$OUT/edges.tsv" | tr -d ' ') unresolved=$(wc -l < "$OUT/unresolved.tsv" | tr -d ' ') dead=$(wc -l < "$OUT/dead.tsv" | tr -d ' ')"
   echo "partial_parse listed: $(wc -l < "$OUT/partial.tsv" | tr -d ' ')"
   echo "partial_parse by language: $(cut -f2 "$OUT/partial.tsv" | sort | uniq -c | sort -rn | awk '{printf "%s %s, ", $2, $1}')"
   echo "coverage_gaps kinds (total): $(jq -r '.coverage_gaps | to_entries | map("\(.key)=\(.value.total // "?")") | join(" ")' "$OUT/status.json")"
@@ -74,6 +84,7 @@ CHARGED=$(printf '%s' "$REASON" | grep -oE '[0-9]+ file[(]s[)] parsed with ERROR
   echo "sha256 nodes:      $(shasum -a 256 < "$OUT/nodes.tsv" | cut -d' ' -f1)"
   echo "sha256 edges:      $(shasum -a 256 < "$OUT/edges.tsv" | cut -d' ' -f1)"
   echo "sha256 unresolved: $(shasum -a 256 < "$OUT/unresolved.tsv" | cut -d' ' -f1)"
+  echo "sha256 dead:       $(shasum -a 256 < "$OUT/dead.tsv" | cut -d' ' -f1)"
 } >> "$OUT/summary.txt"
 
 rm -f "$DB" "$DB"-wal "$DB"-shm "$DB".writer.lock

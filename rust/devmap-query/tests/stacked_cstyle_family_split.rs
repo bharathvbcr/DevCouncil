@@ -1,8 +1,8 @@
-//! The stacked (delta over base) resolver compares `LangFamily::from_lang`
-//! results by equality at its two cross-file candidate sites, so it is a second
-//! owner of the cross-family rule beside `LangFamily::admits`. It must follow
-//! the CStyle split: a bare call in a delta file reaches a same-named
-//! declaration in the base only inside its own group (C-like, Java, C#).
+//! The stacked (delta over base) resolver filters cross-file candidates through
+//! `LangFamily::admits`, following the CStyle split: a bare call in a delta
+//! file reaches a same-named declaration in the base only inside its own group
+//! (C-like, Java, C#), while Kotlin and Java cross only through qualified
+//! member calls (`resolve_stacked_jvm_qualified_member`).
 //!
 //! This file owns its process: it shells out to `git`, and the in-crate stacked
 //! tests hold a lock around the `git` path that a shared target would not honour.
@@ -287,6 +287,139 @@ fn a_delta_call_binds_another_delta_files_declaration_only_inside_its_group() {
         "c_calls_ddc",
         "d4/Decl2.c",
         "d4/Decl2.c::dd_c",
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+fn assert_import_scoped(lane: &Path, file: &str, sym: &str, target_file: &str, target_sym: &str) {
+    assert_eq!(
+        call_targets(lane, file, sym),
+        vec![(
+            target_file.to_string(),
+            target_sym.to_string(),
+            "ImportScoped".to_string()
+        )],
+        "{file}::{sym}"
+    );
+}
+
+/// Delta Kotlin reaches a base Java static member via explicit import or same
+/// package (`jvm_qualified_member` parity), while a bare call stays unbound.
+#[cfg(unix)]
+#[test]
+fn a_delta_kotlin_qualified_call_binds_base_java_while_bare_call_abstains() {
+    let (root, lane) = lane_over(
+        "kt-base-java",
+        &[(
+            "jvm/com/fx/LegacyMath.java",
+            "package com.fx;\npublic class LegacyMath { public static int twice(int x) { return x * 2; } }\n",
+        )],
+    );
+    write(
+        &lane,
+        "app/com/other/Imported.kt",
+        "package com.other\nimport com.fx.LegacyMath\nfun run(): Int { return LegacyMath.twice(2) }\n",
+    );
+    write(
+        &lane,
+        "jvm/com/fx/SamePkg.kt",
+        "package com.fx\nfun runSame(): Int { return LegacyMath.twice(3) }\n",
+    );
+    write(
+        &lane,
+        "app/com/other/Bare.kt",
+        "package com.other\nfun runBare(): Int { return twice(4) }\n",
+    );
+    let mut store = StackedStore::open(&lane).unwrap();
+    store.sync_worktree().unwrap();
+
+    assert_import_scoped(
+        &lane,
+        "app/com/other/Imported.kt",
+        "run",
+        "jvm/com/fx/LegacyMath.java",
+        "jvm/com/fx/LegacyMath.java::LegacyMath.twice",
+    );
+    assert_import_scoped(
+        &lane,
+        "jvm/com/fx/SamePkg.kt",
+        "runSame",
+        "jvm/com/fx/LegacyMath.java",
+        "jvm/com/fx/LegacyMath.java::LegacyMath.twice",
+    );
+    assert_none(&lane, "app/com/other/Bare.kt", "runBare");
+    let _ = fs::remove_dir_all(root);
+}
+
+/// Delta Java reaches a base Kotlin object member via `.INSTANCE` (same package
+/// and fully qualified `com.fx.Registry.INSTANCE.register(...)`).
+#[cfg(unix)]
+#[test]
+fn a_delta_java_qualified_call_binds_base_kotlin_object_member() {
+    let (root, lane) = lane_over(
+        "java-base-kt",
+        &[(
+            "jvm/com/fx/Reg.kt",
+            "package com.fx\nobject Registry { fun register(n: Int): Int { return n } }\n",
+        )],
+    );
+    write(
+        &lane,
+        "jvm/com/fx/UseSame.java",
+        "package com.fx;\npublic class UseSame { void go() { Registry.INSTANCE.register(1); } }\n",
+    );
+    write(
+        &lane,
+        "other/com/other/UseFq.java",
+        "package com.other;\npublic class UseFq { void go() { com.fx.Registry.INSTANCE.register(2); } }\n",
+    );
+    let mut store = StackedStore::open(&lane).unwrap();
+    store.sync_worktree().unwrap();
+
+    assert_import_scoped(
+        &lane,
+        "jvm/com/fx/UseSame.java",
+        "UseSame.go",
+        "jvm/com/fx/Reg.kt",
+        "jvm/com/fx/Reg.kt::Registry.register",
+    );
+    assert_import_scoped(
+        &lane,
+        "other/com/other/UseFq.java",
+        "UseFq.go",
+        "jvm/com/fx/Reg.kt",
+        "jvm/com/fx/Reg.kt::Registry.register",
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+/// Delta-to-delta Kotlin -> Java qualified call crosses via the JVM bridge.
+#[cfg(unix)]
+#[test]
+fn a_delta_kotlin_qualified_call_binds_a_delta_java_member() {
+    let (root, lane) = lane_over(
+        "kt-delta-java",
+        &[("seed/init.py", "def seed():\n    return 1\n")],
+    );
+    write(
+        &lane,
+        "d1/com/fx/DeltaMath.java",
+        "package com.fx;\npublic class DeltaMath { public static int triple(int x) { return x * 3; } }\n",
+    );
+    write(
+        &lane,
+        "d2/com/app/Caller.kt",
+        "package com.app\nimport com.fx.DeltaMath\nfun go(): Int { return DeltaMath.triple(3) }\n",
+    );
+    let mut store = StackedStore::open(&lane).unwrap();
+    store.sync_worktree().unwrap();
+
+    assert_import_scoped(
+        &lane,
+        "d2/com/app/Caller.kt",
+        "go",
+        "d1/com/fx/DeltaMath.java",
+        "d1/com/fx/DeltaMath.java::DeltaMath.triple",
     );
     let _ = fs::remove_dir_all(root);
 }
