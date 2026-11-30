@@ -97,6 +97,34 @@ handlers.register(onSave);
     }
 }
 
+/// A facade that imports a name and also re-exports it (`export { f } from`)
+/// names it once more in an export specifier. That specifier binds nothing in
+/// the module, but it was filed as a local like the import specifier was, so
+/// it shadowed the read in `export const svc = { f }`: scholarlm's
+/// `wisdevAgentService` and `attachedSourcesView` lost 39 value uses this way.
+/// The import goes through a barrel, as scholarlm's does.
+#[test]
+fn a_name_the_file_also_re_exports_is_still_read_at_module_level() {
+    let barrel = "export { humanizeOption, onSave } from './handlers';\n";
+    let facade = "\
+import { humanizeOption, onSave } from './flow';
+export { humanizeOption, onSave } from './flow';
+export const svc = { humanizeOption, onSave };
+";
+    let built = build(&[
+        ("src/handlers.ts", HANDLERS),
+        ("src/flow.ts", barrel),
+        ("src/facade.ts", facade),
+    ]);
+    for target in ["src/handlers.ts::humanizeOption", "src/handlers.ts::onSave"] {
+        assert!(
+            built.has("References", "src/facade.ts", target),
+            "no reference from the facade to {target}: {:?}",
+            built.edges
+        );
+    }
+}
+
 const NAV: &str = "\
 import { useCallback } from 'react';
 export function useNav() {

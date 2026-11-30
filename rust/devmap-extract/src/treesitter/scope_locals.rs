@@ -219,6 +219,7 @@ pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<St
                 | "shorthand_property_identifier_pattern"
         ) && is_defining_name(node)
             && !js_names_a_loaded_module(node, source)
+            && !is_js_export_specifier_name(node)
         {
             let name = get_node_text(node, source);
             if is_user_ident(&name) {
@@ -267,6 +268,18 @@ pub(super) fn js_owns_member_symbols(declarator: Node) -> bool {
                     .is_some_and(|function| js_object_member_owner(function).is_some()))
     });
     found
+}
+
+/// Whether `name` is written in an export specifier: `f` and `g` in
+/// `export { f as g }` or `export { f } from './m'`. Neither form binds a name
+/// in the module. The first exports a binding made elsewhere, and the second
+/// re-exports another module's without touching this one's scope. But the
+/// specifier's `name` and `alias` fields read as defining names, so a facade
+/// that imports `f` and also re-exports it filed `f` as a file-scope local,
+/// and its module-level reads (`export const svc = { f }`) were dropped as
+/// reads of that local.
+fn is_js_export_specifier_name(name: Node) -> bool {
+    bounded_parent(name).is_some_and(|parent| parent.kind() == "export_specifier")
 }
 
 /// Whether `name` is bound by a module load — an `import` statement
