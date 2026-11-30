@@ -88,7 +88,7 @@ const RECALL_KEYS: [&str; 7] = [
 /// change; nothing lowers one. Lowering `corpora.json` below this fails
 /// `no_recall_floor_or_card_target_is_ever_lowered`.
 const MIN_RECALL_FLOORS_PERCENT: [(&str, f64); 7] = [
-    ("go", 88.0),
+    ("go", 95.0),
     ("python", 78.0),
     ("typescript", 67.0),
     ("rust_free_self", 91.0),
@@ -315,12 +315,43 @@ struct Labels {
 #[derive(Debug)]
 struct OracleLabel {
     language: String,
+    /// What the oracle judges, from [`ORACLE_JUDGES`]. An oracle file written
+    /// before the field judges calls only, so its corpora's numbers stay put
+    /// when another oracle widens.
+    judges: BTreeSet<String>,
     /// Every caller id the oracle read. An edge from any other caller (a
     /// build-tagged file the oracle did not load) is not judged at all.
     covered_callers: BTreeSet<String>,
     /// `(caller, callee)` for every use the oracle bound; an interface method
     /// use also binds the caller to each in-repo implementation.
     uses: BTreeSet<(String, String)>,
+    /// Every type whose heritage the oracle states in full. An Extends or
+    /// Implements edge is judged only between two of them.
+    heritage_types: BTreeSet<String>,
+    /// `(type, base, kind)`: `type` embeds `base` (`embeds`, an Extends edge)
+    /// or implements it (`implements`, an Implements edge).
+    heritage: BTreeSet<(String, String, String)>,
+    /// `(registrar, handler)` uses only the `routes` family reads: a function
+    /// that passes a function literal as a route's handler uses itself as that
+    /// handler, since the literal's body is its code. Never read for `calls`,
+    /// where a function binding itself is still a wrong edge.
+    route_uses: BTreeSet<(String, String)>,
+}
+
+/// The judgements an oracle may declare: `calls` (a Calls/References edge to
+/// a function or method from a covered caller), `heritage` (an Extends or
+/// Implements edge between two `heritage_types`) and `routes` (a HandlesRoute
+/// edge, judged as a use from the function whose span holds the route).
+const ORACLE_JUDGES: &[&str] = &["calls", "heritage", "routes"];
+
+/// The heritage fact an edge kind claims, or `None` for an edge that is not
+/// heritage.
+fn heritage_fact(kind: EdgeKind) -> Option<&'static str> {
+    match kind {
+        EdgeKind::Extends => Some("embeds"),
+        EdgeKind::Implements => Some("implements"),
+        _ => None,
+    }
 }
 
 #[derive(Debug)]
@@ -342,6 +373,44 @@ struct RecallLabel {
     /// The true in-repo callee symbol id; `a|b` when an edge to any one of
     /// them is the call (an interface method or one of its implementations).
     truth: String,
+    /// Where the row is written, `<rel>:<start>-<end>` (0-based bytes, end
+    /// exclusive): the whole call expression for a call. `None` for a
+    /// labeller that does not emit sites.
+    site: Option<LabelSite>,
+    /// `call` or `value` (a function or method used as a value), as the
+    /// labeller read it from the syntax; `None` when it does not say.
+    form: Option<String>,
+}
+
+/// A recall row's site: a byte range in one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LabelSite {
+    file: String,
+    start: usize,
+    end: usize,
+}
+
+/// Parses `<rel>:<start>-<end>` with start < end.
+fn parse_site(site: &str) -> Result<LabelSite, String> {
+    let bad = || format!("recall site {site:?} is not <rel>:<start>-<end> with start < end");
+    let (file, range) = site.rsplit_once(':').ok_or_else(bad)?;
+    let (start, end) = range.split_once('-').ok_or_else(bad)?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if file.is_empty() || !digits(start) || !digits(end) {
+        return Err(bad());
+    }
+    let (start, end): (usize, usize) = (
+        start.parse().map_err(|_| bad())?,
+        end.parse().map_err(|_| bad())?,
+    );
+    if start >= end {
+        return Err(bad());
+    }
+    Ok(LabelSite {
+        file: file.to_string(),
+        start,
+        end,
+    })
 }
 
 #[derive(Debug)]
@@ -454,6 +523,22 @@ fn parse_labels(raw: &str) -> Result<Labels, String> {
             caller: text(o, "caller")?,
             name: text(o, "name")?,
             truth: text(o, "truth")?,
+            site: match o.get("site") {
+                None => None,
+                Some(Value::String(s)) => Some(parse_site(s)?),
+                Some(other) => {
+                    return Err(format!("recall label {o} has a non-string site {other}"))
+                }
+            },
+            form: match o.get("form") {
+                None => None,
+                Some(Value::String(f)) if f == "call" || f == "value" => Some(f.clone()),
+                Some(other) => {
+                    return Err(format!(
+                        "recall label {o} has form {other}, not \"call\" or \"value\""
+                    ))
+                }
+            },
         });
     }
     for o in v["dead"].as_array().into_iter().flatten() {
@@ -482,8 +567,62 @@ fn parse_labels(raw: &str) -> Result<Labels, String> {
     };
     for o in v["oracle"].as_array().into_iter().flatten() {
         let language = text(o, "language")?;
+        let judges: BTreeSet<String> = if o.get("judges").is_some() {
+            strings(o, "judges")?.into_iter().collect()
+        } else {
+            BTreeSet::from(["calls".to_string()])
+        };
+        if let Some(bad) = judges.iter().find(|j| !ORACLE_JUDGES.contains(&j.as_str())) {
+            return Err(format!(
+                "oracle for {language} declares unknown judge {bad:?} (known: {ORACLE_JUDGES:?})"
+            ));
+        }
+        let (heritage_types, mut heritage) = (BTreeSet::new(), BTreeSet::new());
+        let heritage_types: BTreeSet<String> = if judges.contains("heritage") {
+            strings(o, "heritage_types")?.into_iter().collect()
+        } else {
+            heritage_types
+        };
+        if judges.contains("heritage") {
+            for h in o["heritage"].as_array().ok_or_else(|| {
+                format!("oracle for {language} judges heritage but has no array \"heritage\"")
+            })? {
+                let (ty, base, kind) = (text(h, "type")?, text(h, "base")?, text(h, "kind")?);
+                if !["embeds", "implements"].contains(&kind.as_str()) {
+                    return Err(format!(
+                        "heritage fact {h} has kind {kind:?}; the kinds are embeds and implements"
+                    ));
+                }
+                if !heritage_types.contains(&ty) || !heritage_types.contains(&base) {
+                    return Err(format!(
+                        "heritage fact {h} names a type not in heritage_types"
+                    ));
+                }
+                heritage.insert((ty, base, kind));
+            }
+        }
         let covered_callers: BTreeSet<String> =
             strings(o, "covered_callers")?.into_iter().collect();
+        let mut route_uses = BTreeSet::new();
+        if let Some(listed) = o.get("route_uses") {
+            if !judges.contains("routes") {
+                return Err(format!(
+                    "oracle for {language} lists route_uses but does not judge routes"
+                ));
+            }
+            for u in listed
+                .as_array()
+                .ok_or_else(|| format!("oracle for {language}: route_uses is not an array"))?
+            {
+                let caller = text(u, "caller")?;
+                if !covered_callers.contains(&caller) {
+                    return Err(format!(
+                        "oracle route use {u} is from a caller not in covered_callers"
+                    ));
+                }
+                route_uses.insert((caller, text(u, "callee")?));
+            }
+        }
         let mut uses = BTreeSet::new();
         for u in o["uses"]
             .as_array()
@@ -501,8 +640,12 @@ fn parse_labels(raw: &str) -> Result<Labels, String> {
         }
         labels.oracle.push(OracleLabel {
             language,
+            judges,
             covered_callers,
             uses,
+            heritage_types,
+            heritage,
+            route_uses,
         });
     }
     Ok(labels)
@@ -677,6 +820,39 @@ fn structure(built: &Built, languages: &[String]) -> BTreeMap<String, Value> {
         .collect()
 }
 
+/// One edge an oracle may judge: its strongest confidence and resolution
+/// over duplicates, the caller's language, and its kind.
+struct Judgeable {
+    millis: i64,
+    kind: &'static str,
+    lang: String,
+    edge_kind: EdgeKind,
+}
+
+/// Each route node id, mapped to the function that registers it: the
+/// innermost Function or Method whose span holds the route's span, or the file
+/// for a route registered outside every function. Read from the build's own
+/// extractions, so it judges where DevMap says the route is.
+fn route_registrars(built: &Built) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for x in &built.extractions {
+        for route in &x.routes {
+            let registrar = x
+                .symbols
+                .iter()
+                .filter(|s| {
+                    matches!(s.kind, SymbolKind::Function | SymbolKind::Method)
+                        && s.span.start_byte <= route.span.start_byte
+                        && route.span.end_byte <= s.span.end_byte
+                })
+                .min_by_key(|s| s.span.end_byte - s.span.start_byte)
+                .map_or_else(|| x.file_path.clone(), |s| s.qualified_name.clone());
+            out.insert(route.node_id(&x.file_path), registrar);
+        }
+    }
+    out
+}
+
 /// What `labels` say about this build, per language. Fails loudly on a label
 /// that no longer matches the graph: a stale label scored as a miss would
 /// quietly turn a moved symbol into a regression.
@@ -715,6 +891,26 @@ fn score_labels(
             *entry = (e.confidence.to_millis(), kind);
         }
     }
+    // Every extracted call by its exact span, and every ledger row that
+    // carries one by its span: what a labelled call site is judged against.
+    let call_spans: BTreeSet<(&str, usize, usize)> = built
+        .extractions
+        .iter()
+        .flat_map(|x| {
+            x.calls
+                .iter()
+                .map(move |c| (x.file_path.as_str(), c.span.start_byte, c.span.end_byte))
+        })
+        .collect();
+    let mut ledger_at: BTreeMap<(&str, usize, usize), &'static str> = BTreeMap::new();
+    for u in &built.resolution.unresolved {
+        if let Some(site) = u.site {
+            ledger_at.insert(
+                (u.source_file.as_str(), site.start, site.end),
+                u.class.label(),
+            );
+        }
+    }
     let mut ledger: BTreeMap<&str, Vec<(&str, &'static str)>> = BTreeMap::new();
     for u in &built.resolution.unresolved {
         ledger
@@ -724,15 +920,34 @@ fn score_labels(
     }
     // Every dead row by id: its tier, and the language of its file.
     let mut dead_tier: BTreeMap<String, (&'static str, String)> = BTreeMap::new();
+    // Per language, the dead rows below the confident tier by the reason they
+    // carry: what `dead_empty_tier` reports when no row reached 0.9.
+    let mut below_by_reason: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     for r in built.analysis.dead_symbols.iter().filter(|r| !r.is_exempt) {
+        let tier = tier_label(r);
         dead_tier.insert(
             format!("{}::{}", r.file_path, r.symbol_name),
-            (tier_label(r), language_of(&r.file_path)),
+            (tier, language_of(&r.file_path)),
         );
+        if tier != "0.9" {
+            *below_by_reason
+                .entry(language_of(&r.file_path))
+                .or_default()
+                .entry(
+                    r.exemption_reason
+                        .clone()
+                        .unwrap_or_else(|| "none".to_string()),
+                )
+                .or_default() += 1;
+        }
     }
-    // What an oracle judges: the strongest Calls/References edge per pair from
-    // a caller in `lang` to a function or method. Extends/Implements and the
-    // structural kinds are not uses a call-site oracle can see.
+    // What an oracle may judge: the strongest edge per (judgement, source,
+    // target). `calls`: a Calls/References edge from a caller in `lang` to a
+    // function or method. `heritage`: an Extends/Implements edge, judged as
+    // the embeds/implements fact its kind claims. `routes`: a HandlesRoute
+    // edge, judged as a use from the route's registrar. Which of them a given
+    // oracle judges is what it declares; the structural kinds are judged by
+    // none.
     let callable: BTreeSet<&str> = built
         .extractions
         .iter()
@@ -740,19 +955,33 @@ fn score_labels(
         .filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
         .map(|s| s.qualified_name.as_str())
         .collect();
-    let mut judgeable: BTreeMap<(&str, &str), (i64, &'static str, String)> = BTreeMap::new();
-    for e in built.resolution.edges.iter().filter(|e| {
-        matches!(e.edge_kind, EdgeKind::Calls | EdgeKind::References)
+    let registrars = route_registrars(built);
+    let mut judgeable: BTreeMap<(&'static str, &str, &str), Judgeable> = BTreeMap::new();
+    for e in &built.resolution.edges {
+        let family = if matches!(e.edge_kind, EdgeKind::Calls | EdgeKind::References)
             && callable.contains(e.target_symbol.as_str())
-    }) {
+        {
+            "calls"
+        } else if heritage_fact(e.edge_kind).is_some() {
+            "heritage"
+        } else if e.edge_kind == EdgeKind::HandlesRoute {
+            "routes"
+        } else {
+            continue;
+        };
         let kind = e.resolution.as_ref().map_or("none", |r| r.kind().label());
         let millis = e.confidence.to_millis();
         let entry = judgeable
-            .entry((e.source_symbol.as_str(), e.target_symbol.as_str()))
-            .or_insert((millis, kind, language_of(&e.source_file)));
-        if millis > entry.0 {
-            entry.0 = millis;
-            entry.1 = kind;
+            .entry((family, e.source_symbol.as_str(), e.target_symbol.as_str()))
+            .or_insert(Judgeable {
+                millis,
+                kind,
+                lang: language_of(&e.source_file),
+                edge_kind: e.edge_kind,
+            });
+        if millis > entry.millis {
+            entry.millis = millis;
+            entry.kind = kind;
         }
     }
 
@@ -770,6 +999,10 @@ fn score_labels(
         }
         let mut confident = Counts::default();
         let mut unique = Counts::default();
+        let mut judged: BTreeMap<&str, Counts> = ORACLE_JUDGES
+            .iter()
+            .map(|j| (*j, Counts::default()))
+            .collect();
         let hand_labelled: BTreeSet<(&str, &str)> = labels
             .edges
             .iter()
@@ -777,20 +1010,53 @@ fn score_labels(
             .map(|l| (l.caller.as_str(), l.callee.as_str()))
             .collect();
         for oracle in labels.oracle.iter().filter(|o| &o.language == lang) {
-            for ((caller, callee), (millis, kind, from)) in &judgeable {
-                if from != lang
-                    || hand_labelled.contains(&(*caller, *callee))
-                    || !oracle.covered_callers.contains(*caller)
+            for ((family, source, target), j) in &judgeable {
+                if &j.lang != lang
+                    || !oracle.judges.contains(*family)
+                    || hand_labelled.contains(&(*source, *target))
                 {
                     continue;
                 }
-                let correct = oracle
-                    .uses
-                    .contains(&((*caller).to_string(), (*callee).to_string()));
-                if *millis >= HIGH_MILLIS {
+                let correct = match *family {
+                    "calls" => {
+                        if !oracle.covered_callers.contains(*source) {
+                            continue;
+                        }
+                        oracle
+                            .uses
+                            .contains(&((*source).to_string(), (*target).to_string()))
+                    }
+                    "heritage" => {
+                        if !oracle.heritage_types.contains(*source)
+                            || !oracle.heritage_types.contains(*target)
+                        {
+                            continue;
+                        }
+                        let fact = heritage_fact(j.edge_kind).unwrap_or_default();
+                        oracle.heritage.contains(&(
+                            (*source).to_string(),
+                            (*target).to_string(),
+                            fact.to_string(),
+                        ))
+                    }
+                    _ => {
+                        // A route whose registrar the build cannot place, or
+                        // one the oracle did not read, is not judged.
+                        let Some(registrar) = registrars.get(*source) else {
+                            continue;
+                        };
+                        if !oracle.covered_callers.contains(registrar.as_str()) {
+                            continue;
+                        }
+                        let pair = (registrar.clone(), (*target).to_string());
+                        oracle.uses.contains(&pair) || oracle.route_uses.contains(&pair)
+                    }
+                };
+                judged.entry(*family).or_default().record(correct);
+                if j.millis >= HIGH_MILLIS {
                     confident.record(correct);
                 }
-                if *kind == "UniqueGlobal" {
+                if j.kind == "UniqueGlobal" {
                     unique.record(correct);
                 }
             }
@@ -862,6 +1128,8 @@ fn score_labels(
                 }
             }
         }
+
+        let site_recall = score_site_recall(lang, labels, &any_edge, &call_spans, &ledger_at)?;
 
         // The confident tier is always written, so a row has the shape
         // `dead_tier_eligibility.rs` reads. A confident-branch row nobody
@@ -941,6 +1209,23 @@ fn score_labels(
             "sample_cap": UNMEASURED_SAMPLE_CAP,
         });
 
+        // Why the confident tier is empty, when it is: every dead row of the
+        // language sits below it, counted by the reason that kept it there.
+        let confident_rows = dead_tier
+            .values()
+            .filter(|(tier, of)| *tier == "0.9" && of == lang)
+            .count();
+        let dead_empty_tier = (confident_rows == 0).then(|| {
+            let below = below_by_reason.get(lang).cloned().unwrap_or_default();
+            json!({
+                "why": format!(
+                    "no {lang} dead row reached the 0.9 tier: {} row(s) sit below it, by the reason that capped them",
+                    below.values().sum::<usize>()
+                ),
+                "below_by_reason": below,
+            })
+        });
+
         let recall_total: usize = by_construct.values().map(|c| c.total).sum();
         let recall_present: usize = by_construct.values().map(|c| c.correct).sum();
         let by_construct_json: Map<String, Value> = by_construct
@@ -952,12 +1237,17 @@ fn score_labels(
             json!({
                 "confident_edge_precision": confident.json(),
                 "unique_global_precision": unique.json(),
+                "oracle_judged": judged
+                    .iter()
+                    .map(|(family, c)| ((*family).to_string(), c.json()))
+                    .collect::<Map<String, Value>>(),
                 "recall": {
                     "present": recall_present,
                     "total": recall_total,
                     "rate": (recall_total > 0).then(|| recall_present as f64 / recall_total as f64),
                     "by_construct": by_construct_json,
                 },
+                "site_recall": site_recall,
                 "honest_miss": honest.json(),
                 "dead_fp_by_tier": dead_fp
                     .iter()
@@ -965,11 +1255,103 @@ fn score_labels(
                     .collect::<Map<String, Value>>(),
                 "labelled_rows": labelled_rows,
                 "dead_unmeasured": dead_unmeasured,
+                "dead_empty_tier": dead_empty_tier,
                 "unsure": unsure,
             }),
         );
     }
     Ok(out)
+}
+
+/// Per-site recall over `lang`'s labelled call sites (owner ruling
+/// 2026-11-29), beside pair recall and never gated.
+///
+/// A row is a call site the labeller marked `form: call`. It is present when
+/// DevMap extracted a call at exactly its span, recorded no ledger row at that
+/// span, and has a use edge from the caller to a truth. Edges carry no site, so
+/// the last condition is the pair's: a call DevMap dropped with neither edge nor
+/// ledger row, in a caller whose same truth is bound at another site, counts
+/// present. Missing sites are split by why: no call extracted at the span, a
+/// ledger row there (by class), or a call there with no truth edge from the
+/// caller. A `form: value` row is excluded and counted. `None` (null) when the
+/// language's rows carry no site and form; a part-sited language, or labels
+/// whose every call site misses an extracted call, is an error.
+fn score_site_recall(
+    lang: &str,
+    labels: &Labels,
+    any_edge: &BTreeSet<(&str, &str)>,
+    call_spans: &BTreeSet<(&str, usize, usize)>,
+    ledger_at: &BTreeMap<(&str, usize, usize), &'static str>,
+) -> Result<Value, String> {
+    let rows: Vec<&RecallLabel> = labels
+        .recall
+        .iter()
+        .filter(|l| l.language == lang)
+        .collect();
+    let sited = rows
+        .iter()
+        .filter(|l| l.site.is_some() && l.form.is_some())
+        .count();
+    if sited == 0 {
+        return Ok(Value::Null);
+    }
+    if sited != rows.len() {
+        return Err(format!(
+            "{lang}: {sited} of {} recall labels carry a site and form; site recall needs all or none",
+            rows.len()
+        ));
+    }
+    let (mut total, mut present, mut not_extracted, mut no_truth_edge, mut values) =
+        (0, 0, 0, 0, 0);
+    let mut ledgered: BTreeMap<&str, usize> = BTreeMap::new();
+    for l in rows {
+        let site = l.site.as_ref().expect("checked above");
+        if l.form.as_deref() == Some("value") {
+            values += 1;
+            continue;
+        }
+        let file_of_caller = l
+            .caller
+            .split_once("::")
+            .map_or(l.caller.as_str(), |(f, _)| f);
+        if site.file != file_of_caller {
+            return Err(format!(
+                "{lang}: recall site {}:{}-{} is not in the caller's file ({})",
+                site.file, site.start, site.end, l.caller
+            ));
+        }
+        total += 1;
+        let at = (site.file.as_str(), site.start, site.end);
+        if !call_spans.contains(&at) {
+            not_extracted += 1;
+        } else if let Some(class) = ledger_at.get(&at) {
+            *ledgered.entry(class).or_default() += 1;
+        } else if l
+            .truth
+            .split('|')
+            .any(|truth| any_edge.contains(&(l.caller.as_str(), truth)))
+        {
+            present += 1;
+        } else {
+            no_truth_edge += 1;
+        }
+    }
+    if total > 0 && not_extracted == total {
+        return Err(format!(
+            "{lang}: none of {total} labelled call sites is at the span of an extracted call; the labels' sites are not for this build"
+        ));
+    }
+    Ok(json!({
+        "present": present,
+        "total": total,
+        "rate": (total > 0).then(|| present as f64 / total as f64),
+        "missing": {
+            "not_extracted": not_extracted,
+            "ledgered": ledgered,
+            "no_truth_edge": no_truth_edge,
+        },
+        "excluded_value_uses": values,
+    }))
 }
 
 // ------------------------------------------------------------------ gates
@@ -1003,9 +1385,11 @@ enum DeadFp {
     /// Every confident row was labelled and there is at least one.
     Measured(f64),
     /// The corpus was labelled and scored, and no row reached the confident
-    /// tier: there is nothing to be wrong about, which is not evidence of
-    /// accuracy. It does not pass. Whether an empty tier may pass is an open
-    /// owner decision; the default is strict.
+    /// tier. It passes as zero false positives (owner ruling 2026-11-29: the
+    /// gate asks whether a published 0.9 row is wrong, and none was
+    /// published). It stays its own state, so the record and the gate output
+    /// say the tier was empty rather than measured clean, and the row carries
+    /// `dead_empty_tier`, which says why.
     EmptyTier,
     /// No labels, an unlabelled or malformed row, or a row that cannot be read.
     Unmeasured,
@@ -1247,6 +1631,8 @@ fn regression_gates(
         RECALL_TOLERANCE,
         true,
     );
+    // An empty tier passes as zero false positives (owner ruling 2026-11-29);
+    // an unmeasured one still fails below.
     let empty_tier = dead_fp_state(current) == DeadFp::EmptyTier;
     if !empty_tier {
         check(
@@ -1273,11 +1659,6 @@ fn regression_gates(
                 check(&name, now, before, floor, true, RECALL_TOLERANCE, false);
             }
         }
-    }
-    if empty_tier {
-        out.push(format!(
-            "{lang}: 0.9-tier dead false-positive rate: empty tier (0 rows), so it cannot pass; whether an empty tier may pass is an open owner decision, default strict"
-        ));
     }
     out
 }
@@ -2283,6 +2664,56 @@ fn a_private_label_without_a_hash_or_a_category_is_reported_malformed_naming_the
     }
 }
 
+/// A row whose confident dead tier is empty says why (owner ruling
+/// 2026-11-29: an empty tier passes, so the record has to show it was empty
+/// rather than measured clean); a row with confident rows carries no note.
+#[test]
+fn an_empty_confident_tier_is_recorded_with_why_and_a_measured_one_is_not() {
+    let (dir, _) = go_fixture_checkout("empty-tier");
+    let built = common::build(&dir);
+    let mut labels = dead_labels(json!({}));
+    labels.oracle.extend(
+        parse_labels(
+            &json!({ "oracle": [{ "language": "python", "covered_callers": [], "uses": [] }] })
+                .to_string(),
+        )
+        .unwrap()
+        .oracle,
+    );
+    let scored = score_labels(
+        "Fixture",
+        &built,
+        &labels,
+        &["go".to_string(), "python".to_string()],
+    )
+    .unwrap();
+    let go = &scored["go"];
+    assert!(
+        go["dead_fp_by_tier"]["0.9"]["rows"].as_u64().unwrap() > 0,
+        "{go}"
+    );
+    assert!(go["dead_empty_tier"].is_null(), "{go}");
+    let python = &scored["python"];
+    assert_eq!(python["dead_fp_by_tier"]["0.9"]["rows"], 0, "{python}");
+    let why = python["dead_empty_tier"]["why"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        why.contains("no python dead row reached the 0.9 tier"),
+        "{python}"
+    );
+    assert!(
+        python["dead_empty_tier"]["below_by_reason"].is_object(),
+        "{python}"
+    );
+    assert!(
+        !regression_gates("python", None, python, &BTreeMap::new())
+            .iter()
+            .any(|f| f.contains("dead")),
+        "{python}"
+    );
+}
+
 #[test]
 fn a_malformed_label_lappi_style_does_not_abort_the_run() {
     // A label with no `symbol_hash` at all (Lappi's shape) used to make the
@@ -2524,6 +2955,12 @@ fn the_go_oracle_labels_name_the_fixture_build_and_score_it_clean() {
                 .map(|(_, callee)| callee.as_str())
                 .filter(|id| !known.contains(id)),
         );
+        unknown.extend(
+            o.heritage_types
+                .iter()
+                .map(String::as_str)
+                .filter(|id| !known.contains(id)),
+        );
     }
     assert!(
         unknown.is_empty(),
@@ -2537,8 +2974,38 @@ fn the_go_oracle_labels_name_the_fixture_build_and_score_it_clean() {
     assert_eq!(precision["correct"], precision["total"], "{go}");
     let unique = &go["unique_global_precision"];
     assert_eq!(unique["correct"], unique["total"], "{go}");
+    // golabel declares heritage and routes: the fixture's embedding,
+    // implementations and registered handlers are judged, and all are right.
+    for family in ["calls", "heritage", "routes"] {
+        let judged = &go["oracle_judged"][family];
+        assert!(judged["total"].as_u64().unwrap() > 0, "{family}: {go}");
+        assert_eq!(judged["correct"], judged["total"], "{family}: {go}");
+    }
     assert!(go["recall"]["total"].as_u64().unwrap() > 50, "{go}");
     assert_eq!(go["recall"]["present"], go["recall"]["total"], "{go}");
+    // golabel's sites are DevMap's call spans: every labelled call site is a
+    // call DevMap extracted at exactly that span, and the value uses are
+    // counted out of the population, not into it.
+    let calls = labels
+        .recall
+        .iter()
+        .filter(|l| l.form.as_deref() == Some("call"))
+        .count();
+    let values = labels
+        .recall
+        .iter()
+        .filter(|l| l.form.as_deref() == Some("value"))
+        .count();
+    assert_eq!(
+        calls + values,
+        labels.recall.len(),
+        "every fixture recall row has a form"
+    );
+    let sites = &go["site_recall"];
+    assert_eq!(sites["total"], calls, "{sites}");
+    assert_eq!(sites["excluded_value_uses"], values, "{sites}");
+    assert_eq!(sites["missing"]["not_extracted"], 0, "{sites}");
+    assert_eq!(sites["present"], sites["total"], "{sites}");
     assert_eq!(go["honest_miss"]["absent"], 0, "{go}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2630,6 +3097,140 @@ fn the_rust_oracle_labels_name_the_fixture_build_and_score_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The committed TypeScript oracle labels (`ts.labels.json`, written by
+/// `rust/tools/tslabel -root rust/testdata/accuracy/ts`) scored against the
+/// TypeScript fixture build. Every id the oracle names is one the build has,
+/// so the labeller's symbol ids and DevMap's agree.
+#[test]
+fn the_ts_oracle_labels_name_the_fixture_build_and_score_it() {
+    let (dir, _) = fixture_checkout("ts", "tslabel");
+    let built = common::build(&dir);
+    let path = accuracy_root().join("ts.labels.json");
+    let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let labels = parse_labels(&raw).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+
+    let known: BTreeSet<&str> = built
+        .extractions
+        .iter()
+        .flat_map(|x| {
+            std::iter::once(x.file_path.as_str())
+                .chain(x.symbols.iter().map(|s| s.qualified_name.as_str()))
+        })
+        .collect();
+    let mut unknown: BTreeSet<&str> = BTreeSet::new();
+    for l in &labels.recall {
+        assert_eq!(l.language, "typescript", "{l:?}");
+        unknown.extend(
+            std::iter::once(l.caller.as_str())
+                .chain(l.truth.split('|'))
+                .filter(|id| !known.contains(id)),
+        );
+    }
+    for o in &labels.oracle {
+        assert_eq!(o.language, "typescript");
+        unknown.extend(
+            o.covered_callers
+                .iter()
+                .map(String::as_str)
+                .filter(|id| !known.contains(id)),
+        );
+        unknown.extend(
+            o.uses
+                .iter()
+                .map(|(_, callee)| callee.as_str())
+                .filter(|id| !known.contains(id)),
+        );
+    }
+    assert!(
+        unknown.is_empty(),
+        "the oracle names ids the build does not have, so its id scheme and DevMap's disagree: {unknown:#?}"
+    );
+
+    let scored = score_labels("Fixture", &built, &labels, &["typescript".to_string()]).unwrap();
+    let ts = &scored["typescript"];
+    eprintln!("ts fixture scored against tslabel: {ts:#}");
+
+    // The confident edges the oracle judges wrong, and the recall rows DevMap
+    // misses, by name: each is one the fixture was written to hold.
+    let callable: BTreeSet<&str> = built
+        .extractions
+        .iter()
+        .flat_map(|x| &x.symbols)
+        .filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    let oracle = &labels.oracle[0];
+    let wrong: BTreeSet<String> = built
+        .resolution
+        .edges
+        .iter()
+        .filter(|e| {
+            matches!(e.edge_kind, EdgeKind::Calls | EdgeKind::References)
+                && e.confidence.to_millis() >= HIGH_MILLIS
+                && callable.contains(e.target_symbol.as_str())
+                && language_of(&e.source_file) == "typescript"
+                && oracle.covered_callers.contains(&e.source_symbol)
+                && !oracle
+                    .uses
+                    .contains(&(e.source_symbol.clone(), e.target_symbol.clone()))
+        })
+        .map(|e| format!("{} -> {}", e.source_symbol, e.target_symbol))
+        .collect();
+    let any_edge: BTreeSet<(&str, &str)> = built
+        .resolution
+        .edges
+        .iter()
+        .filter(|e| is_use(e.edge_kind))
+        .map(|e| (e.source_symbol.as_str(), e.target_symbol.as_str()))
+        .collect();
+    let missed: BTreeSet<String> = labels
+        .recall
+        .iter()
+        .filter(|l| {
+            !l.truth
+                .split('|')
+                .any(|t| any_edge.contains(&(l.caller.as_str(), t)))
+        })
+        .map(|l| format!("{} {} -> {}", l.construct, l.caller, l.truth))
+        .collect();
+    eprintln!("judged wrong: {wrong:#?}\nmissed: {missed:#?}");
+    let precision = &ts["confident_edge_precision"];
+    assert!(precision["total"].as_u64().unwrap() > 50, "{ts}");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert_eq!(precision["correct"], precision["total"], "{ts}");
+    assert!(ts["recall"]["total"].as_u64().unwrap() > 90, "{ts}");
+    // DevMap misses six labelled sites, each a row the fixture states:
+    // * `EffectUser` and `PaperList`: `const { reload } = usePapers('q')`.
+    //   The checker types the destructured binding as the hook's returned
+    //   `reload` (`usePapers.reload`). DevMap records no edge from either
+    //   caller to it: not the call `reload()` in the effect, not `[reload]` in
+    //   its dependency list, not `onPress={reload}`.
+    // * `FlHolderB.go`: `engine;` has no annotation, and the checker types it
+    //   from the constructor's `new FlOther()`. DevMap abstains (`ts.FL1.not`
+    //   forbids the namesake `FlEngine.run`), so the true edge is missing.
+    // * `useUnknown`: `{ ...spreadCore, ...spreadMake() }` where `spreadMake()`
+    //   returns `object`. The checker trusts the type and binds `info` to
+    //   `spreadCore.info`; the fixture (`ts.SP8`) has DevMap abstain, because
+    //   the call's result may define `info` at run time. The oracle's limit,
+    //   not DevMap's.
+    // * `spreadbuild.ts`: `{ spreadClear }` at module level names the function
+    //   as a value; DevMap binds the later calls through it (`ts.SP5`) but
+    //   records no reference from the file.
+    assert_eq!(
+        missed,
+        BTreeSet::from([
+            "bare apps/web/src/v/effects.tsx::EffectUser -> apps/web/src/hooks/usePapers.ts::usePapers.reload".to_string(),
+            "typed_receiver apps/web/src/v/fieldleak.ts::FlHolderB.go -> apps/web/src/v/fieldleak.ts::FlOther.run".to_string(),
+            "typed_receiver apps/web/src/v/spreaduser.ts::useUnknown -> apps/web/src/v/spreadcore.ts::spreadCore.info".to_string(),
+            "value apps/web/src/components/PaperList.tsx::PaperList -> apps/web/src/hooks/usePapers.ts::usePapers.reload".to_string(),
+            "value apps/web/src/v/effects.tsx::EffectUser -> apps/web/src/hooks/usePapers.ts::usePapers.reload".to_string(),
+            "value apps/web/src/v/spreadbuild.ts -> apps/web/src/v/spreadcore.ts::spreadClear".to_string(),
+        ]),
+        "{ts}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An oracle judges every confident Calls/References edge from a caller it
 /// read, right when it bound the same pair and wrong when it did not; an edge
 /// from a caller it did not read is not judged at all.
@@ -2681,6 +3282,214 @@ fn an_oracle_judges_every_confident_edge_from_a_caller_it_read_and_no_other() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An oracle that declares `heritage` judges every Extends/Implements edge
+/// between two of its `heritage_types` against its embeds/implements facts,
+/// and one that declares `routes` judges a HandlesRoute edge as a use from the
+/// function that registers the route. An oracle that declares neither (every
+/// oracle written before the field, rustlabel's included) judges calls only,
+/// so its corpora's numbers do not move.
+#[test]
+fn a_closure_route_is_judged_by_route_uses_and_route_uses_never_judge_a_call() {
+    let (dir, _) = go_fixture_checkout("oracle-route-uses");
+    let built = common::build(&dir);
+    let routes_fn = "app/web/web.go::Routes";
+    let index = "app/web/web.go::handleIndex14";
+    assert!(
+        built
+            .resolution
+            .edges
+            .iter()
+            .any(|e| e.edge_kind == EdgeKind::HandlesRoute
+                && e.source_symbol == "app/web/web.go::ANY /inline"
+                && e.target_symbol == routes_fn),
+        "the fixture's inline handler is handled by Routes"
+    );
+    let go = vec!["go".to_string()];
+    let dead = fixture_dead_labels();
+    let score = |route_uses: Value| {
+        let oracle = json!({
+            "language": "go", "judges": ["calls", "routes"],
+            "covered_callers": [routes_fn, "app/web/web.go"], "uses": [],
+            "route_uses": route_uses
+        });
+        let labels =
+            parse_labels(&json!({ "dead": dead, "oracle": [oracle] }).to_string()).unwrap();
+        score_labels("Fixture", &built, &labels, &go).unwrap()["go"].clone()
+    };
+    let correct = |row: &Value, family: &str| row["oracle_judged"][family]["correct"].as_u64();
+    let total = |row: &Value, family: &str| row["oracle_judged"][family]["total"].as_u64();
+
+    // The closure route: right with the route use, wrong without it.
+    let hosted = score(json!([{ "caller": routes_fn, "callee": routes_fn }]));
+    let bare = score(json!([]));
+    assert_eq!(correct(&hosted, "routes"), Some(1), "{hosted}");
+    assert_eq!(correct(&bare, "routes"), Some(0), "{bare}");
+    assert_eq!(total(&hosted, "routes"), total(&bare, "routes"));
+
+    // A pair listed only as a route use judges a route, never a call: the
+    // Routes -> handleIndex14 reference stays wrong for calls.
+    let listed = score(json!([{ "caller": routes_fn, "callee": index }]));
+    assert!(total(&listed, "calls").unwrap() >= 1, "{listed}");
+    assert_eq!(correct(&listed, "calls"), Some(0), "{listed}");
+    assert_eq!(correct(&listed, "routes"), Some(1), "{listed}");
+
+    // Route uses belong to the routes judge, and to callers the oracle read.
+    for (bad, why) in [
+        (
+            json!({ "language": "go", "judges": ["calls"], "covered_callers": [routes_fn],
+                    "uses": [], "route_uses": [{ "caller": routes_fn, "callee": routes_fn }] }),
+            "does not judge routes",
+        ),
+        (
+            json!({ "language": "go", "judges": ["calls", "routes"], "covered_callers": [],
+                    "uses": [], "route_uses": [{ "caller": routes_fn, "callee": routes_fn }] }),
+            "not in covered_callers",
+        ),
+    ] {
+        let err = parse_labels(&json!({ "oracle": [bad] }).to_string()).unwrap_err();
+        assert!(err.contains(why), "{err}");
+    }
+}
+
+#[test]
+fn an_oracle_judges_heritage_and_route_edges_only_when_it_declares_them() {
+    let (dir, _) = go_fixture_checkout("oracle-heritage");
+    let built = common::build(&dir);
+    let edge = |kind: EdgeKind, src: &str, tgt: &str| {
+        built
+            .resolution
+            .edges
+            .iter()
+            .find(|e| e.edge_kind == kind && e.source_symbol == src && e.target_symbol == tgt)
+            .map(|e| e.confidence.to_millis())
+    };
+    let store = "app/store/store.go::Store";
+    let base = "app/store/store.go::Base";
+    // Whichever confident Implements edge the build has: DevMap emits one
+    // only for the shapes it can see (an assertion, a test double), so the
+    // pair is read from the build rather than assumed.
+    let (file_reader, reader) = built
+        .resolution
+        .edges
+        .iter()
+        .find(|e| e.edge_kind == EdgeKind::Implements && e.confidence.to_millis() >= HIGH_MILLIS)
+        .map(|e| (e.source_symbol.as_str(), e.target_symbol.as_str()))
+        .expect("the Go fixture build has a confident Implements edge");
+    let route = "app/web/web.go::ANY /";
+    let index = "app/web/web.go::handleIndex14";
+    let routes_fn = "app/web/web.go::Routes";
+    for (kind, src, tgt) in [
+        (EdgeKind::Extends, store, base),
+        (EdgeKind::Implements, file_reader, reader),
+        (EdgeKind::HandlesRoute, route, index),
+    ] {
+        let millis = edge(kind, src, tgt)
+            .unwrap_or_else(|| panic!("the fixture build has no {kind:?} edge {src} -> {tgt}"));
+        assert!(
+            millis >= HIGH_MILLIS,
+            "{kind:?} {src} -> {tgt} is not confident"
+        );
+    }
+    let go = vec!["go".to_string()];
+    let dead = fixture_dead_labels();
+    let score = |oracle: Value| {
+        let labels =
+            parse_labels(&json!({ "dead": dead, "oracle": [oracle] }).to_string()).unwrap();
+        score_labels("Fixture", &built, &labels, &go).unwrap()["go"].clone()
+    };
+    let total = |row: &Value, family: &str| row["oracle_judged"][family]["total"].as_u64();
+    let correct = |row: &Value, family: &str| row["oracle_judged"][family]["correct"].as_u64();
+    let types = json!([store, base, file_reader, reader]);
+    let facts = json!([
+        { "type": store, "base": base, "kind": "embeds" },
+        { "type": file_reader, "base": reader, "kind": "implements" }
+    ]);
+    let uses = json!([{ "caller": routes_fn, "callee": index, "impls": [] }]);
+
+    // Calls only (no `judges`): neither family is judged.
+    let calls_only = score(json!({
+        "language": "go", "covered_callers": [routes_fn, "app/web/web.go"], "uses": uses,
+        "heritage_types": types, "heritage": facts
+    }));
+    assert_eq!(total(&calls_only, "heritage"), Some(0), "{calls_only}");
+    assert_eq!(total(&calls_only, "routes"), Some(0), "{calls_only}");
+
+    // Declared, and the facts agree: both edges and the route are right.
+    let agrees = score(json!({
+        "language": "go", "judges": ["calls", "heritage", "routes"],
+        "covered_callers": [routes_fn, "app/web/web.go"], "uses": uses,
+        "heritage_types": types, "heritage": facts
+    }));
+    assert_eq!(total(&agrees, "heritage"), Some(2), "{agrees}");
+    assert_eq!(correct(&agrees, "heritage"), Some(2), "{agrees}");
+    assert!(total(&agrees, "routes").unwrap() >= 1, "{agrees}");
+    let route_wrong = total(&agrees, "routes").unwrap() - correct(&agrees, "routes").unwrap();
+
+    // The oracle holds no embeds fact for Store, and binds nothing from
+    // Routes: the Extends edge and the `/` route are judged wrong.
+    let disagrees = score(json!({
+        "language": "go", "judges": ["calls", "heritage", "routes"],
+        "covered_callers": [routes_fn, "app/web/web.go"], "uses": [],
+        "heritage_types": types,
+        "heritage": [{ "type": file_reader, "base": reader, "kind": "implements" }]
+    }));
+    assert_eq!(total(&disagrees, "heritage"), Some(2), "{disagrees}");
+    assert_eq!(correct(&disagrees, "heritage"), Some(1), "{disagrees}");
+    assert!(
+        total(&disagrees, "routes").unwrap() - correct(&disagrees, "routes").unwrap() > route_wrong,
+        "{disagrees}"
+    );
+    // A kind mismatch is wrong: Store does not implement Base.
+    let mismatch = score(json!({
+        "language": "go", "judges": ["heritage"], "covered_callers": [], "uses": [],
+        "heritage_types": [store, base],
+        "heritage": [{ "type": store, "base": base, "kind": "implements" }]
+    }));
+    assert_eq!(total(&mismatch, "heritage"), Some(1), "{mismatch}");
+    assert_eq!(correct(&mismatch, "heritage"), Some(0), "{mismatch}");
+
+    // A type the oracle did not answer for, and a registrar it did not read,
+    // are not judged at all.
+    let unread = score(json!({
+        "language": "go", "judges": ["calls", "heritage", "routes"],
+        "covered_callers": [], "uses": [], "heritage_types": [], "heritage": []
+    }));
+    assert_eq!(total(&unread, "heritage"), Some(0), "{unread}");
+    assert_eq!(total(&unread, "routes"), Some(0), "{unread}");
+
+    // The judged edges are in confident precision too.
+    assert!(
+        agrees["confident_edge_precision"]["total"].as_u64()
+            > calls_only["confident_edge_precision"]["total"].as_u64(),
+        "{agrees}\n{calls_only}"
+    );
+
+    for (bad, why) in [
+        (
+            json!({ "language": "go", "judges": ["calls", "types"], "covered_callers": [], "uses": [] }),
+            "unknown judge",
+        ),
+        (
+            json!({ "language": "go", "judges": ["heritage"], "covered_callers": [], "uses": [],
+                    "heritage_types": [store], "heritage": [{ "type": store, "base": base, "kind": "embeds" }] }),
+            "not in heritage_types",
+        ),
+        (
+            json!({ "language": "go", "judges": ["heritage"], "covered_callers": [], "uses": [],
+                    "heritage_types": [store, base], "heritage": [{ "type": store, "base": base, "kind": "inherits" }] }),
+            "kind",
+        ),
+        (
+            json!({ "language": "go", "judges": ["heritage"], "covered_callers": [], "uses": [] }),
+            "heritage_types",
+        ),
+    ] {
+        let err = parse_labels(&json!({ "oracle": [bad] }).to_string()).unwrap_err();
+        assert!(err.contains(why), "{why}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn row(precision: (u64, u64), recall: (u64, u64), honest: (u64, u64), dead: (u64, u64)) -> Value {
     let rate = |(a, b): (u64, u64)| (b > 0).then(|| a as f64 / b as f64);
     json!({
@@ -2725,22 +3534,22 @@ fn a_gate_that_held_must_keep_holding_and_one_that_did_not_may_only_stay_put() {
     );
 
     // Met the floor once, must meet it again.
-    let good = row((97, 100), (90, 100), (99, 100), (0, 10));
+    let good = row((97, 100), (97, 100), (99, 100), (0, 10));
     assert!(regression_gates("go", Some(&good), &good, &floors()).is_empty());
-    let slipped = row((94, 100), (90, 100), (99, 100), (0, 10));
+    let slipped = row((94, 100), (97, 100), (99, 100), (0, 10));
     let found = regression_gates("go", Some(&good), &slipped, &floors());
     assert!(
         found.iter().any(|f| f.contains("no longer meets")),
         "{found:?}"
     );
 
-    // Recall under the Go floor (88) that previously held.
-    let low_recall = row((97, 100), (80, 100), (99, 100), (0, 10));
+    // Recall under the Go floor (95) that previously held.
+    let low_recall = row((97, 100), (90, 100), (99, 100), (0, 10));
     let found = regression_gates("go", Some(&good), &low_recall, &floors());
     assert!(found.iter().any(|f| f.contains("recall")), "{found:?}");
 
     // Dead false positives rising is a regression with zero tolerance.
-    let dead_worse = row((97, 100), (90, 100), (99, 100), (1, 10));
+    let dead_worse = row((97, 100), (97, 100), (99, 100), (1, 10));
     let found = regression_gates("go", Some(&good), &dead_worse, &floors());
     assert!(
         found.iter().any(|f| f.contains("dead false-positive")),
@@ -2939,14 +3748,15 @@ fn unique_global_precision_is_gated_at_095_and_vacuous_only_with_no_unique_globa
 
 #[test]
 fn a_card_target_is_absolute_and_separate_from_the_baseline_floor() {
-    // 90% clears the Go floor (88) but not the Go card's target (95).
+    // 85% clears the Python floor (78) but not the Python card's target (88).
+    // (Go's floor has risen to its target, so it no longer shows the gap.)
     let mut r = meeting_go_claims();
-    r["recall"] = json!({ "present": 90, "total": 100, "rate": 0.9, "by_construct": {} });
-    assert!(regression_gates("go", None, &r, &floors()).is_empty());
-    let found = claim_gates("go", &r, Some(&measured(0, 20)), &gates());
+    r["recall"] = json!({ "present": 85, "total": 100, "rate": 0.85, "by_construct": {} });
+    assert!(regression_gates("python", None, &r, &floors()).is_empty());
+    let found = claim_gates("python", &r, Some(&measured(0, 20)), &gates());
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(
-        found[0].contains("recall 0.900 is below the card target 0.950"),
+        found[0].contains("recall 0.850 is below the card target 0.880"),
         "{found:?}"
     );
 
@@ -3186,7 +3996,7 @@ fn honest_miss_rate_ignores_wrongly_bound_sites_and_is_unmeasured_without_a_deno
 }
 
 #[test]
-fn the_dead_gate_tells_an_empty_tier_from_an_unmeasured_one_and_neither_passes() {
+fn the_dead_gate_tells_an_empty_tier_from_an_unmeasured_one_and_only_the_empty_tier_passes() {
     let tier = |rows: u64, fp: u64| json!({ "dead_fp_by_tier": { "0.9": { "false_positive": fp, "rows": rows } } });
     assert_eq!(dead_fp_state(&tier(10, 1)), DeadFp::Measured(0.1));
     assert_eq!(dead_fp_state(&tier(0, 0)), DeadFp::EmptyTier);
@@ -3204,10 +4014,10 @@ fn the_dead_gate_tells_an_empty_tier_from_an_unmeasured_one_and_neither_passes()
             .filter(|f| f.contains("dead false-positive rate"))
             .collect()
     };
+    // Owner ruling 2026-11-29: an empty tier is zero false positives. It is
+    // still told apart from a measured one by `dead_fp_state`.
     let empty = dead_findings(&tier(0, 0));
-    assert_eq!(empty.len(), 1, "{empty:?}");
-    assert!(empty[0].contains("empty tier (0 rows)"), "{empty:?}");
-    assert!(!empty[0].contains("unmeasured"), "{empty:?}");
+    assert!(empty.is_empty(), "{empty:?}");
     let unmeasured = dead_findings(&Value::Null);
     assert_eq!(unmeasured.len(), 1, "{unmeasured:?}");
     assert!(unmeasured[0].contains("is unmeasured"), "{unmeasured:?}");
@@ -3223,7 +4033,9 @@ fn the_labelmerge_golden_output_parses_as_runner_labels() {
     let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let labels = parse_labels(&raw).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     assert_eq!(labels.edges.len(), 2);
-    assert_eq!(labels.recall.len(), 5);
+    // Three unsited Go rows, one Python row, and two sited TypeScript calls of
+    // one name (two sites, two rows).
+    assert_eq!(labels.recall.len(), 7);
     assert_eq!(labels.oracle.len(), 1);
     assert_eq!(labels.dead.len(), 2);
     let hashed = labels
@@ -3519,13 +4331,22 @@ fn attack_a_malformed_dead_unmeasured_block_is_not_read_as_zero() {
 }
 
 #[test]
-fn attack_an_empty_tier_after_a_measured_one_still_fails_and_says_why() {
+fn attack_an_empty_tier_after_a_measured_one_passes_but_an_unmeasured_one_does_not() {
     let tier =
         |rows: u64| json!({ "dead_fp_by_tier": { "0.9": { "false_positive": 0, "rows": rows } } });
+    // Owner ruling 2026-11-29: no published 0.9 row is no false positive.
     let found = regression_gates("go", Some(&tier(10)), &tier(0), &BTreeMap::new());
-    let dead: Vec<_> = found.iter().filter(|f| f.contains("dead")).collect();
-    assert_eq!(dead.len(), 1, "{found:?}");
-    assert!(dead[0].contains("empty tier"), "{dead:?}");
+    assert!(!found.iter().any(|f| f.contains("dead")), "{found:?}");
+    // An unlabelled row is still unmeasured, empty tier or not.
+    let mut unlabelled = tier(0);
+    unlabelled["dead_unmeasured"] = json!({ "unlabelled": 1, "malformed": 0 });
+    let found = regression_gates("go", Some(&tier(10)), &unlabelled, &BTreeMap::new());
+    assert!(
+        found
+            .iter()
+            .any(|f| f.contains("dead") && f.contains("unmeasured")),
+        "{found:?}"
+    );
 }
 
 #[test]
@@ -4280,4 +5101,163 @@ fn attack_probe8_gates_do_not_read_parse_failed_files_so_old_rows_cannot_read_as
         m["parse_failed_files"] = json!(0);
     }
     assert_eq!(open_gates(&with, &pins, &gates), baseline);
+}
+
+// ------------------------------------------------------------ site recall
+// Owner ruling 2026-11-29: recall is counted per site. Pair recall keeps its
+// meaning; `site_recall` beside it judges each labelled call site against the
+// call DevMap extracted at exactly that span and the ledger row there.
+
+/// Two calls from one caller labelled with one truth: one is the call DevMap
+/// bound, the other has a ledger row at its span. Pair recall finds both (the
+/// pair has its edge); site recall finds one and names the ledger class of the
+/// other. A span off by one byte is `not_extracted`, a value use is outside the
+/// population, and rows without a site leave the field null.
+#[test]
+fn site_recall_judges_each_call_site_and_pair_recall_does_not() {
+    let (dir, _) = go_fixture_checkout("site-recall");
+    let built = common::build(&dir);
+    // A ledger row with its site, in a caller that also has a bound call: the
+    // call extracted at some span whose name is the last segment of a use
+    // edge's target from the same caller.
+    let calls: Vec<(&str, &devmap_extract::model::ExtractedCall)> = built
+        .extractions
+        .iter()
+        .flat_map(|x| x.calls.iter().map(move |c| (x.file_path.as_str(), c)))
+        .collect();
+    let (ledger_row, bound_call, truth) = built
+        .resolution
+        .unresolved
+        .iter()
+        .filter(|u| u.site.is_some() && u.source_file.ends_with(".go"))
+        .find_map(|u| {
+            built
+                .resolution
+                .edges
+                .iter()
+                .filter(|e| e.edge_kind == EdgeKind::Calls && e.source_symbol == u.source_symbol)
+                .find_map(|edge| {
+                    let (_, call) = calls.iter().find(|(file, c)| {
+                        *file == u.source_file
+                            && c.caller_symbol.as_deref() == Some(u.source_symbol.as_str())
+                            && c.callee_name == last_segment(&edge.target_symbol)
+                    })?;
+                    Some((u, *call, edge.target_symbol.clone()))
+                })
+        })
+        .expect("the Go fixture has a caller with a ledgered call site and a bound call");
+    let ledger_site = ledger_row.site.unwrap();
+    let file = &ledger_row.source_file;
+    let site = |start: usize, end: usize| format!("{file}:{start}-{end}");
+    let row = |name: &str, site: String, form: &str| {
+        json!({ "language": "go", "construct": "atk", "caller": ledger_row.source_symbol,
+                "name": name, "truth": truth, "site": site, "form": form })
+    };
+    let bound = row(
+        &bound_call.callee_name,
+        site(bound_call.span.start_byte, bound_call.span.end_byte),
+        "call",
+    );
+    let ledgered = row(
+        &ledger_row.callee_name,
+        site(ledger_site.start, ledger_site.end),
+        "call",
+    );
+    let shifted = row(
+        &bound_call.callee_name,
+        site(bound_call.span.start_byte + 1, bound_call.span.end_byte),
+        "call",
+    );
+    let value = row(
+        &bound_call.callee_name,
+        site(bound_call.span.start_byte, bound_call.span.end_byte - 1),
+        "value",
+    );
+    let labels = attack_labels(vec![bound, ledgered, shifted, value], vec![]);
+    let scored = score_labels("Fixture", &built, &labels, &["go".to_string()]).unwrap();
+    let go = &scored["go"];
+    // Pair recall: every row's (caller, truth) edge exists.
+    assert_eq!(go["recall"]["present"], 4, "{go}");
+    assert_eq!(go["recall"]["total"], 4, "{go}");
+    let sites = &go["site_recall"];
+    assert_eq!(sites["total"], 3, "{sites}");
+    assert_eq!(sites["present"], 1, "{sites}");
+    assert_eq!(sites["missing"]["not_extracted"], 1, "{sites}");
+    assert_eq!(
+        sites["missing"]["ledgered"][ledger_row.class.label()],
+        1,
+        "{sites}"
+    );
+    assert_eq!(sites["missing"]["no_truth_edge"], 0, "{sites}");
+    assert_eq!(sites["excluded_value_uses"], 1, "{sites}");
+
+    // A bound call with no truth edge from its caller is missing too.
+    let wrong = json!({ "language": "go", "construct": "atk", "caller": ledger_row.source_symbol,
+        "name": bound_call.callee_name, "truth": "app/util/util2.go::Target02",
+        "site": site(bound_call.span.start_byte, bound_call.span.end_byte), "form": "call" });
+    let scored = score_labels(
+        "Fixture",
+        &built,
+        &attack_labels(vec![wrong], vec![]),
+        &["go".to_string()],
+    )
+    .unwrap();
+    assert_eq!(
+        scored["go"]["site_recall"]["missing"]["no_truth_edge"], 1,
+        "{}",
+        scored["go"]
+    );
+
+    // Labels without sites leave the field unmeasured, never 0 of 0.
+    let unsited = attack_labels(
+        vec![attack_recall("Target01", "app/util/util.go::Target01")],
+        vec![],
+    );
+    let scored = score_labels("Fixture", &built, &unsited, &["go".to_string()]).unwrap();
+    assert!(scored["go"]["site_recall"].is_null(), "{}", scored["go"]);
+
+    // Every call site off its span means the labels are not for this build.
+    let all_off = attack_labels(
+        vec![row(
+            &bound_call.callee_name,
+            site(bound_call.span.start_byte + 1, bound_call.span.end_byte),
+            "call",
+        )],
+        vec![],
+    );
+    let err = score_labels("Fixture", &built, &all_off, &["go".to_string()]).unwrap_err();
+    assert!(err.contains("site"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A recall `site` or `form` that does not parse is refused, and so is a
+/// language whose rows are part sited, part not.
+#[test]
+fn a_malformed_recall_site_or_form_is_refused() {
+    let base = |extra: Value| {
+        let mut row = json!({ "language": "go", "construct": "c", "caller": "a.go::F", "name": "G", "truth": "a.go::G" });
+        for (k, v) in extra.as_object().unwrap() {
+            row[k] = v.clone();
+        }
+        row
+    };
+    for bad in [
+        json!({ "site": "a.go" }),
+        json!({ "site": "a.go:5-5" }),
+        json!({ "site": "a.go:x-5" }),
+        json!({ "site": 4 }),
+        json!({ "site": "a.go:1-5", "form": "call site" }),
+        json!({ "site": "a.go:1-5", "form": true }),
+    ] {
+        let raw = json!({ "recall": [base(bad.clone())] }).to_string();
+        assert!(parse_labels(&raw).is_err(), "accepted {bad}");
+    }
+    let mixed =
+        json!({ "recall": [base(json!({ "site": "a.go:1-5", "form": "call" })), base(json!({}))] })
+            .to_string();
+    let labels = parse_labels(&mixed).unwrap();
+    let (dir, _) = go_fixture_checkout("site-mixed");
+    let built = common::build(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(score_labels("Fixture", &built, &labels, &["go".to_string()]).is_err());
 }

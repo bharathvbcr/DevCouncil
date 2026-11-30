@@ -20,6 +20,8 @@ mod a_bare_ruby_send_has_a_caller;
 #[cfg(feature = "parse")]
 mod a_call_blind_target_is_unavailable_not_empty;
 #[cfg(feature = "parse")]
+mod a_cargo_path_dependency_links_two_repositories;
+#[cfg(feature = "parse")]
 mod a_charged_hole_is_named_by_search;
 mod a_donor_is_checked_without_grammars;
 #[cfg(feature = "parse")]
@@ -33,6 +35,8 @@ mod a_refusal_carries_the_freshness_the_store_reports;
 #[cfg(feature = "parse")]
 mod a_rendered_component_has_a_caller;
 #[cfg(feature = "parse")]
+mod a_spent_bound_names_every_repository_it_did_not_examine;
+#[cfg(feature = "parse")]
 mod a_traversal_over_a_hole_says_so;
 #[cfg(feature = "parse")]
 mod a_walk_names_only_the_gaps_it_touches;
@@ -42,6 +46,8 @@ mod a_wrapped_callback_is_a_function;
 mod affected_counts_inline_tests;
 #[cfg(feature = "parse")]
 mod ambiguous_impact_seeds;
+#[cfg(feature = "parse")]
+mod an_import_must_reach_the_defining_package;
 #[cfg(feature = "parse")]
 mod answers_agree_with_each_other;
 mod artifacts_sidecar_adversarial;

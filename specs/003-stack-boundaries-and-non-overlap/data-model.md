@@ -37,7 +37,7 @@ Each entry in `capabilities` defines a non-overlapping partition across `DevCoun
 | Constant / Artifact | Authoritative Owner | Current Value (2026-11-26) | Downstream Enforcement |
 |---|---|---|---|
 | `CURRENT_SCHEMA_VERSION` | `rust/devmap-store/src/schema.rs` | `29` (`MIN_READER_SCHEMA_VERSION = 29`) | Waylode `check-schema-parity.mjs`, `VENDOR.json`; Manvi Go pins |
-| `EXTRACTION_SCHEMA_VERSION` | `rust/devmap-extract/src/cache.rs` | `"102"` | Waylode `check-vendor-schema` |
+| `EXTRACTION_SCHEMA_VERSION` | `rust/devmap-extract/src/cache.rs` | `"103"` | Waylode `check-vendor-schema` |
 | `SCHEMA_VERSION` (`dc-store`) | `rust/dc-store/src/lib.rs` | `11` | `backend/go_orchestrator/dc/store/`, Manvi `go.mod` DevCouncil pin |
 | `WORKBENCH_SCHEMA` (`dc-store`) | `rust/dc-store/src/workbench/mod.rs` | `17` | Manvi `work.*`, Waylode `check-schema-parity.mjs` |
 | `devmap` MCP `TOOL_NAMES` | `rust/devmap-serve/src/mcp.rs` | `21` tools | Waylode 11-tool subset checked against upstream `TOOL_NAMES` |

@@ -2078,7 +2078,12 @@ generation {latest}; run `devmap status` to re-verify",
     /// 16 MiB page cache, and three snapshots per `status`). Those describe the
     /// store, not whether it moved during the walk, and the first snapshot has
     /// already reported them.
-    fn generation_and_pending(&self) -> Result<(Option<u32>, usize)> {
+    ///
+    /// Public for callers that open many stores only to query them — a
+    /// workspace search over every registered repository — and need to know a
+    /// store holds a generation and whether edits are queued, without the
+    /// counts, payload scan and tree walk [`Self::status`] does.
+    pub fn generation_and_pending(&self) -> Result<(Option<u32>, usize)> {
         let conn = lock_conn(&self.conn)?;
         let snapshot = conn.unchecked_transaction()?;
         let latest = Self::latest_generation_id_locked(&snapshot)?;

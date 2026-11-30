@@ -113,7 +113,7 @@ alwaysApply: true
 
 # DevCouncil
 
-Navigate with DevMap before reading or grepping: ` + "`devmap_explore`" + `, ` + "`devmap_search`" + `, ` + "`devmap_ask_evidence`" + ` (a behaviour whose name you do not know: files, source and tests in one answer), ` + "`devmap_impact`" + `, ` + "`devmap_trace`" + `, ` + "`devmap_neighbors`" + `, ` + "`devmap_dead_symbols`" + `, ` + "`devmap_affected_tests`" + ` — or the matching ` + "`devmap`" + ` CLI commands. Run impact analysis before editing a symbol, and read ` + "`truncated`" + ` / ` + "`total`" + ` on every envelope before treating a list as complete. When DevMap cannot answer, record a gap in ` + "`.devcouncil/codeintel/sessions/gaps.jsonl`" + ` rather than switching to another index.
+Navigate with DevMap before reading or grepping: ` + "`devmap_explore`" + `, ` + "`devmap_search`" + `, ` + "`devmap_ask_evidence`" + ` (a behaviour whose name you do not know: files, source and tests in one answer), ` + "`devmap_impact`" + `, ` + "`devmap_trace`" + `, ` + "`devmap_neighbors`" + `, ` + "`devmap_dead_symbols`" + `, ` + "`devmap_affected_tests`" + ` — or the matching ` + "`devmap`" + ` CLI commands. Run impact analysis before editing a symbol, and read ` + "`truncated`" + ` / ` + "`total`" + ` on every envelope before treating a list as complete. When DevMap cannot answer, record a gap with ` + "`devmap gap-record --tool <tool> --gap-id <id> --reason <why>`" + ` rather than switching to another index. It appends to ` + "`.devcouncil/codeintel/sessions/gaps.jsonl`" + `; go through the command rather than writing that file, because the state directory is protected.
 
 ` + "`.devcouncil/repo_map.json`" + ` is the file-level index (subsystems, entry_points, critical_files).
 

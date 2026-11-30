@@ -2314,7 +2314,8 @@ pub fn plugin_mcp_config(executable: &Path, _db: &Path) -> anyhow::Result<Value>
 /// defers the schemas, and a plugin session already has the agent guide and
 /// the hook naming the core commands. Measured on Claude Code 2.1.332
 /// (benchmarks/agenttokens, PREREG.md "MCP and skills trim"): 339 prompt
-/// tokens per session for the 14 tools left out. The full set is one
+/// tokens per session for the 14 tools that build left out; the three
+/// workspace tools added since are left out too. The full set is one
 /// `devmap mcp` away, and every question is a `devmap` command.
 ///
 /// An `env` key rather than a `--tools` argument, so the entry's `args`

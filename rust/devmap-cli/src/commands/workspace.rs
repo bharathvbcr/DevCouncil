@@ -88,72 +88,90 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 outln!("{name} is not registered");
             }
         }
-        WorkspaceAction::List => {
-            let workspace = devmap_query::workspace::Workspace::load(&root)?;
+        WorkspaceAction::List {
+            allow_external_roots,
+        } => {
+            // Through the one guarded loader, as `search`, `links` and
+            // `federate` are: read-only, symlinks refused, roots confined unless
+            // the registry is trusted. This opened each store with the writer
+            // path and no guard, beside three commands that refused the same
+            // entries.
+            // `list` reports health, so it walks each tree as `status` does.
+            let workspace = open_own_registry(
+                &root,
+                *allow_external_roots,
+                devmap_query::Freshness::WalkTree,
+            )?;
+            let rows = workspace.status_rows();
             if cli.json {
-                let repos: Vec<serde_json::Value> = workspace
-                    .repos
+                let repos: Vec<serde_json::Value> = rows
                     .iter()
-                    .map(|repo| {
-                        let db = repo.db_path();
-                        let status = devmap_store::Store::open_existing(&db)
-                            .ok()
-                            .flatten()
-                            .and_then(|store| store.status(&db.display().to_string()).ok());
+                    .map(|row| {
                         serde_json::json!({
-                            "name": repo.name,
-                            "root": repo.root,
-                            "db": db,
+                            "name": row.repo,
+                            "root": row.root,
+                            "db": row.db_path,
                             // Null rather than zero when there is no
                             // generation: "never indexed" and "indexed
                             // and empty" are different states, and one
                             // of the repositories here is the second.
-                            "generation": status.as_ref().and_then(|s| s.latest_generation),
-                            "symbols": status.as_ref().map(|s| s.node_count),
-                            "edges": status.as_ref().map(|s| s.edge_count),
+                            "generation": row.generation,
+                            "symbols": row.symbols,
+                            "edges": row.edges,
+                            "healthy": row.healthy,
+                            "reason": row.degraded_reason,
                         })
                     })
                     .collect();
                 emit_json(
                     cli,
-                    &serde_json::json!({"repos": repos, "registry_root": root}),
+                    &serde_json::json!({
+                        "repos": repos,
+                        "registry_root": root,
+                        "root_confinement": workspace.root_confinement,
+                    }),
                 )?;
                 return Ok(());
             }
-            if workspace.repos.is_empty() {
+            if rows.is_empty() {
                 outln!("no repositories registered ({})", root.display());
             }
-            for repo in &workspace.repos {
+            for row in &rows {
                 // The store *file* existing says nothing about whether
                 // it holds anything. One of these repositories has two
                 // generations whose latest contains zero symbols, and
                 // reporting that as "indexed" because the file is on
                 // disk is the same error as a check that could not run
                 // reporting as one that passed.
-                let db = repo.db_path();
-                let state = match devmap_store::Store::open_existing(&db) {
-                    Ok(None) => "no store".to_string(),
-                    Err(error) => format!("unreadable: {error}"),
-                    Ok(Some(store)) => match store.status(&db.display().to_string()) {
-                        Err(error) => format!("unreadable: {error}"),
-                        Ok(status) => match status.latest_generation {
-                            None => "no generation".to_string(),
-                            Some(gen) => format!(
-                                "gen {gen}, {} symbols, {} edges",
-                                status.node_count, status.edge_count
-                            ),
-                        },
-                    },
+                let state = match row.generation {
+                    Some(gen) => format!(
+                        "gen {gen}, {} symbols, {} edges{}",
+                        row.symbols.unwrap_or_default(),
+                        row.edges.unwrap_or_default(),
+                        if row.healthy { "" } else { " (stale)" }
+                    ),
+                    None => format!(
+                        "unavailable: {}",
+                        row.degraded_reason.as_deref().unwrap_or("unknown")
+                    ),
                 };
-                outln!("{:<16} {:<34} {}", repo.name, state, repo.root.display());
+                outln!("{:<16} {:<34} {}", row.repo, state, row.root);
+            }
+            if workspace.root_confinement.confined {
+                outln!("roots confined: {}", workspace.root_confinement.reason);
             }
         }
         WorkspaceAction::Search {
             query,
             budget,
             semantic,
+            allow_external_roots,
         } => {
-            let workspace = devmap_query::workspace::Workspace::load(&root)?;
+            let workspace = open_own_registry(
+                &root,
+                *allow_external_roots,
+                devmap_query::Freshness::GenerationOnly,
+            )?;
             let result = devmap_query::workspace_search(&workspace, query, *budget, *semantic)?;
             if cli.json {
                 emit_json(cli, &serde_json::to_value(&result)?)?;
@@ -178,13 +196,27 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 for missing in &result.unavailable {
                     outln!("  unavailable: {} — {}", missing.repo, missing.reason);
                 }
+                for stale in &result.stale {
+                    outln!("  stale: {} — {}", stale.repo, stale.reason);
+                }
+                if let Some(confinement) = result.root_confinement.as_ref().filter(|c| c.confined) {
+                    outln!("  roots confined: {}", confinement.reason);
+                }
             }
         }
-        WorkspaceAction::Links => {
-            let workspace = devmap_query::workspace::Workspace::load(&root)?;
+        WorkspaceAction::Links {
+            allow_external_roots,
+        } => {
+            let workspace = open_own_registry(
+                &root,
+                *allow_external_roots,
+                devmap_query::Freshness::GenerationOnly,
+            )?;
             let devmap_query::workspace::LinkCandidates {
                 links,
                 coverage_gaps,
+                stale,
+                root_confinement,
             } = devmap_query::link_candidates(&workspace)?;
             if cli.json {
                 // An object, not a bare array: the count and the set of
@@ -200,11 +232,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                         // omission: a store that would not open was skipped
                         // without a word, and the answer read as complete.
                         "coverage_gaps": coverage_gaps,
-                        "repos_considered": workspace
-                            .repos
-                            .iter()
-                            .map(|repo| repo.name.as_str())
-                            .collect::<Vec<_>>(),
+                        "stale": stale,
+                        "root_confinement": root_confinement,
+                        "repos_considered": workspace.repo_names(),
                     }),
                 )?;
             } else {
@@ -233,10 +263,34 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 for gap in &coverage_gaps {
                     outln!("  not examined: {} — {}", gap.repo, gap.reason);
                 }
+                for row in &stale {
+                    outln!("  stale: {} — {}", row.repo, row.reason);
+                }
+                if let Some(confinement) = root_confinement.as_ref().filter(|c| c.confined) {
+                    outln!("  roots confined: {}", confinement.reason);
+                }
             }
         }
     }
     Ok(())
+}
+
+/// The registry `root` owns, opened through the one guarded loader — the
+/// same one `devmap federate` uses — as that repository's own registry, so
+/// its entries are trusted while Git does not track it.
+fn open_own_registry(
+    root: &std::path::Path,
+    allow_external_roots: bool,
+    freshness: devmap_query::Freshness,
+) -> anyhow::Result<devmap_query::OpenedWorkspace> {
+    devmap_query::OpenedWorkspace::from_manifest(
+        &devmap_query::workspace::workspace_path(root),
+        &devmap_query::FederateOptions {
+            allow_external_roots,
+            registry_owner: Some(root.to_path_buf()),
+        },
+        freshness,
+    )
 }
 
 #[derive(Subcommand)]
@@ -253,7 +307,12 @@ pub(crate) enum WorkspaceAction {
     /// Remove a repository by name.
     Remove { name: String },
     /// List registered repositories and whether each has a readable store.
-    List,
+    List {
+        /// Allow repository roots outside the registry's directory even when
+        /// the registry is not trusted (tracked by Git, or Git could not say).
+        #[arg(long, default_value_t = false)]
+        allow_external_roots: bool,
+    },
     /// Search every registered repository at once.
     Search {
         query: String,
@@ -261,8 +320,18 @@ pub(crate) enum WorkspaceAction {
         budget: u32,
         #[arg(long)]
         semantic: bool,
+        /// Allow repository roots outside the registry's directory even when
+        /// the registry is not trusted (tracked by Git, or Git could not say).
+        #[arg(long, default_value_t = false)]
+        allow_external_roots: bool,
     },
     /// Imports in one repository that another repository declares the module
-    /// for. Candidates with evidence, not resolved edges.
-    Links,
+    /// for, or reaches through a Cargo `path` dependency. Candidates with
+    /// evidence, not resolved edges.
+    Links {
+        /// Allow repository roots outside the registry's directory even when
+        /// the registry is not trusted (tracked by Git, or Git could not say).
+        #[arg(long, default_value_t = false)]
+        allow_external_roots: bool,
+    },
 }

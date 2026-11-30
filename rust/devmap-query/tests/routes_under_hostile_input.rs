@@ -59,6 +59,7 @@ fn route(verb: &str, path: &str) -> ExtractedRoute {
             end_byte: 1,
         },
         middleware: None,
+        handler_inline: false,
     }
 }
 

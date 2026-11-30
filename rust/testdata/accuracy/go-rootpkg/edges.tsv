@@ -1,0 +1,24 @@
+# Normalized expected edges for root Go package cross-package receiver resolution (ft-e221de3c).
+#
+# Columns (tab separated):
+#   id        unique within the fixture (<lang>.<construct>)
+#   construct the audit's construct label
+#   caller    symbol id `<file>::<qualified name>`; a bare path means the file node
+#   callee    symbol id(s). `a|b` = any one satisfies; `a&b` = all must be present
+#   kind      edge   = a Calls/References/Instantiates/Extends/Implements/... edge, any tier
+#             import = an Imports edge between the two files
+#             forbid = NO edge of any kind at confidence >= 0.9 may join caller and callee
+#             forbid_any_tier = NO use edge at any confidence may join them ("no edge of any tier")
+#   level     must   = a correct resolver has this edge
+#             should = the audit accepted an honest miss or an alternative here
+#   ledger    optional `a|b` bare names a ledger row may carry when the expected callee's
+#             own name is not the name written at the call site
+#   note      what the row proves
+go.rootpkg.open.pitfalls	ft-e221de3c	tests/pitfalls/pitfalls_test.go::TestPitfalls	handle.go::Open	edge	must		ft-e221de3c: cross-package root constructor call pkg.Open()
+go.rootpkg.close.pitfalls	ft-e221de3c	tests/pitfalls/pitfalls_test.go::TestPitfalls	handle.go::Handle.Close	edge	must		ft-e221de3c: cross-package receiver from h, err := pkg.Open() (defer h.Close())
+go.rootpkg.newbuffer.pitfalls	ft-e221de3c	tests/pitfalls/pitfalls_test.go::TestPitfalls	buffer.go::Handle.NewBuffer	edge	must		ft-e221de3c: cross-package receiver from h, err := pkg.Open() (h.NewBuffer(64))
+go.rootpkg.param.pitfalls	ft-e221de3c	tests/pitfalls/pitfalls_test.go::UseHandle	buffer.go::Handle.NewBuffer	edge	must		ft-e221de3c: cross-package qualified parameter receiver (h *pkg.Handle)
+go.rootpkg.open.exttest	ft-e221de3c	handle_external_test.go::TestExternalHandle	handle.go::Open	edge	must		ft-e221de3c: root external test package pkg_test constructor call pkg.Open()
+go.rootpkg.close.exttest	ft-e221de3c	handle_external_test.go::TestExternalHandle	handle.go::Handle.Close	edge	must		ft-e221de3c: root external test package pkg_test receiver defer h.Close()
+go.rootpkg.newbuffer.exttest	ft-e221de3c	handle_external_test.go::TestExternalHandle	buffer.go::Handle.NewBuffer	edge	must		ft-e221de3c: root external test package pkg_test receiver h.NewBuffer(64)
+go.rootpkg.param.exttest	ft-e221de3c	handle_external_test.go::UseExternalHandle	buffer.go::Handle.NewBuffer	edge	must		ft-e221de3c: root external test package pkg_test qualified parameter receiver (h *pkg.Handle)

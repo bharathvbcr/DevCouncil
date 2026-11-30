@@ -245,6 +245,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_workspace_rows() -> u32 {
+    crate::workspace_tools::DEFAULT_WORKSPACE_ROWS
+}
+
 fn default_budget() -> u32 {
     2_000
 }
@@ -649,6 +653,30 @@ pub enum IpcCommand {
         #[serde(default = "default_cypher_limit")]
         limit: usize,
     },
+    /// Search every repository the calling repository's own workspace
+    /// registry declares. See [`crate::workspace_tools`] for what bounds it.
+    WorkspaceSearch {
+        query: String,
+        #[serde(default = "default_budget")]
+        budget: u32,
+    },
+    /// Cross-repository link candidates over the calling repository's own
+    /// workspace registry.
+    WorkspaceLinks {
+        #[serde(default = "default_workspace_rows")]
+        limit: u32,
+    },
+    /// Cross-repository uses of one symbol over the calling repository's own
+    /// workspace registry.
+    FederateImpact {
+        symbol: String,
+        /// The repository to treat as the symbol's origin; every declared
+        /// repository is searched for definitions when absent.
+        #[serde(default)]
+        source_repo: Option<String>,
+        #[serde(default = "default_workspace_rows")]
+        limit: u32,
+    },
     Preview {
         /// Repository-relative path the buffer would be written to.
         file: String,
@@ -831,6 +859,16 @@ fn scope_from(
     devmap_query::SymbolScope::new(paths, languages).map_err(|err| err.to_string())
 }
 
+/// A row limit for a workspace answer: refused, not clamped, outside the
+/// range the schema declares.
+fn check_workspace_rows(limit: u32) -> Result<(), String> {
+    let max = crate::workspace_tools::MAX_WORKSPACE_ROWS;
+    if !(1..=max).contains(&limit) {
+        return Err(format!("limit must be between 1 and {max}, got {limit}"));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
     // Before the store is touched, for the reason `Blast` gives below: a
     // caller-fixable argument must not be masked by an environment fault.
@@ -935,6 +973,31 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             if route.len() > MAX_QUERY_BYTES {
                 return Err(format!("route exceeds {MAX_QUERY_BYTES} bytes"));
             }
+            return Ok(());
+        }
+        IpcCommand::WorkspaceSearch { query, budget } => (query.as_str(), *budget, 1, None),
+        IpcCommand::WorkspaceLinks { limit } => {
+            check_workspace_rows(*limit)?;
+            return Ok(());
+        }
+        IpcCommand::FederateImpact {
+            symbol,
+            source_repo,
+            limit,
+        } => {
+            if symbol.trim().is_empty() {
+                return Err("federate_impact needs a symbol".to_string());
+            }
+            if symbol.len() > MAX_QUERY_BYTES {
+                return Err(format!("symbol exceeds {MAX_QUERY_BYTES} bytes"));
+            }
+            if source_repo
+                .as_ref()
+                .is_some_and(|repo| repo.len() > MAX_QUERY_BYTES)
+            {
+                return Err(format!("source_repo exceeds {MAX_QUERY_BYTES} bytes"));
+            }
+            check_workspace_rows(*limit)?;
             return Ok(());
         }
         IpcCommand::Cypher { query, limit } => {
@@ -1935,6 +1998,20 @@ pub(crate) fn dispatch_with_stacked(
             );
             cancel.check()?;
             Ok(impact)
+        }
+        IpcCommand::WorkspaceSearch { .. }
+        | IpcCommand::WorkspaceLinks { .. }
+        | IpcCommand::FederateImpact { .. } => {
+            // Refused here rather than answered from the root this store
+            // recorded: a store can be copied between checkouts, and the
+            // registry these read decides which other repositories are opened.
+            // The MCP transport answers them before reaching this function,
+            // from the call's own repository.
+            anyhow::bail!(
+                "the workspace tools read other repositories and are answered only over MCP, \
+                 from the calling repository's own registry; the socket protocol reads this one \
+                 store"
+            )
         }
         IpcCommand::Cypher { query, limit } => {
             let graph = devmap_query::graph_core_for_store_cancellable(store, cancel)?;
@@ -5042,5 +5119,36 @@ mod hardening_limit_tests {
         );
         drop(store);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod workspace_socket_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The socket protocol never reads other repositories: it would have to
+    /// take the registry's owner from the root the store recorded, and a store
+    /// can be copied between checkouts.
+    #[test]
+    fn the_socket_protocol_refuses_the_workspace_tools() {
+        let store = Store::open_in_memory().expect("in-memory store");
+        for request in [
+            json!({"version": 1, "cmd": "workspace_search", "query": "x"}),
+            json!({"version": 1, "cmd": "workspace_links"}),
+            json!({"version": 1, "cmd": "federate_impact", "symbol": "x"}),
+        ] {
+            let refused = dispatch(
+                &store,
+                serde_json::from_value(request.clone()).expect("a request"),
+                &devmap_query::Cancel::new(),
+                &UnappliedEdits::default(),
+            )
+            .expect_err("the socket protocol must refuse a workspace tool");
+            assert!(
+                refused.to_string().contains("answered only over MCP"),
+                "{request}: {refused}"
+            );
+        }
     }
 }

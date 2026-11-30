@@ -36,8 +36,9 @@ func TestGoldenMerge(t *testing.T) {
 	if !bytes.Equal(got, want) {
 		t.Fatalf("merged labels differ from %s:\n%s", golden, got)
 	}
-	// The identical Target01 edge and recall site in r2 are one entry.
-	if counts["go"] != 9 || counts["python"] != 1 {
+	// The identical Target01 edge and recall site in r2 are one entry; the
+	// two typescript calls of fetchOne are two sites.
+	if counts["go"] != 9 || counts["python"] != 1 || counts["typescript"] != 2 {
 		t.Fatalf("counts = %v", counts)
 	}
 	again, _, err := Merge(storeDir, Options{Private: true})

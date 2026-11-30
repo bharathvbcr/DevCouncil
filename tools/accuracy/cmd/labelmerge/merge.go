@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -57,6 +58,8 @@ type row struct {
 	key   string
 	canon string
 	obj   map[string]any
+	// sited is a recall row keyed on its `site` rather than (caller, name).
+	sited bool
 }
 
 // source is one input file's rows for one site.
@@ -89,6 +92,9 @@ func Merge(dir string, opts Options) ([]byte, map[string]int, error) {
 	for _, s := range sections {
 		bySite[s] = map[string][]source{}
 	}
+	// A language's recall is all sited or all unsited, across every round.
+	recallSited := map[string]bool{}
+	recallFirst := map[string]string{}
 	for _, f := range files {
 		raw, err := readBounded(filepath.Join(dir, f.name), f.name)
 		if err != nil {
@@ -97,6 +103,16 @@ func Merge(dir string, opts Options) ([]byte, map[string]int, error) {
 		perSection, err := parseFile(f.name, f.language, raw, opts)
 		if err != nil {
 			return nil, nil, err
+		}
+		for _, r := range perSection["recall"] {
+			first, ok := recallSited[f.language]
+			if !ok {
+				recallSited[f.language] = r.sited
+				recallFirst[f.language] = f.name
+			} else if first != r.sited {
+				return nil, nil, fmt.Errorf("%s: %s and %s mix %s recall rows with and without a site; one call would count twice",
+					dir, recallFirst[f.language], f.name, f.language)
+			}
 		}
 		for _, s := range sections {
 			grouped := map[string][]row{}
@@ -245,10 +261,11 @@ func parseFile(name, language string, raw []byte, opts Options) (map[string][]ro
 					return nil, fmt.Errorf("%s: dead[%d]: %w", name, i, err)
 				}
 			}
-			// One file says one thing about a site. Two recall rows may share
-			// (caller, name) - two call sites of one name - but not the truth.
+			// One file says one thing about a site. Unsited recall rows may
+			// share (caller, name) - two call sites of one name - but not the
+			// truth; a sited row is the only row at its site.
 			site := r.key
-			if s == "recall" {
+			if s == "recall" && !r.sited {
 				site += obj["truth"].(string)
 			}
 			if first, dup := seen[site]; dup {
@@ -291,11 +308,47 @@ func checkEntry(section string, obj map[string]any) (row, error) {
 	for i, f := range sp.key {
 		parts[i] = obj[f].(string)
 	}
+	sited := false
+	if raw, ok := obj["site"]; ok && section == "recall" {
+		site, ok := raw.(string)
+		if !ok {
+			return row{}, fmt.Errorf("has a non-string \"site\"")
+		}
+		if err := checkSite(site, obj["caller"].(string)); err != nil {
+			return row{}, err
+		}
+		// A site names one place in one file: (language, site) is the key.
+		parts = []string{obj["language"].(string), site}
+		sited = true
+	}
 	key, err := encodeCompact(parts)
 	if err != nil {
 		return row{}, err
 	}
-	return row{key: key, canon: canon, obj: obj}, nil
+	return row{key: key, canon: canon, obj: obj, sited: sited}, nil
+}
+
+// siteShape is `<rel>:<start>-<end>`, decimal byte offsets.
+var siteShape = regexp.MustCompile(`^(.+):([0-9]+)-([0-9]+)$`)
+
+// checkSite verifies a recall site: `<rel>:<start>-<end>` with start < end,
+// in the caller's own file (the part of the caller before `::`, or the caller
+// itself for a file-level caller).
+func checkSite(site, caller string) error {
+	m := siteShape.FindStringSubmatch(site)
+	if m == nil {
+		return fmt.Errorf("site %q is not <rel>:<start>-<end>", site)
+	}
+	start, err1 := strconv.Atoi(m[2])
+	end, err2 := strconv.Atoi(m[3])
+	if err1 != nil || err2 != nil || start >= end {
+		return fmt.Errorf("site %q is not a non-empty byte range", site)
+	}
+	file, _, _ := strings.Cut(caller, "::")
+	if m[1] != file {
+		return fmt.Errorf("site %q is not in the caller's file %s", site, file)
+	}
+	return nil
 }
 
 // checkDead applies the runner's identity rules to a dead label: a present

@@ -26,6 +26,8 @@ mod a_kotlin_typealias_does_not_shadow_its_class;
 #[cfg(feature = "parse")]
 mod a_literal_constant_is_not_a_call_target;
 #[cfg(feature = "parse")]
+mod a_lost_declaration_is_not_no_namesake;
+#[cfg(feature = "parse")]
 mod a_prelude_type_receiver_is_not_a_value;
 #[cfg(feature = "parse")]
 mod a_receiver_call_never_binds_by_bare_name;
@@ -78,9 +80,15 @@ mod go_own_package_receiver;
 #[cfg(feature = "parse")]
 mod go_package_scope;
 #[cfg(feature = "parse")]
+mod go_qualified_embedding;
+#[cfg(feature = "parse")]
 mod go_qualifier_scope;
 #[cfg(feature = "parse")]
+mod go_root_package_receiver;
+#[cfg(feature = "parse")]
 mod go_unexported_selector;
+#[cfg(feature = "parse")]
+mod go_var_declared_type;
 #[cfg(feature = "parse")]
 mod host_global_objects;
 #[cfg(feature = "parse")]

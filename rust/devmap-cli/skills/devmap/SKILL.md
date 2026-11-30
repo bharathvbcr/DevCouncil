@@ -28,7 +28,7 @@ Read `available` or `resolution`, `reason`, `shown`, `total`, `truncated`, and `
 
 ## Code Mode (hosts with a JavaScript REPL tool)
 
-Where the agent writes JavaScript in a REPL (Claude Code's Code Mode), call the CLI as `$` shell commands, fan independent queries out with `Promise.all`, and return only what you need to read. `$` passes an array value as separate arguments. Both answers carry `truncated` and `walk_incomplete`; return them with the rows. `status --json` is large (about 27 KB), so pick the fields you need in the script (`query_ready`, `is_fresh`, `rebuild_required`, `schema_outdated`, `degraded_reason`) instead of returning it whole.
+Where the agent writes JavaScript in a REPL (Claude Code's Code Mode), call the CLI as `$` shell commands, fan independent queries out with `Promise.all`, and return only what you need to read. `$` passes an array value as separate arguments. Both answers carry `total`, `truncated` and `walk_incomplete`; return them with the rows — `total` is what shows that a sliced list is a sample. `status --json` is large (about 27 KB), so pick the fields you need in the script (`query_ready`, `is_fresh`, `rebuild_required`, `schema_outdated`, `degraded_reason`) instead of returning it whole.
 
 ```js
 const R = '/abs/repo';
@@ -37,6 +37,7 @@ const [imp, aff] = await Promise.all([q(['impact', 'Sym']), q(['affected', 'Sym'
 ({
   impact: imp.items?.slice(0, 20),
   tests: aff.tests?.items,
+  total: [imp.total, aff.tests?.total],
   truncated: [imp.truncated, aff.tests?.truncated],
   walk_incomplete: [imp.walk_incomplete, aff.tests?.walk_incomplete],
 })
@@ -46,4 +47,4 @@ Without Code Mode, run the same commands one at a time.
 
 Prefer DevMap for the questions it can answer. If a required capability is absent, the index is unusable, or the answer is materially incomplete, state the specific limitation and use direct source inspection. Do not run a second index routinely. Follow explicit user and repository requirements. Check `devmap --help` and connected tool schemas before declaring a capability absent; CLI and MCP capabilities differ.
 
-Report gaps in the task's audit or response. A skill does not authorize creating telemetry files, starting watchers, rebuilding repeatedly, or changing another host's configuration.
+Report gaps in the task's audit or response. Record each with `devmap gap-record --tool <tool> --gap-id <id> --reason <why>`, which appends to the ledger `devmap session-report` reads; never write that file directly. Beyond that command, a skill does not authorize creating telemetry files, starting watchers, rebuilding repeatedly, or changing another host's configuration.

@@ -30,7 +30,9 @@ pub struct ServerConfig {
     /// Label functions used as values as well as calls.
     pub references: bool,
     /// Where cargo builds for rust-analyzer. `None` is a fresh directory under
-    /// the system temp dir, removed afterwards: the checkout is never written.
+    /// the system temp dir, removed afterwards, so build output stays out of
+    /// the checkout. The checkout itself is still written: `cargo metadata`
+    /// creates a missing `Cargo.lock`, and build scripts and proc-macros run.
     pub target_dir: Option<PathBuf>,
     /// Keep cargo off the network, so a labelling run cannot change with the
     /// registry.

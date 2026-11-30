@@ -564,6 +564,10 @@ fn every_tool_declares_the_output_schema_its_results_are_validated_against() {
 #[tokio::test]
 async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
     let store = corpus();
+    // The workspace tools read a registry on disk, selected by `repo_path`.
+    let workspace = workspace_fixture::Fixture::new("conformance")
+        .expect("git is required for the workspace tools' fixture");
+    let app = workspace.app.display().to_string();
     let arguments: &[(&str, Value)] = &[
         ("devmap_status", json!({})),
         ("devmap_search", json!({"query": "helper"})),
@@ -587,6 +591,15 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
         (
             "devmap_cypher",
             json!({"query": "MATCH (a)-[r:calls]->(b) RETURN a, b"}),
+        ),
+        (
+            "devmap_workspace_search",
+            json!({"repo_path": app, "query": "shared_helper"}),
+        ),
+        ("devmap_workspace_links", json!({"repo_path": app})),
+        (
+            "devmap_federate_impact",
+            json!({"repo_path": app, "symbol": "shared_helper"}),
         ),
     ];
 
@@ -1427,3 +1440,5 @@ async fn the_doc_drift_tool_reports_drift_over_mcp() {
         "{unavailable}"
     );
 }
+
+mod workspace_fixture;

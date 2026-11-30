@@ -1,0 +1,15 @@
+{
+  "name": "devmap-tslabel-shim",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The TypeScript checker half of devmap-tslabel: binds every call and function reference in a checkout. Dev-only; never published.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "tslabel-shim.mjs",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "typescript": "6.0.3"
+  }
+}

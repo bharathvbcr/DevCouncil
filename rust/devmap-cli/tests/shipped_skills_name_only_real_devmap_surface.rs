@@ -191,6 +191,90 @@ fn no_shipped_skill_carries_a_link_that_breaks_once_installed() {
     }
 }
 
+fn help_for(subcommand: &str) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_devmap"))
+        .args([subcommand, "--help"])
+        .env("DEVMAP_AUTOSPAWN", "0")
+        .output()
+        .expect("devmap <cmd> --help");
+    assert!(output.status.success(), "devmap {subcommand} --help failed");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// The Code Mode recipe is JavaScript, so the span reader above skips it (its
+/// lines start with `const`, not `devmap`). It is held here instead: short,
+/// fanned out, returning the counts that say whether a list was cut, and
+/// naming only subcommands and flags the built binary accepts.
+#[test]
+fn the_code_mode_recipe_is_short_and_names_only_real_commands_and_flags() {
+    let root = repo_root();
+    let text = std::fs::read_to_string(root.join("rust/devmap-cli/skills/devmap/SKILL.md"))
+        .expect("read devmap skill");
+    let section = text
+        .split("## Code Mode")
+        .nth(1)
+        .expect("the devmap skill carries a Code Mode section");
+    let recipe = section
+        .split("```js\n")
+        .nth(1)
+        .and_then(|rest| rest.split("```").next())
+        .expect("the Code Mode section carries a ```js recipe");
+    let lines = recipe.lines().count();
+    assert!(
+        lines <= 15,
+        "the recipe is {lines} lines; keep it at 15 or fewer:\n{recipe}"
+    );
+    assert!(
+        recipe.contains("Promise.all("),
+        "the recipe must fan out:\n{recipe}"
+    );
+    assert!(
+        recipe.contains(".json()"),
+        "the recipe must parse JSON:\n{recipe}"
+    );
+    for key in ["total:", "truncated:", "walk_incomplete:"] {
+        assert!(
+            recipe.contains(key),
+            "the recipe must return `{key}`:\n{recipe}"
+        );
+    }
+
+    let known = known_subcommands();
+    let subcommands: Vec<&str> = recipe
+        .split("q(['")
+        .skip(1)
+        .filter_map(|rest| rest.split('\'').next())
+        .collect();
+    assert!(
+        subcommands.len() >= 2,
+        "the recipe must fan out at least two queries:\n{recipe}"
+    );
+    let template = recipe
+        .lines()
+        .find(|l| l.contains("$`devmap"))
+        .expect("the recipe runs devmap through `$`");
+    let flags: Vec<&str> = template
+        .split(['`', ' '])
+        .filter(|w| w.starts_with("--"))
+        .collect();
+    assert!(flags.contains(&"--json"), "{template}");
+    assert!(flags.contains(&"--root"), "{template}");
+    for subcommand in subcommands {
+        assert!(
+            known.iter().any(|k| k == subcommand),
+            "the recipe runs `devmap {subcommand}`, which is not a subcommand"
+        );
+        let help = help_for(subcommand);
+        for flag in &flags {
+            assert!(
+                help.contains(&format!("{flag} ")) || help.contains(&format!("{flag}\n")),
+                "the recipe passes `{flag}` to `devmap {subcommand}`, which its --help does not \
+                 list:\n{help}"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_span_reader_sees_what_an_agent_sees() {
     let spans =

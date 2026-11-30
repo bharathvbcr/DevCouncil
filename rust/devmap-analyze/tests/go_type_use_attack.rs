@@ -180,6 +180,26 @@ fn go_package_qualified_namesake_does_not_exempt_local_type() {
     );
 }
 
+/// The parameter spelling of the same shape. A parameter's type has always
+/// carried a `TypeQualifier` sibling, and the mention rule never read it, so
+/// `a other.t` exempted the file's own `t`.
+#[test]
+fn go_package_qualified_parameter_does_not_exempt_local_type() {
+    let src = concat!(
+        "package x\n",
+        "import \"other\"\n",
+        "type t struct{}\n",
+        "func use(a other.t) { _ = a }\n",
+        "func main() { use(nil) }\n",
+    );
+    let rows = reports(&[(P, src)]);
+    assert!(
+        confident(row(&rows, "t")),
+        "other.t is a different type: {}",
+        dump(&rows)
+    );
+}
+
 #[test]
 fn go_field_or_param_named_like_the_type_does_not_exempt() {
     let src = concat!(

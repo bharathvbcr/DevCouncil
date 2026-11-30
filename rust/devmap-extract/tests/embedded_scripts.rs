@@ -1127,8 +1127,9 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // repairs, error-localized TS/Rust/Shell parse repairs, Rust string
     // line-continuation whitespace stripping, and JS/TS factory-returned object
     // methods + factory return shape facts (see cache.rs).
+    // v103 is the L-Go lane's Go extraction changes (see cache.rs).
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "102",
+        EXTRACTION_SCHEMA_VERSION, "103",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

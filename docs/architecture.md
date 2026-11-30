@@ -132,7 +132,7 @@ flowchart TD
 ## Code graph pipeline
 
 1. `devmap-extract` discovers files and extracts definitions, imports, calls and
-   language-specific evidence (extraction schema 102; a file's `content_hash` is FNV-1a 64
+   language-specific evidence (extraction schema 103; a file's `content_hash` is FNV-1a 64
    with its byte length folded in, `source_identity`), including bounded Lean 4
    declarations (`devmap lean-tcb`), Svelte 5 template/expression parsing,
    syntax repairs for TypeScript/Rust 2024/Shell, JS/TS factory-returned object
@@ -163,7 +163,7 @@ flowchart TD
    worktree delta overlays (`StackedStore`, `stack_lease.json` + `delta.sqlite`
    over immutable `0444` bases) with roaring bitmaps and tombstones (`overlay.rs`),
    bounded unresolved-namesake site lists (`sites_omitted`), and file-hit prefix reads.
-5. `devmap-serve` watches and updates state; `devmap-cli` exposes CLI/MCP (21 tools),
+5. `devmap-serve` watches and updates state; `devmap-cli` exposes CLI/MCP (24 tools),
    remote store/CSR cache relay (`devmap cache`), Codex plugin preflight &
    FIFO-safe host config checks, and integration surfaces.
 

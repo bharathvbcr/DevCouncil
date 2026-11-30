@@ -457,6 +457,97 @@ function unescapeWord(word) {
 }
 
 /**
+ * The rustlabel golden test is `#[ignore]`d (it needs rust-analyzer and
+ * rust-src), so only `ignored-tests.yml` holds
+ * `rust/testdata/accuracy/rust.labels.json` equal to the labeller. That job
+ * must install both components, run the one test by its exact name with
+ * `--ignored`, and fail unless one test passed: a filter that matches nothing
+ * exits 0. Comment lines do not count.
+ *
+ * @param {string} yaml
+ * @param {string} label
+ * @returns {string[]}
+ */
+export function rustlabelGoldenMissing(yaml, label) {
+  if (typeof yaml !== "string" || typeof label !== "string" || label.length === 0) {
+    throw new TypeError("rustlabelGoldenMissing expects a string and a non-empty label");
+  }
+  if (yaml.length > 2_000_000) {
+    throw new RangeError("workflow is too large to scan");
+  }
+  const lines = yaml.split(/\r?\n/).filter((line) => !line.trimStart().startsWith("#"));
+  const has = (/** @type {(line: string) => boolean} */ test) => lines.some(test);
+  const failures = [];
+  if (!has((l) => /rustup component add\b/.test(l) && l.includes("rust-analyzer") && l.includes("rust-src"))) {
+    failures.push(`${label}: no step runs \`rustup component add rust-analyzer rust-src\` for the rustlabel golden test`);
+  }
+  if (
+    !has(
+      (l) =>
+        /\bcargo test\b/.test(l) &&
+        l.includes("-p devmap-rustlabel") &&
+        l.includes("golden::the_fixture_labels_match_the_committed_file") &&
+        l.includes("--exact") &&
+        l.includes("--ignored"),
+    )
+  ) {
+    failures.push(
+      `${label}: no step runs golden::the_fixture_labels_match_the_committed_file with --exact --ignored`,
+    );
+  }
+  if (!has((l) => l.includes("1 passed"))) {
+    failures.push(`${label}: the rustlabel golden step does not require that exactly one test passed`);
+  }
+  return failures;
+}
+
+/**
+ * The tslabel golden tests are `#[ignore]`d (they need node and the pinned
+ * TypeScript compiler), so only `ignored-tests.yml` holds
+ * `rust/testdata/accuracy/ts.labels.json` equal to the labeller. That job must
+ * install the compiler from the shim's lockfile with `npm ci`, point
+ * `TSLABEL_NODE_MODULES` at it, run the `golden::` tests with `--ignored`, and
+ * fail unless both passed: a filter that matches nothing exits 0. Comment
+ * lines do not count.
+ *
+ * @param {string} yaml
+ * @param {string} label
+ * @returns {string[]}
+ */
+export function tslabelGoldenMissing(yaml, label) {
+  if (typeof yaml !== "string" || typeof label !== "string" || label.length === 0) {
+    throw new TypeError("tslabelGoldenMissing expects a string and a non-empty label");
+  }
+  if (yaml.length > 2_000_000) {
+    throw new RangeError("workflow is too large to scan");
+  }
+  const lines = yaml.split(/\r?\n/).filter((line) => !line.trimStart().startsWith("#"));
+  const has = (/** @type {(line: string) => boolean} */ test) => lines.some(test);
+  const failures = [];
+  if (!has((l) => l.includes("rust/tools/tslabel/shim/package-lock.json")) || !has((l) => /\bnpm ci\b/.test(l))) {
+    failures.push(`${label}: no step installs the tslabel compiler with \`npm ci\` from rust/tools/tslabel/shim/package-lock.json`);
+  }
+  if (!has((l) => l.includes("TSLABEL_NODE_MODULES="))) {
+    failures.push(`${label}: no step sets TSLABEL_NODE_MODULES for the tslabel golden tests`);
+  }
+  if (
+    !has(
+      (l) =>
+        /\bcargo test\b/.test(l) &&
+        l.includes("-p devmap-tslabel") &&
+        l.includes("golden::") &&
+        l.includes("--ignored"),
+    )
+  ) {
+    failures.push(`${label}: no step runs the devmap-tslabel golden:: tests with --ignored`);
+  }
+  if (!has((l) => l.includes("3 passed"))) {
+    failures.push(`${label}: the tslabel golden step does not require that all three tests passed`);
+  }
+  return failures;
+}
+
+/**
  * `rust.yml` compiles `restriction.rs` only as `cfg(test)` inside devmap-cli.
  * A push or pull request that changes only that file must still start the
  * test job. An explicit `paths:` list that misses it does not. No `paths:`
@@ -945,6 +1036,13 @@ export function structuralFailures(repoRoot) {
     }
     failures.push(...cargoStepsMissingLocked(yaml, name));
     if (name === "rust.yml") failures.push(...testsupportPathsMissing(yaml, name));
+  }
+  const ignored = workflows["ignored-tests.yml"];
+  if (typeof ignored !== "string") {
+    failures.push("missing workflow ignored-tests.yml; the rustlabel golden test has no runner");
+  } else {
+    failures.push(...rustlabelGoldenMissing(ignored, "ignored-tests.yml"));
+    failures.push(...tslabelGoldenMissing(ignored, "ignored-tests.yml"));
   }
   const verifyPath = path.join(repoRoot, "rust", "verify.sh");
   if (!existsSync(verifyPath)) {

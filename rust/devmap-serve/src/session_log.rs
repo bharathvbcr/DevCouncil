@@ -446,6 +446,7 @@ fn looks_empty(value: &Value) -> bool {
         "hits",
         "results",
         "clones",
+        "links",
     ] {
         if let Some(Value::Array(items)) = obj.get(key) {
             return items.is_empty();

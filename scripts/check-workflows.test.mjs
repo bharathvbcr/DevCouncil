@@ -10,6 +10,8 @@ import {
   membersOutOfScope,
   pipesCurlToShell,
   readWorkflows,
+  rustlabelGoldenMissing,
+  tslabelGoldenMissing,
   cargoStepsMissingLocked,
   structuralFailures,
   testsupportPathsMissing,
@@ -780,6 +782,68 @@ jobs:
       assert.doesNotMatch(job[1], /matrix\.(?:dist_args|install_dist|packages_install)/);
       assert.doesNotMatch(source, /sh\.rustup\.rs/);
       assert.doesNotMatch(source, /cargo-dist-installer\.sh/);
+    });
+  });
+
+  describe("rustlabel golden runner", () => {
+    const ignoredYaml = readFileSync(
+      fileURLToPath(new URL("../.github/workflows/ignored-tests.yml", import.meta.url)),
+      "utf8",
+    );
+
+    it("accepts ignored-tests.yml as committed", () => {
+      assert.deepEqual(rustlabelGoldenMissing(ignoredYaml, "ignored-tests.yml"), []);
+    });
+
+    it("rejects a runner without the components, the exact test, or the one-passed guard", () => {
+      const noInstall = ignoredYaml.replace("rustup component add rust-analyzer rust-src", "true");
+      assert.ok(
+        rustlabelGoldenMissing(noInstall, "w").some((f) => f.includes("rustup component add")),
+      );
+      const notExact = ignoredYaml.replace(" --exact", "");
+      assert.ok(rustlabelGoldenMissing(notExact, "w").some((f) => f.includes("--exact --ignored")));
+      const noGuard = ignoredYaml.replaceAll("1 passed", "passed");
+      assert.ok(rustlabelGoldenMissing(noGuard, "w").some((f) => f.includes("exactly one test")));
+    });
+
+    it("does not count a commented-out step", () => {
+      const commented = ignoredYaml
+        .split("\n")
+        .map((line) => (line.includes("golden::the_fixture_labels") ? `# ${line}` : line))
+        .join("\n");
+      assert.ok(rustlabelGoldenMissing(commented, "w").some((f) => f.includes("--exact --ignored")));
+      assert.equal(rustlabelGoldenMissing("jobs: {}\n", "w").length, 3);
+    });
+  });
+
+  describe("tslabel golden runner", () => {
+    const ignoredYaml = readFileSync(
+      fileURLToPath(new URL("../.github/workflows/ignored-tests.yml", import.meta.url)),
+      "utf8",
+    );
+
+    it("accepts ignored-tests.yml as committed", () => {
+      assert.deepEqual(tslabelGoldenMissing(ignoredYaml, "ignored-tests.yml"), []);
+    });
+
+    it("rejects a runner without the locked install, the env, the tests, or the three-passed guard", () => {
+      const noInstall = ignoredYaml.replace('npm ci --prefix "$tools"', 'npm install --prefix "$tools"');
+      assert.ok(tslabelGoldenMissing(noInstall, "w").some((f) => f.includes("npm ci")));
+      const noEnv = ignoredYaml.replace("TSLABEL_NODE_MODULES=", "TSLABEL_MODULES=");
+      assert.ok(tslabelGoldenMissing(noEnv, "w").some((f) => f.includes("TSLABEL_NODE_MODULES")));
+      const notIgnored = ignoredYaml.replace("-p devmap-tslabel --test it -- golden:: --ignored", "-p devmap-tslabel --test it -- golden::");
+      assert.ok(tslabelGoldenMissing(notIgnored, "w").some((f) => f.includes("--ignored")));
+      const noGuard = ignoredYaml.replaceAll("3 passed", "passed");
+      assert.ok(tslabelGoldenMissing(noGuard, "w").some((f) => f.includes("all three tests")));
+    });
+
+    it("does not count a commented-out step", () => {
+      const commented = ignoredYaml
+        .split("\n")
+        .map((line) => (line.includes("-p devmap-tslabel") ? `# ${line}` : line))
+        .join("\n");
+      assert.ok(tslabelGoldenMissing(commented, "w").some((f) => f.includes("golden:: tests")));
+      assert.equal(tslabelGoldenMissing("jobs: {}\n", "w").length, 4);
     });
   });
 });

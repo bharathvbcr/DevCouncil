@@ -52,8 +52,8 @@ is for after each language card lands).
 ## The gates
 
 `edges.tsv` in each fixture is the normalized edge truth (columns documented in
-its header): caller, callee, `edge`/`import`/`forbid`/`forbid_any_tier`,
-`must`/`should`. Rows were
+its header): caller, callee, `edge`/`import`/`forbid`/`forbid_any_tier`/
+`route`/`external`, `must`/`should`. Rows were
 derived from the audit's original labels and the language's own semantics, never
 from DevMap's output. `devmap-analyze/tests/accuracy_fixtures.rs` runs the
 product's own scan -> manifests -> extract -> resolve -> analyze path over every
@@ -68,12 +68,24 @@ fixture and gates, per language:
 A `forbid` row rules out an edge at >= 0.9 only. A criterion worded "no edge of
 any tier" needs a `forbid_any_tier` row, which fails on a use edge at any
 confidence: TypeScript `ts.V2`, Swift `sw.M4b`/`sw.M4d`, Kotlin `kg.S2a`/`kg.S2b`,
-Rust `rr.count` and Go `go.Q2c.*` (no edge between two functions' same-named local
-types). Every forbid row must name a caller and callee the build actually has —
-one naming a renamed or mistyped symbol would pass vacuously, so it fails. A
-language with no expected-edge row, no HIGH edge to score precision on, or no
-truly-dead row fails as unmeasured; a rate over nothing is written as `null` in
+Rust `rr.count`, Go `go.Q2c.*` (no edge between two functions' same-named local
+types) and Go `go.R1.deep` (a method hidden at a deeper embedding depth). Every
+forbid row must name a caller and callee the build actually has — one naming a
+renamed or mistyped symbol would pass vacuously, so it fails. A language with no
+expected-edge row, no HIGH edge to score precision on, or no truly-dead row
+fails as unmeasured; a rate over nothing is written as `null` in
 `record.json`'s `fixtures`, never as 1.0.
+
+A `route` row is satisfied only by a `HandlesRoute` edge from the route node
+(caller `<file>::<VERB> <path>`) to the handler; the registering function's
+reference to the handler does not count. An `external` row (callee
+`pkg::Type.Method`, out of the repository) passes only when the call has no use
+edge to an in-repo namesake and a ledger row in the `external` class:
+`no_namesake`, which says nothing declares the name, is the wrong explanation
+for a call whose written type says where it comes from (Go `go.R2*`: `Lock` and
+`Unlock` promoted from an embedded `sync.Mutex`). An `external` row counts with
+the forbid rows and needs only its caller to exist; a `route` row counts with
+the expected edges.
 
 Rows that fail today are in `known_failing.tsv`, each keyed by the card that
 owns the fix. The test fails when a listed row starts passing, when a passing row
@@ -85,9 +97,10 @@ accuracy_fixtures` deletes the fixed rows and rewrites `ratchet.json` and the
 `fixtures` section of `record.json`; it refuses to write a worse state and never
 adds a row. A card's acceptance is "its rows are out of `known_failing.tsv`".
 
-Beyond the six audit fixtures, `rust-rootcrate/`, `python-{hatch,ruff,setupcfg,
+Beyond the six audit fixtures, `go-rootpkg/`, `rust-rootcrate/`, `python-{hatch,ruff,setupcfg,
 nomanifest}/` and `kotlin-gaps/` carry the cases the manifest, resolver-seam and
-Kotlin cards name that the audit fixtures did not (a crate at the repository root,
+Kotlin cards name that the audit fixtures did not (a Go module at the repository
+root imported from external test packages, a crate at the repository root,
 one source-root manifest per fixture, a function-typed parameter beside a
 namesake method, `apply {}` over a namesake, callable references, `invoke`,
 import aliases, `super.m()`, companions, nested constructors). They carry no
@@ -125,9 +138,14 @@ Labels file shape:
 ```json
 {
   "edges":  [{"language": "go", "caller": "<symbol id>", "callee": "<symbol id>", "correct": true}],
-  "recall": [{"language": "go", "construct": "typed receiver", "caller": "<symbol id>", "name": "Get", "truth": "<symbol id>|<symbol id>"}],
-  "oracle": [{"language": "go", "covered_callers": ["<symbol id or file>"],
-              "uses": [{"caller": "<symbol id>", "callee": "<symbol id>", "impls": ["<symbol id>"]}]}],
+  "recall": [{"language": "go", "construct": "typed receiver", "caller": "<symbol id>", "name": "Get", "truth": "<symbol id>|<symbol id>",
+              "site": "<rel>:<start>-<end>", "form": "call|value"}],
+  "oracle": [{"language": "go", "judges": ["calls", "heritage", "routes"],
+              "covered_callers": ["<symbol id or file>"],
+              "uses": [{"caller": "<symbol id>", "callee": "<symbol id>", "impls": ["<symbol id>"]}],
+              "heritage_types": ["<type id>"],
+              "heritage": [{"type": "<type id>", "base": "<type id>", "kind": "embeds|implements"}],
+              "route_uses": [{"caller": "<symbol id>", "callee": "<symbol id>"}]}],
   "dead":   [{"language": "go", "id": "<file>::<symbol>", "truly_dead": false}]
 }
 ```
@@ -136,14 +154,78 @@ Labels file shape:
   the build is an error (regenerate the labels).
 * `recall` rows are call sites with their true callee; `a|b` in `truth` means
   an edge to any one of them is the call (an interface method or one of its
-  implementations).
+  implementations). **Recall is pair recall.** A row counts as found when
+  the build has any use edge (every kind but `Contains`, `MemberOf`, `Imports`
+  and `Defines`) from `caller` to a `truth` symbol, at any confidence. That edge may come from a different call site in the same
+  caller, because the scorer matches on the (caller, callee) pair and never on
+  the site. So two calls from one caller to one callee are found or missed
+  together, and a found row does not show that DevMap bound that exact site.
+  A row may carry `site`, `<rel>:<start>-<end>` in the caller's file: 0-based
+  byte offsets, end exclusive, over the whole call expression (the span of
+  DevMap's extracted call and of its ledger row), or over the value expression
+  for a function used as a value. golabel and tslabel emit one row per site,
+  so two calls of one name from one caller are two rows. golabel also writes
+  `form`: `call`, or `value` for a function or method used as a value
+  (including an uncalled method expression). Recall is counted per site
+  (owner ruling 2026-11-29): the denominator is labelled sites, in both
+  languages, while the found test above stays the pair's.
+* **`site_recall`** (beside `recall`, reported, never gated) judges each
+  labelled call site on its own, for a language whose rows all carry `site`
+  and `form` (Go today; null otherwise, and a part-sited language is an
+  error). Its population is the `form: call` rows. A site is `present` when
+  DevMap extracted a call at exactly its span, recorded no ledger row at that
+  span, and has a use edge from the caller to a truth. `missing` splits the
+  rest: `not_extracted` (no extracted call at the span: a missed call, or a
+  span drawn differently, such as TypeScript's call span starting at `await`),
+  `ledgered` (a ledger row at the span, by class) and `no_truth_edge` (a call
+  at the span, no ledger row, no edge to the truth). Edges carry no site, so
+  the truth-edge test is still the pair's: a call DevMap dropped with neither
+  an edge nor a ledger row, in a caller whose truth is bound at another site,
+  counts present, and the rate is an upper bound at that margin. Every call
+  and reference ledger row carries its site; only import and route rows do
+  not. Labels whose every call site misses an extracted call are an error
+  (labels for another checkout). `form: value` rows are excluded and counted
+  (`excluded_value_uses`). A value use is extracted as a reference, not a
+  call, so it has no call span to judge. And a failed bare-name value is
+  declined with neither an edge nor a ledger row (`resolve_all.rs`: the bare
+  `Name` rung declines rather than fails), so a per-site judgment could not
+  tell its miss from a decline. A receiver-qualified value (`s.Method`) does
+  get a ledger row, but it is a reference all the same. Pair recall still
+  counts every value row.
 * `oracle` is a type checker's account of a language: every use of an in-repo
   function or method it bound, from every caller it read. Every confident
   Calls/References edge to a function or method from a covered caller is
   judged against it (right when the oracle bound the pair or the interface
   method it implements); edges from callers it did not read (build-tagged
   files) stay unjudged. It depends on the corpus alone, so it does not go
-  stale when DevMap's edges move.
+  stale when DevMap's edges move. `judges` says what else it judges, and an
+  oracle without the field judges `calls` only (rustlabel's does not carry
+  it, so the Rust numbers are unchanged by the wider families):
+  * `heritage`: every Extends edge is judged as an `embeds` fact and every
+    Implements edge as an `implements` fact, when both ends are in
+    `heritage_types` (the types whose embeds and implementations the oracle
+    lists in full; golabel leaves generic types out, since it does not ask
+    go/types whether one implements anything). A non-generic corpus alias of a
+    struct or interface type is one: DevMap binds an embedding written through
+    the alias to the alias's declaration, so the alias carries its target's
+    facts under its own id. A heritage fact naming a type outside
+    `heritage_types` is malformed.
+  * `routes`: a HandlesRoute edge is judged as a use from the route's
+    registrar, the innermost function or method whose span holds the route in
+    DevMap's own extraction (the file, for one registered outside every
+    function), when the oracle read that registrar. A route whose handler is a
+    function literal is handled, in DevMap's graph, by the function the
+    literal is written in (its body is that function's code, as every call
+    inside it is), so the edge runs from the route to its own registrar. The
+    oracle judges it through `route_uses`: golabel lists, for every function
+    that passes a function literal as an HTTP handler (net/http's signature,
+    or a parameter typed `HandlerFunc`), the use of itself. `route_uses` are
+    read by the `routes` family alone; a function binding itself in a call is
+    still judged wrong.
+  Judged heritage and route edges count in confident and UniqueGlobal
+  precision like calls. The row's `oracle_judged` gives correct/total per
+  family over every judged edge at any confidence, so a reader can see how
+  much of each population was judged.
 * `dead` should label every confident-branch dead row of each language the
   file labels; the row always carries `dead_fp_by_tier.0.9`, which counts only
   the rows that were scored. A confident row with no label does not abort the
@@ -182,9 +264,15 @@ Labels file shape:
   all labelled), *empty tier* (the language was labelled and scored but no row
   reached the 0.9 tier: `rows` is 0) and unmeasured (no labels, or an
   unlabelled or malformed row). The gate output names empty tier as
-  `empty tier (0 rows)`, distinct from `is unmeasured`. **An empty tier does not
-  pass**; it blocks a green verdict exactly like unmeasured. Whether an empty
-  tier may ever pass is an open OWNER decision; the default is strict.
+  `empty tier (0 rows)`, distinct from `is unmeasured`. **An empty tier passes
+  as zero false positives** (owner ruling 2026-11-29: the gate asks whether a
+  published 0.9 row is wrong, and none was published); unmeasured still fails.
+  The row says why the tier is empty: `dead_empty_tier` holds a sentence and the
+  dead rows below 0.9 counted by the reason that capped them. The CLI reader
+  (`devmap-cli/tests/dead_tier_eligibility.rs`) asks a different question,
+  whether a language has earned the confident tier at all: it already counts
+  an empty corpus as clean, and still needs at least one labelled confident row
+  across the record before a language may be listed.
 * **A committed row never silently loses its labels.** When `record.json` holds
   a runner row for a corpus and language and this run finds no labels file, or
   none for that language, the runner keeps the committed row, stamps it
@@ -215,10 +303,14 @@ go -C tools/accuracy run ./cmd/labelmerge -dir <store> [-private] \
 The output has the four arrays (`edges`, `recall`, `oracle`, `dead`) in a fixed
 order (sorted by language, then caller/callee/name/id), entries' fields sorted,
 unknown fields kept. A site two files label differently (same language and
-caller and call name, edge pair, dead id or oracle language) is an error naming
-both files, never last-wins; an identical repeat in a later round is kept once.
+caller and call name, or the same language and `site` for a recall row that
+carries one; edge pair, dead id or oracle language) is an error naming both
+files, never last-wins; an identical repeat in a later round is kept once.
 Within one file a repeated site is refused too (identical or conflicting; two
-recall rows may share caller and name if their `truth` differs), as is a
+unsited recall rows may share caller and name if their `truth` differs, two
+sited rows never share a `site`). A language's recall rows are all sited or all
+unsited, across every round: a mix would count one call twice. A `site` that is
+not `<rel>:<start>-<end>` with start < end in the caller's file is refused. So is a
 repeated JSON key, a file over 64 MiB, a store whose files hold no labels in
 total, and a case variant of a label file name (`Labels-go.json`). Names that
 differ otherwise (`label-go.json`, `labels_go.json`) are not label files and
@@ -275,8 +367,14 @@ Needs `rust-analyzer` and the `rust-src` component for the toolchain that runs
 in the checkout (`rustup component add rust-src`); without std sources every
 call that goes through a std type is unanswerable, so it refuses to start. It
 starts rust-analyzer with `CARGO_NET_OFFLINE` (pass `-online` for a checkout
-whose dependencies are not fetched) and a build directory of its own (the
-checkout is never written; `-target-dir` keeps one between runs).
+whose dependencies are not fetched) and a build directory of its own
+(`-target-dir` keeps one between runs), so build output stays out of the
+checkout. **The checkout is not read-only, though.** rust-analyzer runs
+`cargo metadata` in it, which writes a `Cargo.lock` into a checkout that has
+none (the golden test labels a copy of the fixture for that reason). It also
+runs the checkout's build scripts and proc-macros, which are arbitrary code
+and can write anywhere. Label a clone you can throw away, never a working tree.
+`-no-build-scripts` stops the build scripts.
 `-max-sites`, `-deadline-secs`, `-request-secs` and `-load-secs` bound it; the
 defaults are 2,000,000 sites, 4 h, 30 s and 15 min. `-no-references` labels
 calls only.
@@ -286,7 +384,9 @@ golden test (`cargo test -p devmap-rustlabel --test it golden -- --ignored`,
 `RUSTLABEL_UPDATE=1` to rewrite) keeps the file equal to the labeller; it is
 `#[ignore]`d because it needs rust-analyzer and `rust-src`, so a default run
 reports it as ignored, never as passed, and an explicit run without them
-fails. `the_rust_oracle_labels_name_the_fixture_build_and_score_it` (in
+fails. The `rustlabel-golden` job in `.github/workflows/ignored-tests.yml`
+installs both and runs it weekly and on demand. The job also fails unless
+exactly one test ran and passed. `the_rust_oracle_labels_name_the_fixture_build_and_score_it` (in
 `real_corpus_accuracy.rs`, runs everywhere) scores DevMap against the file:
 every id is one the build has, both recall classes are measured, every labelled
 site has its edge, and the one confident edge the oracle judges wrong is named
@@ -303,13 +403,28 @@ What a label is worth:
   `non_function_target`, `not_in_repo_name`), and `asked` against `-max-sites`
   carries the cap. A session that dies mid-run keeps its labels and counts the
   rest as `session_lost`; a workspace that does not load, or reports
-  `health: error`, produces no file.
+  `health: error`, produces no file. A run cut short (the session died, the
+  deadline passed, or `-max-sites` stopped it) still writes every output, but
+  **exits 3** and says why on stderr, because the labels file cannot show that
+  it covers only part of the checkout. Exit 1 is "could not label", and 2 is
+  usage.
 * "Defined outside the repository" (`external`) is an answer; it labels nothing
   and does not uncover the caller.
 * A site that spells no function name the corpus declares (nor a `use ... as`
   alias) is not asked (`not_in_repo_name`): it cannot bind in the repository.
   A function a macro generates under a name no `fn` item spells is invisible to
   that rule.
+* A call whose answer is not a function name the grammar saw is skipped as
+  `non_function_target`, and its caller **stays covered**. One way to get there
+  is a function a macro defines, when a real `fn` elsewhere has the same name,
+  so the site is asked. Another is a declaration inside a region the grammar
+  could not parse. The call is then in neither `recall` nor the oracle's
+  `uses`, so a confident DevMap edge from that caller for that call is judged
+  wrong, unless another site in the same caller makes the same pair a use. That
+  is fair when DevMap bound the namesake. It is not fair when DevMap
+  has a symbol for the real target, for example one the extractor recovered from
+  a region the grammar could not parse. This is one more reason precision is a
+  **lower bound**.
 * Trait methods: a call bound to a trait method's declaration has `truth`
   `decl|impl|impl...` (`textDocument/implementation`), the same shape as Go's
   interface dispatch; a call bound to a trait implementation's method also
@@ -344,6 +459,162 @@ What a label is worth:
 
 `-trace` writes one line per site (`file:line name outcome`); it names private
 symbols, so keep it beside the corpus.
+
+**TypeScript labels** come from `rust/tools/tslabel` (workspace member
+`devmap-tslabel`, `publish = false`, `dist = false`). The TypeScript checker
+only exists as JavaScript with a stable API (TypeScript 7, the Go port,
+publishes its API as `unstable/*` exports only), so the work is split where the
+platform forces it: a node shim (`shim/tslabel-shim.mjs`, `typescript@6.0.3`
+pinned in `shim/package.json` and `shim/package-lock.json` with its integrity
+hash; scholarlm itself pins TypeScript 6) binds every site to declaration
+positions, and the Rust host does everything else. It reads the files DevMap
+indexes (`collect_sources_with_report`, the TypeScript, TSX, JavaScript and JSX
+files the runner scores as `typescript`), names every position with DevMap's
+own extractor through rustlabel's `Namer`, buckets each site, and writes the
+same file `golabel` writes. The only dependency it adds is the compiler, run by
+node and never linked.
+
+```text
+npm ci --prefix rust/tools/tslabel/shim
+cargo run --release -p devmap-tslabel --manifest-path rust/Cargo.toml -- \
+  -root <checkout> [-dead <dead.json>] \
+  -o <checkout>/.devmap-accuracy/labels.json \
+  -report <checkout>/.devmap-accuracy/tslabel-report.json \
+  -trace <checkout>/.devmap-accuracy/tslabel-trace.txt
+```
+
+`-modules <node_modules>` (or `TSLABEL_NODE_MODULES`) points at a compiler
+installed elsewhere; the shim refuses a `typescript` whose version is not the
+pinned one. `-max-sites` and `-deadline-secs` bound it (defaults 5,000,000 and
+2 h). It never writes into the checkout: every program is created with
+`noEmit` and without incremental build info, nothing calls emit, the request
+goes to the system temp directory, and the golden test compares the checkout's
+listing (sizes and modification times) before and after. Exit codes are
+rustlabel's: 1 could not label (no node, no pinned compiler, a `tsconfig.json`
+the checker cannot read), 2 usage, 3 a partial run (the deadline passed,
+`-max-sites` stopped it, or the shim stopped partway), with every output still
+written and the reason on stderr.
+
+`ts.labels.json` beside this README is its output on the TypeScript fixture.
+Its golden tests (`cargo test -p devmap-tslabel --test it golden --
+--ignored`, `TSLABEL_UPDATE=1` to rewrite) keep the file equal to the labeller
+and check that positions after a BOM and two-, three- and four-byte characters
+name the right symbols (the checker counts UTF-16 units, DevMap bytes). They
+are `#[ignore]`d because they need node and the compiler; the
+`tslabel-golden` job in `.github/workflows/ignored-tests.yml` installs the
+compiler with `npm ci` from the shim's lockfile, outside the checkout, and
+fails unless all three ran and passed. The third holds that a `const`
+destructuring of `await import(...)` binds, one from a parameter does not, one
+from an uninstalled package is external,
+`typeof f` in a signature is a use, and `Card.displayName = ...` reads `Card`. `every_fixture_call_is_attributed_to_the_caller_devmap_records`
+(runs everywhere) holds the namer's caller for every call the extractor reads
+in the fixture equal to the caller the extractor records.
+`the_ts_oracle_labels_name_the_fixture_build_and_score_it` (in
+`real_corpus_accuracy.rs`) scores DevMap against the file and fails on any id
+the build does not have.
+
+How it reads a checkout:
+
+* **Projects.** Every `tsconfig.json` under the root (and every project it
+  references) is a program with its own options, `paths` included; a file
+  belongs to the deepest project that lists it, and a file no project lists is
+  bound by one fallback program (`allowJs`, `jsx: react-jsx`, bundler
+  resolution). A `tsconfig.json` whose options the checker reports errors for
+  refuses the run, because its files would be bound under the wrong options.
+  TypeScript 6's deprecation errors are answered with `ignoreDeprecations`.
+* **No `node_modules`.** The checkout is labelled as it is committed. An import
+  of a package no checkout `package.json` names is outside the repository, so
+  what it brings (and any value derived from it, or any binding written with
+  one of its types, `res: Response`) is `external`. So is a call through a
+  name no scope of the program declares (`process`, `vi`, `chrome` without
+  their type packages): a global of an environment the checkout does not ship.
+  A call on any other receiver the checker types as `any` is unknown. An import of a
+  checkout package (`@acme/shared`) resolves to that package's directory as a
+  workspace install would link it. Resolution is case-exact on every disk, so
+  the labels do not depend on the file system they were made on.
+* **Sites.** A call, `new`, `super(...)`, tagged template, bare decorator and
+  capitalised JSX tag is a call site; a function or method named without being
+  called (passed, stored, returned, `{ f }`, `f.bind(this)`) is a `value` site;
+  a class or a plain object named as a value is not. The receiver of an
+  assignment (`Card.displayName = ...`) is read, so it is a value site.
+  `export { f }`, `export default f` and `typeof f` in a type are uses the
+  oracle records, never recall sites: the scorer accepts DevMap's reference
+  edge for them and does not count a missing one.
+  Dynamic `import()` and immediately invoked function expressions are not
+  sites.
+* **Binding** is the checker's symbol for the name, through import aliases, to
+  its declaration (an overload set to its implementation). `const f = g` and
+  `{ clear: spreadClear }` rename a function and are followed to it (a `let` or
+  `var` is not). A `const` object destructuring (`const { f } = await
+  import('./m')`, `const { reload } = usePapers()`) is the property it
+  copies, followed to the property's declaration; a destructured parameter,
+  a `const` destructured from a parameter (`const { h } = deps`: the value is
+  the caller's, whatever the type declares), `let` or `var`, a default value
+  or a rest element is not followed. A destructured property the checker does
+  not show (an uninstalled package's `render()`) is `external` when the value
+  comes from outside the checkout and unknown otherwise. A call of an interface or abstract method, or of a method of a
+  class some checkout class extends, has `truth` `decl|impl...` from the
+  language service's own implementation search. `new C()` and `<C/>` on a class
+  accept `C` or `C.constructor`.
+
+What a label is worth:
+
+* A site the checker cannot answer (no symbol, an import that does not
+  resolve, a declaration DevMap has no callable for, targets inside and
+  outside the repository at once) is **unknown, never a label**, and its caller
+  is left out of `covered_callers`. So is a call with no name to bind
+  (`f()()`, `handlers[k]()`) and every caller in a file with syntax errors. The
+  report counts every call and value site once: `labelled + external + unknown
+  + skipped = sites_enumerated`, by reason (`no_symbol`, `no_declaration`,
+  `unresolved_import`, `mixed_targets`, `alias_unanswered`, `wrapped_value`,
+  `target_unnamed`; skipped `not_in_repo_name`, `non_function_target`,
+  `over_cap`), and lists the in-repo imports that did not resolve.
+* A site that spells no name the checkout declares as something callable is
+  not asked (`not_in_repo_name`): it cannot bind in the repository.
+* A name bound to something that is not a function (a parameter, a
+  destructured parameter, `let` or `var`, a plain variable, a property typed as a callback) is
+  skipped as `non_function_target`, and its caller **stays covered**, as in
+  rustlabel. So a DevMap edge that sees through a callback is judged wrong
+  without being wrong; precision is a **lower bound**.
+* A binding to the result of a call that wraps a function (an arrow or
+  function argument, or a checkout function or class passed by name: `const
+  reload = useCallback(...)`, `export default memo(Card)`, `lazy(() =>
+  import(...))`) is labelled only when DevMap
+  holds a callable symbol for the binding itself; otherwise a call or JSX tag
+  of it is `wrapped_value`, unknown, because what the wrapper calls is the
+  wrapper's business, and naming it as a value is skipped
+  (`non_function_target`). Any other call's result (`s.trim()`, `vi.fn()`) is
+  a plain value: a call of it is `non_function_target`.
+* **Implicit calls are not seen**: getters and setters, `toString` and
+  `valueOf`, iterator protocols, `await` reaching `then`, and framework calls
+  (React rendering a component it was handed). A union of two function values
+  is bound to whatever the checker's symbol names. Structural implementers of
+  an interface that the language service's implementation search does not
+  find are missing from `truth`. A property read through a type that declares
+  no such property (`GENERATORS.ripple` on a `Record<Kind, Generator>`) is not
+  a site.
+* Symbol ids are DevMap's own (the extractor's qualified names), so a naming
+  defect in the extractor is on both sides of a label and is not caught by it;
+  a binding defect is.
+* **Recall rows are one per site**, as golabel writes them: two calls of one
+  function from one caller are two rows, each with `site` (`file:start-end`,
+  the 0-based byte range, end exclusive, of the whole call: `a.b.m(x)`,
+  `new X()`, the JSX element or opening element, `super(...)`; a value site's
+  is its name), so TypeScript recall is weighted per site like Go's. A call
+  row's range is the span DevMap's extractor stores for that call; the golden
+  test holds every fixture call row to it. Only one site bound twice is one row; the report counts those.
+  The scorer ignores `site`. `labelmerge` keys a file's recall rows on
+  (caller, name, truth) and refuses the repeats until it also keys on `site`.
+* **No dead rows.** Whether a TypeScript symbol is dead is a judgement the
+  checker cannot make soundly (framework entry points, dynamic `import()`,
+  exports consumed outside the checkout), so `-dead` merges hand-labelled rows
+  verbatim, as for Go and Rust.
+
+For TypeScript, `construct` is how the site is written: `bare` (`f()`),
+`module_qualified` (`ns.f()` on a namespace import), `self_method`
+(`this.m()`, `super.m()`), `static` (`C.m()`), `typed_receiver` (any other
+receiver), `constructor` (`new C()`, `super(...)`), `jsx`, `decorator` and
+`value`. The TypeScript recall gates read the overall rate.
 
 For Rust, `construct` is `free_self` or `non_self`, the two classes the recall
 floors (Rust 91 / 46) are set on. The gates: confident precision >= 0.95,

@@ -10,6 +10,7 @@ pub mod repo_scope;
 pub mod root_resolve;
 pub mod session_log;
 pub mod watcher;
+mod workspace_tools;
 
 pub use admission::{Admission, Admitted};
 pub use daemon::{default_ipc_path_for, Daemon, ShutdownSignals, DEFAULT_DRAIN_BATCH_LIMIT};

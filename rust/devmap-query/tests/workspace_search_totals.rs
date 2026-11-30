@@ -72,7 +72,16 @@ fn a_budgeted_repository_contributes_its_whole_total_not_its_page() {
         repos: vec![repo],
     };
 
-    let found = workspace_search(&workspace, "widget", 120, false).expect("federated search");
+    let found = workspace_search(
+        &devmap_query::OpenedWorkspace::from_registry(
+            &workspace,
+            devmap_query::Freshness::GenerationOnly,
+        ),
+        "widget",
+        120,
+        false,
+    )
+    .expect("federated search");
 
     assert_eq!(found.repos_queried, 1, "the repository must be queried");
     assert!(
@@ -111,7 +120,16 @@ fn a_budget_that_fits_everything_is_not_reported_as_truncated() {
         repos: vec![repo],
     };
 
-    let found = workspace_search(&workspace, "widget", 100_000, false).expect("federated search");
+    let found = workspace_search(
+        &devmap_query::OpenedWorkspace::from_registry(
+            &workspace,
+            devmap_query::Freshness::GenerationOnly,
+        ),
+        "widget",
+        100_000,
+        false,
+    )
+    .expect("federated search");
     assert_eq!(found.total, 3);
     assert_eq!(found.shown, 3);
     assert_eq!(found.hidden, 0);

@@ -7,6 +7,9 @@
     "accuracy/go": {
       "go": 889
     },
+    "accuracy/go-rootpkg": {
+      "go": 1000
+    },
     "accuracy/kotlin": {
       "java": 1000,
       "kotlin": 854

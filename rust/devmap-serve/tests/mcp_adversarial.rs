@@ -347,6 +347,11 @@ async fn defect_neighbors_declares_a_depth_default_it_does_not_use() {
 #[tokio::test]
 async fn every_published_default_is_the_default_that_is_applied() {
     let store = corpus();
+    // The workspace tools answer from a registry on disk, selected by
+    // `repo_path`, so each default is compared over real repositories.
+    let workspace = workspace_fixture::Fixture::new("defaults")
+        .expect("git is required for the workspace tools' fixture");
+    let app = workspace.app.display().to_string();
     let mut checked = 0usize;
 
     for spec in tool_specs() {
@@ -393,6 +398,9 @@ async fn every_published_default_is_the_default_that_is_applied() {
             "devmap_api_impact" => json!({"route": "/api/users"}),
             // `limit` is checked substantively here: the corpus has a graph.
             "devmap_cypher" => json!({"query": "MATCH (a)-[r:calls]->(b) RETURN a, b"}),
+            "devmap_workspace_search" => json!({"repo_path": app, "query": "shared_helper"}),
+            "devmap_workspace_links" => json!({"repo_path": app}),
+            "devmap_federate_impact" => json!({"repo_path": app, "symbol": "shared_helper"}),
             other => panic!("tool {other} has no fixture in this gate"),
         };
 
@@ -936,3 +944,5 @@ async fn unbroken_hostile_json_is_refused_without_taking_the_session_down() {
         "a blank line is not a request and must not be answered"
     );
 }
+
+mod workspace_fixture;

@@ -11,6 +11,9 @@
 #             import = an Imports edge between the two files
 #             forbid = NO edge of any kind at confidence >= 0.9 may join caller and callee
 #             forbid_any_tier = NO use edge at any confidence may join them ("no edge of any tier")
+#             route  = a HandlesRoute edge from the route node (caller = `<file>::<VERB> <path>`)
+#             external = the callee is out of the repo (`pkg::Type.Method`): no use edge to an
+#                      in-repo namesake, and a ledger row in the `external` class
 #   level     must   = a correct resolver has this edge
 #             should = the audit accepted an honest miss or an alternative here
 #   ledger    optional `a|b` bare names a ledger row may carry when the expected callee's
@@ -78,3 +81,10 @@ go.Q2c.twin	Q2c	app/svc/probes2.go::twinLocalTypeUser	app/svc/probes2.go::shadow
 go.Q2c.shadowed	Q2c	app/svc/probes2.go::shadowedLocalTypeUser	app/svc/probes2.go::twinLocalTypeUser.entry	forbid_any_tier	must		a function-local type is scoped to its function: shadowedLocalTypeUser's entry{} is its own, never the twin's entry
 go.Q6.bare	Q6	app/svc/probes3.go::bareRawUser	app/svc/probes3.go::RawMessage	edge	must		var params RawMessage is a bare in-repo type; budgetOf's json.RawMessage param must not qualify it
 go.Q6.qualified	Q6	app/svc/probes3.go::budgetOf	app/svc/probes3.go::RawMessage	forbid_any_tier	must		json.RawMessage is external: no edge to the in-repo namesake RawMessage
+go.R1	R1	app/svc/probes4.go::depthCaller	app/svc/probes4.go::shallowR.Name	edge	must		the shallowest promoted Name (depth 1) is the one called
+go.R1.deep	R1	app/svc/probes4.go::depthCaller	app/svc/probes4.go::deepR.Name	forbid_any_tier	must		deepR.Name sits at depth 2, hidden by shallowR.Name: no edge of any tier
+go.R2	R2	app/svc/probes4.go::lockCaller	sync::Mutex.Lock	external	must		Lock is promoted from the embedded sync.Mutex: ledgered external, never no_namesake
+go.R2.unlock	R2	app/svc/probes4.go::lockCaller	sync::Mutex.Unlock	external	must		Unlock (deferred) is promoted from the embedded sync.Mutex: ledgered external
+go.R3	R3	app/svc/probes4.go::typeOnlyCaller	app/store/store.go::Tagged	edge	must		var t store.Tagged: the declared type is referenced
+go.C14c.route	C14c	app/web/web.go::ANY /wrapped	app/web/web.go::handleWrapped14	route	must		mux.Handle(p, http.HandlerFunc(fn)): fn handles the route
+go.C14d.route	C14d	app/web/web.go::ANY /inline	app/web/web.go::Routes	route	must		an inline func-literal handler is the enclosing function's code (as C11/C14d fold its calls): Routes handles the route

@@ -45,6 +45,17 @@ pub(crate) struct Args {
     /// CLI answers every question either way.
     #[arg(long, value_enum, env = "DEVMAP_MCP_TOOLS", default_value_t = Tools::All)]
     pub(crate) tools: Tools,
+
+    /// Let a server pinned with `--root` answer the three workspace tools
+    /// (`devmap_workspace_search`, `devmap_workspace_links`,
+    /// `devmap_federate_impact`), which read every repository the pinned
+    /// repository's own untracked registry lists.
+    ///
+    /// Off by default: a pinned registration otherwise answers for its one
+    /// repository and nothing else. An unpinned server answers the workspace
+    /// tools without this flag.
+    #[arg(long)]
+    pub(crate) workspace_tools: bool,
 }
 
 /// `--tools`: see [`devmap_serve::mcp::ToolSet`].
@@ -68,6 +79,7 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         http,
         print_config,
         tools,
+        workspace_tools,
     } = args;
     // Nothing but JSON-RPC frames may reach stdout on this transport.
     // `main` installs the tracing subscriber before this match, and
@@ -112,7 +124,8 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         .unwrap_or_else(|| PathBuf::from("."));
     let slot = std::sync::Arc::new(
         devmap_serve::StoreSlot::resolving(cli.db.clone(), cwd, cli.root.clone())
-            .with_tool_set((*tools).into()),
+            .with_tool_set((*tools).into())
+            .with_workspace_tools(*workspace_tools),
     );
     match http {
         Some(address) => {

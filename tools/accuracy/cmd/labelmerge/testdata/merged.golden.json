@@ -81,6 +81,22 @@
       "language": "python",
       "name": "go",
       "truth": "pkg/b.py::Thing.go"
+    },
+    {
+      "caller": "web/a.ts::load",
+      "construct": "call",
+      "language": "typescript",
+      "name": "fetchOne",
+      "site": "web/a.ts:120-134",
+      "truth": "web/api.ts::fetchOne"
+    },
+    {
+      "caller": "web/a.ts::load",
+      "construct": "call",
+      "language": "typescript",
+      "name": "fetchOne",
+      "site": "web/a.ts:150-164",
+      "truth": "web/api.ts::fetchOne"
     }
   ]
 }
