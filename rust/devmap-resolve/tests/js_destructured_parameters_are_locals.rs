@@ -46,7 +46,10 @@ export function plain({ pollFn }) { return pollFn(); }
 export function renamed({ poll: pollFn = () => 0 }) { return pollFn(); }
 export const arrow = ({ run } = {}) => run('x');
 ";
-    let got = edges(&[("scripts/globals.js", GLOBALS), ("scripts/probe.mjs", probe)]);
+    let got = edges(&[
+        ("scripts/globals.js", GLOBALS),
+        ("scripts/probe.mjs", probe),
+    ]);
     for caller in [
         "scripts/probe.mjs::probe",
         "scripts/probe.mjs::nested",
@@ -55,8 +58,8 @@ export const arrow = ({ run } = {}) => run('x');
         "scripts/probe.mjs::arrow",
     ] {
         assert!(
-            !got.iter().any(|(s, t)| s.starts_with(caller)
-                && t.starts_with("scripts/globals.js::")),
+            !got.iter()
+                .any(|(s, t)| s.starts_with(caller) && t.starts_with("scripts/globals.js::")),
             "{caller} bound a parameter to a global: {got:?}"
         );
     }

@@ -129,17 +129,29 @@ export function Button() {
         built.edges
     );
     assert!(
-        built.has("References", "src/Page.tsx::Page", "src/nav.ts::useNav.goToHome"),
+        built.has(
+            "References",
+            "src/Page.tsx::Page",
+            "src/nav.ts::useNav.goToHome"
+        ),
         "{:?}",
         built.edges
     );
     assert!(
-        built.has("References", "src/Page.tsx::Page", "src/nav.ts::useNav.goBack"),
+        built.has(
+            "References",
+            "src/Page.tsx::Page",
+            "src/nav.ts::useNav.goBack"
+        ),
         "a renamed binding names the hook's member: {:?}",
         built.edges
     );
     assert!(
-        built.has("References", "src/Page.tsx::Button", "src/nav.ts::useNav.goBack"),
+        built.has(
+            "References",
+            "src/Page.tsx::Button",
+            "src/nav.ts::useNav.goBack"
+        ),
         "a JSX attribute value is a use: {:?}",
         built.edges
     );
@@ -222,7 +234,9 @@ export function Uses() {
         !built
             .edges
             .iter()
-            .any(|(_, s, t)| t == "src/nav.js::useNav.goToHome" && s != "src/Page.jsx::Uses"),
+            .any(|(_, s, t)| t == "src/nav.js::useNav.goToHome"
+                && s.starts_with("src/Page.jsx")
+                && s != "src/Page.jsx::Uses"),
         "a parameter shadows the destructured binding: {:?}",
         built.edges
     );

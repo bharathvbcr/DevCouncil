@@ -112,7 +112,12 @@ pub(super) fn maybe_push_name_reference(
                 name: member,
                 kind: ref_kind,
                 span: node_span(node),
-                enclosing_symbol: enclosing_emitted_symbol_for(node, source, lang, file_symbol_name),
+                enclosing_symbol: enclosing_emitted_symbol_for(
+                    node,
+                    source,
+                    lang,
+                    file_symbol_name,
+                ),
                 assigned_to: None,
                 receiver_expr: Some(receiver),
             });

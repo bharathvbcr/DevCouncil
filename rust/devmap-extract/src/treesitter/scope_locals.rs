@@ -380,7 +380,8 @@ pub(super) fn js_destructured_call_member(node: Node, source: &str) -> Option<(S
     let name = get_node_text(node, source);
     let mut scope = enclosing_scope_node(node);
     loop {
-        let found = with_destructured_call_members(scope, source, |members| members.get(&name).cloned());
+        let found =
+            with_destructured_call_members(scope, source, |members| members.get(&name).cloned());
         if let Some(entry) = found {
             return entry;
         }
@@ -533,7 +534,10 @@ fn js_destructured_call_receiver(declarator: Node, source: &str) -> Option<Strin
     let mut value = declarator.child_by_field_name("value")?;
     while matches!(
         value.kind(),
-        "parenthesized_expression" | "as_expression" | "satisfies_expression" | "non_null_expression"
+        "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression"
     ) {
         value = value.named_child(0)?;
     }
