@@ -1611,6 +1611,12 @@
           "base": "app/store/store.go::Logger",
           "kind": "implements"
         }
+      ],
+      "route_uses": [
+        {
+          "caller": "app/web/web.go::Routes",
+          "callee": "app/web/web.go::Routes"
+        }
       ]
     }
   ],

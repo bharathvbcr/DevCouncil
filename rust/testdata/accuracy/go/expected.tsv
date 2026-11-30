@@ -64,3 +64,4 @@ R1	app/svc/probes4.go::depthCaller	app/svc/probes4.go::shallowR.Name	edge; NO ed
 R2	app/svc/probes4.go::lockCaller	-	Lock/Unlock promoted from sync.Mutex: ledgered external, not no_namesake
 R3	app/svc/probes4.go::typeOnlyCaller	app/store/store.go::Tagged	type reference from var t store.Tagged
 C14c	app/web/web.go::ANY /wrapped	app/web/web.go::handleWrapped14	HandlesRoute (http.HandlerFunc conversion)
+C14d	app/web/web.go::ANY /inline	app/web/web.go::Routes	HandlesRoute to the enclosing function (inline closure handler)

@@ -331,6 +331,11 @@ struct OracleLabel {
     /// `(type, base, kind)`: `type` embeds `base` (`embeds`, an Extends edge)
     /// or implements it (`implements`, an Implements edge).
     heritage: BTreeSet<(String, String, String)>,
+    /// `(registrar, handler)` uses only the `routes` family reads: a function
+    /// that passes a function literal as a route's handler uses itself as that
+    /// handler, since the literal's body is its code. Never read for `calls`,
+    /// where a function binding itself is still a wrong edge.
+    route_uses: BTreeSet<(String, String)>,
 }
 
 /// The judgements an oracle may declare: `calls` (a Calls/References edge to
@@ -544,6 +549,25 @@ fn parse_labels(raw: &str) -> Result<Labels, String> {
         }
         let covered_callers: BTreeSet<String> =
             strings(o, "covered_callers")?.into_iter().collect();
+        let mut route_uses = BTreeSet::new();
+        if let Some(listed) = o.get("route_uses") {
+            if !judges.contains("routes") {
+                return Err(format!(
+                    "oracle for {language} lists route_uses but does not judge routes"
+                ));
+            }
+            for u in listed.as_array().ok_or_else(|| {
+                format!("oracle for {language}: route_uses is not an array")
+            })? {
+                let caller = text(u, "caller")?;
+                if !covered_callers.contains(&caller) {
+                    return Err(format!(
+                        "oracle route use {u} is from a caller not in covered_callers"
+                    ));
+                }
+                route_uses.insert((caller, text(u, "callee")?));
+            }
+        }
         let mut uses = BTreeSet::new();
         for u in o["uses"]
             .as_array()
@@ -566,6 +590,7 @@ fn parse_labels(raw: &str) -> Result<Labels, String> {
             uses,
             heritage_types,
             heritage,
+            route_uses,
         });
     }
     Ok(labels)
@@ -933,9 +958,8 @@ fn score_labels(
                         if !oracle.covered_callers.contains(registrar.as_str()) {
                             continue;
                         }
-                        oracle
-                            .uses
-                            .contains(&(registrar.clone(), (*target).to_string()))
+                        let pair = (registrar.clone(), (*target).to_string());
+                        oracle.uses.contains(&pair) || oracle.route_uses.contains(&pair)
                     }
                 };
                 judged.entry(*family).or_default().record(correct);
@@ -2856,6 +2880,65 @@ fn an_oracle_judges_every_confident_edge_from_a_caller_it_read_and_no_other() {
 /// function that registers the route. An oracle that declares neither (every
 /// oracle written before the field, rustlabel's included) judges calls only,
 /// so its corpora's numbers do not move.
+#[test]
+fn a_closure_route_is_judged_by_route_uses_and_route_uses_never_judge_a_call() {
+    let (dir, _) = go_fixture_checkout("oracle-route-uses");
+    let built = common::build(&dir);
+    let routes_fn = "app/web/web.go::Routes";
+    let index = "app/web/web.go::handleIndex14";
+    assert!(
+        built.resolution.edges.iter().any(|e| e.edge_kind == EdgeKind::HandlesRoute
+            && e.source_symbol == "app/web/web.go::ANY /inline"
+            && e.target_symbol == routes_fn),
+        "the fixture's inline handler is handled by Routes"
+    );
+    let go = vec!["go".to_string()];
+    let dead = fixture_dead_labels();
+    let score = |route_uses: Value| {
+        let oracle = json!({
+            "language": "go", "judges": ["calls", "routes"],
+            "covered_callers": [routes_fn, "app/web/web.go"], "uses": [],
+            "route_uses": route_uses
+        });
+        let labels =
+            parse_labels(&json!({ "dead": dead, "oracle": [oracle] }).to_string()).unwrap();
+        score_labels("Fixture", &built, &labels, &go).unwrap()["go"].clone()
+    };
+    let correct = |row: &Value, family: &str| row["oracle_judged"][family]["correct"].as_u64();
+    let total = |row: &Value, family: &str| row["oracle_judged"][family]["total"].as_u64();
+
+    // The closure route: right with the route use, wrong without it.
+    let hosted = score(json!([{ "caller": routes_fn, "callee": routes_fn }]));
+    let bare = score(json!([]));
+    assert_eq!(correct(&hosted, "routes"), Some(1), "{hosted}");
+    assert_eq!(correct(&bare, "routes"), Some(0), "{bare}");
+    assert_eq!(total(&hosted, "routes"), total(&bare, "routes"));
+
+    // A pair listed only as a route use judges a route, never a call: the
+    // Routes -> handleIndex14 reference stays wrong for calls.
+    let listed = score(json!([{ "caller": routes_fn, "callee": index }]));
+    assert!(total(&listed, "calls").unwrap() >= 1, "{listed}");
+    assert_eq!(correct(&listed, "calls"), Some(0), "{listed}");
+    assert_eq!(correct(&listed, "routes"), Some(1), "{listed}");
+
+    // Route uses belong to the routes judge, and to callers the oracle read.
+    for (bad, why) in [
+        (
+            json!({ "language": "go", "judges": ["calls"], "covered_callers": [routes_fn],
+                    "uses": [], "route_uses": [{ "caller": routes_fn, "callee": routes_fn }] }),
+            "does not judge routes",
+        ),
+        (
+            json!({ "language": "go", "judges": ["calls", "routes"], "covered_callers": [],
+                    "uses": [], "route_uses": [{ "caller": routes_fn, "callee": routes_fn }] }),
+            "not in covered_callers",
+        ),
+    ] {
+        let err = parse_labels(&json!({ "oracle": [bad] }).to_string()).unwrap_err();
+        assert!(err.contains(why), "{err}");
+    }
+}
+
 #[test]
 fn an_oracle_judges_heritage_and_route_edges_only_when_it_declares_them() {
     let (dir, _) = go_fixture_checkout("oracle-heritage");

@@ -358,3 +358,69 @@ func TestAnAliasIsAHeritageTypeWithItsTargetsFacts(t *testing.T) {
 		t.Errorf("holder has no Recv, so it does not implement Client")
 	}
 }
+
+// TestAFunctionLiteralHandlerIsARouteUseOfItsHost: DevMap names the function a
+// handler literal is written in as the route's handler. golabel states that as
+// a routes-only use of the function by itself, and never as a calls use: the
+// calls family still has no self-use. A literal passed to anything but an
+// HTTP handler parameter (sort.Slice's less) hosts no route, and neither does
+// a package-level registration, which has no function.
+func TestAFunctionLiteralHandlerIsARouteUseOfItsHost(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module example.com/rt\n\ngo 1.26\n")
+	write("a.go", `package rt
+
+import (
+	"net/http"
+	"sort"
+)
+
+type HandlerFunc func(string)
+
+func register(p string, h HandlerFunc) {}
+
+func Routes(mux *http.ServeMux) {
+	mux.HandleFunc("/x", func(w http.ResponseWriter, r *http.Request) { helper() })
+}
+
+func Custom() {
+	register("/y", func(s string) {})
+}
+
+func Sorts(xs []int) {
+	sort.Slice(xs, func(i, j int) bool { return xs[i] < xs[j] })
+}
+
+var _ = func() int { http.HandleFunc("/z", func(w http.ResponseWriter, r *http.Request) {}); return 0 }()
+
+func helper() {}
+`)
+	labels, err := Label(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := labels.Oracle[0]
+	got := map[RouteUse]bool{}
+	for _, u := range o.RouteUses {
+		got[u] = true
+	}
+	want := []RouteUse{{"a.go::Routes", "a.go::Routes"}, {"a.go::Custom", "a.go::Custom"}}
+	for _, w := range want {
+		if !got[w] {
+			t.Errorf("missing route use %+v in %+v", w, o.RouteUses)
+		}
+	}
+	if len(o.RouteUses) != len(want) {
+		t.Errorf("route uses %+v, want exactly %+v", o.RouteUses, want)
+	}
+	for _, u := range o.Uses {
+		if u.Caller == u.Callee {
+			t.Errorf("a calls use of a function by itself: %+v", u)
+		}
+	}
+}

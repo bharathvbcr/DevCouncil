@@ -1225,11 +1225,22 @@ fn go_argument_is_a_handler(argument: &str, takes_handler_value: bool) -> bool {
 /// wrapper's handler is the wrapper's result, which this pass cannot see.
 fn go_handler_name(argument: &str) -> String {
     let argument = go_handler_func_conversion(argument).unwrap_or(argument);
-    if argument.contains('(') || argument.starts_with("func") {
+    if argument.contains('(') || go_is_func_literal(argument) {
         return String::new();
     }
     let (name, _) = middleware_reference(argument);
     name
+}
+
+/// Whether a Go argument is a function literal: the keyword `func` followed by
+/// its signature. A handler *named* `funcHandler` starts with the same four
+/// letters, and reading it as a literal dropped its name.
+fn go_is_func_literal(argument: &str) -> bool {
+    argument
+        .trim_start()
+        .strip_prefix("func")
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|next| next == '(' || next.is_whitespace())
 }
 
 /// The operand of `HandlerFunc(x)` or `<pkg>.HandlerFunc(x)`, when `x` is an
@@ -1447,6 +1458,7 @@ fn go_routes(source: &str) -> Result<Vec<ExtractedRoute>, String> {
                     end_byte: full.end(),
                 },
                 middleware: Some(middleware.clone()),
+                handler_inline: go_is_func_literal(handler),
             });
         }
     }
@@ -1486,6 +1498,7 @@ pub fn extract_framework_routes(
                     // `Depends` are not read, so middleware is unknown here,
                     // not absent.
                     middleware: None,
+                    handler_inline: false,
                 });
             }
         }
@@ -1541,6 +1554,7 @@ pub fn extract_framework_routes(
                     // Django's middleware is a settings list, not a URLconf
                     // fact; no producer reads it.
                     middleware: None,
+                    handler_inline: false,
                 });
             }
         }
@@ -1562,6 +1576,7 @@ pub fn extract_framework_routes(
                 },
                 // Axum layers (`.layer(...)`) are not read.
                 middleware: None,
+                handler_inline: false,
             });
         }
     }
@@ -1640,6 +1655,7 @@ pub fn extract_framework_routes(
                     end_byte: full.end(),
                 },
                 middleware,
+                handler_inline: false,
             });
         }
     }
@@ -3101,6 +3117,37 @@ func Wire(mux *http.ServeMux, h *H) {
                 "ANY /auth ->  []",
                 "ANY /twice ->  []",
                 "ANY /other ->  []",
+            ]
+        );
+    }
+
+    /// A function literal handler is marked inline and has no name; a handler
+    /// whose name merely begins with `func` is named.
+    #[test]
+    fn a_go_function_literal_handler_is_inline_and_a_func_prefixed_name_is_not() {
+        let source = r#"package web
+
+import "net/http"
+
+func Wire(mux *http.ServeMux) {
+	mux.HandleFunc("/lit", func(w http.ResponseWriter, r *http.Request) {})
+	mux.HandleFunc("/spaced", func (w http.ResponseWriter, r *http.Request) {})
+	mux.HandleFunc("/named", funcList)
+	mux.Handle("/wrapped", auth(funcList))
+}
+"#;
+        let routes = extract_framework_routes("go", source).expect("matchers compile");
+        let shape: Vec<(String, String, bool)> = routes
+            .iter()
+            .map(|r| (r.path_pattern.clone(), r.handler_name.clone(), r.handler_inline))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("/lit".to_string(), String::new(), true),
+                ("/spaced".to_string(), String::new(), true),
+                ("/named".to_string(), "funcList".to_string(), false),
+                ("/wrapped".to_string(), String::new(), false),
             ]
         );
     }

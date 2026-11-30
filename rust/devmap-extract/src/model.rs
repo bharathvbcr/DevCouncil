@@ -1298,6 +1298,16 @@ pub struct ExtractedRoute {
     /// `None`, which is the truth about it.
     #[serde(default)]
     pub middleware: Option<Vec<ExtractedMiddleware>>,
+    /// The handler is a function literal written at the registration — Go's
+    /// `mux.HandleFunc("/x", func(w http.ResponseWriter, r *http.Request) {…})`
+    /// — so `handler_name` is empty and there is no symbol of its own to name.
+    /// Its body is the enclosing function's code, the same folding every call
+    /// inside it already gets, so the resolver names that function as the
+    /// handler. `false` for a named handler, for a wrapping call, and for every
+    /// producer that does not set it (`serde(default)` reads an older
+    /// extraction that way).
+    #[serde(default)]
+    pub handler_inline: bool,
 }
 
 /// One piece of middleware a route runs through.

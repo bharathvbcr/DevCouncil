@@ -70,6 +70,20 @@ type Oracle struct {
 	// since DevMap binds an embedding written through it to the alias.
 	HeritageTypes []string   `json:"heritage_types"`
 	Heritage      []Heritage `json:"heritage"`
+	// RouteUses is read by the routes family alone: for every function that
+	// passes a function literal as an HTTP handler, the use of itself. The
+	// literal is that function's code (DevMap folds a closure's body into the
+	// function it is written in), so a route handled by the literal is
+	// handled by the function. Calls are never judged against it, so a
+	// function calling itself by a stray bare name stays wrong.
+	RouteUses []RouteUse `json:"route_uses"`
+}
+
+// RouteUse is one routes-family use: Caller registers a route whose handler
+// is Callee.
+type RouteUse struct {
+	Caller string `json:"caller"`
+	Callee string `json:"callee"`
 }
 
 // DeadLabel is a hand-labelled dead row, merged verbatim.
@@ -122,6 +136,9 @@ type labeller struct {
 	// heritage holds every embeds/implements fact between heritageTypes.
 	heritage      map[Heritage]bool
 	heritageTypes map[string]bool
+	// routeHosts holds every function that passes a function literal as an
+	// HTTP handler (see Oracle.RouteUses).
+	routeHosts map[string]bool
 }
 
 // Label loads every Go module under root with its tests and labels it.
@@ -148,6 +165,7 @@ func Label(root string) (*Labels, error) {
 		impls:         map[string]map[string]bool{},
 		heritage:      map[Heritage]bool{},
 		heritageTypes: map[string]bool{},
+		routeHosts:    map[string]bool{},
 	}
 	for _, dir := range modules {
 		if err := l.loadModule(dir); err != nil {
@@ -641,6 +659,16 @@ func (l *labeller) walk(info *types.Info, root ast.Node, caller string, recv *ty
 				l.site(caller, "func value", n.Sel.Name, fn)
 			}
 		case *ast.CallExpr:
+			// A function literal handed over as an HTTP handler is this
+			// function's code serving a route. The file (a package-level
+			// registration) is no function and hosts nothing.
+			if strings.Contains(caller, "::") {
+				for i, arg := range n.Args {
+					if lit, ok := ast.Unparen(arg).(*ast.FuncLit); ok && httpHandlerArg(info, n, i, lit) {
+						l.routeHosts[caller] = true
+					}
+				}
+			}
 			switch fe := calleeExpr(info, n.Fun).(type) {
 			case *ast.Ident:
 				if fn, ok := info.Uses[fe].(*types.Func); ok {
@@ -665,6 +693,53 @@ func (l *labeller) walk(info *types.Info, root ast.Node, caller string, recv *ty
 		}
 		return true
 	})
+}
+
+// httpHandlerArg reports whether lit, argument i of call, is an HTTP handler:
+// its own signature is net/http's func(http.ResponseWriter, *http.Request),
+// or the parameter it is passed to has a named type called HandlerFunc
+// (net/http's, gin's, echo's). A literal passed anywhere else (sort.Slice's
+// less, a goroutine body) is not one.
+func httpHandlerArg(info *types.Info, call *ast.CallExpr, i int, lit *ast.FuncLit) bool {
+	if sig, ok := info.TypeOf(lit).(*types.Signature); ok && isNetHTTPHandler(sig) {
+		return true
+	}
+	fn := info.TypeOf(call.Fun)
+	if fn == nil {
+		return false
+	}
+	sig, ok := fn.Underlying().(*types.Signature)
+	if !ok || sig.Params().Len() == 0 {
+		return false
+	}
+	var param types.Type
+	switch last := sig.Params().Len() - 1; {
+	case sig.Variadic() && i >= last:
+		slice, ok := sig.Params().At(last).Type().(*types.Slice)
+		if !ok {
+			return false
+		}
+		param = slice.Elem()
+	case i <= last:
+		param = sig.Params().At(i).Type()
+	default:
+		return false
+	}
+	named, ok := types.Unalias(param).(*types.Named)
+	return ok && named.Obj().Name() == "HandlerFunc"
+}
+
+// isNetHTTPHandler reports whether sig is func(http.ResponseWriter, *http.Request).
+func isNetHTTPHandler(sig *types.Signature) bool {
+	if sig.Params().Len() != 2 || sig.Results().Len() != 0 {
+		return false
+	}
+	isHTTP := func(t types.Type, name string) bool {
+		named, ok := types.Unalias(t).(*types.Named)
+		return ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "net/http" && named.Obj().Name() == name
+	}
+	ptr, ok := sig.Params().At(1).Type().(*types.Pointer)
+	return isHTTP(sig.Params().At(0).Type(), "ResponseWriter") && ok && isHTTP(ptr.Elem(), "Request")
 }
 
 // use records that caller binds fn, when fn is a corpus function or method.
@@ -903,6 +978,10 @@ func (l *labeller) labels() *Labels {
 		}
 		return a.Kind < b.Kind
 	})
+	routeUses := []RouteUse{}
+	for _, host := range sortedKeys(l.routeHosts) {
+		routeUses = append(routeUses, RouteUse{Caller: host, Callee: host})
+	}
 	return &Labels{
 		Recall: recall,
 		Oracle: []Oracle{{
@@ -912,6 +991,7 @@ func (l *labeller) labels() *Labels {
 			Uses:           uses,
 			HeritageTypes:  sortedKeys(l.heritageTypes),
 			Heritage:       heritage,
+			RouteUses:      routeUses,
 		}},
 	}
 }

@@ -143,7 +143,8 @@ Labels file shape:
               "covered_callers": ["<symbol id or file>"],
               "uses": [{"caller": "<symbol id>", "callee": "<symbol id>", "impls": ["<symbol id>"]}],
               "heritage_types": ["<type id>"],
-              "heritage": [{"type": "<type id>", "base": "<type id>", "kind": "embeds|implements"}]}],
+              "heritage": [{"type": "<type id>", "base": "<type id>", "kind": "embeds|implements"}],
+              "route_uses": [{"caller": "<symbol id>", "callee": "<symbol id>"}]}],
   "dead":   [{"language": "go", "id": "<file>::<symbol>", "truly_dead": false}]
 }
 ```
@@ -179,7 +180,15 @@ Labels file shape:
   * `routes`: a HandlesRoute edge is judged as a use from the route's
     registrar, the innermost function or method whose span holds the route in
     DevMap's own extraction (the file, for one registered outside every
-    function), when the oracle read that registrar.
+    function), when the oracle read that registrar. A route whose handler is a
+    function literal is handled, in DevMap's graph, by the function the
+    literal is written in (its body is that function's code, as every call
+    inside it is), so the edge runs from the route to its own registrar. The
+    oracle judges it through `route_uses`: golabel lists, for every function
+    that passes a function literal as an HTTP handler (net/http's signature,
+    or a parameter typed `HandlerFunc`), the use of itself. `route_uses` are
+    read by the `routes` family alone; a function binding itself in a call is
+    still judged wrong.
   Judged heritage and route edges count in confident and UniqueGlobal
   precision like calls. The row's `oracle_judged` gives correct/total per
   family over every judged edge at any confidence, so a reader can see how

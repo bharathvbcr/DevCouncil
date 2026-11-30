@@ -87,3 +87,4 @@ go.R2	R2	app/svc/probes4.go::lockCaller	sync::Mutex.Lock	external	must		Lock is 
 go.R2.unlock	R2	app/svc/probes4.go::lockCaller	sync::Mutex.Unlock	external	must		Unlock (deferred) is promoted from the embedded sync.Mutex: ledgered external
 go.R3	R3	app/svc/probes4.go::typeOnlyCaller	app/store/store.go::Tagged	edge	must		var t store.Tagged: the declared type is referenced
 go.C14c.route	C14c	app/web/web.go::ANY /wrapped	app/web/web.go::handleWrapped14	route	must		mux.Handle(p, http.HandlerFunc(fn)): fn handles the route
+go.C14d.route	C14d	app/web/web.go::ANY /inline	app/web/web.go::Routes	route	must		an inline func-literal handler is the enclosing function's code (as C11/C14d fold its calls): Routes handles the route
