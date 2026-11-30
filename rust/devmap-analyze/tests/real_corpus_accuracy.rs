@@ -3199,12 +3199,10 @@ fn the_ts_oracle_labels_name_the_fixture_build_and_score_it() {
     assert!(wrong.is_empty(), "{wrong:#?}");
     assert_eq!(precision["correct"], precision["total"], "{ts}");
     assert!(ts["recall"]["total"].as_u64().unwrap() > 90, "{ts}");
-    // DevMap misses six labelled sites, each a row the fixture states:
-    // * `EffectUser` and `PaperList`: `const { reload } = usePapers('q')`.
-    //   The checker types the destructured binding as the hook's returned
-    //   `reload` (`usePapers.reload`). DevMap records no edge from either
-    //   caller to it: not the call `reload()` in the effect, not `[reload]` in
-    //   its dependency list, not `onPress={reload}`.
+    // DevMap misses two labelled sites, each a row the fixture states. (Four
+    // more were pinned here until DevMap bound `const { reload } =
+    // usePapers('q')` to the hook's `usePapers.reload` and kept the
+    // module-level value use `{ spreadClear }` of an import.)
     // * `FlHolderB.go`: `engine;` has no annotation, and the checker types it
     //   from the constructor's `new FlOther()`. DevMap abstains (`ts.FL1.not`
     //   forbids the namesake `FlEngine.run`), so the true edge is missing.
@@ -3213,18 +3211,11 @@ fn the_ts_oracle_labels_name_the_fixture_build_and_score_it() {
     //   `spreadCore.info`; the fixture (`ts.SP8`) has DevMap abstain, because
     //   the call's result may define `info` at run time. The oracle's limit,
     //   not DevMap's.
-    // * `spreadbuild.ts`: `{ spreadClear }` at module level names the function
-    //   as a value; DevMap binds the later calls through it (`ts.SP5`) but
-    //   records no reference from the file.
     assert_eq!(
         missed,
         BTreeSet::from([
-            "bare apps/web/src/v/effects.tsx::EffectUser -> apps/web/src/hooks/usePapers.ts::usePapers.reload".to_string(),
             "typed_receiver apps/web/src/v/fieldleak.ts::FlHolderB.go -> apps/web/src/v/fieldleak.ts::FlOther.run".to_string(),
             "typed_receiver apps/web/src/v/spreaduser.ts::useUnknown -> apps/web/src/v/spreadcore.ts::spreadCore.info".to_string(),
-            "value apps/web/src/components/PaperList.tsx::PaperList -> apps/web/src/hooks/usePapers.ts::usePapers.reload".to_string(),
-            "value apps/web/src/v/effects.tsx::EffectUser -> apps/web/src/hooks/usePapers.ts::usePapers.reload".to_string(),
-            "value apps/web/src/v/spreadbuild.ts -> apps/web/src/v/spreadcore.ts::spreadClear".to_string(),
         ]),
         "{ts}"
     );

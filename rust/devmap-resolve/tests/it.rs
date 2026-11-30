@@ -235,6 +235,8 @@ mod test_phase3_hardening;
 #[cfg(feature = "parse")]
 mod ts_module_scoped_types;
 #[cfg(feature = "parse")]
+mod ts_value_uses_of_bindings;
+#[cfg(feature = "parse")]
 mod type_aliases_are_not_call_targets;
 #[cfg(feature = "parse")]
 mod type_position_classification;

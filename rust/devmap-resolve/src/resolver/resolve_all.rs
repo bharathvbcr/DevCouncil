@@ -1158,6 +1158,8 @@ impl Resolver {
                     // its own initializer.
                     if resolution.is_none() && family == LangFamily::JsTs {
                         if let Some(recv) = call.receiver_expr.as_deref() {
+                            let called = Self::called_receiver(recv);
+                            let recv = called.unwrap_or(recv);
                             let first = recv.split('.').next().unwrap_or(recv);
                             let first_binding = ext.local_binding_at(call.span.start_byte, first);
                             let exact_binding = if first == recv {
@@ -1170,8 +1172,8 @@ impl Resolver {
                                 || call.caller_symbol.as_deref().is_some_and(|scope| {
                                     self.scope_declares_local(&ext.file_path, scope, first)
                                 });
-                            let chained_call =
-                                Self::is_chained_factory_receiver(ext, &call.span, recv);
+                            let chained_call = called.is_some()
+                                || Self::is_chained_factory_receiver(ext, &call.span, recv);
                             let answer = if !shadowed {
                                 let use_at = call
                                     .caller_symbol

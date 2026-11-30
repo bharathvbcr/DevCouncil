@@ -97,6 +97,28 @@ pub(super) fn maybe_push_name_reference(
     if ref_kind == ReferenceKind::Type && name.chars().all(|character| character == '_') {
         return;
     }
+    // A local destructured from a call's result, `const { goBack } = useNav()`,
+    // named as a value (`{ goBack }`, `[goBack]`, `onClick={goBack}`) is the
+    // member `useNav().goBack`, not a local whose value is unknown: recorded
+    // with the call as its receiver, so the receiver rungs bind it or the
+    // ledger says they could not.
+    if ref_kind == ReferenceKind::Name
+        && matches!(lang, "javascript" | "typescript" | "tsx")
+        && matches!(node.kind(), "identifier" | "shorthand_property_identifier")
+        && member_access_receiver(node, source).is_none()
+    {
+        if let Some((member, receiver)) = js_destructured_call_member(node, source) {
+            references.push(ExtractedReference {
+                name: member,
+                kind: ref_kind,
+                span: node_span(node),
+                enclosing_symbol: enclosing_emitted_symbol_for(node, source, lang, file_symbol_name),
+                assigned_to: None,
+                receiver_expr: Some(receiver),
+            });
+            return;
+        }
+    }
     if ref_kind == ReferenceKind::Name && name_is_shadowed_by_local(node, source, &name) {
         return;
     }

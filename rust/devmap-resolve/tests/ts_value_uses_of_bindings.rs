@@ -1,0 +1,212 @@
+//! A function named without being called is a use, wherever the name came
+//! from.
+//!
+//! Two kinds of TypeScript binding hid their value uses from the graph, and
+//! the TypeScript checker oracle found both on scholarlm: 144 of the 159 sites
+//! that had neither an edge nor a ledger row.
+//!
+//! * An **import at module level.** `export const svc = { humanizeOption }`,
+//!   `register(handler)`: the import binding was filed as a file-scope local,
+//!   so it shadowed its own reads and the reference was dropped before the
+//!   resolver saw it. Inside a function the same read was kept.
+//! * A **destructured call result.** `const { goToHome } = useAppNavigation()`
+//!   names the hook's `goToHome`, which the resolver already binds when it is
+//!   written `useAppNavigation().goToHome()` or through `const nav =
+//!   useAppNavigation()`. Destructured, a call of it was ledgered as a local
+//!   binding and a value use (`{ goToHome }`, `[goToHome]`,
+//!   `onClick={goToHome}`) was dropped as a shadowed local.
+
+use devmap_extract::extract_file;
+use devmap_extract::model::Extraction;
+use devmap_resolve::Resolver;
+
+struct Built {
+    edges: Vec<(String, String, String)>,
+    ledger: Vec<(String, String, String)>,
+}
+
+fn build(files: &[(&str, &str)]) -> Built {
+    let extractions: Vec<Extraction> = files
+        .iter()
+        .map(|(path, body)| extract_file(path, body))
+        .collect();
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).expect("resolution");
+    Built {
+        edges: resolution
+            .edges
+            .iter()
+            .map(|e| {
+                (
+                    format!("{:?}", e.edge_kind),
+                    e.source_symbol.clone(),
+                    e.target_symbol.clone(),
+                )
+            })
+            .collect(),
+        ledger: resolution
+            .unresolved
+            .iter()
+            .map(|u| {
+                (
+                    u.source_symbol.clone(),
+                    u.callee_name.clone(),
+                    u.class.label().to_string(),
+                )
+            })
+            .collect(),
+    }
+}
+
+impl Built {
+    fn has(&self, kind: &str, from: &str, to: &str) -> bool {
+        self.edges
+            .iter()
+            .any(|(k, s, t)| k == kind && s == from && t == to)
+    }
+
+    fn any_edge(&self, from: &str, to: &str) -> bool {
+        self.edges.iter().any(|(_, s, t)| s == from && t == to)
+    }
+}
+
+const HANDLERS: &str = "\
+export function humanizeOption(s: string) { return s; }
+export function register(f: unknown) {}
+export function onSave() {}
+";
+
+#[test]
+fn an_imported_function_named_at_module_level_is_referenced_from_the_file() {
+    let service = "\
+import { humanizeOption, register, onSave } from './handlers';
+import * as handlers from './handlers';
+export const svc = { humanizeOption };
+export const named = { save: onSave };
+register(humanizeOption);
+handlers.register(onSave);
+";
+    let built = build(&[("src/handlers.ts", HANDLERS), ("src/service.ts", service)]);
+    for target in ["src/handlers.ts::humanizeOption", "src/handlers.ts::onSave"] {
+        assert!(
+            built.has("References", "src/service.ts", target),
+            "no reference from the file to {target}: {:?}",
+            built.edges
+        );
+    }
+}
+
+const NAV: &str = "\
+import { useCallback } from 'react';
+export function useNav() {
+  const goToHome = useCallback(() => 1, []);
+  const goBack = () => 2;
+  return { goToHome, goBack };
+}
+";
+
+#[test]
+fn a_destructured_hook_result_is_the_hooks_member_when_called_or_named() {
+    let page = "\
+import { useEffect } from 'react';
+import { useNav } from './nav';
+export function Page() {
+  const { goToHome, goBack: back } = useNav();
+  useEffect(() => { goToHome(); }, [goToHome]);
+  const actions = { goToHome };
+  return [actions, back];
+}
+export function Button() {
+  const { goBack } = useNav();
+  return <button onClick={goBack} />;
+}
+";
+    let built = build(&[("src/nav.ts", NAV), ("src/Page.tsx", page)]);
+    assert!(
+        built.has("Calls", "src/Page.tsx::Page", "src/nav.ts::useNav.goToHome"),
+        "{:?}",
+        built.edges
+    );
+    assert!(
+        built.has("References", "src/Page.tsx::Page", "src/nav.ts::useNav.goToHome"),
+        "{:?}",
+        built.edges
+    );
+    assert!(
+        built.has("References", "src/Page.tsx::Page", "src/nav.ts::useNav.goBack"),
+        "a renamed binding names the hook's member: {:?}",
+        built.edges
+    );
+    assert!(
+        built.has("References", "src/Page.tsx::Button", "src/nav.ts::useNav.goBack"),
+        "a JSX attribute value is a use: {:?}",
+        built.edges
+    );
+}
+
+#[test]
+fn a_parameter_or_a_reassignable_binding_is_not_the_hooks_member() {
+    let page = "\
+import { useNav } from './nav';
+export function Page() {
+  const { goToHome } = useNav();
+  const inner = (goToHome: () => void) => { goToHome(); };
+  return inner;
+}
+export function Later() {
+  let { goBack } = useNav();
+  goBack = () => 0;
+  goBack();
+}
+export function Defaulted() {
+  const { goBack = () => 0 } = useNav();
+  goBack();
+}
+";
+    let built = build(&[("src/nav.ts", NAV), ("src/Page.tsx", page)]);
+    assert!(
+        !built.any_edge("src/Page.tsx::Page.inner", "src/nav.ts::useNav.goToHome"),
+        "a parameter shadows the destructured binding: {:?}",
+        built.edges
+    );
+    assert!(
+        !built.any_edge("src/Page.tsx::Later", "src/nav.ts::useNav.goBack"),
+        "a `let` may be reassigned: {:?}",
+        built.edges
+    );
+    assert!(
+        !built.any_edge("src/Page.tsx::Defaulted", "src/nav.ts::useNav.goBack"),
+        "a default may be the value: {:?}",
+        built.edges
+    );
+}
+
+#[test]
+fn a_destructured_member_the_hook_does_not_have_is_recorded_not_dropped() {
+    let page = "\
+import { useNav } from './nav';
+export function Page() {
+  const { missingHandler } = useNav();
+  missingHandler();
+  return [missingHandler];
+}
+";
+    let built = build(&[("src/nav.ts", NAV), ("src/Page.tsx", page)]);
+    assert!(
+        !built
+            .edges
+            .iter()
+            .any(|(_, s, t)| s == "src/Page.tsx::Page" && t.ends_with("missingHandler")),
+        "{:?}",
+        built.edges
+    );
+    assert!(
+        built
+            .ledger
+            .iter()
+            .any(|(s, n, _)| s == "src/Page.tsx::Page" && n.ends_with("missingHandler")),
+        "an unbound destructured member must leave a ledger row: {:?}",
+        built.ledger
+    );
+}
