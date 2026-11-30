@@ -46,10 +46,13 @@ on:
 permissions:
   contents: read
 
-# One run per workflow and ref: a newer push supersedes the one in flight.
-# Tag refs are never cancelled, so a release cannot be cut off by a later push.
+# One run per workflow and branch: a newer push supersedes the one in flight,
+# and a push to a branch with an open pull request shares its group with the
+# pull_request run (head_ref is the PR's branch name, ref_name the push's; the
+# full ref differs between the two events). Tag refs are never cancelled, so a
+# release cannot be cut off by a later push.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.head_ref && format('refs/heads/{0}', github.head_ref) || github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
@@ -69,6 +72,8 @@ jobs:
       - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          # Another cache entry per branch is cost with no reader.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
           workspaces: rust
 
@@ -127,6 +132,8 @@ jobs:
       - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          # Another cache entry per branch is cost with no reader.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
           workspaces: rust
           # devmap is built below from its own workspace; cache both so the
@@ -332,6 +339,8 @@ jobs:
       - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          # Another cache entry per branch is cost with no reader.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
           workspaces: rust
       # testsupport builds dcstore, dcverify and dcgrep out of rust/ and the

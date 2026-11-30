@@ -19,6 +19,8 @@ import {
   testedPackages,
   triggerPaths,
   workflowsMissingConcurrency,
+  workflowsWithSplitConcurrency,
+  rustCacheStepsWithoutSaveIf,
   workflowsNamingAChannel,
   workspaceMembers,
   workflowFiles,
@@ -231,6 +233,39 @@ jobs:
     const real = readWorkflows(fileURLToPath(new URL("../.github/workflows", import.meta.url)));
     assert.deepEqual(workflowsNamingAChannel(real), []);
     assert.deepEqual(workflowsMissingConcurrency(real), []);
+  });
+
+  it("requires one concurrency group for a workflow's push and pull_request runs on a branch", () => {
+    const wf = (on, group) => `on:\n${on}\nconcurrency:\n  group: ${group}\n  cancel-in-progress: true\njobs:\n  t: {}\n`;
+    const both = "  push:\n    paths:\n      - rust/**\n  pull_request:";
+    const shared = "${{ github.workflow }}-${{ github.head_ref && format('refs/heads/{0}', github.head_ref) || github.ref }}";
+    const byRef = "${{ github.workflow }}-${{ github.ref }}";
+    // The bare branch name puts a branch and a same-named tag in one group, so a
+    // branch push could cancel a release run; the group keeps the refs/heads/ prefix.
+    const byName = "${{ github.workflow }}-${{ github.head_ref || github.ref_name }}";
+    assert.deepEqual(workflowsWithSplitConcurrency({ "a.yml": wf(both, byRef) }), ["a.yml"]);
+    assert.deepEqual(workflowsWithSplitConcurrency({ "a.yml": wf(both, byName) }), ["a.yml"]);
+    assert.deepEqual(workflowsWithSplitConcurrency({ "a.yml": wf(both, shared) }), []);
+    // A push filter of every branch, written as branches, is the same shape.
+    assert.deepEqual(workflowsWithSplitConcurrency({ "a.yml": wf('  push:\n    branches: ["**"]\n  pull_request:', byRef) }), ["a.yml"]);
+    // Runs that cannot share a ref need no shared group: main only, tags only, or no push.
+    assert.deepEqual(workflowsWithSplitConcurrency({ "a.yml": wf('  push:\n    branches: ["main"]\n  pull_request:', byRef) }), []);
+    assert.deepEqual(workflowsWithSplitConcurrency({ "a.yml": wf("  push:\n    tags:\n      - 'v*'\n  pull_request:", byRef) }), []);
+    assert.deepEqual(workflowsWithSplitConcurrency({ "a.yml": wf("  pull_request:", byRef) }), []);
+    assert.deepEqual(workflowsWithSplitConcurrency(readWorkflows(fileURLToPath(new URL("../.github/workflows", import.meta.url)))), []);
+  });
+
+  it("requires every rust-cache step to say whether it saves", () => {
+    const pin = "Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2";
+    const on = "on:\n  push:\njobs:\n";
+    const bare = `${on}  t:\n    steps:\n      - uses: ${pin}\n        with:\n          cache-on-failure: true\n`;
+    const saving = `${on}  t:\n    steps:\n      - uses: ${pin}\n        with:\n          save-if: \${{ github.ref == 'refs/heads/main' }}\n      - uses: ${pin}\n        with:\n          # save-if: commented out\n          cache-on-failure: true\n`;
+    assert.deepEqual(rustCacheStepsWithoutSaveIf({ "a.yml": bare }), ["a.yml:6"]);
+    assert.deepEqual(rustCacheStepsWithoutSaveIf({ "a.yml": `${on}  t:\n    steps:\n      - uses: ${pin}\n` }), ["a.yml:6"]);
+    assert.deepEqual(rustCacheStepsWithoutSaveIf({ "a.yml": saving }), ["a.yml:9"]);
+    // A workflow that never runs on a branch push is not examined.
+    assert.deepEqual(rustCacheStepsWithoutSaveIf({ "a.yml": bare.replace("push:", "schedule:") }), []);
+    assert.deepEqual(rustCacheStepsWithoutSaveIf(readWorkflows(fileURLToPath(new URL("../.github/workflows", import.meta.url)))), []);
   });
 
   describe("testsupport path filter", () => {

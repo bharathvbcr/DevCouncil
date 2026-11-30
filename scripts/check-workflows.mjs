@@ -208,6 +208,99 @@ export function workflowsMissingConcurrency(workflows) {
     .sort();
 }
 
+/**
+ * Whether a workflow's push trigger fires on branches that can also have a pull
+ * request: a push filter of `branches:` naming anything but main, or no
+ * `branches:` or `tags:` filter at all. `tags:` alone and `branches: [main]`
+ * never share a ref with a pull request's head branch.
+ *
+ * @param {string} head the workflow text before `jobs:`
+ */
+function pushRunsOnPullRequestBranches(head) {
+  const lines = head.split("\n");
+  const start = lines.findIndex((l) => /^ {2}push\s*:/.test(l));
+  if (start < 0) return false;
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i++) {
+    if (/^\s{0,2}[^\s#]/.test(lines[i])) {
+      end = i;
+      break;
+    }
+  }
+  const block = lines.slice(start + 1, end).filter((l) => !/^\s*#/.test(l));
+  const branchesAt = block.findIndex((l) => /^ {4}branches\s*:/.test(l));
+  if (branchesAt < 0) return !block.some((l) => /^ {4}tags\s*:/.test(l));
+  const values = [];
+  const inline = /^ {4}branches\s*:\s*\[(.*)\]/.exec(block[branchesAt]);
+  if (inline) values.push(...inline[1].split(",").map((v) => v.trim().replace(/^["']|["']$/g, "")));
+  for (const l of block.slice(branchesAt + 1)) {
+    const item = /^\s+-\s*["']?([^"'#\s]+)["']?\s*(#.*)?$/.exec(l);
+    if (!item) break;
+    values.push(item[1]);
+  }
+  return values.some((v) => v !== "main");
+}
+
+/**
+ * Workflows that run on both a push to a branch and a pull_request for it but
+ * whose concurrency group differs between the two. `github.ref` is
+ * `refs/heads/<branch>` for the push and `refs/pull/<n>/merge` for the pull
+ * request, so a push to a branch with an open PR runs twice and neither run
+ * cancels the other. The group must key on
+ * `github.head_ref && format('refs/heads/{0}', github.head_ref) || github.ref`:
+ * `refs/heads/<branch>` for both events, and still `refs/tags/<tag>` for a tag,
+ * so a branch and a same-named tag never share a group (`github.ref_name` alone
+ * would put them together and let a branch push cancel a release run).
+ *
+ * @param {Record<string, string>} workflows
+ * @returns {string[]}
+ */
+export function workflowsWithSplitConcurrency(workflows) {
+  const bad = [];
+  for (const [name, yaml] of Object.entries(workflows)) {
+    const jobsAt = yaml.search(/^jobs\s*:/m);
+    const head = jobsAt === -1 ? yaml : yaml.slice(0, jobsAt);
+    if (!/^ {2}pull_request\s*:/m.test(head) || !pushRunsOnPullRequestBranches(head)) continue;
+    const group = /^concurrency\s*:\s*\n(?:\s+#.*\n|\s+[a-z-]+\s*:.*\n)*?\s+group\s*:\s*(.*)$/m.exec(head)?.[1] ?? "";
+    if (!/github\.head_ref\s*&&\s*format\(\s*'refs\/heads\/\{0\}'\s*,\s*github\.head_ref\s*\)\s*\|\|\s*github\.ref\s*\}\}/.test(group)) bad.push(name);
+  }
+  return bad.sort();
+}
+
+/**
+ * Swatinem/rust-cache steps with no `save-if:`, as `file:line`, in workflows
+ * that run on branch pushes. Without it every branch saves its own cache entry,
+ * which nothing reads. Scheduled, dispatched and pull_request-only workflows
+ * (fuzz, ignored-tests, mutants) are not examined.
+ *
+ * @param {Record<string, string>} workflows
+ * @returns {string[]}
+ */
+export function rustCacheStepsWithoutSaveIf(workflows) {
+  const bad = [];
+  for (const [name, yaml] of Object.entries(workflows)) {
+    const jobsAt = yaml.search(/^jobs\s*:/m);
+    if (!pushRunsOnPullRequestBranches(jobsAt === -1 ? yaml : yaml.slice(0, jobsAt))) continue;
+    const lines = yaml.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      const step = /^(\s*)(?:-\s*)?uses\s*:\s*Swatinem\/rust-cache@/.exec(lines[i]);
+      if (!step) continue;
+      // The step ends at the next list item at or left of this one's own indent.
+      const indent = lines[i].search(/\S/);
+      let end = lines.length;
+      for (let j = i + 1; j < lines.length; j++) {
+        if (/^\s*-\s/.test(lines[j]) && lines[j].search(/\S/) <= indent) {
+          end = j;
+          break;
+        }
+      }
+      const saves = lines.slice(i, end).some((l) => /^\s*save-if\s*:/.test(l));
+      if (!saves) bad.push(`${name}:${i + 1}`);
+    }
+  }
+  return bad;
+}
+
 /** @param {string} dir @returns {Record<string, string>} */
 export function readWorkflows(dir) {
   return Object.fromEntries(workflowFiles(dir).map((n) => [n, readFileSync(path.join(dir, n), "utf8")]));
@@ -1015,6 +1108,15 @@ export function structuralFailures(repoRoot) {
   const noConcurrency = workflowsMissingConcurrency(workflows);
   if (noConcurrency.length > 0) {
     failures.push(`workflows without a top-level concurrency group: ${noConcurrency.join(", ")}`);
+  }
+  const split = workflowsWithSplitConcurrency(workflows);
+  if (split.length > 0) {
+    failures.push(
+      `workflows run on a branch push and a pull_request with different concurrency groups, so a push to a branch with an open PR runs twice; key the group on github.head_ref && format('refs/heads/{0}', github.head_ref) || github.ref: ${split.join(", ")}`,
+    );
+  }
+  for (const at of rustCacheStepsWithoutSaveIf(workflows)) {
+    failures.push(`${at}: Swatinem/rust-cache step has no save-if (use github.ref == 'refs/heads/main')`);
   }
   // Every workflow but release.yml and npm-publish.yml is Rust CI; the scope
   // check reads all of them, because any workflow may be the one that tests a crate.
