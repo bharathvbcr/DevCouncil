@@ -845,11 +845,22 @@ fn score_labels(
     }
     // Every dead row by id: its tier, and the language of its file.
     let mut dead_tier: BTreeMap<String, (&'static str, String)> = BTreeMap::new();
+    // Per language, the dead rows below the confident tier by the reason they
+    // carry: what `dead_empty_tier` reports when no row reached 0.9.
+    let mut below_by_reason: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     for r in built.analysis.dead_symbols.iter().filter(|r| !r.is_exempt) {
+        let tier = tier_label(r);
         dead_tier.insert(
             format!("{}::{}", r.file_path, r.symbol_name),
-            (tier_label(r), language_of(&r.file_path)),
+            (tier, language_of(&r.file_path)),
         );
+        if tier != "0.9" {
+            *below_by_reason
+                .entry(language_of(&r.file_path))
+                .or_default()
+                .entry(r.exemption_reason.clone().unwrap_or_else(|| "none".to_string()))
+                .or_default() += 1;
+        }
     }
     // What an oracle may judge: the strongest edge per (judgement, source,
     // target). `calls`: a Calls/References edge from a caller in `lang` to a
@@ -1117,6 +1128,23 @@ fn score_labels(
             "sample_cap": UNMEASURED_SAMPLE_CAP,
         });
 
+        // Why the confident tier is empty, when it is: every dead row of the
+        // language sits below it, counted by the reason that kept it there.
+        let confident_rows = dead_tier
+            .values()
+            .filter(|(tier, of)| *tier == "0.9" && of == lang)
+            .count();
+        let dead_empty_tier = (confident_rows == 0).then(|| {
+            let below = below_by_reason.get(lang).cloned().unwrap_or_default();
+            json!({
+                "why": format!(
+                    "no {lang} dead row reached the 0.9 tier: {} row(s) sit below it, by the reason that capped them",
+                    below.values().sum::<usize>()
+                ),
+                "below_by_reason": below,
+            })
+        });
+
         let recall_total: usize = by_construct.values().map(|c| c.total).sum();
         let recall_present: usize = by_construct.values().map(|c| c.correct).sum();
         let by_construct_json: Map<String, Value> = by_construct
@@ -1145,6 +1173,7 @@ fn score_labels(
                     .collect::<Map<String, Value>>(),
                 "labelled_rows": labelled_rows,
                 "dead_unmeasured": dead_unmeasured,
+                "dead_empty_tier": dead_empty_tier,
                 "unsure": unsure,
             }),
         );
@@ -1183,9 +1212,11 @@ enum DeadFp {
     /// Every confident row was labelled and there is at least one.
     Measured(f64),
     /// The corpus was labelled and scored, and no row reached the confident
-    /// tier: there is nothing to be wrong about, which is not evidence of
-    /// accuracy. It does not pass. Whether an empty tier may pass is an open
-    /// owner decision; the default is strict.
+    /// tier. It passes as zero false positives (owner ruling 2026-11-29: the
+    /// gate asks whether a published 0.9 row is wrong, and none was
+    /// published). It stays its own state, so the record and the gate output
+    /// say the tier was empty rather than measured clean, and the row carries
+    /// `dead_empty_tier`, which says why.
     EmptyTier,
     /// No labels, an unlabelled or malformed row, or a row that cannot be read.
     Unmeasured,
@@ -1427,6 +1458,8 @@ fn regression_gates(
         RECALL_TOLERANCE,
         true,
     );
+    // An empty tier passes as zero false positives (owner ruling 2026-11-29);
+    // an unmeasured one still fails below.
     let empty_tier = dead_fp_state(current) == DeadFp::EmptyTier;
     if !empty_tier {
         check(
@@ -1453,11 +1486,6 @@ fn regression_gates(
                 check(&name, now, before, floor, true, RECALL_TOLERANCE, false);
             }
         }
-    }
-    if empty_tier {
-        out.push(format!(
-            "{lang}: 0.9-tier dead false-positive rate: empty tier (0 rows), so it cannot pass; whether an empty tier may pass is an open owner decision, default strict"
-        ));
     }
     out
 }
@@ -2461,6 +2489,45 @@ fn a_private_label_without_a_hash_or_a_category_is_reported_malformed_naming_the
         assert_eq!(um["unlabelled"], 0, "counted once, as malformed: {go}");
         assert_eq!(dead_fp_rate(go), None, "{go}");
     }
+}
+
+/// A row whose confident dead tier is empty says why (owner ruling
+/// 2026-11-29: an empty tier passes, so the record has to show it was empty
+/// rather than measured clean); a row with confident rows carries no note.
+#[test]
+fn an_empty_confident_tier_is_recorded_with_why_and_a_measured_one_is_not() {
+    let (dir, _) = go_fixture_checkout("empty-tier");
+    let built = common::build(&dir);
+    let mut labels = dead_labels(json!({}));
+    labels.oracle.extend(
+        parse_labels(
+            &json!({ "oracle": [{ "language": "python", "covered_callers": [], "uses": [] }] })
+                .to_string(),
+        )
+        .unwrap()
+        .oracle,
+    );
+    let scored = score_labels(
+        "Fixture",
+        &built,
+        &labels,
+        &["go".to_string(), "python".to_string()],
+    )
+    .unwrap();
+    let go = &scored["go"];
+    assert!(go["dead_fp_by_tier"]["0.9"]["rows"].as_u64().unwrap() > 0, "{go}");
+    assert!(go["dead_empty_tier"].is_null(), "{go}");
+    let python = &scored["python"];
+    assert_eq!(python["dead_fp_by_tier"]["0.9"]["rows"], 0, "{python}");
+    let why = python["dead_empty_tier"]["why"].as_str().unwrap_or_default();
+    assert!(why.contains("no python dead row reached the 0.9 tier"), "{python}");
+    assert!(python["dead_empty_tier"]["below_by_reason"].is_object(), "{python}");
+    assert!(
+        !regression_gates("python", None, python, &BTreeMap::new())
+            .iter()
+            .any(|f| f.contains("dead")),
+        "{python}"
+    );
 }
 
 #[test]
@@ -3584,7 +3651,7 @@ fn honest_miss_rate_ignores_wrongly_bound_sites_and_is_unmeasured_without_a_deno
 }
 
 #[test]
-fn the_dead_gate_tells_an_empty_tier_from_an_unmeasured_one_and_neither_passes() {
+fn the_dead_gate_tells_an_empty_tier_from_an_unmeasured_one_and_only_the_empty_tier_passes() {
     let tier = |rows: u64, fp: u64| json!({ "dead_fp_by_tier": { "0.9": { "false_positive": fp, "rows": rows } } });
     assert_eq!(dead_fp_state(&tier(10, 1)), DeadFp::Measured(0.1));
     assert_eq!(dead_fp_state(&tier(0, 0)), DeadFp::EmptyTier);
@@ -3602,10 +3669,10 @@ fn the_dead_gate_tells_an_empty_tier_from_an_unmeasured_one_and_neither_passes()
             .filter(|f| f.contains("dead false-positive rate"))
             .collect()
     };
+    // Owner ruling 2026-11-29: an empty tier is zero false positives. It is
+    // still told apart from a measured one by `dead_fp_state`.
     let empty = dead_findings(&tier(0, 0));
-    assert_eq!(empty.len(), 1, "{empty:?}");
-    assert!(empty[0].contains("empty tier (0 rows)"), "{empty:?}");
-    assert!(!empty[0].contains("unmeasured"), "{empty:?}");
+    assert!(empty.is_empty(), "{empty:?}");
     let unmeasured = dead_findings(&Value::Null);
     assert_eq!(unmeasured.len(), 1, "{unmeasured:?}");
     assert!(unmeasured[0].contains("is unmeasured"), "{unmeasured:?}");
@@ -3917,13 +3984,17 @@ fn attack_a_malformed_dead_unmeasured_block_is_not_read_as_zero() {
 }
 
 #[test]
-fn attack_an_empty_tier_after_a_measured_one_still_fails_and_says_why() {
+fn attack_an_empty_tier_after_a_measured_one_passes_but_an_unmeasured_one_does_not() {
     let tier =
         |rows: u64| json!({ "dead_fp_by_tier": { "0.9": { "false_positive": 0, "rows": rows } } });
+    // Owner ruling 2026-11-29: no published 0.9 row is no false positive.
     let found = regression_gates("go", Some(&tier(10)), &tier(0), &BTreeMap::new());
-    let dead: Vec<_> = found.iter().filter(|f| f.contains("dead")).collect();
-    assert_eq!(dead.len(), 1, "{found:?}");
-    assert!(dead[0].contains("empty tier"), "{dead:?}");
+    assert!(!found.iter().any(|f| f.contains("dead")), "{found:?}");
+    // An unlabelled row is still unmeasured, empty tier or not.
+    let mut unlabelled = tier(0);
+    unlabelled["dead_unmeasured"] = json!({ "unlabelled": 1, "malformed": 0 });
+    let found = regression_gates("go", Some(&tier(10)), &unlabelled, &BTreeMap::new());
+    assert!(found.iter().any(|f| f.contains("dead") && f.contains("unmeasured")), "{found:?}");
 }
 
 #[test]

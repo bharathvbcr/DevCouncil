@@ -2397,7 +2397,6 @@
     "SalEdge: typescript: honest-miss rate is unmeasured (no labels), so it cannot pass",
     "SalEdge: typescript: recall card target 0.850 is unmeasured (no labels), so it cannot pass",
     "SalEdge: typescript: recall is unmeasured (no labels), so it cannot pass",
-    "scholarlm: go: 0.9-tier dead false-positive rate: empty tier (0 rows), so it cannot pass; whether an empty tier may pass is an open owner decision, default strict",
     "scholarlm: typescript: committed labelled row is unverifiable: the labels hold nothing for this language"
   ],
   "schema": 1,

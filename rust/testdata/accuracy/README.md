@@ -231,9 +231,15 @@ Labels file shape:
   all labelled), *empty tier* (the language was labelled and scored but no row
   reached the 0.9 tier: `rows` is 0) and unmeasured (no labels, or an
   unlabelled or malformed row). The gate output names empty tier as
-  `empty tier (0 rows)`, distinct from `is unmeasured`. **An empty tier does not
-  pass**; it blocks a green verdict exactly like unmeasured. Whether an empty
-  tier may ever pass is an open OWNER decision; the default is strict.
+  `empty tier (0 rows)`, distinct from `is unmeasured`. **An empty tier passes
+  as zero false positives** (owner ruling 2026-11-29: the gate asks whether a
+  published 0.9 row is wrong, and none was published); unmeasured still fails.
+  The row says why the tier is empty: `dead_empty_tier` holds a sentence and the
+  dead rows below 0.9 counted by the reason that capped them. The CLI reader
+  (`devmap-cli/tests/dead_tier_eligibility.rs`) asks a different question,
+  whether a language has earned the confident tier at all: it already counts
+  an empty corpus as clean, and still needs at least one labelled confident row
+  across the record before a language may be listed.
 * **A committed row never silently loses its labels.** When `record.json` holds
   a runner row for a corpus and language and this run finds no labels file, or
   none for that language, the runner keeps the committed row, stamps it
