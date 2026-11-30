@@ -340,7 +340,10 @@ version = "0.2.5"
 dependencies = [
  "anyhow",
  "dc-regress",
+ "devmap-analyze",
+ "devmap-extract",
  "devmap-query",
+ "devmap-resolve",
  "devmap-store",
 ]
 
