@@ -960,8 +960,23 @@ impl Resolver {
                             ))
                 })
                 .collect();
-            if family_hits.len() == 1 {
-                let (target_f, _, _, target_identity) = family_hits[0];
+            let single_target = if family_hits.len() == 1 {
+                Some(family_hits[0])
+            } else if prefer_types
+                && !family_hits.is_empty()
+                && family_hits
+                    .iter()
+                    .all(|hit| hit.0 == family_hits[0].0 && hit.3 == family_hits[0].3)
+            {
+                // Conditional-compilation copies (`#if` / `#[cfg]`) of one type
+                // in the same file (e.g. `xxhash.h`'s `#if`/`#elif`/`#else`
+                // `typedef ... XXH32_hash_t`) share one canonical `(path, identity)`
+                // from `cfg_canonical` and remain one unique target.
+                Some(family_hits[0])
+            } else {
+                None
+            };
+            if let Some((target_f, _, _, target_identity)) = single_target {
                 // A Swift type nested in another type is named bare only from
                 // inside that type (see `swift_nested_type_is_out_of_scope`).
                 if family == LangFamily::Swift

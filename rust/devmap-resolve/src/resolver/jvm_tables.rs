@@ -671,11 +671,25 @@ impl Resolver {
                 self.jvm_unsure_packages
                     .insert(package.as_str().to_string());
             }
+            let is_java_enum_constant_body = ext.language == "java"
+                && stack.len() >= 2
+                && stack.last().is_some_and(|parent| {
+                    !parent.local && parent.symbol.kind == SymbolKind::Field && parent.row.is_some()
+                })
+                && stack[stack.len() - 2].symbol.kind == SymbolKind::Enum;
             let (container, owner_row, local, inherited) = match stack.last() {
                 _ if too_deep => (empty.clone(), None, true, None),
                 None => (empty.clone(), None, false, None),
                 Some(parent) if parent.local => (empty.clone(), None, true, None),
-                Some(parent) if is_type_kind(parent.symbol.kind) => {
+                Some(parent) if is_type_kind(parent.symbol.kind) || is_java_enum_constant_body => {
+                    if is_java_enum_constant_body {
+                        if let Some(body_row) = parent.row {
+                            let file_types = self.jvm_file_types.entry(file.clone()).or_default();
+                            if !file_types.contains(&body_row) {
+                                file_types.push(body_row);
+                            }
+                        }
+                    }
                     let inherited = match parent.placement {
                         Placement::Uncertain(doubt) => Some(doubt),
                         Placement::Certain => None,

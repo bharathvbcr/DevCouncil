@@ -1132,6 +1132,70 @@ pub fn is_java_lang_type(name: &str) -> bool {
     JAVA_LANG_TYPES.binary_search(&name).is_ok()
 }
 
+/// Canonical FQNs of standard JDK marker/functional/core interfaces (plus
+/// `java.lang.Object`) that declare **zero** nested member types.
+///
+/// Implementing or extending one of these external JDK types can never inject
+/// an inherited member type into a Java subclass, so it must not trigger the
+/// `"external supertype may declare member type"` abstention (JLS 6.5.5.2).
+/// Types that DO declare nested member types (such as `java.lang.Thread`,
+/// which declares `Thread.State`, or `java.util.Map`, which declares
+/// `Map.Entry`) are deliberately omitted so shadowing abstention stays sound.
+///
+/// Sorted for `binary_search`.
+pub const JAVA_MEMBERLESS_JDK_FQNS: &[&str] = &[
+    "java.io.Closeable",
+    "java.io.Externalizable",
+    "java.io.Flushable",
+    "java.io.Serializable",
+    "java.lang.Appendable",
+    "java.lang.AutoCloseable",
+    "java.lang.CharSequence",
+    "java.lang.Cloneable",
+    "java.lang.Comparable",
+    "java.lang.Iterable",
+    "java.lang.Object",
+    "java.lang.Readable",
+    "java.lang.Runnable",
+    "java.util.Comparator",
+    "java.util.Enumeration",
+    "java.util.EventListener",
+    "java.util.Formattable",
+    "java.util.Iterator",
+    "java.util.RandomAccess",
+    "java.util.concurrent.Callable",
+    "java.util.function.BiConsumer",
+    "java.util.function.BiFunction",
+    "java.util.function.BiPredicate",
+    "java.util.function.BinaryOperator",
+    "java.util.function.BooleanSupplier",
+    "java.util.function.Consumer",
+    "java.util.function.DoubleConsumer",
+    "java.util.function.DoubleFunction",
+    "java.util.function.DoublePredicate",
+    "java.util.function.DoubleSupplier",
+    "java.util.function.Function",
+    "java.util.function.IntConsumer",
+    "java.util.function.IntFunction",
+    "java.util.function.IntPredicate",
+    "java.util.function.IntSupplier",
+    "java.util.function.LongConsumer",
+    "java.util.function.LongFunction",
+    "java.util.function.LongPredicate",
+    "java.util.function.LongSupplier",
+    "java.util.function.Predicate",
+    "java.util.function.Supplier",
+    "java.util.function.ToDoubleFunction",
+    "java.util.function.ToIntFunction",
+    "java.util.function.ToLongFunction",
+    "java.util.function.UnaryOperator",
+];
+
+/// Whether `fqn` is a known JDK type that declares zero nested member types.
+pub fn is_java_memberless_jdk_fqn(fqn: &str) -> bool {
+    JAVA_MEMBERLESS_JDK_FQNS.binary_search(&fqn).is_ok()
+}
+
 /// Swift standard-library **free functions**, from the Swift Standard Library
 /// reference. Swift is a primary language for this repository, so a bare call
 /// to one of these is expected-unresolvable rather than a defect.
@@ -1852,6 +1916,7 @@ mod tests {
             ("php", PHP_BUILTINS),
             ("rust prelude types", RUST_PRELUDE_TYPES),
             ("java.lang types", JAVA_LANG_TYPES),
+            ("java memberless JDK types", JAVA_MEMBERLESS_JDK_FQNS),
             ("shell", SHELL_BUILTINS),
         ] {
             let mut sorted = table.to_vec();

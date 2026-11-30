@@ -1451,6 +1451,7 @@ pub(super) fn extract_treesitter_before_deadline(
                 // rather than treated as `#if` copies, and before literals are
                 // indexed so literal attribution sees final symbol IDs.
                 if is_c_family_grammar(effective_lang) {
+                    dedup_c_family_typedef_twins(&mut extraction, source);
                     settle_c_family_type_collisions(&mut extraction, source);
                 }
                 // After every symbol, call, and local exists, and before

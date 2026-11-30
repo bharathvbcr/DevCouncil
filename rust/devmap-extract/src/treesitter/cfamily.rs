@@ -1065,16 +1065,24 @@ pub(crate) fn c_enclosing_type(node: Node, source: &str) -> Option<String> {
 }
 
 /// Declarator names of a C/C++/ObjC `type_definition` (`typedef ...;`),
-/// skipping a declarator whose name duplicates an inner body-bearing
-/// `struct`/`union`/`enum`/`class` tag (`typedef struct X { ... } X;`).
+/// skipping a plain (non-pointer/non-array/non-function) declarator whose name
+/// matches the `struct`/`union`/`enum`/`class` tag it wraps — both inline
+/// (`typedef struct X { ... } X;`) and forward/separate
+/// (`typedef struct X X;`, `struct X { ... }; typedef struct X X;`).
+///
+/// In C, `typedef struct X X;` only lifts tag `struct X` into the ordinary
+/// identifier namespace; the actual definition is `struct X { ... };` (either
+/// in the same header or an internal header like `lib/mime.h`). Emitting a
+/// second `Struct` node for the self-typedef creates duplicate symbols that
+/// break `UniqueGlobal` resolution on `Type` references.
 pub(super) fn c_typedef_declarator_names(node: Node, source: &str) -> Vec<String> {
-    let body_tag = node
+    let tag_name = node
         .child_by_field_name("type")
         .filter(|ty| {
             matches!(
                 ty.kind(),
                 "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier"
-            ) && ty.child_by_field_name("body").is_some()
+            )
         })
         .and_then(|ty| get_child_text(ty, "name", source))
         .filter(|name| !name.is_empty());
@@ -1089,7 +1097,8 @@ pub(super) fn c_typedef_declarator_names(node: Node, source: &str) -> Vec<String
         if name.is_empty() {
             continue;
         }
-        if body_tag.as_deref() == Some(name.as_str()) {
+        let is_plain_declarator = matches!(declarator.kind(), "type_identifier" | "identifier");
+        if is_plain_declarator && tag_name.as_deref() == Some(name.as_str()) {
             continue;
         }
         if !names.contains(&name) {
@@ -1339,6 +1348,55 @@ pub(super) fn collect_c_tu_private_statics(
         push_children_reversed(node, &mut stack);
     }
     found
+}
+
+/// Deduplicate same-file C-family type symbols sharing an exact `qualified_name`
+/// where a `typedef` (`type_definition`) coexists with a `struct`/`union`/
+/// `enum`/`class` definition (keeping the definition and dropping the duplicate
+/// `typedef` twin while preserving `is_exported`).
+pub(super) fn dedup_c_family_typedef_twins(extraction: &mut Extraction, source: &str) {
+    let is_type_sym = |kind: SymbolKind| {
+        matches!(
+            kind,
+            SymbolKind::Struct | SymbolKind::Class | SymbolKind::Enum | SymbolKind::Interface
+        )
+    };
+    let is_typedef_sym = |sym: &ExtractedSymbol| {
+        source
+            .get(sym.span.start_byte..sym.span.end_byte.min(sym.span.start_byte + 32))
+            .unwrap_or("")
+            .trim_start()
+            .starts_with("typedef")
+    };
+    let mut non_typedef_type_ids: HashSet<String> = HashSet::new();
+    for sym in &extraction.symbols {
+        if is_type_sym(sym.kind) && !is_typedef_sym(sym) {
+            non_typedef_type_ids.insert(sym.qualified_name.clone());
+        }
+    }
+    if non_typedef_type_ids.is_empty() {
+        return;
+    }
+    let mut promoted_exported: HashSet<String> = HashSet::new();
+    extraction.symbols.retain(|sym| {
+        if is_type_sym(sym.kind)
+            && is_typedef_sym(sym)
+            && non_typedef_type_ids.contains(&sym.qualified_name)
+        {
+            if sym.is_exported {
+                promoted_exported.insert(sym.qualified_name.clone());
+            }
+            return false;
+        }
+        true
+    });
+    if !promoted_exported.is_empty() {
+        for sym in &mut extraction.symbols {
+            if is_type_sym(sym.kind) && promoted_exported.contains(&sym.qualified_name) {
+                sym.is_exported = true;
+            }
+        }
+    }
 }
 
 /// Disambiguate C-family type-vs-callable qualified-name collisions in place

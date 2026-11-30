@@ -350,7 +350,7 @@ impl Resolver {
                 "java: {what} {name:?} names {path}, a type outside the index"
             )),
             NameVerdict::MaybeExternal => {
-                if self.java_chain_has_unresolved_supertype(site) {
+                if self.java_chain_has_unresolved_supertype_for_types(site) {
                     abstain(format!(
                         "java: external supertype may declare member type {name:?}"
                     ))

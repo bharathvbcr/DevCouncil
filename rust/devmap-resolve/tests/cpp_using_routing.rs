@@ -1008,3 +1008,74 @@ fn global_candidates_collapses_cstyle_header_plus_unique_impl_and_keeps_ambiguit
         "NIT-2: C++ caller binds collapsed .h+.cpp Method to src/widget.cpp::Widget.paint"
     );
 }
+
+/// C Regression #1 (#60/#61):
+/// - (a) `struct CURLMsg { int x; }; typedef struct CURLMsg CURLMsg;` yields 1
+///   `Struct` node and resolves cross-file `Type` refs at `UniqueGlobal`.
+/// - (b) forward `typedef struct Foo Foo; struct Foo { int x; };` yields 1
+///   `Struct` node and resolves cross-file `Type` refs at `UniqueGlobal`.
+/// - (c) cross-file `typedef struct curl_mime curl_mime;` in `curl.h` +
+///   `struct curl_mime { int x; };` in `mime.h` resolves cross-file `Type` refs
+///   to `mime.h::curl_mime` at `UniqueGlobal`.
+/// - (d) `#if A / typedef uint32_t H; / #else / typedef unsigned int H; / #endif`
+///   resolves cross-file `Type` refs to `H` at `UniqueGlobal`.
+#[test]
+fn c_struct_self_typedef_and_ifdef_typedefs_resolve_type_refs_at_unique_global() {
+    let multi_h = concat!(
+        "struct CURLMsg { int x; };\n",
+        "typedef struct CURLMsg CURLMsg;\n",
+    );
+    let fwd_h = concat!("typedef struct Foo Foo;\n", "struct Foo { int x; };\n",);
+    let curl_h = "typedef struct curl_mime curl_mime;\n";
+    let mime_h = "struct curl_mime { int x; };\n";
+    let xxhash_h = concat!(
+        "#if defined(A)\n",
+        "  typedef unsigned int XXH32_hash_t;\n",
+        "#else\n",
+        "  typedef unsigned long XXH32_hash_t;\n",
+        "#endif\n",
+    );
+    let user_c = concat!(
+        "int use_types(CURLMsg *m, Foo *f, curl_mime *cm, XXH32_hash_t h) {\n",
+        "  return m && f && cm && h ? 1 : 0;\n",
+        "}\n",
+    );
+    let result = resolve(&[
+        ("include/curl/multi.h", multi_h),
+        ("compress/fwd.h", fwd_h),
+        ("include/curl/curl.h", curl_h),
+        ("lib/mime.h", mime_h),
+        ("common/xxhash.h", xxhash_h),
+        ("src/user.c", user_c),
+    ]);
+
+    let refs: Vec<(String, String, String)> = result
+        .edges
+        .iter()
+        .filter(|e| e.edge_kind == EdgeKind::References && e.source_file == "src/user.c")
+        .map(|e| {
+            (
+                e.target_file.clone(),
+                e.target_symbol.clone(),
+                e.resolution
+                    .as_ref()
+                    .map(|r| r.kind().label().to_string())
+                    .unwrap_or_default(),
+            )
+        })
+        .collect();
+
+    for (expected_file, expected_sym) in [
+        ("include/curl/multi.h", "include/curl/multi.h::CURLMsg"),
+        ("compress/fwd.h", "compress/fwd.h::Foo"),
+        ("lib/mime.h", "lib/mime.h::curl_mime"),
+        ("common/xxhash.h", "common/xxhash.h::XXH32_hash_t"),
+    ] {
+        assert!(
+            refs.iter().any(|(f, s, r)| {
+                f == expected_file && s == expected_sym && r == "UniqueGlobal"
+            }),
+            "expected UniqueGlobal Reference to {expected_sym}, got refs={refs:?}"
+        );
+    }
+}

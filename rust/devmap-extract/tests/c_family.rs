@@ -1639,3 +1639,79 @@ fn cpp_using_and_namespace_scopes_extract_all_forms_and_round_trip() {
     assert!(!c_ext.cpp_using_extracted);
     assert!(c_ext.cpp_usings.is_empty());
 }
+
+/// C Regression #1 (#60/#61): same-file `struct X { ... }; typedef struct X X;`
+/// and forward `typedef struct X X; struct X { ... };` (plus cross-file opaque
+/// `typedef struct curl_mime curl_mime;` beside `struct curl_mime { ... };`)
+/// must emit exactly 1 `Struct` node per type rather than duplicate twins that
+/// break `UniqueGlobal` resolution.
+#[test]
+fn c_struct_and_self_typedef_emit_single_struct_node() {
+    // (a) `struct CURLMsg { ... }; typedef struct CURLMsg CURLMsg;` -> 1 Struct node.
+    let multi_h = extract_file(
+        "include/curl/multi.h",
+        concat!(
+            "struct CURLMsg { int x; };\n",
+            "typedef struct CURLMsg CURLMsg;\n",
+        ),
+    );
+    let curl_msg: Vec<_> = multi_h
+        .symbols
+        .iter()
+        .filter(|s| s.name == "CURLMsg")
+        .collect();
+    assert_eq!(
+        curl_msg.len(),
+        1,
+        "struct + self-typedef must emit 1 Struct node: {curl_msg:?}"
+    );
+    assert_eq!(curl_msg[0].kind, SymbolKind::Struct);
+
+    // (b) Forward `typedef struct Foo Foo; struct Foo { ... };` -> 1 Struct node.
+    let fwd_h = extract_file(
+        "zstd_compress_internal.h",
+        concat!("typedef struct Foo Foo;\n", "struct Foo { int x; };\n",),
+    );
+    let foo: Vec<_> = fwd_h.symbols.iter().filter(|s| s.name == "Foo").collect();
+    assert_eq!(
+        foo.len(),
+        1,
+        "forward self-typedef + struct def must emit 1 Struct node: {foo:?}"
+    );
+    assert_eq!(foo[0].kind, SymbolKind::Struct);
+
+    // (c) Cross-file opaque self-typedef (`typedef struct curl_mime curl_mime;`)
+    //     does not shadow the real definition, while distinct aliases
+    //     (`typedef struct Curl_URL CURLU;`) and anonymous structs still emit.
+    let curl_h = extract_file(
+        "include/curl/curl.h",
+        concat!(
+            "typedef struct curl_mime curl_mime;\n",
+            "typedef struct Curl_URL CURLU;\n",
+            "typedef struct { int a; } AnonStruct;\n",
+        ),
+    );
+    assert_eq!(
+        curl_h
+            .symbols
+            .iter()
+            .filter(|s| s.name == "curl_mime")
+            .count(),
+        0,
+        "forward opaque self-typedef must not emit duplicate Struct node"
+    );
+    assert_eq!(
+        curl_h.symbols.iter().filter(|s| s.name == "CURLU").count(),
+        1,
+        "distinct typedef alias CURLU must still emit"
+    );
+    assert_eq!(
+        curl_h
+            .symbols
+            .iter()
+            .filter(|s| s.name == "AnonStruct")
+            .count(),
+        1,
+        "anonymous typedef struct must still emit"
+    );
+}

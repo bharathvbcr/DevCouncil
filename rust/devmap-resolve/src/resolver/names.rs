@@ -375,17 +375,31 @@ impl Resolver {
         // 3. enclosing types, innermost to outermost.
         if let Some(row) = scope {
             for (depth, owner) in self.type_chain(row).into_iter().enumerate() {
-                let Some(verdict) = self.member_rank(file, owner, name, namespace) else {
-                    continue;
-                };
-                if depth > 0
-                    && language != "java"
-                    && !self.is_type_verdict(&verdict)
-                    && verdict != NameVerdict::MaybeExternal
-                {
-                    return NameVerdict::MaybeExternal;
+                if let Some(verdict) = self.member_rank(file, owner, name, namespace) {
+                    if depth > 0
+                        && language != "java"
+                        && !self.is_type_verdict(&verdict)
+                        && verdict != NameVerdict::MaybeExternal
+                    {
+                        return NameVerdict::MaybeExternal;
+                    }
+                    return verdict;
                 }
-                return verdict;
+                // JLS 6.5.5.1: an enclosing type declaration is in scope inside
+                // its own body and all nested/anonymous types within it, and is
+                // never shadowed by an external supertype of itself.
+                if language == "java" && namespace == Namespace::Type {
+                    let decl = &self.jvm_decl_rows[owner];
+                    let simple = decl
+                        .id
+                        .path
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(decl.id.path.as_ref());
+                    if is_type_kind(decl.kind) && simple == name && !simple.starts_with('<') {
+                        return NameVerdict::Decl(decl.id.clone());
+                    }
+                }
             }
         }
         // 4. explicit imports.
@@ -401,7 +415,8 @@ impl Resolver {
                 if check_ext_super_types
                     && language == "java"
                     && namespace == Namespace::Type
-                    && scope.is_some_and(|row| self.type_chain_has_unresolved_supertype(row))
+                    && scope
+                        .is_some_and(|row| self.type_chain_has_unresolved_supertype_for_types(row))
                 {
                     return NameVerdict::MaybeExternal;
                 }
@@ -422,7 +437,7 @@ impl Resolver {
                     verdict,
                     NameVerdict::Decl(_) | NameVerdict::Overloads(_) | NameVerdict::Ambiguous(_)
                 )
-                && scope.is_some_and(|row| self.type_chain_has_unresolved_supertype(row))
+                && scope.is_some_and(|row| self.type_chain_has_unresolved_supertype_for_types(row))
             {
                 return NameVerdict::MaybeExternal;
             }
@@ -818,7 +833,16 @@ impl Resolver {
 
     /// Whether any type on the lexical chain starting at `row` has an
     /// unresolved/external supertype anywhere in its heritage graph.
-    fn type_chain_has_unresolved_supertype(&self, row: usize) -> bool {
+    ///
+    /// When `ignore_memberless_jdk` is `true` (used for `Namespace::Type`
+    /// nested-type shadowing checks), known JDK interfaces/types that declare
+    /// zero nested member types (`Serializable`, `Comparable`, `Closeable`,
+    /// `CharSequence`, `Supplier`, `Object`, etc.) do not trigger abstention.
+    fn type_chain_has_unresolved_supertype_inner(
+        &self,
+        row: usize,
+        ignore_memberless_jdk: bool,
+    ) -> bool {
         let mut seen: HashSet<usize> = HashSet::new();
         let mut pending = self.type_chain(row);
         while let Some(owner) = pending.pop() {
@@ -860,11 +884,61 @@ impl Resolver {
                         Some(super_row) => pending.push(super_row),
                         None => return true,
                     },
+                    NameVerdict::External(fqn)
+                        if ignore_memberless_jdk
+                            && crate::builtins::is_java_memberless_jdk_fqn(&fqn) =>
+                    {
+                        continue;
+                    }
+                    NameVerdict::Unbound
+                        if ignore_memberless_jdk
+                            && !spelling.contains('.')
+                            && self.java_star_imports_prove_memberless_jdk(
+                                &decl.id.file,
+                                spelling,
+                            ) =>
+                    {
+                        continue;
+                    }
                     _ => return true,
                 }
             }
         }
         false
+    }
+
+    /// Whether a bare supertype spelling unresolved by explicit/same-package/
+    /// `java.lang` lookup is proven to be a memberless JDK interface imported
+    /// via `import java.*.*;` (e.g. `import java.io.*;` for `Serializable`),
+    /// with no non-JDK unindexed star import that could supply a competing type.
+    fn java_star_imports_prove_memberless_jdk(&self, file: &str, spelling: &str) -> bool {
+        let Some(imports) = self.jvm_imports.get(file) else {
+            return false;
+        };
+        let mut matched_jdk = false;
+        for star in imports.stars.iter().filter(|star| !star.is_static) {
+            if self.jvm_known_packages.contains(&star.source)
+                || self.jvm_decl_by_fqn.contains_key(star.source.as_str())
+            {
+                continue;
+            }
+            if !star.source.starts_with("java.") {
+                return false;
+            }
+            let fqn = format!("{}.{spelling}", star.source);
+            if crate::builtins::is_java_memberless_jdk_fqn(&fqn) {
+                matched_jdk = true;
+            }
+        }
+        matched_jdk
+    }
+
+    fn type_chain_has_unresolved_supertype(&self, row: usize) -> bool {
+        self.type_chain_has_unresolved_supertype_inner(row, false)
+    }
+
+    fn type_chain_has_unresolved_supertype_for_types(&self, row: usize) -> bool {
+        self.type_chain_has_unresolved_supertype_inner(row, true)
     }
 
     /// Whether a type of the lexical chain at `site` names a supertype that does not
@@ -874,6 +948,19 @@ impl Resolver {
             return false;
         };
         self.type_chain_has_unresolved_supertype(row)
+    }
+
+    /// Whether a type of the lexical chain at `site` names an external supertype
+    /// that could declare a nested member type (excluding known memberless JDK
+    /// interfaces and `java.lang.Object`).
+    pub(super) fn java_chain_has_unresolved_supertype_for_types(
+        &self,
+        site: &NameSite<'_>,
+    ) -> bool {
+        let Some(row) = self.scope_at(site.file, site.byte_offset) else {
+            return false;
+        };
+        self.type_chain_has_unresolved_supertype_for_types(row)
     }
 
     /// The extractor's symbol of the class declared inside a callable that the bare

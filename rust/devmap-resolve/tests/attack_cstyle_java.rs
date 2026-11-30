@@ -1463,3 +1463,173 @@ fn local_variable_same_name_as_static_import_does_not_shadow_bare_call() {
         ledger(&r)
     );
 }
+
+/// Java Regression #2 (#60/#61):
+/// - (a) Enclosing type self-references (`CharRange -> CharRange`, nested
+///   `Nested -> Sub`) resolve to the enclosing declaration (JLS 6.5.5.1) even
+///   when an external supertype is present.
+/// - (b) Standard memberless JDK interfaces (`Serializable`, `Comparable`,
+///   `Closeable`, `CharSequence`, `Supplier`, etc. — explicit, qualified,
+///   `java.lang`, or via `import java.io.*;`) do not trigger
+///   `"external supertype may declare member type"` abstention on same-package
+///   types (`Helper`).
+/// - (c) `class Worker extends Thread { State s; }` STILL abstains on `State`
+///   (`Thread.State`), and unknown `ExternalBase` STILL abstains on same-package
+///   types.
+#[test]
+fn memberless_jdk_interfaces_and_enclosing_self_refs_bind_while_thread_still_abstains() {
+    let helper = "package q;\npublic class Helper { }\n";
+    let state = "package q;\npublic class State { }\n";
+
+    // Explicit + java.lang memberless JDK interfaces: CharRange & Helper both bind.
+    for import_line in ["import java.io.Serializable;\n", "import java.io.*;\n"] {
+        let char_range = format!(
+            "package q;\n{import_line}public class CharRange implements Serializable, Comparable<CharRange> {{\n  CharRange other;\n  Helper helper;\n}}\n"
+        );
+        let r = resolve(&[
+            ("q/Helper.java", helper),
+            ("q/CharRange.java", char_range.as_str()),
+        ]);
+        assert!(
+            hits(&r, "q/CharRange.java", "q/CharRange.java", "CharRange"),
+            "{import_line}: CharRange self-ref must bind: {:#?}\n{:#?}",
+            dump(&r),
+            ledger(&r)
+        );
+        assert!(
+            hits(&r, "q/CharRange.java", "q/Helper.java", "Helper"),
+            "{import_line}: same-package Helper under Serializable+Comparable must bind: {:#?}\n{:#?}",
+            dump(&r),
+            ledger(&r)
+        );
+    }
+
+    // Unknown external supertype: self-ref and outer enclosing class ref bind
+    // (JLS 6.5.5.1), while unrelated same-package Helper still abstains.
+    let ext_sub = concat!(
+        "package q;\n",
+        "import lib.ExternalBase;\n",
+        "public class Sub extends ExternalBase {\n",
+        "  Sub self;\n",
+        "  Helper h;\n",
+        "  static class Nested {\n",
+        "    Sub outer;\n",
+        "  }\n",
+        "}\n",
+    );
+    let r_ext = resolve(&[("q/Helper.java", helper), ("q/Sub.java", ext_sub)]);
+    assert!(
+        hits(&r_ext, "q/Sub.java", "q/Sub.java", "Sub"),
+        "enclosing self-ref Sub must bind even under ExternalBase: {:#?}\n{:#?}",
+        dump(&r_ext),
+        ledger(&r_ext)
+    );
+    assert!(
+        !reaches(&r_ext, "q/Sub.java", "q/Helper.java"),
+        "unrelated same-package Helper under unknown ExternalBase must still abstain: {:#?}",
+        dump(&r_ext)
+    );
+
+    // Control: `extends Thread { State s; Worker w; }` still abstains on State
+    // (`Thread.State`) while binding enclosing self-ref Worker.
+    let worker = "package q;\npublic class Worker extends Thread {\n  State s;\n  Worker w;\n}\n";
+    let r_thread = resolve(&[("q/State.java", state), ("q/Worker.java", worker)]);
+    assert!(
+        !reaches(&r_thread, "q/Worker.java", "q/State.java"),
+        "Worker extends Thread must still abstain on State (Thread.State): {:#?}",
+        dump(&r_thread)
+    );
+    assert!(
+        hits(&r_thread, "q/Worker.java", "q/Worker.java", "Worker"),
+        "Worker self-ref must bind even under extends Thread: {:#?}",
+        dump(&r_thread)
+    );
+}
+
+/// Java Regression #3 (#60/#61):
+/// - Enum constant bodies (`enum E { InBody { ... }, ForeignContent { ... }; }`)
+///   resolve calls to both their own sibling helper methods (`anyOtherEndTag`,
+///   `processAsHtml`) and `private` helper methods on the enclosing enum (`E`)
+///   per JLS 6.6.1, without leaking one constant body's methods to another.
+/// - Cross-top-level-class `private` superclass members remain uninherited
+///   (JLS 8.2 / J-P06).
+#[test]
+fn enum_constant_body_calls_own_and_enclosing_private_helpers_while_cross_class_private_stays_blocked(
+) {
+    let html_state = concat!(
+        "package org.jsoup.parser;\n",
+        "enum HtmlTreeBuilderState {\n",
+        "  InBody {\n",
+        "    private boolean inBodyEndTag() {\n",
+        "      isWhitespace();\n",
+        "      return anyOtherEndTag();\n",
+        "    }\n",
+        "    boolean anyOtherEndTag() { return true; }\n",
+        "  },\n",
+        "  ForeignContent {\n",
+        "    boolean breakoutToHtml() {\n",
+        "      return processAsHtml();\n",
+        "    }\n",
+        "    boolean processAsHtml() { return true; }\n",
+        "  };\n",
+        "  private static boolean isWhitespace() { return false; }\n",
+        "}\n",
+    );
+    let r_enum = resolve(&[("org/jsoup/parser/HtmlTreeBuilderState.java", html_state)]);
+    assert!(
+        r_enum.edges.iter().any(|e| {
+            e.edge_kind == EdgeKind::Calls
+                && e.source_file == "org/jsoup/parser/HtmlTreeBuilderState.java"
+                && e.target_symbol.ends_with("anyOtherEndTag")
+        }),
+        "enum constant InBody calling own helper anyOtherEndTag must bind SameFile: {:#?}\n{:#?}",
+        dump(&r_enum),
+        ledger(&r_enum)
+    );
+    assert!(
+        r_enum.edges.iter().any(|e| {
+            e.edge_kind == EdgeKind::Calls
+                && e.source_file == "org/jsoup/parser/HtmlTreeBuilderState.java"
+                && e.target_symbol.ends_with("isWhitespace")
+        }),
+        "enum constant InBody calling enclosing enum private static isWhitespace must bind SameFile: {:#?}\n{:#?}",
+        dump(&r_enum),
+        ledger(&r_enum)
+    );
+    assert!(
+        r_enum.edges.iter().any(|e| {
+            e.edge_kind == EdgeKind::Calls
+                && e.source_file == "org/jsoup/parser/HtmlTreeBuilderState.java"
+                && e.target_symbol.ends_with("processAsHtml")
+        }),
+        "enum constant ForeignContent calling own helper processAsHtml must bind SameFile: {:#?}\n{:#?}",
+        dump(&r_enum),
+        ledger(&r_enum)
+    );
+
+    // Cross-top-level-class `private` superclass member stays blocked (J-P06 / JLS 8.2).
+    let base = "package p;\npublic class Base {\n  private void secret() { }\n}\n";
+    let real = "package other;\npublic class Real {\n  public static void secret() { }\n}\n";
+    let sub = "package q;\nimport p.Base;\nimport static other.Real.secret;\npublic class Sub extends Base {\n  void f() { secret(); }\n}\n";
+    let r_priv = resolve(&[
+        ("p/Base.java", base),
+        ("other/Real.java", real),
+        ("q/Sub.java", sub),
+    ]);
+    assert!(
+        r_priv.edges.iter().any(|e| e.source_file == "q/Sub.java"
+            && e.edge_kind == EdgeKind::Calls
+            && e.target_file == "other/Real.java"
+            && e.target_symbol.ends_with("Real.secret")),
+        "Sub must bind other.Real.secret, not non-inherited private Base.secret: {:#?}\n{:#?}",
+        dump(&r_priv),
+        ledger(&r_priv)
+    );
+    assert!(
+        !r_priv.edges.iter().any(|e| e.source_file == "q/Sub.java"
+            && e.edge_kind == EdgeKind::Calls
+            && e.target_file == "p/Base.java"),
+        "cross-top-level-class private Base.secret must stay uninherited: {:#?}",
+        dump(&r_priv)
+    );
+}
