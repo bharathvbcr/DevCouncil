@@ -1218,12 +1218,42 @@ fn go_argument_is_a_handler(argument: &str, takes_handler_value: bool) -> bool {
 
 /// A Go handler argument's symbol: the final segment of an identifier path,
 /// or nothing for a `func` literal or a wrapping call.
+///
+/// `http.HandlerFunc(fn)` is the one call that is read through: it is a type
+/// conversion, not middleware, so it runs nothing of its own and the handler
+/// is `fn` (L-Go AC5, row go.C14c.route). `auth(fn)` stays unnamed — a
+/// wrapper's handler is the wrapper's result, which this pass cannot see.
 fn go_handler_name(argument: &str) -> String {
+    let argument = go_handler_func_conversion(argument).unwrap_or(argument);
     if argument.contains('(') || argument.starts_with("func") {
         return String::new();
     }
     let (name, _) = middleware_reference(argument);
     name
+}
+
+/// The operand of `HandlerFunc(x)` or `<pkg>.HandlerFunc(x)`, when `x` is an
+/// identifier path (`fn`, `h.Serve`); `None` for anything else, including a
+/// conversion of a call (`http.HandlerFunc(wrap(fn))`), whose handler is again
+/// a wrapper's result.
+fn go_handler_func_conversion(argument: &str) -> Option<&str> {
+    let text = argument.trim();
+    let open = text.find('(')?;
+    let callee = text[..open].trim();
+    let converts = match callee.rsplit_once('.') {
+        Some((package, name)) => {
+            name == "HandlerFunc"
+                && !package.is_empty()
+                && package.chars().all(is_binding_char)
+        }
+        None => callee == "HandlerFunc",
+    };
+    if !converts {
+        return None;
+    }
+    let operand = text[open + 1..].strip_suffix(')')?.trim();
+    (!operand.is_empty() && operand.chars().all(|c| is_binding_char(c) || c == '.'))
+        .then_some(operand)
 }
 
 /// The methods gorilla/mux chains after a registration:
@@ -3040,6 +3070,37 @@ func Wire(mux *http.ServeMux, r *mux.Router) {
                 "ANY /static/ ->  []",
                 "GET /users -> users []",
                 "POST /users -> users []",
+            ]
+        );
+    }
+
+    /// `http.HandlerFunc(fn)` converts `fn`; the route's handler is `fn`.
+    /// A wrapping call is middleware whose result this pass cannot name, so it
+    /// stays unnamed, and so does a conversion of one.
+    #[test]
+    fn a_handler_func_conversion_names_the_function_it_converts() {
+        let source = r#"package web
+
+import "net/http"
+
+func Wire(mux *http.ServeMux, h *H) {
+	mux.Handle("/wrapped", http.HandlerFunc(handleWrapped))
+	mux.Handle("/method", http.HandlerFunc(h.Serve))
+	mux.Handle("/bare", HandlerFunc(local))
+	mux.Handle("/auth", auth(handleWrapped))
+	mux.Handle("/twice", http.HandlerFunc(wrap(handleWrapped)))
+	mux.Handle("/other", http.OtherFunc(handleWrapped))
+}
+"#;
+        assert_eq!(
+            shape("go", source),
+            [
+                "ANY /wrapped -> handleWrapped []",
+                "ANY /method -> Serve []",
+                "ANY /bare -> local []",
+                "ANY /auth ->  []",
+                "ANY /twice ->  []",
+                "ANY /other ->  []",
             ]
         );
     }
