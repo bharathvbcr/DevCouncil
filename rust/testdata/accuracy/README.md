@@ -85,9 +85,10 @@ accuracy_fixtures` deletes the fixed rows and rewrites `ratchet.json` and the
 `fixtures` section of `record.json`; it refuses to write a worse state and never
 adds a row. A card's acceptance is "its rows are out of `known_failing.tsv`".
 
-Beyond the six audit fixtures, `rust-rootcrate/`, `python-{hatch,ruff,setupcfg,
+Beyond the six audit fixtures, `go-rootpkg/`, `rust-rootcrate/`, `python-{hatch,ruff,setupcfg,
 nomanifest}/` and `kotlin-gaps/` carry the cases the manifest, resolver-seam and
-Kotlin cards name that the audit fixtures did not (a crate at the repository root,
+Kotlin cards name that the audit fixtures did not (a Go module at the repository
+root imported from external test packages, a crate at the repository root,
 one source-root manifest per fixture, a function-typed parameter beside a
 namesake method, `apply {}` over a namesake, callable references, `invoke`,
 import aliases, `super.m()`, companions, nested constructors). They carry no
