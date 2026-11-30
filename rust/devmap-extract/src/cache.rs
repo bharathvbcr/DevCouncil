@@ -883,7 +883,18 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// including unmodified local factory spreads. A v101 cache row would keep
 /// stale `Partial` outcomes, missing factory methods, and unstripped Rust
 /// line-continuation literals.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "102";
+///
+/// v103 is the L-Go lane's extraction changes: a same-width repair for Go 1.26
+/// `new(expr)` (tree-sitter-go 0.23 put the enclosing declaration in an ERROR
+/// region), a package-qualified Go embedding carrying its package as
+/// `receiver_expr`, a function-local `var t pkg.T` recorded as a `Type`
+/// reference with a `TypeQualifier` sibling, a route registered with
+/// `http.HandlerFunc(fn)` naming `fn`, and `ExtractedRoute::handler_inline` for
+/// a function-literal handler (a handler named `funcX` is no longer read as a
+/// literal). A v102 row would keep the swallowed Go declarations, bind an
+/// embedded `io.Reader` to an in-repo `Reader`, and miss those references and
+/// route handlers.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "103";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
