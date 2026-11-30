@@ -383,6 +383,90 @@ thread_local! {
     /// tests can deterministically verify the deadline fallback keeps the C
     /// `Partial` parse and records a diagnostic.
     static FORCE_C_HEADER_REPARSE_DEADLINE: Cell<bool> = const { Cell::new(false) };
+    /// Thread-local reusable `Parser` paired with the grammar key currently
+    /// loaded into it, avoiding `Parser::new()` + `set_language()` per file.
+    static REUSABLE_PRIMARY_PARSER: RefCell<Option<(Parser, &'static str)>> =
+        const { RefCell::new(None) };
+    /// Thread-local reusable `Parser` pre-configured for `"cpp"`, avoiding
+    /// allocating and configuring a fresh `Parser` on every `.h` C→C++ re-parse.
+    static REUSABLE_CPP_PARSER: RefCell<Option<Parser>> = const { RefCell::new(None) };
+}
+
+struct PrimaryParserLease {
+    slot: Option<(Parser, &'static str)>,
+}
+
+impl PrimaryParserLease {
+    fn acquire(grammar: &'static str, ts_l: &Language) -> Result<Self, ()> {
+        let existing = REUSABLE_PRIMARY_PARSER.with(|cell| cell.borrow_mut().take());
+        let (mut parser, loaded) = match existing {
+            Some((parser, prev_grammar)) => (parser, Some(prev_grammar)),
+            None => (Parser::new(), None),
+        };
+        if loaded != Some(grammar) && parser.set_language(ts_l).is_err() {
+            return Err(());
+        }
+        Ok(Self {
+            slot: Some((parser, grammar)),
+        })
+    }
+
+    fn parser_mut(&mut self) -> &mut Parser {
+        &mut self.slot.as_mut().expect("parser lease active").0
+    }
+}
+
+impl Drop for PrimaryParserLease {
+    fn drop(&mut self) {
+        if let Some(entry) = self.slot.take() {
+            REUSABLE_PRIMARY_PARSER.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(entry);
+                }
+            });
+        }
+    }
+}
+
+struct CppReparseParserLease {
+    parser: Option<Parser>,
+}
+
+impl CppReparseParserLease {
+    fn acquire(cpp_ts_l: &Language) -> Result<Self, ()> {
+        let existing = REUSABLE_CPP_PARSER.with(|cell| cell.borrow_mut().take());
+        let parser = match existing {
+            Some(parser) => parser,
+            None => {
+                let mut parser = Parser::new();
+                if parser.set_language(cpp_ts_l).is_err() {
+                    return Err(());
+                }
+                parser
+            }
+        };
+        Ok(Self {
+            parser: Some(parser),
+        })
+    }
+
+    fn parser_mut(&mut self) -> &mut Parser {
+        self.parser.as_mut().expect("cpp parser lease active")
+    }
+}
+
+impl Drop for CppReparseParserLease {
+    fn drop(&mut self) {
+        if let Some(parser) = self.parser.take() {
+            REUSABLE_CPP_PARSER.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(parser);
+                }
+            });
+        }
+    }
 }
 
 fn note_file_parse() {
@@ -513,8 +597,6 @@ pub(super) fn extract_treesitter_before_deadline(
         );
     }
 
-    let mut parser = Parser::new();
-
     let ts_lang: Option<(&str, Language)> = grammar_for(lang);
 
     if let Some((grammar, ts_l)) = ts_lang {
@@ -542,9 +624,10 @@ pub(super) fn extract_treesitter_before_deadline(
                 ),
             );
         }
-        let attempt = if parser.set_language(&ts_l).is_ok() {
+        let mut parser_lease = PrimaryParserLease::acquire(grammar, &ts_l).ok();
+        let attempt = if let Some(lease) = parser_lease.as_mut() {
             note_file_parse();
-            parse_within_budget(&mut parser, source, deadline)
+            parse_within_budget(lease.parser_mut(), source, deadline)
         } else {
             ParseAttempt::GrammarLoadFailed
         };
@@ -603,6 +686,7 @@ pub(super) fn extract_treesitter_before_deadline(
         let mut effective_grammar = grammar;
         let mut effective_ts_l = ts_l;
         let mut header_reparse_note: Option<String> = None;
+        let mut precomputed_outcome: Option<ParseOutcome> = None;
         let attempt = match attempt {
             ParseAttempt::Parsed(tree)
                 if lang == "c"
@@ -610,42 +694,32 @@ pub(super) fn extract_treesitter_before_deadline(
                     && tree.root_node().has_error()
                     && source_has_cpp_markers(source) =>
             {
-                let c_outcome = parse_outcome_of(
-                    tree.root_node(),
-                    source,
-                    false,
-                    false,
-                    false,
-                    &crate::kotlinloss::LostScan::default(),
-                );
-                let c_score = charged_error_score(&c_outcome);
+                let c_score = charged_error_score_of_c_tree(tree.root_node(), source);
                 if c_score.0 > 0 {
                     if let Some((cpp_grammar, cpp_ts_l)) = grammar_for("cpp") {
-                        let mut cpp_parser = Parser::new();
                         let cpp_deadline = c_header_reparse_deadline(deadline);
                         let cpp_attempt = if std::time::Instant::now() >= cpp_deadline {
                             ParseAttempt::Budget(std::time::Duration::ZERO)
-                        } else if cpp_parser.set_language(&cpp_ts_l).is_ok() {
+                        } else if let Ok(mut cpp_lease) = CppReparseParserLease::acquire(&cpp_ts_l)
+                        {
                             note_file_parse();
-                            parse_within_budget(&mut cpp_parser, source, cpp_deadline)
+                            parse_within_budget(cpp_lease.parser_mut(), source, cpp_deadline)
                         } else {
                             ParseAttempt::GrammarLoadFailed
                         };
                         match cpp_attempt {
                             ParseAttempt::Parsed(cpp_tree) => {
-                                let cpp_outcome = parse_outcome_of(
-                                    cpp_tree.root_node(),
-                                    source,
-                                    false,
-                                    false,
-                                    false,
-                                    &crate::kotlinloss::LostScan::default(),
-                                );
-                                let cpp_score = charged_error_score(&cpp_outcome);
+                                let (cpp_outcome, cpp_score) = if !cpp_tree.root_node().has_error()
+                                {
+                                    (ParseOutcome::Clean, (0, 0))
+                                } else {
+                                    c_header_parse_outcome_and_score(cpp_tree.root_node(), source)
+                                };
                                 if cpp_score < c_score {
                                     effective_lang = "cpp";
                                     effective_grammar = cpp_grammar;
                                     effective_ts_l = cpp_ts_l;
+                                    precomputed_outcome = Some(cpp_outcome);
                                     header_reparse_note = Some(format!(
                                         "c header re-parsed as cpp: charged error bytes/regions \
                                          fell {} ({}) -> {} ({})",
@@ -707,7 +781,11 @@ pub(super) fn extract_treesitter_before_deadline(
                         ParseOutcome::Partial { .. }
                     ) =>
             {
-                match crate::kotlinsemi::repair(&mut parser, tree, source, deadline) {
+                let parser = parser_lease
+                    .as_mut()
+                    .expect("kotlin parse succeeded with active parser lease")
+                    .parser_mut();
+                match crate::kotlinsemi::repair(parser, tree, source, deadline) {
                     crate::kotlinsemi::Repair::Repaired {
                         tree,
                         ranges,
@@ -750,7 +828,11 @@ pub(super) fn extract_treesitter_before_deadline(
                 }
             }
             ParseAttempt::Parsed(tree) if lang == "svelte" && tree.root_node().has_error() => {
-                match crate::sveltetext::repair(&mut parser, &tree, source, deadline) {
+                let parser = parser_lease
+                    .as_mut()
+                    .expect("svelte parse succeeded with active parser lease")
+                    .parser_mut();
+                match crate::sveltetext::repair(parser, &tree, source, deadline) {
                     Some(repaired) => (
                         ParseAttempt::Parsed(repaired.tree),
                         Vec::new(),
@@ -767,7 +849,11 @@ pub(super) fn extract_treesitter_before_deadline(
                 if matches!(lang, "typescript" | "tsx" | "rust" | "shell")
                     && tree.root_node().has_error() =>
             {
-                match crate::parse_repair::repair(lang, &mut parser, &tree, source, deadline) {
+                let parser = parser_lease
+                    .as_mut()
+                    .expect("repair parse succeeded with active parser lease")
+                    .parser_mut();
+                match crate::parse_repair::repair(lang, parser, &tree, source, deadline) {
                     Some(repaired) => (
                         ParseAttempt::Parsed(repaired.tree),
                         Vec::new(),
@@ -782,6 +868,9 @@ pub(super) fn extract_treesitter_before_deadline(
             }
             other => (other, Vec::new(), None),
         };
+        // Return the primary parser to the thread-local pool before walking or
+        // merging embedded scripts (which may re-enter extraction on this thread).
+        drop(parser_lease);
         if let ParseAttempt::Parsed(tree) = attempt {
             return crate::parent_index::with_index(&tree, deadline, || {
                 // The budget covers parse *and* walk *and* everything after it.
@@ -808,14 +897,17 @@ pub(super) fn extract_treesitter_before_deadline(
                         .map(|region| (region.range.start_byte, region.range.end_byte))
                         .collect(),
                 );
-                let mut parse_outcome = parse_outcome_of(
-                    root,
-                    source,
-                    is_metal_path(path),
-                    lang == "python",
-                    lang == "kotlin",
-                    &lost,
-                );
+                let mut parse_outcome = match precomputed_outcome {
+                    Some(outcome) => outcome,
+                    None => parse_outcome_of(
+                        root,
+                        source,
+                        is_metal_path(path),
+                        lang == "python",
+                        lang == "kotlin",
+                        &lost,
+                    ),
+                };
 
                 let mut symbols = Vec::new();
                 let mut imports = Vec::new();
@@ -905,6 +997,20 @@ pub(super) fn extract_treesitter_before_deadline(
                         (CppUsingExtraction::default(), true)
                     } else {
                         (CppUsingExtraction::default(), false)
+                    };
+                let (csharp_using_extraction, csharp_using_extracted) =
+                    if effective_lang == "csharp" {
+                        let extracted =
+                            crate::langimports::csharp::collect_csharp_usings_and_namespaces(
+                                root, source,
+                            );
+                        let ok = !extracted.capped;
+                        (extracted, ok)
+                    } else {
+                        (
+                            crate::langimports::csharp::CSharpUsingExtraction::default(),
+                            false,
+                        )
                     };
                 if effective_lang == "objc" {
                     recover_objcpp_cpp_fragments(
@@ -1185,6 +1291,7 @@ pub(super) fn extract_treesitter_before_deadline(
                 diagnostics.extend(header_reparse_note);
                 diagnostics.extend(semi_note);
                 diagnostics.extend(cpp_using_extraction.diagnostics);
+                diagnostics.extend(csharp_using_extraction.diagnostics);
                 if dropped_references > 0 {
                     diagnostics.push(format!(
                         "references dropped at the single-file ceiling: {dropped_references} reference(s) exceeded the {MAX_FILE_REFERENCES} ceiling"
@@ -1375,6 +1482,9 @@ pub(super) fn extract_treesitter_before_deadline(
                     cpp_usings: cpp_using_extraction.usings,
                     cpp_namespace_scopes: cpp_using_extraction.namespace_scopes,
                     cpp_using_extracted,
+                    csharp_usings: csharp_using_extraction.usings,
+                    csharp_namespace_scopes: csharp_using_extraction.namespace_scopes,
+                    csharp_using_extracted,
                 };
                 if lang == "java" {
                     extraction.java_facts =

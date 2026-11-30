@@ -11,7 +11,7 @@ Baseline updated to `main` `155f2e82` (Track A targets `EXTRACTION_SCHEMA_VERSIO
 What remains parked for **Track B** (no Track B resolver/extractor code lands in this revision):
 - **Java route verdict (`ft-fdc07640`)**: revision-3 implementation (`771cfdda`) and adversarial suite (`b604f138`, 42 tests) are preserved at `refs/backup/2026-11-11/keep/ft-fdc07640-cstyle-java-route` (merge-base `080ef6e4`). Section 10 records every finding from `b604f138` (3 BLOCKs, 5 FIXes, 1 lane NIT, 3 pre-existing NITs, 30 pins), the normative rules required to close them, the full lost-true-edge breakdown, and the un-park checklist.
 - **C++ `using` (`ft-b9d21ab4`)**: M2 (`using` side table) + M3 (namespace path side table, aligned with Track A Sub-card 6's C++ namespace extraction) remain in scope for Track B (§2, §3, §4, §6, §11). Nothing in the C++ `using` design is implemented on `main`.
-- **C# `using` — explicitly deferred by owner ruling (2026-11-29)**: removed from this card's scope and carried to a separate future design + compiler-probe card. `devmap-extract/src/langimports/mod.rs` remains explicitly declined (`ImportBlind`) for C#.
+- **C# `using` (`ft-b9d21ab4` C# slice — implemented)**: `langimports/csharp.rs` extracts `using Namespace;`, `using Alias = Target;`, `using static Type;`, `global using ...;`, and `namespace` / file-scoped `namespace` scopes into `Extraction` (`csharp_usings`, `csharp_namespace_scopes`, `csharp_using_extracted`), removing `"csharp"` from `ImportBlind`. `devmap-resolve/src/resolver/csharp_using.rs` enforces the C# lookup rules and ledger invariants in §11.3 strictly for `LangFamily::CSharp`.
 
 Historical status (2026-10-30, revision 3): the Java slice of step 2 was implemented on `lane/cstyle-import-using`
 (rebased onto main `080ef6e4`) after the lane was cut to Java by owner ruling ("finish, attack, then merge").
@@ -699,9 +699,19 @@ Sections 2, 3, 4, and 6 remain the binding compiler-probed design for C++ bare-n
 - **Schema & epoch carry:** Landing M2 + M3 requires bumping `EXTRACTION_SCHEMA_VERSION` (past Track A's `103`) and `RESOLUTION_REUSE_EPOCH` (past Track A's `6`), updating `protocols/schema-versions/v1.json`, and executing the owner-gated downstream carry sweep (Waylode/GitPulse `vendor-crates.mjs` + `check:vendor-schema`, Manvi `scripts/module-pins.txt`, Jarvis `upstream.lock.json`).
 - **Corpus gate:** Measure on pinned `fmtlib/fmt` (`f87a75e15262614ce8aa0e6a0664df9d0823fb92`, §8) plus local `mlx` (`f8aaf49`, 223 `.cpp` / 239 `.h`) and the 16-repo local diff: classify every lost edge against clang `-ast-dump`, verify 0 lost true edges (except explicitly counted `C9b` ADL-over-external-`using` abstentions), 0 disappeared ledger rows, and a fresh adversarial round with 0 BLOCKs.
 
-### 11.3 C# `using` — explicitly deferred (owner ruling, 2026-11-29)
+### 11.3 C# `using` (`ft-b9d21ab4` C# slice — implemented)
 
-- **Status: Deferred out of `ft-b9d21ab4` and Track B.**
-- `LangFamily::CSharp` is already isolated from `LangFamily::CStyle` and `LangFamily::Java` (`d2c36e11`), eliminating cross-language pollution between C#, Java, and C/C++.
-- No C# compiler probes (`csc`/Roslyn) and no C# lookup-rule design exist yet, and C# `using Namespace;` / `using static Type;` / `global using` / `namespace Foo;` (file-scoped and nested) differ materially from both Java imports and C++ `using`.
-- `rust/devmap-extract/src/langimports/mod.rs` therefore keeps C# explicitly declined (`ImportBlind`, pinned by `tests/language_capabilities.rs`) until a dedicated C# compiler-probe design note is written and approved.
+- **Status: Implemented** in `devmap-extract` (`langimports/csharp.rs`, `model.rs`, `languages.rs`) and `devmap-resolve` (`resolver/csharp_using.rs`), strictly scoped to `LangFamily::CSharp` (zero impact on `CStyle`, `Java`, or `Kotlin`).
+- **Extraction (`langimports/csharp.rs`, `Capability::Imports` enabled for `"csharp"`):**
+  - Extracts all four `using_directive` forms into both `Extraction::imports` and the serde-default `Extraction::csharp_usings` side table:
+    - `using Foo.Bar;` (`CSharpUsingKind::Namespace`)
+    - `using Alias = Foo.Bar;` / `using Alias = Foo.Bar.Target;` (`CSharpUsingKind::Alias`, storing `alias` and normalizing `global::` / generic args)
+    - `using static Foo.Bar.Util;` (`CSharpUsingKind::Static`)
+    - `global using ...;` (`is_global: true`)
+  - Collects both block `namespace_declaration` (including nested `namespace A { namespace B { ... } }` -> `"A.B"`) and C# 10 `file_scoped_namespace_declaration` (`namespace Foo.Bar;`) into `Extraction::csharp_namespace_scopes`, and stamps `Extraction::csharp_using_extracted = true` (capped cleanly if per-file limits are hit).
+- **Resolver rules (`resolver/csharp_using.rs`):**
+  1. **External `using static Ext.Util;`**: blocks `UniqueGlobal 0.9` binding to an unrelated in-repo namesake and records `UnresolvedClass::External { module: "Ext.Util" }` with an exact ledger reason naming the external static target.
+  2. **In-repo `using static MyNs.Util;`**: resolves bare static calls to `MyNs.Util.<fn>` via `Resolution::ImportScoped` after `SameFile` / `ImplicitReceiver` (enclosing and inherited class members hide `using static`). Abstains as `Unresolved` (blocking `UniqueGlobal`) when two in-scope `using static` types both supply the member.
+  3. **In-repo `using MyNs;` + enclosing namespace preference**: resolves bare types, heritage, constructors, and `Type.Member()` qualified calls in C# scope order (innermost enclosing namespace chain outward to global `""`, then active `using Ns;` directives), disambiguating same-named types across namespaces and abstaining on ambiguity.
+  4. **`using Alias = MyNs.Target;`**: resolves `Alias.<member>()`, `new Alias()`, `Alias` type/heritage references, and namespace-alias prefixes (`using N = MyNs; new N.Target();` / `N.Target.M()`) via `Resolution::ImportScoped`. External alias targets record `UnresolvedClass::External` and block `UniqueGlobal 0.9`.
+  5. **`global using` & pre-extraction payloads (`!ext.csharp_using_extracted`)**: fail closed cleanly to `Unmodelled` (`Resolution::Unresolved` with exact ledger reasons naming `global using` or pre-extraction payload) rather than fabricating `UniqueGlobal 0.9`.

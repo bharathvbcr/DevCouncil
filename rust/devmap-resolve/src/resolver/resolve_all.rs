@@ -591,6 +591,7 @@ impl Resolver {
                     // What it cannot tell falls through to the rungs below.
                     let mut go_class: Option<UnresolvedClass> = None;
                     let mut cpp_class: Option<UnresolvedClass> = None;
+                    let mut csharp_class: Option<UnresolvedClass> = None;
                     // A Rust receiver typed to an indexed struct or enum that
                     // declares, derefs to, inherits and is blanket-supplied no
                     // member of this name (set by the typed-receiver rung).
@@ -1609,6 +1610,62 @@ impl Resolver {
                         }
                     }
 
+                    // 2c'''. C# `using static` / `using Alias = ...` / `using Ns;` /
+                    // enclosing-namespace lookup (`csharp_using.rs`, strictly
+                    // `LangFamily::CSharp`). Bare calls run after `SameFile` +
+                    // `ImplicitReceiver` (enclosing/inherited class members hide
+                    // `using static` in C#) and before `UniqueGlobal`; qualified calls
+                    // run before Rung 2d so aliases and namespace-qualified receivers
+                    // bind cleanly instead of falling through to bare type lookup.
+                    if resolution.is_none() && family == LangFamily::CSharp {
+                        if let Some(recv) = call.receiver_expr.as_deref() {
+                            match self.resolve_csharp_qualified_call(ext, call, recv) {
+                                csharp_using::CSharpQualifiedVerdict::Bind(found) => {
+                                    resolution = Some(Arc::new(found));
+                                }
+                                csharp_using::CSharpQualifiedVerdict::External {
+                                    module,
+                                    reason,
+                                } => {
+                                    resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                    csharp_class = Some(UnresolvedClass::External { module });
+                                }
+                                csharp_using::CSharpQualifiedVerdict::Ambiguous { reason } => {
+                                    resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                    csharp_class = Some(UnresolvedClass::Unresolved);
+                                }
+                                csharp_using::CSharpQualifiedVerdict::Unresolved { reason } => {
+                                    resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                    csharp_class = Some(self.bare_name_miss(&call.callee_name));
+                                }
+                                csharp_using::CSharpQualifiedVerdict::Unmodelled { reason } => {
+                                    resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                    csharp_class = Some(self.bare_name_miss(&call.callee_name));
+                                }
+                                csharp_using::CSharpQualifiedVerdict::Unmatched => {}
+                            }
+                        } else {
+                            match self.resolve_csharp_bare_call(ext, call) {
+                                csharp_using::CSharpBareVerdict::Bind(found) => {
+                                    resolution = Some(Arc::new(found));
+                                }
+                                csharp_using::CSharpBareVerdict::External { module, reason } => {
+                                    resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                    csharp_class = Some(UnresolvedClass::External { module });
+                                }
+                                csharp_using::CSharpBareVerdict::Ambiguous { class, reason } => {
+                                    resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                    csharp_class = Some(class);
+                                }
+                                csharp_using::CSharpBareVerdict::Unmodelled { reason } => {
+                                    resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                    csharp_class = Some(self.bare_name_miss(&call.callee_name));
+                                }
+                                csharp_using::CSharpBareVerdict::PassThrough => {}
+                            }
+                        }
+                    }
+
                     // 2d. A receiver that *is* a type names it directly:
                     // `PdgBuilder::new()`, `Config.default()`. There is no
                     // binding to look up because nothing was bound — the type is
@@ -2215,7 +2272,7 @@ impl Resolver {
                         let class = if typed_member_absent {
                             UnresolvedClass::UnresolvedMember
                         } else {
-                            cpp_class.or(go_class).unwrap_or_else(|| {
+                            cpp_class.or(csharp_class).or(go_class).unwrap_or_else(|| {
                                 match self.classify_unresolved(
                                     &ext.file_path,
                                     family,
@@ -2544,13 +2601,37 @@ impl Resolver {
                             Resolution::Unresolved { reason } => Some(reason),
                             _ => None,
                         });
+                    let (csharp_ref_class, csharp_ref_reason) = if family == LangFamily::CSharp
+                        && matches!(
+                            reference.kind,
+                            ReferenceKind::Type
+                                | ReferenceKind::Heritage
+                                | ReferenceKind::HeritageInterface
+                                | ReferenceKind::Constructor
+                        ) {
+                        match self.resolve_csharp_type_reference(ext, reference) {
+                            csharp_using::CSharpTypeRefVerdict::External { module, reason } => {
+                                (Some(UnresolvedClass::External { module }), Some(reason))
+                            }
+                            csharp_using::CSharpTypeRefVerdict::Ambiguous { reason } => {
+                                (Some(UnresolvedClass::Unresolved), Some(reason))
+                            }
+                            csharp_using::CSharpTypeRefVerdict::Unmodelled { reason } => {
+                                (Some(self.bare_name_miss(name)), Some(reason))
+                            }
+                            csharp_using::CSharpTypeRefVerdict::Bind(_)
+                            | csharp_using::CSharpTypeRefVerdict::PassThrough => (None, None),
+                        }
+                    } else {
+                        (None, None)
+                    };
                     unresolved.push(UnresolvedReference {
                         source_file: ext.file_path.clone(),
                         source_symbol,
                         callee_name: name.to_string(),
                         kind: UnresolvedKind::Reference,
                         resolution: Resolution::Unresolved {
-                            reason: java_reason.unwrap_or_else(|| {
+                            reason: java_reason.or(csharp_ref_reason).unwrap_or_else(|| {
                                 format!(
                                     "no resolution rung matched {:?} reference {:?} in {} family {:?}{}",
                                     reference.kind,
@@ -2565,7 +2646,7 @@ impl Resolver {
                                 )
                             }),
                         },
-                        class,
+                        class: csharp_ref_class.unwrap_or(class),
                         receiver: reference.receiver_expr.clone(),
                         site: Some(SiteBytes::of(&reference.span)),
                     });

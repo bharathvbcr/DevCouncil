@@ -20,7 +20,25 @@ impl Resolver {
         caller: Option<&str>,
         name: &str,
     ) -> Option<String> {
-        self.lexical_scope_target(file, family, None, caller, name, false)
+        self.lexical_scope_target(file, family, None, caller, name, false, false)
+    }
+
+    /// [`Self::lexical_target`] restricted to type declarations (`Struct`,
+    /// `Class`, `Enum`, `Interface`, `Trait`) in the same file.
+    ///
+    /// Used for C-family `Type` / `Heritage` references where
+    /// `settle_c_family_type_collisions` disambiguated a same-named type and
+    /// callable into distinct identities (`file::typedef.X` vs `file::X` or
+    /// `file::struct.X` vs `file::X`) so a type reference still resolves at
+    /// `SameFile` instead of abstaining on the callable namesake.
+    pub(super) fn lexical_type_target(
+        &self,
+        file: &str,
+        family: LangFamily,
+        caller: Option<&str>,
+        name: &str,
+    ) -> Option<String> {
+        self.lexical_scope_target(file, family, None, caller, name, false, true)
     }
 
     /// Whether `identity` is an Objective-C method that a bare C-syntax call
@@ -66,9 +84,10 @@ impl Resolver {
         caller: Option<&str>,
         name: &str,
     ) -> Option<String> {
-        self.lexical_scope_target(file, family, Some(language), caller, name, true)
+        self.lexical_scope_target(file, family, Some(language), caller, name, true, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lexical_scope_target(
         &self,
         file: &str,
@@ -77,6 +96,7 @@ impl Resolver {
         caller: Option<&str>,
         name: &str,
         for_a_call: bool,
+        types_only: bool,
     ) -> Option<String> {
         // Absent everywhere: no scope can declare it.
         let declared = self.symbol_index.get(name)?;
@@ -96,6 +116,17 @@ impl Resolver {
                 .get(&(file.to_string(), scope.to_string(), name.to_string()))
                 .into_iter()
                 .flatten()
+                .filter(|(kind, _)| {
+                    !types_only
+                        || matches!(
+                            kind,
+                            SymbolKind::Class
+                                | SymbolKind::Struct
+                                | SymbolKind::Enum
+                                | SymbolKind::Interface
+                                | SymbolKind::Trait
+                        )
+                })
                 .filter(|(kind, _)| {
                     !Self::family_needs_explicit_receiver(family) || *kind != SymbolKind::Method
                 })

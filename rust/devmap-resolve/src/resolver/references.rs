@@ -579,6 +579,38 @@ impl Resolver {
                 resolution,
             ));
         }
+        // C# `using` / `using Alias = ...` / enclosing-namespace lookup for
+        // Type, Heritage, and Constructor references (strictly `LangFamily::CSharp`).
+        if family == LangFamily::CSharp
+            && matches!(
+                reference.kind,
+                ReferenceKind::Type
+                    | ReferenceKind::Heritage
+                    | ReferenceKind::HeritageInterface
+                    | ReferenceKind::Constructor
+            )
+        {
+            match self.resolve_csharp_type_reference(ext, reference) {
+                csharp_using::CSharpTypeRefVerdict::Bind(resolution) => {
+                    let (target_file, target_symbol) = resolution.target()?;
+                    let (target_file, target_symbol) =
+                        (target_file.to_string(), target_symbol.to_string());
+                    return Some(self.reference_edge(
+                        ext,
+                        &target_file,
+                        &target_symbol,
+                        reference,
+                        resolution,
+                    ));
+                }
+                csharp_using::CSharpTypeRefVerdict::External { .. }
+                | csharp_using::CSharpTypeRefVerdict::Ambiguous { .. }
+                | csharp_using::CSharpTypeRefVerdict::Unmodelled { .. } => {
+                    return None;
+                }
+                csharp_using::CSharpTypeRefVerdict::PassThrough => {}
+            }
+        }
         if matches!(
             reference.kind,
             ReferenceKind::Name | ReferenceKind::Call | ReferenceKind::Constructor
@@ -716,12 +748,22 @@ impl Resolver {
         let implicit_receiver = false;
 
         if receiver.is_none() {
-            if let Some(identity) = self.lexical_target(
-                &ext.file_path,
-                family,
-                reference.enclosing_symbol.as_deref(),
-                name,
-            ) {
+            let lexical = if family == LangFamily::CStyle && prefer_types {
+                self.lexical_type_target(
+                    &ext.file_path,
+                    family,
+                    reference.enclosing_symbol.as_deref(),
+                    name,
+                )
+            } else {
+                self.lexical_target(
+                    &ext.file_path,
+                    family,
+                    reference.enclosing_symbol.as_deref(),
+                    name,
+                )
+            };
+            if let Some(identity) = lexical {
                 if self.file_declares_as(&ext.file_path, &identity, |kind| {
                     !prefer_types || is_lexical_type(kind)
                 }) {

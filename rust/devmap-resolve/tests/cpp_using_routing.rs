@@ -1079,3 +1079,63 @@ fn c_struct_self_typedef_and_ifdef_typedefs_resolve_type_refs_at_unique_global()
         );
     }
 }
+
+/// `zstd-jni` `xxhash.h` regression: when `#if`/`#elif`/`#else` `typedef ... XXH32_hash_t`
+/// branches coexist with a same-named `Function` (`XXH32_hash_t`) in the same
+/// header, every same-file `Type` reference to `XXH32_hash_t` must resolve at
+/// `SameFile` to the canonical `typedef.XXH32_hash_t` symbol (not abstain due
+/// to the `Function` namesake or split identity).
+#[test]
+fn c_ifdef_typedef_same_file_type_refs_resolve_despite_callable_namesake() {
+    let xxhash_h = concat!(
+        "#if defined(A)\n",
+        "typedef unsigned int XXH32_hash_t;\n",
+        "#elif defined(B)\n",
+        "typedef unsigned long XXH32_hash_t;\n",
+        "#else\n",
+        "typedef unsigned short XXH32_hash_t;\n",
+        "#endif\n",
+        "typedef struct { XXH32_hash_t total; XXH32_hash_t seed; } XXH32_state_t;\n",
+        "int XXH32_hash_t(int x) { return x; }\n",
+        "XXH32_hash_t helper(XXH32_hash_t s) { return s; }\n",
+    );
+    let user_c = "XXH32_hash_t use_hash(XXH32_hash_t h) { return h; }\n";
+    let result = resolve(&[("common/xxhash.h", xxhash_h), ("src/user.c", user_c)]);
+
+    let same_file_refs: Vec<_> = result
+        .edges
+        .iter()
+        .filter(|e| {
+            e.edge_kind == EdgeKind::References
+                && e.source_file == "common/xxhash.h"
+                && e.target_symbol == "common/xxhash.h::typedef.XXH32_hash_t"
+        })
+        .collect();
+    assert!(
+        same_file_refs.len() >= 2,
+        "expected SameFile Type refs to common/xxhash.h::typedef.XXH32_hash_t, got edges={:?} unresolved={:?}",
+        result.edges,
+        result.unresolved
+    );
+    assert!(
+        same_file_refs.iter().all(|e| matches!(
+            e.resolution.as_ref().map(|r| r.kind().label()),
+            Some("SameFile")
+        )),
+        "expected SameFile resolution for xxhash.h type refs, got {same_file_refs:?}"
+    );
+    let cross_file_refs: Vec<_> = result
+        .edges
+        .iter()
+        .filter(|e| {
+            e.edge_kind == EdgeKind::References
+                && e.source_file == "src/user.c"
+                && e.target_symbol == "common/xxhash.h::typedef.XXH32_hash_t"
+        })
+        .collect();
+    assert!(
+        !cross_file_refs.is_empty(),
+        "expected cross-file UniqueGlobal Type ref to typedef.XXH32_hash_t, got {:?}",
+        result.edges
+    );
+}

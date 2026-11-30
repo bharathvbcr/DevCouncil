@@ -1715,3 +1715,48 @@ fn c_struct_and_self_typedef_emit_single_struct_node() {
         "anonymous typedef struct must still emit"
     );
 }
+
+/// `xxhash.h` regression: multiple `#if` / `#elif` / `#else` `typedef ... XXH32_hash_t`
+/// branches colliding with a same-named `Function` in the same file must ALL move
+/// to `typedef.XXH32_hash_t` (with later `#if` copies split to `@<byte>`) rather
+/// than renaming only the first branch and leaving copies #2..N colliding with
+/// the callable.
+#[test]
+fn c_ifdef_typedef_twins_colliding_with_callable_all_disambiguate_uniformly() {
+    let src = concat!(
+        "#if defined(A)\n",
+        "typedef unsigned int XXH32_hash_t;\n",
+        "#elif defined(B)\n",
+        "typedef unsigned long XXH32_hash_t;\n",
+        "#else\n",
+        "typedef unsigned short XXH32_hash_t;\n",
+        "#endif\n",
+        "int XXH32_hash_t(int seed) { return seed; }\n",
+    );
+    let ext = extract_file("common/xxhash.h", src);
+    let typedef_qnames: Vec<&str> = ext
+        .symbols
+        .iter()
+        .filter(|s| s.name == "XXH32_hash_t" && s.kind == SymbolKind::Struct)
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    assert_eq!(
+        typedef_qnames.len(),
+        3,
+        "expected 3 #if typedef Struct nodes: {typedef_qnames:?}"
+    );
+    assert!(
+        typedef_qnames[0] == "common/xxhash.h::typedef.XXH32_hash_t"
+            && typedef_qnames[1..]
+                .iter()
+                .all(|q| q.starts_with("common/xxhash.h::typedef.XXH32_hash_t@")),
+        "every #if typedef twin must disambiguate under typedef.XXH32_hash_t: {typedef_qnames:?}"
+    );
+    assert!(
+        ext.symbols
+            .iter()
+            .any(|s| s.qualified_name == "common/xxhash.h::XXH32_hash_t"
+                && s.kind == SymbolKind::Function),
+        "callable keeps its bare qualified_name"
+    );
+}

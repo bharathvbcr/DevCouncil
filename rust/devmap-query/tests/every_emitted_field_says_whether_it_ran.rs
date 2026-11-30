@@ -345,8 +345,8 @@ fn import_blind_files_are_computed_even_when_none_remain() {
 #[test]
 fn import_blind_files_are_named_not_only_counted() {
     let extractions = vec![extract_file(
-        "src/Helper.cs",
-        "using System;\n\npublic class Helper {\n    public void Run() {}\n}\n",
+        "queries/report.sql",
+        "SELECT helper(name) FROM widgets;\n",
     )];
     let mut resolver = Resolver::new();
     resolver.index_extractions(&extractions);
@@ -373,14 +373,14 @@ fn import_blind_files_are_named_not_only_counted() {
         .iter()
         .filter_map(serde_json::Value::as_str)
         .collect();
-    assert_eq!(files, vec!["src/Helper.cs"]);
+    assert_eq!(files, vec!["queries/report.sql"]);
     let excluded: Vec<&str> = map["liveness_meta"]["unwired"]["excluded_import_blind_files"]
         .as_array()
         .expect("excluded_import_blind_files")
         .iter()
         .filter_map(serde_json::Value::as_str)
         .collect();
-    assert_eq!(excluded, vec!["src/Helper.cs"]);
+    assert_eq!(excluded, vec!["queries/report.sql"]);
     assert_eq!(
         map["liveness_meta"]["unwired"]["excluded_import_blind"],
         serde_json::json!(1)

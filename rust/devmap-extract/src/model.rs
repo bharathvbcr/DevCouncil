@@ -2195,6 +2195,26 @@ pub struct Extraction {
     /// assume the file has zero `using` declarations or directives.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cpp_using_extracted: bool,
+    /// C# `using`, `using static`, `using Alias = ...`, and `global using`
+    /// directives extracted for this file (`ft-b9d21ab4` C# slice).
+    ///
+    /// Sorted and capped at [`MAX_CSHARP_USINGS_PER_FILE`]; empty for non-C#
+    /// files and pre-extraction payloads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub csharp_usings: Vec<CSharpUsingFact>,
+    /// C# `namespace` (`namespace_declaration` and
+    /// `file_scoped_namespace_declaration`) spans and dotted paths in this file.
+    ///
+    /// Sorted and capped at [`MAX_CSHARP_NAMESPACE_SCOPES_PER_FILE`]; empty for
+    /// non-C# files and pre-extraction payloads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub csharp_namespace_scopes: Vec<CSharpNamespaceScope>,
+    /// Capability marker set to `true` when the C# `using`/namespace extractor
+    /// completed for this file. Pre-extraction payloads deserialize this as
+    /// `false`, telling the resolver to fail closed (`Unmodelled`) rather than
+    /// assume the file has zero `using` directives.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub csharp_using_extracted: bool,
 }
 
 /// Cap on each side-table vector in [`JavaFacts`], matching the per-file
@@ -2341,6 +2361,51 @@ pub struct CppNamespaceScope {
     /// True when this namespace block is declared `inline namespace ...`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_inline: bool,
+}
+
+/// Maximum number of C# `using` directives retained per file.
+pub const MAX_CSHARP_USINGS_PER_FILE: usize = 4_096;
+
+/// Maximum number of C# `namespace` scopes retained per file.
+pub const MAX_CSHARP_NAMESPACE_SCOPES_PER_FILE: usize = 4_096;
+
+/// What kind of C# `using_directive` a [`CSharpUsingFact`] records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CSharpUsingKind {
+    /// `using Foo.Bar;`
+    Namespace,
+    /// `using Alias = Foo.Bar;` or `using Alias = Foo.Bar.Target;`
+    Alias,
+    /// `using static Foo.Bar.Util;`
+    Static,
+}
+
+/// One C# `using` directive extracted from a C# compilation unit.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CSharpUsingFact {
+    pub kind: CSharpUsingKind,
+    /// Enclosing lexical scope span (`compilation_unit` or
+    /// `namespace_declaration` body) where this directive applies.
+    pub scope_span: TextRange,
+    /// Normalized dotted target path (e.g. `"MyNs.Util"`).
+    pub target: String,
+    /// Alias identifier for [`CSharpUsingKind::Alias`], or `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    /// True when written with the `global` modifier (`global using ...;`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_global: bool,
+}
+
+/// One C# `namespace` (`namespace_declaration` or
+/// `file_scoped_namespace_declaration`) lexical span and dotted path.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CSharpNamespaceScope {
+    /// Byte span covered by this namespace declaration.
+    pub span: TextRange,
+    /// Full dotted namespace path from outermost to this block (e.g. `"A.B"`).
+    pub path: String,
 }
 
 /// What a [`JvmDeclFact`] declares. Not the symbol kind: a companion is a fact
@@ -2587,6 +2652,14 @@ impl Extraction {
     /// The innermost C++ `namespace` block whose body contains `byte`, if any.
     pub fn cpp_namespace_at(&self, byte: usize) -> Option<&CppNamespaceScope> {
         self.cpp_namespace_scopes
+            .iter()
+            .filter(|scope| scope.span.start_byte <= byte && byte <= scope.span.end_byte)
+            .min_by_key(|scope| scope.span.end_byte - scope.span.start_byte)
+    }
+
+    /// The innermost C# `namespace` scope containing `byte`, if any.
+    pub fn csharp_namespace_at(&self, byte: usize) -> Option<&CSharpNamespaceScope> {
+        self.csharp_namespace_scopes
             .iter()
             .filter(|scope| scope.span.start_byte <= byte && byte <= scope.span.end_byte)
             .min_by_key(|scope| scope.span.end_byte - scope.span.start_byte)

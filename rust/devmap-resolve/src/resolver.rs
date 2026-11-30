@@ -840,6 +840,9 @@ pub struct Resolver {
     /// Corpus-wide C++ namespace and symbol index for M2/M3 `using` and
     /// namespace lookup (`cpp_using.rs`).
     cpp_index: cpp_using::CppIndex,
+    /// Corpus-wide C# namespace, type, and member index for `using` / `using static`
+    /// / `using Alias = ...` / enclosing-namespace lookup (`csharp_using.rs`).
+    csharp_index: csharp_using::CSharpIndex,
 }
 
 impl Default for Resolver {
@@ -961,6 +964,7 @@ impl Resolver {
             max_indexed_path_depth: 0,
             unique_basename: BTreeMap::new(),
             cpp_index: cpp_using::CppIndex::default(),
+            csharp_index: csharp_using::CSharpIndex::default(),
         }
     }
 }
@@ -1011,6 +1015,7 @@ pub use resolve_all::{
 mod candidates;
 
 mod cpp_using;
+mod csharp_using;
 
 mod rust_modules;
 

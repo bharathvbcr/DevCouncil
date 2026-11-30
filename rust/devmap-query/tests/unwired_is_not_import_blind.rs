@@ -74,21 +74,14 @@ fn cpp_project() -> Vec<Extraction> {
     ]
 }
 
-/// A C# project of the same shape, in a language whose imports name no file.
-///
-/// `using System;` names a namespace that spans files, so there is nothing for
-/// an extractor to resolve and W0.3 move 2 declined C# on purpose. These two
-/// files are what the gate is still for.
-fn csharp_project() -> Vec<Extraction> {
+/// A SQL project of the same shape, in the remaining clean-parsing language
+/// whose grammar has no import extractor (`sql` client commands `.read`/`\i`
+/// are not language-level imports). C# left this list once `langimports/csharp.rs`
+/// gained `using` extraction.
+fn sql_project() -> Vec<Extraction> {
     vec![
-        extract_file(
-            "Program.cs",
-            "using System;\n\npublic class Program {\n    public static void Main() {}\n}\n",
-        ),
-        extract_file(
-            "Orphan.cs",
-            "using System;\n\npublic class Orphan {\n    public void Idle() {}\n}\n",
-        ),
+        extract_file("queries/init.sql", "SELECT helper(name) FROM widgets;\n"),
+        extract_file("queries/orphan.sql", "SELECT count(*) FROM widgets;\n"),
     ]
 }
 
@@ -157,7 +150,7 @@ fn unwired(graph: &Value) -> Vec<String> {
 /// would be untested while looking tested.
 #[test]
 fn the_import_blind_fixtures_parse_clean() {
-    for extraction in csharp_project().iter() {
+    for extraction in sql_project().iter() {
         assert!(
             matches!(extraction.parse_outcome, ParseOutcome::Clean),
             "{} must parse cleanly: {:?}",
@@ -167,29 +160,16 @@ fn the_import_blind_fixtures_parse_clean() {
         assert!(!extraction.is_parse_failure());
         assert!(
             extraction.imports.is_empty(),
-            "{} is expected to yield no imports: `using` names a namespace, \
-             which is not a file",
+            "{} is expected to yield no imports: SQL has no language-level import syntax",
             extraction.file_path
         );
     }
 }
 
 /// The bug, pinned: without the gate, every one of these files is a candidate.
-///
-/// Asserted through the capability registry rather than by re-running the old
-/// code, because the old code is gone. What it establishes is the premise the
-/// gate rests on — that the inbound-import question is unanswerable for these
-/// languages — so an import extractor for one of them makes this test fail and
-/// forces the fixtures below to be revisited rather than silently becoming
-/// vacuous.
-///
-/// It did fail, on purpose, when W0.3 move 2 landed: the list read `java`,
-/// `cpp`, `c`, `csharp`, `ruby`, `swift`, `kotlin`, `php`, and six of those
-/// eight now extract imports. The two that remain are the two that will not,
-/// and their reasons are in `language_capabilities.rs`.
 #[test]
 fn the_bug_this_gate_closes() {
-    for language in ["csharp", "vb", "cobol"] {
+    for language in ["vb", "cobol", "sql"] {
         assert!(
             !capabilities_for_language(language).contains(Capability::Imports),
             "{language} now extracts imports — the gate no longer needs to \
@@ -198,32 +178,20 @@ fn the_bug_this_gate_closes() {
         );
     }
 
-    // And the shape that made it costly: the fixture files are not exempt by
-    // any other rule, so the gate is the only thing keeping them off the list.
-    // Read through the published counter rather than the private entry-root
-    // predicate — if some other exemption were doing the work, nothing would
-    // have been charged here.
-    let excluded = graph(&csharp_project())["meta"]["devmap_rust"]["unwired_excluded_import_blind"]
+    let excluded = graph(&sql_project())["meta"]["devmap_rust"]["unwired_excluded_import_blind"]
         .as_u64()
         .expect("published");
     assert_eq!(
         excluded, 2,
-        "both C# files must reach the import-blind gate — `Program.cs` is not \
-         recognised as an entry root, so no earlier exemption removes it. If \
-         fewer arrive, something else is masking the bug and this test proves \
-         nothing"
+        "both SQL files must reach the import-blind gate"
     );
 }
 
 /// After the gate: zero candidates, and a non-zero exclusion count saying why.
 #[test]
 fn an_import_blind_project_reports_no_unwired_candidates() {
-    // C# is the one remaining language in this suite that parses cleanly and
-    // has no import extractor; the others this loop once covered — Java,
-    // Terraform, Swift — have since gained one, which is why it is a single
-    // name rather than a list.
-    let name = "csharp";
-    let graph = graph(&csharp_project());
+    let name = "sql";
+    let graph = graph(&sql_project());
     assert!(
         unwired(&graph).is_empty(),
         "{name}: no file may be called unwired in a language where no \
@@ -276,17 +244,17 @@ fn an_import_capable_project_still_reports_its_unwired_files() {
 #[test]
 fn a_mixed_corpus_gates_per_file_not_per_corpus() {
     let mut extractions = python_project();
-    extractions.extend(csharp_project());
+    extractions.extend(sql_project());
     let graph = graph(&extractions);
     let candidates = unwired(&graph);
 
     assert!(
         candidates.contains(&"orphan.py".to_string()),
-        "the Python finding survives a C# file in the same tree: {candidates:?}"
+        "the Python finding survives a SQL file in the same tree: {candidates:?}"
     );
     assert!(
-        !candidates.iter().any(|p| p.ends_with(".cs")),
-        "no C# file may appear: {candidates:?}"
+        !candidates.iter().any(|p| p.ends_with(".sql")),
+        "no SQL file may appear: {candidates:?}"
     );
     assert!(
         graph["meta"]["devmap_rust"]["unwired_excluded_import_blind"]
@@ -303,7 +271,7 @@ fn a_mixed_corpus_gates_per_file_not_per_corpus() {
 /// into a single counter they would be one number that means neither thing.
 #[test]
 fn the_two_exclusion_reasons_are_counted_apart() {
-    let mut extractions = csharp_project();
+    let mut extractions = sql_project();
     // `.ps1` reaches the regex fallback: a real coverage loss, not a language
     // blind spot.
     extractions.push(extract_file("build.ps1", "function Render {\n  Help\n}\n"));
@@ -317,7 +285,7 @@ fn the_two_exclusion_reasons_are_counted_apart() {
     );
     assert!(
         meta["unwired_excluded_import_blind"].as_u64().unwrap() >= 1,
-        "the C# file is import-blind, not a coverage loss"
+        "the SQL file is import-blind, not a coverage loss"
     );
 }
 
@@ -329,7 +297,9 @@ fn the_two_exclusion_reasons_are_counted_apart() {
 /// now, so their answers are answers rather than another exclusion.
 #[test]
 fn the_formerly_blind_fixtures_extract_imports() {
-    for language in ["java", "cpp", "c", "ruby", "kotlin", "php", "swift"] {
+    for language in [
+        "java", "cpp", "c", "csharp", "ruby", "kotlin", "php", "swift",
+    ] {
         assert!(
             capabilities_for_language(language).contains(Capability::Imports),
             "{language} must extract imports, or the tests below pass by \

@@ -200,6 +200,173 @@ pub(super) fn source_has_cpp_markers(source: &str) -> bool {
     false
 }
 
+/// Compute `(merged_bytes, unique_region_count)` from a list of charged
+/// `(start_byte, end_byte)` intervals.
+fn merge_charged_intervals(mut intervals: Vec<(usize, usize)>) -> (usize, usize) {
+    if intervals.is_empty() {
+        return (0, 0);
+    }
+    if intervals.len() == 1 {
+        let (start, end) = intervals[0];
+        return (end - start, 1);
+    }
+    intervals.sort_unstable();
+    intervals.dedup();
+    let region_count = intervals.len();
+    let mut total = 0usize;
+    let (mut cur_start, mut cur_end) = intervals[0];
+    for (start, end) in intervals.into_iter().skip(1) {
+        if start <= cur_end {
+            cur_end = cur_end.max(end);
+        } else {
+            total += cur_end - cur_start;
+            cur_start = start;
+            cur_end = end;
+        }
+    }
+    (total + (cur_end - cur_start), region_count)
+}
+
+/// Fast-path `(charged_error_bytes, charged_error_region_count)` directly on a
+/// C/C++ syntax tree without constructing `ParseOutcome` / `nameless_ranges` /
+/// `LostScan`.
+///
+/// Matches `charged_error_score(&parse_outcome_of(root, source, false, false, false, &LostScan::default()))`
+/// identically for C/C++ `.h` headers (which never contain JSX, Metal, Python,
+/// or Kotlin nodes).
+pub(super) fn charged_error_score_of_c_tree(root: Node, source: &str) -> (usize, usize) {
+    if !root.has_error() {
+        return (0, 0);
+    }
+    let mut first: Option<(usize, usize)> = None;
+    let mut intervals: Vec<(usize, usize)> = Vec::new();
+    let mut stack = vec![root];
+    let mut cursor = root.walk();
+    let mut since_check = 0u32;
+    while let Some(node) = stack.pop() {
+        since_check += 1;
+        if since_check >= DEADLINE_CHECK_STRIDE {
+            since_check = 0;
+            if walk_deadline_passed() {
+                return (usize::MAX, usize::MAX);
+            }
+        }
+        if node.is_error() || node.is_missing() {
+            let start = node.start_byte();
+            let end = node.end_byte();
+            if end > start
+                && !range_is_nameless(
+                    source,
+                    &TextRange {
+                        start_byte: start,
+                        end_byte: end,
+                    },
+                )
+            {
+                match first {
+                    None => first = Some((start, end)),
+                    Some(prev) => {
+                        if intervals.is_empty() {
+                            intervals.push(prev);
+                        }
+                        intervals.push((start, end));
+                    }
+                }
+            }
+        }
+        cursor.reset(node);
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                if child.has_error() {
+                    stack.push(child);
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+    }
+    if !intervals.is_empty() {
+        merge_charged_intervals(intervals)
+    } else if let Some((start, end)) = first {
+        (end - start, 1)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Single-pass `ParseOutcome` + `(charged_error_bytes, charged_error_region_count)`
+/// for a C/C++ `.h` syntax tree, avoiding a second tree walk when the winning
+/// tree enters final extraction.
+pub(super) fn c_header_parse_outcome_and_score(
+    root: Node,
+    source: &str,
+) -> (ParseOutcome, (usize, usize)) {
+    if !root.has_error() {
+        return (ParseOutcome::Clean, (0, 0));
+    }
+    let mut error_ranges = Vec::new();
+    let mut nameless_ranges = Vec::new();
+    let mut charged: Vec<(usize, usize)> = Vec::new();
+    let mut stack = vec![root];
+    let mut cursor = root.walk();
+    let mut since_check = 0u32;
+    while let Some(node) = stack.pop() {
+        since_check += 1;
+        if since_check >= DEADLINE_CHECK_STRIDE {
+            since_check = 0;
+            if walk_deadline_passed() {
+                return (
+                    ParseOutcome::Failed {
+                        reason: budget_refusal_reason(
+                            "parse outcome validation exceeded the extraction budget".to_string(),
+                        ),
+                    },
+                    (usize::MAX, usize::MAX),
+                );
+            }
+        }
+        if node.is_error() || node.is_missing() {
+            let range = TextRange {
+                start_byte: node.start_byte(),
+                end_byte: node.end_byte(),
+            };
+            let is_nameless = range_is_nameless(source, &range);
+            if is_nameless {
+                nameless_ranges.push(range.clone());
+            } else if range.end_byte > range.start_byte {
+                charged.push((range.start_byte, range.end_byte));
+            }
+            error_ranges.push(range);
+        }
+        cursor.reset(node);
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                if child.has_error() {
+                    stack.push(child);
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+    }
+    if error_ranges.is_empty() {
+        (ParseOutcome::Clean, (0, 0))
+    } else {
+        let score = merge_charged_intervals(charged);
+        (
+            ParseOutcome::Partial {
+                error_ranges,
+                nameless_ranges,
+            },
+            score,
+        )
+    }
+}
+
 /// `(charged_error_bytes, charged_error_region_count)` for `outcome`, used to
 /// compare a C parse against a C++ re-parse on a `.h` file.
 ///
@@ -210,6 +377,7 @@ pub(super) fn source_has_cpp_markers(source: &str) -> bool {
 /// breaks the tie by counting distinct charged error regions: a C++ re-parse
 /// with fewer error regions strictly improves the parse, while a genuine tie
 /// (equal merged bytes AND equal region count) keeps C.
+#[allow(dead_code)]
 pub(super) fn charged_error_score(outcome: &ParseOutcome) -> (usize, usize) {
     match outcome {
         ParseOutcome::Clean => (0, 0),
@@ -217,29 +385,12 @@ pub(super) fn charged_error_score(outcome: &ParseOutcome) -> (usize, usize) {
             error_ranges,
             nameless_ranges,
         } => {
-            let mut intervals: Vec<(usize, usize)> = error_ranges
+            let intervals: Vec<(usize, usize)> = error_ranges
                 .iter()
                 .filter(|r| r.end_byte > r.start_byte && !nameless_ranges.contains(r))
                 .map(|r| (r.start_byte, r.end_byte))
                 .collect();
-            if intervals.is_empty() {
-                return (0, 0);
-            }
-            intervals.sort_unstable();
-            intervals.dedup();
-            let region_count = intervals.len();
-            let mut total = 0usize;
-            let (mut cur_start, mut cur_end) = intervals[0];
-            for (start, end) in intervals.into_iter().skip(1) {
-                if start <= cur_end {
-                    cur_end = cur_end.max(end);
-                } else {
-                    total += cur_end - cur_start;
-                    cur_start = start;
-                    cur_end = end;
-                }
-            }
-            (total + (cur_end - cur_start), region_count)
+            merge_charged_intervals(intervals)
         }
         ParseOutcome::Failed { .. }
         | ParseOutcome::Skipped { .. }
@@ -1423,6 +1574,11 @@ pub(super) fn settle_c_family_type_collisions(extraction: &mut Extraction, sourc
         .iter()
         .map(|sym| sym.qualified_name.clone())
         .collect();
+    // Conditional-compilation siblings (`#if` / `#elif` / `#else` copies of the
+    // same `(old_qname, kind_tag)`) must all move to the same disambiguated name
+    // so `split_cfg_copies` splits them into canonical `typedef.X` + `typedef.X@<byte>`
+    // copies rather than leaving copies #2..N colliding with the callable.
+    let mut claimed_groups: HashMap<(String, &'static str), String> = HashMap::new();
 
     struct TypeRename {
         old: String,
@@ -1465,7 +1621,16 @@ pub(super) fn settle_c_family_type_collisions(extraction: &mut Extraction, sourc
             Some((prefix, leaf)) => format!("{file_part}::{prefix}.{kind_tag}.{leaf}"),
             None => format!("{file_part}::{kind_tag}.{tail}"),
         };
-        if taken.insert(candidate.clone()) {
+        let group_key = (sym.qualified_name.clone(), kind_tag);
+        let allowed = if claimed_groups.get(&group_key) == Some(&candidate) {
+            true
+        } else if taken.insert(candidate.clone()) {
+            claimed_groups.insert(group_key, candidate.clone());
+            true
+        } else {
+            false
+        };
+        if allowed {
             renames.push(TypeRename {
                 old: sym.qualified_name.clone(),
                 new_name: candidate,

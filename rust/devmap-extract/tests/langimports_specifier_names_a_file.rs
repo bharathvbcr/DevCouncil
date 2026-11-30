@@ -303,20 +303,15 @@ fn php_use_and_require_are_both_extracted() {
 // The two declines, pinned so they stay decisions rather than oversights.
 // ---------------------------------------------------------------------------
 
-/// C# `using System;` names a **namespace**, not a file.
-///
-/// A C# namespace spans any number of files and a single file may declare
-/// several, so there is no rule — of the language or of its tooling — that maps
-/// a `using` to a file. Extracting one would mean either inventing a
-/// path-from-namespace convention the language does not have, or emitting a
-/// specifier that never resolves. Both are worse than the honest exclusion the
-/// coverage gate already reports.
+/// C# `using` directives (`using Ns;`, `using static Type;`, `using Alias = ...;`,
+/// `global using ...;`) are extracted by `langimports/csharp.rs` (`ft-b9d21ab4`
+/// C# slice) and routed by `devmap-resolve`'s `csharp_using.rs`.
 #[test]
-fn csharp_using_is_deliberately_not_an_import() {
+fn csharp_using_names_the_namespace_or_target() {
     assert_specifiers(
         "src/App.cs",
         "using System;\nusing App.Models;\n\nnamespace App { class Program {} }\n",
-        &[],
+        &["App.Models", "System"],
     );
 }
 

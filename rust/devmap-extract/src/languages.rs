@@ -377,7 +377,7 @@ pub static LANGUAGE_SPECS: &[LanguageSpec] = &[
         extractor_id: ExtractorId::CSharp,
         lsp_id: "omnisharp",
         viz_color: "#178600",
-        capabilities: Capabilities::new(CALLS | REFERENCES | HERITAGE),
+        capabilities: Capabilities::new(CALLS | IMPORTS | REFERENCES | HERITAGE),
         liveness_unit: LivenessUnit::Module,
     },
     LanguageSpec {
