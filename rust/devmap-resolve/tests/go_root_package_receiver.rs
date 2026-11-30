@@ -149,10 +149,7 @@ fn assert_receiver_edge(
 fn root_package_imports_resolve_receivers_in_external_test_packages() {
     let result = resolve_root_pkg_fixture();
 
-    for importer in [
-        "tests/pitfalls/pitfalls_test.go",
-        "handle_external_test.go",
-    ] {
+    for importer in ["tests/pitfalls/pitfalls_test.go", "handle_external_test.go"] {
         assert!(
             result.edges.iter().any(|edge| {
                 edge.edge_kind == EdgeKind::Imports
@@ -206,10 +203,7 @@ fn root_package_imports_resolve_receivers_in_external_test_packages() {
         .iter()
         .filter(|row| {
             matches!(row.callee_name.as_str(), "NewBuffer" | "Close")
-                && matches!(
-                    row.class.label(),
-                    "uninferred_receiver" | "external"
-                )
+                && matches!(row.class.label(), "uninferred_receiver" | "external")
         })
         .collect();
     assert!(

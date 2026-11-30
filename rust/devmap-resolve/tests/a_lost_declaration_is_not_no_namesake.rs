@@ -36,7 +36,11 @@ fn class_of(files: &[(&str, &str)], caller: &str, name: &str) -> (Vec<Extraction
         .filter(|u| u.source_symbol == caller && u.callee_name == name)
         .map(|u| u.class.label())
         .collect();
-    assert_eq!(classes.len(), 1, "one ledger row for {name} from {caller}: {classes:?}");
+    assert_eq!(
+        classes.len(),
+        1,
+        "one ledger row for {name} from {caller}: {classes:?}"
+    );
     (extractions, classes[0].to_string())
 }
 
@@ -61,7 +65,8 @@ fn assert_lost(extractions: &[Extraction], path: &str) {
 
 #[test]
 fn a_call_in_the_file_that_lost_the_declaration_is_unresolved() {
-    let src = format!("package api\n\nfunc caller() int {{\n\treturn helperLost(1, 2)\n}}\n\n{LOST}");
+    let src =
+        format!("package api\n\nfunc caller() int {{\n\treturn helperLost(1, 2)\n}}\n\n{LOST}");
     let (extractions, class) = class_of(&[("api/a.go", &src)], "api/a.go::caller", "helperLost");
     assert_lost(&extractions, "api/a.go");
     assert_eq!(class, "unresolved");
@@ -77,10 +82,7 @@ fn a_call_in_another_file_of_the_go_package_is_unresolved() {
         "helperLost",
     );
     assert_lost(&extractions, "api/b.go");
-    assert!(matches!(
-        extractions[0].parse_outcome,
-        ParseOutcome::Clean
-    ));
+    assert!(matches!(extractions[0].parse_outcome, ParseOutcome::Clean));
     assert_eq!(class, "unresolved");
 }
 
@@ -116,7 +118,10 @@ fn a_region_that_holds_no_name_cannot_hide_a_declaration() {
         nameless_ranges,
     } = &extractions[0].parse_outcome
     else {
-        panic!("premise: a partial parse, got {:?}", extractions[0].parse_outcome);
+        panic!(
+            "premise: a partial parse, got {:?}",
+            extractions[0].parse_outcome
+        );
     };
     assert!(
         !error_ranges.is_empty()
@@ -131,4 +136,3 @@ fn a_region_that_holds_no_name_cannot_hide_a_declaration() {
         .any(|s| s.kind == SymbolKind::Function && s.name == "caller"));
     assert_eq!(class, "no_namesake");
 }
-

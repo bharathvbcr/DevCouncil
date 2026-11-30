@@ -791,9 +791,9 @@ impl ParseOutcome {
             ParseOutcome::Partial {
                 error_ranges,
                 nameless_ranges,
-            } => error_ranges.iter().any(|range| {
-                range.end_byte > range.start_byte && !nameless_ranges.contains(range)
-            }),
+            } => error_ranges
+                .iter()
+                .any(|range| range.end_byte > range.start_byte && !nameless_ranges.contains(range)),
             ParseOutcome::Failed { .. }
             | ParseOutcome::Fallback { .. }
             | ParseOutcome::Skipped { .. } => true,
@@ -829,20 +829,13 @@ mod parse_outcome_tests {
         );
         assert!(partial(vec![range(4, 6)], vec![]).may_have_lost_declarations());
         assert!(
-            partial(vec![range(1, 2), range(4, 9)], vec![range(1, 2)])
-                .may_have_lost_declarations(),
+            partial(vec![range(1, 2), range(4, 9)], vec![range(1, 2)]).may_have_lost_declarations(),
             "one named region is enough"
         );
         for unparsed in [
-            ParseOutcome::Failed {
-                reason: "x".into(),
-            },
-            ParseOutcome::Fallback {
-                reason: "x".into(),
-            },
-            ParseOutcome::Skipped {
-                reason: "x".into(),
-            },
+            ParseOutcome::Failed { reason: "x".into() },
+            ParseOutcome::Fallback { reason: "x".into() },
+            ParseOutcome::Skipped { reason: "x".into() },
         ] {
             assert!(unparsed.may_have_lost_declarations(), "{unparsed:?}");
         }
