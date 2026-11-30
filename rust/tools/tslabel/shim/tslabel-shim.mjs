@@ -877,9 +877,13 @@ function labelFile(sf, binder, budget) {
     return "bare";
   };
 
-  const record = (nameNode, kind, calleeExpr, symbolOverride) => {
+  // `spanNode` is the whole call (`a.b.m(x)`, `new X()`, the JSX element, the
+  // decorator): its byte range is the site, as DevMap stores a call's span. A
+  // value or use site has none; its site is the name.
+  const record = (nameNode, kind, calleeExpr, symbolOverride, spanNode) => {
     const name = nameNode.text;
     const site = { at: at(nameNode.getStart(sf)), scope: scopeOf(nameNode), name, kind: kind === "use" ? "use" : kind === "value" ? "value" : "call" };
+    if (spanNode) site.span = [at(spanNode.getStart(sf)), at(spanNode.getEnd())];
     site.construct = kind === "use" ? "use" : kind === "value" ? "value" : construct(calleeExpr, kind);
     if (budget.sites >= maxSites) {
       site.outcome = "unknown";
@@ -940,14 +944,14 @@ function labelFile(sf, binder, budget) {
         let cls = node.parent;
         while (cls && !ts.isClassLike(cls)) cls = cls.parent;
         const base = cls?.heritageClauses?.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword)?.types[0]?.expression;
-        recordSuper(callee, base ? checker.getSymbolAtLocation(base) : undefined);
+        recordSuper(callee, base ? checker.getSymbolAtLocation(base) : undefined, node);
       } else if (callee.kind === ts.SyntaxKind.ImportKeyword) {
         // dynamic import(): a module load, not a call of checkout code
       } else {
         const n = calleeName(node.expression);
         if (n) {
           callees.add(n);
-          record(n, "call", node.expression);
+          record(n, "call", node.expression, undefined, node);
         } else if (!isFunctionLike(callee)) {
           // `f()()`, `handlers[k]()`: no name to bind, so the caller is not fully read.
           unsupported.push({ at: at(node.getStart(sf)), scope: scopeOf(node) });
@@ -957,26 +961,26 @@ function labelFile(sf, binder, budget) {
       const n = calleeName(node.expression);
       if (n) {
         callees.add(n);
-        record(n, "new", node.expression);
+        record(n, "new", node.expression, undefined, node);
       } else unsupported.push({ at: at(node.getStart(sf)), scope: scopeOf(node) });
     } else if (ts.isTaggedTemplateExpression(node)) {
       const n = calleeName(node.tag);
       if (n) {
         callees.add(n);
-        record(n, "call", node.tag);
+        record(n, "call", node.tag, undefined, node);
       } else unsupported.push({ at: at(node.getStart(sf)), scope: scopeOf(node) });
     } else if (ts.isDecorator(node) && !ts.isCallExpression(skipOuter(node.expression))) {
       const n = calleeName(node.expression);
       if (n) {
         callees.add(n);
-        record(n, "decorator", node.expression);
+        record(n, "decorator", node.expression, undefined, node);
       }
     } else if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
       const tag = node.tagName;
       const n = ts.isIdentifier(tag) ? tag : ts.isPropertyAccessExpression(tag) ? tag.name : undefined;
       if (n && !(ts.isIdentifier(tag) && /^[a-z]/.test(tag.text) && !tag.text.includes("."))) {
         callees.add(n);
-        record(n, "jsx", tag);
+        record(n, "jsx", tag, undefined, node);
       }
       if (ts.isPropertyAccessExpression(tag)) callees.add(tag.name);
     } else if (ts.isJsxClosingElement(node)) {
@@ -1023,14 +1027,15 @@ function labelFile(sf, binder, budget) {
     ts.forEachChild(node, visit);
   };
 
-  function recordSuper(callee, s) {
+  function recordSuper(callee, s, call) {
+    const span = [at(call.getStart(sf)), at(call.getEnd())];
     if (budget.sites >= maxSites) {
-      sites.push({ at: at(callee.getStart(sf)), scope: scopeOf(callee), name: "super", kind: "call", construct: "constructor", outcome: "unknown", reason: "over_cap" });
+      sites.push({ at: at(callee.getStart(sf)), span, scope: scopeOf(callee), name: "super", kind: "call", construct: "constructor", outcome: "unknown", reason: "over_cap" });
       return;
     }
     budget.sites++;
     const r = binder.resolveSymbol(s);
-    const site = { at: at(callee.getStart(sf)), scope: scopeOf(callee), name: "super", kind: "call", construct: "constructor", outcome: r.outcome };
+    const site = { at: at(callee.getStart(sf)), span, scope: scopeOf(callee), name: "super", kind: "call", construct: "constructor", outcome: r.outcome };
     if (r.reason) site.reason = r.reason;
     if (r.outcome === "unknown" && binder.rootIsExternal(callee)) {
       site.outcome = "external";

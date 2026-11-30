@@ -84,6 +84,11 @@ pub struct SiteRecord {
     /// `export { f }`: a use the oracle records, never a recall site).
     pub kind: String,
     pub construct: String,
+    /// The byte range `[start, end)` of the whole call (`a.b.m(x)`, `new X()`,
+    /// the JSX element, the decorator), as DevMap stores a call's span. A
+    /// value site has none: its site is the name token.
+    #[serde(default)]
+    pub span: Option<[usize; 2]>,
     /// `bound`, `external`, `unknown` or `skip`.
     pub outcome: String,
     #[serde(default)]
@@ -153,7 +158,7 @@ pub struct Report {
     /// Implementations the checker found that DevMap has no callable for. They
     /// cannot be the target of a DevMap edge, so they are left out of `truth`.
     pub impls_unnamed: usize,
-    /// Recall rows written, one per site (`site` is `file:line:col`): two
+    /// Recall rows written, one per site (`site` is `file:start-end`): two
     /// calls of one function from one caller are two rows, as golabel writes
     /// them, so recall is weighted per site.
     pub recall_rows: usize,
@@ -365,21 +370,12 @@ impl Run<'_> {
     }
 
     fn line_of(&self, file: &str, byte: usize) -> usize {
-        self.position_of(file, byte).0
-    }
-
-    /// The 1-based line and byte column of `byte` in `file`.
-    fn position_of(&self, file: &str, byte: usize) -> (usize, usize) {
-        self.sources.get(file).map_or((0, 0), |s| {
-            let before = &s.as_bytes()[..byte.min(s.len())];
-            let line = before.iter().filter(|b| **b == b'\n').count() + 1;
-            let col = before.len()
-                - before
-                    .iter()
-                    .rposition(|b| *b == b'\n')
-                    .map_or(0, |i| i + 1)
-                + 1;
-            (line, col)
+        self.sources.get(file).map_or(0, |s| {
+            s.as_bytes()[..byte.min(s.len())]
+                .iter()
+                .filter(|b| **b == b'\n')
+                .count()
+                + 1
         })
     }
 
@@ -462,14 +458,15 @@ impl Run<'_> {
                         self.report.labelled += 1;
                         self.note(file, site, &format!("label {}", truth.join("|")));
                         self.add_use(&caller, &truth);
-                        let (line, col) = self.position_of(file, site.at);
+                        let [start, end] =
+                            site.span.unwrap_or([site.at, site.at + site.name.len()]);
                         self.recall.push(RecallLabel {
                             language: LANGUAGE.to_string(),
                             construct: site.construct.clone(),
                             caller: caller.clone(),
                             name: site.name.clone(),
                             truth: truth.join("|"),
-                            site: Some(format!("{file}:{line}:{col}")),
+                            site: Some(format!("{file}:{start}-{end}")),
                         });
                     }
                     None => {

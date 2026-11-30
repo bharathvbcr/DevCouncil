@@ -597,9 +597,12 @@ What a label is worth:
   defect in the extractor is on both sides of a label and is not caught by it;
   a binding defect is.
 * **Recall rows are one per site**, as golabel writes them: two calls of one
-  function from one caller are two rows, each with `site` (`file:line:col`,
-  1-based, the column in bytes), so TypeScript recall is weighted per site
-  like Go's. Only one site bound twice is one row; the report counts those.
+  function from one caller are two rows, each with `site` (`file:start-end`,
+  the 0-based byte range, end exclusive, of the whole call: `a.b.m(x)`,
+  `new X()`, the JSX element or opening element, `super(...)`; a value site's
+  is its name), so TypeScript recall is weighted per site like Go's. A call
+  row's range is the span DevMap's extractor stores for that call; the golden
+  test holds every fixture call row to it. Only one site bound twice is one row; the report counts those.
   The scorer ignores `site`. `labelmerge` keys a file's recall rows on
   (caller, name, truth) and refuses the repeats until it also keys on `site`.
 * **No dead rows.** Whether a TypeScript symbol is dead is a judgement the

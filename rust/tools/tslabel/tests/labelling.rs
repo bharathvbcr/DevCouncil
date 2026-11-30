@@ -136,22 +136,31 @@ fn a_bound_call_is_a_recall_row_and_a_use_from_a_covered_caller() {
 /// site bound twice is one row.
 #[test]
 fn two_calls_of_one_function_from_one_caller_are_two_rows_one_per_site() {
+    // `export function f() { g(); g(); h(); }`: the calls `g()` span bytes
+    // 22..25 and 27..30. The site is the call's range when the shim sends
+    // one, and the name token's when it does not (a value site).
+    let call = |n: usize| SiteRecord {
+        span: Some([nth(A_SRC, "g()", n), nth(A_SRC, "g()", n) + 3]),
+        ..bound("g", nth(A_SRC, "g()", n), "bare", vec![g_decl()])
+    };
     let o = run(vec![
-        bound("g", nth(A_SRC, "g()", 0), "bare", vec![g_decl()]),
+        call(0),
         bound("g", nth(A_SRC, "g()", 1), "bare", vec![g_decl()]),
-        bound("g", nth(A_SRC, "g()", 1), "bare", vec![g_decl()]),
+        call(1),
+        call(1),
     ]);
     let sites: Vec<Option<&str>> = o.labels.recall.iter().map(|r| r.site.as_deref()).collect();
-    // `export function f() { g(); g(); h(); }`: the calls start at bytes 22
-    // and 27 of line 1.
-    assert_eq!(sites, vec![Some("a.ts:1:23"), Some("a.ts:1:28")]);
+    assert_eq!(
+        sites,
+        vec![Some("a.ts:22-25"), Some("a.ts:27-28"), Some("a.ts:27-30")]
+    );
     assert!(o
         .labels
         .recall
         .iter()
         .all(|r| (r.caller.as_str(), r.truth.as_str()) == ("a.ts::f", "a.ts::g")));
-    assert_eq!(o.report.labelled, 3);
-    assert_eq!(o.report.recall_rows, 2);
+    assert_eq!(o.report.labelled, 4);
+    assert_eq!(o.report.recall_rows, 3);
     assert_eq!(o.report.recall_rows_collapsed, 1);
 }
 

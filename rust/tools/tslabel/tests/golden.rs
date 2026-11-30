@@ -130,6 +130,39 @@ fn the_fixture_labels_match_the_committed_file() {
         disagree.len(),
         disagree.join("\n")
     );
+    // A call row's `site` is the byte range DevMap's extractor stores for the
+    // same call (`ExtractedCall.span`), so site recall can match it exactly.
+    let spans: std::collections::BTreeSet<String> = sources
+        .iter()
+        .filter(|(p, _)| tslabel::run::is_typescript_family(p))
+        .flat_map(|(path, source)| {
+            devmap_extract::extract_file(path, source)
+                .calls
+                .into_iter()
+                .map(move |c| format!("{path}:{}-{}", c.span.start_byte, c.span.end_byte))
+        })
+        .collect();
+    let off_span: Vec<String> = outcome
+        .labels
+        .recall
+        .iter()
+        .filter(|l| l.construct != "value")
+        .filter(|l| !l.site.as_ref().is_some_and(|s| spans.contains(s)))
+        .map(|l| format!("{} {} {:?}", l.construct, l.name, l.site))
+        .collect();
+    let call_rows = outcome
+        .labels
+        .recall
+        .iter()
+        .filter(|l| l.construct != "value")
+        .count();
+    assert!(call_rows > 90, "only {call_rows} call rows");
+    assert!(
+        off_span.is_empty(),
+        "{} of {call_rows} call sites are no extracted call's span:\n{}",
+        off_span.len(),
+        off_span.join("\n")
+    );
     let r = &outcome.report;
     assert!(r.cut_short().is_empty(), "{:?}", r.cut_short());
     assert!(r.balances(), "{r:?}");
@@ -194,15 +227,16 @@ fn positions_after_non_ascii_text_name_the_right_symbols() {
         "{:?}",
         outcome.report
     );
-    // Columns are bytes, as golabel's are: `größe` starts at byte column 54
-    // of `use.ts` line 2 (UTF-16 column 52) and 69 of `wide.ts` line 3 (64).
+    // A site is the call's byte range, BOM included, as golabel's and DevMap's
+    // are: `größe()` is 9 bytes (7 UTF-16 units), at 87 in `use.ts` and 154 in
+    // `wide.ts`.
     let sites: Vec<Option<&str>> = outcome
         .labels
         .recall
         .iter()
         .map(|r| r.site.as_deref())
         .collect();
-    assert_eq!(sites, vec![Some("use.ts:2:54"), Some("wide.ts:3:69")]);
+    assert_eq!(sites, vec![Some("use.ts:87-96"), Some("wide.ts:154-163")]);
     assert!(
         outcome.report.unknown.is_empty(),
         "{:?}",
