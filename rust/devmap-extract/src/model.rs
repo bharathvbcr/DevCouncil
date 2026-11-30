@@ -750,6 +750,80 @@ pub enum ParseOutcome {
     },
 }
 
+impl ParseOutcome {
+    /// Whether this file's symbol list may be missing a declaration the source
+    /// makes: a `Partial` parse with an error region of nonzero width that
+    /// holds a name (a region in `nameless_ranges` cannot, and a zero-width
+    /// `MISSING` token consumed nothing), or an outcome whose symbols were not
+    /// parsed at all (`Failed`, `Fallback`, `Skipped`).
+    ///
+    /// The question a resolver asks before it explains a miss by absence: "no
+    /// symbol carries this name" is evidence only where every declaration was
+    /// read.
+    pub fn may_have_lost_declarations(&self) -> bool {
+        match self {
+            ParseOutcome::Clean => false,
+            ParseOutcome::Partial {
+                error_ranges,
+                nameless_ranges,
+            } => error_ranges.iter().any(|range| {
+                range.end_byte > range.start_byte && !nameless_ranges.contains(range)
+            }),
+            ParseOutcome::Failed { .. }
+            | ParseOutcome::Fallback { .. }
+            | ParseOutcome::Skipped { .. } => true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod parse_outcome_tests {
+    use super::{ParseOutcome, TextRange};
+
+    fn range(start_byte: usize, end_byte: usize) -> TextRange {
+        TextRange {
+            start_byte,
+            end_byte,
+        }
+    }
+
+    #[test]
+    fn only_a_named_region_or_an_unparsed_file_may_have_lost_a_declaration() {
+        let partial = |errors: Vec<TextRange>, nameless: Vec<TextRange>| ParseOutcome::Partial {
+            error_ranges: errors,
+            nameless_ranges: nameless,
+        };
+        assert!(!ParseOutcome::Clean.may_have_lost_declarations());
+        assert!(
+            !partial(vec![range(4, 4)], vec![]).may_have_lost_declarations(),
+            "a zero-width MISSING token consumed nothing"
+        );
+        assert!(
+            !partial(vec![range(4, 6)], vec![range(4, 6)]).may_have_lost_declarations(),
+            "a region with no identifier character cannot hold a declaration"
+        );
+        assert!(partial(vec![range(4, 6)], vec![]).may_have_lost_declarations());
+        assert!(
+            partial(vec![range(1, 2), range(4, 9)], vec![range(1, 2)])
+                .may_have_lost_declarations(),
+            "one named region is enough"
+        );
+        for unparsed in [
+            ParseOutcome::Failed {
+                reason: "x".into(),
+            },
+            ParseOutcome::Fallback {
+                reason: "x".into(),
+            },
+            ParseOutcome::Skipped {
+                reason: "x".into(),
+            },
+        ] {
+            assert!(unparsed.may_have_lost_declarations(), "{unparsed:?}");
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExtractionEngine {
     TreeSitter {

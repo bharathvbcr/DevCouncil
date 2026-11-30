@@ -26,6 +26,8 @@ mod a_kotlin_typealias_does_not_shadow_its_class;
 #[cfg(feature = "parse")]
 mod a_literal_constant_is_not_a_call_target;
 #[cfg(feature = "parse")]
+mod a_lost_declaration_is_not_no_namesake;
+#[cfg(feature = "parse")]
 mod a_prelude_type_receiver_is_not_a_value;
 #[cfg(feature = "parse")]
 mod a_receiver_call_never_binds_by_bare_name;
