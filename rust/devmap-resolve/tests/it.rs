@@ -78,6 +78,8 @@ mod go_own_package_receiver;
 #[cfg(feature = "parse")]
 mod go_package_scope;
 #[cfg(feature = "parse")]
+mod go_qualified_embedding;
+#[cfg(feature = "parse")]
 mod go_qualifier_scope;
 #[cfg(feature = "parse")]
 mod go_root_package_receiver;
