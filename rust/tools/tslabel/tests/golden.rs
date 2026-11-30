@@ -1,6 +1,7 @@
 //! tslabel on the committed TypeScript accuracy fixture, held equal to
-//! `rust/testdata/accuracy/ts.labels.json`, and on a small non-ASCII checkout
-//! whose positions must line up byte for byte. Both need node and the pinned
+//! `rust/testdata/accuracy/ts.labels.json`, on a small non-ASCII checkout
+//! whose positions must line up byte for byte, and on one that holds the
+//! destructuring, type-query and receiver rules. All three need node and the pinned
 //! compiler (`npm ci --prefix rust/tools/tslabel/shim`), so they are
 //! `#[ignore]`d: a default run reports them as not run, never as passed. Asked
 //! to run (`-- --ignored`) without them, they fail; an ignored test that was
@@ -207,20 +208,28 @@ fn destructured_imports_type_queries_and_assigned_receivers_are_uses() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("mod.ts"),
-        "export function helper(): number { return 1; }\n",
+        "export function helper(): number { return 1; }\n// Namesakes of the external names below, so their sites are asked.\nexport function rerender(): void {}\nexport function getDoc(): void {}\nexport function makeDeps() { return { helper }; }\n",
     )
     .unwrap();
     // `const { helper } = await import(...)` is the module's function; a
-    // destructured parameter is not followed (its value is the caller's).
+    // destructured parameter, or a `const` destructured from one, is not followed
+    // (its value is the caller's).
     std::fs::write(
         dir.join("dyn.ts"),
-        "export async function viaImport(): Promise<number> {\n  const { helper } = await import('./mod');\n  return helper();\n}\nexport function withDefault({ run }: { run: () => number }): number { return run(); }\n",
+        "export async function viaImport(): Promise<number> {\n  const { helper } = await import('./mod');\n  return helper();\n}\nexport function withDefault({ run }: { run: () => number }): number { return run(); }\nimport type { makeDeps } from './mod';\nexport function viaParam(deps: ReturnType<typeof makeDeps>): number { const { helper } = deps; return helper(); }\n",
     )
     .unwrap();
     // `typeof helper` in a signature is a use with no recall row.
     std::fs::write(
         dir.join("types.ts"),
         "import { helper } from './mod';\nexport function shaped(x: ReturnType<typeof helper>): number { return x; }\n",
+    )
+    .unwrap();
+    // Destructuring a value from a package the checkout does not hold is
+    // external, not unknown, so the caller stays covered.
+    std::fs::write(
+        dir.join("ext.ts"),
+        "import { render } from 'uninstalled-lib';\nexport async function useExt(): Promise<void> {\n  const { rerender } = render();\n  rerender();\n  const { getDoc } = await import('uninstalled-db');\n  getDoc();\n}\n",
     )
     .unwrap();
     // `Badge.displayName = ...` reads `Badge`.
@@ -254,9 +263,9 @@ fn destructured_imports_type_queries_and_assigned_receivers_are_uses() {
         "{rows:?}"
     );
     assert!(
-        !rows
-            .iter()
-            .any(|r| r.1.starts_with("types.ts") || r.1 == "dyn.ts::withDefault"),
+        !rows.iter().any(|r| r.1.starts_with("types.ts")
+            || r.1 == "dyn.ts::withDefault"
+            || r.1 == "dyn.ts::viaParam"),
         "{rows:?}"
     );
     let oracle = &outcome.labels.oracle[0];
@@ -269,10 +278,9 @@ fn destructured_imports_type_queries_and_assigned_receivers_are_uses() {
         oracle.uses
     );
     assert!(
-        oracle
-            .covered_callers
+        ["dyn.ts::withDefault", "dyn.ts::viaParam", "ext.ts::useExt"]
             .iter()
-            .any(|c| c == "dyn.ts::withDefault"),
+            .all(|w| oracle.covered_callers.iter().any(|c| c == w)),
         "{:?}",
         oracle.covered_callers
     );

@@ -504,7 +504,8 @@ are `#[ignore]`d because they need node and the compiler; the
 `tslabel-golden` job in `.github/workflows/ignored-tests.yml` installs the
 compiler with `npm ci` from the shim's lockfile, outside the checkout, and
 fails unless all three ran and passed. The third holds that a `const`
-destructuring of `await import(...)` binds, a destructured parameter does not,
+destructuring of `await import(...)` binds, one from a parameter does not, one
+from an uninstalled package is external,
 `typeof f` in a signature is a use, and `Card.displayName = ...` reads `Card`. `every_fixture_call_is_attributed_to_the_caller_devmap_records`
 (runs everywhere) holds the namer's caller for every call the extractor reads
 in the fixture equal to the caller the extractor records.
@@ -547,7 +548,11 @@ How it reads a checkout:
   `var` is not). A `const` object destructuring (`const { f } = await
   import('./m')`, `const { reload } = usePapers()`) is the property it
   copies, followed to the property's declaration; a destructured parameter,
-  `let` or `var`, a default value or a rest element is not followed. A call of an interface or abstract method, or of a method of a
+  a `const` destructured from a parameter (`const { h } = deps`: the value is
+  the caller's, whatever the type declares), `let` or `var`, a default value
+  or a rest element is not followed. A destructured property the checker does
+  not show (an uninstalled package's `render()`) is `external` when the value
+  comes from outside the checkout and unknown otherwise. A call of an interface or abstract method, or of a method of a
   class some checkout class extends, has `truth` `decl|impl...` from the
   language service's own implementation search. `new C()` and `<C/>` on a class
   accept `C` or `C.constructor`.

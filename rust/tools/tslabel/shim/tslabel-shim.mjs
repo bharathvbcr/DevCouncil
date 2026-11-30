@@ -570,8 +570,15 @@ class Binder {
       // destructuring binding is the property it copies.
       const alias = aliasedName(d);
       const copied = alias ? undefined : this.destructuredProperty(d);
-      if ((alias || copied !== undefined) && depth < 4) {
-        const followed = this.resolveSymbol(alias ? this.checker.getSymbolAtLocation(alias) : copied, depth + 1);
+      // No such property on the value's type: the value is outside the
+      // checkout when its root is (`const { rerender } = render(...)` with
+      // the testing library not installed), and unknown otherwise.
+      if (copied && !copied.prop && this.rootIsExternal(copied.init)) {
+        external++;
+        continue;
+      }
+      if ((alias || copied) && depth < 4) {
+        const followed = this.resolveSymbol(alias ? this.checker.getSymbolAtLocation(alias) : copied.prop, depth + 1);
         if (followed.outcome === "bound") {
           targets.push(...followed.targets);
           continue;
@@ -613,8 +620,11 @@ class Binder {
    * The property a `const` object-destructuring binding copies, or
    * `undefined` when `decl` is not one. A binding with a default value, a
    * rest element, a computed key, or a pattern in a parameter, `let` or `var`
-   * is not followed: its value is not only the property's. `null` when the
-   * checker shows no such property (the caller resolves that to unknown).
+   * is not followed: its value is not only the property's. Nor is one whose
+   * value comes from a parameter (`const { h } = deps`): that value is the
+   * caller's, whatever the parameter's type declares. Returns `{prop, init}`:
+   * the property symbol (`null` when the checker shows none) and the
+   * destructured declaration's initializer.
    */
   destructuredProperty(decl) {
     if (!ts.isBindingElement(decl) || decl.initializer || decl.dotDotDotToken) return undefined;
@@ -622,13 +632,34 @@ class Binder {
     let root = decl.parent.parent;
     while (root && ts.isBindingElement(root)) root = root.parent?.parent;
     if (!root || !ts.isVariableDeclaration(root) || !root.initializer || !ts.isVariableDeclarationList(root.parent) ||
-        !(root.parent.flags & ts.NodeFlags.Const)) {
+        !(root.parent.flags & ts.NodeFlags.Const) || this.fromParameter(root.initializer)) {
       return undefined;
     }
     const key = decl.propertyName ?? decl.name;
     if (!ts.isIdentifier(key) && !ts.isStringLiteral(key)) return undefined;
     const prop = this.checker.getPropertyOfType(this.checker.getTypeAtLocation(decl.parent), key.text);
-    return prop ?? null;
+    return { prop: prop ?? null, init: root.initializer };
+  }
+
+  /**
+   * Whether an expression reads a parameter: its leftmost name is one, or a
+   * binding initialised or destructured from one. A call's result is not.
+   */
+  fromParameter(expr, depth = 0) {
+    if (depth > 6 || !expr) return false;
+    expr = skipOuter(expr);
+    if (ts.isAwaitExpression(expr) || ts.isPropertyAccessExpression(expr) || ts.isElementAccessExpression(expr)) {
+      return this.fromParameter(expr.expression, depth + 1);
+    }
+    if (!ts.isIdentifier(expr)) return false;
+    const d = this.checker.getSymbolAtLocation(expr)?.valueDeclaration;
+    if (!d) return false;
+    if (ts.isParameter(d)) return true;
+    let v = d;
+    while (v && ts.isBindingElement(v)) v = v.parent?.parent;
+    if (v && ts.isParameter(v)) return true;
+    if (v && ts.isVariableDeclaration(v) && v.initializer) return this.fromParameter(v.initializer, depth + 1);
+    return false;
   }
 
   /** An import that did not resolve: external when no checkout package is its module. */
@@ -672,6 +703,11 @@ class Binder {
     if (depth > 6 || !expr) return false;
     expr = skipOuter(expr);
     if (ts.isPropertyAccessExpression(expr) || ts.isElementAccessExpression(expr)) return this.rootIsExternal(expr.expression, depth + 1);
+    // `await import('pkg')`: external when the specifier names no checkout module.
+    if (ts.isCallExpression(expr) && expr.expression.kind === ts.SyntaxKind.ImportKeyword) {
+      const spec = expr.arguments[0];
+      return !!spec && ts.isStringLiteralLike(spec) && this.isExternalSpecifier(spec.text);
+    }
     if (ts.isCallExpression(expr) || ts.isNewExpression(expr)) return this.rootIsExternal(expr.expression, depth + 1);
     if (ts.isAwaitExpression(expr)) return this.rootIsExternal(expr.expression, depth + 1);
     if (ts.isTaggedTemplateExpression(expr)) return this.rootIsExternal(expr.tag, depth + 1);
