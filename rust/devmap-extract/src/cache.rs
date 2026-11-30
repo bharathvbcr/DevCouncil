@@ -917,7 +917,19 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// destructured parameter's names (`{ run = spawnSync }`, `{ poll: pollFn }`)
 /// are now parameters. A v104 row would keep the dropped references, the
 /// receiverless hook calls, and parameter calls bound to a project namesake.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "105";
+///
+/// v106 is the C-family lane (ft-915ee323 track A) on top of v105: conditional C→C++ `.h` header re-parsing (with `tree-sitter-cpp`
+/// composed into `"c"` and `"objc"` payload grammar identities), `.C` C++
+/// extension routing, C/C++/ObjC `typedef` and C++ `using` alias `Struct`
+/// symbols, the `tu_private_statics` side table for non-header `static` free
+/// functions, C-family type-vs-callable and `#if` copy ID disambiguation,
+/// C++ namespace-qualified IDs, Objective-C `-`/`+` selector & category IDs,
+/// and Objective-C++ `.mm` C++ member recovery inside `@implementation`.
+/// That lane stamped its rows "103", a number main had already used for other
+/// payloads, so they land under a number no branch stamped. A v105 cache row
+/// would serve C-parsed C++ headers, miss typedef/using symbols, omit
+/// `tu_private_statics`, and keep colliding C-family IDs.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "106";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
@@ -1012,6 +1024,13 @@ pub fn grammar_version_for(language: &str) -> String {
     // the key so upgrading a linked kernel grammar invalidates warm payloads.
     if language == "notebook" {
         embedded.extend(crate::notebook::kernel_grammars());
+    }
+    // `.h` headers detected as `"c"` conditionally re-parse with `cpp`, and
+    // `.mm` Objective-C++ files sub-parse C++ fragments inside
+    // `@implementation` with `cpp`. Composing `cpp` into both keys ensures a
+    // `tree-sitter-cpp` bump invalidates warm payloads for `.h` and `.mm`.
+    if matches!(language, "c" | "objc") {
+        embedded.push("cpp");
     }
     if embedded.is_empty() {
         return base;

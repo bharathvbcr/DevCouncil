@@ -1130,8 +1130,13 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // v103 is the L-Go lane's Go extraction changes (see cache.rs).
     // The PathPolicy lane's v103 introduces PathPolicy + rule-set stamp + consolidated is_test_path.
     // v104 is both lanes' v103 payloads together (see cache.rs).
+    // v105 is the TypeScript scope changes (see cache.rs).
+    // v106 adds the C-family lane: conditional C->C++ `.h` re-parse, `.C` C++
+    // routing, `typedef`/`using` Struct symbols, `tu_private_statics`, C-family
+    // type-vs-callable and `#if` copy disambiguation, C++ namespace IDs,
+    // ObjC `-`/`+` & category IDs, and `.mm` C++ member recovery (see cache.rs).
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "105",
+        EXTRACTION_SCHEMA_VERSION, "106",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

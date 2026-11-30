@@ -69,6 +69,8 @@ mod cargo_target_roots_are_wired;
 #[cfg(feature = "parse")]
 mod cprobe;
 #[cfg(feature = "parse")]
+mod csharp_using;
+#[cfg(feature = "parse")]
 mod declarations;
 mod discovery_stays_inside_the_root;
 mod divergences_x42_names_swift;

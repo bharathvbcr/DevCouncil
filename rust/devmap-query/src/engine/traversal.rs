@@ -206,11 +206,17 @@ pub(super) enum NamesakeRead {
 }
 
 /// The name a call site would record for a symbol: the last segment of a
-/// qualified name, past `::` and past `.`. `a/job.go::YoloJob.record` and
-/// `YoloJob.record` both call `record`. `None` for an empty tail.
+/// qualified name, past `::` and past `.` (stripping any Objective-C `-`/`+`
+/// polarity prefix). `a/job.go::YoloJob.record`, `YoloJob.record`, and
+/// `o/T.m::T.-record` all call `record`. `None` for an empty tail.
 pub(super) fn bare_callee_name(symbol: &str) -> Option<&str> {
     let tail = symbol.rsplit("::").next().unwrap_or(symbol);
-    let tail = tail.rsplit('.').next().unwrap_or(tail).trim();
+    let tail = tail
+        .rsplit('.')
+        .next()
+        .unwrap_or(tail)
+        .trim()
+        .trim_start_matches(['-', '+']);
     (!tail.is_empty()).then_some(tail)
 }
 

@@ -9,21 +9,47 @@
 //! a test cannot run the old resolver, so the store is built by this tree and
 //! the one edge the old resolver would have written is added to the two places
 //! it would have been (the committed generation and the file's reuse blob),
-//! under the directory name the pre-split build used, `resolution-reuse-1`.
-//! With the constant at "1" that directory is the live one and the edge
-//! survives; at "2" it is never read.
+//! under the directory name and plain-JSON encoding the pre-split build used,
+//! `resolution-reuse-1`. Current builds write checksummed zstd frames under
+//! `devmap_resolve::resolver::resolution_reuse_dir_name()` (epoch > 1) and
+//! never read `resolution-reuse-1`.
 
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use devmap_extract::model::EdgeKind;
 use devmap_resolve::{LangFamily, Resolution, ResolvedEdge};
 
+/// RAII temporary fixture root removed when the test exits.
+struct ScratchDir(PathBuf);
+
+impl Deref for ScratchDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for ScratchDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn devmap() -> String {
     env!("CARGO_BIN_EXE_devmap").to_string()
 }
 
-fn build(root: &std::path::Path, extra: &[&str]) -> String {
+fn build(root: &Path, extra: &[&str]) -> String {
     let mut args = vec!["build", "."];
     args.extend_from_slice(extra);
     let out = Command::new(devmap())
@@ -43,9 +69,11 @@ fn build(root: &std::path::Path, extra: &[&str]) -> String {
     )
 }
 
-fn scratch(label: &str) -> std::path::PathBuf {
+fn scratch(label: &str) -> ScratchDir {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        "devmap-cstyle-epoch-{label}-{}",
+        "devmap-cstyle-epoch-{label}-{}-{seq}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&root);
@@ -59,16 +87,16 @@ fn scratch(label: &str) -> std::path::PathBuf {
     )
     .unwrap();
     std::fs::write(root.join("util/other.py"), "def f():\n    return 1\n").unwrap();
-    root
+    ScratchDir(root)
 }
 
-fn db_path(root: &std::path::Path) -> std::path::PathBuf {
+fn db_path(root: &Path) -> PathBuf {
     devmap_extract::paths::store_path(root)
 }
 
 const STALE: &str = "java/Cls.java::Cls.h>c/lib.c::only_c:Calls:0.90000";
 
-fn has_stale_edge(root: &std::path::Path) -> bool {
+fn has_stale_edge(root: &Path) -> bool {
     let store = devmap_store::Store::open(db_path(root)).unwrap();
     store
         .latest_edges_for_test()
@@ -80,22 +108,22 @@ fn has_stale_edge(root: &std::path::Path) -> bool {
 /// A store the pre-split resolver would have left behind: the stale cross-group
 /// edge is in the latest generation and in `Cls.java`'s reuse blob under
 /// `resolution-reuse-1`.
-fn warm_store_from_the_base_resolver(label: &str) -> std::path::PathBuf {
+fn warm_store_from_the_base_resolver(label: &str) -> ScratchDir {
     stage_store(label, false)
 }
 
 /// Stamp every stored payload with the extractor identity ONE BELOW this
-/// binary's, which is exactly the "v99 over a v98 store" case.
+/// binary's, simulating a store written by an older extraction schema.
 ///
-/// The field and comparison are the no-change shortcut's own: `build.rs:588`
-/// gates the early return on `store.latest_generation_payload_is_current()`,
-/// which (`devmap-store/src/db/generation.rs:582-613`) compares each latest
-/// payload's `file_payloads.analyzer_version` with
-/// `devmap_extract::cache::current_payload_identity(language).1`, that is
-/// `"{ANALYZER_VERSION}:extract-v{EXTRACTION_SCHEMA_VERSION}"`
-/// (`devmap-extract/src/cache.rs:875`). The value written here is that string
-/// with the schema number lowered by one, per language.
-fn stamp_older_extractor(root: &std::path::Path) {
+/// The field and comparison are the no-change shortcut's own: `build` gates the
+/// early return on `Store::latest_generation_payload_is_current`, which compares
+/// each latest payload's `file_payloads.analyzer_version` with
+/// `devmap_extract::cache::current_payload_identity(language).1`
+/// (`"{ANALYZER_VERSION}:extract-v{EXTRACTION_SCHEMA_VERSION}"`).
+///
+/// Raw SQL is required here because production `Store` intentionally exposes no
+/// public mutator to backdate stored payload identities or epochs.
+fn stamp_older_extractor(root: &Path) {
     let conn = rusqlite::Connection::open(db_path(root)).unwrap();
     let languages: Vec<String> = conn
         .prepare("SELECT DISTINCT language FROM file_payloads")
@@ -133,8 +161,9 @@ fn stamp_older_extractor(root: &std::path::Path) {
 /// Overwrite (or, with `None`, remove) the resolver identity the store's own
 /// write path stamped into the latest generation's `analysis_json`. This is the
 /// store as an older binary left it: `Some("1")` is a generation resolved under
-/// epoch 1, `None` one written before the stamp existed.
-fn stamp_resolver(root: &std::path::Path, epoch: Option<&str>) {
+/// epoch 1, `None` one written before the stamp existed. Raw SQL is required
+/// because `Store` intentionally exposes no public mutator to backdate epochs.
+fn stamp_resolver(root: &Path, epoch: Option<&str>) {
     let conn = rusqlite::Connection::open(db_path(root)).unwrap();
     let changed = match epoch {
         Some(epoch) => conn.execute(
@@ -152,7 +181,7 @@ fn stamp_resolver(root: &std::path::Path, epoch: Option<&str>) {
     assert_eq!(changed, 1);
 }
 
-fn status_json(root: &std::path::Path, extra: &[&str]) -> serde_json::Value {
+fn status_json(root: &Path, extra: &[&str]) -> serde_json::Value {
     let mut args = vec!["--json", "status"];
     args.extend_from_slice(extra);
     let out = Command::new(devmap())
@@ -168,7 +197,7 @@ fn status_json(root: &std::path::Path, extra: &[&str]) -> serde_json::Value {
     serde_json::from_slice(&out.stdout).expect("status prints one JSON document")
 }
 
-fn stage_store(label: &str, older_extractor: bool) -> std::path::PathBuf {
+fn stage_store(label: &str, older_extractor: bool) -> ScratchDir {
     let root = scratch(label);
     build(&root, &[]);
     assert!(
@@ -213,7 +242,9 @@ fn stage_store(label: &str, older_extractor: bool) -> std::path::PathBuf {
     .unwrap();
 
     // The committed generation. `generation_edges` is a view over the
-    // time-versioned `edge_rows`; an open row is one with no `valid_to`.
+    // time-versioned `edge_rows`; an open row is one with no `valid_to`. Raw
+    // SQL is required because `Store` has no public API to inject a forged
+    // pre-split cross-family edge directly into an existing generation.
     let conn = rusqlite::Connection::open(db_path(&root)).unwrap();
     let added = conn
         .execute(
@@ -242,7 +273,7 @@ fn stage_store(label: &str, older_extractor: bool) -> std::path::PathBuf {
 
 /// The resolving build removes every `resolution-reuse-<other epoch>` directory
 /// (`remove_old_reuse_epochs`), so the pre-split `resolution-reuse-1` is gone.
-fn assert_legacy_reuse_dir_removed(root: &std::path::Path) {
+fn assert_legacy_reuse_dir_removed(root: &Path) {
     let legacy = devmap_extract::paths::state_dir(root).join("resolution-reuse-1");
     assert!(
         devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH == "1" || !legacy.exists(),
@@ -251,7 +282,7 @@ fn assert_legacy_reuse_dir_removed(root: &std::path::Path) {
     );
 }
 
-fn edit_unrelated_file(root: &std::path::Path) {
+fn edit_unrelated_file(root: &Path) {
     std::fs::write(root.join("util/other.py"), "def f():\n    return 2\n").unwrap();
 }
 

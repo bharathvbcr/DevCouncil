@@ -37,18 +37,14 @@ use serde_json::Value;
 
 /// Two import-blind source files and three files no grammar reads.
 ///
-/// C# and SQL, not the Java, Terraform or Swift this test has previously
-/// used. Those gained import extraction and are no longer import-blind at
-/// all, which would have made the assertions below pass for the wrong reason
-/// — zero equals zero. C# is a documented decline; SQL is the remaining
-/// fallback grammar that extracts calls but not imports.
+/// SQL (two files), not Java, Terraform, Swift or C#. Those gained import
+/// extraction and are no longer import-blind at all, which would have made the
+/// assertions below pass for the wrong reason — zero equals zero. SQL is the
+/// remaining clean-parsing grammar that extracts calls but not imports.
 fn corpus() -> Vec<Extraction> {
     vec![
-        extract_file(
-            "src/Helper.cs",
-            "using System;\n\npublic class Helper {\n    public void Run() {}\n}\n",
-        ),
         extract_file("queries/report.sql", "SELECT helper(name) FROM widgets;\n"),
+        extract_file("queries/summary.sql", "SELECT count(*) FROM widgets;\n"),
         extract_file("README.md", "# Title\n\nProse, and no imports.\n"),
         extract_file("data/config.json", "{\"a\": 1}\n"),
         extract_file("ci/pipeline.yaml", "steps:\n  - run: make\n"),
@@ -173,14 +169,14 @@ fn only_source_files_are_charged_as_import_blind() {
         .collect();
     assert_eq!(
         expected,
-        vec!["src/Helper.cs", "queries/report.sql"],
+        vec!["queries/report.sql", "queries/summary.sql"],
         "fixture assumption: these are the two import-blind source files, and \
          the count below is about them and not about any other two"
     );
     assert_eq!(
         excluded,
         expected.len() as u64,
-        "the C# file and the SQL file are import-blind; the README, the JSON \
+        "the two SQL files are import-blind; the README, the JSON \
          and the YAML are not source and were never candidates"
     );
 

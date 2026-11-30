@@ -25,7 +25,14 @@ use super::*;
 /// local factory bindings, aliases, chained calls, and composed local-factory
 /// spreads) resolve against `"<factory>()"` object facts while deferring when a
 /// factory declares an explicit nominal class/interface return type.
-pub const RESOLUTION_REUSE_EPOCH: &str = "5";
+/// 6: plain-C `.h` callers are gated by effective grammar (`code_language_of`),
+/// C/C++ TU-private `static` free functions are hidden across files, Objective-C
+/// bare C calls inside `@implementation` exclude ObjC methods, and C++
+/// namespaced types normalize their bare type key in `type_methods`/`supertypes`.
+/// 7: 6's rules merged onto main's (ft-915ee323 track A). Two branches stamped
+/// 6 over different rules (track A and lrust/integrate), so the merge takes a
+/// number neither stamped.
+pub const RESOLUTION_REUSE_EPOCH: &str = "7";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -530,6 +537,7 @@ impl Resolver {
                         if let Some(target_symbol) = self.local_extracted_callee(
                             &ext.file_path,
                             family,
+                            &ext.language,
                             call.caller_symbol.as_deref(),
                             &call.callee_name,
                         ) {
@@ -559,14 +567,18 @@ impl Resolver {
                         } else if let Some(binding) =
                             ext.local_binding_at(call.span.start_byte, &call.callee_name)
                         {
+                            // Java has separate variable and method namespaces
+                            // (JLS 6.4.1 / probe J10): a local variable or
+                            // parameter never shadows a bare method call
+                            // `name(..)` regardless of whether its type is known.
                             // A Kotlin value of a declared, non-function type is
                             // not what `name(..)` calls unless the type declares
                             // `invoke` (asked above): `privacyMode: PrivacyMode =
                             // privacyMode()` and `text(context, text)` both call
                             // the *function* beside a parameter of that name.
-                            // Only a value of unknown or function type shadows.
-                            let typed_non_invokable =
-                                family == LangFamily::Kotlin && binding.declared_type.is_some();
+                            // Only a Kotlin value of unknown or function type shadows.
+                            let typed_non_invokable = family == LangFamily::Java
+                                || (family == LangFamily::Kotlin && binding.declared_type.is_some());
                             if !typed_non_invokable {
                                 resolution = Some(Arc::new(Resolution::Unresolved {
                                     reason: "the callee is a local binding whose value is not known".to_string(),
@@ -581,6 +593,8 @@ impl Resolver {
                     // type that lives outside the index binds nothing in it.
                     // What it cannot tell falls through to the rungs below.
                     let mut go_class: Option<UnresolvedClass> = None;
+                    let mut cpp_class: Option<UnresolvedClass> = None;
+                    let mut csharp_class: Option<UnresolvedClass> = None;
                     // A Rust receiver typed to an indexed struct or enum that
                     // declares, derefs to, inherits and is blanket-supplied no
                     // member of this name (set by the typed-receiver rung).
@@ -1072,6 +1086,7 @@ impl Resolver {
                     // real method one fewer caller than it has.
                     if resolution.is_none()
                         && call.receiver_expr.is_none()
+                        && ext.language != "java"
                         && !self.rust_import_rung_declines(family, &ext.file_path, &call.callee_name, Site::of(call.span.start_byte))
                     {
                         if let Some((target_f, target_sym)) = self.import_binding_for_site(
@@ -1094,8 +1109,17 @@ impl Resolver {
                             } else {
                                 target_sym
                             };
-                            if let Some((resolved_file, resolved_sym)) =
-                                self.lookup_in_package(target_f, target_sym)
+                            if let Some((resolved_file, resolved_sym)) = self
+                                .lookup_in_package(target_f, target_sym)
+                                .filter(|(resolved_file, resolved_sym)| {
+                                    family != LangFamily::CStyle
+                                        || self.candidate_is_visible_from(
+                                            family,
+                                            &ext.file_path,
+                                            resolved_file,
+                                            resolved_sym,
+                                        )
+                                })
                             {
                                 resolution = Some(Arc::new(Resolution::ImportScoped {
                                     target_symbol: resolved_sym,
@@ -1311,7 +1335,15 @@ impl Resolver {
                                             } else {
                                                 self.lookup_module_member(target_f, &method)
                                             }
-                                        }).flatten();
+                                        }).flatten().filter(|(resolved_file, resolved_sym)| {
+                                            family != LangFamily::CStyle
+                                                || self.candidate_is_visible_from(
+                                                    family,
+                                                    &ext.file_path,
+                                                    resolved_file,
+                                                    resolved_sym,
+                                                )
+                                        });
                                         if let Some((resolved_file, resolved_sym)) = member {
                                             resolution = Some(Arc::new(Resolution::ImportScoped {
                                                 target_symbol: resolved_sym,
@@ -1398,6 +1430,38 @@ impl Resolver {
                         }
                     }
 
+                    // 2b'''. C++ `using` declarations/directives and enclosing-namespace
+                    // lookup (M2 + M3, `cpp_using.rs`). Runs before `SameFile` so
+                    // block-scoped `using ext::f;` shadows an outer same-file global `f`
+                    // (C7) and enclosing namespace `n::f` hides global `f` (C5), while
+                    // class members still hide outer `using` (C8). Returns `Unmodelled`
+                    // when no `using`/namespace evidence applies so ADL (`C9`) and
+                    // transitive includes (`C11`) keep the existing global ladder.
+                    if resolution.is_none()
+                        && family == LangFamily::CStyle
+                        && call.receiver_expr.is_none()
+                        && cpp_using::is_cpp_extraction(ext)
+                    {
+                        match self.resolve_cpp_bare_call(ext, call) {
+                            cpp_using::CppBareVerdict::Bind(found) => {
+                                resolution = Some(Arc::new(found));
+                            }
+                            cpp_using::CppBareVerdict::External { module, reason } => {
+                                resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                cpp_class = Some(UnresolvedClass::External { module });
+                            }
+                            cpp_using::CppBareVerdict::Ambiguous { class, reason } => {
+                                resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                cpp_class = Some(class);
+                            }
+                            cpp_using::CppBareVerdict::PreM2Unmodelled { reason } => {
+                                resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                cpp_class = Some(self.bare_name_miss(&ext.file_path, &call.callee_name));
+                            }
+                            cpp_using::CppBareVerdict::Unmodelled => {}
+                        }
+                    }
+
                     // 2c. Same-file symbol resolution.
                     //
                     // Runs *after* the import rungs and only for a call this file
@@ -1434,20 +1498,22 @@ impl Resolver {
                             .is_none_or(Self::receiver_is_self)
                     {
                         if call.receiver_expr.is_none() {
-                            if let Some(target_symbol) = self
-                                .lexical_call_target(&ext.file_path, family, call.caller_symbol.as_deref(), &call.callee_name)
-                                .filter(|_| {
-                                    !self.rust_same_file_rung_declines(family, &ext.file_path, &call.callee_name, Site::of(call.span.start_byte))
-                                })
-                                .filter(|identity| {
-                                    !self.file_declares_as(&ext.file_path, identity, |kind| {
-                                        Self::never_a_call_target(family, kind)
+                            if ext.language != "java" {
+                                if let Some(target_symbol) = self
+                                    .lexical_call_target(&ext.file_path, family, &ext.language, call.caller_symbol.as_deref(), &call.callee_name)
+                                    .filter(|_| {
+                                        !self.rust_same_file_rung_declines(family, &ext.file_path, &call.callee_name, Site::of(call.span.start_byte))
                                     })
-                                })
-                            {
-                                resolution = Some(Arc::new(Resolution::SameFile {
-                                    target_symbol, target_file: ext.file_path.clone(),
-                                }));
+                                    .filter(|identity| {
+                                        !self.file_declares_as(&ext.file_path, identity, |kind| {
+                                            Self::never_a_call_target(family, kind)
+                                        })
+                                    })
+                                {
+                                    resolution = Some(Arc::new(Resolution::SameFile {
+                                        target_symbol, target_file: ext.file_path.clone(),
+                                    }));
+                                }
                             }
                         } else if self.bare_name_is_in_scope(&ext.file_path, family, call.caller_symbol.as_deref(), &call.callee_name)
                             && self.symbol_kind_in(&ext.file_path, &call.callee_name) == Some(SymbolKind::Method) {
@@ -1515,6 +1581,92 @@ impl Resolver {
                                 resolution = Some(self.dispatch_through_interface(
                                     ext, call, sink, &own, direct, targets,
                                 ));
+                            }
+                        }
+                    }
+
+                    // 2c''. C++ qualified call routing (`ns::f()`, `a::b::f()`,
+                    // `alias::f()`, `::f()`, `a::S::m()`). Runs before Rung 2d so
+                    // namespace-qualified calls and namespace aliases bind to their
+                    // exact namespace rather than falling through to bare type lookup.
+                    if resolution.is_none()
+                        && family == LangFamily::CStyle
+                        && cpp_using::is_cpp_extraction(ext)
+                    {
+                        if let Some(recv) = call.receiver_expr.as_deref() {
+                            match self.resolve_cpp_qualified_call(ext, call, recv) {
+                                cpp_using::CppQualifiedVerdict::Bind(found) => {
+                                    resolution = Some(Arc::new(found));
+                                }
+                                cpp_using::CppQualifiedVerdict::External { module, reason } => {
+                                    resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                    cpp_class = Some(UnresolvedClass::External { module });
+                                }
+                                cpp_using::CppQualifiedVerdict::Ambiguous { reason } => {
+                                    resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                    cpp_class = Some(UnresolvedClass::Unresolved);
+                                }
+                                cpp_using::CppQualifiedVerdict::Unresolved { reason } => {
+                                    resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                    cpp_class = Some(self.bare_name_miss(&ext.file_path, &call.callee_name));
+                                }
+                                cpp_using::CppQualifiedVerdict::Unmatched => {}
+                            }
+                        }
+                    }
+
+                    // 2c'''. C# `using static` / `using Alias = ...` / `using Ns;` /
+                    // enclosing-namespace lookup (`csharp_using.rs`, strictly
+                    // `LangFamily::CSharp`). Bare calls run after `SameFile` +
+                    // `ImplicitReceiver` (enclosing/inherited class members hide
+                    // `using static` in C#) and before `UniqueGlobal`; qualified calls
+                    // run before Rung 2d so aliases and namespace-qualified receivers
+                    // bind cleanly instead of falling through to bare type lookup.
+                    if resolution.is_none() && family == LangFamily::CSharp {
+                        if let Some(recv) = call.receiver_expr.as_deref() {
+                            match self.resolve_csharp_qualified_call(ext, call, recv) {
+                                csharp_using::CSharpQualifiedVerdict::Bind(found) => {
+                                    resolution = Some(Arc::new(found));
+                                }
+                                csharp_using::CSharpQualifiedVerdict::External {
+                                    module,
+                                    reason,
+                                } => {
+                                    resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                    csharp_class = Some(UnresolvedClass::External { module });
+                                }
+                                csharp_using::CSharpQualifiedVerdict::Ambiguous { reason } => {
+                                    resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                    csharp_class = Some(UnresolvedClass::Unresolved);
+                                }
+                                csharp_using::CSharpQualifiedVerdict::Unresolved { reason } => {
+                                    resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                    csharp_class = Some(self.bare_name_miss(&ext.file_path, &call.callee_name));
+                                }
+                                csharp_using::CSharpQualifiedVerdict::Unmodelled { reason } => {
+                                    resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                    csharp_class = Some(self.bare_name_miss(&ext.file_path, &call.callee_name));
+                                }
+                                csharp_using::CSharpQualifiedVerdict::Unmatched => {}
+                            }
+                        } else {
+                            match self.resolve_csharp_bare_call(ext, call) {
+                                csharp_using::CSharpBareVerdict::Bind(found) => {
+                                    resolution = Some(Arc::new(found));
+                                }
+                                csharp_using::CSharpBareVerdict::External { module, reason } => {
+                                    resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                    csharp_class = Some(UnresolvedClass::External { module });
+                                }
+                                csharp_using::CSharpBareVerdict::Ambiguous { class, reason } => {
+                                    resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                    csharp_class = Some(class);
+                                }
+                                csharp_using::CSharpBareVerdict::Unmodelled { reason } => {
+                                    resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                    csharp_class = Some(self.bare_name_miss(&ext.file_path, &call.callee_name));
+                                }
+                                csharp_using::CSharpBareVerdict::PassThrough => {}
                             }
                         }
                     }
@@ -1795,7 +1947,7 @@ impl Resolver {
                     // lambda-literal spans, so the rung would bind the
                     // enclosing class's member at ReceiverType 1.0 wrongly.
                     if resolution.is_none()
-                        && matches!(family, LangFamily::Swift | LangFamily::Java)
+                        && family == LangFamily::Swift
                         && call.receiver_expr.is_none()
                         && ext
                             .local_binding_at(call.span.start_byte, &call.callee_name)
@@ -1818,23 +1970,11 @@ impl Resolver {
                                 caller,
                                 &call.callee_name,
                             ) {
-                                if family == LangFamily::Swift
-                                    || self.jvm_bare_member_is_provable(
-                                        &ext.file_path,
-                                        family,
-                                        caller,
-                                        &call.callee_name,
-                                        &target_file,
-                                        &target_symbol,
-                                        &receiver_type,
-                                    )
-                                {
-                                    resolution = Some(Arc::new(Resolution::ReceiverType {
-                                        target_symbol,
-                                        target_file,
-                                        receiver_type,
-                                    }));
-                                }
+                                resolution = Some(Arc::new(Resolution::ReceiverType {
+                                    target_symbol,
+                                    target_file,
+                                    receiver_type,
+                                }));
                             }
                         }
                     }
@@ -1924,6 +2064,19 @@ impl Resolver {
                     // same *spelling* as a repository declaration is not
                     // evidence of that declaration. Declining leaves the site
                     // to `classify_unresolved`, which names the evidence.
+                    //
+                    // Java asks the route verdict instead: a bare Java call reaches a method
+                    // through the enclosing-type chain or a static import, and a type through
+                    // an import or its package, never through a namesake elsewhere
+                    // (`cstyle-import-using-lookup-rules.md`, J-R1..J-R5). It always answers, a
+                    // binding or an abstention that names its shape, so the rung below is
+                    // never reached for Java.
+                    let java_bare = resolution.is_none()
+                        && call.receiver_expr.is_none()
+                        && ext.language == "java";
+                    if java_bare {
+                        resolution = Some(Arc::new(self.java_bare_call_resolution(ext, call)));
+                    }
                     if resolution.is_none()
                         && call.receiver_expr.is_none()
                         && !self.bare_name_has_other_evidence(
@@ -1977,7 +2130,10 @@ impl Resolver {
                             if !out_of_scope
                                 && !self.plain_c_caller_declines_method(
                                     family,
-                                    &ext.file_path,
+                                    devmap_extract::model::code_language_of(
+                                        &ext.language,
+                                        &ext.engine,
+                                    ),
                                     &call.callee_name,
                                     target_f,
                                     target_identity,
@@ -2121,7 +2277,7 @@ impl Resolver {
                         let class = if typed_member_absent {
                             UnresolvedClass::UnresolvedMember
                         } else {
-                            go_class.unwrap_or_else(|| {
+                            cpp_class.or(csharp_class).or(go_class).unwrap_or_else(|| {
                                 match self.classify_unresolved(
                                     &ext.file_path,
                                     family,
@@ -2224,6 +2380,26 @@ impl Resolver {
                     ));
                 }
 
+                // Java field/param/local declarations emit both a declaration-span
+                // `Type` reference carrying `assigned_to` (for `declared_types`
+                // receiver inference) and a leaf `Type` reference (`assigned_to: None`)
+                // on the written `type_identifier` inside that span. When the type is
+                // unresolved, only the written leaf owns the ledger row so one written
+                // type (`Map.Entry<String, String> e;`) produces one `Entry` row.
+                let mut java_type_leaf_spans: std::collections::HashMap<&str, Vec<(usize, usize)>> =
+                    std::collections::HashMap::new();
+                if ext.language == "java" {
+                    for reference in &ext.references {
+                        if reference.kind == ReferenceKind::Type && reference.assigned_to.is_none()
+                        {
+                            java_type_leaf_spans
+                                .entry(reference.name.as_str())
+                                .or_default()
+                                .push((reference.span.start_byte, reference.span.end_byte));
+                        }
+                    }
+                }
+
                 for reference in &ext.references {
                     if matches!(
                         reference.kind,
@@ -2301,6 +2477,35 @@ impl Resolver {
                         edges.push(edge);
                         continue;
                     }
+                    // A Java package-prefix segment of a written type (`p` of `p.Repo`,
+                    // `java`/`util` of `java.util.Map`) names no declaration, so
+                    // declining it is no failed attribution; an unbound class qualifier
+                    // (`Map` of `Map.Entry` under `import java.util.Map;`) keeps its
+                    // ledger row (§10.2 rule 2, BLOCK #3).
+                    if ext.language == "java"
+                        && reference.kind == ReferenceKind::TypeQualifier
+                        && self.java_type_qualifier_is_package_segment(ext, reference)
+                    {
+                        continue;
+                    }
+                    // A Java declaration-level `assigned_to` `Type` reference (`langfields`)
+                    // duplicates the leaf `type_identifier` reference inside its span; let
+                    // the leaf own the single unresolved ledger row so one written type is
+                    // counted once (pre-existing NIT-3).
+                    if ext.language == "java"
+                        && reference.kind == ReferenceKind::Type
+                        && reference.assigned_to.is_some()
+                        && java_type_leaf_spans
+                            .get(reference.name.as_str())
+                            .is_some_and(|spans| {
+                                spans.iter().any(|&(start, end)| {
+                                    start >= reference.span.start_byte
+                                        && end <= reference.span.end_byte
+                                })
+                            })
+                    {
+                        continue;
+                    }
                     // R5, the same rule the call ladder above obeys. A reference
                     // the ladder *ran* and could not attribute used to be
                     // dropped, so the ledger `devmap build` prints covered one
@@ -2359,42 +2564,94 @@ impl Resolver {
                             reference.receiver_expr.as_deref(),
                         )
                     };
-                    let class = self.classify_unresolved(
-                        &ext.file_path,
-                        family,
-                        name,
-                        reference.receiver_expr.as_deref(),
-                        &source_symbol,
-                        position,
-                    );
+                    let class = if ext.language == "java"
+                        && matches!(
+                            reference.kind,
+                            ReferenceKind::Type | ReferenceKind::TypeQualifier
+                        )
+                        && self.java_in_scope_type_parameter(
+                            &ext.file_path,
+                            reference.span.start_byte,
+                            name,
+                        ) {
+                        UnresolvedClass::LocalBinding
+                    } else {
+                        self.classify_unresolved(
+                            &ext.file_path,
+                            family,
+                            name,
+                            reference.receiver_expr.as_deref(),
+                            &source_symbol,
+                            position,
+                        )
+                    };
                     // A `java.lang` spelling this file may bind as a type
-                    // parameter is left unexplained, and says so.
+                    // parameter (on a pre-`JavaFacts` extraction) is left
+                    // unexplained, and says so.
                     let type_parameter_doubt = matches!(class, UnresolvedClass::Unresolved)
                         && matches!(
                             reference.kind,
                             ReferenceKind::Type | ReferenceKind::TypeQualifier
                         )
+                        && !self.file_has_java_facts(&ext.file_path)
                         && self.is_possibly_a_type_parameter(&ext.file_path, name);
+                    // A Java type, heritage, or class-qualifier reference the route
+                    // verdict declined says why (an external class, external supertype,
+                    // in-scope type parameter, two sources, pre-TypeQualifier payload,
+                    // or no route): the ledger carries that exact reason.
+                    let java_reason = (ext.language == "java")
+                        .then(|| self.java_type_reference_resolution(ext, reference))
+                        .flatten()
+                        .and_then(|resolution| match resolution {
+                            Resolution::Unresolved { reason } => Some(reason),
+                            _ => None,
+                        });
+                    let (csharp_ref_class, csharp_ref_reason) = if family == LangFamily::CSharp
+                        && matches!(
+                            reference.kind,
+                            ReferenceKind::Type
+                                | ReferenceKind::Heritage
+                                | ReferenceKind::HeritageInterface
+                                | ReferenceKind::Constructor
+                        ) {
+                        match self.resolve_csharp_type_reference(ext, reference) {
+                            csharp_using::CSharpTypeRefVerdict::External { module, reason } => {
+                                (Some(UnresolvedClass::External { module }), Some(reason))
+                            }
+                            csharp_using::CSharpTypeRefVerdict::Ambiguous { reason } => {
+                                (Some(UnresolvedClass::Unresolved), Some(reason))
+                            }
+                            csharp_using::CSharpTypeRefVerdict::Unmodelled { reason } => {
+                                (Some(self.bare_name_miss(&ext.file_path, name)), Some(reason))
+                            }
+                            csharp_using::CSharpTypeRefVerdict::Bind(_)
+                            | csharp_using::CSharpTypeRefVerdict::PassThrough => (None, None),
+                        }
+                    } else {
+                        (None, None)
+                    };
                     unresolved.push(UnresolvedReference {
                         source_file: ext.file_path.clone(),
                         source_symbol,
                         callee_name: name.to_string(),
                         kind: UnresolvedKind::Reference,
                         resolution: Resolution::Unresolved {
-                            reason: format!(
-                                "no resolution rung matched {:?} reference {:?} in {} family {:?}{}",
-                                reference.kind,
-                                name,
-                                ext.file_path,
-                                family,
-                                if type_parameter_doubt {
-                                    ": possibly a type parameter"
-                                } else {
-                                    ""
-                                }
-                            ),
+                            reason: java_reason.or(csharp_ref_reason).unwrap_or_else(|| {
+                                format!(
+                                    "no resolution rung matched {:?} reference {:?} in {} family {:?}{}",
+                                    reference.kind,
+                                    name,
+                                    ext.file_path,
+                                    family,
+                                    if type_parameter_doubt {
+                                        ": possibly a type parameter"
+                                    } else {
+                                        ""
+                                    }
+                                )
+                            }),
                         },
-                        class,
+                        class: csharp_ref_class.unwrap_or(class),
                         receiver: reference.receiver_expr.clone(),
                         site: Some(SiteBytes::of(&reference.span)),
                     });

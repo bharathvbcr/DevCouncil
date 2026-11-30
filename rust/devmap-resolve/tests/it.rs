@@ -26,6 +26,7 @@ mod a_kotlin_typealias_does_not_shadow_its_class;
 #[cfg(feature = "parse")]
 mod a_literal_constant_is_not_a_call_target;
 #[cfg(feature = "parse")]
+mod a_lost_declaration_at_a_using_rung;
 mod a_lost_declaration_is_not_no_namesake;
 #[cfg(feature = "parse")]
 mod a_prelude_type_receiver_is_not_a_value;
@@ -48,6 +49,8 @@ mod attack_kotlin_recall;
 #[cfg(feature = "parse")]
 mod audit_regressions;
 #[cfg(feature = "parse")]
+mod c_static_visibility;
+#[cfg(feature = "parse")]
 mod calls_target_callables_only;
 #[cfg(feature = "parse")]
 mod captured_receiver_attribution;
@@ -56,7 +59,13 @@ mod commonjs_member_exports;
 #[cfg(feature = "parse")]
 mod commonjs_require_bindings;
 #[cfg(feature = "parse")]
+mod cpp_using_routing;
+#[cfg(feature = "parse")]
+mod csharp_using_routing;
+#[cfg(feature = "parse")]
 mod cstyle_family_split;
+#[cfg(feature = "parse")]
+mod cstyle_objc_and_cpp_namespaces;
 #[cfg(feature = "parse")]
 mod dead_hardening_characterization;
 #[cfg(feature = "parse")]
@@ -313,6 +322,8 @@ mod every_test_file_is_a_module {
     }
 }
 #[cfg(feature = "parse")]
+mod attack_cstyle_java;
+#[cfg(feature = "parse")]
 mod attack_resolver_bundle;
 #[cfg(feature = "parse")]
 mod attack_resolver_bundle2;
@@ -330,4 +341,6 @@ mod attack_tsj_edges;
 mod corpus_dump_attack;
 #[cfg(feature = "parse")]
 mod field_declared_type_leak_across_classes;
+#[cfg(feature = "parse")]
+mod java_route_verdict;
 mod rust_compile_fail_record;

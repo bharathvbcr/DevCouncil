@@ -207,3 +207,9 @@ required-features = ["parse"]
 [[test]]
 name = "policy_rule_set_and_excluded_status"
 required-features = ["parse"]
+
+# C/C++ header re-parse and TU-private statics (extraction v106) round-trip tests build a
+# real Store from extracted source.
+[[test]]
+name = "c_header_reparse_and_statics_roundtrip"
+required-features = ["parse"]

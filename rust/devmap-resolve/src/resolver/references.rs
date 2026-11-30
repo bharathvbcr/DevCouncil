@@ -275,6 +275,15 @@ impl Resolver {
             }
         }
 
+        // C++ namespace-qualified or alias-qualified non-call reference
+        // (`&a::b::foo`, `alias::MyType`).
+        if family == LangFamily::CStyle && cpp_using::is_cpp_extraction(ext) {
+            if let Some(edge) = self.resolve_cpp_qualified_reference(ext, reference, receiver, name)
+            {
+                return Some(edge);
+            }
+        }
+
         // X47. 1b, the reference half of X42: an implicit receiver dispatches
         // on the type the reference is written inside. `bus.subscribe(
         // self.on_done)` names `Service.on_done` — the method used as a value —
@@ -546,6 +555,65 @@ impl Resolver {
         if name.is_empty() {
             return None;
         }
+        // Java type, heritage, constructor, and qualifier references are answered
+        // directly by the Java route verdict in exact JLS rank order (rank 1
+        // qualified -> rank 2 local/type-param -> rank 3 enclosing/inherited ->
+        // rank 4 explicit import -> rank 5 same package -> rank 6 star -> rank 7
+        // java.lang), before the generic same-file / import_bindings rungs below
+        // can preempt rank 2/3 or bind a bare qualifier segment.
+        if ext.language == "java"
+            && matches!(
+                reference.kind,
+                ReferenceKind::Type
+                    | ReferenceKind::Heritage
+                    | ReferenceKind::HeritageInterface
+                    | ReferenceKind::Constructor
+                    | ReferenceKind::TypeQualifier
+            )
+        {
+            let resolution = self.java_type_reference_resolution(ext, reference)?;
+            let (target_file, target_symbol) = resolution.target()?;
+            let (target_file, target_symbol) = (target_file.to_string(), target_symbol.to_string());
+            return Some(self.reference_edge(
+                ext,
+                &target_file,
+                &target_symbol,
+                reference,
+                resolution,
+            ));
+        }
+        // C# `using` / `using Alias = ...` / enclosing-namespace lookup for
+        // Type, Heritage, and Constructor references (strictly `LangFamily::CSharp`).
+        if family == LangFamily::CSharp
+            && matches!(
+                reference.kind,
+                ReferenceKind::Type
+                    | ReferenceKind::Heritage
+                    | ReferenceKind::HeritageInterface
+                    | ReferenceKind::Constructor
+            )
+        {
+            match self.resolve_csharp_type_reference(ext, reference) {
+                csharp_using::CSharpTypeRefVerdict::Bind(resolution) => {
+                    let (target_file, target_symbol) = resolution.target()?;
+                    let (target_file, target_symbol) =
+                        (target_file.to_string(), target_symbol.to_string());
+                    return Some(self.reference_edge(
+                        ext,
+                        &target_file,
+                        &target_symbol,
+                        reference,
+                        resolution,
+                    ));
+                }
+                csharp_using::CSharpTypeRefVerdict::External { .. }
+                | csharp_using::CSharpTypeRefVerdict::Ambiguous { .. }
+                | csharp_using::CSharpTypeRefVerdict::Unmodelled { .. } => {
+                    return None;
+                }
+                csharp_using::CSharpTypeRefVerdict::PassThrough => {}
+            }
+        }
         if matches!(
             reference.kind,
             ReferenceKind::Name | ReferenceKind::Call | ReferenceKind::Constructor
@@ -683,12 +751,22 @@ impl Resolver {
         let implicit_receiver = false;
 
         if receiver.is_none() {
-            if let Some(identity) = self.lexical_target(
-                &ext.file_path,
-                family,
-                reference.enclosing_symbol.as_deref(),
-                name,
-            ) {
+            let lexical = if family == LangFamily::CStyle && prefer_types {
+                self.lexical_type_target(
+                    &ext.file_path,
+                    family,
+                    reference.enclosing_symbol.as_deref(),
+                    name,
+                )
+            } else {
+                self.lexical_target(
+                    &ext.file_path,
+                    family,
+                    reference.enclosing_symbol.as_deref(),
+                    name,
+                )
+            };
+            if let Some(identity) = lexical {
                 if self.file_declares_as(&ext.file_path, &identity, |kind| {
                     !prefer_types || is_lexical_type(kind)
                 }) {
@@ -746,8 +824,17 @@ impl Resolver {
             .filter(|_| receiver.is_none())
         {
             if let Some((target_f, target_sym)) = bindings.get(name) {
-                if let Some((resolved_file, resolved_sym)) =
-                    self.lookup_in_package(target_f, target_sym)
+                if let Some((resolved_file, resolved_sym)) = self
+                    .lookup_in_package(target_f, target_sym)
+                    .filter(|(resolved_file, resolved_sym)| {
+                        family != LangFamily::CStyle
+                            || self.candidate_is_visible_from(
+                                family,
+                                &ext.file_path,
+                                resolved_file,
+                                resolved_sym,
+                            )
+                    })
                 {
                     return Some(self.reference_edge(
                         ext,
@@ -858,6 +945,25 @@ impl Resolver {
         // `a_bare_name_still_does_not_reach_another_package` holds the other
         // half, so moving this cannot quietly become deleting it.
         if matches!(reference.kind, ReferenceKind::Name) {
+            // §10.3: a bare Java class name used as a static receiver
+            // (`Tag.SelfClose`, `Tag.of(...)`) resolves through the Java Type
+            // namespace (same package + imports + enclosing types) when not
+            // shadowed by a local binding.
+            if ext.language == "java" && reference.receiver_expr.is_none() {
+                if let Some(resolution) = self.java_static_receiver_resolution(ext, reference) {
+                    if let Some((target_file, target_symbol)) = resolution.target() {
+                        let (target_file, target_symbol) =
+                            (target_file.to_string(), target_symbol.to_string());
+                        return Some(self.reference_edge(
+                            ext,
+                            &target_file,
+                            &target_symbol,
+                            reference,
+                            resolution,
+                        ));
+                    }
+                }
+            }
             return None;
         }
 
@@ -880,7 +986,7 @@ impl Resolver {
         if let Some(hits) = self.symbol_index.get(name) {
             let family_hits: Vec<_> = hits
                 .iter()
-                .filter(|(path, kind, candidate_family, _)| {
+                .filter(|(path, kind, candidate_family, identity)| {
                     family.admits(*candidate_family)
                         && (!prefer_types || is_type(*kind))
                         // X47, the same restriction X42 put on the call
@@ -890,10 +996,32 @@ impl Resolver {
                         && (!implicit_receiver || matches!(kind, SymbolKind::Method))
                         && (*candidate_family != LangFamily::Go
                             || Self::go_symbol_visible_from(&ext.file_path, path, name))
+                        && (*candidate_family != LangFamily::CStyle
+                            || self.candidate_is_visible_from(
+                                family,
+                                &ext.file_path,
+                                path,
+                                identity,
+                            ))
                 })
                 .collect();
-            if family_hits.len() == 1 {
-                let (target_f, _, _, target_identity) = family_hits[0];
+            let single_target = if family_hits.len() == 1 {
+                Some(family_hits[0])
+            } else if prefer_types
+                && !family_hits.is_empty()
+                && family_hits
+                    .iter()
+                    .all(|hit| hit.0 == family_hits[0].0 && hit.3 == family_hits[0].3)
+            {
+                // Conditional-compilation copies (`#if` / `#[cfg]`) of one type
+                // in the same file (e.g. `xxhash.h`'s `#if`/`#elif`/`#else`
+                // `typedef ... XXH32_hash_t`) share one canonical `(path, identity)`
+                // from `cfg_canonical` and remain one unique target.
+                Some(family_hits[0])
+            } else {
+                None
+            };
+            if let Some((target_f, _, _, target_identity)) = single_target {
                 // A Swift type nested in another type is named bare only from
                 // inside that type (see `swift_nested_type_is_out_of_scope`).
                 if family == LangFamily::Swift

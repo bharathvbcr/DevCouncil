@@ -547,11 +547,16 @@ fn a_pattern_recovered_file_is_not_also_charged_as_call_blind() {
 /// gap waiting to close, so the fixture will not rot the same way.
 #[test]
 fn import_blindness_is_charged_without_capping_the_call_verdict() {
-    let extractions = vec![extract_file(
-        "A.cs",
-        "using System;\n\nclass A {\n  private void Used() {}\n  \
-         private void Unused() {}\n  private void Run() { Used(); }\n}\n",
-    )];
+    // SQL is import-blind while extracting calls; C# alongside it verifies that
+    // import blindness in the corpus never caps call-based dead-code verdicts.
+    let extractions = vec![
+        extract_file(
+            "A.cs",
+            "using System;\n\nclass A {\n  private void Used() {}\n  \
+             private void Unused() {}\n  private void Run() { Used(); }\n}\n",
+        ),
+        extract_file("queries/report.sql", "SELECT helper(name) FROM widgets;\n"),
+    ];
     let outcome = {
         let mut resolver = Resolver::new();
         resolver.index_extractions(&extractions);
@@ -562,7 +567,7 @@ fn import_blindness_is_charged_without_capping_the_call_verdict() {
     assert_eq!(outcome.coverage.import_blind_files, 1);
     assert_eq!(
         outcome.coverage.call_blind_files, 0,
-        "C# extracts calls; only its imports are missing"
+        "SQL and C# both extract calls; only SQL imports are missing"
     );
     assert!(
         outcome.coverage.is_complete(),

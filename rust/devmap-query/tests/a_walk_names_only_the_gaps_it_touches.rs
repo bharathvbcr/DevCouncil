@@ -423,3 +423,43 @@ fn the_same_walks_without_the_refusal_stay_clean() {
     assert_eq!(affected.tests.walk_incomplete, None);
     assert_eq!(affected.blast_radius.layers.walk_incomplete, None);
 }
+
+#[test]
+fn cstyle_split_excludes_java_and_csharp_unbound_callers_from_c_walk_incomplete() {
+    let c_lib = "int only_c_target(int x) { return x; }\n";
+    let java_caller = "class JSvc { void run(Object u) { u.only_c_target(1); } }\n";
+    let cs_caller = "class CSvc { void Run(dynamic u) { u.only_c_target(1); } }\n";
+    let store = store_with(
+        &[
+            ("c/lib.c", c_lib),
+            ("java/JSvc.java", java_caller),
+            ("cs/CSvc.cs", cs_caller),
+        ],
+        |_| {},
+    );
+    let impact = StoreQueryEngine::new(&store)
+        .impact(request("c/lib.c::only_c_target", 3))
+        .unwrap();
+    assert_eq!(
+        impact.walk_incomplete, None,
+        "unbound Java/C# calls must not pollute a C impact walk: {impact:?}"
+    );
+
+    let cpp_caller = "void cpp_call(void *p) { ((struct Unknown *)p)->only_c_target(1); }\n";
+    let store_with_cpp = store_with(
+        &[
+            ("c/lib.c", c_lib),
+            ("java/JSvc.java", java_caller),
+            ("cs/CSvc.cs", cs_caller),
+            ("cpp/use.cpp", cpp_caller),
+        ],
+        |_| {},
+    );
+    let impact_cpp = StoreQueryEngine::new(&store_with_cpp)
+        .impact(request("c/lib.c::only_c_target", 3))
+        .unwrap();
+    let reason = impact_cpp
+        .walk_incomplete
+        .expect("an unbound C++ call naming the C function must surface in walk_incomplete");
+    assert!(reason.contains("only_c_target"), "{reason}");
+}

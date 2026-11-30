@@ -514,3 +514,99 @@ fn candidates_that_fit_keep_their_wire_form() {
         "nothing was trimmed, so nothing is reported: {namesakes}"
     );
 }
+
+#[test]
+fn cstyle_split_namesakes_keep_c_like_java_and_csharp_apart() {
+    // Two classes in each group or an untyped receiver keep the call unbound in
+    // the ledger so `unresolved_namesakes` must filter by `LangFamily::admits`.
+    let c_lib = "int shared_op(int x) { return x; }\n";
+    let cpp_caller = "void cpp_call(void *p) { ((struct Unknown *)p)->shared_op(1); }\n";
+    let java_decl = "class JDecl { int shared_op(int x) { return x; } }\n";
+    let java_caller = "class JSvc { void run(Object u) { u.shared_op(1); } }\n";
+    let cs_decl = "class CDecl { int shared_op(int x) { return x; } }\n";
+    let cs_caller = "class CSvc { void Run(dynamic u) { u.shared_op(1); } }\n";
+    let store = store_of(&[
+        ("c/lib.c", c_lib.to_string()),
+        ("cpp/use.cpp", cpp_caller.to_string()),
+        ("java/JDecl.java", java_decl.to_string()),
+        ("java/JSvc.java", java_caller.to_string()),
+        ("cs/CDecl.cs", cs_decl.to_string()),
+        ("cs/CSvc.cs", cs_caller.to_string()),
+    ]);
+    let engine = StoreQueryEngine::new(&store);
+
+    let c_impact = engine.impact(req("c/lib.c::shared_op")).unwrap();
+    let c_namesakes = c_impact.unresolved_namesakes.expect("checked for C");
+    let c_files: Vec<&str> = c_namesakes
+        .sites
+        .iter()
+        .map(|s| s.source_file.as_str())
+        .collect();
+    assert_eq!(c_files, vec!["cpp/use.cpp"], "{c_namesakes:?}");
+    assert_eq!(
+        c_namesakes.other_language_sites, 2,
+        "Java and C# sites must be excluded from C target: {c_namesakes:?}"
+    );
+
+    let java_impact = engine
+        .impact(req("java/JDecl.java::JDecl.shared_op"))
+        .unwrap();
+    let java_namesakes = java_impact.unresolved_namesakes.expect("checked for Java");
+    let java_files: Vec<&str> = java_namesakes
+        .sites
+        .iter()
+        .map(|s| s.source_file.as_str())
+        .collect();
+    assert_eq!(java_files, vec!["java/JSvc.java"], "{java_namesakes:?}");
+    assert_eq!(
+        java_namesakes.other_language_sites, 2,
+        "C++ and C# sites must be excluded from Java target: {java_namesakes:?}"
+    );
+}
+
+#[test]
+fn generic_family_namesake_is_counted_as_other_language_not_listed() {
+    let mut target_ext = extract_file("misc/a.rs", "pub fn shared_generic() {}\n");
+    target_ext.file_path = "misc/a.unknown_ext".to_string();
+    target_ext.language = "unknown_a".to_string();
+    for s in &mut target_ext.symbols {
+        s.qualified_name = s.qualified_name.replace("misc/a.rs", "misc/a.unknown_ext");
+    }
+
+    let mut caller_ext = extract_file("misc/b.rs", "pub fn run() { shared_generic(); }\n");
+    caller_ext.file_path = "misc/b.unknown_ext".to_string();
+    caller_ext.language = "unknown_b".to_string();
+    for s in &mut caller_ext.symbols {
+        s.qualified_name = s.qualified_name.replace("misc/b.rs", "misc/b.unknown_ext");
+    }
+    for c in &mut caller_ext.calls {
+        if let Some(ref mut caller) = c.caller_symbol {
+            *caller = caller.replace("misc/b.rs", "misc/b.unknown_ext");
+        }
+    }
+
+    let extractions = vec![target_ext, caller_ext];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    let store = Store::open_in_memory().unwrap();
+    store
+        .save_generation_with_opts(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts::default(),
+        )
+        .unwrap();
+
+    let answer = StoreQueryEngine::new(&store)
+        .impact(req("misc/a.unknown_ext::shared_generic"))
+        .unwrap();
+    let namesakes = answer.unresolved_namesakes.expect("checked");
+    assert!(
+        namesakes.sites.is_empty(),
+        "LangFamily::Generic must not admit another Generic file via unresolved_namesakes: {namesakes:?}"
+    );
+    assert_eq!(namesakes.other_language_sites, 1, "{namesakes:?}");
+}

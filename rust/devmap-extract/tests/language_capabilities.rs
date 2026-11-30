@@ -385,11 +385,7 @@ fn the_call_blind_clean_parsing_languages_are_named() {
 /// rot `CALL_EXTRACTION_LANGUAGES` died of. Each entry below is a decision that
 /// has to survive review to change:
 ///
-/// * **`csharp`** — `using System;` names a *namespace*. A C# namespace spans
-///   any number of files and one file may declare several, so no rule of the
-///   language or its tooling maps a `using` to a file. Extracting one would
-///   mean inventing a convention C# does not have.
-/// * **`vb`** — `Imports System.Collections` is C#'s case again, and VB.NET has
+/// * **`vb`** — `Imports System.Collections` is a namespace directive, and VB.NET has
 ///   no linked grammar besides: it reaches `scan_declarations`, whose
 ///   `Fallback` engine `grammar_read_this_file` already answers `false` for, so
 ///   its files are charged as coverage loss rather than as import blindness.
@@ -400,6 +396,10 @@ fn the_call_blind_clean_parsing_languages_are_named() {
 ///   earlier branch. Claiming imports for a file no grammar read would be the
 ///   "a check that could not run reports what a check that passed reports"
 ///   failure this repository exists to refuse.
+///
+/// C# left this list once `langimports/csharp.rs` extracted `using`,
+/// `using static`, `using Alias = ...`, and `global using` directives along
+/// with `namespace` scopes (`ft-b9d21ab4` C# slice).
 ///
 /// SQL is not in `LANGUAGE_SPECS`; it is the remaining `NON_REGISTRY` grammar
 /// that extracts calls but not imports (`.read` / `\i` are client commands,
@@ -419,7 +419,7 @@ fn the_languages_without_import_extraction_are_named_with_reasons() {
         .collect();
     assert_eq!(
         import_blind,
-        vec!["csharp", "vb", "cobol"],
+        vec!["vb", "cobol"],
         "the set of import-blind languages changed; each entry is a documented \
          decision, so adding or removing one means updating the reason above"
     );

@@ -32,7 +32,6 @@ impl Resolver {
         self.default_exports.clear();
         self.inert_values.clear();
         self.star_export_files.clear();
-        self.java_records.clear();
         self.receiver_types.clear();
         self.scoped_receiver_types.clear();
         self.poisoned_receiver_keys.clear();
@@ -47,6 +46,7 @@ impl Resolver {
         self.python_ambiguous_scoped_imports.clear();
         self.subtypes.clear();
         self.import_bindings.clear();
+        self.cstyle_included_files.clear();
         self.value_imports.clear();
         self.module_value_types.clear();
         self.module_value_members.clear();
@@ -76,6 +76,15 @@ impl Resolver {
         self.swift_unassigned_type_mentions.clear();
         self.swift_type_header_mentions.clear();
         self.jvm_package_symbols.clear();
+        self.clear_jvm_tables();
+        let jvm_symbols: usize = extractions
+            .iter()
+            .filter(|ext| ext.jvm_package.is_some() || ext.language == "java")
+            .map(|ext| ext.symbols.len())
+            .sum();
+        self.jvm_decl_rows.reserve(jvm_symbols);
+        self.jvm_decl_by_fqn.reserve(jvm_symbols);
+        self.jvm_members.reserve(jvm_symbols);
         self.field_initializers.clear();
         self.swift_module_files.clear();
         self.swift_module_symbols.clear();
@@ -86,6 +95,8 @@ impl Resolver {
         self.rust_cfg_bodies.clear();
         self.rust_deref_targets.clear();
         self.rust_blanket_methods.clear();
+        self.cpp_index.clear();
+        self.csharp_index.clear();
         self.rust_crate_of_file = extractions
             .iter()
             .filter(|ext| LangFamily::from_lang(&ext.language) == LangFamily::Rust)
@@ -229,6 +240,13 @@ impl Resolver {
                         .parent_symbol
                         .as_deref()
                         .and_then(|parent| parent.rsplit("::").next())
+                        .map(|tail| {
+                            if family == LangFamily::CStyle {
+                                tail.rsplit('.').next().unwrap_or(tail)
+                            } else {
+                                tail
+                            }
+                        })
                     {
                         let member = if sym.is_member_property() {
                             Self::property_member(&sym.name)
@@ -292,21 +310,43 @@ impl Resolver {
                 }
                 file_syms.push(sym.name.clone());
             }
+            if family == LangFamily::CStyle {
+                for qname in &ext.tu_private_statics {
+                    let identity =
+                        devmap_extract::model::cfg_canonical(qname.as_str(), &file_names);
+                    self.unexported_symbols
+                        .insert((ext.file_path.clone(), identity.to_string()));
+                }
+                // C++ anonymous-namespace declarations (`namespace { ... }`) in
+                // non-header translation units have internal linkage and must
+                // never bind cross-file via `UniqueGlobal` or `import_bindings`.
+                if !ext.cpp_namespace_scopes.is_empty()
+                    && !cpp_using::is_cpp_header_file(&ext.file_path)
+                {
+                    for sym in &ext.symbols {
+                        if sym.kind != SymbolKind::File
+                            && ext
+                                .cpp_namespace_at(sym.span.start_byte)
+                                .is_some_and(|scope| {
+                                    scope.is_anonymous || scope.path.iter().any(|seg| seg == "anon")
+                                })
+                        {
+                            let identity = devmap_extract::model::cfg_canonical(
+                                sym.qualified_name.as_str(),
+                                &file_names,
+                            );
+                            self.unexported_symbols
+                                .insert((ext.file_path.clone(), identity.to_string()));
+                        }
+                    }
+                }
+            }
             self.file_symbols.insert(ext.file_path.clone(), file_syms);
             self.index_entry_names(ext);
             for (scope, local) in &ext.scope_locals {
                 self.scope_locals
                     .insert((ext.file_path.clone(), scope.clone(), local.clone()));
             }
-            self.java_records.extend(
-                ext.symbols
-                    .iter()
-                    .filter(|symbol| {
-                        symbol.signature.as_deref()
-                            == Some(devmap_extract::model::JAVA_RECORD_SIGNATURE)
-                    })
-                    .map(|symbol| (ext.file_path.clone(), symbol.qualified_name.clone())),
-            );
             if LangFamily::from_lang(&ext.language) == LangFamily::JsTs
                 && ext
                     .exports
@@ -496,6 +536,13 @@ impl Resolver {
                             .insert(ext.file_path.clone());
                     }
                 }
+                if let Some(package) = Package::new(package) {
+                    self.index_jvm_decls(ext, &package);
+                }
+            } else if ext.language == "java" {
+                // No `package` header: the Java unnamed package. Its types are
+                // reachable by simple name from the same package, and by no import.
+                self.index_jvm_decls(ext, &Package::unnamed());
             }
             if ext.language == "swift" {
                 let modules = self.swift_modules_of(&ext.file_path);
@@ -693,6 +740,8 @@ impl Resolver {
         self.rust_crate_roots = rust_crate_roots;
         self.rust_declared_roots = declared_roots;
         self.rust_declared_libs = declared_libs;
+        self.index_cpp_extractions(extractions);
+        self.index_csharp_extractions(extractions);
         // Python packages this corpus indexes, by the name an absolute import
         // would spell: every directory holding an indexed `__init__.py`.
         let python_packages: BTreeSet<String> = self
@@ -920,7 +969,11 @@ impl Resolver {
                     }
                     continue;
                 }
-                if !imp.imported_names.is_empty() {
+                // A Java static import carries its member in `imported_names`
+                // (extract-v98 M1) for the Java route verdict; the generic named-import
+                // binder below would resolve `a.B.m` as a path and could stem-bind it,
+                // so Java takes the whole-module branch it always took.
+                if !imp.imported_names.is_empty() && ext.language != "java" {
                     for (idx, name) in imp.imported_names.iter().enumerate() {
                         // A legacy singular alias is safe only for a single
                         // imported symbol. Applying it to every entry would
@@ -1133,6 +1186,16 @@ impl Resolver {
                         if let Some(scope) = &nested_python {
                             note_scoped(scope, &local, None);
                         }
+                        // A Java static import of one member names that member, so the
+                        // evidence is also filed under the name a call mentions: the
+                        // class handle above is not a name any call uses.
+                        if ext.language == "java" {
+                            if let [member] = imp.imported_names.as_slice() {
+                                if member != STAR_IMPORT {
+                                    unresolved_import(member.clone(), &imp.module_specifier);
+                                }
+                            }
+                        }
                         unresolved_import(local, &imp.module_specifier);
                         continue;
                     };
@@ -1318,6 +1381,12 @@ impl Resolver {
                     // A Kotlin `import a.b.format as fmt` binds `fmt`, but the
                     // declaration it names is `format`: the binding's second
                     // half is what the target file declares.
+                    if LangFamily::from_lang(&ext.language) == LangFamily::CStyle {
+                        self.cstyle_included_files
+                            .entry(ext.file_path.clone())
+                            .or_default()
+                            .insert(target_f.clone());
+                    }
                     let binding = if LangFamily::from_lang(&ext.language) == LangFamily::JsTs {
                         self.default_binding(&target_f, &local)
                     } else if ext.language == "kotlin" && alias.is_some() {
@@ -1453,6 +1522,13 @@ impl Resolver {
                     .as_deref()
                     .filter(|symbol| *symbol != ext.file_path)
                     .and_then(|symbol| symbol.rsplit("::").next())
+                    .map(|tail| {
+                        if family == LangFamily::CStyle {
+                            tail.rsplit('.').next().unwrap_or(tail)
+                        } else {
+                            tail
+                        }
+                    })
                     .filter(|subtype| !subtype.is_empty())
                 else {
                     continue;
@@ -2057,7 +2133,11 @@ impl Resolver {
             })
         };
         for imp in &ext.imports {
-            if imp.path_load.is_some() || imp.imported_names.is_empty() || enclosed(&imp.span) {
+            if imp.path_load.is_some()
+                || imp.imported_names.is_empty()
+                || ext.language == "java"
+                || enclosed(&imp.span)
+            {
                 continue;
             }
             for (index, name) in imp.imported_names.iter().enumerate() {
