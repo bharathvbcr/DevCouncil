@@ -1604,11 +1604,19 @@
       "languages": {
         "go": {
           "confident_edge_precision": {
-            "correct": 44280,
-            "rate": 0.9995936611133686,
-            "total": 44298
+            "correct": 44365,
+            "rate": 0.9995944393123494,
+            "total": 44383
           },
           "date": "2026-11-29",
+          "dead_empty_tier": {
+            "below_by_reason": {
+              "an unresolved call site names this symbol — the resolver could not bind that site to anything, so \"nothing calls this\" is a statement about the resolver, not the code (matched by name across the whole corpus; the ledger records no target file)": 1,
+              "exported_unreferenced: exported, but Go permits importing an `internal/` package only from inside its parent tree, and nothing in the corpus reaches it — unconfirmed until this language's entry-point model is proven": 113,
+              "exported_unreferenced: exported, but nothing can import Go `package main`, and nothing in the corpus reaches it — unconfirmed until this language's entry-point model is proven": 1
+            },
+            "why": "no go dead row reached the 0.9 tier: 115 row(s) sit below it, by the reason that capped them"
+          },
           "dead_fp_by_tier": {
             "0.9": {
               "false_positive": 0,
@@ -1622,7 +1630,7 @@
             "unlabelled": 0,
             "unlabelled_sample": []
           },
-          "devmap_commit": "44a48c05f3c2f6a09171e4a492babeb55cc441a0",
+          "devmap_commit": "3e2c6983c904da37c67b9c59b52a36b422beda61",
           "honest_miss": {
             "absent": 83,
             "rate": 1.0,
@@ -1638,14 +1646,14 @@
               "total": 46058
             },
             "heritage": {
-              "correct": 82,
+              "correct": 85,
               "rate": 1.0,
-              "total": 82
+              "total": 85
             },
             "routes": {
-              "correct": 97,
+              "correct": 179,
               "rate": 1.0,
-              "total": 97
+              "total": 179
             }
           },
           "recall": {
@@ -1790,6 +1798,20 @@
             "rate": 0.9986666452473132,
             "total": 62249
           },
+          "site_recall": {
+            "excluded_value_uses": 518,
+            "missing": {
+              "ledgered": {
+                "uninferred_receiver": 48,
+                "unresolved": 104
+              },
+              "no_truth_edge": 0,
+              "not_extracted": 0
+            },
+            "present": 61579,
+            "rate": 0.9975377039088951,
+            "total": 61731
+          },
           "unique_global_precision": {
             "correct": 67,
             "rate": 1.0,
@@ -1799,58 +1821,105 @@
         },
         "typescript": {
           "confident_edge_precision": {
-            "correct": 172,
-            "rate": 0.9608938547486032,
-            "total": 179
+            "correct": 12543,
+            "rate": 0.9981696641731657,
+            "total": 12566
           },
-          "date": "2026-10-15",
-          "dead_fp_by_tier": {},
-          "devmap_commit": "bcba2d60c0f7a4839ff0ca0a8f1d3a6643bf5add",
+          "date": "2026-11-29",
+          "dead_empty_tier": null,
+          "dead_fp_by_tier": {
+            "0.9": {
+              "false_positive": 0,
+              "rows": 0
+            }
+          },
+          "dead_unmeasured": {
+            "malformed": 0,
+            "malformed_sample": [],
+            "sample_cap": 5,
+            "unlabelled": 17,
+            "unlabelled_sample": []
+          },
+          "devmap_commit": "3e2c6983c904da37c67b9c59b52a36b422beda61",
           "honest_miss": {
-            "absent": 27,
-            "rate": 0.9629629629629628,
-            "recorded": 26
+            "absent": 1460,
+            "rate": 0.8897364771151179,
+            "recorded": 1283,
+            "silent": 159,
+            "wrongly_bound": 18
           },
           "labelled_rows": [],
+          "oracle_judged": {
+            "calls": {
+              "correct": 12543,
+              "rate": 0.9981696641731657,
+              "total": 12566
+            },
+            "heritage": {
+              "correct": 0,
+              "rate": null,
+              "total": 0
+            },
+            "routes": {
+              "correct": 0,
+              "rate": null,
+              "total": 0
+            }
+          },
           "recall": {
             "by_construct": {
               "bare": {
-                "correct": 97,
-                "rate": 0.9603960396039604,
-                "total": 101
+                "correct": 23638,
+                "rate": 0.9892446118434819,
+                "total": 23895
               },
               "constructor": {
-                "correct": 40,
+                "correct": 183,
                 "rate": 1.0,
-                "total": 40
+                "total": 183
+              },
+              "jsx": {
+                "correct": 2476,
+                "rate": 0.9995962858296327,
+                "total": 2477
               },
               "module_qualified": {
-                "correct": 2,
-                "rate": 0.2,
-                "total": 10
+                "correct": 64,
+                "rate": 1.0,
+                "total": 64
               },
               "self_method": {
-                "correct": 95,
-                "rate": 0.9223300970873788,
-                "total": 103
+                "correct": 231,
+                "rate": 1.0,
+                "total": 231
+              },
+              "static": {
+                "correct": 1,
+                "rate": 1.0,
+                "total": 1
               },
               "typed_receiver": {
-                "correct": 9,
-                "rate": 0.5625,
-                "total": 16
+                "correct": 3080,
+                "rate": 0.8130939809926082,
+                "total": 3788
+              },
+              "value": {
+                "correct": 3960,
+                "rate": 0.8890884598114055,
+                "total": 4454
               }
             },
-            "present": 243,
-            "rate": 0.9,
-            "total": 270
+            "present": 33633,
+            "rate": 0.9583962613626649,
+            "total": 35093
           },
+          "site_recall": null,
           "unique_global_precision": {
-            "correct": 27,
-            "rate": 0.7941176470588235,
-            "total": 34
+            "correct": 0,
+            "rate": 0.0,
+            "total": 6
           },
-          "unsure": 0,
-          "unverifiable": "the labels hold nothing for this language"
+          "unsure": 0
         }
       },
       "name": "scholarlm"
@@ -2210,9 +2279,9 @@
       "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 8 file(s) failed to parse, 24 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound; findings are capped below the confident tier only for arkts, astro, css, hcl, html, javascript, liquid, powershell and 6 more; go, rust remain eligible for it; 92 file(s) in a language with no call extractor at all (permanent for this build, not a transient failure); 11 of the 40 file(s) listed under `partial_parse` parsed with ERROR/MISSING regions that can hide a declaration or call, so those inside the charged regions are absent (the other 29 hold only regions the extraction accounts for)\" }",
       "corpus_commit": "7e2fd53419e7a3299b6373fa487fe369212794c7",
       "date": "2026-11-29",
-      "dead_rows_exempt": 14128,
-      "dead_rows_total": 14678,
-      "devmap_commit": "44a48c05f3c2f6a09171e4a492babeb55cc441a0",
+      "dead_rows_exempt": 14115,
+      "dead_rows_total": 14663,
+      "devmap_commit": "3e2c6983c904da37c67b9c59b52a36b422beda61",
       "includes_commits": [
         "d0552ae16cc969a98d2055bd90efba473306c278",
         "12dbea1b41fa77041e60015241593e0af85a86ce",
@@ -2227,27 +2296,27 @@
         "go": {
           "ambiguous_global_edges": 0,
           "dead_rows_by_tier": {
-            "0.4": 117
+            "0.4": 115
           },
-          "high_confidence_edges": 84950,
+          "high_confidence_edges": 85178,
           "net_resolution_permille": 746,
-          "unattributed_rows": 29789,
+          "unattributed_rows": 29844,
           "unresolved_rows_by_class": {
             "builtin": 108267,
-            "external": 142098,
+            "external": 143944,
             "local_binding": 3165,
-            "no_namesake": 65611,
-            "uninferred_receiver": 25594,
-            "unresolved": 1030
+            "no_namesake": 65597,
+            "uninferred_receiver": 25540,
+            "unresolved": 1139
           },
-          "use_edges": 86890,
+          "use_edges": 87118,
           "use_edges_by_resolution": {
             "Dispatch": 1940,
-            "ImportScoped": 9935,
+            "ImportScoped": 10075,
             "ReceiverType": 11520,
-            "SameFile": 24957,
+            "SameFile": 25044,
             "SamePackage": 38471,
-            "UniqueGlobal": 67
+            "UniqueGlobal": 68
           }
         },
         "typescript": {
@@ -2257,16 +2326,16 @@
             "0.9": 17
           },
           "high_confidence_edges": 24958,
-          "net_resolution_permille": 632,
-          "unattributed_rows": 19367,
+          "net_resolution_permille": 631,
+          "unattributed_rows": 19450,
           "unresolved_rows_by_class": {
             "builtin": 7689,
             "external": 76366,
             "host_global": 9886,
             "local_binding": 2180,
-            "no_namesake": 58088,
+            "no_namesake": 58005,
             "uninferred_receiver": 14773,
-            "unresolved": 2384,
+            "unresolved": 2467,
             "unresolved_member": 30
           },
           "use_edges": 24958,
@@ -2397,7 +2466,10 @@
     "SalEdge: typescript: honest-miss rate is unmeasured (no labels), so it cannot pass",
     "SalEdge: typescript: recall card target 0.850 is unmeasured (no labels), so it cannot pass",
     "SalEdge: typescript: recall is unmeasured (no labels), so it cannot pass",
-    "scholarlm: typescript: committed labelled row is unverifiable: the labels hold nothing for this language"
+    "scholarlm: typescript: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
+    "scholarlm: typescript: UniqueGlobal precision 0.000 is below 0.950",
+    "scholarlm: typescript: honest-miss rate 0.890 does not meet the absolute floor 0.980",
+    "scholarlm: typescript: honest-miss rate regressed 0.963 -> 0.890 (tolerance 0.020)"
   ],
   "schema": 1,
   "superseded": [
@@ -4617,6 +4689,345 @@
               "correct": 0,
               "rate": null,
               "total": 0
+            },
+            "unsure": 0
+          },
+          "typescript": {
+            "confident_edge_precision": {
+              "correct": 172,
+              "rate": 0.9608938547486032,
+              "total": 179
+            },
+            "date": "2026-10-15",
+            "dead_fp_by_tier": {},
+            "devmap_commit": "bcba2d60c0f7a4839ff0ca0a8f1d3a6643bf5add",
+            "honest_miss": {
+              "absent": 27,
+              "rate": 0.9629629629629628,
+              "recorded": 26
+            },
+            "labelled_rows": [],
+            "recall": {
+              "by_construct": {
+                "bare": {
+                  "correct": 97,
+                  "rate": 0.9603960396039604,
+                  "total": 101
+                },
+                "constructor": {
+                  "correct": 40,
+                  "rate": 1.0,
+                  "total": 40
+                },
+                "module_qualified": {
+                  "correct": 2,
+                  "rate": 0.2,
+                  "total": 10
+                },
+                "self_method": {
+                  "correct": 95,
+                  "rate": 0.9223300970873788,
+                  "total": 103
+                },
+                "typed_receiver": {
+                  "correct": 9,
+                  "rate": 0.5625,
+                  "total": 16
+                }
+              },
+              "present": 243,
+              "rate": 0.9,
+              "total": 270
+            },
+            "unique_global_precision": {
+              "correct": 27,
+              "rate": 0.7941176470588235,
+              "total": 34
+            },
+            "unsure": 0,
+            "unverifiable": "the labels hold nothing for this language"
+          }
+        },
+        "name": "scholarlm"
+      },
+      "list": "corpora",
+      "superseded_on": "2026-11-29"
+    },
+    {
+      "entry": {
+        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 8 file(s) failed to parse, 24 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound; findings are capped below the confident tier only for arkts, astro, css, hcl, html, javascript, liquid, powershell and 6 more; go, rust remain eligible for it; 92 file(s) in a language with no call extractor at all (permanent for this build, not a transient failure); 11 of the 40 file(s) listed under `partial_parse` parsed with ERROR/MISSING regions that can hide a declaration or call, so those inside the charged regions are absent (the other 29 hold only regions the extraction accounts for)\" }",
+        "corpus_commit": "7e2fd53419e7a3299b6373fa487fe369212794c7",
+        "date": "2026-11-29",
+        "dead_rows_exempt": 14128,
+        "dead_rows_total": 14678,
+        "devmap_commit": "44a48c05f3c2f6a09171e4a492babeb55cc441a0",
+        "includes_commits": [
+          "d0552ae16cc969a98d2055bd90efba473306c278",
+          "12dbea1b41fa77041e60015241593e0af85a86ce",
+          "c741fb54d97577a1e035daf70d82138cbbd24897",
+          "f302675b4aec6cc0ffa870a0126c15585681835a",
+          "c06a3ca813aa7e6c81fdc084c4947df418192312",
+          "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+          "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+          "5a990463dd61464d9721dffc973acaae9f95c8e4"
+        ],
+        "languages": {
+          "go": {
+            "ambiguous_global_edges": 0,
+            "dead_rows_by_tier": {
+              "0.4": 117
+            },
+            "high_confidence_edges": 84950,
+            "net_resolution_permille": 746,
+            "unattributed_rows": 29789,
+            "unresolved_rows_by_class": {
+              "builtin": 108267,
+              "external": 142098,
+              "local_binding": 3165,
+              "no_namesake": 65611,
+              "uninferred_receiver": 25594,
+              "unresolved": 1030
+            },
+            "use_edges": 86890,
+            "use_edges_by_resolution": {
+              "Dispatch": 1940,
+              "ImportScoped": 9935,
+              "ReceiverType": 11520,
+              "SameFile": 24957,
+              "SamePackage": 38471,
+              "UniqueGlobal": 67
+            }
+          },
+          "typescript": {
+            "ambiguous_global_edges": 0,
+            "dead_rows_by_tier": {
+              "0.4": 339,
+              "0.9": 17
+            },
+            "high_confidence_edges": 24958,
+            "net_resolution_permille": 632,
+            "unattributed_rows": 19367,
+            "unresolved_rows_by_class": {
+              "builtin": 7689,
+              "external": 76366,
+              "host_global": 9886,
+              "local_binding": 2180,
+              "no_namesake": 58088,
+              "uninferred_receiver": 14773,
+              "unresolved": 2384,
+              "unresolved_member": 30
+            },
+            "use_edges": 24958,
+            "use_edges_by_resolution": {
+              "ImportScoped": 12975,
+              "ReceiverType": 686,
+              "SameFile": 11290,
+              "UniqueGlobal": 7
+            }
+          }
+        },
+        "name": "scholarlm",
+        "parse_failed_files": 8
+      },
+      "list": "measurements",
+      "superseded_on": "2026-11-29"
+    },
+    {
+      "entry": {
+        "corpus_commit": "7e2fd53419e7a3299b6373fa487fe369212794c7",
+        "languages": {
+          "go": {
+            "confident_edge_precision": {
+              "correct": 44280,
+              "rate": 0.9995936611133686,
+              "total": 44298
+            },
+            "date": "2026-11-29",
+            "dead_fp_by_tier": {
+              "0.9": {
+                "false_positive": 0,
+                "rows": 0
+              }
+            },
+            "dead_unmeasured": {
+              "malformed": 0,
+              "malformed_sample": [],
+              "sample_cap": 5,
+              "unlabelled": 0,
+              "unlabelled_sample": []
+            },
+            "devmap_commit": "44a48c05f3c2f6a09171e4a492babeb55cc441a0",
+            "honest_miss": {
+              "absent": 83,
+              "rate": 1.0,
+              "recorded": 83,
+              "silent": 0,
+              "wrongly_bound": 0
+            },
+            "labelled_rows": [],
+            "oracle_judged": {
+              "calls": {
+                "correct": 46003,
+                "rate": 0.998805853489079,
+                "total": 46058
+              },
+              "heritage": {
+                "correct": 82,
+                "rate": 1.0,
+                "total": 82
+              },
+              "routes": {
+                "correct": 97,
+                "rate": 1.0,
+                "total": 97
+              }
+            },
+            "recall": {
+              "by_construct": {
+                "bare same-package": {
+                  "correct": 41622,
+                  "rate": 1.0,
+                  "total": 41622
+                },
+                "call-result binding": {
+                  "correct": 5912,
+                  "rate": 0.997469208705922,
+                  "total": 5927
+                },
+                "chain": {
+                  "correct": 413,
+                  "rate": 0.997584541062802,
+                  "total": 414
+                },
+                "composite binding": {
+                  "correct": 1414,
+                  "rate": 1.0,
+                  "total": 1414
+                },
+                "composite literal": {
+                  "correct": 160,
+                  "rate": 1.0,
+                  "total": 160
+                },
+                "copy binding": {
+                  "correct": 52,
+                  "rate": 1.0,
+                  "total": 52
+                },
+                "element": {
+                  "correct": 70,
+                  "rate": 0.9859154929577464,
+                  "total": 71
+                },
+                "element binding": {
+                  "correct": 47,
+                  "rate": 1.0,
+                  "total": 47
+                },
+                "field": {
+                  "correct": 900,
+                  "rate": 0.989010989010989,
+                  "total": 910
+                },
+                "func value": {
+                  "correct": 309,
+                  "rate": 1.0,
+                  "total": 309
+                },
+                "generic type": {
+                  "correct": 94,
+                  "rate": 1.0,
+                  "total": 94
+                },
+                "interface dispatch": {
+                  "correct": 815,
+                  "rate": 0.9890776699029126,
+                  "total": 824
+                },
+                "method expression": {
+                  "correct": 0,
+                  "rate": 0.0,
+                  "total": 1
+                },
+                "method value": {
+                  "correct": 174,
+                  "rate": 0.8365384615384616,
+                  "total": 208
+                },
+                "method-result binding": {
+                  "correct": 285,
+                  "rate": 0.9930313588850174,
+                  "total": 287
+                },
+                "multi-value binding": {
+                  "correct": 861,
+                  "rate": 0.9907940161104718,
+                  "total": 869
+                },
+                "other binding": {
+                  "correct": 4,
+                  "rate": 1.0,
+                  "total": 4
+                },
+                "other receiver": {
+                  "correct": 12,
+                  "rate": 1.0,
+                  "total": 12
+                },
+                "own receiver": {
+                  "correct": 2168,
+                  "rate": 1.0,
+                  "total": 2168
+                },
+                "package var": {
+                  "correct": 209,
+                  "rate": 1.0,
+                  "total": 209
+                },
+                "package-qualified": {
+                  "correct": 4955,
+                  "rate": 0.9997982243744956,
+                  "total": 4956
+                },
+                "param receiver": {
+                  "correct": 1125,
+                  "rate": 1.0,
+                  "total": 1125
+                },
+                "promoted": {
+                  "correct": 151,
+                  "rate": 1.0,
+                  "total": 151
+                },
+                "range var": {
+                  "correct": 136,
+                  "rate": 0.9927007299270072,
+                  "total": 137
+                },
+                "type assertion": {
+                  "correct": 1,
+                  "rate": 1.0,
+                  "total": 1
+                },
+                "var x T": {
+                  "correct": 260,
+                  "rate": 1.0,
+                  "total": 260
+                },
+                "var x pkg.T": {
+                  "correct": 17,
+                  "rate": 1.0,
+                  "total": 17
+                }
+              },
+              "present": 62166,
+              "rate": 0.9986666452473132,
+              "total": 62249
+            },
+            "unique_global_precision": {
+              "correct": 67,
+              "rate": 1.0,
+              "total": 67
             },
             "unsure": 0
           },
