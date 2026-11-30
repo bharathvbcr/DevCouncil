@@ -742,14 +742,14 @@ fn integrate_claude_names_earlier_project_skills_beside_the_plugin() {
     std::fs::write(&earlier, "earlier").unwrap();
     let report = integrate_claude(&home, &project, &[]);
     assert_eq!(std::fs::read_to_string(&earlier).unwrap(), "earlier");
-    // Each note as text: serialized, a Windows path's separators are escaped
-    // and no longer match the path.
-    let earlier = earlier.display().to_string();
+    // Each note as text, since serialized, a Windows path's separators are
+    // escaped; and through `names`, since the report names the canonical
+    // `\\?\` path where the test holds the short 8.3 one.
     let named = report["notes"].as_array().is_some_and(|notes| {
         notes
             .iter()
             .filter_map(|note| note.as_str())
-            .any(|note| note.contains("delete them by hand") && contains_path(note, &earlier))
+            .any(|note| note.contains("delete them by hand") && names(note, &earlier))
     });
     assert!(named, "{report}");
 }
