@@ -478,3 +478,110 @@ fn question_words_do_not_seed_symbols() {
             .collect::<Vec<_>>()
     );
 }
+
+/// The code a question describes, and a test named for that behaviour.
+///
+/// The test's name shares four of the question's terms (`redact`, `values`,
+/// `overlap`, `fragment`); the implementation's shares two. Ranked on score
+/// alone, the test took the head of the page and a tight budget cut the
+/// implementation off: test files took list slots ahead of the fix site on
+/// seven of ten bug reports (`benchmarks/agenttokens/PREREG.md`, "Ranking
+/// fix").
+///
+/// `test_path` puts the test under a test path; otherwise it sits in a plain
+/// module, where only the runner invoking it makes it a test.
+fn behaviour_named_test_store(test_path: bool) -> Store {
+    let test = "from app.redact import redact_values\n\n\n\
+                def test_redact_values_overlap_leaves_no_fragment():\n    \
+                assert redact_values('a', ['a']) == 'a'\n";
+    store_of(&[
+        (
+            "app/redact.py",
+            "def redact_values(text, values):\n    return text\n",
+        ),
+        (
+            if test_path {
+                "tests/test_redact.py"
+            } else {
+                "app/checks.py"
+            },
+            test,
+        ),
+    ])
+}
+
+const BEHAVIOUR_QUESTION: &str = "why do redact values overlap and leave a fragment";
+const BEHAVIOUR_TEST: &str = "test_redact_values_overlap_leaves_no_fragment";
+
+fn names(response: &devmap_query::Response<devmap_query::SymbolHit>) -> Vec<&str> {
+    response
+        .items
+        .iter()
+        .map(|hit| hit.symbol_name.as_str())
+        .collect()
+}
+
+#[test]
+fn plain_ask_keeps_a_better_named_test_in_its_score_place() {
+    // Plain `ask` has no related-test channel, so moving tests down would
+    // let the budget drop them unnamed: it keeps blended score order. This is
+    // also the fixture's precondition: on score the test is the better match.
+    for test_path in [true, false] {
+        let store = behaviour_named_test_store(test_path);
+        let response = ask(&store, BEHAVIOUR_QUESTION, ASK_DEFAULT_MIN_CONFIDENCE);
+        let order = names(&response);
+        assert_eq!(
+            order.first(),
+            Some(&BEHAVIOUR_TEST),
+            "test_path={test_path}: {order:?}"
+        );
+        assert!(order.contains(&"redact_values"), "{order:?}");
+    }
+}
+
+#[test]
+fn the_evidence_pack_puts_the_code_a_question_describes_before_the_test_named_for_it() {
+    for test_path in [true, false] {
+        let store = behaviour_named_test_store(test_path);
+        let test_file = if test_path {
+            "tests/test_redact.py"
+        } else {
+            "app/checks.py"
+        };
+        let pack = StoreQueryEngine::new(&store)
+            .ask_evidence(BEHAVIOUR_QUESTION, 10_000, ASK_DEFAULT_MIN_CONFIDENCE)
+            .unwrap();
+        let files: Vec<&str> = pack.files.iter().map(|f| f.file_path.as_str()).collect();
+        assert_eq!(
+            files.first(),
+            Some(&"app/redact.py"),
+            "test_path={test_path}: {pack:#?}"
+        );
+        assert!(
+            files.contains(&test_file)
+                || pack
+                    .related_tests
+                    .items
+                    .iter()
+                    .any(|test| test.path == test_file),
+            "a test is moved down, not dropped (test_path={test_path}): {pack:#?}"
+        );
+    }
+}
+
+#[test]
+fn an_evidence_budget_that_fits_one_hit_spends_it_on_the_implementation() {
+    let store = behaviour_named_test_store(true);
+    let engine = StoreQueryEngine::new(&store);
+    let first = (1..=4_000u32)
+        .map(|budget| {
+            engine
+                .ask_evidence(BEHAVIOUR_QUESTION, budget, ASK_DEFAULT_MIN_CONFIDENCE)
+                .unwrap()
+        })
+        .find(|pack| pack.shown >= 1)
+        .expect("some budget up to 4000 shows a hit");
+    assert_eq!(first.shown, 1, "{first:#?}");
+    assert_eq!(first.files[0].file_path, "app/redact.py", "{first:#?}");
+    assert!(first.truncated, "the test was cut, and says so: {first:#?}");
+}

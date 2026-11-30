@@ -29,6 +29,9 @@ use self::budget::{
     search_page_size, search_rank_pool_size, unavailable_response,
 };
 pub use self::budget::{budget_take, is_test_path, BYTES_PER_TOKEN, SEARCH_PAGE_MAX};
+/// Tokens one edge costs in an answer's budget; public for callers that cut
+/// an edge list to a budget themselves (`impact --no-tests`).
+pub use self::traversal::EDGE_TOKENS;
 pub(crate) use self::budget::{
     byte_span_to_line_range, byte_span_to_line_range_in, SEARCH_HIT_OVERHEAD_TOKENS,
 };
@@ -53,7 +56,7 @@ pub(crate) use self::trace::PathSearch;
 use self::traversal::{
     bare_callee_name, blast_radius_from_edges, component_note, family_of_path,
     indexed_traversal_starts, indexed_traversed_edges, node_id_of, reached_by, BlastBand,
-    BlastWalk, NamesakeRead, AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS, EDGE_TOKENS,
+    BlastWalk, NamesakeRead, AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS,
     EXPLORE_DEFINITION_OVERHEAD_TOKENS, TRAVERSAL_MAX_NODES,
 };
 pub use self::traversal::{traversal_starts, traversed_resolution_edges};
@@ -250,7 +253,11 @@ impl<'a> StoreQueryEngine<'a> {
         }
     }
 
-    fn latest_test_entry_symbols(&self) -> anyhow::Result<std::collections::HashSet<String>> {
+    /// Symbols the index records as test entry points (a `#[test]` function,
+    /// a Go `TestX`, …), including ones inside non-test files such as a Rust
+    /// `#[cfg(test)]` module. Public for `impact --no-tests`, which must not
+    /// rely on paths alone.
+    pub fn latest_test_entry_symbols(&self) -> anyhow::Result<std::collections::HashSet<String>> {
         if let Some(stacked) = self.stacked {
             stacked.latest_test_entry_symbols()
         } else {
@@ -3161,13 +3168,20 @@ impl<'a> StoreQueryEngine<'a> {
     ) -> anyhow::Result<Response<SymbolHit>> {
         self.exit(|| {
             Ok(self
-                .ask_ranked(query, token_budget, min_confidence, false, scope)?
+                .ask_ranked(
+                    query,
+                    token_budget,
+                    min_confidence,
+                    crate::ask::AskShape::Hits,
+                    scope,
+                )?
                 .0)
         })
     }
 
     /// [`Self::ask`], answered as an evidence pack: hits grouped by file in
-    /// rank order, each file marked test or implementation, the call edges
+    /// rank order — implementation hits ahead of test hits, unlike plain `ask`
+    /// ([`crate::ask::AskShape`]) — each file marked test or implementation, the call edges
     /// that connect the hits, a nested hit's source folded into the hit that
     /// already shows it, and the test files that reach the implementation
     /// hits. See [`crate::evidence`].
@@ -3201,7 +3215,7 @@ impl<'a> StoreQueryEngine<'a> {
                 query,
                 token_budget - test_budget,
                 min_confidence,
-                true,
+                crate::ask::AskShape::Evidence,
                 scope,
             )?;
             let (edges, test_symbols) = if response.items.is_empty() {
@@ -3345,10 +3359,12 @@ impl<'a> StoreQueryEngine<'a> {
     /// against call edges — two files can each define `run`. The second vector
     /// is index-aligned with `response.items` and exists for that join.
     ///
-    /// `fold_aware` budgets the page as the evidence pack will print it: a hit
-    /// inside an earlier hit's whole source costs only its lead
-    /// ([`crate::evidence::fold_aware_take`]). Plain `ask` prints every hit's
-    /// source and budgets it so.
+    /// `shape` says which surface the walk answers for
+    /// ([`crate::ask::AskShape`]). The evidence shape orders implementation
+    /// hits ahead of tests, and budgets the page as the pack will print it: a
+    /// hit inside an earlier hit's whole source costs only its lead
+    /// ([`crate::evidence::fold_aware_take`]). Plain `ask` keeps score order
+    /// and prints every hit's source, and budgets it so.
     ///
     /// The third value is the checked scope, `None` when unscoped or when no
     /// generation exists.
@@ -3358,7 +3374,7 @@ impl<'a> StoreQueryEngine<'a> {
         query: &str,
         token_budget: u32,
         min_confidence: f32,
-        fold_aware: bool,
+        shape: crate::ask::AskShape,
         scope: Option<&crate::scope::SymbolScope>,
     ) -> anyhow::Result<(
         Response<SymbolHit>,
@@ -3380,7 +3396,7 @@ impl<'a> StoreQueryEngine<'a> {
             query,
             token_budget,
             min_confidence,
-            fold_aware,
+            shape,
             snapshot,
             resolved.as_ref(),
         )?;
@@ -3395,7 +3411,7 @@ impl<'a> StoreQueryEngine<'a> {
         query: &str,
         token_budget: u32,
         min_confidence: f32,
-        fold_aware: bool,
+        shape: crate::ask::AskShape,
         snapshot: devmap_store::SearchPage,
         scope: Option<&crate::scope::ResolvedScope>,
     ) -> anyhow::Result<(Response<SymbolHit>, Vec<String>)> {
@@ -3435,6 +3451,17 @@ impl<'a> StoreQueryEngine<'a> {
                 devmap_analyze::combine_reasons(coverage_gap, empty_ask_gap(query));
             return Ok((response, Vec::new()));
         }
+        // The evidence shape puts implementation ahead of tests on both paths
+        // below (`crate::ask::implementation_first`); plain `ask` keeps score
+        // order and needs no test set.
+        let test_symbols = match shape {
+            crate::ask::AskShape::Evidence => Some(self.latest_test_entry_symbols()?),
+            crate::ask::AskShape::Hits => None,
+        };
+        let shaped = |ordered: Vec<(usize, f32)>| match &test_symbols {
+            Some(tests) => crate::ask::implementation_first(&symbols, ordered, tests),
+            None => ordered,
+        };
 
         // Judged on the TF-IDF head, before the graph re-rank can move it: the
         // note is about whether any name answers the question, which the call
@@ -3456,14 +3483,15 @@ impl<'a> StoreQueryEngine<'a> {
         let Some(edges) = self.generation_edges()? else {
             // Seeds matched, but there is no edge index to re-rank over. Surface
             // the TF-IDF order rather than inventing a graph walk.
+            let ordered = shaped(scored);
             return self.ask_hits_from_seeds(
                 &symbols,
-                &scored,
+                &ordered,
                 snapshot.repo_root.as_deref(),
                 token_budget,
                 coverage_gap,
                 coverage_note,
-                fold_aware,
+                shape.fold_aware(),
             );
         };
 
@@ -3563,6 +3591,7 @@ impl<'a> StoreQueryEngine<'a> {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then(a.0.cmp(&b.0))
         });
+        let ordered = shaped(ordered);
 
         self.ask_hits_from_seeds(
             &symbols,
@@ -3571,7 +3600,7 @@ impl<'a> StoreQueryEngine<'a> {
             token_budget,
             coverage_gap,
             coverage_note,
-            fold_aware,
+            shape.fold_aware(),
         )
     }
 
