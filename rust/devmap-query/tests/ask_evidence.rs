@@ -1,6 +1,7 @@
-//! `ask_evidence` is `ask`, regrouped: the same hits in the same order for
-//! the hits' share of the budget, plus the file role, the call edges between
-//! hits, and the test files that reach them.
+//! `ask_evidence` is `ask`, regrouped: the same hits for the hits' share of
+//! the budget, in `ask`'s order except that implementation hits come before
+//! test hits, plus the file role, the call edges between hits, and the test
+//! files that reach them.
 
 use devmap_extract::extract_file;
 use devmap_extract::model::Extraction;

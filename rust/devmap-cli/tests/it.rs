@@ -93,6 +93,7 @@ mod guide_blocks_through_the_binary;
 mod head_stamp_skip;
 mod hook_conformance;
 mod hotspots_are_churn_times_coupling;
+mod impact_no_tests_flag;
 mod incremental_equivalence;
 mod kernel_defects;
 mod lean_tcb_cli;

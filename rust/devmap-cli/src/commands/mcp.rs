@@ -36,6 +36,16 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) print_config: bool,
 
+    /// Which tools to serve: `all` (the default) or `core`, the navigation
+    /// tools the agent guide names plus `devmap_status`.
+    ///
+    /// A host that defers tool schemas still puts every tool's name in each
+    /// session's prompt, so a smaller set is a smaller prompt. The Dev Map
+    /// plugin sets `DEVMAP_MCP_TOOLS=core` in its server entry; the `devmap`
+    /// CLI answers every question either way.
+    #[arg(long, value_enum, env = "DEVMAP_MCP_TOOLS", default_value_t = Tools::All)]
+    pub(crate) tools: Tools,
+
     /// Let a server pinned with `--root` answer the three workspace tools
     /// (`devmap_workspace_search`, `devmap_workspace_links`,
     /// `devmap_federate_impact`), which read every repository the pinned
@@ -48,10 +58,27 @@ pub(crate) struct Args {
     pub(crate) workspace_tools: bool,
 }
 
+/// `--tools`: see [`devmap_serve::mcp::ToolSet`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Tools {
+    All,
+    Core,
+}
+
+impl From<Tools> for devmap_serve::mcp::ToolSet {
+    fn from(tools: Tools) -> Self {
+        match tools {
+            Tools::All => Self::All,
+            Tools::Core => Self::Core,
+        }
+    }
+}
+
 pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let Args {
         http,
         print_config,
+        tools,
         workspace_tools,
     } = args;
     // Nothing but JSON-RPC frames may reach stdout on this transport.
@@ -97,6 +124,7 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         .unwrap_or_else(|| PathBuf::from("."));
     let slot = std::sync::Arc::new(
         devmap_serve::StoreSlot::resolving(cli.db.clone(), cwd, cli.root.clone())
+            .with_tool_set((*tools).into())
             .with_workspace_tools(*workspace_tools),
     );
     match http {

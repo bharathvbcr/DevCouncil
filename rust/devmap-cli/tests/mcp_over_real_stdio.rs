@@ -74,7 +74,18 @@ struct Server {
 
 impl Server {
     fn start(db: &PathBuf) -> Self {
-        let mut child = Command::new(devmap())
+        Self::spawn(db, &[])
+    }
+
+    /// `start`, with `env` set on the child. `DEVMAP_MCP_TOOLS` is cleared
+    /// first, so an ambient value never changes what a test sees.
+    fn spawn(db: &PathBuf, env: &[(&str, &str)]) -> Self {
+        let mut command = Command::new(devmap());
+        command.env_remove("DEVMAP_MCP_TOOLS");
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let mut child = command
             .arg("--db")
             .arg(db)
             .arg("mcp")
@@ -260,6 +271,70 @@ fn an_agent_host_can_speak_mcp_to_the_binary_over_a_pipe() {
     );
 
     // --- and it comes down when the host goes away ------------------------
+    server.shutdown();
+}
+
+/// The Dev Map plugin starts its server with `DEVMAP_MCP_TOOLS=core`, and a host
+/// puts every listed tool's name in each session's prompt. The set it lists
+/// and the set it answers must be the same set: a tool left off the list but
+/// still callable is one the model cannot learn of, and one listed but refused
+/// is a broken promise.
+#[test]
+fn the_core_tool_set_lists_and_answers_only_the_core_tools() {
+    let dir = scratch("core-tools");
+    let db = dir.join("devmap.sqlite");
+    let mut server = Server::spawn(&db, &[("DEVMAP_MCP_TOOLS", "core")]);
+    server.request(
+        json!(1),
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "devmap-e2e", "version": "0"}
+        }),
+        "initialize",
+    );
+
+    let reply = server.request(json!(2), "tools/list", json!({}), "tools/list");
+    let mut listed: Vec<String> = reply["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("tools/list returned no tools array: {reply}"))
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("named").to_string())
+        .collect();
+    listed.sort();
+    let mut core: Vec<String> = devmap_serve::mcp::CORE_TOOL_NAMES
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+    core.sort();
+    assert_eq!(listed, core, "the core server lists exactly the core tools");
+
+    // A tool the full server has and this one did not list.
+    let reply = server.request(
+        json!(3),
+        "tools/call",
+        json!({"name": "devmap_dead_symbols", "arguments": {}}),
+        "tools/call devmap_dead_symbols",
+    );
+    let message = reply["error"]["message"].as_str().unwrap_or_else(|| {
+        panic!("an unlisted tool is a request fault, not a tool answer: {reply}")
+    });
+    assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
+    assert!(message.contains("unknown tool"), "{message}");
+
+    // A listed tool still answers.
+    let reply = server.request(
+        json!(4),
+        "tools/call",
+        json!({"name": "devmap_status", "arguments": {}}),
+        "tools/call devmap_status",
+    );
+    assert!(
+        reply.get("error").is_none(),
+        "a core tool is served: {reply}"
+    );
+
     server.shutdown();
 }
 

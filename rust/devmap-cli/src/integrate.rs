@@ -158,6 +158,9 @@ pub struct IntegrateReport {
     pub guides: Vec<devmap_query::guides::GuideOutcome>,
     pub skills_written: Vec<PathBuf>,
     pub skills_differing: Vec<PathBuf>,
+    /// The enabled plugin's skills directory, when its skills stood in for the
+    /// project copy and nothing was installed or checked here.
+    pub skills_withheld: Option<PathBuf>,
     pub global_mcp: Vec<McpMergeOutcome>,
     pub project_mcp: Vec<McpMergeOutcome>,
     pub hooks: Vec<McpMergeOutcome>,
@@ -507,13 +510,57 @@ fn integrate_into(
     // Vacuously satisfied where nothing is installed: a check that had no
     // destinations to inspect must not report the same failure as one that
     // inspected a destination and found it wrong.
+    // Claude Code's record of the Dev Map plugin, read once: the skills and
+    // the server registration below both defer to what it already provides.
+    let claude_install = match host {
+        Host::Claude => Some(claude::claude_plugin_install(&dirs_home()?)),
+        _ => None,
+    };
+
     let mut skills_check_ok = true;
+    let plugin_skills = claude_install.as_ref().and_then(claude_plugin_skills);
     if host.skill_destinations().is_empty() {
         report.notes.push(format!(
             "{}: no project skill directory is documented for this host; \
              skills were not installed",
             host.as_str()
         ));
+    } else if let Some(plugin_skills) = plugin_skills {
+        // An enabled plugin that ships the skills makes a project copy a second
+        // listing of each: Claude Code names them `devmap-impact` and
+        // `devmap:devmap-impact` and puts both in every session's prompt.
+        // Withheld, not checked: `check_ok` stays true because nothing here is
+        // DevMap's to write, and the report says so rather than reading as a
+        // destination that was inspected and found current.
+        report.notes.push(format!(
+            "claude: project skills not installed: the enabled Dev Map plugin ships them at {}, \
+             and Claude Code would list both copies",
+            plugin_skills.display()
+        ));
+        let project = root.as_path();
+        let earlier: Vec<String> = host
+            .skill_destinations()
+            .iter()
+            .flat_map(|destination| {
+                claude::PLUGIN_SKILLS
+                    .iter()
+                    .map(move |(name, _)| project.join(destination).join(name).join("SKILL.md"))
+            })
+            .filter(|path| path.is_file())
+            .map(|path| path.display().to_string())
+            .collect();
+        if !earlier.is_empty() {
+            // integrate never removes skills (see `--remove`), so an earlier
+            // install's copies stay loaded beside the plugin's until a person
+            // deletes them.
+            report.notes.push(format!(
+                "claude: {} project skill file(s) from an earlier install are still listed beside \
+                 the plugin's copies; integrate does not remove skills, so delete them by hand: {}",
+                earlier.len(),
+                earlier.join(", ")
+            ));
+        }
+        report.skills_withheld = Some(plugin_skills);
     } else {
         let skill_report =
             skills::install_devmap_skills(&root, host.skill_destinations(), dry_run, check)?;
@@ -528,10 +575,9 @@ fn integrate_into(
     // scopes, and drops a plugin server only when another has the same
     // command, which the absolute path these entries carry never matches.
     // Writing either one is what kept bringing the duplicate back.
-    let plugin_registration = match host {
-        Host::Claude => {
-            let install = claude::claude_plugin_install(&dirs_home()?);
-            let registration = claude_plugin_registration(&install);
+    let plugin_registration = match &claude_install {
+        Some(install) => {
+            let registration = claude_plugin_registration(install);
             if registration.is_none() {
                 // Unknown is not "no plugin": say the writes rest on it.
                 for error in install.record_error.iter().chain(&install.load_error) {
@@ -544,7 +590,7 @@ fn integrate_into(
             }
             registration
         }
-        _ => None,
+        None => None,
     };
 
     if scope != IntegrateScope::Project && host.registers_global_mcp() {
@@ -2272,6 +2318,27 @@ fn claude_plugin_registration(install: &claude::ClaudePluginInstall) -> Option<P
                         .and_then(|servers| servers.get(MCP_SERVER_NAME))
                         .is_some()
                 })
+        })
+}
+
+/// The skills directory of the Dev Map plugin Claude Code loads, when the
+/// plugin is enabled and that copy ships every DevMap skill.
+///
+/// The same resolution as [`claude_plugin_registration`], so the skills and
+/// the server defer to the same copy. A loaded plugin missing any one skill is
+/// not a substitute: the project copy is installed then.
+fn claude_plugin_skills(install: &claude::ClaudePluginInstall) -> Option<PathBuf> {
+    if install.enabled != Some(true) {
+        return None;
+    }
+    install
+        .loaded
+        .iter()
+        .map(|plugin| plugin.dir.join("skills"))
+        .find(|skills| {
+            claude::PLUGIN_SKILLS
+                .iter()
+                .all(|(name, _)| skills.join(name).join("SKILL.md").is_file())
         })
 }
 

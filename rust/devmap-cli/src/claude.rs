@@ -2305,7 +2305,29 @@ pub fn normalize_http_address(address: &str) -> String {
 /// from MCP roots / cwd. The `db` argument is retained so call sites do not
 /// have to change shape; it is intentionally unused for the emitted entry.
 pub fn plugin_mcp_config(executable: &Path, _db: &Path) -> anyhow::Result<Value> {
-    Ok(json!({"mcpServers": {MCP_SERVER_NAME: mcp_entry(executable, None, None)?}}))
+    Ok(json!({"mcpServers": {MCP_SERVER_NAME: plugin_server_entry(executable)?}}))
+}
+
+/// The plugin's `devmap` server: [`mcp_entry`], serving the core tool set.
+///
+/// A host puts every listed tool's name in each session's prompt even when it
+/// defers the schemas, and a plugin session already has the agent guide and
+/// the hook naming the core commands. Measured on Claude Code 2.1.332
+/// (benchmarks/agenttokens, PREREG.md "MCP and skills trim"): 339 prompt
+/// tokens per session for the 14 tools that build left out; the three
+/// workspace tools added since are left out too. The full set is one
+/// `devmap mcp` away, and every question is a `devmap` command.
+///
+/// An `env` key rather than a `--tools` argument, so the entry's `args`
+/// stay `["mcp"]`: every check that recognises an entry this installer wrote
+/// reads the arguments ending in `mcp`.
+fn plugin_server_entry(executable: &Path) -> anyhow::Result<Value> {
+    let mut entry = mcp_entry(executable, None, None)?;
+    let Some(object) = entry.as_object_mut() else {
+        anyhow::bail!("the devmap server entry is not a JSON object");
+    };
+    object.insert("env".to_string(), json!({"DEVMAP_MCP_TOOLS": "core"}));
+    Ok(entry)
 }
 
 /// Agent Plugins 1.0.0 root `mcp.json` (used by Antigravity and other
@@ -2314,7 +2336,7 @@ pub fn plugin_mcp_config(executable: &Path, _db: &Path) -> anyhow::Result<Value>
 pub fn agent_plugin_mcp_config(executable: &Path, _db: &Path) -> anyhow::Result<Value> {
     Ok(json!({
         "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
-        "mcpServers": {MCP_SERVER_NAME: mcp_entry(executable, None, None)?},
+        "mcpServers": {MCP_SERVER_NAME: plugin_server_entry(executable)?},
     }))
 }
 
@@ -4230,6 +4252,35 @@ mod tests {
         ];
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(flagged, [None, None]);
+    }
+
+    #[test]
+    fn the_plugin_server_serves_the_core_tool_set_and_keeps_args_an_owned_entry_has() {
+        // The bundle's own documents: `.mcp.json` and the Agent Plugins `mcp.json`.
+        let executable = absolute_fixture("/Users/x/.local/bin/devmap");
+        // Registered any other way, the server keeps every tool.
+        let plain = mcp_entry(&executable, None, None).unwrap();
+        assert!(plain.get("env").is_none(), "{plain}");
+        for document in [
+            plugin_mcp_config(&executable, Path::new("/unused")).unwrap(),
+            agent_plugin_mcp_config(&executable, Path::new("/unused")).unwrap(),
+        ] {
+            let entry = &document["mcpServers"][MCP_SERVER_NAME];
+            assert_eq!(
+                entry["env"],
+                json!({"DEVMAP_MCP_TOOLS": "core"}),
+                "{document}"
+            );
+            // Every owned-entry check reads `args` ending in `mcp`.
+            assert_eq!(entry["args"], json!(["mcp"]), "{document}");
+            // Apart from `env`, the plugin entry is the plain entry.
+            let mut without_env = entry.clone();
+            without_env
+                .as_object_mut()
+                .expect("an entry is an object")
+                .remove("env");
+            assert_eq!(without_env, plain, "{document}");
+        }
     }
 
     /// The ENOENT from 2026-10-29 was this path: a hashed copy under

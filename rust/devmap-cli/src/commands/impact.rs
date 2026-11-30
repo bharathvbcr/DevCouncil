@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use devmap_query::Request;
 
 use crate::cli::Cli;
@@ -33,6 +35,111 @@ pub(crate) struct Args {
     /// and leave the bands wide.
     #[arg(long)]
     pub(crate) layers: bool,
+    /// Leave out callers that are tests: a caller in a test file (the
+    /// `dc_glob::is_test_path` rule) or a symbol the index records as a test
+    /// entry point, which covers a Rust `#[cfg(test)]` module inside a source
+    /// file that no path rule can see. How many were left out is printed, so a
+    /// short list is never mistaken for the whole population.
+    #[arg(long)]
+    pub(crate) no_tests: bool,
+}
+
+/// Whether `file`/`symbol` is a test, by path or by the index's test entries.
+fn is_test_caller(file: &str, symbol: &str, test_symbols: &HashSet<String>) -> bool {
+    devmap_query::is_test_path(file) || test_symbols.contains(symbol)
+}
+
+/// Drop test callers from an edge answer. `shown` and `total` shrink by
+/// what was dropped from the shown items; hidden entries were never seen, so
+/// they are left counted and the caller says so.
+fn drop_test_edges(
+    resp: &mut devmap_query::Response<devmap_resolve::ResolvedEdge>,
+    test_symbols: &HashSet<String>,
+) -> u32 {
+    let before = resp.items.len();
+    let mut callers = HashSet::new();
+    resp.items.retain(|edge| {
+        let test = is_test_caller(&edge.source_file, &edge.source_symbol, test_symbols);
+        if test {
+            callers.insert(edge.source_symbol.clone());
+        }
+        !test
+    });
+    let edges = u32::try_from(before - resp.items.len()).unwrap_or(u32::MAX);
+    resp.shown = resp.shown.saturating_sub(edges);
+    resp.total = resp.total.saturating_sub(edges);
+    // Counted as callers, not edges: one test that calls and references the
+    // target is one caller left out.
+    u32::try_from(callers.len()).unwrap_or(u32::MAX)
+}
+
+/// The same for a banded answer's node lists (`file::symbol` ids).
+fn drop_test_nodes(radius: &mut devmap_query::BlastRadius, test_symbols: &HashSet<String>) -> u32 {
+    let mut dropped = 0u32;
+    for layer in &mut radius.layers.items {
+        let before = layer.nodes.len();
+        layer.nodes.retain(|node| {
+            let file = node
+                .split_once("::")
+                .map_or(node.as_str(), |(file, _)| file);
+            !is_test_caller(file, node, test_symbols)
+        });
+        let gone = u32::try_from(before - layer.nodes.len()).unwrap_or(u32::MAX);
+        layer.node_count = layer.node_count.saturating_sub(gone);
+        dropped = dropped.saturating_add(gone);
+    }
+    dropped
+}
+
+/// Tokens one edge costs in the engine's budget; the filter needs it to cut
+/// the remaining edges to the caller's own budget.
+use devmap_query::engine::EDGE_TOKENS;
+
+/// With `--no-tests` the engine is asked for this many times the caller's
+/// budget, so test edges do not spend the budget the caller meant for
+/// production callers; what survives the filter is then cut to that budget.
+const NO_TESTS_FETCH_FACTOR: u32 = 8;
+const NO_TESTS_FETCH_CAP: u32 = 100_000;
+
+fn fetch_budget(budget: u32, no_tests: bool) -> u32 {
+    if no_tests {
+        budget
+            .saturating_mul(NO_TESTS_FETCH_FACTOR)
+            .min(NO_TESTS_FETCH_CAP)
+            .max(budget)
+    } else {
+        budget
+    }
+}
+
+/// Cut a filtered edge answer back to the caller's budget, counting what the
+/// cut hid so the truncation line still says the list is partial.
+fn cut_to_budget(resp: &mut devmap_query::Response<devmap_resolve::ResolvedEdge>, budget: u32) {
+    let keep = usize::try_from(budget / EDGE_TOKENS).unwrap_or(usize::MAX);
+    if resp.items.len() > keep {
+        let cut = u32::try_from(resp.items.len() - keep).unwrap_or(u32::MAX);
+        resp.items.truncate(keep);
+        resp.shown = resp.shown.saturating_sub(cut);
+        resp.hidden = resp.hidden.saturating_add(cut);
+        resp.truncated = true;
+    }
+}
+
+fn note_dropped(dropped: u32, band_nodes: u32, hidden_unclassified: u32) {
+    if dropped == 0 && band_nodes == 0 {
+        return;
+    }
+    let bands = if band_nodes > 0 {
+        format!(", {band_nodes} test node(s) from the depth bands")
+    } else {
+        String::new()
+    };
+    let unseen = if hidden_unclassified > 0 {
+        format!("; {hidden_unclassified} entries beyond the fetch were not classified")
+    } else {
+        String::new()
+    };
+    outln!("left out {dropped} test caller(s){bands} (--no-tests){unseen}");
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -42,12 +149,19 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         depth,
         min_rung,
         layers,
+        no_tests,
     } = args;
+    if *no_tests && cli.json {
+        anyhow::bail!(
+            "--no-tests filters the text answer; with --json, filter the edges on \
+             their source_file and source_symbol instead, so the counts stay the engine's"
+        );
+    }
     let store = open_for_read(cli)?;
     let engine = store.engine();
     let req = Request {
         query: target.clone(),
-        token_budget: *budget,
+        token_budget: fetch_budget(*budget, *no_tests),
         min_confidence: 0.0,
         max_depth: *depth,
     };
@@ -55,25 +169,41 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         // `--min-rung` with `--layers` was refused in validation, so
         // dropping the floor here cannot silently widen an answer a
         // caller asked to narrow.
-        let resp = engine.impact_layered(req)?;
+        let mut resp = engine.impact_layered(req)?;
+        let (mut dropped, mut band_nodes, mut unclassified) = (0, 0, 0);
+        if *no_tests {
+            let tests = engine.latest_test_entry_symbols()?;
+            unclassified = resp.edges.hidden;
+            dropped = drop_test_edges(&mut resp.edges, &tests);
+            band_nodes = drop_test_nodes(&mut resp.blast_radius, &tests);
+            cut_to_budget(&mut resp.edges, *budget);
+        }
         if cli.json {
             store.emit_answer(cli, serde_json::to_value(&resp)?)?;
         } else {
             emit_edges(&resp.edges, cli.verbose);
             emit_blast_radius(&resp.blast_radius, cli.verbose);
+            note_dropped(dropped, band_nodes, unclassified);
             store.warn_incomplete()?;
         }
     } else {
-        let resp = engine.impact_at_rung(
+        let mut resp = engine.impact_at_rung(
             req,
             // Already validated above, so `None` here means "none was
             // asked for", never "one was asked for and did not parse".
             min_rung.as_deref().and_then(devmap_query::Rung::parse),
         )?;
+        let (mut dropped, mut unclassified) = (0, 0);
+        if *no_tests {
+            unclassified = resp.hidden;
+            dropped = drop_test_edges(&mut resp, &engine.latest_test_entry_symbols()?);
+            cut_to_budget(&mut resp, *budget);
+        }
         if cli.json {
             store.emit_answer(cli, serde_json::to_value(&resp)?)?;
         } else {
             emit_edges(&resp, cli.verbose);
+            note_dropped(dropped, 0, unclassified);
             store.warn_incomplete()?;
         }
     }
