@@ -566,9 +566,12 @@ class Binder {
       // `const f = g`, `{ clear: spreadClear }`: a binding that only renames a
       // function is that function. Followed through a `const` or an object
       // literal's property, never a `let` or `var` that may be reassigned.
+      // `const { f } = await import('./m')`, `const { f } = obj`: a `const`
+      // destructuring binding is the property it copies.
       const alias = aliasedName(d);
-      if (alias && depth < 4) {
-        const followed = this.resolveSymbol(this.checker.getSymbolAtLocation(alias), depth + 1);
+      const copied = alias ? undefined : this.destructuredProperty(d);
+      if ((alias || copied !== undefined) && depth < 4) {
+        const followed = this.resolveSymbol(alias ? this.checker.getSymbolAtLocation(alias) : copied, depth + 1);
         if (followed.outcome === "bound") {
           targets.push(...followed.targets);
           continue;
@@ -604,6 +607,28 @@ class Binder {
     const seen = new Set();
     const unique = targets.filter((t) => !seen.has(t.decl) && seen.add(t.decl));
     return { outcome: "bound", targets: unique };
+  }
+
+  /**
+   * The property a `const` object-destructuring binding copies, or
+   * `undefined` when `decl` is not one. A binding with a default value, a
+   * rest element, a computed key, or a pattern in a parameter, `let` or `var`
+   * is not followed: its value is not only the property's. `null` when the
+   * checker shows no such property (the caller resolves that to unknown).
+   */
+  destructuredProperty(decl) {
+    if (!ts.isBindingElement(decl) || decl.initializer || decl.dotDotDotToken) return undefined;
+    if (!ts.isObjectBindingPattern(decl.parent)) return undefined;
+    let root = decl.parent.parent;
+    while (root && ts.isBindingElement(root)) root = root.parent?.parent;
+    if (!root || !ts.isVariableDeclaration(root) || !root.initializer || !ts.isVariableDeclarationList(root.parent) ||
+        !(root.parent.flags & ts.NodeFlags.Const)) {
+      return undefined;
+    }
+    const key = decl.propertyName ?? decl.name;
+    if (!ts.isIdentifier(key) && !ts.isStringLiteral(key)) return undefined;
+    const prop = this.checker.getPropertyOfType(this.checker.getTypeAtLocation(decl.parent), key.text);
+    return prop ?? null;
   }
 
   /** An import that did not resolve: external when no checkout package is its module. */
@@ -944,6 +969,16 @@ function labelFile(sf, binder, budget) {
         if (r.outcome === "bound") record(e, "use", e);
         return;
       }
+    } else if (ts.isTypeQueryNode(node)) {
+      // `ReturnType<typeof f>`: a compile-time reference to `f`, which the
+      // caller cannot keep without. Recorded as a use; it is no recall row.
+      let n = node.exprName;
+      while (ts.isQualifiedName(n)) n = n.right;
+      if (ts.isIdentifier(n) && declaredNames.has(n.text)) {
+        const s = checker.getSymbolAtLocation(n);
+        if (isValueTarget(binder.resolveSymbol(s))) record(n, "use", n, s);
+      }
+      return;
     } else if (ts.isImportDeclaration(node) || ts.isImportEqualsDeclaration(node) || ts.isExportDeclaration(node) && node.moduleSpecifier) {
       return;
     } else if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) {
@@ -993,8 +1028,9 @@ function labelFile(sf, binder, budget) {
     if (ts.isLabeledStatement(p) || ts.isBreakOrContinueStatement(p)) return;
     if (ts.isTypeQueryNode(p) || isTypePosition(node)) return;
     if (ts.isMetaProperty(p)) return;
-    // An assignment target is a write, not a use.
-    const access = ts.isPropertyAccessExpression(p) ? p : node;
+    // An assignment target is a write, not a use. The receiver of one
+    // (`Card.displayName = ...`) is read.
+    const access = ts.isPropertyAccessExpression(p) && p.name === node ? p : node;
     const ap = access.parent;
     if (ap && ts.isBinaryExpression(ap) && ap.left === access && ap.operatorToken.kind === ts.SyntaxKind.EqualsToken) return;
     if (ap && ts.isDeleteExpression(ap)) return;
@@ -1006,9 +1042,9 @@ function labelFile(sf, binder, budget) {
     }
     const r = binder.resolveSymbol(sym);
     if (!isValueTarget(r)) return;
-    // As a receiver (`router.push()` with `router = useRouter()`), a call's
-    // result is an object, not a function named as a value.
-    if (ts.isPropertyAccessExpression(p) && p.expression === node && r.targets.some((t) => t.like === "wrapped")) return;
+    // A receiver (`Card.displayName = ...`, `handler.bind(this)`) is read. A
+    // wrapped binding (`Card = memo(...)`) is labelled only when DevMap holds
+    // a callable for it, so `mutation.mutate()` on a hook's result is not.
     record(node, "value", node, sym);
   }
 

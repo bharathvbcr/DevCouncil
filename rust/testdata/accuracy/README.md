@@ -503,7 +503,9 @@ name the right symbols (the checker counts UTF-16 units, DevMap bytes). They
 are `#[ignore]`d because they need node and the compiler; the
 `tslabel-golden` job in `.github/workflows/ignored-tests.yml` installs the
 compiler with `npm ci` from the shim's lockfile, outside the checkout, and
-fails unless both ran and passed. `every_fixture_call_is_attributed_to_the_caller_devmap_records`
+fails unless all three ran and passed. The third holds that a `const`
+destructuring of `await import(...)` binds, a destructured parameter does not,
+`typeof f` in a signature is a use, and `Card.displayName = ...` reads `Card`. `every_fixture_call_is_attributed_to_the_caller_devmap_records`
 (runs everywhere) holds the namer's caller for every call the extractor reads
 in the fixture equal to the caller the extractor records.
 `the_ts_oracle_labels_name_the_fixture_build_and_score_it` (in
@@ -532,14 +534,20 @@ How it reads a checkout:
 * **Sites.** A call, `new`, `super(...)`, tagged template, bare decorator and
   capitalised JSX tag is a call site; a function or method named without being
   called (passed, stored, returned, `{ f }`, `f.bind(this)`) is a `value` site;
-  a class or a plain object named as a value is not. `export { f }`
-  and `export default f` are uses the oracle records, never recall sites.
+  a class or a plain object named as a value is not. The receiver of an
+  assignment (`Card.displayName = ...`) is read, so it is a value site.
+  `export { f }`, `export default f` and `typeof f` in a type are uses the
+  oracle records, never recall sites: the scorer accepts DevMap's reference
+  edge for them and does not count a missing one.
   Dynamic `import()` and immediately invoked function expressions are not
   sites.
 * **Binding** is the checker's symbol for the name, through import aliases, to
   its declaration (an overload set to its implementation). `const f = g` and
   `{ clear: spreadClear }` rename a function and are followed to it (a `let` or
-  `var` is not). A call of an interface or abstract method, or of a method of a
+  `var` is not). A `const` object destructuring (`const { f } = await
+  import('./m')`, `const { reload } = usePapers()`) is the property it
+  copies, followed to the property's declaration; a destructured parameter,
+  `let` or `var`, a default value or a rest element is not followed. A call of an interface or abstract method, or of a method of a
   class some checkout class extends, has `truth` `decl|impl...` from the
   language service's own implementation search. `new C()` and `<C/>` on a class
   accept `C` or `C.constructor`.
@@ -559,7 +567,7 @@ What a label is worth:
 * A site that spells no name the checkout declares as something callable is
   not asked (`not_in_repo_name`): it cannot bind in the repository.
 * A name bound to something that is not a function (a parameter, a
-  destructured binding, a plain variable, a property typed as a callback) is
+  destructured parameter, `let` or `var`, a plain variable, a property typed as a callback) is
   skipped as `non_function_target`, and its caller **stays covered**, as in
   rustlabel. So a DevMap edge that sees through a callback is judged wrong
   without being wrong; precision is a **lower bound**.
@@ -577,7 +585,9 @@ What a label is worth:
   (React rendering a component it was handed). A union of two function values
   is bound to whatever the checker's symbol names. Structural implementers of
   an interface that the language service's implementation search does not
-  find are missing from `truth`.
+  find are missing from `truth`. A property read through a type that declares
+  no such property (`GENERATORS.ripple` on a `Record<Kind, Generator>`) is not
+  a site.
 * Symbol ids are DevMap's own (the extractor's qualified names), so a naming
   defect in the extractor is on both sides of a label and is not caught by it;
   a binding defect is.

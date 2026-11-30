@@ -199,3 +199,86 @@ fn positions_after_non_ascii_text_name_the_right_symbols() {
         outcome.report.unknown
     );
 }
+
+#[test]
+#[ignore = "needs node and the pinned typescript: npm ci --prefix rust/tools/tslabel/shim && cargo test -p devmap-tslabel --test it golden -- --ignored"]
+fn destructured_imports_type_queries_and_assigned_receivers_are_uses() {
+    let dir = scratch("uses");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("mod.ts"),
+        "export function helper(): number { return 1; }\n",
+    )
+    .unwrap();
+    // `const { helper } = await import(...)` is the module's function; a
+    // destructured parameter is not followed (its value is the caller's).
+    std::fs::write(
+        dir.join("dyn.ts"),
+        "export async function viaImport(): Promise<number> {\n  const { helper } = await import('./mod');\n  return helper();\n}\nexport function withDefault({ run }: { run: () => number }): number { return run(); }\n",
+    )
+    .unwrap();
+    // `typeof helper` in a signature is a use with no recall row.
+    std::fs::write(
+        dir.join("types.ts"),
+        "import { helper } from './mod';\nexport function shaped(x: ReturnType<typeof helper>): number { return x; }\n",
+    )
+    .unwrap();
+    // `Badge.displayName = ...` reads `Badge`.
+    std::fs::write(
+        dir.join("card.ts"),
+        "export function Badge(): string { return 'b'; }\n(Badge as unknown as { displayName: string }).displayName = 'Badge';\nexport function named(): void { Badge.call(null); }\n",
+    )
+    .unwrap();
+    let config = ShimConfig::for_tests();
+    prerequisites(&dir, &config);
+    let outcome = label_checkout(&dir, &config).unwrap_or_else(|e| panic!("{e}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    eprintln!("{:#?}", outcome.report);
+    let rows: Vec<(String, String, String)> = outcome
+        .labels
+        .recall
+        .iter()
+        .map(|r| (r.construct.clone(), r.caller.clone(), r.truth.clone()))
+        .collect();
+    let row = |c: &str, from: &str, to: &str| (c.to_string(), from.to_string(), to.to_string());
+    assert!(
+        rows.contains(&row("bare", "dyn.ts::viaImport", "mod.ts::helper")),
+        "{rows:?}"
+    );
+    assert!(
+        rows.contains(&row("value", "card.ts", "card.ts::Badge")),
+        "{rows:?}"
+    );
+    assert!(
+        rows.contains(&row("value", "card.ts::named", "card.ts::Badge")),
+        "{rows:?}"
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r.1.starts_with("types.ts") || r.1 == "dyn.ts::withDefault"),
+        "{rows:?}"
+    );
+    let oracle = &outcome.labels.oracle[0];
+    assert!(
+        oracle
+            .uses
+            .iter()
+            .any(|u| u.caller == "types.ts::shaped" && u.callee == "mod.ts::helper"),
+        "{:?}",
+        oracle.uses
+    );
+    assert!(
+        oracle
+            .covered_callers
+            .iter()
+            .any(|c| c == "dyn.ts::withDefault"),
+        "{:?}",
+        oracle.covered_callers
+    );
+    assert!(
+        outcome.report.unknown.is_empty(),
+        "{:?}",
+        outcome.report.unknown
+    );
+}

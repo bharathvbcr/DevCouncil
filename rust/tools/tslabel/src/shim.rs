@@ -2,6 +2,7 @@
 //! it is given, and the bounds it runs under.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use devmap_extract::subprocess::{self, Bounds};
@@ -147,10 +148,13 @@ pub fn label_checkout(root: &Path, config: &ShimConfig) -> Result<Outcome, Strin
         "max_sites": config.max_sites,
     });
     // The request goes in a file of its own outside the checkout: the bounded
-    // runner gives the child no stdin.
+    // runner gives the child no stdin. Runs in one process (parallel tests)
+    // each get their own file; the millisecond alone collides.
+    static RUNS: AtomicU64 = AtomicU64::new(0);
     let request_path = std::env::temp_dir().join(format!(
-        "tslabel-request-{}-{now_ms}.json",
-        std::process::id()
+        "tslabel-request-{}-{now_ms}-{}.json",
+        std::process::id(),
+        RUNS.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::write(&request_path, request.to_string())
         .map_err(|e| format!("{}: {e}", request_path.display()))?;
@@ -179,7 +183,7 @@ pub fn label_checkout(root: &Path, config: &ShimConfig) -> Result<Outcome, Strin
         .map_err(|e| format!("the shim's output is not UTF-8: {e}"))?;
     let mut shim = ShimOutput::parse(&stdout)?;
     if !done.status.success() {
-        let why = format!("exit {}: {}", done.status, done.stderr_trimmed());
+        let why = format!("{}: {}", done.status, done.stderr_trimmed());
         if shim.start.is_none() {
             return Err(format!("the tslabel shim refused the checkout ({why})"));
         }

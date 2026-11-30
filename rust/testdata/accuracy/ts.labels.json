@@ -93,6 +93,13 @@
     },
     {
       "language": "typescript",
+      "construct": "value",
+      "caller": "apps/web/src/components/PaperList.tsx::PaperList",
+      "name": "reload",
+      "truth": "apps/web/src/hooks/usePapers.ts::usePapers.reload"
+    },
+    {
+      "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/components/PaperList.tsx::PaperList",
       "name": "jsDouble",
@@ -405,6 +412,13 @@
       "caller": "apps/web/src/v/effects.tsx::EffectUser",
       "name": "usePapers",
       "truth": "apps/web/src/hooks/usePapers.ts::usePapers"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
+      "caller": "apps/web/src/v/effects.tsx::EffectUser",
+      "name": "reload",
+      "truth": "apps/web/src/hooks/usePapers.ts::usePapers.reload"
     },
     {
       "language": "typescript",

@@ -541,8 +541,8 @@ export function tslabelGoldenMissing(yaml, label) {
   ) {
     failures.push(`${label}: no step runs the devmap-tslabel golden:: tests with --ignored`);
   }
-  if (!has((l) => l.includes("2 passed"))) {
-    failures.push(`${label}: the tslabel golden step does not require that both tests passed`);
+  if (!has((l) => l.includes("3 passed"))) {
+    failures.push(`${label}: the tslabel golden step does not require that all three tests passed`);
   }
   return failures;
 }

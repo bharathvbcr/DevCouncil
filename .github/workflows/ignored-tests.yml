@@ -170,7 +170,7 @@ jobs:
           set -euo pipefail
           log="$RUNNER_TEMP/tslabel-golden.log"
           cargo test --locked -p devmap-tslabel --test it -- golden:: --ignored --nocapture 2>&1 | tee "$log"
-          grep -q '^test result: ok\. 2 passed;' "$log" || { echo "::error::the tslabel golden tests did not both run; that is not a pass"; exit 1; }
+          grep -q '^test result: ok\. 3 passed;' "$log" || { echo "::error::the tslabel golden tests did not all run; that is not a pass"; exit 1; }
 
   claude-plugin:
     name: emitted plugin passes `claude plugin validate --strict`

@@ -826,15 +826,15 @@ jobs:
       assert.deepEqual(tslabelGoldenMissing(ignoredYaml, "ignored-tests.yml"), []);
     });
 
-    it("rejects a runner without the locked install, the env, the tests, or the two-passed guard", () => {
+    it("rejects a runner without the locked install, the env, the tests, or the three-passed guard", () => {
       const noInstall = ignoredYaml.replace('npm ci --prefix "$tools"', 'npm install --prefix "$tools"');
       assert.ok(tslabelGoldenMissing(noInstall, "w").some((f) => f.includes("npm ci")));
       const noEnv = ignoredYaml.replace("TSLABEL_NODE_MODULES=", "TSLABEL_MODULES=");
       assert.ok(tslabelGoldenMissing(noEnv, "w").some((f) => f.includes("TSLABEL_NODE_MODULES")));
       const notIgnored = ignoredYaml.replace("-p devmap-tslabel --test it -- golden:: --ignored", "-p devmap-tslabel --test it -- golden::");
       assert.ok(tslabelGoldenMissing(notIgnored, "w").some((f) => f.includes("--ignored")));
-      const noGuard = ignoredYaml.replaceAll("2 passed", "passed");
-      assert.ok(tslabelGoldenMissing(noGuard, "w").some((f) => f.includes("both tests")));
+      const noGuard = ignoredYaml.replaceAll("3 passed", "passed");
+      assert.ok(tslabelGoldenMissing(noGuard, "w").some((f) => f.includes("all three tests")));
     });
 
     it("does not count a commented-out step", () => {
