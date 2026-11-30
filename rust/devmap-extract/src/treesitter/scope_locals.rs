@@ -1432,7 +1432,16 @@ pub(super) fn collect_parameter_names(callable: Node, source: &str, out: &mut BT
     };
     let mut worklist = vec![params];
     while let Some(node) = worklist.pop() {
-        if node.kind() == "identifier" {
+        // A JavaScript destructured parameter binds its shorthand names as
+        // `shorthand_property_identifier_pattern`, not `identifier`:
+        // `function probe({ run = spawnSync } = {})` binds `run`. Taking only
+        // `identifier` left `run` out of the parameters, so `run(...)` in the
+        // body fell through to the bare-name rung and bound to the one exported
+        // `run` elsewhere in the project at UniqueGlobal confidence.
+        if matches!(
+            node.kind(),
+            "identifier" | "shorthand_property_identifier_pattern"
+        ) {
             let name = get_node_text(node, source);
             if is_user_ident(&name) {
                 out.insert(name);
@@ -1441,7 +1450,15 @@ pub(super) fn collect_parameter_names(callable: Node, source: &str, out: &mut BT
         let mut cursor = node.walk();
         for (index, child) in node.children(&mut cursor).enumerate() {
             let field = node.field_name_for_child(index as u32);
-            if matches!(field, Some("type") | Some("value")) {
+            // A destructured rename, `{ poll: pollFn }`, is a `pair_pattern`
+            // whose `value` is the binding and whose `key` is the property it
+            // reads (or, computed, an expression). Everywhere else `value` is a
+            // default or an initializer.
+            if node.kind() == "pair_pattern" {
+                if field == Some("key") {
+                    continue;
+                }
+            } else if matches!(field, Some("type") | Some("value")) {
                 continue;
             }
             // A destructuring default — `{ sleep = defaultSleep }` — keeps its
