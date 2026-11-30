@@ -767,6 +767,11 @@
   "oracle": [
     {
       "language": "go",
+      "judges": [
+        "calls",
+        "heritage",
+        "routes"
+      ],
       "covered_callers": [
         "app/cgox/cgox.go",
         "app/cgox/cgox.go::Caller22",
@@ -1440,6 +1445,83 @@
           "caller": "app/web/web.go::Routes",
           "callee": "app/web/web.go::inline14",
           "impls": []
+        }
+      ],
+      "heritage_types": [
+        "app/gen/gen.go::Color",
+        "app/internal/secret/widen.go::FileSink",
+        "app/main.go::nopLogger",
+        "app/store/generic.go::Number",
+        "app/store/store.go::Base",
+        "app/store/store.go::Circle",
+        "app/store/store.go::FileReader",
+        "app/store/store.go::Logger",
+        "app/store/store.go::MemReader",
+        "app/store/store.go::Other",
+        "app/store/store.go::PathErr",
+        "app/store/store.go::Reader",
+        "app/store/store.go::Square",
+        "app/store/store.go::Store",
+        "app/svc/probes.go::counter",
+        "app/svc/probes.go::fast",
+        "app/svc/probes.go::runner",
+        "app/svc/probes2.go::Buffer",
+        "app/svc/probes2.go::Holder",
+        "app/svc/probes2.go::cache",
+        "app/svc/probes2.go::factory",
+        "app/svc/probes2.go::writer",
+        "app/svc/probes3.go::RawMessage",
+        "app/svc/svc.go::Repo",
+        "app/svc/svc.go::SQLRepo",
+        "app/svc/svc.go::Service",
+        "app/web/web.go::Handler",
+        "libmod/lib.go::LibType20"
+      ],
+      "heritage": [
+        {
+          "type": "app/internal/secret/widen.go::FileSink",
+          "base": "app/store/store.go::Logger",
+          "kind": "implements"
+        },
+        {
+          "type": "app/main.go::nopLogger",
+          "base": "app/store/store.go::Logger",
+          "kind": "implements"
+        },
+        {
+          "type": "app/store/store.go::FileReader",
+          "base": "app/store/store.go::Reader",
+          "kind": "implements"
+        },
+        {
+          "type": "app/store/store.go::MemReader",
+          "base": "app/store/store.go::Reader",
+          "kind": "implements"
+        },
+        {
+          "type": "app/store/store.go::Store",
+          "base": "app/store/store.go::Base",
+          "kind": "embeds"
+        },
+        {
+          "type": "app/svc/probes.go::fast",
+          "base": "app/svc/probes.go::runner",
+          "kind": "implements"
+        },
+        {
+          "type": "app/svc/svc.go::SQLRepo",
+          "base": "app/svc/svc.go::Repo",
+          "kind": "implements"
+        },
+        {
+          "type": "app/svc/svc.go::Service",
+          "base": "app/store/store.go::Logger",
+          "kind": "embeds"
+        },
+        {
+          "type": "app/svc/svc.go::Service",
+          "base": "app/store/store.go::Logger",
+          "kind": "implements"
         }
       ]
     }

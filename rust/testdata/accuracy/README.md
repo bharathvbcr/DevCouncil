@@ -127,8 +127,11 @@ Labels file shape:
 {
   "edges":  [{"language": "go", "caller": "<symbol id>", "callee": "<symbol id>", "correct": true}],
   "recall": [{"language": "go", "construct": "typed receiver", "caller": "<symbol id>", "name": "Get", "truth": "<symbol id>|<symbol id>"}],
-  "oracle": [{"language": "go", "covered_callers": ["<symbol id or file>"],
-              "uses": [{"caller": "<symbol id>", "callee": "<symbol id>", "impls": ["<symbol id>"]}]}],
+  "oracle": [{"language": "go", "judges": ["calls", "heritage", "routes"],
+              "covered_callers": ["<symbol id or file>"],
+              "uses": [{"caller": "<symbol id>", "callee": "<symbol id>", "impls": ["<symbol id>"]}],
+              "heritage_types": ["<type id>"],
+              "heritage": [{"type": "<type id>", "base": "<type id>", "kind": "embeds|implements"}]}],
   "dead":   [{"language": "go", "id": "<file>::<symbol>", "truly_dead": false}]
 }
 ```
@@ -149,7 +152,23 @@ Labels file shape:
   judged against it (right when the oracle bound the pair or the interface
   method it implements); edges from callers it did not read (build-tagged
   files) stay unjudged. It depends on the corpus alone, so it does not go
-  stale when DevMap's edges move.
+  stale when DevMap's edges move. `judges` says what else it judges, and an
+  oracle without the field judges `calls` only (rustlabel's does not carry
+  it, so the Rust numbers are unchanged by the wider families):
+  * `heritage`: every Extends edge is judged as an `embeds` fact and every
+    Implements edge as an `implements` fact, when both ends are in
+    `heritage_types` (the types whose embeds and implementations the oracle
+    lists in full; golabel leaves generic types out, since it does not ask
+    go/types whether one implements anything). A heritage fact naming a type
+    outside `heritage_types` is malformed.
+  * `routes`: a HandlesRoute edge is judged as a use from the route's
+    registrar, the innermost function or method whose span holds the route in
+    DevMap's own extraction (the file, for one registered outside every
+    function), when the oracle read that registrar.
+  Judged heritage and route edges count in confident and UniqueGlobal
+  precision like calls. The row's `oracle_judged` gives correct/total per
+  family over every judged edge at any confidence, so a reader can see how
+  much of each population was judged.
 * `dead` should label every confident-branch dead row of each language the
   file labels; the row always carries `dead_fp_by_tier.0.9`, which counts only
   the rows that were scored. A confident row with no label does not abort the

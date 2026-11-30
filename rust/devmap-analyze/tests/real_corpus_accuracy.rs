@@ -315,12 +315,38 @@ struct Labels {
 #[derive(Debug)]
 struct OracleLabel {
     language: String,
+    /// What the oracle judges, from [`ORACLE_JUDGES`]. An oracle file written
+    /// before the field judges calls only, so its corpora's numbers stay put
+    /// when another oracle widens.
+    judges: BTreeSet<String>,
     /// Every caller id the oracle read. An edge from any other caller (a
     /// build-tagged file the oracle did not load) is not judged at all.
     covered_callers: BTreeSet<String>,
     /// `(caller, callee)` for every use the oracle bound; an interface method
     /// use also binds the caller to each in-repo implementation.
     uses: BTreeSet<(String, String)>,
+    /// Every type whose heritage the oracle states in full. An Extends or
+    /// Implements edge is judged only between two of them.
+    heritage_types: BTreeSet<String>,
+    /// `(type, base, kind)`: `type` embeds `base` (`embeds`, an Extends edge)
+    /// or implements it (`implements`, an Implements edge).
+    heritage: BTreeSet<(String, String, String)>,
+}
+
+/// The judgements an oracle may declare: `calls` (a Calls/References edge to
+/// a function or method from a covered caller), `heritage` (an Extends or
+/// Implements edge between two `heritage_types`) and `routes` (a HandlesRoute
+/// edge, judged as a use from the function whose span holds the route).
+const ORACLE_JUDGES: &[&str] = &["calls", "heritage", "routes"];
+
+/// The heritage fact an edge kind claims, or `None` for an edge that is not
+/// heritage.
+fn heritage_fact(kind: EdgeKind) -> Option<&'static str> {
+    match kind {
+        EdgeKind::Extends => Some("embeds"),
+        EdgeKind::Implements => Some("implements"),
+        _ => None,
+    }
 }
 
 #[derive(Debug)]
@@ -482,6 +508,40 @@ fn parse_labels(raw: &str) -> Result<Labels, String> {
     };
     for o in v["oracle"].as_array().into_iter().flatten() {
         let language = text(o, "language")?;
+        let judges: BTreeSet<String> = if o.get("judges").is_some() {
+            strings(o, "judges")?.into_iter().collect()
+        } else {
+            BTreeSet::from(["calls".to_string()])
+        };
+        if let Some(bad) = judges.iter().find(|j| !ORACLE_JUDGES.contains(&j.as_str())) {
+            return Err(format!(
+                "oracle for {language} declares unknown judge {bad:?} (known: {ORACLE_JUDGES:?})"
+            ));
+        }
+        let (heritage_types, mut heritage) = (BTreeSet::new(), BTreeSet::new());
+        let heritage_types: BTreeSet<String> = if judges.contains("heritage") {
+            strings(o, "heritage_types")?.into_iter().collect()
+        } else {
+            heritage_types
+        };
+        if judges.contains("heritage") {
+            for h in o["heritage"].as_array().ok_or_else(|| {
+                format!("oracle for {language} judges heritage but has no array \"heritage\"")
+            })? {
+                let (ty, base, kind) = (text(h, "type")?, text(h, "base")?, text(h, "kind")?);
+                if !["embeds", "implements"].contains(&kind.as_str()) {
+                    return Err(format!(
+                        "heritage fact {h} has kind {kind:?}; the kinds are embeds and implements"
+                    ));
+                }
+                if !heritage_types.contains(&ty) || !heritage_types.contains(&base) {
+                    return Err(format!(
+                        "heritage fact {h} names a type not in heritage_types"
+                    ));
+                }
+                heritage.insert((ty, base, kind));
+            }
+        }
         let covered_callers: BTreeSet<String> =
             strings(o, "covered_callers")?.into_iter().collect();
         let mut uses = BTreeSet::new();
@@ -501,8 +561,11 @@ fn parse_labels(raw: &str) -> Result<Labels, String> {
         }
         labels.oracle.push(OracleLabel {
             language,
+            judges,
             covered_callers,
             uses,
+            heritage_types,
+            heritage,
         });
     }
     Ok(labels)
@@ -677,6 +740,39 @@ fn structure(built: &Built, languages: &[String]) -> BTreeMap<String, Value> {
         .collect()
 }
 
+/// One edge an oracle may judge: its strongest confidence and resolution
+/// over duplicates, the caller's language, and its kind.
+struct Judgeable {
+    millis: i64,
+    kind: &'static str,
+    lang: String,
+    edge_kind: EdgeKind,
+}
+
+/// Each route node id, mapped to the function that registers it: the
+/// innermost Function or Method whose span holds the route's span, or the file
+/// for a route registered outside every function. Read from the build's own
+/// extractions, so it judges where DevMap says the route is.
+fn route_registrars(built: &Built) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for x in &built.extractions {
+        for route in &x.routes {
+            let registrar = x
+                .symbols
+                .iter()
+                .filter(|s| {
+                    matches!(s.kind, SymbolKind::Function | SymbolKind::Method)
+                        && s.span.start_byte <= route.span.start_byte
+                        && route.span.end_byte <= s.span.end_byte
+                })
+                .min_by_key(|s| s.span.end_byte - s.span.start_byte)
+                .map_or_else(|| x.file_path.clone(), |s| s.qualified_name.clone());
+            out.insert(route.node_id(&x.file_path), registrar);
+        }
+    }
+    out
+}
+
 /// What `labels` say about this build, per language. Fails loudly on a label
 /// that no longer matches the graph: a stale label scored as a miss would
 /// quietly turn a moved symbol into a regression.
@@ -730,9 +826,13 @@ fn score_labels(
             (tier_label(r), language_of(&r.file_path)),
         );
     }
-    // What an oracle judges: the strongest Calls/References edge per pair from
-    // a caller in `lang` to a function or method. Extends/Implements and the
-    // structural kinds are not uses a call-site oracle can see.
+    // What an oracle may judge: the strongest edge per (judgement, source,
+    // target). `calls`: a Calls/References edge from a caller in `lang` to a
+    // function or method. `heritage`: an Extends/Implements edge, judged as
+    // the embeds/implements fact its kind claims. `routes`: a HandlesRoute
+    // edge, judged as a use from the route's registrar. Which of them a given
+    // oracle judges is what it declares; the structural kinds are judged by
+    // none.
     let callable: BTreeSet<&str> = built
         .extractions
         .iter()
@@ -740,19 +840,33 @@ fn score_labels(
         .filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
         .map(|s| s.qualified_name.as_str())
         .collect();
-    let mut judgeable: BTreeMap<(&str, &str), (i64, &'static str, String)> = BTreeMap::new();
-    for e in built.resolution.edges.iter().filter(|e| {
-        matches!(e.edge_kind, EdgeKind::Calls | EdgeKind::References)
+    let registrars = route_registrars(built);
+    let mut judgeable: BTreeMap<(&'static str, &str, &str), Judgeable> = BTreeMap::new();
+    for e in &built.resolution.edges {
+        let family = if matches!(e.edge_kind, EdgeKind::Calls | EdgeKind::References)
             && callable.contains(e.target_symbol.as_str())
-    }) {
+        {
+            "calls"
+        } else if heritage_fact(e.edge_kind).is_some() {
+            "heritage"
+        } else if e.edge_kind == EdgeKind::HandlesRoute {
+            "routes"
+        } else {
+            continue;
+        };
         let kind = e.resolution.as_ref().map_or("none", |r| r.kind().label());
         let millis = e.confidence.to_millis();
         let entry = judgeable
-            .entry((e.source_symbol.as_str(), e.target_symbol.as_str()))
-            .or_insert((millis, kind, language_of(&e.source_file)));
-        if millis > entry.0 {
-            entry.0 = millis;
-            entry.1 = kind;
+            .entry((family, e.source_symbol.as_str(), e.target_symbol.as_str()))
+            .or_insert(Judgeable {
+                millis,
+                kind,
+                lang: language_of(&e.source_file),
+                edge_kind: e.edge_kind,
+            });
+        if millis > entry.millis {
+            entry.millis = millis;
+            entry.kind = kind;
         }
     }
 
@@ -770,6 +884,10 @@ fn score_labels(
         }
         let mut confident = Counts::default();
         let mut unique = Counts::default();
+        let mut judged: BTreeMap<&str, Counts> = ORACLE_JUDGES
+            .iter()
+            .map(|j| (*j, Counts::default()))
+            .collect();
         let hand_labelled: BTreeSet<(&str, &str)> = labels
             .edges
             .iter()
@@ -777,20 +895,54 @@ fn score_labels(
             .map(|l| (l.caller.as_str(), l.callee.as_str()))
             .collect();
         for oracle in labels.oracle.iter().filter(|o| &o.language == lang) {
-            for ((caller, callee), (millis, kind, from)) in &judgeable {
-                if from != lang
-                    || hand_labelled.contains(&(*caller, *callee))
-                    || !oracle.covered_callers.contains(*caller)
+            for ((family, source, target), j) in &judgeable {
+                if &j.lang != lang
+                    || !oracle.judges.contains(*family)
+                    || hand_labelled.contains(&(*source, *target))
                 {
                     continue;
                 }
-                let correct = oracle
-                    .uses
-                    .contains(&((*caller).to_string(), (*callee).to_string()));
-                if *millis >= HIGH_MILLIS {
+                let correct = match *family {
+                    "calls" => {
+                        if !oracle.covered_callers.contains(*source) {
+                            continue;
+                        }
+                        oracle
+                            .uses
+                            .contains(&((*source).to_string(), (*target).to_string()))
+                    }
+                    "heritage" => {
+                        if !oracle.heritage_types.contains(*source)
+                            || !oracle.heritage_types.contains(*target)
+                        {
+                            continue;
+                        }
+                        let fact = heritage_fact(j.edge_kind).unwrap_or_default();
+                        oracle.heritage.contains(&(
+                            (*source).to_string(),
+                            (*target).to_string(),
+                            fact.to_string(),
+                        ))
+                    }
+                    _ => {
+                        // A route whose registrar the build cannot place, or
+                        // one the oracle did not read, is not judged.
+                        let Some(registrar) = registrars.get(*source) else {
+                            continue;
+                        };
+                        if !oracle.covered_callers.contains(registrar.as_str()) {
+                            continue;
+                        }
+                        oracle
+                            .uses
+                            .contains(&(registrar.clone(), (*target).to_string()))
+                    }
+                };
+                judged.entry(*family).or_default().record(correct);
+                if j.millis >= HIGH_MILLIS {
                     confident.record(correct);
                 }
-                if *kind == "UniqueGlobal" {
+                if j.kind == "UniqueGlobal" {
                     unique.record(correct);
                 }
             }
@@ -952,6 +1104,10 @@ fn score_labels(
             json!({
                 "confident_edge_precision": confident.json(),
                 "unique_global_precision": unique.json(),
+                "oracle_judged": judged
+                    .iter()
+                    .map(|(family, c)| ((*family).to_string(), c.json()))
+                    .collect::<Map<String, Value>>(),
                 "recall": {
                     "present": recall_present,
                     "total": recall_total,
@@ -2524,6 +2680,12 @@ fn the_go_oracle_labels_name_the_fixture_build_and_score_it_clean() {
                 .map(|(_, callee)| callee.as_str())
                 .filter(|id| !known.contains(id)),
         );
+        unknown.extend(
+            o.heritage_types
+                .iter()
+                .map(String::as_str)
+                .filter(|id| !known.contains(id)),
+        );
     }
     assert!(
         unknown.is_empty(),
@@ -2537,6 +2699,13 @@ fn the_go_oracle_labels_name_the_fixture_build_and_score_it_clean() {
     assert_eq!(precision["correct"], precision["total"], "{go}");
     let unique = &go["unique_global_precision"];
     assert_eq!(unique["correct"], unique["total"], "{go}");
+    // golabel declares heritage and routes: the fixture's embedding,
+    // implementations and registered handlers are judged, and all are right.
+    for family in ["calls", "heritage", "routes"] {
+        let judged = &go["oracle_judged"][family];
+        assert!(judged["total"].as_u64().unwrap() > 0, "{family}: {go}");
+        assert_eq!(judged["correct"], judged["total"], "{family}: {go}");
+    }
     assert!(go["recall"]["total"].as_u64().unwrap() > 50, "{go}");
     assert_eq!(go["recall"]["present"], go["recall"]["total"], "{go}");
     assert_eq!(go["honest_miss"]["absent"], 0, "{go}");
@@ -2678,6 +2847,151 @@ fn an_oracle_judges_every_confident_edge_from_a_caller_it_read_and_no_other() {
     )
     .unwrap_err();
     assert!(err.contains("not in covered_callers"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An oracle that declares `heritage` judges every Extends/Implements edge
+/// between two of its `heritage_types` against its embeds/implements facts,
+/// and one that declares `routes` judges a HandlesRoute edge as a use from the
+/// function that registers the route. An oracle that declares neither (every
+/// oracle written before the field, rustlabel's included) judges calls only,
+/// so its corpora's numbers do not move.
+#[test]
+fn an_oracle_judges_heritage_and_route_edges_only_when_it_declares_them() {
+    let (dir, _) = go_fixture_checkout("oracle-heritage");
+    let built = common::build(&dir);
+    let edge = |kind: EdgeKind, src: &str, tgt: &str| {
+        built
+            .resolution
+            .edges
+            .iter()
+            .find(|e| e.edge_kind == kind && e.source_symbol == src && e.target_symbol == tgt)
+            .map(|e| e.confidence.to_millis())
+    };
+    let store = "app/store/store.go::Store";
+    let base = "app/store/store.go::Base";
+    // Whichever confident Implements edge the build has: DevMap emits one
+    // only for the shapes it can see (an assertion, a test double), so the
+    // pair is read from the build rather than assumed.
+    let (file_reader, reader) = built
+        .resolution
+        .edges
+        .iter()
+        .find(|e| e.edge_kind == EdgeKind::Implements && e.confidence.to_millis() >= HIGH_MILLIS)
+        .map(|e| (e.source_symbol.as_str(), e.target_symbol.as_str()))
+        .expect("the Go fixture build has a confident Implements edge");
+    let route = "app/web/web.go::ANY /";
+    let index = "app/web/web.go::handleIndex14";
+    let routes_fn = "app/web/web.go::Routes";
+    for (kind, src, tgt) in [
+        (EdgeKind::Extends, store, base),
+        (EdgeKind::Implements, file_reader, reader),
+        (EdgeKind::HandlesRoute, route, index),
+    ] {
+        let millis = edge(kind, src, tgt)
+            .unwrap_or_else(|| panic!("the fixture build has no {kind:?} edge {src} -> {tgt}"));
+        assert!(
+            millis >= HIGH_MILLIS,
+            "{kind:?} {src} -> {tgt} is not confident"
+        );
+    }
+    let go = vec!["go".to_string()];
+    let dead = fixture_dead_labels();
+    let score = |oracle: Value| {
+        let labels =
+            parse_labels(&json!({ "dead": dead, "oracle": [oracle] }).to_string()).unwrap();
+        score_labels("Fixture", &built, &labels, &go).unwrap()["go"].clone()
+    };
+    let total = |row: &Value, family: &str| row["oracle_judged"][family]["total"].as_u64();
+    let correct = |row: &Value, family: &str| row["oracle_judged"][family]["correct"].as_u64();
+    let types = json!([store, base, file_reader, reader]);
+    let facts = json!([
+        { "type": store, "base": base, "kind": "embeds" },
+        { "type": file_reader, "base": reader, "kind": "implements" }
+    ]);
+    let uses = json!([{ "caller": routes_fn, "callee": index, "impls": [] }]);
+
+    // Calls only (no `judges`): neither family is judged.
+    let calls_only = score(json!({
+        "language": "go", "covered_callers": [routes_fn, "app/web/web.go"], "uses": uses,
+        "heritage_types": types, "heritage": facts
+    }));
+    assert_eq!(total(&calls_only, "heritage"), Some(0), "{calls_only}");
+    assert_eq!(total(&calls_only, "routes"), Some(0), "{calls_only}");
+
+    // Declared, and the facts agree: both edges and the route are right.
+    let agrees = score(json!({
+        "language": "go", "judges": ["calls", "heritage", "routes"],
+        "covered_callers": [routes_fn, "app/web/web.go"], "uses": uses,
+        "heritage_types": types, "heritage": facts
+    }));
+    assert_eq!(total(&agrees, "heritage"), Some(2), "{agrees}");
+    assert_eq!(correct(&agrees, "heritage"), Some(2), "{agrees}");
+    assert!(total(&agrees, "routes").unwrap() >= 1, "{agrees}");
+    let route_wrong = total(&agrees, "routes").unwrap() - correct(&agrees, "routes").unwrap();
+
+    // The oracle holds no embeds fact for Store, and binds nothing from
+    // Routes: the Extends edge and the `/` route are judged wrong.
+    let disagrees = score(json!({
+        "language": "go", "judges": ["calls", "heritage", "routes"],
+        "covered_callers": [routes_fn, "app/web/web.go"], "uses": [],
+        "heritage_types": types,
+        "heritage": [{ "type": file_reader, "base": reader, "kind": "implements" }]
+    }));
+    assert_eq!(total(&disagrees, "heritage"), Some(2), "{disagrees}");
+    assert_eq!(correct(&disagrees, "heritage"), Some(1), "{disagrees}");
+    assert!(
+        total(&disagrees, "routes").unwrap() - correct(&disagrees, "routes").unwrap() > route_wrong,
+        "{disagrees}"
+    );
+    // A kind mismatch is wrong: Store does not implement Base.
+    let mismatch = score(json!({
+        "language": "go", "judges": ["heritage"], "covered_callers": [], "uses": [],
+        "heritage_types": [store, base],
+        "heritage": [{ "type": store, "base": base, "kind": "implements" }]
+    }));
+    assert_eq!(total(&mismatch, "heritage"), Some(1), "{mismatch}");
+    assert_eq!(correct(&mismatch, "heritage"), Some(0), "{mismatch}");
+
+    // A type the oracle did not answer for, and a registrar it did not read,
+    // are not judged at all.
+    let unread = score(json!({
+        "language": "go", "judges": ["calls", "heritage", "routes"],
+        "covered_callers": [], "uses": [], "heritage_types": [], "heritage": []
+    }));
+    assert_eq!(total(&unread, "heritage"), Some(0), "{unread}");
+    assert_eq!(total(&unread, "routes"), Some(0), "{unread}");
+
+    // The judged edges are in confident precision too.
+    assert!(
+        agrees["confident_edge_precision"]["total"].as_u64()
+            > calls_only["confident_edge_precision"]["total"].as_u64(),
+        "{agrees}\n{calls_only}"
+    );
+
+    for (bad, why) in [
+        (
+            json!({ "language": "go", "judges": ["calls", "types"], "covered_callers": [], "uses": [] }),
+            "unknown judge",
+        ),
+        (
+            json!({ "language": "go", "judges": ["heritage"], "covered_callers": [], "uses": [],
+                    "heritage_types": [store], "heritage": [{ "type": store, "base": base, "kind": "embeds" }] }),
+            "not in heritage_types",
+        ),
+        (
+            json!({ "language": "go", "judges": ["heritage"], "covered_callers": [], "uses": [],
+                    "heritage_types": [store, base], "heritage": [{ "type": store, "base": base, "kind": "inherits" }] }),
+            "kind",
+        ),
+        (
+            json!({ "language": "go", "judges": ["heritage"], "covered_callers": [], "uses": [] }),
+            "heritage_types",
+        ),
+    ] {
+        let err = parse_labels(&json!({ "oracle": [bad] }).to_string()).unwrap_err();
+        assert!(err.contains(why), "{why}: {err}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -143,3 +143,98 @@ func TestDeadRowsAreMergedVerbatim(t *testing.T) {
 		t.Fatalf("no -root: exit %d, want 2", code)
 	}
 }
+
+// TestHeritageFactsAreGoTypesFacts pins the embeds and implements facts the
+// oracle states for the fixture, written from the source: Store embeds Base,
+// Service embeds the Logger interface (sync.Mutex is outside the corpus, so
+// no fact names it), and FileReader, SQLRepo and nopLogger implement Reader,
+// Repo and Logger. A generic type is not a heritage type: go/types is not
+// asked whether it implements anything, so its edges stay unjudged.
+func TestHeritageFactsAreGoTypesFacts(t *testing.T) {
+	labels, err := Label(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := labels.Oracle[0]
+	if strings.Join(o.Judges, ",") != "calls,heritage,routes" {
+		t.Fatalf("judges: %v", o.Judges)
+	}
+	have := map[Heritage]bool{}
+	for _, h := range o.Heritage {
+		have[h] = true
+		if strings.Contains(h.Base, "Mutex") {
+			t.Errorf("fact about a type outside the corpus: %+v", h)
+		}
+	}
+	for _, want := range []Heritage{
+		{"app/store/store.go::Store", "app/store/store.go::Base", "embeds"},
+		{"app/svc/svc.go::Service", "app/store/store.go::Logger", "embeds"},
+		{"app/store/store.go::FileReader", "app/store/store.go::Reader", "implements"},
+		{"app/store/store.go::MemReader", "app/store/store.go::Reader", "implements"},
+		{"app/svc/svc.go::SQLRepo", "app/svc/svc.go::Repo", "implements"},
+		{"app/main.go::nopLogger", "app/store/store.go::Logger", "implements"},
+	} {
+		if !have[want] {
+			t.Errorf("missing heritage fact %+v", want)
+		}
+	}
+	if have[Heritage{"app/store/store.go::Store", "app/store/store.go::Reader", "implements"}] {
+		t.Errorf("Store has no Read07, so it does not implement Reader")
+	}
+	types := map[string]bool{}
+	for _, id := range o.HeritageTypes {
+		types[id] = true
+	}
+	for _, id := range []string{"app/store/store.go::Store", "app/store/store.go::Reader", "app/svc/svc.go::Service"} {
+		if !types[id] {
+			t.Errorf("%s is not a heritage type", id)
+		}
+	}
+	if types["app/store/generic.go::Box"] {
+		t.Errorf("a generic type is listed as fully answered")
+	}
+	for _, h := range o.Heritage {
+		if !types[h.Type] || !types[h.Base] {
+			t.Errorf("fact outside heritage_types: %+v", h)
+		}
+	}
+}
+
+// TestEmbeddingAGenericTypeStatesNoFact: a generic type is not a heritage type,
+// so embedding one (`Base[int]`) must not state a fact naming it. The runner
+// refuses a labels file whose heritage names a type outside heritage_types,
+// so one such fact would void the whole corpus's labels.
+func TestEmbeddingAGenericTypeStatesNoFact(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module example.com/gen\n\ngo 1.26\n")
+	write("a.go", "package gen\n\ntype Base[T any] struct{ v T }\n\ntype Plain struct{}\n\ntype S struct {\n\tBase[int]\n\tPlain\n}\n")
+	labels, err := Label(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := labels.Oracle[0]
+	types := map[string]bool{}
+	for _, id := range o.HeritageTypes {
+		types[id] = true
+	}
+	if types["a.go::Base"] {
+		t.Fatalf("a generic type is listed as fully answered: %v", o.HeritageTypes)
+	}
+	found := false
+	for _, h := range o.Heritage {
+		if !types[h.Type] || !types[h.Base] {
+			t.Errorf("fact outside heritage_types: %+v", h)
+		}
+		if h == (Heritage{"a.go::S", "a.go::Plain", "embeds"}) {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("S embeds Plain is missing: %+v", o.Heritage)
+	}
+}

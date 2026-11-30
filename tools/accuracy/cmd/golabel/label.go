@@ -40,11 +40,34 @@ type Use struct {
 	Impls  []string `json:"impls"`
 }
 
+// Heritage is one type-to-type fact go/types states: Type embeds Base
+// ("embeds", a struct field or an interface element written without a name),
+// or Type's value or pointer method set implements the interface Base
+// ("implements").
+type Heritage struct {
+	Type string `json:"type"`
+	Base string `json:"base"`
+	Kind string `json:"kind"`
+}
+
+// What this oracle judges, declared so the scorer widens its judged
+// population for this oracle only: "calls" (call and reference edges to a
+// function or method from a covered caller), "heritage" (Extends and
+// Implements edges between two HeritageTypes) and "routes" (HandlesRoute
+// edges, judged as a use from the function that registers the route).
+var judges = []string{"calls", "heritage", "routes"}
+
 // Oracle is what go/types bound, for every caller it read.
 type Oracle struct {
 	Language       string   `json:"language"`
+	Judges         []string `json:"judges"`
 	CoveredCallers []string `json:"covered_callers"`
 	Uses           []Use    `json:"uses"`
+	// HeritageTypes is every corpus type whose embeds and implementations
+	// Heritage lists in full: package-level, named, not an alias and not
+	// generic (types.Implements is not asked of a generic type).
+	HeritageTypes []string   `json:"heritage_types"`
+	Heritage      []Heritage `json:"heritage"`
 }
 
 // DeadLabel is a hand-labelled dead row, merged verbatim.
@@ -94,6 +117,9 @@ type labeller struct {
 	uses   map[useKey]string
 	impls  map[string]map[string]bool
 	recall []RecallLabel
+	// heritage holds every embeds/implements fact between heritageTypes.
+	heritage      map[Heritage]bool
+	heritageTypes map[string]bool
 }
 
 // Label loads every Go module under root with its tests and labels it.
@@ -113,11 +139,13 @@ func Label(root string) (*Labels, error) {
 		return nil, fmt.Errorf("%s holds no go.mod outside vendor/ and testdata/", abs)
 	}
 	l := &labeller{
-		root:    abs,
-		seen:    map[string]bool{},
-		covered: map[string]bool{},
-		uses:    map[useKey]string{},
-		impls:   map[string]map[string]bool{},
+		root:          abs,
+		seen:          map[string]bool{},
+		covered:       map[string]bool{},
+		uses:          map[useKey]string{},
+		impls:         map[string]map[string]bool{},
+		heritage:      map[Heritage]bool{},
+		heritageTypes: map[string]bool{},
 	}
 	for _, dir := range modules {
 		if err := l.loadModule(dir); err != nil {
@@ -265,6 +293,56 @@ func (l *labeller) funcID(fn *types.Func) (id, iface string, ok bool) {
 	return rel + "::" + name, iface, true
 }
 
+// typeID is DevMap's symbol id for a package-level corpus type
+// (`<file>::<Name>`), or false for a type declared outside the corpus.
+func (l *labeller) typeID(named *types.Named) (string, bool) {
+	named = named.Origin()
+	rel, ok := l.rel(l.fset.Position(named.Obj().Pos()).Filename)
+	if !ok {
+		return "", false
+	}
+	return rel + "::" + named.Obj().Name(), true
+}
+
+// embeddedNamed is the named type an embedded field or interface element
+// names, through a pointer and aliases; nil for anything else (a union, a
+// type literal).
+func embeddedNamed(t types.Type) *types.Named {
+	t = types.Unalias(t)
+	if ptr, ok := t.(*types.Pointer); ok {
+		t = types.Unalias(ptr.Elem())
+	}
+	named, _ := t.(*types.Named)
+	return named
+}
+
+// indexEmbeds records every corpus type each heritage type embeds.
+func (l *labeller) indexEmbeds(named *types.Named, id string) {
+	var embedded []*types.Named
+	switch u := named.Underlying().(type) {
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if f := u.Field(i); f.Embedded() {
+				embedded = append(embedded, embeddedNamed(f.Type()))
+			}
+		}
+	case *types.Interface:
+		for i := 0; i < u.NumEmbeddeds(); i++ {
+			embedded = append(embedded, embeddedNamed(u.EmbeddedType(i)))
+		}
+	}
+	for _, base := range embedded {
+		// A generic base is not a heritage type, so a fact naming it would
+		// state what heritage_types says the oracle does not answer for.
+		if base == nil || base.Origin().TypeParams().Len() > 0 {
+			continue
+		}
+		if baseID, ok := l.typeID(base); ok {
+			l.heritage[Heritage{Type: id, Base: baseID, Kind: "embeds"}] = true
+		}
+	}
+}
+
 func ifaceKey(named *types.Named, method string) string {
 	pkg := ""
 	if named.Obj().Pkg() != nil {
@@ -300,6 +378,10 @@ func (l *labeller) indexImpls(all []*packages.Package) {
 				continue
 			}
 			seen[named] = true
+			if id, ok := l.typeID(named); ok {
+				l.heritageTypes[id] = true
+				l.indexEmbeds(named, id)
+			}
 			if it, isIface := named.Underlying().(*types.Interface); isIface {
 				if it.NumMethods() > 0 {
 					ifaces = append(ifaces, named)
@@ -315,6 +397,11 @@ func (l *labeller) indexImpls(all []*packages.Package) {
 			ptr := types.NewPointer(c)
 			if !types.Implements(c, it) && !types.Implements(ptr, it) {
 				continue
+			}
+			typeID, okT := l.typeID(c)
+			ifaceID, okI := l.typeID(iface)
+			if okT && okI {
+				l.heritage[Heritage{Type: typeID, Base: ifaceID, Kind: "implements"}] = true
 			}
 			for i := 0; i < it.NumMethods(); i++ {
 				m := it.Method(i)
@@ -709,8 +796,29 @@ func (l *labeller) labels() *Labels {
 	if recall == nil {
 		recall = []RecallLabel{}
 	}
+	heritage := make([]Heritage, 0, len(l.heritage))
+	for h := range l.heritage {
+		heritage = append(heritage, h)
+	}
+	sort.Slice(heritage, func(i, j int) bool {
+		a, b := heritage[i], heritage[j]
+		if a.Type != b.Type {
+			return a.Type < b.Type
+		}
+		if a.Base != b.Base {
+			return a.Base < b.Base
+		}
+		return a.Kind < b.Kind
+	})
 	return &Labels{
 		Recall: recall,
-		Oracle: []Oracle{{Language: language, CoveredCallers: sortedKeys(l.covered), Uses: uses}},
+		Oracle: []Oracle{{
+			Language:       language,
+			Judges:         judges,
+			CoveredCallers: sortedKeys(l.covered),
+			Uses:           uses,
+			HeritageTypes:  sortedKeys(l.heritageTypes),
+			Heritage:       heritage,
+		}},
 	}
 }
