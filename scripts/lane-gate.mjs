@@ -34,7 +34,8 @@
  *
  * The plan measures the committed change only (dctestselect diffs base..HEAD).
  * Uncommitted and untracked files are checked by the two format steps and
- * nowhere else; the test plan step prints how many were left out.
+ * nowhere else, so an uncommitted .rs or .go file makes the "uncommitted code"
+ * step a SKIP (exit 2): such a run is never a pass; the test plan step prints how many were left out.
  *
  * Every child gets CARGO_BUILD_JOBS (--jobs, else the value already set, else
  * min(4, cpus/4)), CARGO_INCREMENTAL=0 and a CARGO_TARGET_DIR under this
@@ -468,7 +469,25 @@ export function buildSteps({ repo, changes, env, workDir, fullOnWiden = false })
     },
   };
 
-  return [rustfmt, gofmt, testPlan, cargoCheck, goVet, tests];
+  // The plan measures committed changes only. An uncommitted .rs or .go file is
+  // format-checked and nothing else, so its presence makes the run unverified
+  // (exit 2), never a pass.
+  const pending = classify(existing(repo, changes.uncommitted));
+  const pendingCode = [...pending.rust, ...pending.go];
+  const uncommittedCode = {
+    label: "uncommitted code",
+    needs: [],
+    run: (/** @type {import("./ci-local-checks.mjs").StepContext} */ c) => {
+      if (pendingCode.length === 0) return { na: "no uncommitted Rust or Go file" };
+      throw stop(
+        2,
+        c.label,
+        pendingCode.length + " uncommitted Rust/Go file(s) are format-checked only; nothing compiles or tests them. Commit them and rerun",
+        { cannotRun: true },
+      );
+    },
+  };
+  return [rustfmt, gofmt, testPlan, cargoCheck, goVet, tests, uncommittedCode];
 }
 
 /** Why a plan widened, for a row label. @param {ReturnType<typeof parsePlan>} plan */

@@ -212,7 +212,7 @@ describe("lane:gate end to end (fake tools on PATH)", { skip: !posix }, () => {
       assert.deepEqual(r.calls, []);
       for (const label of ["rustfmt", "gofmt", "test plan", "cargo check", "go vet", "selected tests"]) assert.ok(row(r, "N/A", label), label + "\n" + r.out);
       assert.match(r.out, /── DevCouncil lane:gate ─+/);
-      assert.match(r.out, /^ {2}0 passed · 0 failed · 0 skipped · 6 not applicable of 6 steps$/m);
+      assert.match(r.out, /^ {2}0 passed · 0 failed · 0 skipped · 7 not applicable of 7 steps$/m);
     } finally {
       l.cleanup();
     }
@@ -234,7 +234,7 @@ describe("lane:gate end to end (fake tools on PATH)", { skip: !posix }, () => {
       const run = calls(r, "dctestselect").find((c) => c.startsWith("dctestselect run "));
       assert.match(run, /--phase selected /);
       for (const label of ["rustfmt", "gofmt", "test plan", "cargo check", "go vet", "selected tests"]) assert.ok(row(r, "PASS", label), label + "\n" + r.out);
-      assert.match(r.out, /^ {2}6 passed · 0 failed · 0 skipped · 0 not applicable of 6 steps$/m);
+      assert.match(r.out, /^ {2}6 passed · 0 failed · 0 skipped · 1 not applicable of 7 steps$/m);
       assert.match(r.out.trimEnd().split("\n").pop(), /^0 uncommitted\/untracked file\(s\) NOT covered by the plan/);
       assert.doesNotMatch(r.out, /widened/i);
     } finally {
@@ -310,7 +310,7 @@ describe("lane:gate end to end (fake tools on PATH)", { skip: !posix }, () => {
       for (const label of ["test plan", "cargo check", "go vet", "selected tests"]) assert.ok(row(r, "SKIP", label), label + "\n" + r.out);
       assert.deepEqual(calls(r, "cargo"), []);
       assert.deepEqual(calls(r, "dctestselect"), []);
-      assert.match(r.out, /1 passed · 0 failed · 4 skipped · 1 not applicable of 6 steps/);
+      assert.match(r.out, /1 passed · 0 failed · 4 skipped · 2 not applicable of 7 steps/);
     } finally {
       missing.cleanup();
     }
@@ -384,11 +384,42 @@ describe("lane:gate end to end (fake tools on PATH)", { skip: !posix }, () => {
       l.put(path.join(l.repo, "rust/b/src/lib.rs"), "fn b() {}\n");
       l.setPlan({ ...SELECTED, selected: [] });
       const r = l.run();
-      assert.equal(r.status, 0, r.out);
+      // The uncommitted .rs file is format-checked but nothing compiles or tests it,
+      // so the gate cannot call the lane verified: exit 2, never 0.
+      assert.equal(r.status, 2, r.out);
+      assert.ok(row(r, "SKIP", "uncommitted code"), r.out);
       assert.ok(calls(r, "rustfmt")[0].includes(path.join(l.repo, "rust/a/src/lib.rs")));
       assert.ok(calls(r, "rustfmt")[0].includes(path.join(l.repo, "rust/b/src/lib.rs")));
       assert.match(r.out, /the plan covers committed changes only; 1 uncommitted file\(s\) are not in it/);
-      assert.match(r.out.trimEnd().split("\n").pop(), /^1 uncommitted\/untracked file\(s\) NOT covered by the plan/);
+      // A cannot-run step adds its NOT RUN line on stderr, which the harness appends after stdout,
+      // so the count line is the last line of stdout rather than of the combined output.
+      assert.match(r.out, /^1 uncommitted\/untracked file\(s\) NOT covered by the plan/m);
+    } finally {
+      l.cleanup();
+    }
+  });
+
+  it("is a cannot-run (exit 2), never a pass, when the only Rust or Go changes are uncommitted", () => {
+    const l = lab();
+    try {
+      l.put(path.join(l.repo, "rust/a/src/lib.rs"), "fn a() {}\n");
+      l.put(path.join(l.repo, "backend/go_orchestrator/a.go"), "package a\n");
+      l.setPlan(SELECTED);
+      const r = l.run();
+      assert.equal(r.status, 2, r.out);
+      assert.ok(row(r, "SKIP", "uncommitted code"), r.out);
+      assert.match(r.out, /2 uncommitted Rust\/Go file\(s\)/);
+      assert.deepEqual(calls(r, "cargo"), []);
+      // Uncommitted prose alone leaves nothing unverified.
+      const docs = lab();
+      try {
+        docs.put(path.join(docs.repo, "README.md"), "changed\n");
+        const d = docs.run();
+        assert.equal(d.status, 0, d.out);
+        assert.ok(row(d, "N/A", "uncommitted code"), d.out);
+      } finally {
+        docs.cleanup();
+      }
     } finally {
       l.cleanup();
     }
