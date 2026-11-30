@@ -742,12 +742,16 @@ fn integrate_claude_names_earlier_project_skills_beside_the_plugin() {
     std::fs::write(&earlier, "earlier").unwrap();
     let report = integrate_claude(&home, &project, &[]);
     assert_eq!(std::fs::read_to_string(&earlier).unwrap(), "earlier");
-    let notes = report["notes"].to_string();
-    assert!(
-        notes.contains("delete them by hand")
-            && contains_path(&notes, &earlier.display().to_string()),
-        "{report}"
-    );
+    // Each note as text: serialized, a Windows path's separators are escaped
+    // and no longer match the path.
+    let earlier = earlier.display().to_string();
+    let named = report["notes"].as_array().is_some_and(|notes| {
+        notes
+            .iter()
+            .filter_map(|note| note.as_str())
+            .any(|note| note.contains("delete them by hand") && contains_path(note, &earlier))
+    });
+    assert!(named, "{report}");
 }
 
 /// Without the skills in the plugin, or without an enabled plugin, the project
