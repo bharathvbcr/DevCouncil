@@ -80,7 +80,7 @@ pub fn traversed_resolution_edges(
 pub(super) const TRAVERSAL_MAX_NODES: usize = 5_000;
 
 /// Token cost the budgeter charges for one graph edge, everywhere.
-pub(super) const EDGE_TOKENS: u32 = 25;
+pub const EDGE_TOKENS: u32 = 25;
 /// Token cost of one dead-symbol row, and so the divisor that turns a budget
 /// into how many rows are worth reading.
 pub(super) const DEAD_SYMBOL_TOKENS: u32 = 30;
