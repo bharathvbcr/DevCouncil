@@ -1,0 +1,6 @@
+{
+  "recall": [
+    {"language": "typescript", "construct": "call", "caller": "web/a.ts::load", "name": "fetchOne", "truth": "web/api.ts::fetchOne", "site": "web/a.ts:120-134"},
+    {"language": "typescript", "construct": "call", "caller": "web/a.ts::load", "name": "fetchOne", "truth": "web/api.ts::fetchOne", "site": "web/a.ts:150-164"}
+  ]
+}

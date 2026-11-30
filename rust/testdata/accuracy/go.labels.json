@@ -5,798 +5,1026 @@
       "construct": "bare same-package",
       "caller": "app/cgox/cgox.go::Caller22",
       "name": "goSide22",
-      "truth": "app/cgox/cgox.go::goSide22"
+      "truth": "app/cgox/cgox.go::goSide22",
+      "site": "app/cgox/cgox.go:339-349",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "param receiver",
       "caller": "app/gen/gen.go::Use23",
       "name": "String",
-      "truth": "app/gen/color_string.go::Color.String"
+      "truth": "app/gen/color_string.go::Color.String",
+      "site": "app/gen/gen.go:235-245",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/gen/gen.go::Use23",
       "name": "GeneratedHelper23",
-      "truth": "app/gen/color_string.go::GeneratedHelper23"
+      "truth": "app/gen/color_string.go::GeneratedHelper23",
+      "site": "app/gen/gen.go:248-267",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/main.go::init",
       "name": "initOnly13",
-      "truth": "app/main.go::initOnly13"
+      "truth": "app/main.go::initOnly13",
+      "site": "app/main.go:221-233",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "Caller22",
-      "truth": "app/cgox/cgox.go::Caller22"
+      "truth": "app/cgox/cgox.go::Caller22",
+      "site": "app/main.go:766-781",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "Use23",
-      "truth": "app/gen/gen.go::Use23"
+      "truth": "app/gen/gen.go::Use23",
+      "site": "app/main.go:752-764",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "Probes",
-      "truth": "app/svc/probes.go::Probes"
+      "truth": "app/svc/probes.go::Probes",
+      "site": "app/main.go:798-810",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "Probes2",
-      "truth": "app/svc/probes2.go::Probes2"
+      "truth": "app/svc/probes2.go::Probes2",
+      "site": "app/main.go:812-825",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "Probes4",
-      "truth": "app/svc/probes4.go::Probes4"
+      "truth": "app/svc/probes4.go::Probes4",
+      "site": "app/main.go:827-840",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "Caller01",
-      "truth": "app/svc/svc.go::Caller01"
+      "truth": "app/svc/svc.go::Caller01",
+      "site": "app/main.go:433-447",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "Caller03",
-      "truth": "app/svc/svc.go::Caller03"
+      "truth": "app/svc/svc.go::Caller03",
+      "site": "app/main.go:497-511",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "Caller04",
-      "truth": "app/svc/svc.go::Caller04"
+      "truth": "app/svc/svc.go::Caller04",
+      "site": "app/main.go:513-527",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "Caller05",
-      "truth": "app/svc/svc.go::Caller05"
+      "truth": "app/svc/svc.go::Caller05",
+      "site": "app/main.go:531-545",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "Caller06",
-      "truth": "app/svc/svc.go::Caller06"
+      "truth": "app/svc/svc.go::Caller06",
+      "site": "app/main.go:547-561",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "Caller07b",
-      "truth": "app/svc/svc.go::Caller07b"
+      "truth": "app/svc/svc.go::Caller07b",
+      "site": "app/main.go:563-578",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "Caller08",
-      "truth": "app/svc/svc.go::Caller08"
+      "truth": "app/svc/svc.go::Caller08",
+      "site": "app/main.go:580-594",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "Caller10",
-      "truth": "app/svc/svc.go::Caller10"
+      "truth": "app/svc/svc.go::Caller10",
+      "site": "app/main.go:596-610",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "Caller11",
-      "truth": "app/svc/svc.go::Caller11"
+      "truth": "app/svc/svc.go::Caller11",
+      "site": "app/main.go:842-856",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "Caller12",
-      "truth": "app/svc/svc.go::Caller12"
+      "truth": "app/svc/svc.go::Caller12",
+      "site": "app/main.go:858-872",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "Caller16",
-      "truth": "app/svc/svc.go::Caller16"
+      "truth": "app/svc/svc.go::Caller16",
+      "site": "app/main.go:612-629",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "Caller17",
-      "truth": "app/svc/svc.go::Caller17"
+      "truth": "app/svc/svc.go::Caller17",
+      "site": "app/main.go:633-650",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "Caller18",
-      "truth": "app/svc/svc.go::Caller18"
+      "truth": "app/svc/svc.go::Caller18",
+      "site": "app/main.go:652-669",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "Caller19",
-      "truth": "app/svc/svc.go::Caller19"
+      "truth": "app/svc/svc.go::Caller19",
+      "site": "app/main.go:465-479",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "Caller20",
-      "truth": "app/svc/svc.go::Caller20"
+      "truth": "app/svc/svc.go::Caller20",
+      "site": "app/main.go:481-495",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "Caller25",
-      "truth": "app/svc/svc.go::Caller25"
+      "truth": "app/svc/svc.go::Caller25",
+      "site": "app/main.go:671-685",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "Caller26",
-      "truth": "app/svc/svc.go::Caller26"
+      "truth": "app/svc/svc.go::Caller26",
+      "site": "app/main.go:687-701",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "Caller28",
-      "truth": "app/svc/svc.go::Caller28"
+      "truth": "app/svc/svc.go::Caller28",
+      "site": "app/main.go:449-463",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "Caller29",
-      "truth": "app/svc/svc.go::Caller29"
+      "truth": "app/svc/svc.go::Caller29",
+      "site": "app/main.go:703-717",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "NewService",
-      "truth": "app/svc/svc.go::NewService"
+      "truth": "app/svc/svc.go::NewService",
+      "site": "app/main.go:317-359",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "call-result binding",
       "caller": "app/main.go::main",
       "name": "Caller09",
-      "truth": "app/svc/svc.go::Service.Caller09"
+      "truth": "app/svc/svc.go::Service.Caller09",
+      "site": "app/main.go:784-796",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "call-result binding",
       "caller": "app/main.go::main",
       "name": "Caller15",
-      "truth": "app/svc/svc.go::Service.Caller15"
+      "truth": "app/svc/svc.go::Service.Caller15",
+      "site": "app/main.go:719-731",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "call-result binding",
       "caller": "app/main.go::main",
       "name": "Caller24",
-      "truth": "app/svc/svc.go::Service.Caller24"
+      "truth": "app/svc/svc.go::Service.Caller24",
+      "site": "app/main.go:735-750",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
       "name": "Routes",
-      "truth": "app/web/web.go::Routes"
+      "truth": "app/web/web.go::Routes",
+      "site": "app/main.go:388-419",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "param receiver",
       "caller": "app/svc/probes.go::ParamCaller",
       "name": "PtrGet03",
-      "truth": "app/store/store.go::Store.PtrGet03"
+      "truth": "app/store/store.go::Store.PtrGet03",
+      "site": "app/svc/probes.go:160-172",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/svc/probes.go::Probes",
       "name": "ParamCaller",
-      "truth": "app/svc/probes.go::ParamCaller"
+      "truth": "app/svc/probes.go::ParamCaller",
+      "site": "app/svc/probes.go:1380-1396",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/svc/probes.go::Probes",
       "name": "callbackCaller",
-      "truth": "app/svc/probes.go::callbackCaller"
+      "truth": "app/svc/probes.go::callbackCaller",
+      "site": "app/svc/probes.go:1489-1505",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/svc/probes.go::Probes",
       "name": "goDeferMethods",
-      "truth": "app/svc/probes.go::goDeferMethods"
+      "truth": "app/svc/probes.go::goDeferMethods",
+      "site": "app/svc/probes.go:1419-1435",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/svc/probes.go::Probes",
       "name": "multiReturnCaller",
-      "truth": "app/svc/probes.go::multiReturnCaller"
+      "truth": "app/svc/probes.go::multiReturnCaller",
+      "site": "app/svc/probes.go:1441-1460",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/svc/probes.go::Probes",
       "name": "useRunner",
-      "truth": "app/svc/probes.go::useRunner"
+      "truth": "app/svc/probes.go::useRunner",
+      "site": "app/svc/probes.go:1466-1483",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/svc/probes.go::Probes",
       "name": "varDeclCaller",
-      "truth": "app/svc/probes.go::varDeclCaller"
+      "truth": "app/svc/probes.go::varDeclCaller",
+      "site": "app/svc/probes.go:1402-1417",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/svc/probes.go::callbackCaller",
       "name": "NewStore",
-      "truth": "app/store/store.go::NewStore"
+      "truth": "app/store/store.go::NewStore",
+      "site": "app/svc/probes.go:1242-1258",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "method value",
       "caller": "app/svc/probes.go::callbackCaller",
       "name": "MethodValue05",
-      "truth": "app/store/store.go::Store.MethodValue05"
+      "truth": "app/store/store.go::Store.MethodValue05",
+      "site": "app/svc/probes.go:1275-1290",
+      "form": "value"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/svc/probes.go::callbackCaller",
       "name": "takesFn",
-      "truth": "app/svc/probes.go::takesFn"
+      "truth": "app/svc/probes.go::takesFn",
+      "site": "app/svc/probes.go:1267-1291",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/svc/probes.go::goDeferMethods",
       "name": "NewStore",
-      "truth": "app/store/store.go::NewStore"
+      "truth": "app/store/store.go::NewStore",
+      "site": "app/svc/probes.go:450-466",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "call-result binding",
       "caller": "app/svc/probes.go::goDeferMethods",
       "name": "Close29",
-      "truth": "app/store/store.go::Store.Close29"
+      "truth": "app/store/store.go::Store.Close29",
+      "site": "app/svc/probes.go:474-485",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "call-result binding",
       "caller": "app/svc/probes.go::goDeferMethods",
       "name": "MethodValue05",
-      "truth": "app/store/store.go::Store.MethodValue05"
+      "truth": "app/store/store.go::Store.MethodValue05",
+      "site": "app/svc/probes.go:490-507",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/svc/probes.go::multiReturnCaller",
       "name": "OpenStore",
-      "truth": "app/store/store.go::OpenStore"
+      "truth": "app/store/store.go::OpenStore",
+      "site": "app/svc/probes.go:610-627",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "multi-value binding",
       "caller": "app/svc/probes.go::multiReturnCaller",
       "name": "ElemGet24",
-      "truth": "app/store/store.go::Store.ElemGet24"
+      "truth": "app/store/store.go::Store.ElemGet24",
+      "site": "app/svc/probes.go:667-680",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "interface dispatch",
       "caller": "app/svc/probes.go::useRunner",
       "name": "run",
-      "truth": "app/svc/probes.go::runner.run|app/svc/probes.go::fast.run"
+      "truth": "app/svc/probes.go::runner.run|app/svc/probes.go::fast.run",
+      "site": "app/svc/probes.go:989-996",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "var x T",
       "caller": "app/svc/probes.go::varDeclCaller",
       "name": "inc",
-      "truth": "app/svc/probes.go::counter.inc"
+      "truth": "app/svc/probes.go::counter.inc",
+      "site": "app/svc/probes.go:354-361",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/svc/probes2.go::Holder.Rebuild",
       "name": "Rebuild",
-      "truth": "app/svc/probes2.go::Rebuild"
+      "truth": "app/svc/probes2.go::Rebuild",
+      "site": "app/svc/probes2.go:1429-1439",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "composite literal",
       "caller": "app/svc/probes2.go::Probes2",
       "name": "Rebuild",
-      "truth": "app/svc/probes2.go::Holder.Rebuild"
+      "truth": "app/svc/probes2.go::Holder.Rebuild",
+      "site": "app/svc/probes2.go:2093-2111",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "composite binding",
       "caller": "app/svc/probes2.go::Probes2",
       "name": "delete",
-      "truth": "app/svc/probes2.go::cache.delete"
+      "truth": "app/svc/probes2.go::cache.delete",
+      "site": "app/svc/probes2.go:2147-2160",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/svc/probes2.go::Probes2",
       "name": "localTypeUser",
-      "truth": "app/svc/probes2.go::localTypeUser"
+      "truth": "app/svc/probes2.go::localTypeUser",
+      "site": "app/svc/probes2.go:2018-2033",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/svc/probes2.go::Probes2",
       "name": "methodReturnCaller",
-      "truth": "app/svc/probes2.go::methodReturnCaller"
+      "truth": "app/svc/probes2.go::methodReturnCaller",
+      "site": "app/svc/probes2.go:1992-2012",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/svc/probes2.go::Probes2",
       "name": "shadowedLocalTypeUser",
-      "truth": "app/svc/probes2.go::shadowedLocalTypeUser"
+      "truth": "app/svc/probes2.go::shadowedLocalTypeUser",
+      "site": "app/svc/probes2.go:2039-2062",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/svc/probes2.go::Probes2",
       "name": "twinLocalTypeUser",
-      "truth": "app/svc/probes2.go::twinLocalTypeUser"
+      "truth": "app/svc/probes2.go::twinLocalTypeUser",
+      "site": "app/svc/probes2.go:2068-2087",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "composite binding",
       "caller": "app/svc/probes2.go::Probes2",
       "name": "clear",
-      "truth": "app/svc/probes2.go::writer.clear"
+      "truth": "app/svc/probes2.go::writer.clear",
+      "site": "app/svc/probes2.go:2198-2207",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/svc/probes2.go::factory.Make",
       "name": "NewStore",
-      "truth": "app/store/store.go::NewStore"
+      "truth": "app/store/store.go::NewStore",
+      "site": "app/svc/probes2.go:203-219",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "method-result binding",
       "caller": "app/svc/probes2.go::methodReturnCaller",
       "name": "ElemGet24",
-      "truth": "app/store/store.go::Store.ElemGet24"
+      "truth": "app/store/store.go::Store.ElemGet24",
+      "site": "app/svc/probes2.go:293-306",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "var x T",
       "caller": "app/svc/probes2.go::methodReturnCaller",
       "name": "Make",
-      "truth": "app/svc/probes2.go::factory.Make"
+      "truth": "app/svc/probes2.go::factory.Make",
+      "site": "app/svc/probes2.go:276-284",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/svc/probes3.go::Probes3",
       "name": "bareRawUser",
-      "truth": "app/svc/probes3.go::bareRawUser"
+      "truth": "app/svc/probes3.go::bareRawUser",
+      "site": "app/svc/probes3.go:537-550",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/svc/probes3.go::Probes3",
       "name": "budgetOf",
-      "truth": "app/svc/probes3.go::budgetOf"
+      "truth": "app/svc/probes3.go::budgetOf",
+      "site": "app/svc/probes3.go:521-534",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/svc/probes4.go::Probes4",
       "name": "depthCaller",
-      "truth": "app/svc/probes4.go::depthCaller"
+      "truth": "app/svc/probes4.go::depthCaller",
+      "site": "app/svc/probes4.go:1137-1150",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/svc/probes4.go::Probes4",
       "name": "lockCaller",
-      "truth": "app/svc/probes4.go::lockCaller"
+      "truth": "app/svc/probes4.go::lockCaller",
+      "site": "app/svc/probes4.go:1154-1176",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/svc/probes4.go::Probes4",
       "name": "typeOnlyCaller",
-      "truth": "app/svc/probes4.go::typeOnlyCaller"
+      "truth": "app/svc/probes4.go::typeOnlyCaller",
+      "site": "app/svc/probes4.go:1179-1195",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "promoted",
       "caller": "app/svc/probes4.go::depthCaller",
       "name": "Name",
-      "truth": "app/svc/probes4.go::shallowR.Name"
+      "truth": "app/svc/probes4.go::shallowR.Name",
+      "site": "app/svc/probes4.go:533-541",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/svc/svc.go::Caller01",
       "name": "Target01",
-      "truth": "app/util/util.go::Target01"
+      "truth": "app/util/util.go::Target01",
+      "site": "app/svc/svc.go:1186-1201",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "var x pkg.T",
       "caller": "app/svc/svc.go::Caller03",
       "name": "PtrGet03",
-      "truth": "app/store/store.go::Store.PtrGet03"
+      "truth": "app/store/store.go::Store.PtrGet03",
+      "site": "app/svc/svc.go:1769-1781",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "composite binding",
       "caller": "app/svc/svc.go::Caller04",
       "name": "ValGet04",
-      "truth": "app/store/store.go::Store.ValGet04"
+      "truth": "app/store/store.go::Store.ValGet04",
+      "site": "app/svc/svc.go:1891-1903",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/svc/svc.go::Caller05",
       "name": "NewStore",
-      "truth": "app/store/store.go::NewStore"
+      "truth": "app/store/store.go::NewStore",
+      "site": "app/svc/svc.go:1981-1997",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "method value",
       "caller": "app/svc/svc.go::Caller05",
       "name": "MethodValue05",
-      "truth": "app/store/store.go::Store.MethodValue05"
+      "truth": "app/store/store.go::Store.MethodValue05",
+      "site": "app/svc/svc.go:2004-2019",
+      "form": "value"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/svc/svc.go::Caller06",
       "name": "NewStore",
-      "truth": "app/store/store.go::NewStore"
+      "truth": "app/store/store.go::NewStore",
+      "site": "app/svc/svc.go:2101-2117",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "method expression",
       "caller": "app/svc/svc.go::Caller06",
       "name": "MethodExpr06",
-      "truth": "app/store/store.go::Store.MethodExpr06"
+      "truth": "app/store/store.go::Store.MethodExpr06",
+      "site": "app/svc/svc.go:2126-2156",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "interface dispatch",
       "caller": "app/svc/svc.go::Caller07",
       "name": "Read07",
-      "truth": "app/store/store.go::Reader.Read07|app/store/store.go::FileReader.Read07|app/store/store.go::MemReader.Read07"
+      "truth": "app/store/store.go::Reader.Read07|app/store/store.go::FileReader.Read07|app/store/store.go::MemReader.Read07",
+      "site": "app/svc/svc.go:2286-2296",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/svc/svc.go::Caller07b",
       "name": "Caller07",
-      "truth": "app/svc/svc.go::Caller07"
+      "truth": "app/svc/svc.go::Caller07",
+      "site": "app/svc/svc.go:2427-2438",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/svc/svc.go::Caller07b",
       "name": "Caller07",
-      "truth": "app/svc/svc.go::Caller07"
+      "truth": "app/svc/svc.go::Caller07",
+      "site": "app/svc/svc.go:2441-2468",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "promoted",
       "caller": "app/svc/svc.go::Caller08",
       "name": "Promoted08",
-      "truth": "app/store/store.go::Base.Promoted08"
+      "truth": "app/store/store.go::Base.Promoted08",
+      "site": "app/svc/svc.go:2579-2593",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "promoted",
       "caller": "app/svc/svc.go::Caller08",
       "name": "PtrPromoted08",
-      "truth": "app/store/store.go::Base.PtrPromoted08"
+      "truth": "app/store/store.go::Base.PtrPromoted08",
+      "site": "app/svc/svc.go:2596-2613",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/svc/svc.go::Caller08",
       "name": "NewStore",
-      "truth": "app/store/store.go::NewStore"
+      "truth": "app/store/store.go::NewStore",
+      "site": "app/svc/svc.go:2554-2570",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "generic type",
       "caller": "app/svc/svc.go::Caller10",
       "name": "Get10",
-      "truth": "app/store/generic.go::Box.Get10"
+      "truth": "app/store/generic.go::Box.Get10",
+      "site": "app/svc/svc.go:2998-3008",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/svc/svc.go::Caller10",
       "name": "NewBox10",
-      "truth": "app/store/generic.go::NewBox10"
+      "truth": "app/store/generic.go::NewBox10",
+      "site": "app/svc/svc.go:2950-2972",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/svc/svc.go::Caller10",
       "name": "Pair10",
-      "truth": "app/store/generic.go::Pair10"
+      "truth": "app/store/generic.go::Pair10",
+      "site": "app/svc/svc.go:2909-2942",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/svc/svc.go::Caller10",
       "name": "Sum10",
-      "truth": "app/store/generic.go::Sum10"
+      "truth": "app/store/generic.go::Sum10",
+      "site": "app/svc/svc.go:2852-2876",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/svc/svc.go::Caller10",
       "name": "Zero10",
-      "truth": "app/store/generic.go::Zero10"
+      "truth": "app/store/generic.go::Zero10",
+      "site": "app/svc/svc.go:2883-2902",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/svc/svc.go::Caller11",
       "name": "helper11",
-      "truth": "app/svc/svc.go::helper11"
+      "truth": "app/svc/svc.go::helper11",
+      "site": "app/svc/svc.go:3158-3168",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/svc/svc.go::Caller12",
       "name": "cleanup12",
-      "truth": "app/svc/svc.go::cleanup12"
+      "truth": "app/svc/svc.go::cleanup12",
+      "site": "app/svc/svc.go:3265-3276",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/svc/svc.go::Caller12",
       "name": "worker12",
-      "truth": "app/svc/svc.go::worker12"
+      "truth": "app/svc/svc.go::worker12",
+      "site": "app/svc/svc.go:3281-3292",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "range var",
       "caller": "app/svc/svc.go::Caller16",
       "name": "RangeGet16",
-      "truth": "app/store/store.go::Store.RangeGet16"
+      "truth": "app/store/store.go::Store.RangeGet16",
+      "site": "app/svc/svc.go:3584-3598",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "type switch",
       "caller": "app/svc/svc.go::Caller17",
       "name": "Area17",
-      "truth": "app/store/store.go::Circle.Area17"
+      "truth": "app/store/store.go::Circle.Area17",
+      "site": "app/svc/svc.go:3754-3764",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "type switch",
       "caller": "app/svc/svc.go::Caller17",
       "name": "Side17",
-      "truth": "app/store/store.go::Square.Side17"
+      "truth": "app/store/store.go::Square.Side17",
+      "site": "app/svc/svc.go:3794-3804",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "var x pkg.T",
       "caller": "app/svc/svc.go::Caller18",
       "name": "Detail18",
-      "truth": "app/store/store.go::PathErr.Detail18"
+      "truth": "app/store/store.go::PathErr.Detail18",
+      "site": "app/svc/svc.go:3975-3988",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/svc/svc.go::Caller19",
       "name": "Target19",
-      "truth": "app/internal/secret/secret.go::Target19"
+      "truth": "app/internal/secret/secret.go::Target19",
+      "site": "app/svc/svc.go:1369-1386",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/svc/svc.go::Caller20",
       "name": "LibTarget20",
-      "truth": "libmod/lib.go::LibTarget20"
+      "truth": "libmod/lib.go::LibTarget20",
+      "site": "app/svc/svc.go:1615-1635",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "var x pkg.T",
       "caller": "app/svc/svc.go::Caller20",
       "name": "LibMethod20",
-      "truth": "libmod/lib.go::LibType20.LibMethod20"
+      "truth": "libmod/lib.go::LibType20.LibMethod20",
+      "site": "app/svc/svc.go:1638-1653",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/svc/svc.go::Caller25",
       "name": "NewStore",
-      "truth": "app/store/store.go::NewStore"
+      "truth": "app/store/store.go::NewStore",
+      "site": "app/svc/svc.go:4316-4332",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "call-result binding",
       "caller": "app/svc/svc.go::Caller25",
       "name": "Ctor25",
-      "truth": "app/store/store.go::Store.Ctor25"
+      "truth": "app/store/store.go::Store.Ctor25",
+      "site": "app/svc/svc.go:4341-4351",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/svc/svc.go::Caller26",
       "name": "NewStore",
-      "truth": "app/store/store.go::NewStore"
+      "truth": "app/store/store.go::NewStore",
+      "site": "app/svc/svc.go:4435-4451",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "chain",
       "caller": "app/svc/svc.go::Caller26",
       "name": "Ctor25",
-      "truth": "app/store/store.go::Store.Ctor25"
+      "truth": "app/store/store.go::Store.Ctor25",
+      "site": "app/svc/svc.go:4435-4460",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/svc/svc.go::Caller28",
       "name": "Target28",
-      "truth": "app/util/util.go::Target28"
+      "truth": "app/util/util.go::Target28",
+      "site": "app/svc/svc.go:1279-1291",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/svc/svc.go::Caller29",
       "name": "NewStore",
-      "truth": "app/store/store.go::NewStore"
+      "truth": "app/store/store.go::NewStore",
+      "site": "app/svc/svc.go:4552-4568",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "call-result binding",
       "caller": "app/svc/svc.go::Caller29",
       "name": "Close29",
-      "truth": "app/store/store.go::Store.Close29"
+      "truth": "app/store/store.go::Store.Close29",
+      "site": "app/svc/svc.go:4577-4588",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/svc/svc.go::NewService",
       "name": "NewStore",
-      "truth": "app/store/store.go::NewStore"
+      "truth": "app/store/store.go::NewStore",
+      "site": "app/svc/svc.go:818-834",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "promoted",
       "caller": "app/svc/svc.go::Service.Caller09",
       "name": "Log09",
-      "truth": "app/store/store.go::Logger.Log09|app/internal/secret/widen.go::FileSink.Log09|app/main.go::nopLogger.Log09"
+      "truth": "app/store/store.go::Logger.Log09|app/internal/secret/widen.go::FileSink.Log09|app/main.go::nopLogger.Log09",
+      "site": "app/svc/svc.go:2720-2733",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "field",
       "caller": "app/svc/svc.go::Service.Caller15",
       "name": "PtrGet03",
-      "truth": "app/store/store.go::Store.PtrGet03"
+      "truth": "app/store/store.go::Store.PtrGet03",
+      "site": "app/svc/svc.go:3433-3449",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "interface dispatch",
       "caller": "app/svc/svc.go::Service.Caller15",
       "name": "Find15",
-      "truth": "app/svc/svc.go::Repo.Find15|app/svc/svc.go::SQLRepo.Find15"
+      "truth": "app/svc/svc.go::Repo.Find15|app/svc/svc.go::SQLRepo.Find15",
+      "site": "app/svc/svc.go:3410-3430",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "element",
       "caller": "app/svc/svc.go::Service.Caller24",
       "name": "ElemGet24",
-      "truth": "app/store/store.go::Store.ElemGet24"
+      "truth": "app/store/store.go::Store.ElemGet24",
+      "site": "app/svc/svc.go:4176-4201",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "element",
       "caller": "app/svc/svc.go::Service.Caller24",
       "name": "ElemGet24",
-      "truth": "app/store/store.go::Store.ElemGet24"
+      "truth": "app/store/store.go::Store.ElemGet24",
+      "site": "app/svc/svc.go:4204-4221",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/svc/svc_test.go::TestCaller01Table",
       "name": "Caller01",
-      "truth": "app/svc/svc.go::Caller01"
+      "truth": "app/svc/svc.go::Caller01",
+      "site": "app/svc/svc_test.go:283-293",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/util/util.go::Target02b",
       "name": "Target02",
-      "truth": "app/util/util2.go::Target02"
+      "truth": "app/util/util2.go::Target02",
+      "site": "app/util/util.go:318-328",
+      "form": "call"
     },
     {
       "language": "go",
       "construct": "method value",
       "caller": "app/web/web.go::Routes",
       "name": "ServeItems14",
-      "truth": "app/web/web.go::Handler.ServeItems14"
+      "truth": "app/web/web.go::Handler.ServeItems14",
+      "site": "app/web/web.go:837-851",
+      "form": "value"
     },
     {
       "language": "go",
       "construct": "func value",
       "caller": "app/web/web.go::Routes",
       "name": "handleIndex14",
-      "truth": "app/web/web.go::handleIndex14"
+      "truth": "app/web/web.go::handleIndex14",
+      "site": "app/web/web.go:796-809",
+      "form": "value"
     },
     {
       "language": "go",
       "construct": "func value",
       "caller": "app/web/web.go::Routes",
       "name": "handleWrapped14",
-      "truth": "app/web/web.go::handleWrapped14"
+      "truth": "app/web/web.go::handleWrapped14",
+      "site": "app/web/web.go:894-909",
+      "form": "value"
     },
     {
       "language": "go",
       "construct": "bare same-package",
       "caller": "app/web/web.go::Routes",
       "name": "inline14",
-      "truth": "app/web/web.go::inline14"
+      "truth": "app/web/web.go::inline14",
+      "site": "app/web/web.go:986-996",
+      "form": "call"
     }
   ],
   "oracle": [

@@ -3688,7 +3688,9 @@ fn the_labelmerge_golden_output_parses_as_runner_labels() {
     let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let labels = parse_labels(&raw).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     assert_eq!(labels.edges.len(), 2);
-    assert_eq!(labels.recall.len(), 5);
+    // Three unsited Go rows, one Python row, and two sited TypeScript calls of
+    // one name (two sites, two rows).
+    assert_eq!(labels.recall.len(), 7);
     assert_eq!(labels.oracle.len(), 1);
     assert_eq!(labels.dead.len(), 2);
     let hashed = labels

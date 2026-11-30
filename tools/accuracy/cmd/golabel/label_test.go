@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -422,5 +423,76 @@ func helper() {}
 		if u.Caller == u.Callee {
 			t.Errorf("a calls use of a function by itself: %+v", u)
 		}
+	}
+}
+
+// TestEveryRecallRowCarriesTheByteRangeOfItsSite checks each row's site
+// against the fixture source: `<rel>:<start>-<end>`, 0-based bytes, end
+// exclusive. A call row's range is the whole call expression (it ends at its
+// closing parenthesis and contains the name); a value row's range is the
+// value expression, ending at the name. No two rows share a site, so a merge
+// can key recall on it. The cgo file is included: its call after a `C.` call
+// is checked against the original source, not cgo's rewrite.
+func TestEveryRecallRowCarriesTheByteRangeOfItsSite(t *testing.T) {
+	labels, err := Label(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	values := map[string]bool{"func value": true, "method value": true, "method expression": true}
+	seen := map[string]RecallLabel{}
+	sawCgo := false
+	for _, r := range labels.Recall {
+		colon := strings.LastIndex(r.Site, ":")
+		if colon < 0 {
+			t.Errorf("row without a site: %+v", r)
+			continue
+		}
+		var start, end int
+		if _, err := fmt.Sscanf(r.Site[colon+1:], "%d-%d", &start, &end); err != nil {
+			t.Errorf("site %q is not <rel>:<start>-<end>: %v", r.Site, err)
+			continue
+		}
+		rel := r.Site[:colon]
+		if !strings.HasPrefix(r.Caller, rel+"::") && r.Caller != rel {
+			t.Errorf("site %q is not in the caller's file: %+v", r.Site, r)
+		}
+		src, err := os.ReadFile(filepath.Join(fixture, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if start < 0 || end > len(src) || start >= end {
+			t.Errorf("site %q is outside %s (%d bytes)", r.Site, rel, len(src))
+			continue
+		}
+		text := string(src[start:end])
+		// A method expression is a value or is called on the spot
+		// (`(*T).M(x)`); the call's range is the whole call.
+		called := r.Construct == "method expression" && strings.HasSuffix(text, ")")
+		wantForm := "call"
+		if values[r.Construct] && !called {
+			wantForm = "value"
+		}
+		if r.Form != wantForm {
+			t.Errorf("site %q reads %q: form %q, want %q", r.Site, text, r.Form, wantForm)
+		}
+		if values[r.Construct] && !called {
+			// A method expression may be written with its receiver in
+			// parentheses, but the range always ends at the name.
+			if !strings.HasSuffix(text, r.Name) {
+				t.Errorf("value site %q reads %q, which does not end at %s", r.Site, text, r.Name)
+			}
+		} else if !strings.HasSuffix(text, ")") || !strings.Contains(text, r.Name+"(") && !strings.Contains(text, r.Name+"[") {
+			t.Errorf("call site %q reads %q, not a call of %s", r.Site, text, r.Name)
+		}
+		if prev, dup := seen[r.Site]; dup {
+			t.Errorf("two rows at site %q: %+v and %+v", r.Site, prev, r)
+		}
+		seen[r.Site] = r
+		if rel == "app/cgox/cgox.go" && r.Name == "goSide22" {
+			sawCgo = true
+		}
+	}
+	if !sawCgo {
+		t.Error("no row for the cgo file's goSide22 call; the cgo check above proved nothing")
 	}
 }

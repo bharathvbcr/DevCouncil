@@ -138,7 +138,8 @@ Labels file shape:
 ```json
 {
   "edges":  [{"language": "go", "caller": "<symbol id>", "callee": "<symbol id>", "correct": true}],
-  "recall": [{"language": "go", "construct": "typed receiver", "caller": "<symbol id>", "name": "Get", "truth": "<symbol id>|<symbol id>"}],
+  "recall": [{"language": "go", "construct": "typed receiver", "caller": "<symbol id>", "name": "Get", "truth": "<symbol id>|<symbol id>",
+              "site": "<rel>:<start>-<end>", "form": "call|value"}],
   "oracle": [{"language": "go", "judges": ["calls", "heritage", "routes"],
               "covered_callers": ["<symbol id or file>"],
               "uses": [{"caller": "<symbol id>", "callee": "<symbol id>", "impls": ["<symbol id>"]}],
@@ -159,6 +160,13 @@ Labels file shape:
   caller, because the scorer matches on the (caller, callee) pair and never on
   the site. So two calls from one caller to one callee are found or missed
   together, and a found row does not show that DevMap bound that exact site.
+  A row may carry `site`, `<rel>:<start>-<end>` in the caller's file: 0-based
+  byte offsets, end exclusive, over the whole call expression (the span of
+  DevMap's extracted call and of its ledger row), or over the value expression
+  for a function used as a value. golabel and tslabel emit one row per site,
+  so two calls of one name from one caller are two rows. golabel also writes
+  `form`: `call`, or `value` for a function or method used as a value
+  (including an uncalled method expression).
 * `oracle` is a type checker's account of a language: every use of an in-repo
   function or method it bound, from every caller it read. Every confident
   Calls/References edge to a function or method from a covered caller is
@@ -270,10 +278,14 @@ go -C tools/accuracy run ./cmd/labelmerge -dir <store> [-private] \
 The output has the four arrays (`edges`, `recall`, `oracle`, `dead`) in a fixed
 order (sorted by language, then caller/callee/name/id), entries' fields sorted,
 unknown fields kept. A site two files label differently (same language and
-caller and call name, edge pair, dead id or oracle language) is an error naming
-both files, never last-wins; an identical repeat in a later round is kept once.
+caller and call name, or the same language and `site` for a recall row that
+carries one; edge pair, dead id or oracle language) is an error naming both
+files, never last-wins; an identical repeat in a later round is kept once.
 Within one file a repeated site is refused too (identical or conflicting; two
-recall rows may share caller and name if their `truth` differs), as is a
+unsited recall rows may share caller and name if their `truth` differs, two
+sited rows never share a `site`). A language's recall rows are all sited or all
+unsited, across every round: a mix would count one call twice. A `site` that is
+not `<rel>:<start>-<end>` with start < end in the caller's file is refused. So is a
 repeated JSON key, a file over 64 MiB, a store whose files hold no labels in
 total, and a case variant of a label file name (`Labels-go.json`). Names that
 differ otherwise (`label-go.json`, `labels_go.json`) are not label files and

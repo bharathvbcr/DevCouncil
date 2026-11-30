@@ -8,6 +8,7 @@ import (
 	"go/token"
 	"go/types"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -27,6 +28,15 @@ type RecallLabel struct {
 	Caller    string `json:"caller"`
 	Name      string `json:"name"`
 	Truth     string `json:"truth"`
+	// Site is where the row is written, `<rel>:<start>-<end>`: 0-based byte
+	// offsets into the original source file, end exclusive. A call's range is
+	// the whole call expression (DevMap's ExtractedCall span and its ledger
+	// site); a function or method value's range is the value expression.
+	Site string `json:"site"`
+	// Form is "call" for a call site and "value" for a function or method
+	// used as a value (including a method expression that is not called):
+	// per-site recall counts calls only.
+	Form string `json:"form"`
 	// iface is the callee's interface key, so its implementations join Truth
 	// once every module is loaded (a later module can add one).
 	iface string
@@ -133,6 +143,10 @@ type labeller struct {
 	uses   map[useKey]string
 	impls  map[string]map[string]bool
 	recall []RecallLabel
+	// lineStarts holds each corpus file's line start offsets, for a site.
+	lineStarts map[string][]int
+	// siteErrs holds every row whose range could not be read; Label refuses.
+	siteErrs []string
 	// heritage holds every embeds/implements fact between heritageTypes.
 	heritage      map[Heritage]bool
 	heritageTypes map[string]bool
@@ -166,11 +180,20 @@ func Label(root string) (*Labels, error) {
 		heritage:      map[Heritage]bool{},
 		heritageTypes: map[string]bool{},
 		routeHosts:    map[string]bool{},
+		lineStarts:    map[string][]int{},
 	}
 	for _, dir := range modules {
 		if err := l.loadModule(dir); err != nil {
 			return nil, err
 		}
+	}
+	if len(l.siteErrs) > 0 {
+		shown := l.siteErrs
+		if len(shown) > maxReportedErrors {
+			shown = shown[:maxReportedErrors]
+		}
+		return nil, fmt.Errorf("%d recall row(s) have no source range; a row without its site is not labelled (first %d):\n  %s",
+			len(l.siteErrs), len(shown), strings.Join(shown, "\n  "))
 	}
 	return l.labels(), nil
 }
@@ -637,7 +660,7 @@ func (l *labeller) walk(info *types.Info, root ast.Node, caller string, recv *ty
 			if fn, ok := info.Uses[n].(*types.Func); ok {
 				l.use(caller, fn)
 				if !selectorNames[n] && !called[n] {
-					l.site(caller, "func value", n.Name, fn)
+					l.site(n, caller, "func value", n.Name, fn)
 				}
 			}
 		case *ast.SelectorExpr:
@@ -651,12 +674,12 @@ func (l *labeller) walk(info *types.Info, root ast.Node, caller string, recv *ty
 				}
 				switch sel.Kind() {
 				case types.MethodVal:
-					l.site(caller, "method value", n.Sel.Name, fn)
+					l.site(n, caller, "method value", n.Sel.Name, fn)
 				case types.MethodExpr:
-					l.site(caller, "method expression", n.Sel.Name, fn)
+					l.site(n, caller, "method expression", n.Sel.Name, fn)
 				}
 			} else if fn, ok := info.Uses[n.Sel].(*types.Func); ok {
-				l.site(caller, "func value", n.Sel.Name, fn)
+				l.site(n, caller, "func value", n.Sel.Name, fn)
 			}
 		case *ast.CallExpr:
 			// A function literal handed over as an HTTP handler is this
@@ -672,7 +695,7 @@ func (l *labeller) walk(info *types.Info, root ast.Node, caller string, recv *ty
 			switch fe := calleeExpr(info, n.Fun).(type) {
 			case *ast.Ident:
 				if fn, ok := info.Uses[fe].(*types.Func); ok {
-					l.site(caller, "bare same-package", fe.Name, fn)
+					l.site(n, caller, "bare same-package", fe.Name, fn)
 				}
 			case *ast.SelectorExpr:
 				if sel := info.Selections[fe]; sel != nil {
@@ -682,12 +705,12 @@ func (l *labeller) walk(info *types.Info, root ast.Node, caller string, recv *ty
 					}
 					switch sel.Kind() {
 					case types.MethodVal:
-						l.site(caller, s.receiverKind(sel, fe.X), fe.Sel.Name, fn)
+						l.site(n, caller, s.receiverKind(sel, fe.X), fe.Sel.Name, fn)
 					case types.MethodExpr:
-						l.site(caller, "method expression", fe.Sel.Name, fn)
+						l.site(n, caller, "method expression", fe.Sel.Name, fn)
 					}
 				} else if fn, ok := info.Uses[fe.Sel].(*types.Func); ok {
-					l.site(caller, "package-qualified", fe.Sel.Name, fn)
+					l.site(n, caller, "package-qualified", fe.Sel.Name, fn)
 				}
 			}
 		}
@@ -751,11 +774,21 @@ func (l *labeller) use(caller string, fn *types.Func) {
 
 // site records one recall row, when fn is a corpus function or method. An
 // interface method's row is satisfied by an edge to the method or to any of
-// its implementations, and is reported under "interface dispatch".
-func (l *labeller) site(caller, construct, name string, fn *types.Func) {
+// its implementations, and is reported under "interface dispatch". node is
+// the call expression, or the value expression for a function used as a value.
+func (l *labeller) site(node ast.Node, caller, construct, name string, fn *types.Func) {
 	id, iface, ok := l.funcID(fn)
 	if !ok {
 		return
+	}
+	site, err := l.siteOf(node)
+	if err != nil {
+		l.siteErrs = append(l.siteErrs, fmt.Sprintf("%s: %s %s: %v", caller, construct, name, err))
+		return
+	}
+	form := "value"
+	if _, ok := node.(*ast.CallExpr); ok {
+		form = "call"
 	}
 	if iface != "" && construct != "method expression" && construct != "promoted" {
 		construct = "interface dispatch"
@@ -766,8 +799,69 @@ func (l *labeller) site(caller, construct, name string, fn *types.Func) {
 		Caller:    caller,
 		Name:      name,
 		Truth:     id,
+		Site:      site,
+		Form:      form,
 		iface:     iface,
 	})
+}
+
+// siteOf is node's byte range in its original source file. Positions are read
+// through //line directives, so a cgo file's call (type-checked in cgo's
+// rewrite) lands on the bytes written in the .go file, and the range is
+// checked to stay on lines of that file.
+func (l *labeller) siteOf(node ast.Node) (string, error) {
+	start := l.fset.Position(node.Pos())
+	end := l.fset.Position(node.End())
+	if start.Filename != end.Filename {
+		return "", fmt.Errorf("starts in %s and ends in %s", start.Filename, end.Filename)
+	}
+	rel, ok := l.rel(start.Filename)
+	if !ok {
+		return "", fmt.Errorf("%s is outside the corpus", start.Filename)
+	}
+	lines, err := l.lines(rel, start.Filename)
+	if err != nil {
+		return "", err
+	}
+	offset := func(p token.Position) (int, error) {
+		if p.Line < 1 || p.Line > len(lines) || p.Column < 1 {
+			return 0, fmt.Errorf("position %d:%d is not in %s", p.Line, p.Column, rel)
+		}
+		return lines[p.Line-1] + p.Column - 1, nil
+	}
+	from, err := offset(start)
+	if err != nil {
+		return "", err
+	}
+	to, err := offset(end)
+	if err != nil {
+		return "", err
+	}
+	if to <= from {
+		return "", fmt.Errorf("empty range %d-%d in %s", from, to, rel)
+	}
+	return fmt.Sprintf("%s:%d-%d", rel, from, to), nil
+}
+
+// lines is the start offset of each line of a corpus file, read once.
+func (l *labeller) lines(rel, filename string) ([]int, error) {
+	if starts, ok := l.lineStarts[rel]; ok {
+		return starts, nil
+	}
+	src, err := os.ReadFile(filename)
+	if err != nil {
+		return nil, err
+	}
+	starts := []int{0}
+	for i, b := range src {
+		if b == '\n' {
+			starts = append(starts, i+1)
+		}
+	}
+	// One past the last byte is a valid end position.
+	starts = append(starts, len(src)+1)
+	l.lineStarts[rel] = starts
+	return starts, nil
 }
 
 // calleeExpr is the expression a call names: parentheses and the explicit

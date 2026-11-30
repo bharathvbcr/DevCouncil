@@ -7,6 +7,10 @@
 //
 //	labelmerge -dir <store> [-private] [-o <labels.json>]
 //
+// A recall row that carries `site` (`<rel>:<start>-<end>`) is keyed on it: two
+// calls of one name are two rows, and a second row at one site is refused. A
+// language's recall is all sited or all unsited.
+//
 // The output order is fixed. A site two files label differently, a malformed
 // file, a dead label with a bad `symbol_hash`, an empty store and an -o that
 // would overwrite an input are all refused with an error naming the file.
