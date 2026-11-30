@@ -259,7 +259,7 @@ fn destructured_imports_type_queries_and_assigned_receivers_are_uses() {
     // (its value is the caller's).
     std::fs::write(
         dir.join("dyn.ts"),
-        "export async function viaImport(): Promise<number> {\n  const { helper } = await import('./mod');\n  return helper();\n}\nexport function withDefault({ run }: { run: () => number }): number { return run(); }\nimport type { makeDeps } from './mod';\nexport function viaParam(deps: ReturnType<typeof makeDeps>): number { const { helper } = deps; return helper(); }\n",
+        "export async function viaImport(): Promise<number> {\n  const { helper } = await import('./mod');\n  return helper();\n}\nexport function withDefault({ run }: { run: () => number }): number { return run(); }\nimport type { makeDeps } from './mod';\nexport function viaParam(deps: ReturnType<typeof makeDeps>): number { const { helper } = deps; return helper(); }\nexport async function renamed(): Promise<number> { const { helper: h } = await import('./mod'); return h(); }\n",
     )
     .unwrap();
     // `typeof helper` in a signature is a use with no recall row.
@@ -295,6 +295,16 @@ fn destructured_imports_type_queries_and_assigned_receivers_are_uses() {
     let row = |c: &str, from: &str, to: &str| (c.to_string(), from.to_string(), to.to_string());
     assert!(
         rows.contains(&row("bare", "dyn.ts::viaImport", "mod.ts::helper")),
+        "{rows:?}"
+    );
+    // A renamed destructuring key (`{ helper: h }`) names the property it
+    // reads, not a value use of it: the call through `h` is the use.
+    assert!(
+        rows.contains(&row("bare", "dyn.ts::renamed", "mod.ts::helper")),
+        "{rows:?}"
+    );
+    assert!(
+        !rows.contains(&row("value", "dyn.ts::renamed", "mod.ts::helper")),
         "{rows:?}"
     );
     assert!(

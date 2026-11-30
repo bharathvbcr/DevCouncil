@@ -814,7 +814,12 @@ function findNode(sf, pos) {
 /** Is `node` the name a declaration declares (never a use of it)? */
 function isDeclarationName(node) {
   const p = node.parent;
-  return !!p && "name" in p && p.name === node && (ts.isDeclaration(p) || ts.isBindingElement(p) || ts.isPropertyAssignment(p));
+  if (!p) return false;
+  // `const { handleX: local } = useY()`: the key names the property the
+  // pattern copies, as `{ handleX }` does. The use is wherever `local` is
+  // read, and the destructuring rule follows it there.
+  if (ts.isBindingElement(p) && p.propertyName === node) return true;
+  return "name" in p && p.name === node && (ts.isDeclaration(p) || ts.isBindingElement(p) || ts.isPropertyAssignment(p));
 }
 
 function isTypePosition(node) {
