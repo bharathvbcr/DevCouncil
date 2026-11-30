@@ -674,6 +674,90 @@ fn integrate_claude_removes_the_user_scope_duplicate_of_an_enabled_plugin() {
     );
 }
 
+/// The DevMap skills, as the plugin bundle ships them, under `plugin/skills`.
+fn ship_plugin_skills(plugin: &Path) -> Vec<String> {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("skills");
+    let mut shipped = Vec::new();
+    for entry in std::fs::read_dir(&source).expect("the shipped skills directory") {
+        let name = entry.unwrap().file_name().to_string_lossy().to_string();
+        let dir = plugin.join("skills").join(&name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(source.join(&name).join("SKILL.md"), dir.join("SKILL.md")).unwrap();
+        shipped.push(name);
+    }
+    assert_eq!(shipped.len(), 5, "the five DevMap skills: {shipped:?}");
+    shipped
+}
+
+/// Claude Code listed every DevMap skill twice, `devmap-impact` and
+/// `devmap:devmap-impact`, because `integrate claude` installed project copies
+/// of the skills the enabled plugin already ships: 229 prompt tokens in every
+/// session (benchmarks/agenttokens, PREREG.md "MCP and skills trim").
+#[test]
+fn integrate_claude_withholds_project_skills_the_enabled_plugin_ships() {
+    let home = scratch("int-skills-home");
+    let project = scratch("int-skills-project");
+    let plugin = install_plugin(&home, env!("CARGO_PKG_VERSION"), true);
+    let skill_names = ship_plugin_skills(&plugin);
+    let report = integrate_claude(&home, &project, &[]);
+    for name in &skill_names {
+        assert!(
+            !project.join(".claude/skills").join(name).join("SKILL.md").exists(),
+            "{name} was installed beside the plugin's copy: {report}"
+        );
+    }
+    assert_eq!(report["skills_written"], serde_json::json!([]), "{report}");
+    let withheld = report["skills_withheld"].as_str().unwrap_or_else(|| {
+        panic!("a withheld install must say so, not read as a current one: {report}")
+    });
+    assert!(names(withheld, &plugin.join("skills")), "{report}");
+
+    // `--check` agrees: nothing is DevMap's to write, so nothing differs.
+    let checked = integrate_claude(&home, &project, &["--check"]);
+    assert_eq!(checked["skills_differing"], serde_json::json!([]), "{checked}");
+    assert!(checked["skills_withheld"].is_string(), "{checked}");
+}
+
+/// Copies an earlier install wrote are reported, not removed: integrate never
+/// removes skills.
+#[test]
+fn integrate_claude_names_earlier_project_skills_beside_the_plugin() {
+    let home = scratch("int-skills-old-home");
+    let project = scratch("int-skills-old-project");
+    let plugin = install_plugin(&home, env!("CARGO_PKG_VERSION"), true);
+    let skill_names = ship_plugin_skills(&plugin);
+    let earlier = project.join(".claude/skills").join(&skill_names[0]).join("SKILL.md");
+    std::fs::create_dir_all(earlier.parent().unwrap()).unwrap();
+    std::fs::write(&earlier, "earlier").unwrap();
+    let report = integrate_claude(&home, &project, &[]);
+    assert_eq!(std::fs::read_to_string(&earlier).unwrap(), "earlier");
+    let notes = report["notes"].to_string();
+    assert!(
+        notes.contains("delete them by hand") && contains_path(&notes, &earlier.display().to_string()),
+        "{report}"
+    );
+}
+
+/// Without the skills in the plugin, or without an enabled plugin, the project
+/// copy is the only one, and it is installed as before.
+#[test]
+fn integrate_claude_installs_project_skills_when_no_enabled_plugin_ships_them() {
+    for (label, enabled, ship) in [("noskills", true, false), ("disabled", false, true)] {
+        let home = scratch(&format!("int-skills-{label}-home"));
+        let project = scratch(&format!("int-skills-{label}-project"));
+        let plugin = install_plugin(&home, env!("CARGO_PKG_VERSION"), enabled);
+        if ship {
+            ship_plugin_skills(&plugin);
+        }
+        let report = integrate_claude(&home, &project, &[]);
+        assert!(
+            project.join(".claude/skills/devmap/SKILL.md").is_file(),
+            "{label}: {report}"
+        );
+        assert!(report["skills_withheld"].is_null(), "{label}: {report}");
+    }
+}
+
 #[test]
 fn integrate_claude_dry_run_reports_the_removal_without_writing() {
     let home = scratch("int-dry-home");

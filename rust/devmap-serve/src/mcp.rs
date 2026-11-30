@@ -123,6 +123,8 @@ pub struct StoreSlot {
     /// built — which `devmap mcp` does before it reads a frame. See
     /// [`Self::binary_replaced`].
     started_as: crate::binary_identity::ExecutableIdentity,
+    /// The tools this server lists and answers; see [`ToolSet`].
+    tool_set: ToolSet,
 }
 
 impl StoreSlot {
@@ -139,6 +141,7 @@ impl StoreSlot {
             unusable_mcp_roots: Mutex::new(0),
             roots_list_seq: Mutex::new(0),
             started_as: crate::binary_identity::executable_identity(),
+            tool_set: ToolSet::All,
         }
     }
 
@@ -172,6 +175,7 @@ impl StoreSlot {
             unusable_mcp_roots: Mutex::new(0),
             roots_list_seq: Mutex::new(0),
             started_as: crate::binary_identity::executable_identity(),
+            tool_set: ToolSet::All,
         }
     }
 
@@ -194,7 +198,19 @@ impl StoreSlot {
             unusable_mcp_roots: Mutex::new(0),
             roots_list_seq: Mutex::new(0),
             started_as: crate::binary_identity::executable_identity(),
+            tool_set: ToolSet::All,
         }
+    }
+
+    /// Serve `tool_set` instead of every tool.
+    pub fn with_tool_set(mut self, tool_set: ToolSet) -> Self {
+        self.tool_set = tool_set;
+        self
+    }
+
+    /// The tools this server lists and answers.
+    pub fn tool_set(&self) -> ToolSet {
+        self.tool_set
     }
 
     /// Record whether the client advertised MCP roots on `initialize`.
@@ -1106,6 +1122,47 @@ pub const TOOL_NAMES: &[&str] = &{
     }
     names
 };
+
+/// The tools a server lists in `tools/list` and answers in `tools/call`.
+///
+/// A host that defers tool schemas still puts every tool's name, and the
+/// server's instructions, in each session's prompt. Measured 2026-11-29 on
+/// Claude Code 2.1.332 (benchmarks/agenttokens, PREREG.md "MCP and skills
+/// trim"): the 21 tools cost 339 prompt tokens more than these 7, in every
+/// session, whether or not a tool was called. The Dev Map plugin serves
+/// [`ToolSet::Core`]; `devmap mcp` serves [`ToolSet::All`] unless told
+/// otherwise, so a host registered any other way is unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToolSet {
+    /// Every tool in [`TOOL_NAMES`].
+    #[default]
+    All,
+    /// [`CORE_TOOL_NAMES`]: the navigation questions the agent guide names,
+    /// plus status for an index that answers nothing.
+    Core,
+}
+
+/// The tools [`ToolSet::Core`] serves. Every one is in [`TOOL_NAMES`]; a test
+/// holds that.
+pub const CORE_TOOL_NAMES: &[&str] = &[
+    "devmap_status",
+    "devmap_search",
+    "devmap_ask_evidence",
+    "devmap_impact",
+    "devmap_explore",
+    "devmap_trace",
+    "devmap_affected_tests",
+];
+
+impl ToolSet {
+    /// Whether this set lists and answers `name`.
+    pub fn serves(self, name: &str) -> bool {
+        match self {
+            Self::All => TOOL_NAMES.contains(&name),
+            Self::Core => CORE_TOOL_NAMES.contains(&name),
+        }
+    }
+}
 
 fn budget_prop(default: u32) -> Value {
     json!({
@@ -2502,8 +2559,14 @@ was checked"
 }
 
 pub fn tool_specs() -> Vec<Value> {
+    tool_specs_in(ToolSet::All)
+}
+
+/// The specs of the tools `tool_set` serves, in [`TOOLS`] order.
+pub fn tool_specs_in(tool_set: ToolSet) -> Vec<Value> {
     TOOLS
         .iter()
+        .filter(|(name, _)| tool_set.serves(name))
         .map(|(name, cmd)| {
             let (description, schema) = describe(cmd);
             json!({
@@ -3060,17 +3123,19 @@ fn discover_result() -> Value {
 }
 
 /// Guidance handed to the model on connect. One copy, used by both eras.
-const INSTRUCTIONS: &str = "Ask the DevMap code graph before reading files. Prefer the devmap_* \
-tools over GitNexus or grep for callers, blast radius, traces and dead code; for a behaviour whose \
-name you do not know, start with devmap_ask_evidence, which returns the ranked files, their source \
-and the tests that reach them in one answer. Always pass \
-`repo_path` (the absolute repository path) on every `devmap_*` call, and check `repository.root` \
-in the envelope before trusting the answer — Cursor shares one MCP process across workspace \
-tabs. Every answer is budgeted and reports what it withheld: check `truncated` and \
-`walk_incomplete` before concluding that an empty list means nothing exists. When a result \
-looks wrong or empty, call devmap_status — an unbuilt index answers 'nothing' to every \
-question. When DevMap cannot answer (truncated, walk_incomplete, empty on a built index, or a \
-capability it does not have), record a gap rather than switching tools.";
+///
+/// Every session pays for this text whether or not it calls a tool, so it
+/// carries only the rules a call cannot work without: the repository scope
+/// (Cursor shares one process across tabs), the budget fields, the unbuilt
+/// index, and the gap rule. Which tool answers which question is in each
+/// tool's own description. The previous text cost 203 more prompt tokens per
+/// session on Claude Code 2.1.332 (benchmarks/agenttokens, PREREG.md "MCP and
+/// skills trim").
+const INSTRUCTIONS: &str = "DevMap answers code-structure questions from a local index. Pass \
+the absolute `repo_path` on every devmap_* call and check `repository.root` in the answer: \
+Cursor shares one process across workspace tabs. Check `truncated` and `walk_incomplete` \
+before reading an empty list as absence; if every answer is empty, call devmap_status. When \
+DevMap cannot answer, record a gap rather than switching tools.";
 
 /// Run one JSON-RPC method against the store.
 ///
@@ -3088,6 +3153,17 @@ async fn call_tool(
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::new(codes::INVALID_PARAMS, "tools/call requires a string 'name'"))?
         .to_string();
+    // Listing and answering agree: a tool this server did not list is a tool
+    // it does not have, so the same request fault an unknown name gets.
+    if TOOL_NAMES.contains(&name.as_str()) && !store.tool_set().serves(&name) {
+        return Err(RpcError::new(
+            codes::INVALID_PARAMS,
+            format!(
+                "unknown tool '{name}': this server serves the core tool set \
+(DEVMAP_MCP_TOOLS=core); the `devmap` CLI answers the same question"
+            ),
+        ));
+    }
 
     let started = Instant::now();
     let args = params.get("arguments").cloned();
@@ -3862,7 +3938,7 @@ impl Drop for Session {
 /// the next nine, and would stop only because `nextCursor` was absent — having
 /// double-counted the list without ever being told. "Invalid cursors SHOULD
 /// result in an error with code -32602."
-fn list_tools(params: Option<&Value>) -> Result<Value, RpcError> {
+fn list_tools(params: Option<&Value>, tool_set: ToolSet) -> Result<Value, RpcError> {
     if let Some(cursor) = params.and_then(|p| p.get("cursor")) {
         return Err(RpcError::new(
             codes::INVALID_PARAMS,
@@ -3880,7 +3956,7 @@ without a cursor."
     // answering one cacheable method with a hint and the other without is a
     // client-visible inconsistency with no reason behind it.
     Ok(json!({
-        "tools": tool_specs(),
+        "tools": tool_specs_in(tool_set),
         "ttlMs": CACHE_TTL_MS,
         "cacheScope": "private"
     }))
@@ -4001,7 +4077,7 @@ server also serves {}.",
         "notifications/roots/list_changed" => json!({}),
         "ping" => json!({}),
         "server/discover" => discover_result(),
-        "tools/list" => list_tools(params.as_ref())?,
+        "tools/list" => list_tools(params.as_ref(), store.tool_set())?,
         "tools/call" => call_tool(store, params, cancel).await?,
         other => {
             return Err(RpcError::new(

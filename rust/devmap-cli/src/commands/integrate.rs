@@ -286,6 +286,7 @@ fn run_integrate(
                 })).collect::<Vec<_>>(),
                 "skills_written": report.skills_written.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
                 "skills_differing": report.skills_differing.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                "skills_withheld": report.skills_withheld.as_ref().map(|p| p.display().to_string()),
                 "global_mcp": report.global_mcp.iter().map(|m| serde_json::json!({
                     "path": m.path.display().to_string(),
                     "changed": m.changed,
@@ -341,6 +342,11 @@ fn run_integrate(
             outln!("  skills wrote {}", report.skills_written.len());
         } else if !report.skills_differing.is_empty() {
             outln!("  skills differing {}", report.skills_differing.len());
+        } else if let Some(plugin_skills) = &report.skills_withheld {
+            outln!(
+                "  skills withheld: the enabled plugin ships them at {}",
+                plugin_skills.display()
+            );
         }
         for mcp in report
             .global_mcp
