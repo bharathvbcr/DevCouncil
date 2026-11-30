@@ -542,7 +542,7 @@ jobs:
           cache: false
       - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/setup-gusset
-      - name: Build release devmap, dcverify, and dcredact (schema 29)
+      - name: Build release devmap, dcverify, and dcredact (schema 30)
         working-directory: rust
         run: cargo build --locked --release -p devmap-cli --bin devmap -p dc-verify --bin dcverify -p dc-redact-cli --bin dcredact
       - name: Build devcouncil and package verified standalone tarball + sha256
@@ -563,9 +563,9 @@ jobs:
           DEVMAP_VER="$(./rust/target/release/devmap --version)"
           printf 'Built %s\n' "$DEVMAP_VER"
           case "$DEVMAP_VER" in
-            *"store schema 29"*) ;;
+            *"store schema 30"*) ;;
             *)
-              printf 'ERROR: expected devmap store schema 29, got: %s\n' "$DEVMAP_VER" >&2
+              printf 'ERROR: expected devmap store schema 30, got: %s\n' "$DEVMAP_VER" >&2
               exit 1
               ;;
           esac
