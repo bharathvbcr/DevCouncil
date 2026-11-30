@@ -182,6 +182,52 @@ export function Defaulted() {
     );
 }
 
+/// The same rule in plain JavaScript, where a parameter carries no type and
+/// the grammar puts it straight under `formal_parameters` (TypeScript wraps
+/// it in a `required_parameter` with a `pattern` field). No edge to the hook's
+/// member may come from anywhere: a nested arrow's call is attributed to the
+/// enclosing named function, so asserting on the arrow's own id could pass on
+/// a wrong edge from `Page`.
+#[test]
+fn an_untyped_javascript_parameter_is_not_the_hooks_member() {
+    let nav = "\
+export function useNav() {
+  const goToHome = () => 1;
+  return { goToHome };
+}
+";
+    let page = "\
+import { useNav } from './nav.js';
+export function Page() {
+  const { goToHome } = useNav();
+  function inner(goToHome) { return goToHome(); }
+  const viaArrow = (goToHome) => goToHome();
+  const bare = goToHome => goToHome();
+  const viaPattern = ({ goToHome }) => goToHome();
+  return [inner, viaArrow, bare, viaPattern];
+}
+export function Uses() {
+  const { goToHome } = useNav();
+  return goToHome();
+}
+";
+    let built = build(&[("src/nav.js", nav), ("src/Page.jsx", page)]);
+    // The control: unshadowed, the same binding is the hook's member.
+    assert!(
+        built.has("Calls", "src/Page.jsx::Uses", "src/nav.js::useNav.goToHome"),
+        "{:?}",
+        built.edges
+    );
+    assert!(
+        !built
+            .edges
+            .iter()
+            .any(|(_, s, t)| t == "src/nav.js::useNav.goToHome" && s != "src/Page.jsx::Uses"),
+        "a parameter shadows the destructured binding: {:?}",
+        built.edges
+    );
+}
+
 #[test]
 fn a_destructured_member_the_hook_does_not_have_is_recorded_not_dropped() {
     let page = "\

@@ -384,11 +384,33 @@ pub(super) fn js_destructured_call_member(node: Node, source: &str) -> Option<(S
         if let Some(entry) = found {
             return entry;
         }
-        if with_scope_locals(scope, source, |locals| locals.contains(&name)) {
+        if with_scope_locals(scope, source, |locals| locals.contains(&name))
+            || callable_binds_parameter(scope, source, &name)
+        {
             return None;
         }
         scope = enclosing_scope_node(bounded_parent(scope)?);
     }
+}
+
+/// Whether `scope` is a callable that binds `name` as a parameter. The scope's
+/// locals do not answer this for JavaScript: an untyped `function f(a)` puts
+/// `a` straight under `formal_parameters`, which carries no `pattern` field,
+/// so `collect_non_symbol_locals` never sees it. Nor does a lone arrow
+/// parameter, `a => …`, which is the arrow's `parameter` field.
+fn callable_binds_parameter(scope: Node, source: &str, name: &str) -> bool {
+    if !is_callable_node(scope) {
+        return false;
+    }
+    if scope
+        .child_by_field_name("parameter")
+        .is_some_and(|parameter| get_node_text(parameter, source) == name)
+    {
+        return true;
+    }
+    let mut parameters = BTreeSet::new();
+    collect_parameter_names(scope, source, &mut parameters);
+    parameters.contains(name)
 }
 
 fn with_destructured_call_members<R>(
