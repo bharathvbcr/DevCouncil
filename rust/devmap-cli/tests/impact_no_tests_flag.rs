@@ -63,7 +63,11 @@ fn no_tests_leaves_out_file_and_inline_test_callers_and_counts_them() {
     let root = corpus("both");
     let all = run(&root, &["impact", "target", "--depth", "1"]);
     let all_text = String::from_utf8_lossy(&all.stdout).to_string();
-    assert!(all.status.success(), "{all_text}{}", String::from_utf8_lossy(&all.stderr));
+    assert!(
+        all.status.success(),
+        "{all_text}{}",
+        String::from_utf8_lossy(&all.stderr)
+    );
     assert!(all_text.contains("production_caller"), "{all_text}");
     assert!(
         all_text.contains("inline_test_calls_target"),
@@ -72,8 +76,15 @@ fn no_tests_leaves_out_file_and_inline_test_callers_and_counts_them() {
 
     let out = run(&root, &["impact", "target", "--depth", "1", "--no-tests"]);
     let text = String::from_utf8_lossy(&out.stdout).to_string();
-    assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
-    assert!(text.contains("production_caller"), "the production caller stays: {text}");
+    assert!(
+        out.status.success(),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.contains("production_caller"),
+        "the production caller stays: {text}"
+    );
     assert!(
         !text.contains("inline_test_calls_target"),
         "a #[cfg(test)] function inside src/ is a test caller: {text}"
@@ -101,7 +112,11 @@ fn no_tests_leaves_out_file_and_inline_test_callers_and_counts_them() {
 fn no_tests_is_refused_with_json_rather_than_silently_changing_the_counts() {
     let root = corpus("json");
     let out = run(&root, &["impact", "target", "--no-tests", "--json"]);
-    assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(
+        !out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("--no-tests filters the text answer"),
         "{}",

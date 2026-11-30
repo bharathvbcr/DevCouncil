@@ -702,7 +702,11 @@ fn integrate_claude_withholds_project_skills_the_enabled_plugin_ships() {
     let report = integrate_claude(&home, &project, &[]);
     for name in &skill_names {
         assert!(
-            !project.join(".claude/skills").join(name).join("SKILL.md").exists(),
+            !project
+                .join(".claude/skills")
+                .join(name)
+                .join("SKILL.md")
+                .exists(),
             "{name} was installed beside the plugin's copy: {report}"
         );
     }
@@ -714,7 +718,11 @@ fn integrate_claude_withholds_project_skills_the_enabled_plugin_ships() {
 
     // `--check` agrees: nothing is DevMap's to write, so nothing differs.
     let checked = integrate_claude(&home, &project, &["--check"]);
-    assert_eq!(checked["skills_differing"], serde_json::json!([]), "{checked}");
+    assert_eq!(
+        checked["skills_differing"],
+        serde_json::json!([]),
+        "{checked}"
+    );
     assert!(checked["skills_withheld"].is_string(), "{checked}");
 }
 
@@ -726,14 +734,18 @@ fn integrate_claude_names_earlier_project_skills_beside_the_plugin() {
     let project = scratch("int-skills-old-project");
     let plugin = install_plugin(&home, env!("CARGO_PKG_VERSION"), true);
     let skill_names = ship_plugin_skills(&plugin);
-    let earlier = project.join(".claude/skills").join(&skill_names[0]).join("SKILL.md");
+    let earlier = project
+        .join(".claude/skills")
+        .join(&skill_names[0])
+        .join("SKILL.md");
     std::fs::create_dir_all(earlier.parent().unwrap()).unwrap();
     std::fs::write(&earlier, "earlier").unwrap();
     let report = integrate_claude(&home, &project, &[]);
     assert_eq!(std::fs::read_to_string(&earlier).unwrap(), "earlier");
     let notes = report["notes"].to_string();
     assert!(
-        notes.contains("delete them by hand") && contains_path(&notes, &earlier.display().to_string()),
+        notes.contains("delete them by hand")
+            && contains_path(&notes, &earlier.display().to_string()),
         "{report}"
     );
 }

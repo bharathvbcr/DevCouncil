@@ -29,9 +29,6 @@ use self::budget::{
     search_page_size, search_rank_pool_size, unavailable_response,
 };
 pub use self::budget::{budget_take, is_test_path, BYTES_PER_TOKEN, SEARCH_PAGE_MAX};
-/// Tokens one edge costs in an answer's budget; public for callers that cut
-/// an edge list to a budget themselves (`impact --no-tests`).
-pub use self::traversal::EDGE_TOKENS;
 pub(crate) use self::budget::{
     byte_span_to_line_range, byte_span_to_line_range_in, SEARCH_HIT_OVERHEAD_TOKENS,
 };
@@ -53,6 +50,9 @@ pub use self::hits::{EVIDENCE_TEST_BUDGET_SHARE, EVIDENCE_TEST_DEPTH};
 #[cfg(all(test, feature = "parse"))]
 use self::trace::shortest_path;
 pub(crate) use self::trace::PathSearch;
+/// Tokens one edge costs in an answer's budget; public for callers that cut
+/// an edge list to a budget themselves (`impact --no-tests`).
+pub use self::traversal::EDGE_TOKENS;
 use self::traversal::{
     bare_callee_name, blast_radius_from_edges, component_note, family_of_path,
     indexed_traversal_starts, indexed_traversed_edges, node_id_of, reached_by, BlastBand,

@@ -516,7 +516,12 @@ the important surfaces and the full workflow: `{reference_rel}`."
 
 /// The reference file: the whole workflow, read on demand. See
 /// [`agent_guide_body`] for why it is not in the always-loaded guide.
-pub fn agent_reference_text(map: &Value, map_rel: &str, graph_rel: &str, store_rel: &str) -> String {
+pub fn agent_reference_text(
+    map: &Value,
+    map_rel: &str,
+    graph_rel: &str,
+    store_rel: &str,
+) -> String {
     format!(
         "{AGENT_REFERENCE_MARKER}\n\n{}\n",
         agent_reference_body(map, map_rel, graph_rel, store_rel)
@@ -1347,8 +1352,7 @@ mod tests {
 
     #[test]
     fn surfaces_fall_back_from_subsystems_to_files_to_the_artifact() {
-        let with_subsystems =
-            agent_reference_text(&computed_map(), "m.json", "g.json", "s.sqlite");
+        let with_subsystems = agent_reference_text(&computed_map(), "m.json", "g.json", "s.sqlite");
         assert!(with_subsystems.contains("1. `crates/devmap-query/` — queries the store"));
 
         let files_only = json!({"important_files": ["src/main.rs", "src/lib.rs"]});
@@ -1715,7 +1719,12 @@ mod tests {
     // workflow is pinned against the reference file by the tests above.
     #[test]
     fn the_always_loaded_guide_leads_with_one_command_per_navigation_question() {
-        let text = agent_guide_text(&computed_map(), ".devmap/repo_map.json", "g.json", "s.sqlite");
+        let text = agent_guide_text(
+            &computed_map(),
+            ".devmap/repo_map.json",
+            "g.json",
+            "s.sqlite",
+        );
         for command in [
             "devmap impact <name> --depth 1 --no-tests",
             "devmap search <name>",
@@ -1726,12 +1735,20 @@ mod tests {
         ] {
             assert!(text.contains(command), "the guide omits {command}: {text}");
         }
-        assert!(text.contains("`shown N of M` means the list was cut"), "{text}");
+        assert!(
+            text.contains("`shown N of M` means the list was cut"),
+            "{text}"
+        );
     }
 
     #[test]
     fn the_always_loaded_guide_names_the_reference_file_and_the_reference_keeps_the_rules() {
-        let text = agent_guide_text(&computed_map(), ".devmap/repo_map.json", "g.json", "s.sqlite");
+        let text = agent_guide_text(
+            &computed_map(),
+            ".devmap/repo_map.json",
+            "g.json",
+            "s.sqlite",
+        );
         assert!(text.contains("`.devmap/agent_reference.md`"), "{text}");
         assert!(text.contains("`repo_path`"), "{text}");
         // Moved to the reference file, which the guide names: the always-loaded
@@ -1742,10 +1759,17 @@ mod tests {
             "waylode_insights",
             "Important surfaces:",
         ] {
-            assert!(!text.contains(moved), "{moved} moved to the reference: {text}");
+            assert!(
+                !text.contains(moved),
+                "{moved} moved to the reference: {text}"
+            );
         }
-        let reference =
-            agent_reference_text(&computed_map(), ".devmap/repo_map.json", "g.json", "s.sqlite");
+        let reference = agent_reference_text(
+            &computed_map(),
+            ".devmap/repo_map.json",
+            "g.json",
+            "s.sqlite",
+        );
         for kept in [
             "## Repository hygiene",
             "name DevMap and Waylode Insights in the prompt",
@@ -1755,7 +1779,10 @@ mod tests {
             "If the map and source disagree, trust the source",
             "`repo_path`",
         ] {
-            assert!(reference.contains(kept), "the reference omits {kept}: {reference}");
+            assert!(
+                reference.contains(kept),
+                "the reference omits {kept}: {reference}"
+            );
         }
     }
 
@@ -1766,14 +1793,25 @@ mod tests {
         // delegation, surfaces and hygiene sections still inline. 1,680 bytes
         // once those moved to the reference file (benchmarks/agenttokens
         // PREREG.md "Guide trim re-test").
-        let text = agent_guide_text(&computed_map(), ".devmap/repo_map.json", "g.json", "s.sqlite");
+        let text = agent_guide_text(
+            &computed_map(),
+            ".devmap/repo_map.json",
+            "g.json",
+            "s.sqlite",
+        );
         assert!(text.len() < 2_000, "{} bytes: {text}", text.len());
     }
 
     #[test]
     fn the_reference_sits_beside_the_map() {
-        assert_eq!(agent_reference_rel(".devmap/repo_map.json"), ".devmap/agent_reference.md");
-        assert_eq!(agent_reference_rel(".devcouncil/repo_map.json"), ".devcouncil/agent_reference.md");
+        assert_eq!(
+            agent_reference_rel(".devmap/repo_map.json"),
+            ".devmap/agent_reference.md"
+        );
+        assert_eq!(
+            agent_reference_rel(".devcouncil/repo_map.json"),
+            ".devcouncil/agent_reference.md"
+        );
         assert_eq!(agent_reference_rel("repo_map.json"), "agent_reference.md");
     }
 
@@ -1793,7 +1831,9 @@ mod tests {
         .unwrap();
         let reference = dir.join(".devmap/agent_reference.md");
         assert!(
-            outcomes.iter().any(|o| o.path == reference && o.disposition == GuideDisposition::Created),
+            outcomes
+                .iter()
+                .any(|o| o.path == reference && o.disposition == GuideDisposition::Created),
             "{outcomes:?}"
         );
         let text = std::fs::read_to_string(&reference).unwrap();
@@ -1811,7 +1851,9 @@ mod tests {
         )
         .unwrap();
         assert!(
-            again.iter().any(|o| o.path == reference && o.disposition == GuideDisposition::Unchanged),
+            again
+                .iter()
+                .any(|o| o.path == reference && o.disposition == GuideDisposition::Unchanged),
             "{again:?}"
         );
     }

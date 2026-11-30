@@ -79,7 +79,9 @@ fn drop_test_nodes(radius: &mut devmap_query::BlastRadius, test_symbols: &HashSe
     for layer in &mut radius.layers.items {
         let before = layer.nodes.len();
         layer.nodes.retain(|node| {
-            let file = node.split_once("::").map_or(node.as_str(), |(file, _)| file);
+            let file = node
+                .split_once("::")
+                .map_or(node.as_str(), |(file, _)| file);
             !is_test_caller(file, node, test_symbols)
         });
         let gone = u32::try_from(before - layer.nodes.len()).unwrap_or(u32::MAX);

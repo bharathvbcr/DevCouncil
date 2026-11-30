@@ -254,7 +254,7 @@ pub(crate) fn implementation_first(
     ordered: Vec<(usize, f32)>,
     test_symbols: &HashSet<String>,
 ) -> Vec<(usize, f32)> {
-    let (mut implementation, tests): (Vec<(usize, f32)>, Vec<(usize, f32)>) =
+    let (mut implementation, tests): (Vec<_>, Vec<_>) =
         ordered.into_iter().partition(|&(position, _)| {
             let symbol = &symbols[position];
             !(crate::engine::is_test_path(&symbol.path)

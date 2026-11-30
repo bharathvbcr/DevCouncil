@@ -330,7 +330,10 @@ fn the_core_tool_set_lists_and_answers_only_the_core_tools() {
         json!({"name": "devmap_status", "arguments": {}}),
         "tools/call devmap_status",
     );
-    assert!(reply.get("error").is_none(), "a core tool is served: {reply}");
+    assert!(
+        reply.get("error").is_none(),
+        "a core tool is served: {reply}"
+    );
 
     server.shutdown();
 }

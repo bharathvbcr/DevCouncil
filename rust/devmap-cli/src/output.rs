@@ -303,7 +303,9 @@ fn walk_incomplete_line(reason: &str, verbose: bool) -> String {
     // JSON keeps the full reason.
     if let Some(depth) = first.strip_prefix("the walk did not complete: stopped at depth ") {
         if depth.chars().all(|c| c.is_ascii_digit()) && !depth.is_empty() {
-            let rest = clauses.filter(|c| *c != "the result is a lower bound, not the full blast radius").count();
+            let rest = clauses
+                .filter(|c| *c != "the result is a lower bound, not the full blast radius")
+                .count();
             let more = if rest > 0 {
                 format!("; +{rest} more caveats (full detail: --verbose or --json)")
             } else {
@@ -548,17 +550,30 @@ mod tests {
         assert!(line.len() < reason.len(), "{line}");
         assert!(line.contains("+1 more caveats"), "{line}");
         // A stop that is not the caller's own depth keeps the warning form.
-        let capped = "the walk did not complete: stopped at 500 nodes; the result is a lower bound, \
+        let capped =
+            "the walk did not complete: stopped at 500 nodes; the result is a lower bound, \
                       not the full blast radius; the analysis is partial";
         let line = walk_incomplete_line(capped, false);
-        assert!(line.starts_with("warning: the walk did not complete"), "{line}");
+        assert!(
+            line.starts_with("warning: the walk did not complete"),
+            "{line}"
+        );
         assert!(line.contains("+2 more caveats"), "{line}");
         // A reason with a single clause drops nothing and claims nothing.
         let single = walk_incomplete_line("the walk did not complete: stopped at depth 3", false);
         assert!(!single.contains("more caveat"), "{single}");
-        assert!(single.starts_with("note: stopped at the requested depth 3"), "{single}");
-        let mixed = walk_incomplete_line("the walk did not complete: stopped at depth 3, stopped at 500 nodes", false);
-        assert!(mixed.starts_with("warning:"), "a node cap is not the caller's depth: {mixed}");
+        assert!(
+            single.starts_with("note: stopped at the requested depth 3"),
+            "{single}"
+        );
+        let mixed = walk_incomplete_line(
+            "the walk did not complete: stopped at depth 3, stopped at 500 nodes",
+            false,
+        );
+        assert!(
+            mixed.starts_with("warning:"),
+            "a node cap is not the caller's depth: {mixed}"
+        );
     }
 
     /// `--verbose` reaches the renderer as a parameter and keeps the whole

@@ -4254,30 +4254,41 @@ mod tests {
         assert_eq!(flagged, [None, None]);
     }
 
+    #[test]
+    fn the_plugin_server_serves_the_core_tool_set_and_keeps_args_an_owned_entry_has() {
+        // The bundle's own documents: `.mcp.json` and the Agent Plugins `mcp.json`.
+        let executable = absolute_fixture("/Users/x/.local/bin/devmap");
+        // Registered any other way, the server keeps every tool.
+        let plain = mcp_entry(&executable, None, None).unwrap();
+        assert!(plain.get("env").is_none(), "{plain}");
+        for document in [
+            plugin_mcp_config(&executable, Path::new("/unused")).unwrap(),
+            agent_plugin_mcp_config(&executable, Path::new("/unused")).unwrap(),
+        ] {
+            let entry = &document["mcpServers"][MCP_SERVER_NAME];
+            assert_eq!(
+                entry["env"],
+                json!({"DEVMAP_MCP_TOOLS": "core"}),
+                "{document}"
+            );
+            // Every owned-entry check reads `args` ending in `mcp`.
+            assert_eq!(entry["args"], json!(["mcp"]), "{document}");
+            // Apart from `env`, the plugin entry is the plain entry.
+            let mut without_env = entry.clone();
+            without_env
+                .as_object_mut()
+                .expect("an entry is an object")
+                .remove("env");
+            assert_eq!(without_env, plain, "{document}");
+        }
+    }
+
     /// The ENOENT from 2026-10-29 was this path: a hashed copy under
     /// `target/devcouncil-testbin` inside a worktree that was later deleted.
     /// Registering it is the failure. A checkout's own `target/debug` or
     /// `target/release` binary stays a valid absolute command, because
     /// `mcp --print-config` is specified to name the binary that ran.
     #[cfg(unix)]
-    #[test]
-    fn the_plugin_server_serves_the_core_tool_set_and_keeps_args_an_owned_entry_has() {
-        // The bundle's own documents: `.mcp.json` and the Agent Plugins `mcp.json`.
-        let executable = Path::new("/Users/x/.local/bin/devmap");
-        for document in [
-            plugin_mcp_config(executable, Path::new("/unused")).unwrap(),
-            agent_plugin_mcp_config(executable, Path::new("/unused")).unwrap(),
-        ] {
-            let entry = &document["mcpServers"][MCP_SERVER_NAME];
-            assert_eq!(entry["env"], json!({"DEVMAP_MCP_TOOLS": "core"}), "{document}");
-            // Every owned-entry check reads `args` ending in `mcp`.
-            assert_eq!(entry["args"], json!(["mcp"]), "{document}");
-            assert_eq!(entry["command"], "/Users/x/.local/bin/devmap", "{document}");
-        }
-        // Registered any other way, the server keeps every tool.
-        assert!(mcp_entry(executable, None, None).unwrap().get("env").is_none());
-    }
-
     #[test]
     fn a_hashed_test_binary_is_refused_as_an_mcp_command() {
         let stale = Path::new(
