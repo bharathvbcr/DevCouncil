@@ -3199,12 +3199,12 @@ fn the_ts_oracle_labels_name_the_fixture_build_and_score_it() {
     assert!(wrong.is_empty(), "{wrong:#?}");
     assert_eq!(precision["correct"], precision["total"], "{ts}");
     assert!(ts["recall"]["total"].as_u64().unwrap() > 90, "{ts}");
-    // DevMap misses five labelled sites, each a row the fixture states:
+    // DevMap misses six labelled sites, each a row the fixture states:
     // * `EffectUser` and `PaperList`: `const { reload } = usePapers('q')`.
     //   The checker types the destructured binding as the hook's returned
-    //   `reload` (`usePapers.reload`). DevMap binds `[reload]` in the effect's
-    //   dependency list but neither the call `reload()` in the effect nor
-    //   `onPress={reload}`.
+    //   `reload` (`usePapers.reload`). DevMap records no edge from either
+    //   caller to it: not the call `reload()` in the effect, not `[reload]` in
+    //   its dependency list, not `onPress={reload}`.
     // * `FlHolderB.go`: `engine;` has no annotation, and the checker types it
     //   from the constructor's `new FlOther()`. DevMap abstains (`ts.FL1.not`
     //   forbids the namesake `FlEngine.run`), so the true edge is missing.
@@ -3223,6 +3223,7 @@ fn the_ts_oracle_labels_name_the_fixture_build_and_score_it() {
             "typed_receiver apps/web/src/v/fieldleak.ts::FlHolderB.go -> apps/web/src/v/fieldleak.ts::FlOther.run".to_string(),
             "typed_receiver apps/web/src/v/spreaduser.ts::useUnknown -> apps/web/src/v/spreadcore.ts::spreadCore.info".to_string(),
             "value apps/web/src/components/PaperList.tsx::PaperList -> apps/web/src/hooks/usePapers.ts::usePapers.reload".to_string(),
+            "value apps/web/src/v/effects.tsx::EffectUser -> apps/web/src/hooks/usePapers.ts::usePapers.reload".to_string(),
             "value apps/web/src/v/spreadbuild.ts -> apps/web/src/v/spreadcore.ts::spreadClear".to_string(),
         ]),
         "{ts}"

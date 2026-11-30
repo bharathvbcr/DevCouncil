@@ -14,6 +14,11 @@ pub struct RecallLabel {
     pub caller: String,
     pub name: String,
     pub truth: String,
+    /// Where the site is written, `file:line:col` (1-based, the column in
+    /// bytes), when the labeller writes one row per site. Two calls of one
+    /// function from one caller are then two rows, as golabel writes them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
 }
 
 /// One `(caller, callee)` pair the oracle bound. `impls` lists the in-repo

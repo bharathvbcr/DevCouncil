@@ -5,721 +5,856 @@
       "construct": "jsx",
       "caller": "apps/web/src/App.tsx::App",
       "name": "PaperList",
-      "truth": "apps/web/src/components/PaperList.tsx::PaperList"
+      "truth": "apps/web/src/components/PaperList.tsx::PaperList",
+      "site": "apps/web/src/App.tsx:16:39"
     },
     {
       "language": "typescript",
       "construct": "jsx",
       "caller": "apps/web/src/App.tsx::App",
       "name": "AuthProvider",
-      "truth": "apps/web/src/ctx/AuthContext.tsx::AuthProvider"
+      "truth": "apps/web/src/ctx/AuthContext.tsx::AuthProvider",
+      "site": "apps/web/src/App.tsx:12:6"
     },
     {
       "language": "typescript",
       "construct": "typed_receiver",
       "caller": "apps/web/src/App.tsx::runHeavy",
       "name": "heavyCompute",
-      "truth": "apps/web/src/pages/heavy.ts::heavyCompute"
+      "truth": "apps/web/src/pages/heavy.ts::heavyCompute",
+      "site": "apps/web/src/App.tsx:8:12"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/components/Button.tsx::FancyInput",
       "name": "fancyValue",
-      "truth": "apps/web/src/components/Button.tsx::fancyValue"
+      "truth": "apps/web/src/components/Button.tsx::fancyValue",
+      "site": "apps/web/src/components/Button.tsx:8:34"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/components/Button.tsx::MemoBadge",
       "name": "badgeText",
-      "truth": "apps/web/src/components/Button.tsx::badgeText"
+      "truth": "apps/web/src/components/Button.tsx::badgeText",
+      "site": "apps/web/src/components/Button.tsx:5:88"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/components/Button.tsx::Parts.Header",
       "name": "headerText",
-      "truth": "apps/web/src/components/Button.tsx::headerText"
+      "truth": "apps/web/src/components/Button.tsx::headerText",
+      "site": "apps/web/src/components/Button.tsx:11:69"
     },
     {
       "language": "typescript",
       "construct": "jsx",
       "caller": "apps/web/src/components/PaperList.tsx::PaperList",
       "name": "Button",
-      "truth": "apps/web/src/components/Button.tsx::Button"
+      "truth": "apps/web/src/components/Button.tsx::Button",
+      "site": "apps/web/src/components/PaperList.tsx:21:8"
+    },
+    {
+      "language": "typescript",
+      "construct": "jsx",
+      "caller": "apps/web/src/components/PaperList.tsx::PaperList",
+      "name": "Button",
+      "truth": "apps/web/src/components/Button.tsx::Button",
+      "site": "apps/web/src/components/PaperList.tsx:22:8"
+    },
+    {
+      "language": "typescript",
+      "construct": "jsx",
+      "caller": "apps/web/src/components/PaperList.tsx::PaperList",
+      "name": "Button",
+      "truth": "apps/web/src/components/Button.tsx::Button",
+      "site": "apps/web/src/components/PaperList.tsx:23:8"
     },
     {
       "language": "typescript",
       "construct": "jsx",
       "caller": "apps/web/src/components/PaperList.tsx::PaperList",
       "name": "FancyInput",
-      "truth": "apps/web/src/components/Button.tsx::FancyInput"
+      "truth": "apps/web/src/components/Button.tsx::FancyInput",
+      "site": "apps/web/src/components/PaperList.tsx:25:8"
     },
     {
       "language": "typescript",
       "construct": "jsx",
       "caller": "apps/web/src/components/PaperList.tsx::PaperList",
       "name": "MemoBadge",
-      "truth": "apps/web/src/components/Button.tsx::MemoBadge"
+      "truth": "apps/web/src/components/Button.tsx::MemoBadge",
+      "site": "apps/web/src/components/PaperList.tsx:24:8"
     },
     {
       "language": "typescript",
       "construct": "jsx",
       "caller": "apps/web/src/components/PaperList.tsx::PaperList",
       "name": "Header",
-      "truth": "apps/web/src/components/Button.tsx::Parts.Header"
+      "truth": "apps/web/src/components/Button.tsx::Parts.Header",
+      "site": "apps/web/src/components/PaperList.tsx:26:14"
     },
     {
       "language": "typescript",
       "construct": "value",
       "caller": "apps/web/src/components/PaperList.tsx::PaperList",
       "name": "handleSave",
-      "truth": "apps/web/src/components/PaperList.tsx::PaperList.handleSave"
+      "truth": "apps/web/src/components/PaperList.tsx::PaperList.handleSave",
+      "site": "apps/web/src/components/PaperList.tsx:21:37"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/components/PaperList.tsx::PaperList",
       "name": "useAuth",
-      "truth": "apps/web/src/ctx/AuthContext.tsx::useAuth"
+      "truth": "apps/web/src/ctx/AuthContext.tsx::useAuth",
+      "site": "apps/web/src/components/PaperList.tsx:15:16"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/components/PaperList.tsx::PaperList",
       "name": "usePapers",
-      "truth": "apps/web/src/hooks/usePapers.ts::usePapers"
+      "truth": "apps/web/src/hooks/usePapers.ts::usePapers",
+      "site": "apps/web/src/components/PaperList.tsx:14:29"
     },
     {
       "language": "typescript",
       "construct": "value",
       "caller": "apps/web/src/components/PaperList.tsx::PaperList",
       "name": "reload",
-      "truth": "apps/web/src/hooks/usePapers.ts::usePapers.reload"
+      "truth": "apps/web/src/hooks/usePapers.ts::usePapers.reload",
+      "site": "apps/web/src/components/PaperList.tsx:22:39"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/components/PaperList.tsx::PaperList",
       "name": "jsDouble",
-      "truth": "apps/web/src/legacy/jsutil.js::jsDouble"
+      "truth": "apps/web/src/legacy/jsutil.js::jsDouble",
+      "site": "apps/web/src/components/PaperList.tsx:17:69"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/components/PaperList.tsx::PaperList",
       "name": "aliasDefaultA",
-      "truth": "apps/web/src/lib/a.ts::defaultA"
+      "truth": "apps/web/src/lib/a.ts::defaultA",
+      "site": "apps/web/src/components/PaperList.tsx:17:28"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/components/PaperList.tsx::PaperList",
       "name": "defaultA",
-      "truth": "apps/web/src/lib/a.ts::defaultA"
+      "truth": "apps/web/src/lib/a.ts::defaultA",
+      "site": "apps/web/src/components/PaperList.tsx:17:56"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/components/PaperList.tsx::PaperList",
       "name": "namedA",
-      "truth": "apps/web/src/lib/a.ts::namedA"
+      "truth": "apps/web/src/lib/a.ts::namedA",
+      "site": "apps/web/src/components/PaperList.tsx:17:17"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/components/PaperList.tsx::PaperList",
       "name": "starB",
-      "truth": "apps/web/src/lib/b.ts::starB"
+      "truth": "apps/web/src/lib/b.ts::starB",
+      "site": "apps/web/src/components/PaperList.tsx:17:46"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/components/PaperList.tsx::PaperList",
       "name": "fmt",
-      "truth": "apps/web/src/lib/format.ts::formatTitle"
+      "truth": "apps/web/src/lib/format.ts::formatTitle",
+      "site": "apps/web/src/components/PaperList.tsx:20:12"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/components/PaperList.tsx::PaperList",
       "name": "ft",
-      "truth": "apps/web/src/lib/format.ts::formatTitle"
+      "truth": "apps/web/src/lib/format.ts::formatTitle",
+      "site": "apps/web/src/components/PaperList.tsx:20:22"
     },
     {
       "language": "typescript",
       "construct": "module_qualified",
       "caller": "apps/web/src/components/PaperList.tsx::PaperList",
       "name": "loadAll",
-      "truth": "apps/web/src/services/api.ts::loadAll"
+      "truth": "apps/web/src/services/api.ts::loadAll",
+      "site": "apps/web/src/components/PaperList.tsx:27:34"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/components/PaperList.tsx::PaperList",
       "name": "sharedFormat",
-      "truth": "packages/shared/src/index.ts::sharedFormat"
+      "truth": "packages/shared/src/index.ts::sharedFormat",
+      "site": "apps/web/src/components/PaperList.tsx:20:31"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/components/PaperList.tsx::PaperList.handleSave",
       "name": "savePaper",
-      "truth": "apps/web/src/components/PaperList.tsx::savePaper"
+      "truth": "apps/web/src/components/PaperList.tsx::savePaper",
+      "site": "apps/web/src/components/PaperList.tsx:16:28"
     },
     {
       "language": "typescript",
       "construct": "module_qualified",
       "caller": "apps/web/src/components/PaperList.tsx::savePaper",
       "name": "postNote",
-      "truth": "apps/web/src/services/api.ts::postNote"
+      "truth": "apps/web/src/services/api.ts::postNote",
+      "site": "apps/web/src/components/PaperList.tsx:12:41"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/ctx/AuthContext.tsx::AuthProvider",
       "name": "makeAuth",
-      "truth": "apps/web/src/ctx/AuthContext.tsx::makeAuth"
+      "truth": "apps/web/src/ctx/AuthContext.tsx::makeAuth",
+      "site": "apps/web/src/ctx/AuthContext.tsx:7:39"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/ctx/AuthContext.tsx::makeAuth.signOut",
       "name": "doSignOut",
-      "truth": "apps/web/src/ctx/AuthContext.tsx::doSignOut"
+      "truth": "apps/web/src/ctx/AuthContext.tsx::doSignOut",
+      "site": "apps/web/src/ctx/AuthContext.tsx:4:64"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/hooks/usePapers.ts::usePapers",
       "name": "computeRank",
-      "truth": "apps/web/src/hooks/usePapers.ts::computeRank"
+      "truth": "apps/web/src/hooks/usePapers.ts::computeRank",
+      "site": "apps/web/src/hooks/usePapers.ts:8:30"
     },
     {
       "language": "typescript",
       "construct": "value",
       "caller": "apps/web/src/hooks/usePapers.ts::usePapers",
       "name": "reload",
-      "truth": "apps/web/src/hooks/usePapers.ts::usePapers.reload"
+      "truth": "apps/web/src/hooks/usePapers.ts::usePapers.reload",
+      "site": "apps/web/src/hooks/usePapers.ts:9:19"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/hooks/usePapers.ts::usePapers",
       "name": "identity",
-      "truth": "apps/web/src/lib/format.ts::identity"
+      "truth": "apps/web/src/lib/format.ts::identity",
+      "site": "apps/web/src/hooks/usePapers.ts:9:33"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/hooks/usePapers.ts::usePapers.reload",
       "name": "getPapers",
-      "truth": "apps/web/src/services/api.ts::getPapers"
+      "truth": "apps/web/src/services/api.ts::getPapers",
+      "site": "apps/web/src/hooks/usePapers.ts:7:60"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/lib/format.test.ts",
       "name": "formatTitle",
-      "truth": "apps/web/src/lib/format.ts::formatTitle"
+      "truth": "apps/web/src/lib/format.ts::formatTitle",
+      "site": "apps/web/src/lib/format.test.ts:4:35"
     },
     {
       "language": "typescript",
       "construct": "jsx",
       "caller": "apps/web/src/main.tsx",
       "name": "App",
-      "truth": "apps/web/src/App.tsx::App"
+      "truth": "apps/web/src/App.tsx::App",
+      "site": "apps/web/src/main.tsx:3:54"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/pages/AboutPage.tsx::AboutPage",
       "name": "aboutText",
-      "truth": "apps/web/src/pages/AboutPage.tsx::aboutText"
+      "truth": "apps/web/src/pages/AboutPage.tsx::aboutText",
+      "site": "apps/web/src/pages/AboutPage.tsx:1:50"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/services/api.ts::loadAll",
       "name": "getPapers",
-      "truth": "apps/web/src/services/api.ts::getPapers"
+      "truth": "apps/web/src/services/api.ts::getPapers",
+      "site": "apps/web/src/services/api.ts:10:10"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/services/api.ts::loadAll",
       "name": "logIt",
-      "truth": "apps/web/src/services/api.ts::logIt"
+      "truth": "apps/web/src/services/api.ts::logIt",
+      "site": "apps/web/src/services/api.ts:10:53"
     },
     {
       "language": "typescript",
       "construct": "value",
       "caller": "apps/web/src/services/api.ts::loadAll",
       "name": "parseBody",
-      "truth": "apps/web/src/services/api.ts::parseBody"
+      "truth": "apps/web/src/services/api.ts::parseBody",
+      "site": "apps/web/src/services/api.ts:10:30"
     },
     {
       "language": "typescript",
       "construct": "constructor",
       "caller": "apps/web/src/services/store.ts::MemClient.create",
       "name": "MemClient",
-      "truth": "apps/web/src/services/store.ts::MemClient"
+      "truth": "apps/web/src/services/store.ts::MemClient",
+      "site": "apps/web/src/services/store.ts:6:43"
     },
     {
       "language": "typescript",
       "construct": "self_method",
       "caller": "apps/web/src/services/store.ts::MemClient.get",
       "name": "norm",
-      "truth": "apps/web/src/services/store.ts::MemClient.norm"
+      "truth": "apps/web/src/services/store.ts::MemClient.norm",
+      "site": "apps/web/src/services/store.ts:3:40"
     },
     {
       "language": "typescript",
       "construct": "self_method",
       "caller": "apps/web/src/services/store.ts::MemClient.handle",
       "name": "get",
-      "truth": "apps/web/src/services/store.ts::MemClient.get"
+      "truth": "apps/web/src/services/store.ts::MemClient.get",
+      "site": "apps/web/src/services/store.ts:5:40"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/services/store.ts::paperService.fetchOne",
       "name": "svcHelper",
-      "truth": "apps/web/src/services/store.ts::svcHelper"
+      "truth": "apps/web/src/services/store.ts::svcHelper",
+      "site": "apps/web/src/services/store.ts:12:41"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/services/store.ts::paperService.remove",
       "name": "svcHelper",
-      "truth": "apps/web/src/services/store.ts::svcHelper"
+      "truth": "apps/web/src/services/store.ts::svcHelper",
+      "site": "apps/web/src/services/store.ts:13:35"
     },
     {
       "language": "typescript",
       "construct": "typed_receiver",
       "caller": "apps/web/src/services/store.ts::useClient",
       "name": "get",
-      "truth": "apps/web/src/services/store.ts::Client.get|apps/web/src/services/store.ts::MemClient.get"
+      "truth": "apps/web/src/services/store.ts::Client.get|apps/web/src/services/store.ts::MemClient.get",
+      "site": "apps/web/src/services/store.ts:8:57"
     },
     {
       "language": "typescript",
       "construct": "typed_receiver",
       "caller": "apps/web/src/services/store.ts::useService",
       "name": "fetchOne",
-      "truth": "apps/web/src/services/store.ts::paperService.fetchOne"
+      "truth": "apps/web/src/services/store.ts::paperService.fetchOne",
+      "site": "apps/web/src/services/store.ts:16:60"
     },
     {
       "language": "typescript",
       "construct": "typed_receiver",
       "caller": "apps/web/src/services/store.ts::useService",
       "name": "remove",
-      "truth": "apps/web/src/services/store.ts::paperService.remove"
+      "truth": "apps/web/src/services/store.ts::paperService.remove",
+      "site": "apps/web/src/services/store.ts:16:89"
     },
     {
       "language": "typescript",
       "construct": "constructor",
       "caller": "apps/web/src/services/store.ts::viaConcrete",
       "name": "MemClient",
-      "truth": "apps/web/src/services/store.ts::MemClient"
+      "truth": "apps/web/src/services/store.ts::MemClient",
+      "site": "apps/web/src/services/store.ts:9:55"
     },
     {
       "language": "typescript",
       "construct": "typed_receiver",
       "caller": "apps/web/src/services/store.ts::viaConcrete",
       "name": "get",
-      "truth": "apps/web/src/services/store.ts::MemClient.get"
+      "truth": "apps/web/src/services/store.ts::MemClient.get",
+      "site": "apps/web/src/services/store.ts:9:77"
     },
     {
       "language": "typescript",
       "construct": "static",
       "caller": "apps/web/src/services/store.ts::viaStatic",
       "name": "create",
-      "truth": "apps/web/src/services/store.ts::MemClient.create"
+      "truth": "apps/web/src/services/store.ts::MemClient.create",
+      "site": "apps/web/src/services/store.ts:10:56"
     },
     {
       "language": "typescript",
       "construct": "typed_receiver",
       "caller": "apps/web/src/services/store.ts::viaStatic",
       "name": "handle",
-      "truth": "apps/web/src/services/store.ts::MemClient.handle"
+      "truth": "apps/web/src/services/store.ts::MemClient.handle",
+      "site": "apps/web/src/services/store.ts:10:65"
     },
     {
       "language": "typescript",
       "construct": "self_method",
       "caller": "apps/web/src/v/ClassComp.tsx::Legacy.componentDidMount",
       "name": "load",
-      "truth": "apps/web/src/v/ClassComp.tsx::Legacy.load"
+      "truth": "apps/web/src/v/ClassComp.tsx::Legacy.load",
+      "site": "apps/web/src/v/ClassComp.tsx:3:36"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/ClassComp.tsx::Legacy.load",
       "name": "legacyHelper",
-      "truth": "apps/web/src/v/ClassComp.tsx::legacyHelper"
+      "truth": "apps/web/src/v/ClassComp.tsx::legacyHelper",
+      "site": "apps/web/src/v/ClassComp.tsx:4:18"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/api.test.ts",
       "name": "loadAll",
-      "truth": "apps/web/src/services/api.ts::loadAll"
+      "truth": "apps/web/src/services/api.ts::loadAll",
+      "site": "apps/web/src/v/api.test.ts:4:67"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/arrowuser.ts::useArrow",
       "name": "heavyCompute",
-      "truth": "apps/web/src/pages/heavy.ts::heavyCompute"
+      "truth": "apps/web/src/pages/heavy.ts::heavyCompute",
+      "site": "apps/web/src/v/arrowuser.ts:3:77"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/arrowuser.ts::useArrow",
       "name": "exportedArrow",
-      "truth": "apps/web/src/v/arrows.ts::exportedArrow"
+      "truth": "apps/web/src/v/arrows.ts::exportedArrow",
+      "site": "apps/web/src/v/arrowuser.ts:3:59"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/arrowuser.ts::useArrow",
       "name": "modeName",
-      "truth": "apps/web/src/v/arrows.ts::modeName"
+      "truth": "apps/web/src/v/arrows.ts::modeName",
+      "site": "apps/web/src/v/arrowuser.ts:3:100"
     },
     {
       "language": "typescript",
       "construct": "value",
       "caller": "apps/web/src/v/defaults.ts::withDeps",
       "name": "defaultSleep",
-      "truth": "apps/web/src/v/defaults.ts::defaultSleep"
+      "truth": "apps/web/src/v/defaults.ts::defaultSleep",
+      "site": "apps/web/src/v/defaults.ts:4:42"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/defaults.ts::withDeps",
       "name": "repoRoot",
-      "truth": "apps/web/src/v/defaults.ts::repoRoot"
+      "truth": "apps/web/src/v/defaults.ts::repoRoot",
+      "site": "apps/web/src/v/defaults.ts:4:62"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/defaults.ts::withPlain",
       "name": "plainDefault",
-      "truth": "apps/web/src/v/defaults.ts::plainDefault"
+      "truth": "apps/web/src/v/defaults.ts::plainDefault",
+      "site": "apps/web/src/v/defaults.ts:8:39"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/effects.tsx::EffectUser",
       "name": "usePapers",
-      "truth": "apps/web/src/hooks/usePapers.ts::usePapers"
+      "truth": "apps/web/src/hooks/usePapers.ts::usePapers",
+      "site": "apps/web/src/v/effects.tsx:6:22"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/effects.tsx::EffectUser",
       "name": "reload",
-      "truth": "apps/web/src/hooks/usePapers.ts::usePapers.reload"
+      "truth": "apps/web/src/hooks/usePapers.ts::usePapers.reload",
+      "site": "apps/web/src/v/effects.tsx:7:35"
+    },
+    {
+      "language": "typescript",
+      "construct": "value",
+      "caller": "apps/web/src/v/effects.tsx::EffectUser",
+      "name": "reload",
+      "truth": "apps/web/src/hooks/usePapers.ts::usePapers.reload",
+      "site": "apps/web/src/v/effects.tsx:7:49"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/effects.tsx::EffectUser",
       "name": "effectLoad",
-      "truth": "apps/web/src/v/effects.tsx::effectLoad"
+      "truth": "apps/web/src/v/effects.tsx::effectLoad",
+      "site": "apps/web/src/v/effects.tsx:7:21"
     },
     {
       "language": "typescript",
       "construct": "constructor",
       "caller": "apps/web/src/v/external.ts::makeEditor",
       "name": "GhostWidget",
-      "truth": "apps/web/src/v/external.ts::GhostWidget"
+      "truth": "apps/web/src/v/external.ts::GhostWidget",
+      "site": "apps/web/src/v/external.ts:17:15"
     },
     {
       "language": "typescript",
       "construct": "constructor",
       "caller": "apps/web/src/v/fieldleak.ts",
       "name": "FlEngine",
-      "truth": "apps/web/src/v/fieldleak.ts::FlEngine"
+      "truth": "apps/web/src/v/fieldleak.ts::FlEngine",
+      "site": "apps/web/src/v/fieldleak.ts:14:26"
     },
     {
       "language": "typescript",
       "construct": "typed_receiver",
       "caller": "apps/web/src/v/fieldleak.ts::FlHolderA.go",
       "name": "run",
-      "truth": "apps/web/src/v/fieldleak.ts::FlEngine.run"
+      "truth": "apps/web/src/v/fieldleak.ts::FlEngine.run",
+      "site": "apps/web/src/v/fieldleak.ts:17:24"
     },
     {
       "language": "typescript",
       "construct": "constructor",
       "caller": "apps/web/src/v/fieldleak.ts::FlHolderB.constructor",
       "name": "FlOther",
-      "truth": "apps/web/src/v/fieldleak.ts::FlOther"
+      "truth": "apps/web/src/v/fieldleak.ts::FlOther",
+      "site": "apps/web/src/v/fieldleak.ts:25:23"
     },
     {
       "language": "typescript",
       "construct": "typed_receiver",
       "caller": "apps/web/src/v/fieldleak.ts::FlHolderB.go",
       "name": "run",
-      "truth": "apps/web/src/v/fieldleak.ts::FlOther.run"
+      "truth": "apps/web/src/v/fieldleak.ts::FlOther.run",
+      "site": "apps/web/src/v/fieldleak.ts:29:24"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/grammar.ts::afterAbstract",
       "name": "afterHelper",
-      "truth": "apps/web/src/v/grammar.ts::afterHelper"
+      "truth": "apps/web/src/v/grammar.ts::afterHelper",
+      "site": "apps/web/src/v/grammar.ts:7:75"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/grammar.ts::afterAbstract",
       "name": "beforeHelper",
-      "truth": "apps/web/src/v/grammar.ts::beforeHelper"
+      "truth": "apps/web/src/v/grammar.ts::beforeHelper",
+      "site": "apps/web/src/v/grammar.ts:7:58"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/grammar2.test.ts::callsHelper",
       "name": "testHelperAfterTypeofImport",
-      "truth": "apps/web/src/v/grammar2.test.ts::testHelperAfterTypeofImport"
+      "truth": "apps/web/src/v/grammar2.test.ts::testHelperAfterTypeofImport",
+      "site": "apps/web/src/v/grammar2.test.ts:7:48"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/importtype.tsx::ImportTypeProvider",
       "name": "importTypeHelper",
-      "truth": "apps/web/src/v/importtype.tsx::importTypeHelper"
+      "truth": "apps/web/src/v/importtype.tsx::importTypeHelper",
+      "site": "apps/web/src/v/importtype.tsx:3:67"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/importtype.tsx::useImportType",
       "name": "importTypeHelper",
-      "truth": "apps/web/src/v/importtype.tsx::importTypeHelper"
+      "truth": "apps/web/src/v/importtype.tsx::importTypeHelper",
+      "site": "apps/web/src/v/importtype.tsx:4:50"
     },
     {
       "language": "typescript",
       "construct": "jsx",
       "caller": "apps/web/src/v/importtypeuser.tsx::ImportTypeUser",
       "name": "ImportTypeProvider",
-      "truth": "apps/web/src/v/importtype.tsx::ImportTypeProvider"
+      "truth": "apps/web/src/v/importtype.tsx::ImportTypeProvider",
+      "site": "apps/web/src/v/importtypeuser.tsx:2:71"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/importtypeuser.tsx::ImportTypeUser",
       "name": "useImportType",
-      "truth": "apps/web/src/v/importtype.tsx::useImportType"
+      "truth": "apps/web/src/v/importtype.tsx::useImportType",
+      "site": "apps/web/src/v/importtypeuser.tsx:2:46"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/lazyroute.tsx::Component",
       "name": "lazyText",
-      "truth": "apps/web/src/v/lazyroute.tsx::lazyText"
+      "truth": "apps/web/src/v/lazyroute.tsx::lazyText",
+      "site": "apps/web/src/v/lazyroute.tsx:1:42"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/lexicalthis.ts::Gateway.open",
       "name": "connect",
-      "truth": "apps/web/src/v/lexicalthis.ts::Gateway.open.connect"
+      "truth": "apps/web/src/v/lexicalthis.ts::Gateway.open.connect",
+      "site": "apps/web/src/v/lexicalthis.ts:5:10"
     },
     {
       "language": "typescript",
       "construct": "self_method",
       "caller": "apps/web/src/v/lexicalthis.ts::Gateway.open.connect",
       "name": "buildUrl",
-      "truth": "apps/web/src/v/lexicalthis.ts::Gateway.buildUrl"
+      "truth": "apps/web/src/v/lexicalthis.ts::Gateway.buildUrl",
+      "site": "apps/web/src/v/lexicalthis.ts:4:49"
     },
     {
       "language": "typescript",
       "construct": "value",
       "caller": "apps/web/src/v/logger.ts",
       "name": "getLogs",
-      "truth": "apps/web/src/v/logger.ts::getLogs"
+      "truth": "apps/web/src/v/logger.ts::getLogs",
+      "site": "apps/web/src/v/logger.ts:3:34"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/logger.ts::logger.clear",
       "name": "clearLogs",
-      "truth": "apps/web/src/v/logger.ts::clearLogs"
+      "truth": "apps/web/src/v/logger.ts::clearLogs",
+      "site": "apps/web/src/v/logger.ts:3:56"
     },
     {
       "language": "typescript",
       "construct": "typed_receiver",
       "caller": "apps/web/src/v/loggeruser.ts::useLogger",
       "name": "log",
-      "truth": "apps/web/src/v/logger.ts::core.log"
+      "truth": "apps/web/src/v/logger.ts::core.log",
+      "site": "apps/web/src/v/loggeruser.ts:2:62"
     },
     {
       "language": "typescript",
       "construct": "typed_receiver",
       "caller": "apps/web/src/v/loggeruser.ts::useLogger",
       "name": "getLogs",
-      "truth": "apps/web/src/v/logger.ts::getLogs"
+      "truth": "apps/web/src/v/logger.ts::getLogs",
+      "site": "apps/web/src/v/loggeruser.ts:2:86"
     },
     {
       "language": "typescript",
       "construct": "typed_receiver",
       "caller": "apps/web/src/v/loggeruser.ts::useLogger",
       "name": "clear",
-      "truth": "apps/web/src/v/logger.ts::logger.clear"
+      "truth": "apps/web/src/v/logger.ts::logger.clear",
+      "site": "apps/web/src/v/loggeruser.ts:2:46"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/onlyfmt.ts::useFmtOnly",
       "name": "fmt",
-      "truth": "apps/web/src/lib/format.ts::formatTitle"
+      "truth": "apps/web/src/lib/format.ts::formatTitle",
+      "site": "apps/web/src/v/onlyfmt.ts:2:47"
     },
     {
       "language": "typescript",
       "construct": "jsx",
       "caller": "apps/web/src/v/router.tsx",
       "name": "RoutedPage",
-      "truth": "apps/web/src/v/router.tsx::RoutedPage"
+      "truth": "apps/web/src/v/router.tsx::RoutedPage",
+      "site": "apps/web/src/v/router.tsx:4:68"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/router.tsx::RoutedPage",
       "name": "routedText",
-      "truth": "apps/web/src/v/router.tsx::routedText"
+      "truth": "apps/web/src/v/router.tsx::routedText",
+      "site": "apps/web/src/v/router.tsx:2:36"
     },
     {
       "language": "typescript",
       "construct": "value",
       "caller": "apps/web/src/v/spreadbuild.ts",
       "name": "spreadClear",
-      "truth": "apps/web/src/v/spreadcore.ts::spreadClear"
+      "truth": "apps/web/src/v/spreadcore.ts::spreadClear",
+      "site": "apps/web/src/v/spreadbuild.ts:8:34"
+    },
+    {
+      "language": "typescript",
+      "construct": "value",
+      "caller": "apps/web/src/v/spreadbuild.ts",
+      "name": "spreadClear",
+      "truth": "apps/web/src/v/spreadcore.ts::spreadClear",
+      "site": "apps/web/src/v/spreadbuild.ts:9:29"
     },
     {
       "language": "typescript",
       "construct": "typed_receiver",
       "caller": "apps/web/src/v/spreaduser.ts::useAlias",
       "name": "info",
-      "truth": "apps/web/src/v/spreadcore.ts::spreadCore.info"
+      "truth": "apps/web/src/v/spreadcore.ts::spreadCore.info",
+      "site": "apps/web/src/v/spreaduser.ts:15:45"
     },
     {
       "language": "typescript",
       "construct": "typed_receiver",
       "caller": "apps/web/src/v/spreaduser.ts::useAssign",
       "name": "info",
-      "truth": "apps/web/src/v/spreadcore.ts::spreadCore.info"
+      "truth": "apps/web/src/v/spreadcore.ts::spreadCore.info",
+      "site": "apps/web/src/v/spreaduser.ts:14:47"
     },
     {
       "language": "typescript",
       "construct": "typed_receiver",
       "caller": "apps/web/src/v/spreaduser.ts::useForward",
       "name": "clear",
-      "truth": "apps/web/src/v/spreadcore.ts::spreadClear"
+      "truth": "apps/web/src/v/spreadcore.ts::spreadClear",
+      "site": "apps/web/src/v/spreaduser.ts:16:47"
     },
     {
       "language": "typescript",
       "construct": "typed_receiver",
       "caller": "apps/web/src/v/spreaduser.ts::useLayered",
       "name": "info",
-      "truth": "apps/web/src/v/spreadcore.ts::spreadLater.info"
+      "truth": "apps/web/src/v/spreadcore.ts::spreadLater.info",
+      "site": "apps/web/src/v/spreaduser.ts:18:47"
     },
     {
       "language": "typescript",
       "construct": "typed_receiver",
       "caller": "apps/web/src/v/spreaduser.ts::useOverridden",
       "name": "info",
-      "truth": "apps/web/src/v/spreadbuild.ts::overriddenW.info"
+      "truth": "apps/web/src/v/spreadbuild.ts::overriddenW.info",
+      "site": "apps/web/src/v/spreaduser.ts:19:53"
     },
     {
       "language": "typescript",
       "construct": "typed_receiver",
       "caller": "apps/web/src/v/spreaduser.ts::useShorthand",
       "name": "spreadClear",
-      "truth": "apps/web/src/v/spreadcore.ts::spreadClear"
+      "truth": "apps/web/src/v/spreadcore.ts::spreadClear",
+      "site": "apps/web/src/v/spreaduser.ts:17:51"
     },
     {
       "language": "typescript",
       "construct": "typed_receiver",
       "caller": "apps/web/src/v/spreaduser.ts::useSpread",
       "name": "info",
-      "truth": "apps/web/src/v/spreadcore.ts::spreadCore.info"
+      "truth": "apps/web/src/v/spreadcore.ts::spreadCore.info",
+      "site": "apps/web/src/v/spreaduser.ts:13:45"
     },
     {
       "language": "typescript",
       "construct": "typed_receiver",
       "caller": "apps/web/src/v/spreaduser.ts::useUnknown",
       "name": "info",
-      "truth": "apps/web/src/v/spreadcore.ts::spreadCore.info"
+      "truth": "apps/web/src/v/spreadcore.ts::spreadCore.info",
+      "site": "apps/web/src/v/spreaduser.ts:20:47"
     },
     {
       "language": "typescript",
       "construct": "typed_receiver",
       "caller": "apps/web/src/v/typedparam.ts::viaArrowParam",
       "name": "get",
-      "truth": "apps/web/src/services/store.ts::MemClient.get"
+      "truth": "apps/web/src/services/store.ts::MemClient.get",
+      "site": "apps/web/src/v/typedparam.ts:4:58"
     },
     {
       "language": "typescript",
       "construct": "typed_receiver",
       "caller": "apps/web/src/v/typedparam.ts::viaIface",
       "name": "get",
-      "truth": "apps/web/src/services/store.ts::Client.get|apps/web/src/services/store.ts::MemClient.get"
+      "truth": "apps/web/src/services/store.ts::Client.get|apps/web/src/services/store.ts::MemClient.get",
+      "site": "apps/web/src/v/typedparam.ts:3:56"
     },
     {
       "language": "typescript",
       "construct": "typed_receiver",
       "caller": "apps/web/src/v/typedparam.ts::viaParam",
       "name": "get",
-      "truth": "apps/web/src/services/store.ts::MemClient.get"
+      "truth": "apps/web/src/services/store.ts::MemClient.get",
+      "site": "apps/web/src/v/typedparam.ts:2:59"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/typeofimport.tsx::TypeofProvider",
       "name": "innerHelper",
-      "truth": "apps/web/src/v/typeofimport.tsx::innerHelper"
+      "truth": "apps/web/src/v/typeofimport.tsx::innerHelper",
+      "site": "apps/web/src/v/typeofimport.tsx:3:63"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/typeofimport.tsx::useTypeof",
       "name": "innerHelper",
-      "truth": "apps/web/src/v/typeofimport.tsx::innerHelper"
+      "truth": "apps/web/src/v/typeofimport.tsx::innerHelper",
+      "site": "apps/web/src/v/typeofimport.tsx:4:46"
     },
     {
       "language": "typescript",
       "construct": "jsx",
       "caller": "apps/web/src/v/typeofuser.tsx::TypeofUser",
       "name": "TypeofProvider",
-      "truth": "apps/web/src/v/typeofimport.tsx::TypeofProvider"
+      "truth": "apps/web/src/v/typeofimport.tsx::TypeofProvider",
+      "site": "apps/web/src/v/typeofuser.tsx:2:63"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/typeofuser.tsx::TypeofUser",
       "name": "useTypeof",
-      "truth": "apps/web/src/v/typeofimport.tsx::useTypeof"
+      "truth": "apps/web/src/v/typeofimport.tsx::useTypeof",
+      "site": "apps/web/src/v/typeofuser.tsx:2:42"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/view2user.ts::consumeWorkspace",
       "name": "useWorkspace",
-      "truth": "apps/web/src/v/store2.ts::useWorkspace"
+      "truth": "apps/web/src/v/store2.ts::useWorkspace",
+      "site": "apps/web/src/v/view2user.ts:2:53"
     },
     {
       "language": "typescript",
       "construct": "value",
       "caller": "apps/web/src/v/widgets/Card.tsx",
       "name": "Card",
-      "truth": "apps/web/src/v/widgets/Card.tsx::Card"
+      "truth": "apps/web/src/v/widgets/Card.tsx::Card",
+      "site": "apps/web/src/v/widgets/Card.tsx:4:21"
     },
     {
       "language": "typescript",
       "construct": "bare",
       "caller": "apps/web/src/v/widgets/Card.tsx::Card",
       "name": "cardText",
-      "truth": "apps/web/src/v/widgets/Card.tsx::cardText"
+      "truth": "apps/web/src/v/widgets/Card.tsx::cardText",
+      "site": "apps/web/src/v/widgets/Card.tsx:2:52"
     }
   ],
   "oracle": [

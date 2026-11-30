@@ -596,10 +596,12 @@ What a label is worth:
 * Symbol ids are DevMap's own (the extractor's qualified names), so a naming
   defect in the extractor is on both sides of a label and is not caught by it;
   a binding defect is.
-* **Recall rows are one per (caller, name, truth).** Two calls of one function
-  from one caller are found or missed together anyway, because the scorer
-  matches the (caller, callee) pair, and `labelmerge` refuses a site repeated
-  within one file. The report counts the collapsed repeats.
+* **Recall rows are one per site**, as golabel writes them: two calls of one
+  function from one caller are two rows, each with `site` (`file:line:col`,
+  1-based, the column in bytes), so TypeScript recall is weighted per site
+  like Go's. Only one site bound twice is one row; the report counts those.
+  The scorer ignores `site`. `labelmerge` keys a file's recall rows on
+  (caller, name, truth) and refuses the repeats until it also keys on `site`.
 * **No dead rows.** Whether a TypeScript symbol is dead is a judgement the
   checker cannot make soundly (framework entry points, dynamic `import()`,
   exports consumed outside the checkout), so `-dead` merges hand-labelled rows

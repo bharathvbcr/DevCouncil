@@ -578,6 +578,7 @@ impl Run<'_> {
             caller: caller.to_string(),
             name: site.name.clone(),
             truth: truth.join("|"),
+            site: None,
         });
         for bound in &functions {
             self.uses.insert(

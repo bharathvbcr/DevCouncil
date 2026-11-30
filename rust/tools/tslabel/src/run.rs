@@ -153,11 +153,11 @@ pub struct Report {
     /// Implementations the checker found that DevMap has no callable for. They
     /// cannot be the target of a DevMap edge, so they are left out of `truth`.
     pub impls_unnamed: usize,
-    /// Recall rows written, one per (caller, name, truth).
+    /// Recall rows written, one per site (`site` is `file:line:col`): two
+    /// calls of one function from one caller are two rows, as golabel writes
+    /// them, so recall is weighted per site.
     pub recall_rows: usize,
-    /// Sites that repeat a (caller, name, truth) already written: two calls of
-    /// one function from one caller are one row, because the scorer matches
-    /// the (caller, callee) pair and `labelmerge` refuses a repeated site.
+    /// Rows dropped because they repeat a (caller, name, truth) at one site.
     pub recall_rows_collapsed: usize,
     pub covered_callers: usize,
     pub uncovered_callers: usize,
@@ -365,12 +365,21 @@ impl Run<'_> {
     }
 
     fn line_of(&self, file: &str, byte: usize) -> usize {
-        self.sources.get(file).map_or(0, |s| {
-            s.as_bytes()[..byte.min(s.len())]
-                .iter()
-                .filter(|b| **b == b'\n')
-                .count()
-                + 1
+        self.position_of(file, byte).0
+    }
+
+    /// The 1-based line and byte column of `byte` in `file`.
+    fn position_of(&self, file: &str, byte: usize) -> (usize, usize) {
+        self.sources.get(file).map_or((0, 0), |s| {
+            let before = &s.as_bytes()[..byte.min(s.len())];
+            let line = before.iter().filter(|b| **b == b'\n').count() + 1;
+            let col = before.len()
+                - before
+                    .iter()
+                    .rposition(|b| *b == b'\n')
+                    .map_or(0, |i| i + 1)
+                + 1;
+            (line, col)
         })
     }
 
@@ -453,12 +462,14 @@ impl Run<'_> {
                         self.report.labelled += 1;
                         self.note(file, site, &format!("label {}", truth.join("|")));
                         self.add_use(&caller, &truth);
+                        let (line, col) = self.position_of(file, site.at);
                         self.recall.push(RecallLabel {
                             language: LANGUAGE.to_string(),
                             construct: site.construct.clone(),
                             caller: caller.clone(),
                             name: site.name.clone(),
                             truth: truth.join("|"),
+                            site: Some(format!("{file}:{line}:{col}")),
                         });
                     }
                     None => {
@@ -566,16 +577,20 @@ impl Run<'_> {
         self.report.uncovered_callers = callers.len() - covered.len();
 
         self.recall.sort_by(|a, b| {
-            (&a.caller, &a.truth, &a.name, &a.construct).cmp(&(
+            (&a.caller, &a.truth, &a.name, &a.site, &a.construct).cmp(&(
                 &b.caller,
                 &b.truth,
                 &b.name,
+                &b.site,
                 &b.construct,
             ))
         });
+        // One row per site. A site bound twice (one name read as a call and a
+        // value at one position) is one row.
         let before = self.recall.len();
-        self.recall
-            .dedup_by(|b, a| a.caller == b.caller && a.name == b.name && a.truth == b.truth);
+        self.recall.dedup_by(|b, a| {
+            a.caller == b.caller && a.name == b.name && a.truth == b.truth && a.site == b.site
+        });
         self.report.recall_rows = self.recall.len();
         self.report.recall_rows_collapsed = before - self.recall.len();
 

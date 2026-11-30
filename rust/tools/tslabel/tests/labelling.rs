@@ -131,15 +131,27 @@ fn a_bound_call_is_a_recall_row_and_a_use_from_a_covered_caller() {
     assert!(o.report.cut_short().is_empty());
 }
 
+/// Recall is weighted per site, as golabel weights it: two calls of one
+/// function from one caller are two rows, told apart by `site`. Only the same
+/// site bound twice is one row.
 #[test]
-fn two_calls_of_one_function_from_one_caller_are_one_row() {
+fn two_calls_of_one_function_from_one_caller_are_two_rows_one_per_site() {
     let o = run(vec![
         bound("g", nth(A_SRC, "g()", 0), "bare", vec![g_decl()]),
         bound("g", nth(A_SRC, "g()", 1), "bare", vec![g_decl()]),
+        bound("g", nth(A_SRC, "g()", 1), "bare", vec![g_decl()]),
     ]);
-    assert_eq!(o.labels.recall.len(), 1);
-    assert_eq!(o.report.labelled, 2);
-    assert_eq!(o.report.recall_rows, 1);
+    let sites: Vec<Option<&str>> = o.labels.recall.iter().map(|r| r.site.as_deref()).collect();
+    // `export function f() { g(); g(); h(); }`: the calls start at bytes 22
+    // and 27 of line 1.
+    assert_eq!(sites, vec![Some("a.ts:1:23"), Some("a.ts:1:28")]);
+    assert!(o
+        .labels
+        .recall
+        .iter()
+        .all(|r| (r.caller.as_str(), r.truth.as_str()) == ("a.ts::f", "a.ts::g")));
+    assert_eq!(o.report.labelled, 3);
+    assert_eq!(o.report.recall_rows, 2);
     assert_eq!(o.report.recall_rows_collapsed, 1);
 }
 

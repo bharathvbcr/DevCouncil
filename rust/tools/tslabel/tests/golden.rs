@@ -194,6 +194,15 @@ fn positions_after_non_ascii_text_name_the_right_symbols() {
         "{:?}",
         outcome.report
     );
+    // Columns are bytes, as golabel's are: `größe` starts at byte column 54
+    // of `use.ts` line 2 (UTF-16 column 52) and 69 of `wide.ts` line 3 (64).
+    let sites: Vec<Option<&str>> = outcome
+        .labels
+        .recall
+        .iter()
+        .map(|r| r.site.as_deref())
+        .collect();
+    assert_eq!(sites, vec![Some("use.ts:2:54"), Some("wide.ts:3:69")]);
     assert!(
         outcome.report.unknown.is_empty(),
         "{:?}",
