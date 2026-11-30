@@ -393,6 +393,22 @@ func (l *labeller) indexImpls(all []*packages.Package) {
 	}
 	for _, iface := range ifaces {
 		it := iface.Underlying().(*types.Interface)
+		// An interface whose method set covers this one's implements it too
+		// (DevMap reports an embedded interface as Implements). Only a
+		// heritage fact: an interface is never an implementation an
+		// interface-dispatch call can reach, so impls does not list it.
+		// Compared by id: a package and its test variant hold two copies of
+		// one interface, and a type is never its own supertype.
+		for _, other := range ifaces {
+			if !types.Implements(other, it) {
+				continue
+			}
+			otherID, okO := l.typeID(other)
+			ifaceID, okI := l.typeID(iface)
+			if okO && okI && otherID != ifaceID {
+				l.heritage[Heritage{Type: otherID, Base: ifaceID, Kind: "implements"}] = true
+			}
+		}
 		for _, c := range concretes {
 			ptr := types.NewPointer(c)
 			if !types.Implements(c, it) && !types.Implements(ptr, it) {

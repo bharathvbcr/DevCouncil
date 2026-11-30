@@ -197,6 +197,11 @@ func TestHeritageFactsAreGoTypesFacts(t *testing.T) {
 		if !types[h.Type] || !types[h.Base] {
 			t.Errorf("fact outside heritage_types: %+v", h)
 		}
+		// A package and its test variant hold two copies of one type; they
+		// are one type, and a type is never its own supertype.
+		if h.Type == h.Base {
+			t.Errorf("self fact: %+v", h)
+		}
 	}
 }
 
@@ -236,5 +241,46 @@ func TestEmbeddingAGenericTypeStatesNoFact(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("S embeds Plain is missing: %+v", o.Heritage)
+	}
+}
+
+// TestAnInterfaceImplementsTheInterfacesItsMethodSetCovers: DevMap reports an
+// interface embedding another as Implements, and go/types agrees that B
+// implements A when B's method set covers A's. The fact is stated for
+// interfaces as for concrete types; an interface is never listed among the
+// implementations an interface-dispatch recall row accepts.
+func TestAnInterfaceImplementsTheInterfacesItsMethodSetCovers(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module example.com/ifaces\n\ngo 1.26\n")
+	write("a.go", "package ifaces\n\ntype A interface{ M() }\n\ntype B interface {\n\tA\n\tN()\n}\n\ntype C struct{}\n\nfunc (C) M() {}\n\nfunc Use(a A) { a.M() }\n")
+	labels, err := Label(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	have := map[Heritage]bool{}
+	for _, h := range labels.Oracle[0].Heritage {
+		have[h] = true
+	}
+	for _, want := range []Heritage{
+		{"a.go::B", "a.go::A", "embeds"},
+		{"a.go::B", "a.go::A", "implements"},
+		{"a.go::C", "a.go::A", "implements"},
+	} {
+		if !have[want] {
+			t.Errorf("missing %+v in %+v", want, labels.Oracle[0].Heritage)
+		}
+	}
+	if have[Heritage{"a.go::A", "a.go::B", "implements"}] {
+		t.Errorf("A lacks N, so it does not implement B")
+	}
+	for _, r := range labels.Recall {
+		if r.Name == "M" && strings.Contains(r.Truth, "a.go::B") {
+			t.Errorf("an interface is listed as an implementation: %+v", r)
+		}
 	}
 }
