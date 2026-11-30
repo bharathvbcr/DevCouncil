@@ -97,3 +97,6 @@ func (Square) Side17() int { return 170 }
 
 // OpenStore returns two values; the first types the local (P4).
 func OpenStore() (*Store, error) { return &Store{}, nil }
+
+// Tagged is named only by the type of a var declaration (R3).
+type Tagged struct{ Tag string }

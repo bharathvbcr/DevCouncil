@@ -1,9 +1,9 @@
 {
   "go": {
-    "forbid_any_tier_rows": 3,
+    "forbid_any_tier_rows": 4,
     "known_failing": 0,
-    "positive_rows": 60,
-    "present": 60
+    "positive_rows": 63,
+    "present": 63
   },
   "kotlin": {
     "forbid_any_tier_rows": 5,

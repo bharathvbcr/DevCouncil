@@ -30,6 +30,7 @@ func main() {
 	s.Caller09()
 	svc.Probes()
 	svc.Probes2()
+	svc.Probes4()
 	svc.Caller11()
 	svc.Caller12()
 }

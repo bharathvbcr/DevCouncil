@@ -60,6 +60,13 @@
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
+      "name": "Probes4",
+      "truth": "app/svc/probes4.go::Probes4"
+    },
+    {
+      "language": "go",
+      "construct": "package-qualified",
+      "caller": "app/main.go::main",
       "name": "Caller01",
       "truth": "app/svc/svc.go::Caller01"
     },
@@ -433,6 +440,34 @@
       "caller": "app/svc/probes3.go::Probes3",
       "name": "budgetOf",
       "truth": "app/svc/probes3.go::budgetOf"
+    },
+    {
+      "language": "go",
+      "construct": "bare same-package",
+      "caller": "app/svc/probes4.go::Probes4",
+      "name": "depthCaller",
+      "truth": "app/svc/probes4.go::depthCaller"
+    },
+    {
+      "language": "go",
+      "construct": "bare same-package",
+      "caller": "app/svc/probes4.go::Probes4",
+      "name": "lockCaller",
+      "truth": "app/svc/probes4.go::lockCaller"
+    },
+    {
+      "language": "go",
+      "construct": "bare same-package",
+      "caller": "app/svc/probes4.go::Probes4",
+      "name": "typeOnlyCaller",
+      "truth": "app/svc/probes4.go::typeOnlyCaller"
+    },
+    {
+      "language": "go",
+      "construct": "promoted",
+      "caller": "app/svc/probes4.go::depthCaller",
+      "name": "Name",
+      "truth": "app/svc/probes4.go::shallowR.Name"
     },
     {
       "language": "go",
@@ -851,6 +886,13 @@
         "app/svc/probes3.go::Probes3",
         "app/svc/probes3.go::bareRawUser",
         "app/svc/probes3.go::budgetOf",
+        "app/svc/probes4.go",
+        "app/svc/probes4.go::Probes4",
+        "app/svc/probes4.go::deepR.Name",
+        "app/svc/probes4.go::depthCaller",
+        "app/svc/probes4.go::lockCaller",
+        "app/svc/probes4.go::shallowR.Name",
+        "app/svc/probes4.go::typeOnlyCaller",
         "app/svc/svc.go",
         "app/svc/svc.go::Caller01",
         "app/svc/svc.go::Caller03",
@@ -939,6 +981,11 @@
         {
           "caller": "app/main.go::main",
           "callee": "app/svc/probes2.go::Probes2",
+          "impls": []
+        },
+        {
+          "caller": "app/main.go::main",
+          "callee": "app/svc/probes4.go::Probes4",
           "impls": []
         },
         {
@@ -1214,6 +1261,26 @@
           "impls": []
         },
         {
+          "caller": "app/svc/probes4.go::Probes4",
+          "callee": "app/svc/probes4.go::depthCaller",
+          "impls": []
+        },
+        {
+          "caller": "app/svc/probes4.go::Probes4",
+          "callee": "app/svc/probes4.go::lockCaller",
+          "impls": []
+        },
+        {
+          "caller": "app/svc/probes4.go::Probes4",
+          "callee": "app/svc/probes4.go::typeOnlyCaller",
+          "impls": []
+        },
+        {
+          "caller": "app/svc/probes4.go::depthCaller",
+          "callee": "app/svc/probes4.go::shallowR.Name",
+          "impls": []
+        },
+        {
           "caller": "app/svc/svc.go::Caller01",
           "callee": "app/util/util.go::Target01",
           "impls": []
@@ -1462,6 +1529,7 @@
         "app/store/store.go::Reader",
         "app/store/store.go::Square",
         "app/store/store.go::Store",
+        "app/store/store.go::Tagged",
         "app/svc/probes.go::counter",
         "app/svc/probes.go::fast",
         "app/svc/probes.go::runner",
@@ -1471,6 +1539,11 @@
         "app/svc/probes2.go::factory",
         "app/svc/probes2.go::writer",
         "app/svc/probes3.go::RawMessage",
+        "app/svc/probes4.go::deepR",
+        "app/svc/probes4.go::guarded",
+        "app/svc/probes4.go::midR",
+        "app/svc/probes4.go::outerR",
+        "app/svc/probes4.go::shallowR",
         "app/svc/svc.go::Repo",
         "app/svc/svc.go::SQLRepo",
         "app/svc/svc.go::Service",
@@ -1507,6 +1580,21 @@
           "type": "app/svc/probes.go::fast",
           "base": "app/svc/probes.go::runner",
           "kind": "implements"
+        },
+        {
+          "type": "app/svc/probes4.go::midR",
+          "base": "app/svc/probes4.go::deepR",
+          "kind": "embeds"
+        },
+        {
+          "type": "app/svc/probes4.go::outerR",
+          "base": "app/svc/probes4.go::midR",
+          "kind": "embeds"
+        },
+        {
+          "type": "app/svc/probes4.go::outerR",
+          "base": "app/svc/probes4.go::shallowR",
+          "kind": "embeds"
         },
         {
           "type": "app/svc/svc.go::SQLRepo",

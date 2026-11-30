@@ -88,11 +88,28 @@ enum Kind {
     /// No use edge of any confidence may join them: the claim "no edge of any
     /// tier", which a `Forbid` row does not prove.
     ForbidAnyTier,
+    /// A `HandlesRoute` edge from the route node (the caller column, a
+    /// `route.node_id`) to the handler. An `Edge` row would also be satisfied
+    /// by the registering function's reference to the handler, which says
+    /// nothing about the route.
+    Route,
+    /// The call names an out-of-repo symbol (`sync::Mutex.Lock`): no use edge
+    /// of any tier from the caller to an in-repo symbol of that bare name, and
+    /// a ledger row naming the call in the `external` class. `no_namesake` is
+    /// the wrong explanation: it says nothing declares the name, when the
+    /// written type says where it comes from.
+    External,
 }
 
 impl Kind {
     fn forbids(self) -> bool {
         matches!(self, Kind::Forbid | Kind::ForbidAnyTier)
+    }
+
+    /// A row that names the edge it expects, and so the symbols a caller may
+    /// bind that bare name to.
+    fn expects_an_edge(self) -> bool {
+        matches!(self, Kind::Edge | Kind::Route)
     }
 }
 
@@ -194,6 +211,8 @@ fn load_rows(dir: &Path) -> Vec<Row> {
             "import" => Kind::Import,
             "forbid" => Kind::Forbid,
             "forbid_any_tier" => Kind::ForbidAnyTier,
+            "route" => Kind::Route,
+            "external" => Kind::External,
             other => panic!("{at}: unknown kind {other:?}"),
         };
         let level = match cols[5] {
@@ -284,6 +303,8 @@ struct Index<'a> {
     uses: BTreeMap<&'a str, Vec<(&'a str, i64)>>,
     /// `(source file, target file)` -> import edge exists.
     imports: BTreeSet<(&'a str, &'a str)>,
+    /// `(route node, handler)` for every `HandlesRoute` edge.
+    handles: BTreeSet<(&'a str, &'a str)>,
     /// caller symbol -> unresolved rows `(callee name, class label)`.
     ledger: BTreeMap<&'a str, Vec<(&'a str, &'static str)>>,
     /// source file -> unattributed class labels seen anywhere in the file.
@@ -294,10 +315,15 @@ fn index(built: &Built) -> Index<'_> {
     let mut idx = Index {
         uses: BTreeMap::new(),
         imports: BTreeSet::new(),
+        handles: BTreeSet::new(),
         ledger: BTreeMap::new(),
         file_ledger: BTreeMap::new(),
     };
     for edge in &built.resolution.edges {
+        if edge.edge_kind == EdgeKind::HandlesRoute {
+            idx.handles
+                .insert((edge.source_symbol.as_str(), edge.target_symbol.as_str()));
+        }
         if edge.edge_kind == EdgeKind::Imports {
             idx.imports
                 .insert((edge.source_file.as_str(), edge.target_file.as_str()));
@@ -327,7 +353,7 @@ fn evaluate(rows: &[Row], idx: &Index) -> Vec<Verdict> {
     // every positive row's accepted symbols. A HIGH edge to a same-named symbol
     // outside it is the namesake false edge.
     let mut accepted: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
-    for row in rows.iter().filter(|r| r.kind == Kind::Edge) {
+    for row in rows.iter().filter(|r| r.kind.expects_an_edge()) {
         for member in row.members() {
             accepted
                 .entry((row.caller.as_str(), bare(member)))
@@ -403,7 +429,46 @@ fn evaluate(rows: &[Row], idx: &Index) -> Vec<Verdict> {
                         )
                     }
                 }
-                Kind::Edge => {
+                Kind::External => {
+                    let name = bare(&row.callee[0][0]);
+                    let bound: Vec<&str> = uses
+                        .iter()
+                        .filter(|(target, _)| bare(target) == name)
+                        .map(|(target, _)| *target)
+                        .collect();
+                    if !bound.is_empty() {
+                        return Verdict {
+                            status: Status::FalseEdge,
+                            detail: format!(
+                                "the call to an out-of-repo {name} bound in-repo namesakes {bound:?}"
+                            ),
+                        };
+                    }
+                    let seen: Vec<&str> = idx
+                        .ledger
+                        .get(row.caller.as_str())
+                        .into_iter()
+                        .flatten()
+                        .filter(|(called, _)| call_name(called) == name)
+                        .map(|(_, label)| *label)
+                        .collect();
+                    if seen.contains(&"external") {
+                        Verdict {
+                            status: Status::Ok,
+                            detail: String::new(),
+                        }
+                    } else {
+                        Verdict {
+                            status: Status::SilentMiss,
+                            detail: if seen.is_empty() {
+                                format!("no ledger row names {name:?}")
+                            } else {
+                                format!("{name:?} is ledgered {seen:?}, not external")
+                            },
+                        }
+                    }
+                }
+                Kind::Edge | Kind::Route => {
                     let wrong: Vec<String> = uses
                         .iter()
                         .filter(|(target, millis)| {
@@ -420,7 +485,12 @@ fn evaluate(rows: &[Row], idx: &Index) -> Vec<Verdict> {
                             detail: format!("HIGH edge to the wrong namesake {wrong:?}"),
                         };
                     }
-                    let present = row.callee.iter().any(|alt| alt.iter().all(|to| any(to)));
+                    let present = row.callee.iter().any(|alt| {
+                        alt.iter().all(|to| match row.kind {
+                            Kind::Route => idx.handles.contains(&(row.caller.as_str(), to.as_str())),
+                            _ => any(to),
+                        })
+                    });
                     if present {
                         return Verdict {
                             status: Status::Ok,
@@ -470,10 +540,17 @@ fn known_ids(built: &Built) -> BTreeSet<String> {
 /// proves nothing: a renamed fixture symbol or a typo would turn the gate off.
 fn vacuous_forbid_rows(rows: &[Row], ids: &BTreeSet<String>) -> Vec<String> {
     rows.iter()
-        .filter(|r| r.kind.forbids())
+        .filter(|r| r.kind.forbids() || r.kind == Kind::External)
         .flat_map(|r| {
+            // An `External` row's callee is out of the repository by
+            // definition; its caller is what has to exist.
+            let callees = if r.kind == Kind::External {
+                None
+            } else {
+                Some(r.members())
+            };
             std::iter::once(&r.caller)
-                .chain(r.members())
+                .chain(callees.into_iter().flatten())
                 .filter(|id| !ids.contains(id.as_str()))
                 .map(move |id| {
                     format!(
@@ -649,7 +726,7 @@ fn high_edge_counts(rows: &[Row], idx: &Index, lang: &str) -> (usize, usize) {
     let mut accepted: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
     for row in rows
         .iter()
-        .filter(|r| r.kind == Kind::Edge && r.language == lang)
+        .filter(|r| r.kind.expects_an_edge() && r.language == lang)
     {
         for m in row.members() {
             accepted
@@ -668,7 +745,7 @@ fn high_edge_counts(rows: &[Row], idx: &Index, lang: &str) -> (usize, usize) {
                 kind if kind.forbids() && row.members().any(|m| m == target) => {
                     bad.insert((row.caller.as_str(), target));
                 }
-                Kind::Edge => {
+                Kind::Edge | Kind::Route => {
                     if let Some(ok) = accepted.get(&(row.caller.as_str(), bare(target))) {
                         if ok.contains(target) {
                             good.insert((row.caller.as_str(), target));
@@ -816,12 +893,12 @@ fn run() -> Run {
         for (row, verdict) in fixture_rows.iter().zip(&fixture_verdicts) {
             let score = scores.entry(row.language).or_default();
             match row.kind {
-                Kind::Forbid => score.forbid_rows += 1,
+                Kind::Forbid | Kind::External => score.forbid_rows += 1,
                 Kind::ForbidAnyTier => {
                     score.forbid_rows += 1;
                     score.forbid_any_tier_rows += 1;
                 }
-                Kind::Edge | Kind::Import => {
+                Kind::Edge | Kind::Import | Kind::Route => {
                     score.positive_rows += 1;
                     match row.level {
                         Level::Must => score.must_rows += 1,
@@ -1281,6 +1358,7 @@ const NO_EDGE_OF_ANY_TIER: &[(&str, &str)] = &[
     ("rust-rootcrate", "rr.count"),
     ("go", "go.Q2c.twin"),
     ("go", "go.Q2c.shadowed"),
+    ("go", "go.R1.deep"),
 ];
 
 #[test]
@@ -1325,6 +1403,7 @@ fn index_with_edge(millis: i64) -> Index<'static> {
     Index {
         uses: BTreeMap::from([("app/a.go::caller", vec![("app/b.go::target", millis)])]),
         imports: BTreeSet::new(),
+        handles: BTreeSet::new(),
         ledger: BTreeMap::new(),
         file_ledger: BTreeMap::new(),
     }
@@ -1361,6 +1440,62 @@ fn a_forbid_any_tier_row_fails_on_an_edge_below_the_high_tier_and_a_forbid_row_d
         high_edge_counts(&[synthetic_row(Kind::ForbidAnyTier)], &high, "go"),
         (0, 1)
     );
+}
+
+#[test]
+fn a_route_row_needs_a_handles_route_edge_and_a_reference_edge_does_not_satisfy_it() {
+    let mut row = synthetic_row(Kind::Route);
+    row.caller = "app/a.go::ANY /x".into();
+    // Only a use edge from the route node to the handler: not a route.
+    let reference = Index {
+        uses: BTreeMap::from([("app/a.go::ANY /x", vec![("app/b.go::target", 950)])]),
+        ..index_with_edge(0)
+    };
+    let verdict = evaluate(std::slice::from_ref(&row), &reference);
+    assert_eq!(verdict[0].status, Status::SilentMiss, "{verdict:?}");
+    let routed = Index {
+        handles: BTreeSet::from([("app/a.go::ANY /x", "app/b.go::target")]),
+        ..reference
+    };
+    assert_eq!(evaluate(&[row], &routed)[0].status, Status::Ok);
+}
+
+#[test]
+fn an_external_row_passes_only_on_an_external_ledger_row_and_no_namesake_edge() {
+    let row = Row {
+        callee: vec![vec!["sync::Mutex.Lock".into()]],
+        ..synthetic_row(Kind::External)
+    };
+    let ledgered = |label: &'static str| Index {
+        uses: BTreeMap::new(),
+        ledger: BTreeMap::from([("app/a.go::caller", vec![("Lock", label)])]),
+        ..index_with_edge(0)
+    };
+    let status = |idx: &Index| evaluate(std::slice::from_ref(&row), idx)[0].status;
+    assert_eq!(status(&ledgered("external")), Status::Ok);
+    assert_eq!(
+        status(&ledgered("no_namesake")),
+        Status::SilentMiss,
+        "no_namesake is the wrong explanation for a call the written type places outside"
+    );
+    assert_eq!(status(&ledgered("unresolved")), Status::SilentMiss);
+    let none = Index {
+        uses: BTreeMap::new(),
+        ..index_with_edge(0)
+    };
+    assert_eq!(status(&none), Status::SilentMiss);
+    // An edge of any tier to an in-repo `Lock` is a false edge, external row
+    // or not.
+    let bound = Index {
+        uses: BTreeMap::from([("app/a.go::caller", vec![("app/b.go::Store.Lock", 300)])]),
+        ..ledgered("external")
+    };
+    assert_eq!(status(&bound), Status::FalseEdge);
+    // Its callee is out of the repository by definition; only the caller has
+    // to exist for the row to say anything.
+    let ids = BTreeSet::from(["app/a.go::caller".to_string()]);
+    assert!(vacuous_forbid_rows(std::slice::from_ref(&row), &ids).is_empty());
+    assert_eq!(vacuous_forbid_rows(&[row], &BTreeSet::new()).len(), 1);
 }
 
 #[test]

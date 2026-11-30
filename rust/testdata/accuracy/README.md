@@ -52,8 +52,8 @@ is for after each language card lands).
 ## The gates
 
 `edges.tsv` in each fixture is the normalized edge truth (columns documented in
-its header): caller, callee, `edge`/`import`/`forbid`/`forbid_any_tier`,
-`must`/`should`. Rows were
+its header): caller, callee, `edge`/`import`/`forbid`/`forbid_any_tier`/
+`route`/`external`, `must`/`should`. Rows were
 derived from the audit's original labels and the language's own semantics, never
 from DevMap's output. `devmap-analyze/tests/accuracy_fixtures.rs` runs the
 product's own scan -> manifests -> extract -> resolve -> analyze path over every
@@ -68,12 +68,24 @@ fixture and gates, per language:
 A `forbid` row rules out an edge at >= 0.9 only. A criterion worded "no edge of
 any tier" needs a `forbid_any_tier` row, which fails on a use edge at any
 confidence: TypeScript `ts.V2`, Swift `sw.M4b`/`sw.M4d`, Kotlin `kg.S2a`/`kg.S2b`,
-Rust `rr.count` and Go `go.Q2c.*` (no edge between two functions' same-named local
-types). Every forbid row must name a caller and callee the build actually has —
-one naming a renamed or mistyped symbol would pass vacuously, so it fails. A
-language with no expected-edge row, no HIGH edge to score precision on, or no
-truly-dead row fails as unmeasured; a rate over nothing is written as `null` in
+Rust `rr.count`, Go `go.Q2c.*` (no edge between two functions' same-named local
+types) and Go `go.R1.deep` (a method hidden at a deeper embedding depth). Every
+forbid row must name a caller and callee the build actually has — one naming a
+renamed or mistyped symbol would pass vacuously, so it fails. A language with no
+expected-edge row, no HIGH edge to score precision on, or no truly-dead row
+fails as unmeasured; a rate over nothing is written as `null` in
 `record.json`'s `fixtures`, never as 1.0.
+
+A `route` row is satisfied only by a `HandlesRoute` edge from the route node
+(caller `<file>::<VERB> <path>`) to the handler; the registering function's
+reference to the handler does not count. An `external` row (callee
+`pkg::Type.Method`, out of the repository) passes only when the call has no use
+edge to an in-repo namesake and a ledger row in the `external` class:
+`no_namesake`, which says nothing declares the name, is the wrong explanation
+for a call whose written type says where it comes from (Go `go.R2*`: `Lock` and
+`Unlock` promoted from an embedded `sync.Mutex`). An `external` row counts with
+the forbid rows and needs only its caller to exist; a `route` row counts with
+the expected edges.
 
 Rows that fail today are in `known_failing.tsv`, each keyed by the card that
 owns the fix. The test fails when a listed row starts passing, when a passing row
