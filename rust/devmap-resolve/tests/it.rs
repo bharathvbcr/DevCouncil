@@ -86,6 +86,8 @@ mod go_root_package_receiver;
 #[cfg(feature = "parse")]
 mod go_unexported_selector;
 #[cfg(feature = "parse")]
+mod go_var_declared_type;
+#[cfg(feature = "parse")]
 mod host_global_objects;
 #[cfg(feature = "parse")]
 mod implicit_receiver_dispatch;
