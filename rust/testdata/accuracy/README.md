@@ -521,13 +521,18 @@ How it reads a checkout:
   TypeScript 6's deprecation errors are answered with `ignoreDeprecations`.
 * **No `node_modules`.** The checkout is labelled as it is committed. An import
   of a package no checkout `package.json` names is outside the repository, so
-  what it brings (and any value derived from it) is `external`. An import of a
+  what it brings (and any value derived from it, or any binding written with
+  one of its types, `res: Response`) is `external`. So is a call through a
+  name no scope of the program declares (`process`, `vi`, `chrome` without
+  their type packages): a global of an environment the checkout does not ship.
+  A call on any other receiver the checker types as `any` is unknown. An import of a
   checkout package (`@acme/shared`) resolves to that package's directory as a
   workspace install would link it. Resolution is case-exact on every disk, so
   the labels do not depend on the file system they were made on.
 * **Sites.** A call, `new`, `super(...)`, tagged template, bare decorator and
   capitalised JSX tag is a call site; a function or method named without being
-  called (passed, stored, returned, `{ f }`) is a `value` site. `export { f }`
+  called (passed, stored, returned, `{ f }`, `f.bind(this)`) is a `value` site;
+  a class or a plain object named as a value is not. `export { f }`
   and `export default f` are uses the oracle records, never recall sites.
   Dynamic `import()` and immediately invoked function expressions are not
   sites.
@@ -560,9 +565,10 @@ What a label is worth:
   without being wrong; precision is a **lower bound**.
 * A binding to a call's result (`const reload = useCallback(...)`, `export
   default memo(Card)`, `lazy(() => import(...))`) is labelled only when DevMap
-  holds a callable symbol for the binding itself; otherwise the site is
-  `wrapped_value`, unknown, because what the wrapper calls is the wrapper's
-  business.
+  holds a callable symbol for the binding itself; otherwise a call or JSX tag
+  of it is `wrapped_value`, unknown, because what the wrapper calls is the
+  wrapper's business, and naming it as a value is skipped
+  (`non_function_target`).
 * **Implicit calls are not seen**: getters and setters, `toString` and
   `valueOf`, iterator protocols, `await` reaching `then`, and framework calls
   (React rendering a component it was handed). A union of two function values

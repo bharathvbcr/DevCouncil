@@ -216,6 +216,20 @@ fn a_plain_variable_is_skipped_and_a_wrapper_result_is_unknown() {
     )]);
     assert_eq!(o.report.unknown.get("wrapped_value"), Some(&1));
     assert!(!covered(&o).contains(&"a.ts::f".to_string()));
+
+    // Named as a value, the same binding calls nothing at the site.
+    let o = run(vec![SiteRecord {
+        kind: "value".into(),
+        construct: "value".into(),
+        ..bound(
+            "memoed",
+            nth(A_SRC, "g()", 0),
+            "value",
+            vec![target("memoed", at(A_SRC, "memoed ="), "wrapped")],
+        )
+    }]);
+    assert_eq!(o.report.skipped.get("non_function_target"), Some(&1));
+    assert!(covered(&o).contains(&"a.ts::f".to_string()));
 }
 
 #[test]

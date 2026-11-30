@@ -462,7 +462,13 @@ impl Run<'_> {
                         });
                     }
                     None => {
-                        let reason = self.unnamed_reason(site);
+                        let mut reason = self.unnamed_reason(site);
+                        // A wrapper's result named as a value (`value={memoized}`)
+                        // calls nothing at the site: when DevMap holds no
+                        // callable for it, no DevMap edge can be its use.
+                        if site.kind == "value" && reason == "wrapped_value" {
+                            reason = "non_function_target";
+                        }
                         if reason == "non_function_target" {
                             *self.report.skipped.entry(reason.to_string()).or_default() += 1;
                             self.note(file, site, "skip:non_function_target");

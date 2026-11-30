@@ -642,11 +642,18 @@ class Binder {
     }
     if (!ts.isIdentifier(expr)) return false;
     const sym = this.checker.getSymbolAtLocation(expr);
-    if (!sym) return !declaredNames.has(expr.text);
+    // A name no scope of the program declares is a global of an environment
+    // the checkout does not ship (`process`, `vi`, `chrome` without their
+    // type packages): nothing in the checkout.
+    if (!sym) return true;
     const r = this.resolveSymbol(sym);
     if (r.outcome === "external") return true;
     if (sym.flags & ts.SymbolFlags.Alias) return false;
     const d = sym.valueDeclaration;
+    // `res: Response` with `Response` imported from a package the checkout
+    // does not hold: the value is that package's.
+    if (d && (ts.isParameter(d) || ts.isVariableDeclaration(d) || ts.isPropertyDeclaration(d)) && d.type &&
+        this.typeIsExternal(d.type)) return true;
     if (d && ts.isVariableDeclaration(d) && d.initializer) return this.rootIsExternal(d.initializer, depth + 1);
     if (d && ts.isBindingElement(d)) {
       let v = d.parent;
@@ -654,6 +661,20 @@ class Binder {
       if (v?.initializer) return this.rootIsExternal(v.initializer, depth + 1);
     }
     return false;
+  }
+
+  /** A written type whose name comes from an import of an external package. */
+  typeIsExternal(type) {
+    if (!ts.isTypeReferenceNode(type)) return false;
+    let name = type.typeName;
+    while (ts.isQualifiedName(name)) name = name.left;
+    const s = this.checker.getSymbolAtLocation(name);
+    if (!s || !(s.flags & ts.SymbolFlags.Alias)) return false;
+    const aliased = this.checker.getAliasedSymbol(s);
+    if (aliased && aliased !== s && aliased.declarations?.length) {
+      return aliased.declarations.every((d) => this.place(d).external);
+    }
+    return this.unresolvedImport(s).outcome === "external";
   }
 
   /** In-checkout implementations of a dispatched or overridable method. */
@@ -882,8 +903,7 @@ function labelFile(sf, binder, budget) {
     } else if (ts.isShorthandPropertyAssignment(node)) {
       if (declaredNames.has(node.name.text)) {
         const s = checker.getShorthandAssignmentValueSymbol(node);
-        const r = binder.resolveSymbol(s);
-        if (r.outcome !== "skip") record(node.name, "value", node.name, s);
+        if (isValueTarget(binder.resolveSymbol(s))) record(node.name, "value", node.name, s);
       }
       if (node.objectAssignmentInitializer) visit(node.objectAssignmentInitializer);
       return;
@@ -943,9 +963,9 @@ function labelFile(sf, binder, budget) {
     if (callees.has(node) || !declaredNames.has(node.text) || isDeclarationName(node)) return;
     const p = node.parent;
     if (!p) return;
-    // `obj.name` read where `name` is the property: the access is the use.
-    if (ts.isPropertyAccessExpression(p) && p.name !== node) return; // receiver: its own visit covers a value use of it
-    if (ts.isPropertyAccessExpression(p) && p.name === node && callees.has(node)) return;
+    // A receiver (`handler.bind(this)`) is a value use when it names a
+    // function; a namespace, class or object receiver resolves to no function
+    // below and is not a site.
     if (ts.isQualifiedName(p) || ts.isJsxAttribute(p) || ts.isJsxClosingElement(p)) return;
     if ((ts.isPropertyAssignment(p) || ts.isPropertyDeclaration(p) || ts.isMethodDeclaration(p) || ts.isPropertySignature(p) ||
          ts.isEnumMember(p) || ts.isGetAccessor(p) || ts.isSetAccessor(p)) && p.name === node) return;
@@ -964,8 +984,16 @@ function labelFile(sf, binder, budget) {
       return;
     }
     const r = binder.resolveSymbol(sym);
-    if (r.outcome !== "bound" || r.targets.some((t) => t.like !== "function" && t.like !== "dispatch")) return;
+    if (!isValueTarget(r)) return;
     record(node, "value", node, sym);
+  }
+
+  // A value site is one the checker binds to a function in the checkout. A
+  // class or a plain object named as a value is not one; a binding to a
+  // call's result (`useMemo(...)`) may be, and the host labels it only when
+  // DevMap holds a callable for it.
+  function isValueTarget(r) {
+    return r.outcome === "bound" && r.targets.every((t) => t.like === "function" || t.like === "dispatch" || t.like === "wrapped");
   }
 
   visit(sf);
