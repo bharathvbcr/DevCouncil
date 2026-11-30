@@ -4,7 +4,7 @@
 
 Verified against `DevCouncil` `main` (`2026-11-26`):
 1. **Rust Workspace (`rust/`)**:
-   - DevMap stack: `devmap-extract` (Tree-sitter extraction, schema `"104"`), `devmap-resolve` (multi-language call/reference resolution), `devmap-analyze` (liveness, PDG, clones), `devmap-store` (SQLite schema `29`, CSR, seeding, base snapshots), `devmap-query` (`StackedStore`, semantic ranking, `devmap_doc_drift`), `devmap-serve` (21 MCP tools in `rust/devmap-serve/src/mcp.rs`), and `devmap-cli` (`devmap` CLI, `devmap integrate`, `devmap hook`, `devmap cache`).
+   - DevMap stack: `devmap-extract` (Tree-sitter extraction, schema `"104"`), `devmap-resolve` (multi-language call/reference resolution), `devmap-analyze` (liveness, PDG, clones), `devmap-store` (SQLite schema `30`, CSR, seeding, base snapshots), `devmap-query` (`StackedStore`, semantic ranking, `devmap_doc_drift`), `devmap-serve` (21 MCP tools in `rust/devmap-serve/src/mcp.rs`), and `devmap-cli` (`devmap` CLI, `devmap integrate`, `devmap hook`, `devmap cache`).
    - Core state, rigor & safety crates: `dc-store` (`SCHEMA_VERSION = 11`, `WORKBENCH_SCHEMA = 17`), `dc-verify` (`stub_ast.rs`, `coverage.rs`, `rigor.rs`), `dc-evidence` (`lean_tcb.rs`, `strict_json.rs`), `dc-grep` (lexical/git search), `dc-redact` (credential redaction), `dc-glob` (`secret_paths.rs`, `test_paths.rs`), `dc-proc` (bounded subprocess execution & reaping), `dc-regress` / `dc-regress-store` (golden/regression tooling), `gusset-engine` (C-ABI firewall).
 2. **Go Orchestrator (`backend/go_orchestrator/`)**:
    - Policy & Gates: `policy/` (`command.go`, `command_programoperand.go`, `command_secretread.go`, `file.go`, `matcher.go`, `decision.go`), `gate/gate.go`, `grants/grants.go`, `fnmatch/`.

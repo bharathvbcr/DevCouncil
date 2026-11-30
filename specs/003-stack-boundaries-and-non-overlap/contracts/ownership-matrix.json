@@ -51,7 +51,7 @@
       "canonical_owner": "DevCouncil",
       "owner_seams": [
         "DevCouncil:rust/devmap-extract/src/cache.rs (EXTRACTION_SCHEMA_VERSION = \"104\")",
-        "DevCouncil:rust/devmap-store/src/schema.rs (CURRENT_SCHEMA_VERSION = 29)",
+        "DevCouncil:rust/devmap-store/src/schema.rs (CURRENT_SCHEMA_VERSION = 30)",
         "DevCouncil:rust/devmap-store/src/delta.rs (extraction_schema_version in delta_meta)",
         "DevCouncil:rust/devmap-query/src/stacked.rs",
         "DevCouncil:rust/devmap-serve/src/mcp.rs (TOOLS / TOOL_NAMES, 21 tools)",

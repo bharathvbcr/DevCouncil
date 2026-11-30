@@ -149,7 +149,7 @@ flowchart TD
    reached, candidate lists degrade gracefully (marking exported maps partial)
    rather than aborting the build.
 3. `devmap-analyze` computes graph analysis, lexical scoping (`scoping.rs`), normalized defect rates across the 9-class unresolved taxonomy (`resolution_rate.rs`), reachability, and liveness candidates.
-4. `devmap-store` owns SQLite persistence (schema 29, reader floor 29) with zstd
+4. `devmap-store` owns SQLite persistence (schema 30, reader floor 30) with zstd
    level-1 compressed extraction documents (`extraction_json`, `entry_wiring_json`,
    `extraction_cache`, and `symbol_details` payloads), multi-row batched FTS
    inserts (`FTS_50_SQL`; ledger rows stay one per execute, which measured faster
