@@ -17,7 +17,7 @@
       "paywalled": false,
       "byok_always_free": true,
       "devcouncil_local_scope": [
-        "devmap (21 MCP tools, Schema 30, extract 104, integrate, local federate, local cache pack/unpack/status)",
+        "devmap (21 MCP tools, Schema 30, extract 105, integrate, local federate, local cache pack/unpack/status)",
         "dcstore (SCHEMA_VERSION 11, WORKBENCH_SCHEMA 17)",
         "dcverify, dcgrep, dcredact, dc-glob, dc-proc, gusset-engine",
         "Go policy/gate/grants, devcouncil CLI, 8 shared devcouncil_* tools, devcouncil pr-gate CLI & public OSS PR Gate"
@@ -50,7 +50,7 @@
       "title": "Code Graph, Resolution, Impact, Affected Tests & Doc Drift (DevMap)",
       "canonical_owner": "DevCouncil",
       "owner_seams": [
-        "DevCouncil:rust/devmap-extract/src/cache.rs (EXTRACTION_SCHEMA_VERSION = \"104\")",
+        "DevCouncil:rust/devmap-extract/src/cache.rs (EXTRACTION_SCHEMA_VERSION = \"105\")",
         "DevCouncil:rust/devmap-store/src/schema.rs (CURRENT_SCHEMA_VERSION = 30)",
         "DevCouncil:rust/devmap-store/src/delta.rs (extraction_schema_version in delta_meta)",
         "DevCouncil:rust/devmap-query/src/stacked.rs",

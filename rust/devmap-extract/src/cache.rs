@@ -906,7 +906,17 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// (as v79 was): main's L-Go v103 and the PathPolicy lane's v103 each wrote
 /// rows stamped "103" that lack the other's changes, so neither may be read as
 /// current.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "104";
+///
+/// v105 is the TypeScript scope changes the TS checker oracle found on
+/// scholarlm. A module-level read of an import (`export const svc = { f }`,
+/// `register(f)`) is now a reference, where it was dropped as a read of a
+/// shadowing local. A call or value use of a `const` destructured from a call
+/// (`const { goBack } = useNav()`) now carries the receiver `useNav()`, unless
+/// a parameter (an untyped JS one included) or another binding shadows it. A
+/// destructured parameter's names (`{ run = spawnSync }`, `{ poll: pollFn }`)
+/// are now parameters. A v104 row would keep the dropped references, the
+/// receiverless hook calls, and parameter calls bound to a project namesake.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "105";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

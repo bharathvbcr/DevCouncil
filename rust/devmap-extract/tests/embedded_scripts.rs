@@ -1131,7 +1131,7 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // The PathPolicy lane's v103 introduces PathPolicy + rule-set stamp + consolidated is_test_path.
     // v104 is both lanes' v103 payloads together (see cache.rs).
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "104",
+        EXTRACTION_SCHEMA_VERSION, "105",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );
