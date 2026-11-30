@@ -171,8 +171,11 @@ Labels file shape:
     Implements edge as an `implements` fact, when both ends are in
     `heritage_types` (the types whose embeds and implementations the oracle
     lists in full; golabel leaves generic types out, since it does not ask
-    go/types whether one implements anything). A heritage fact naming a type
-    outside `heritage_types` is malformed.
+    go/types whether one implements anything). A non-generic corpus alias of a
+    struct or interface type is one: DevMap binds an embedding written through
+    the alias to the alias's declaration, so the alias carries its target's
+    facts under its own id. A heritage fact naming a type outside
+    `heritage_types` is malformed.
   * `routes`: a HandlesRoute edge is judged as a use from the route's
     registrar, the innermost function or method whose span holds the route in
     DevMap's own extraction (the file, for one registered outside every

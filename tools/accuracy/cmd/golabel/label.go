@@ -64,8 +64,10 @@ type Oracle struct {
 	CoveredCallers []string `json:"covered_callers"`
 	Uses           []Use    `json:"uses"`
 	// HeritageTypes is every corpus type whose embeds and implementations
-	// Heritage lists in full: package-level, named, not an alias and not
-	// generic (types.Implements is not asked of a generic type).
+	// Heritage lists in full: package-level and not generic (types.Implements
+	// is not asked of a generic type), named or an alias of a struct or
+	// interface type. An alias's facts are its target's, named by the alias,
+	// since DevMap binds an embedding written through it to the alias.
 	HeritageTypes []string   `json:"heritage_types"`
 	Heritage      []Heritage `json:"heritage"`
 }
@@ -316,31 +318,67 @@ func embeddedNamed(t types.Type) *types.Named {
 	return named
 }
 
-// indexEmbeds records every corpus type each heritage type embeds.
-func (l *labeller) indexEmbeds(named *types.Named, id string) {
-	var embedded []*types.Named
-	switch u := named.Underlying().(type) {
+// aliasID is DevMap's symbol id for a package-level, non-generic corpus alias
+// (`type Client = grpc.ServerStreamingClient[Chunk]`), or false for any other
+// type. Only the alias as written: through a pointer is the caller's job.
+func (l *labeller) aliasID(t types.Type) (string, bool) {
+	a, ok := t.(*types.Alias)
+	if !ok || a.TypeParams().Len() > 0 || a.TypeArgs().Len() > 0 {
+		return "", false
+	}
+	obj := a.Obj()
+	if obj.Pkg() == nil || obj.Parent() != obj.Pkg().Scope() {
+		return "", false
+	}
+	rel, ok := l.rel(l.fset.Position(obj.Pos()).Filename)
+	if !ok {
+		return "", false
+	}
+	return rel + "::" + obj.Name(), true
+}
+
+// indexEmbeds records every corpus type `t` (the type `id` names) embeds.
+// An embedding written through a corpus alias embeds the alias too: DevMap
+// binds `llmpb.LLMService_GenerateStreamClient` to the alias's declaration,
+// which is the edge this fact judges.
+func (l *labeller) indexEmbeds(t types.Type, id string) {
+	var embedded []types.Type
+	switch u := t.Underlying().(type) {
 	case *types.Struct:
 		for i := 0; i < u.NumFields(); i++ {
 			if f := u.Field(i); f.Embedded() {
-				embedded = append(embedded, embeddedNamed(f.Type()))
+				embedded = append(embedded, f.Type())
 			}
 		}
 	case *types.Interface:
 		for i := 0; i < u.NumEmbeddeds(); i++ {
-			embedded = append(embedded, embeddedNamed(u.EmbeddedType(i)))
+			embedded = append(embedded, u.EmbeddedType(i))
 		}
 	}
-	for _, base := range embedded {
+	for _, written := range embedded {
+		if ptr, ok := written.(*types.Pointer); ok {
+			written = ptr.Elem()
+		}
+		if aliasID, ok := l.aliasID(written); ok && aliasID != id {
+			l.heritage[Heritage{Type: id, Base: aliasID, Kind: "embeds"}] = true
+		}
+		base := embeddedNamed(written)
 		// A generic base is not a heritage type, so a fact naming it would
 		// state what heritage_types says the oracle does not answer for.
 		if base == nil || base.Origin().TypeParams().Len() > 0 {
 			continue
 		}
-		if baseID, ok := l.typeID(base); ok {
+		if baseID, ok := l.typeID(base); ok && baseID != id {
 			l.heritage[Heritage{Type: id, Base: baseID, Kind: "embeds"}] = true
 		}
 	}
+}
+
+// heritageEntry is one heritage type for the implements facts: a named
+// type, or a corpus alias standing for the type it names.
+type heritageEntry struct {
+	t  types.Type
+	id string
 }
 
 func ifaceKey(named *types.Named, method string) string {
@@ -359,7 +397,9 @@ func ifaceKey(named *types.Named, method string) string {
 // types.Implements and is found again through the production copies.
 func (l *labeller) indexImpls(all []*packages.Package) {
 	var ifaces, concretes []*types.Named
+	var ifaceEntries, concreteEntries []heritageEntry
 	seen := map[*types.Named]bool{}
+	seenAlias := map[string]bool{}
 	for _, p := range all {
 		if p.Types == nil {
 			continue
@@ -367,7 +407,35 @@ func (l *labeller) indexImpls(all []*packages.Package) {
 		scope := p.Types.Scope()
 		for _, name := range scope.Names() {
 			tn, ok := scope.Lookup(name).(*types.TypeName)
-			if !ok || tn.IsAlias() {
+			if !ok {
+				continue
+			}
+			if tn.IsAlias() {
+				// A corpus alias is a heritage type of its own: DevMap binds
+				// an embedding written through it to the alias's declaration.
+				// Its facts are its target's, named by the alias's id. Once
+				// per id: a package and its test variant hold two copies.
+				id, isCorpus := l.aliasID(tn.Type())
+				if !isCorpus || seenAlias[id] {
+					continue
+				}
+				target := types.Unalias(tn.Type())
+				switch target.Underlying().(type) {
+				case *types.Struct, *types.Interface:
+				default:
+					continue
+				}
+				seenAlias[id] = true
+				l.heritageTypes[id] = true
+				l.indexEmbeds(target, id)
+				entry := heritageEntry{t: target, id: id}
+				if it, isIface := target.Underlying().(*types.Interface); isIface {
+					if it.NumMethods() > 0 {
+						ifaceEntries = append(ifaceEntries, entry)
+					}
+				} else {
+					concreteEntries = append(concreteEntries, entry)
+				}
 				continue
 			}
 			named, ok := tn.Type().(*types.Named)
@@ -378,46 +446,55 @@ func (l *labeller) indexImpls(all []*packages.Package) {
 				continue
 			}
 			seen[named] = true
-			if id, ok := l.typeID(named); ok {
+			id, hasID := l.typeID(named)
+			if hasID {
 				l.heritageTypes[id] = true
 				l.indexEmbeds(named, id)
 			}
 			if it, isIface := named.Underlying().(*types.Interface); isIface {
 				if it.NumMethods() > 0 {
 					ifaces = append(ifaces, named)
+					if hasID {
+						ifaceEntries = append(ifaceEntries, heritageEntry{t: named, id: id})
+					}
 				}
 			} else {
 				concretes = append(concretes, named)
+				if hasID {
+					concreteEntries = append(concreteEntries, heritageEntry{t: named, id: id})
+				}
 			}
 		}
 	}
-	for _, iface := range ifaces {
-		it := iface.Underlying().(*types.Interface)
-		// An interface whose method set covers this one's implements it too
-		// (DevMap reports an embedded interface as Implements). Only a
-		// heritage fact: an interface is never an implementation an
-		// interface-dispatch call can reach, so impls does not list it.
-		// Compared by id: a package and its test variant hold two copies of
-		// one interface, and a type is never its own supertype.
-		for _, other := range ifaces {
-			if !types.Implements(other, it) {
-				continue
-			}
-			otherID, okO := l.typeID(other)
-			ifaceID, okI := l.typeID(iface)
-			if okO && okI && otherID != ifaceID {
-				l.heritage[Heritage{Type: otherID, Base: ifaceID, Kind: "implements"}] = true
+	// Implements facts, between every heritage type and every interface
+	// heritage type, aliases included. An interface whose method set covers
+	// another's implements it too (DevMap reports an embedded interface as
+	// Implements). Compared by id and by identity: a package and its test
+	// variant hold two copies of one type, an alias is its target, and a
+	// type is never its own supertype.
+	for _, iface := range ifaceEntries {
+		it := iface.t.Underlying().(*types.Interface)
+		for _, other := range ifaceEntries {
+			if other.id != iface.id && !types.Identical(other.t, iface.t) && types.Implements(other.t, it) {
+				l.heritage[Heritage{Type: other.id, Base: iface.id, Kind: "implements"}] = true
 			}
 		}
+		for _, c := range concreteEntries {
+			if !types.Implements(c.t, it) && !types.Implements(types.NewPointer(c.t), it) {
+				continue
+			}
+			l.heritage[Heritage{Type: c.id, Base: iface.id, Kind: "implements"}] = true
+		}
+	}
+	// The implementations an interface-dispatch recall row accepts: named
+	// corpus types only. An interface is never an implementation an
+	// interface-dispatch call can reach, so impls does not list it.
+	for _, iface := range ifaces {
+		it := iface.Underlying().(*types.Interface)
 		for _, c := range concretes {
 			ptr := types.NewPointer(c)
 			if !types.Implements(c, it) && !types.Implements(ptr, it) {
 				continue
-			}
-			typeID, okT := l.typeID(c)
-			ifaceID, okI := l.typeID(iface)
-			if okT && okI {
-				l.heritage[Heritage{Type: typeID, Base: ifaceID, Kind: "implements"}] = true
 			}
 			for i := 0; i < it.NumMethods(); i++ {
 				m := it.Method(i)

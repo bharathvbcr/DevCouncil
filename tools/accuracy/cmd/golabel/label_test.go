@@ -284,3 +284,77 @@ func TestAnInterfaceImplementsTheInterfacesItsMethodSetCovers(t *testing.T) {
 		}
 	}
 }
+
+// TestAnAliasIsAHeritageTypeWithItsTargetsFacts: DevMap binds an embedding
+// written through an alias (`llmpb.LLMService_GenerateStreamClient`, an alias
+// of grpc's generic `ServerStreamingClient[GenerateChunk]`) to the alias's own
+// declaration. The alias is then a heritage type: what embeds it, and what
+// satisfies the interface it names, are stated in full and named by the
+// alias's id, so the edge is judged instead of dropped as unanswerable.
+func TestAnAliasIsAHeritageTypeWithItsTargetsFacts(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module example.com/al\n\ngo 1.26\n")
+	write("stream/stream.go", "package stream\n\ntype Stream[T any] interface{ Recv() (T, error) }\n")
+	write("pb/pb.go", "package pb\n\nimport (\n\t\"io\"\n\n\t\"example.com/al/stream\"\n)\n\n"+
+		"type Client = stream.Stream[int]\n\ntype Plain struct{}\n\ntype PlainAlias = Plain\n\n"+
+		"type R = io.Reader\n\ntype Generic[T any] = stream.Stream[T]\n")
+	write("use/use.go", "package use\n\nimport \"example.com/al/pb\"\n\n"+
+		"type meter struct {\n\tpb.Client\n\tn int\n}\n\n"+
+		"type fake struct{}\n\nfunc (fake) Recv() (int, error) { return 0, nil }\n\n"+
+		"type holder struct{ pb.PlainAlias }\n\n"+
+		"type reader struct{ pb.R }\n\n"+
+		"type wide interface {\n\tpb.Client\n\tClose()\n}\n")
+	labels, err := Label(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := labels.Oracle[0]
+	types := map[string]bool{}
+	for _, id := range o.HeritageTypes {
+		types[id] = true
+	}
+	for _, id := range []string{"pb/pb.go::Client", "pb/pb.go::PlainAlias", "pb/pb.go::R"} {
+		if !types[id] {
+			t.Errorf("alias %s is not a heritage type: %v", id, o.HeritageTypes)
+		}
+	}
+	if types["pb/pb.go::Generic"] {
+		t.Errorf("a generic alias is listed as fully answered")
+	}
+	have := map[Heritage]bool{}
+	for _, h := range o.Heritage {
+		have[h] = true
+		if !types[h.Type] || !types[h.Base] {
+			t.Errorf("fact outside heritage_types: %+v", h)
+		}
+		if h.Type == h.Base {
+			t.Errorf("self fact: %+v", h)
+		}
+	}
+	for _, want := range []Heritage{
+		{"use/use.go::meter", "pb/pb.go::Client", "embeds"},
+		{"use/use.go::meter", "pb/pb.go::Client", "implements"},
+		{"use/use.go::fake", "pb/pb.go::Client", "implements"},
+		{"use/use.go::wide", "pb/pb.go::Client", "embeds"},
+		{"use/use.go::wide", "pb/pb.go::Client", "implements"},
+		{"use/use.go::holder", "pb/pb.go::PlainAlias", "embeds"},
+		{"use/use.go::holder", "pb/pb.go::Plain", "embeds"},
+		{"use/use.go::reader", "pb/pb.go::R", "embeds"},
+		{"use/use.go::reader", "pb/pb.go::R", "implements"},
+	} {
+		if !have[want] {
+			t.Errorf("missing %+v in %+v", want, o.Heritage)
+		}
+	}
+	if have[Heritage{"use/use.go::holder", "pb/pb.go::Client", "implements"}] {
+		t.Errorf("holder has no Recv, so it does not implement Client")
+	}
+}
