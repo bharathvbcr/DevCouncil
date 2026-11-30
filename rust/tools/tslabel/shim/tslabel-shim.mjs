@@ -448,6 +448,27 @@ class Binder {
     return this.extended;
   }
 
+  /**
+   * A call that wraps a function: one of its arguments is a function written
+   * there (`useCallback(() => ...)`, `lazy(() => import(...))`) or a function
+   * or class named by the checkout (`memo(Card)`). What a call of its result
+   * reaches is the wrapper's business. Any other call's result (`s.trim()`,
+   * `vi.fn()`) is a plain value.
+   */
+  wrapsFunction(e) {
+    if (!isWrapper(e)) return false;
+    const args = ts.isTaggedTemplateExpression(e) ? [] : e.arguments ?? [];
+    return args.some((a) => {
+      a = skipOuter(a);
+      if (isFunctionLike(a) || ts.isClassExpression(a)) return true;
+      if (!ts.isIdentifier(a) && !ts.isPropertyAccessExpression(a)) return false;
+      let s = this.checker.getSymbolAtLocation(ts.isIdentifier(a) ? a : a.name);
+      if (s && s.flags & ts.SymbolFlags.Alias) s = this.checker.getAliasedSymbol(s);
+      return !!s && !!(s.flags & (ts.SymbolFlags.Function | ts.SymbolFlags.Method | ts.SymbolFlags.Class)) &&
+        (s.declarations ?? []).some((d) => !this.place(d).external);
+    });
+  }
+
   /** Where a declaration lives: in the checkout's source, or outside it. */
   place(decl) {
     const sf = decl.getSourceFile();
@@ -484,7 +505,7 @@ class Binder {
       // `const reload = useCallback(...)`, `const Badge = memo(...)`: what a
       // call of the result reaches is the wrapper's business. The binding is
       // labelled only when DevMap holds a callable symbol for it.
-      if (isWrapper(init)) return { decl, nameNode: decl.name, like: "wrapped" };
+      if (this.wrapsFunction(init)) return { decl, nameNode: decl.name, like: "wrapped" };
       return { decl, nameNode: decl.name, like: "variable" };
     }
     if ((ts.isPropertyAssignment(decl) || ts.isPropertyDeclaration(decl)) && decl.name &&
@@ -492,12 +513,12 @@ class Binder {
       const init = decl.initializer && skipOuter(decl.initializer);
       if (init && isFunctionLike(init)) return { decl, nameNode: decl.name, like: "function" };
       if (init && ts.isClassExpression(init)) return { decl, nameNode: decl.name, like: "class" };
-      if (init && isWrapper(init)) return { decl, nameNode: decl.name, like: "wrapped" };
+      if (init && this.wrapsFunction(init)) return { decl, nameNode: decl.name, like: "wrapped" };
       return { reason: "non_function_target" };
     }
     // `export default memo(Card)`: an unnamed wrapper result.
     if (ts.isExportAssignment(decl)) {
-      return isWrapper(skipOuter(decl.expression)) ? { reason: "wrapped_value" } : { reason: "non_function_target" };
+      return this.wrapsFunction(skipOuter(decl.expression)) ? { reason: "wrapped_value" } : { reason: "non_function_target" };
     }
     if (ts.isFunctionExpression(decl) && decl.name) return { decl, nameNode: decl.name, like: "function" };
     return { reason: "non_function_target" };
@@ -985,6 +1006,9 @@ function labelFile(sf, binder, budget) {
     }
     const r = binder.resolveSymbol(sym);
     if (!isValueTarget(r)) return;
+    // As a receiver (`router.push()` with `router = useRouter()`), a call's
+    // result is an object, not a function named as a value.
+    if (ts.isPropertyAccessExpression(p) && p.expression === node && r.targets.some((t) => t.like === "wrapped")) return;
     record(node, "value", node, sym);
   }
 

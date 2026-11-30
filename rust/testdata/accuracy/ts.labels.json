@@ -808,6 +808,7 @@
         "apps/web/src/v/external.ts::makeEditor",
         "apps/web/src/v/external.ts::parser.startState",
         "apps/web/src/v/external.ts::parser.token",
+        "apps/web/src/v/fetchmock.test.ts",
         "apps/web/src/v/fieldleak.ts",
         "apps/web/src/v/fieldleak.ts::FlEngine.run",
         "apps/web/src/v/fieldleak.ts::FlHolderA.go",

@@ -563,12 +563,15 @@ What a label is worth:
   skipped as `non_function_target`, and its caller **stays covered**, as in
   rustlabel. So a DevMap edge that sees through a callback is judged wrong
   without being wrong; precision is a **lower bound**.
-* A binding to a call's result (`const reload = useCallback(...)`, `export
-  default memo(Card)`, `lazy(() => import(...))`) is labelled only when DevMap
+* A binding to the result of a call that wraps a function (an arrow or
+  function argument, or a checkout function or class passed by name: `const
+  reload = useCallback(...)`, `export default memo(Card)`, `lazy(() =>
+  import(...))`) is labelled only when DevMap
   holds a callable symbol for the binding itself; otherwise a call or JSX tag
   of it is `wrapped_value`, unknown, because what the wrapper calls is the
   wrapper's business, and naming it as a value is skipped
-  (`non_function_target`).
+  (`non_function_target`). Any other call's result (`s.trim()`, `vi.fn()`) is
+  a plain value: a call of it is `non_function_target`.
 * **Implicit calls are not seen**: getters and setters, `toString` and
   `valueOf`, iterator protocols, `await` reaching `then`, and framework calls
   (React rendering a component it was handed). A union of two function values
