@@ -74,7 +74,7 @@ impl Resolver {
         ) {
             return skipped(&mut cache, key, error);
         }
-        let mut candidates = Vec::new();
+        let mut raw_candidates = Vec::new();
         let mut retained = 0u64;
         for (path, kind, candidate_family, identity) in hits {
             if family.admits(*candidate_family)
@@ -91,7 +91,7 @@ impl Resolver {
                 retained = retained.saturating_add(
                     (std::mem::size_of::<(String, String)>() + path.len() + identity.len()) as u64,
                 );
-                candidates.push((path.clone(), identity.to_string()));
+                raw_candidates.push((path.clone(), *kind, identity.to_string()));
             }
         }
         if let Err(error) = charge(
@@ -102,6 +102,16 @@ impl Resolver {
         ) {
             return skipped(&mut cache, key, error);
         }
+        if family == LangFamily::CStyle && raw_candidates.len() > 1 {
+            if let Some(unique_impl) = Self::collapse_cstyle_header_and_unique_impl(&raw_candidates)
+            {
+                raw_candidates = vec![unique_impl];
+            }
+        }
+        let mut candidates: Vec<(String, String)> = raw_candidates
+            .into_iter()
+            .map(|(path, _, identity)| (path, identity))
+            .collect();
         let declarations = candidates.len();
         candidates.sort();
         candidates.dedup();
@@ -150,6 +160,54 @@ impl Resolver {
         });
         cache.sets.insert(key, Arc::clone(&candidates));
         Ok(candidates)
+    }
+
+    /// Within `global_candidates` for `LangFamily::CStyle`, when surviving
+    /// visible candidates all share the same bare/qualified symbol name and
+    /// `SymbolKind` and consist of header declaration(s)
+    /// (`.h`/`.hh`/`.hpp`/`.hxx`/`.cuh`) plus **exactly one** non-header
+    /// implementation definition (`.cpp`/`.cc`/`.cxx`/`.C`/`.c`/`.m`/`.mm`/`.cu`),
+    /// collapse to that unique non-header definition.
+    ///
+    /// Two or more non-header definitions, two or more headers with no unique
+    /// non-header definition, differing qualified names, or mixed kinds
+    /// (`Function` + `Method`) return `None` so they remain strictly
+    /// `AmbiguousGlobal`.
+    fn collapse_cstyle_header_and_unique_impl(
+        candidates: &[(String, SymbolKind, String)],
+    ) -> Option<(String, SymbolKind, String)> {
+        let first = candidates.first()?;
+        if candidates.len() <= 1 {
+            return None;
+        }
+        let expected_kind = first.1;
+        fn canonical_sym(identity: &str) -> &str {
+            let tail = identity.rsplit_once("::").map_or(identity, |(_, sym)| sym);
+            devmap_extract::model::cfg_copy_base(tail).unwrap_or(tail)
+        }
+        let expected_sym = canonical_sym(&first.2);
+        let mut header_count = 0usize;
+        let mut unique_impl: Option<&(String, SymbolKind, String)> = None;
+        for item in candidates {
+            if item.1 != expected_kind || canonical_sym(&item.2) != expected_sym {
+                return None;
+            }
+            if cpp_using::is_cpp_header_file(&item.0) {
+                header_count += 1;
+            } else if cpp_using::is_cpp_impl_file(&item.0) {
+                if unique_impl.is_some() {
+                    return None;
+                }
+                unique_impl = Some(item);
+            } else {
+                return None;
+            }
+        }
+        if header_count >= 1 {
+            unique_impl.cloned()
+        } else {
+            None
+        }
     }
 
     /// Families whose declarations carry a visibility the extractor reads into

@@ -925,9 +925,9 @@ fn ledger_an_unbound_class_qualifier_keeps_its_row() {
     );
 }
 
-/// One written type is one site: `Map.Entry<String, String>` has one `Entry`.
+/// One written type is one site: `Map.Entry<String, String>` has one `Entry`
+/// (and still keeps one `Map` row for the unbound class qualifier).
 #[test]
-#[ignore = "NIT (pre-existing, unchanged): the extractor emits a Type reference for both the generic span and the leaf of `Map.Entry<..>`, so one site is two ledger rows on main and lane"]
 fn ledger_one_written_qualified_type_is_one_row() {
     let user =
         "package q;\nimport java.util.Map;\npublic class U {\n  Map.Entry<String, String> e;\n}\n";
@@ -943,13 +943,14 @@ fn ledger_one_written_qualified_type_is_one_row() {
         })
         .collect();
     let r = resolve_extractions(&exts);
-    let entries = ledger_names(&r, "q/U.java")
-        .iter()
-        .filter(|n| *n == "Entry")
-        .count();
-    assert!(
-        entries <= 1,
-        "references {refs:#?}\nledger {:#?}",
+    let names = ledger_names(&r, "q/U.java");
+    let entries = names.iter().filter(|n| *n == "Entry").count();
+    let maps = names.iter().filter(|n| *n == "Map").count();
+    assert_eq!(entries, 1, "references {refs:#?}\nledger {:#?}", ledger(&r));
+    assert_eq!(
+        maps,
+        1,
+        "unbound class qualifier Map keeps its 1 row: references {refs:#?}\nledger {:#?}",
         ledger(&r)
     );
 }

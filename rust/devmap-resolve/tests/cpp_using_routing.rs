@@ -835,3 +835,176 @@ fn header_decl_plus_unique_cpp_def_pair_resolves_to_cpp_def_but_multi_cpp_stays_
         "same-file caller in ops_cpu.cpp still binds SameFile"
     );
 }
+
+/// NIT-2 (`global_candidates` `.h` + unique non-header impl collapse):
+/// - A bare call with no `using` that falls through to `global_candidates`
+///   collapses `.h` declaration(s) + exactly one `.cpp` definition of the same
+///   qualified name and `SymbolKind` to that unique `.cpp` definition
+///   (`UniqueGlobal`), e.g. `benchmarks/cpp/single_ops.cpp -> scatter_add`.
+/// - 2+ `.cpp` definitions, 2+ headers with no unique `.cpp` definition, or
+///   mixed kinds (`Function` + `Method`) stay strictly `AmbiguousGlobal`.
+/// - A plain-C `.c` caller calling a `.h` + `.cpp` `Method` pair is still
+///   declined by `plain_c_caller_declines_method` even after collapse.
+#[test]
+fn global_candidates_collapses_cstyle_header_plus_unique_impl_and_keeps_ambiguity_and_plain_c_gate()
+{
+    // 1. `.h` (re-parsed as C++ via C++17 `namespace mlx::core`) + unique `.cpp`
+    //    definition collapses to `.cpp` via UniqueGlobal.
+    let ops_h = concat!(
+        "namespace mlx::core {\n",
+        "  int scatter_add(int a, int b);\n",
+        "  inline int scatter_add(int a) { return scatter_add(a, 0); }\n",
+        "}\n",
+    );
+    let ops_cpp = "namespace mlx::core { int scatter_add(int a, int b) { return a + b; } }\n";
+    let bench_cpp = "int run_bench(int a) { return scatter_add(a, 1); }\n";
+    let exts = [
+        extract_file("mlx/ops.h", ops_h),
+        extract_file("mlx/ops.cpp", ops_cpp),
+        extract_file("benchmarks/cpp/single_ops.cpp", bench_cpp),
+    ];
+    let pair_res = resolve_extractions(&exts);
+    assert!(
+        exts[0]
+            .symbols
+            .iter()
+            .any(|s| s.qualified_name == "mlx/ops.h::mlx.core.scatter_add"),
+        "precondition: ops.h must declare mlx/ops.h::mlx.core.scatter_add: {:?}",
+        exts[0]
+            .symbols
+            .iter()
+            .map(|s| (&s.name, &s.qualified_name, s.kind))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        calls_from(&pair_res, "benchmarks/cpp/single_ops.cpp"),
+        vec![(
+            "benchmarks/cpp/single_ops.cpp::run_bench".to_string(),
+            "mlx/ops.cpp::mlx.core.scatter_add".to_string(),
+            "UniqueGlobal".to_string(),
+        )],
+        "NIT-2: .h + unique .cpp pair must collapse to UniqueGlobal in global_candidates; ops_h={:?} ops_cpp={:?} unresolved={:?}",
+        exts[0]
+            .symbols
+            .iter()
+            .map(|s| (&s.name, &s.qualified_name, s.kind))
+            .collect::<Vec<_>>(),
+        exts[1]
+            .symbols
+            .iter()
+            .map(|s| (&s.name, &s.qualified_name, s.kind))
+            .collect::<Vec<_>>(),
+        unresolved_from(&pair_res, "benchmarks/cpp/single_ops.cpp", "scatter_add"),
+    );
+
+    // 2. Two `.cpp` definitions stay strictly AmbiguousGlobal.
+    let ops_cpu = "namespace mlx::core { int scatter_add(int a, int b) { return a + b; } }\n";
+    let ops_metal = "namespace mlx::core { int scatter_add(int a, int b) { return a - b; } }\n";
+    let two_cpp_res = resolve(&[
+        ("mlx/ops.h", ops_h),
+        ("mlx/ops_cpu.cpp", ops_cpu),
+        ("mlx/ops_metal.cpp", ops_metal),
+        ("benchmarks/cpp/single_ops.cpp", bench_cpp),
+    ]);
+    assert!(
+        calls_from(&two_cpp_res, "benchmarks/cpp/single_ops.cpp").is_empty(),
+        "NIT-2: two .cpp definitions must stay AmbiguousGlobal"
+    );
+    let two_cpp_rows =
+        unresolved_from(&two_cpp_res, "benchmarks/cpp/single_ops.cpp", "scatter_add");
+    assert_eq!(two_cpp_rows.len(), 1);
+    assert!(
+        matches!(
+            two_cpp_rows[0].resolution,
+            Resolution::AmbiguousGlobal { .. }
+        ),
+        "expected AmbiguousGlobal for 2 .cpp defs, got {:?}",
+        two_cpp_rows[0].resolution
+    );
+
+    // 3. Two headers with no non-header definition stay strictly AmbiguousGlobal.
+    let h1 = "namespace mlx::core { inline int hdr_only(int a) { return a; } }\n";
+    let h2 = "namespace mlx::core { inline int hdr_only(int a) { return a + 1; } }\n";
+    let hdr_caller = "int run_hdr(int a) { return hdr_only(a); }\n";
+    let two_hdr_res = resolve(&[
+        ("mlx/a.h", h1),
+        ("mlx/b.hpp", h2),
+        ("benchmarks/cpp/hdr_caller.cpp", hdr_caller),
+    ]);
+    assert!(
+        calls_from(&two_hdr_res, "benchmarks/cpp/hdr_caller.cpp").is_empty(),
+        "NIT-2: two headers with no unique impl must stay AmbiguousGlobal"
+    );
+    let two_hdr_rows = unresolved_from(&two_hdr_res, "benchmarks/cpp/hdr_caller.cpp", "hdr_only");
+    assert_eq!(two_hdr_rows.len(), 1);
+    assert!(
+        matches!(
+            two_hdr_rows[0].resolution,
+            Resolution::AmbiguousGlobal { .. }
+        ),
+        "expected AmbiguousGlobal for 2 headers only, got {:?}",
+        two_hdr_rows[0].resolution
+    );
+
+    // 4. Mixed kinds (Function in `.h` + Method in `.cpp`) stay strictly AmbiguousGlobal.
+    let fn_h = "inline int mix_op(int x) { return x; }\n";
+    let method_cpp = "class Box { public: int mix_op(int x) { return x; } };\n";
+    let mix_caller = "int run_mix(int x) { return mix_op(x); }\n";
+    let mix_res = resolve(&[
+        ("inc/mix.h", fn_h),
+        ("src/mix.cpp", method_cpp),
+        ("app/caller.cpp", mix_caller),
+    ]);
+    assert!(
+        calls_from(&mix_res, "app/caller.cpp").is_empty(),
+        "NIT-2: mixed Function + Method must stay AmbiguousGlobal"
+    );
+    let mix_rows = unresolved_from(&mix_res, "app/caller.cpp", "mix_op");
+    assert_eq!(mix_rows.len(), 1);
+    assert!(
+        matches!(mix_rows[0].resolution, Resolution::AmbiguousGlobal { .. }),
+        "expected AmbiguousGlobal for mixed kinds, got {:?}",
+        mix_rows[0].resolution
+    );
+
+    // 5. Plain-C `.c` calling a `.h` + `.cpp` `Method` pair is STILL declined by
+    //    `plain_c_caller_declines_method`, while a C++ caller binds the `.cpp` method.
+    let widget_h = "class Widget { public: int paint() { return 0; } };\n";
+    let widget_cpp = "int Widget::paint() { return 7; }\n";
+    let plain_c = "int c_entry(void) { return paint(); }\n";
+    let cpp_caller = "class Holder { public: int go() { return paint(); } };\n";
+    let gate_exts = [
+        extract_file("inc/widget.h", widget_h),
+        extract_file("src/widget.cpp", widget_cpp),
+        extract_file("c/plain.c", plain_c),
+        extract_file("cpp/holder.cpp", cpp_caller),
+    ];
+    assert!(
+        gate_exts[0]
+            .symbols
+            .iter()
+            .any(|s| s.qualified_name == "inc/widget.h::Widget.paint"),
+        "precondition: widget.h must declare inc/widget.h::Widget.paint"
+    );
+    assert!(
+        gate_exts[1]
+            .symbols
+            .iter()
+            .any(|s| s.qualified_name == "src/widget.cpp::Widget.paint"),
+        "precondition: widget.cpp must define src/widget.cpp::Widget.paint"
+    );
+    let gate_res = resolve_extractions(&gate_exts);
+    assert!(
+        calls_from(&gate_res, "c/plain.c").is_empty(),
+        "NIT-2: plain-C .c caller must STILL decline collapsed .h+.cpp Method via plain_c_caller_declines_method"
+    );
+    assert_eq!(
+        calls_from(&gate_res, "cpp/holder.cpp"),
+        vec![(
+            "cpp/holder.cpp::Holder.go".to_string(),
+            "src/widget.cpp::Widget.paint".to_string(),
+            "UniqueGlobal".to_string(),
+        )],
+        "NIT-2: C++ caller binds collapsed .h+.cpp Method to src/widget.cpp::Widget.paint"
+    );
+}

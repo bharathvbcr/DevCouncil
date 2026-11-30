@@ -141,6 +141,16 @@ pub(super) fn is_cpp_header_file(path: &str) -> bool {
     )
 }
 
+/// Whether `path` is a C/C++/Objective-C/CUDA non-header implementation file
+/// (`.cpp`/`.cc`/`.cxx`/`.C`/`.c`/`.m`/`.mm`/`.cu`).
+pub(super) fn is_cpp_impl_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    matches!(
+        lower.rsplit_once('.').map(|(_, ext)| ext),
+        Some("cpp" | "cc" | "cxx" | "c" | "m" | "mm" | "cu")
+    )
+}
+
 /// Within a single `(namespace, name)` bucket, when header declaration(s)
 /// coexist with a unique non-header implementation definition (e.g.
 /// `mlx/ops.h::mlx.core.zeros` + `mlx/ops.cpp::mlx.core.zeros`), prefer the

@@ -2318,6 +2318,26 @@ impl Resolver {
                     ));
                 }
 
+                // Java field/param/local declarations emit both a declaration-span
+                // `Type` reference carrying `assigned_to` (for `declared_types`
+                // receiver inference) and a leaf `Type` reference (`assigned_to: None`)
+                // on the written `type_identifier` inside that span. When the type is
+                // unresolved, only the written leaf owns the ledger row so one written
+                // type (`Map.Entry<String, String> e;`) produces one `Entry` row.
+                let mut java_type_leaf_spans: std::collections::HashMap<&str, Vec<(usize, usize)>> =
+                    std::collections::HashMap::new();
+                if ext.language == "java" {
+                    for reference in &ext.references {
+                        if reference.kind == ReferenceKind::Type && reference.assigned_to.is_none()
+                        {
+                            java_type_leaf_spans
+                                .entry(reference.name.as_str())
+                                .or_default()
+                                .push((reference.span.start_byte, reference.span.end_byte));
+                        }
+                    }
+                }
+
                 for reference in &ext.references {
                     if matches!(
                         reference.kind,
@@ -2403,6 +2423,24 @@ impl Resolver {
                     if ext.language == "java"
                         && reference.kind == ReferenceKind::TypeQualifier
                         && self.java_type_qualifier_is_package_segment(ext, reference)
+                    {
+                        continue;
+                    }
+                    // A Java declaration-level `assigned_to` `Type` reference (`langfields`)
+                    // duplicates the leaf `type_identifier` reference inside its span; let
+                    // the leaf own the single unresolved ledger row so one written type is
+                    // counted once (pre-existing NIT-3).
+                    if ext.language == "java"
+                        && reference.kind == ReferenceKind::Type
+                        && reference.assigned_to.is_some()
+                        && java_type_leaf_spans
+                            .get(reference.name.as_str())
+                            .is_some_and(|spans| {
+                                spans.iter().any(|&(start, end)| {
+                                    start >= reference.span.start_byte
+                                        && end <= reference.span.end_byte
+                                })
+                            })
                     {
                         continue;
                     }
