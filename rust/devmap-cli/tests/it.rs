@@ -21,6 +21,7 @@ mod a_build_names_its_parse_budget_outcome;
 mod a_call_blind_file_names_its_hole;
 mod a_damaged_store_is_reported_and_refused;
 mod a_dead_verdict_lands_on_an_unchanged_file_under_a_narrowed_write;
+mod a_disabled_rung_marks_the_store_partial;
 mod a_held_delta_writer_lock_holds_off_sync_delta;
 #[cfg(unix)]
 mod a_host_command_never_resolves_from_the_working_directory;

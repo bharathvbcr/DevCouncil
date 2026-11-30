@@ -120,13 +120,94 @@ pub fn make(s: Store) -> W { W(s) }\n";
 }
 
 #[test]
-#[ignore = "pre-existing on dbd0193a (path-qualified tuple-struct constructor `crate::a::Wrapper(s)` is not bound); out of scope for compiler-cheap-fixes, to be filed as a card"]
 fn rust_tuple_struct_wrapper_by_module_path_is_referenced() {
     let a = "pub struct Store;\npub struct Wrapper(pub Store);\n";
     let b = "pub fn make(s: crate::a::Store) -> crate::a::Wrapper { crate::a::Wrapper(s) }\n";
     let lib = "mod a;\nmod b;\n";
     let result = resolve(&[("src/lib.rs", lib), ("src/a.rs", a), ("src/b.rs", b)]);
     assert_constructs(&result, "make", "Wrapper");
+}
+
+#[test]
+fn rust_tuple_struct_wrapper_by_self_and_super_paths_no_namesake_leaks() {
+    let a = "pub struct Store;\npub struct Wrapper(pub Store);\n";
+    let b = "pub fn from_super(s: super::a::Store) -> super::a::Wrapper { super::a::Wrapper(s) }\n";
+    let other = "pub struct Store;\npub struct Wrapper(pub Store);\n";
+    let lib = "\
+mod a;
+mod b;
+mod other;
+pub fn from_self(s: self::a::Store) -> self::a::Wrapper { self::a::Wrapper(s) }
+mod sub {
+    pub mod hidden {
+        pub struct Store;
+        pub struct Wrapper(pub Store);
+    }
+    pub fn inline_self(s: self::hidden::Store) -> self::hidden::Wrapper { self::hidden::Wrapper(s) }
+    pub fn inline_super(s: super::a::Store) -> super::a::Wrapper { super::a::Wrapper(s) }
+}
+";
+    let result = resolve(&[
+        ("src/lib.rs", lib),
+        ("src/a.rs", a),
+        ("src/b.rs", b),
+        ("src/other.rs", other),
+    ]);
+    assert_constructs(&result, "from_self", "src/a.rs::Wrapper");
+    assert_constructs(&result, "from_super", "src/a.rs::Wrapper");
+    assert_constructs(&result, "inline_super", "src/a.rs::Wrapper");
+    assert_constructs(&result, "inline_self", "src/lib.rs::Wrapper");
+
+    for edge in &result.edges {
+        if matches!(
+            edge.source_symbol.as_str(),
+            s if s.ends_with("from_self") || s.ends_with("from_super") || s.ends_with("inline_super")
+        ) {
+            assert_ne!(
+                edge.target_file, "src/other.rs",
+                "namesake Wrapper in other.rs must not receive an edge: {edge:?}"
+            );
+            assert_ne!(
+                edge.target_file, "src/lib.rs",
+                "inline hidden::Wrapper must not receive an edge from a/b callers: {edge:?}"
+            );
+        }
+        if edge.source_symbol.ends_with("inline_self") {
+            assert_eq!(
+                edge.target_file, "src/lib.rs",
+                "inline self::hidden::Wrapper must stay in lib.rs: {edge:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rust_tuple_struct_self_path_inside_inline_module_shadows_root() {
+    let result = resolve(&[(
+        "src/lib.rs",
+        "pub mod a {\n    pub struct Wrapper(pub i32);\n}\n\
+         pub mod sub {\n\
+             pub mod a {\n\
+                 pub struct Wrapper(pub i32);\n\
+             }\n\
+             pub fn make(x: i32) -> self::a::Wrapper {\n\
+                 self::a::Wrapper(x)\n\
+             }\n\
+         }\n",
+    )]);
+    let edges = edges_from(&result, "make");
+    assert!(
+        !edges.iter().any(|e| e.target_symbol == "src/lib.rs::Wrapper"),
+        "self::a::Wrapper inside `mod sub` must resolve to sub::a::Wrapper, not root a::Wrapper: {:?}",
+        describe(&edges)
+    );
+    assert!(
+        edges.iter().any(|e| e.edge_kind == EdgeKind::References
+            && e.details.as_deref() == Some("Constructor")
+            && e.target_symbol.starts_with("src/lib.rs::Wrapper@")),
+        "expected Constructor ref to sub::a::Wrapper, got {:?}",
+        describe(&edges)
+    );
 }
 
 #[test]

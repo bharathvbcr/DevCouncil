@@ -382,10 +382,23 @@ pub struct Resolver {
     /// `<file>::<exported name>` -> the file that declares it, for
     /// `export { x } from './m'`. See `compute_reexport_chains`.
     reexport_chains: BTreeMap<String, String>,
-    /// Set when the glob expansion behind `reexport_chains` stopped at
-    /// `REEXPORT_GLOB_MAX_HOPS`, so the chains are a partial map. See
-    /// [`Self::reexport_glob_cutoff`].
+    /// Set when the glob expansion behind `reexport_chains` or restricted
+    /// Rust glob expansion stopped at `REEXPORT_GLOB_MAX_HOPS`, so the chains
+    /// are a partial map. See [`Self::reexport_glob_cutoff`].
     reexport_glob_cutoff: Option<ReexportGlobCutoff>,
+    /// Rust: `<file>::<local>` -> restricted re-export hop (`pub(crate)`,
+    /// `pub(super)`, `pub(in path)`), plus demoted `pub use` hops over
+    /// crate-/module-restricted declarations.
+    rust_restricted_reexports: BTreeMap<String, rust_site_scope::RustRestrictedHop>,
+    /// Rust: `<file>` -> module files glob-imported with restricted visibility.
+    rust_restricted_module_globs: BTreeMap<String, Vec<rust_site_scope::RustRestrictedGlobTarget>>,
+    /// Rust: `<file>::<local>` keys where a restricted explicit `use` and a
+    /// glob in the same file collide (or two globs publish different targets).
+    rust_glob_collisions: BTreeSet<String>,
+    /// Rust: `<file>::<local>` claimed by any restricted explicit `use`.
+    rust_restricted_claims: BTreeSet<String>,
+    /// Rust: demoted public-glob hops over restricted declarations.
+    rust_demoted_chains: BTreeMap<String, rust_site_scope::RustRestrictedHop>,
     /// Rust: `<file>` -> the module files its `pub use m::*;` globs name. A
     /// module path segment that is no child of a file may be a module one of
     /// these publishes (see `rust_module_through_globs`).
@@ -405,10 +418,9 @@ pub struct Resolver {
     /// one declaration it comes from (`None` when that is not one declaration).
     /// Present only when the index can prove the set whole.
     rust_glob_names: BTreeMap<(String, usize), rust_site_scope::GlobNames>,
-    /// Rust: a file a `#[path = "x.rs"] mod x;` declaration names -> the one
-    /// file that declares it. That file is the module's parent, whatever the
-    /// directory layout says (see `compute_rust_path_modules`).
-    rust_path_modules: BTreeMap<String, String>,
+    /// Root-down Rust crate-instance and module-parent graph (replaces `rust_path_modules`
+    /// and `rust_crate_src_root`).
+    rust_module_graph: rust_site_scope::RustModuleGraph,
     /// Rust: `<file>` -> the module files its `use m::*;` globs name, private
     /// ones included. A child module sees what its parent's private globs
     /// brought in, which `rust_module_globs` (the `pub use` surface) does not say.
@@ -811,6 +823,23 @@ pub struct Resolver {
     rust_import_targets: BTreeMap<(String, usize, String), (String, String)>,
     /// `(file, qualified name)` of the Rust bodies that sit under `#[cfg]`.
     rust_cfg_bodies: BTreeSet<(String, String)>,
+    /// Rust files whose payload predates the scope facts, and the reason each
+    /// abstains (§13 Q1 ruling).
+    rust_interim_files: BTreeMap<String, &'static str>,
+    /// Rungs switched off for this run by `DEVMAP_DISABLE_RUNG`, read once at
+    /// construction. See [`RUNG_DISABLE_ENV`].
+    disabled_rungs: BTreeSet<String>,
+    /// `(file, owner's last path segment, method)` -> every impl or trait block
+    /// that declares it (`R-inherent`).
+    rust_method_impls: BTreeMap<(String, String, String), Vec<rust_site_scope::RustImplRecord>>,
+    /// Rust files whose payload carries at least one `method_impls` row.
+    rust_impl_row_files: BTreeSet<String>,
+    /// Local names introduced by renamed Rust imports (`use a::Store as Db;`),
+    /// used to guard `type_methods.contains_key` fast paths without missing aliases.
+    rust_aliased_names: BTreeSet<String>,
+    /// `(file, local)` for any variable/parameter name starting with ASCII
+    /// uppercase so `Type::assoc_fn` skips triple-`format!` local checks when absent.
+    uppercase_local_names: BTreeSet<(String, String)>,
     /// Rust type name → the type it `Deref`s to; `None` when two indexed
     /// `impl Deref` blocks disagree about a type of that name.
     rust_deref_targets: BTreeMap<String, Option<String>>,
@@ -860,7 +889,84 @@ impl Default for Resolver {
     }
 }
 
+/// The environment variable that switches resolution rungs off, for measuring
+/// one rung's cost inside a single binary (a lane-alone perf gate): a comma-
+/// separated list of rung names, read once when a [`Resolver`] is built.
+///
+/// A run with it set is **not a real run**. Whoever builds a store with it
+/// must call [`Resolver::degraded_reason`] and mark the result `Partial` with
+/// that reason, so a measurement store can never pass as a real one.
+pub const RUNG_DISABLE_ENV: &str = "DEVMAP_DISABLE_RUNG";
+
+/// The rungs that honour [`RUNG_DISABLE_ENV`].
+pub const KNOWN_RUNGS: &[&str] = &["rust_type_path"];
+
+/// The rung name of the Rust name-scope / type-path rung.
+const RUST_TYPE_PATH_RUNG: &str = "rust_type_path";
+
 impl Resolver {
+    fn rungs_disabled_by_env() -> BTreeSet<String> {
+        std::env::var(RUNG_DISABLE_ENV)
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Switch a rung off for this resolver, as [`RUNG_DISABLE_ENV`] does.
+    pub fn disable_rung(&mut self, name: &str) {
+        self.disabled_rungs.insert(name.to_string());
+    }
+
+    pub(super) fn rung_enabled(&self, name: &str) -> bool {
+        !self.disabled_rungs.contains(name)
+    }
+
+    /// Why a store built by this resolver is not a real one, or `None` when no
+    /// rung was switched off: one clause per rung, in name order.
+    pub fn disabled_rungs_reason(&self) -> Option<String> {
+        if self.disabled_rungs.is_empty() {
+            return None;
+        }
+        let clauses: Vec<String> = self
+            .disabled_rungs
+            .iter()
+            .map(|name| {
+                let unknown = if KNOWN_RUNGS.contains(&name.as_str()) {
+                    ""
+                } else {
+                    " (no such rung: nothing was disabled)"
+                };
+                format!("rung `{name}` disabled by `{RUNG_DISABLE_ENV}`{unknown}")
+            })
+            .collect();
+        Some(clauses.join("; "))
+    }
+
+    /// Why a store built by this resolver is not a complete one, or `None`:
+    /// a rung switched off ([`Self::disabled_rungs_reason`]), and Rust files
+    /// whose payload predates the scope facts, which abstain on every type path
+    /// until `devmap build --full` re-extracts them.
+    pub fn degraded_reason(&self) -> Option<String> {
+        let disabled = self.disabled_rungs_reason();
+        if !self.rung_enabled(RUST_TYPE_PATH_RUNG) {
+            return disabled;
+        }
+        let interim = (!self.rust_interim_files.is_empty()).then(|| {
+            format!(
+                "{} Rust file(s) carry payloads from before the Rust scope facts, so their \
+                 `Type::f()` calls abstain until `devmap build --full` re-extracts them",
+                self.rust_interim_files.len()
+            )
+        });
+        match (disabled, interim) {
+            (Some(rungs), Some(interim)) => Some(format!("{rungs}; {interim}")),
+            (rungs, interim) => rungs.or(interim),
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             symbol_index: BTreeMap::new(),
@@ -882,12 +988,17 @@ impl Resolver {
             unexported_symbols: BTreeSet::new(),
             reexport_chains: BTreeMap::new(),
             reexport_glob_cutoff: None,
+            rust_restricted_reexports: BTreeMap::new(),
+            rust_restricted_module_globs: BTreeMap::new(),
+            rust_glob_collisions: BTreeSet::new(),
+            rust_restricted_claims: BTreeSet::new(),
+            rust_demoted_chains: BTreeMap::new(),
             rust_module_globs: BTreeMap::new(),
             rust_opaque_publishers: BTreeSet::new(),
             rust_crate_macros: BTreeMap::new(),
             rust_crate_of_file: BTreeMap::new(),
             rust_glob_names: BTreeMap::new(),
-            rust_path_modules: BTreeMap::new(),
+            rust_module_graph: rust_site_scope::RustModuleGraph::default(),
             rust_scope_globs: BTreeMap::new(),
             rust_scope_named: BTreeMap::new(),
             default_exports: BTreeMap::new(),
@@ -969,6 +1080,12 @@ impl Resolver {
             rust_site_scope: BTreeMap::new(),
             rust_import_targets: BTreeMap::new(),
             rust_cfg_bodies: BTreeSet::new(),
+            rust_interim_files: BTreeMap::new(),
+            disabled_rungs: Self::rungs_disabled_by_env(),
+            rust_method_impls: BTreeMap::new(),
+            rust_impl_row_files: BTreeSet::new(),
+            rust_aliased_names: BTreeSet::new(),
+            uppercase_local_names: BTreeSet::new(),
             rust_deref_targets: BTreeMap::new(),
             rust_blanket_methods: BTreeMap::new(),
             max_indexed_path_depth: 0,

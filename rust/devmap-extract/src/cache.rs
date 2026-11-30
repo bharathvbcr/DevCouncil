@@ -929,7 +929,15 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// payloads, so they land under a number no branch stamped. A v105 cache row
 /// would serve C-parsed C++ headers, miss typedef/using symbols, omit
 /// `tu_private_statics`, and keep colliding C-family IDs.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "106";
+///
+/// v107 is the Rust lane (lrust/integrate) on top of v106: Rust `impl` / `trait` method
+/// metadata (`RustScopeFacts.method_impls`) for `R-inherent` ranking and `dyn`
+/// trait filtering, and `#[cfg_attr(...)]` byte spans (`cfg_attr_spans`) kept
+/// apart from `#[cfg(...)]` gating spans (`cfg_spans`).
+/// That lane also stamped its rows "103", so they land under a number no
+/// branch stamped. A v106 row lacks `method_impls` and reads `cfg_attr`
+/// spans as `cfg` gates.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "107";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

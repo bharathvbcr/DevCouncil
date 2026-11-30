@@ -2036,11 +2036,11 @@
         "found": 2,
         "truly_dead": 2
       },
-      "devmap_commit": "155f2e824092643a8846c7164d7e65c7fea45774",
-      "expected_edge_rows": 60,
-      "forbid_any_tier_rows": 3,
-      "forbid_rows": 7,
-      "high_edges_correct": 59,
+      "devmap_commit": "51c311e560abd989d19bc6e0ec33c4dc4bf2d5b1",
+      "expected_edge_rows": 64,
+      "forbid_any_tier_rows": 4,
+      "forbid_rows": 10,
+      "high_edges_correct": 63,
       "high_edges_false": 0,
       "honest_miss": {
         "absent": 0,
@@ -2048,7 +2048,7 @@
         "recorded": 0
       },
       "precision_at_0.9": 1.0,
-      "present": 60,
+      "present": 64,
       "recall": 1.0
     },
     "kotlin": {
@@ -2058,7 +2058,7 @@
         "found": 1,
         "truly_dead": 1
       },
-      "devmap_commit": "155f2e824092643a8846c7164d7e65c7fea45774",
+      "devmap_commit": "51c311e560abd989d19bc6e0ec33c4dc4bf2d5b1",
       "expected_edge_rows": 70,
       "forbid_any_tier_rows": 5,
       "forbid_rows": 13,
@@ -2080,7 +2080,7 @@
         "found": 102,
         "truly_dead": 102
       },
-      "devmap_commit": "155f2e824092643a8846c7164d7e65c7fea45774",
+      "devmap_commit": "51c311e560abd989d19bc6e0ec33c4dc4bf2d5b1",
       "expected_edge_rows": 79,
       "forbid_any_tier_rows": 30,
       "forbid_rows": 44,
@@ -2098,24 +2098,24 @@
     "rust": {
       "dead": {
         "confident_false": 0,
-        "confident_rows": 1,
-        "found": 1,
-        "truly_dead": 1
+        "confident_rows": 2,
+        "found": 2,
+        "truly_dead": 2
       },
-      "devmap_commit": "155f2e824092643a8846c7164d7e65c7fea45774",
+      "devmap_commit": "51c311e560abd989d19bc6e0ec33c4dc4bf2d5b1",
       "expected_edge_rows": 203,
       "forbid_any_tier_rows": 69,
       "forbid_rows": 82,
-      "high_edges_correct": 192,
-      "high_edges_false": 4,
+      "high_edges_correct": 193,
+      "high_edges_false": 2,
       "honest_miss": {
-        "absent": 2,
+        "absent": 1,
         "rate": 1.0,
-        "recorded": 2
+        "recorded": 1
       },
-      "precision_at_0.9": 0.98,
-      "present": 201,
-      "recall": 0.99
+      "precision_at_0.9": 0.99,
+      "present": 202,
+      "recall": 0.995
     },
     "swift": {
       "dead": {
@@ -2124,7 +2124,7 @@
         "found": 2,
         "truly_dead": 2
       },
-      "devmap_commit": "155f2e824092643a8846c7164d7e65c7fea45774",
+      "devmap_commit": "51c311e560abd989d19bc6e0ec33c4dc4bf2d5b1",
       "expected_edge_rows": 117,
       "forbid_any_tier_rows": 10,
       "forbid_rows": 17,
@@ -2146,7 +2146,7 @@
         "found": 4,
         "truly_dead": 4
       },
-      "devmap_commit": "155f2e824092643a8846c7164d7e65c7fea45774",
+      "devmap_commit": "51c311e560abd989d19bc6e0ec33c4dc4bf2d5b1",
       "expected_edge_rows": 111,
       "forbid_any_tier_rows": 31,
       "forbid_rows": 33,

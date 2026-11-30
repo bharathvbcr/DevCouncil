@@ -208,6 +208,8 @@ mod rust_missing_scope_facts;
 #[cfg(feature = "parse")]
 mod rust_module_paths;
 #[cfg(feature = "parse")]
+mod rust_name_scope;
+#[cfg(feature = "parse")]
 mod rust_qualified_path_calls;
 #[cfg(feature = "parse")]
 mod rust_qualified_super_calls;
@@ -217,6 +219,8 @@ mod rust_same_file_typed_receiver;
 mod rust_self_type;
 #[cfg(feature = "parse")]
 mod rust_trait_dispatch;
+#[cfg(feature = "parse")]
+mod rust_type_paths;
 #[cfg(feature = "parse")]
 mod same_file_type_position;
 #[cfg(feature = "parse")]
@@ -334,6 +338,10 @@ mod attack_resolver_bundle4;
 #[cfg(feature = "parse")]
 mod attack_resolver_bundle5;
 #[cfg(feature = "parse")]
+mod attack_rust_reexport_r2;
+#[cfg(feature = "parse")]
+mod attack_rust_visibility_k;
+#[cfg(feature = "parse")]
 mod attack_swift_residue;
 #[cfg(feature = "parse")]
 mod attack_tsj_edges;
@@ -344,3 +352,5 @@ mod field_declared_type_leak_across_classes;
 #[cfg(feature = "parse")]
 mod java_route_verdict;
 mod rust_compile_fail_record;
+#[cfg(feature = "parse")]
+mod rust_item_visibility;

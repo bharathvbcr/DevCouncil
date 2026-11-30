@@ -301,3 +301,44 @@ impl Other for Concrete {{}}\npub fn caller(c: &Concrete) -> u8 {{\n    c.tmpl()
         r.edges
     );
 }
+
+#[test]
+fn dyn_trait_dispatch_ignores_unrelated_trait_or_inherent_impls_of_same_method_name() {
+    let src = "\
+pub trait Ta {
+    fn run(&self) -> u8;
+}
+pub trait Tb {
+    fn run(&self) -> u8;
+}
+pub struct OnlyA;
+impl Ta for OnlyA {
+    fn run(&self) -> u8 { 1 }
+}
+pub struct Unrelated;
+impl Tb for Unrelated {
+    fn run(&self) -> u8 { 2 }
+}
+impl Unrelated {
+    pub fn run(&self) -> u8 { 3 }
+}
+pub fn call_dyn(x: &dyn Ta) -> u8 {
+    x.run()
+}
+";
+    let r = resolve(&[("src/lib.rs", src)]);
+    assert!(
+        r.has("src/lib.rs::call_dyn", "src/lib.rs::Ta.run"),
+        "{:?}",
+        r.from("src/lib.rs::call_dyn")
+    );
+    let dispatched: Vec<_> = r
+        .from("src/lib.rs::call_dyn")
+        .into_iter()
+        .filter(|e| e.1.contains("Unrelated"))
+        .collect();
+    assert!(
+        dispatched.is_empty(),
+        "dyn Ta must not dispatch into Unrelated's Tb/inherent impls: {dispatched:?}"
+    );
+}

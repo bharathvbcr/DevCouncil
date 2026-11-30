@@ -721,6 +721,17 @@ Run the runner before any DevMap release and after a change to
 `treesitter.rs`, `langcalls/`, `langdecl/`, `resolver.rs` or `liveness.rs` that
 touches the language.
 
+### Lappi Rust call-resolution bar (`ft-5ec7b111`, closed)
+
+Standing rule: any "no callers" claim in a language whose measured net
+call-resolution rate sits below full coverage requires a second signal (such as
+`rg` or `devmap search`) before acting on absence. For Rust on `Lappi-decision`,
+the measured bar is **52.8% net (528 permille)** (measured on CLI `0.2.4`, store
+schema `27`, up from `28.9%` at generation `3460`), and the struct-literal
+reference miss (`FileRecord { .. }` / `Self { .. }`) is already fixed in
+`ec243008` (extraction schema `73`). Neither `ft-5ec7b111` nor `ec243008` is
+still open.
+
 ## The labelled dead record
 
 `record.json`'s `corpora` holds the labelled dead record (2026-10-10): 20

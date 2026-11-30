@@ -1,0 +1,85 @@
+rustc 1.99.0 (b940084d7 2026-09-28)
+-- R-use-scope
+$ rustc --edition 2021 -A warnings  -o <scratch>/us1 docs/devmap/design/probes/rust-type-paths/use-scope/us1.rs
+us1 exit=0 run=[one=1 two=2 top=1]
+$ rustc --edition 2021 -A warnings  -o <scratch>/us1n docs/devmap/design/probes/rust-type-paths/use-scope/us1n.rs
+us1n exit=1 errors=1 codes=[ 1 error[E0308];] first=[error[E0308]: mismatched types]
+$ rustc --edition 2021 -A warnings  -o <scratch>/us2 docs/devmap/design/probes/rust-type-paths/use-scope/us2.rs
+us2 exit=1 errors=1 codes=[ 1 error[E0433];] first=[error[E0433]: cannot find type `Store` in this scope]
+$ rustc --edition 2021 -A warnings  -o <scratch>/us3 docs/devmap/design/probes/rust-type-paths/use-scope/us3.rs
+us3 exit=1 errors=1 codes=[ 1 error[E0433];] first=[error[E0433]: cannot find type `Store` in this scope]
+$ rustc --edition 2021 -A warnings  -o <scratch>/us4 docs/devmap/design/probes/rust-type-paths/use-scope/us4.rs
+us4 exit=0 run=[f=2 g=1]
+$ rustc --edition 2021 -A warnings  -o <scratch>/us5 docs/devmap/design/probes/rust-type-paths/use-scope/us5.rs
+us5 exit=1 errors=1 codes=[ 1 error[E0252];] first=[error[E0252]: the name `Store` is defined multiple times]
+$ rustc --edition 2021 -A warnings  -o <scratch>/us6 docs/devmap/design/probes/rust-type-paths/use-scope/us6.rs
+us6 exit=0 run=[viaglob=1 override=2]
+$ rustc --edition 2021 -A warnings  -o <scratch>/us7 docs/devmap/design/probes/rust-type-paths/use-scope/us7.rs
+us7 exit=0 run=[f=2 g=1]
+$ rustc --edition 2021 -A warnings  -o <scratch>/us8 docs/devmap/design/probes/rust-type-paths/use-scope/us8.rs
+us8 exit=0 run=[f=(1, 2)]
+$ rustc --edition 2021 -A warnings  -o <scratch>/us9 docs/devmap/design/probes/rust-type-paths/use-scope/us9.rs
+us9 exit=0 run=[f=1]
+$ rustc --edition 2021 -A warnings  -o <scratch>/us10 docs/devmap/design/probes/rust-type-paths/use-scope/us10.rs
+us10 exit=0 run=[f=2]
+-- R-cfg
+$ rustc --edition 2021 -A warnings --cfg arm_a -o <scratch>/cf1-a docs/devmap/design/probes/rust-type-paths/cfg/cf1.rs
+cf1-a exit=0 run=[1]
+$ rustc --edition 2021 -A warnings --cfg arm_b -o <scratch>/cf1-b docs/devmap/design/probes/rust-type-paths/cfg/cf1.rs
+cf1-b exit=0 run=[2]
+$ rustc --edition 2021 -A warnings  -o <scratch>/cf1-none docs/devmap/design/probes/rust-type-paths/cfg/cf1.rs
+cf1-none exit=1 errors=1 codes=[ 1 error[E0433];] first=[error[E0433]: cannot find type `Store` in this scope]
+$ rustc --edition 2021 -A warnings --cfg arm_a --cfg arm_b -o <scratch>/cf1-both docs/devmap/design/probes/rust-type-paths/cfg/cf1.rs
+cf1-both exit=1 errors=1 codes=[ 1 error[E0252];] first=[error[E0252]: the name `Store` is defined multiple times]
+$ rustc --edition 2021 -A warnings  -o <scratch>/cf2-off docs/devmap/design/probes/rust-type-paths/cfg/cf2.rs
+cf2-off exit=0 run=[1]
+$ rustc --edition 2021 -A warnings --cfg arm_b -o <scratch>/cf2-on docs/devmap/design/probes/rust-type-paths/cfg/cf2.rs
+cf2-on exit=1 errors=1 codes=[ 1 error[E0252];] first=[error[E0252]: the name `Store` is defined multiple times]
+$ rustc --edition 2021 -A warnings  -o <scratch>/cf3-off docs/devmap/design/probes/rust-type-paths/cfg/cf3.rs
+cf3-off exit=0 run=[1]
+$ rustc --edition 2021 -A warnings --cfg arm_b -o <scratch>/cf3-on docs/devmap/design/probes/rust-type-paths/cfg/cf3.rs
+cf3-on exit=0 run=[2]
+$ rustc --edition 2021 -A warnings --cfg arm_a -o <scratch>/cf4-a docs/devmap/design/probes/rust-type-paths/cfg/cf4.rs
+cf4-a exit=0 run=[1]
+$ rustc --edition 2021 -A warnings --cfg arm_b -o <scratch>/cf4-b docs/devmap/design/probes/rust-type-paths/cfg/cf4.rs
+cf4-b exit=0 run=[2]
+$ rustc --edition 2021 -A warnings --cfg arm_a --cfg arm_b -o <scratch>/cf4-both docs/devmap/design/probes/rust-type-paths/cfg/cf4.rs
+cf4-both exit=1 errors=1 codes=[ 1 error[E0428];] first=[error[E0428]: the name `imp` is defined multiple times]
+$ rustc --edition 2021 -A warnings  -o <scratch>/cf5-host docs/devmap/design/probes/rust-type-paths/cfg/cf5.rs
+cf5-host exit=0 run=[1]
+-- R-inherent
+$ rustc --edition 2021 -A warnings  -o <scratch>/ih1 docs/devmap/design/probes/rust-type-paths/inherent/ih1.rs
+ih1 exit=0 run=[1]
+$ rustc --edition 2021 -A warnings  -o <scratch>/ih2 docs/devmap/design/probes/rust-type-paths/inherent/ih2.rs
+ih2 exit=0 run=[1]
+$ rustc --edition 2021 -A warnings  -o <scratch>/ih3 docs/devmap/design/probes/rust-type-paths/inherent/ih3.rs
+ih3 exit=0 run=[2]
+$ rustc --edition 2021 -A warnings  -o <scratch>/ih4 docs/devmap/design/probes/rust-type-paths/inherent/ih4.rs
+ih4 exit=1 errors=1 codes=[ 1 error[E0790];] first=[error[E0790]: cannot call associated function on trait without specifying the corresponding `impl` type]
+$ rustc --edition 2021 -A warnings  -o <scratch>/ih5 docs/devmap/design/probes/rust-type-paths/inherent/ih5.rs
+ih5 exit=0 run=[2]
+$ rustc --edition 2021 -A warnings  -o <scratch>/ih5n docs/devmap/design/probes/rust-type-paths/inherent/ih5n.rs
+ih5n exit=1 errors=1 codes=[ 1 error[E0599];] first=[error[E0599]: no associated function or constant named `f` found for struct `Typ` in the current scope]
+$ rustc --edition 2021 -A warnings  -o <scratch>/ih6 docs/devmap/design/probes/rust-type-paths/inherent/ih6.rs
+ih6 exit=0 run=[one=1 two=2]
+$ rustc --edition 2021 -A warnings  -o <scratch>/ih6n docs/devmap/design/probes/rust-type-paths/inherent/ih6n.rs
+ih6n exit=1 errors=1 codes=[ 1 error[E0034];] first=[error[E0034]: multiple applicable items in scope]
+$ rustc --edition 2021 -A warnings  -o <scratch>/ih7 docs/devmap/design/probes/rust-type-paths/inherent/ih7.rs
+ih7 exit=1 errors=2 codes=[ 1 error[E0034]; 1 error[E0592];] first=[error[E0592]: duplicate definitions with name `f`]
+$ rustc --edition 2021 -A warnings  -o <scratch>/ih8 docs/devmap/design/probes/rust-type-paths/inherent/ih8.rs
+ih8 exit=0 run=[1 2]
+$ rustc --edition 2021 -A warnings --cfg arm_a -o <scratch>/ih9-a docs/devmap/design/probes/rust-type-paths/inherent/ih9.rs
+ih9-a exit=0 run=[1]
+$ rustc --edition 2021 -A warnings --cfg arm_b -o <scratch>/ih9-b docs/devmap/design/probes/rust-type-paths/inherent/ih9.rs
+ih9-b exit=0 run=[2]
+$ rustc --edition 2021 -A warnings --cfg arm_a --cfg arm_b -o <scratch>/ih9-both docs/devmap/design/probes/rust-type-paths/inherent/ih9.rs
+ih9-both exit=1 errors=2 codes=[ 1 error[E0034]; 1 error[E0592];] first=[error[E0592]: duplicate definitions with name `f`]
+-- R-inline
+$ rustc --edition 2021 -A warnings  -o <scratch>/il1 docs/devmap/design/probes/rust-type-paths/inline/il1.rs
+il1 exit=0 run=[true]
+$ rustc --edition 2021 -A warnings  -o <scratch>/il2 docs/devmap/design/probes/rust-type-paths/inline/il2.rs
+il2 exit=1 errors=1 codes=[ 1 error[E0433];] first=[error[E0433]: cannot find type `Error` in this scope]
+$ rustc --edition 2021 -A warnings  -o <scratch>/il3 docs/devmap/design/probes/rust-type-paths/inline/il3.rs
+il3 exit=0 run=[1]
+$ rustc --edition 2021 -A warnings  -o <scratch>/il4 docs/devmap/design/probes/rust-type-paths/inline/il4.rs
+il4 exit=0 run=[3]

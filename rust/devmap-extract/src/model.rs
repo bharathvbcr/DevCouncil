@@ -1874,7 +1874,11 @@ pub struct RustMacroFacts {
 /// meets a lower number must not trust the absence of anything in them. The
 /// comparison is `>=`, so a resolver that meets a *higher* number trusts the
 /// facts as they are: a downgraded binary reads facts newer than it understands.
-pub const RUST_MACRO_FACTS_VERSION: u32 = 1;
+///
+/// v2 adds [`RustScopeFacts::method_impls`], [`RustScopeFacts::cfg_attr_spans`],
+/// and `cfg_spans` coverage for `struct_item` / `enum_item` / `trait_item` /
+/// `type_item`.
+pub const RUST_MACRO_FACTS_VERSION: u32 = 2;
 
 /// The module a Rust `mod` declaration names, read from the declaration's own
 /// text (`ExtractedImport::raw_import`, which for a `mod_item` is the whole item
@@ -1960,6 +1964,42 @@ mod rust_mod_declaration_name_tests {
     }
 }
 
+/// Which kind of block a Rust method is written in.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum RustImplKind {
+    /// `impl Type { fn f() }`.
+    Inherent,
+    /// `impl Trait for Type { fn f() }`.
+    TraitImpl {
+        /// The trait path as written (`Make`, `crate::m::Make`), generics stripped.
+        trait_path: String,
+    },
+    /// `trait Trait { fn f(); }`, with or without a default body.
+    TraitDecl,
+}
+
+/// One method of an `impl` or `trait` block, for telling inherent methods
+/// apart from trait implementations and trait declarations (`R-inherent`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RustMethodImpl {
+    /// The block's owner aligned with `enclosing_type_name`: the `impl`'s type
+    /// (generics stripped, e.g. `Store` or `m::Store`), the trait's name for a
+    /// `trait` block, or `fn_name.Type` for a function-local type.
+    pub owner: String,
+    pub method_name: String,
+    pub kind: RustImplKind,
+    /// The inline module path (`outer::inner`) holding the block; empty for
+    /// the file module or a function-local block.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub module: String,
+    /// True when an inherent `impl` carries generic type arguments on its self
+    /// type (`impl Foo<u8>`), distinguishing separate specializations from
+    /// plain repeated/cfg blocks (`impl Resolver`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub specialized: bool,
+    pub span: TextRange,
+}
+
 /// Rust facts the symbol table cannot carry. See [`Extraction::rust_scope_facts`].
 ///
 /// The extractor files an inline module's items, and the items of a function
@@ -1981,11 +2021,25 @@ pub struct RustScopeFacts {
     /// attribute: two bodies of one method that both sit in such spans are
     /// alternatives, not two impls.
     pub cfg_spans: Vec<(usize, usize)>,
+    /// Spans of the functions, impl blocks, modules and `use` items carrying
+    /// `#[cfg_attr(..)]` directly above them, kept separate from `cfg_spans`
+    /// so `#[cfg_attr]` does not gate `R-cfg` while macro-rebinding checks
+    /// continue to observe it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cfg_attr_spans: Vec<(usize, usize)>,
     /// The macros invoked in item or statement position and the ones defined.
     /// `None` is "not recorded" (a payload written before they were), which a
     /// reader must treat as unknown, never as "no macros".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macros: Option<RustMacroFacts>,
+    /// Every method written in an `impl` or `trait` block, carrying whether it
+    /// belongs to an inherent impl, a trait impl, or a trait declaration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub method_impls: Vec<RustMethodImpl>,
+    /// `(call start byte, spent_supers)` for `super::..` call receivers inside
+    /// inline modules whose leading `super`s were absorbed into `self::..`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absorbed_super_sites: Vec<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

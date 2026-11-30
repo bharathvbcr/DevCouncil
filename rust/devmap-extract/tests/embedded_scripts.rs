@@ -1135,8 +1135,10 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // routing, `typedef`/`using` Struct symbols, `tu_private_statics`, C-family
     // type-vs-callable and `#if` copy disambiguation, C++ namespace IDs,
     // ObjC `-`/`+` & category IDs, and `.mm` C++ member recovery (see cache.rs).
+    // v107 adds the Rust lane: `method_impls` and `cfg_attr_spans` split from
+    // `cfg_spans` in `RustScopeFacts` (see cache.rs).
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "106",
+        EXTRACTION_SCHEMA_VERSION, "107",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

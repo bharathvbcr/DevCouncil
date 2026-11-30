@@ -2172,6 +2172,8 @@ fn is_namesake_veto_row(row: &UnresolvedReference) -> bool {
     ) && match &row.resolution {
         Resolution::Unresolved { reason } => {
             reason != "implicit receiver method is overridden by an indexed subtype"
+                && !(row.class == UnresolvedClass::LocalBinding
+                    && reason.starts_with("no resolution rung matched Type reference "))
         }
         _ => true,
     }

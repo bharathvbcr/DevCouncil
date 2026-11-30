@@ -815,6 +815,7 @@ impl Resolver {
                     LangFamily::CStyle,
                     caller,
                     callee,
+                    call.span.start_byte,
                 ) {
                     match answer {
                         ImplicitReceiverAnswer::Unique {

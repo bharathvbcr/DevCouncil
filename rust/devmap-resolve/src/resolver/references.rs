@@ -31,7 +31,20 @@ impl Resolver {
         // when this module has no such free item, is what keeps the value-self
         // rung below from returning on a miss before the path is considered.
         if family == LangFamily::Rust && Self::rust_module_self_path(receiver) {
+            let site = Site::of(reference.span.start_byte);
             if let Some(target) = self.rust_file_level_function(&ext.file_path, name) {
+                if matches!(
+                    self.rust_path_value_ref_visible_at(
+                        family,
+                        &ext.file_path,
+                        site,
+                        &ext.file_path,
+                        &target
+                    ),
+                    super::rust_site_scope::RustVisResult::Hidden { .. }
+                ) {
+                    return None;
+                }
                 let shown = target.clone();
                 return Some(self.reference_edge(
                     ext,
@@ -44,16 +57,29 @@ impl Resolver {
                     },
                 ));
             }
-            if let Some(found) = self.rust_qualified_call(&ext.file_path, "self", name, true) {
-                if let Some((target_file, target_symbol)) = found.target() {
-                    return Some(self.reference_edge(
-                        ext,
+            if let Some(found) =
+                self.rust_qualified_call(&ext.file_path, "self", name, true, site, true)
+            {
+                let (target_file, target_symbol) = found.target()?;
+                if matches!(
+                    self.rust_path_value_ref_visible_at(
+                        family,
+                        &ext.file_path,
+                        site,
                         target_file,
-                        target_symbol,
-                        reference,
-                        found.clone(),
-                    ));
+                        target_symbol
+                    ),
+                    super::rust_site_scope::RustVisResult::Hidden { .. }
+                ) {
+                    return None;
                 }
+                return Some(self.reference_edge(
+                    ext,
+                    target_file,
+                    target_symbol,
+                    reference,
+                    found.clone(),
+                ));
             }
             return None;
         }
@@ -179,29 +205,44 @@ impl Resolver {
             && receiver.starts_with(|ch: char| ch.is_ascii_uppercase())
             && binding.is_none()
         {
-            let key = (family, receiver.to_string(), name.to_string());
-            if let Some((target_file, target_symbol)) =
-                self.type_methods.get(&key).and_then(|hits| {
-                    self.type_method_target(
+            let site = Site::of(reference.span.start_byte);
+            let picked = if self.rung_enabled(super::RUST_TYPE_PATH_RUNG) {
+                self.rust_type_value_target(&ext.file_path, receiver, name, site)
+            } else {
+                let key = (family, receiver.to_string(), name.to_string());
+                self.type_methods
+                    .get(&key)
+                    .and_then(|hits| self.type_method_target(&ext.file_path, receiver, hits, site))
+                    .map(|(f, s)| (f.to_string(), s.to_string()))
+            };
+            if let Some((target_file, target_symbol)) = picked {
+                if matches!(
+                    self.rust_type_and_member_visible_at(
+                        family,
                         &ext.file_path,
+                        site,
+                        &target_file,
                         receiver,
-                        hits,
-                        Site::of(reference.span.start_byte),
-                    )
-                })
-            {
+                        &target_symbol,
+                    ),
+                    super::rust_site_scope::RustVisResult::Hidden { .. }
+                ) {
+                    return None;
+                }
+                let qualified = self.qualified_for(&target_file, &target_symbol);
                 return Some(self.reference_edge(
                     ext,
-                    target_file,
-                    target_symbol,
+                    &target_file,
+                    &target_symbol,
                     reference,
                     Resolution::ReceiverType {
-                        target_symbol: self.qualified_for(target_file, target_symbol),
-                        target_file: target_file.to_string(),
+                        target_symbol: qualified,
+                        target_file: target_file.clone(),
                         receiver_type: receiver.to_string(),
                     },
                 ));
             }
+            return None;
         }
 
         // Swift: `Meter.privDouble` passed by name is a member of the type the
@@ -244,6 +285,7 @@ impl Resolver {
         // a function in the one file that path names. A bare first segment is a
         // module only when nothing here binds that name.
         if family == LangFamily::Rust && !Self::receiver_is_self(receiver) {
+            let site = Site::of(reference.span.start_byte);
             let bare_root_is_free = !Self::is_plain_ident(receiver)
                 || (binding.is_none()
                     && !self.root_is_a_value(
@@ -255,22 +297,28 @@ impl Resolver {
                         receiver,
                         None,
                     )
-                    && !self
-                        .import_bindings
-                        .get(&ext.file_path)
-                        .is_some_and(|bindings| bindings.contains_key(receiver)));
+                    && !self.rust_import_rung_declines(family, &ext.file_path, receiver, site)
+                    && self
+                        .import_binding_for_site(
+                            family,
+                            &ext.file_path,
+                            reference.enclosing_symbol.as_deref(),
+                            receiver,
+                            site,
+                        )
+                        .is_none());
             if bare_root_is_free {
-                if let Some(found) = self.rust_qualified_call(&ext.file_path, receiver, name, true)
+                if let Some(found) =
+                    self.rust_qualified_call(&ext.file_path, receiver, name, true, site, true)
                 {
-                    if let Some((target_file, target_symbol)) = found.target() {
-                        return Some(self.reference_edge(
-                            ext,
-                            target_file,
-                            target_symbol,
-                            reference,
-                            found.clone(),
-                        ));
-                    }
+                    let (target_file, target_symbol) = found.target()?;
+                    return Some(self.reference_edge(
+                        ext,
+                        target_file,
+                        target_symbol,
+                        reference,
+                        found.clone(),
+                    ));
                 }
             }
         }
@@ -300,7 +348,13 @@ impl Resolver {
                 Self::read_members(family, name)
                     .into_iter()
                     .find_map(|member| {
-                        self.implicit_receiver_target(&ext.file_path, family, caller, &member)
+                        self.implicit_receiver_target(
+                            &ext.file_path,
+                            family,
+                            caller,
+                            &member,
+                            reference.span.start_byte,
+                        )
                     })
             })?;
             match answer {
@@ -436,8 +490,37 @@ impl Resolver {
         if !self.module_member_admitted(&ext.file_path, receiver, name) {
             return None;
         }
-        let (module_file, _) = self.import_bindings.get(&ext.file_path)?.get(receiver)?;
-        let (resolved_file, resolved_symbol) = self.lookup_in_package(module_file, name)?;
+        let site = Site::of(reference.span.start_byte);
+        if self.rust_import_rung_declines(family, &ext.file_path, receiver, site) {
+            return None;
+        }
+        let (module_file, imported) = self.import_binding_for_site(
+            family,
+            &ext.file_path,
+            reference.enclosing_symbol.as_deref(),
+            receiver,
+            site,
+        )?;
+        let (resolved_file, resolved_symbol) = if family == LangFamily::Rust
+            && !self.imports_a_type(&ext.file_path, receiver)
+            && !self.declares_type_at(None, imported)
+        {
+            self.lookup_module_member_from(family, &ext.file_path, site, module_file, name)?
+        } else {
+            self.lookup_in_package(module_file, name)?
+        };
+        if matches!(
+            self.rust_path_value_ref_visible_at(
+                family,
+                &ext.file_path,
+                site,
+                &resolved_file,
+                &resolved_symbol
+            ),
+            super::rust_site_scope::RustVisResult::Hidden { .. }
+        ) {
+            return None;
+        }
         Some(self.reference_edge(
             ext,
             &resolved_file,
@@ -750,7 +833,17 @@ impl Resolver {
         }
         let implicit_receiver = false;
 
-        if receiver.is_none() {
+        let site = Site::of(reference.span.start_byte);
+        let declined_by_import = family == LangFamily::Rust
+            && matches!(
+                self.rust_origin_at(&ext.file_path, name, site),
+                Some(
+                    super::rust_site_scope::RustOrigin::Named
+                        | super::rust_site_scope::RustOrigin::Glob
+                        | super::rust_site_scope::RustOrigin::Absent
+                )
+            );
+        if receiver.is_none() && !declined_by_import {
             let lexical = if family == LangFamily::CStyle && prefer_types {
                 self.lexical_type_target(
                     &ext.file_path,
@@ -799,8 +892,13 @@ impl Resolver {
                         target_file,
                         target_symbol,
                         receiver_type,
-                    }) = self.implicit_receiver_target(&ext.file_path, family, caller, &member)
-                    {
+                    }) = self.implicit_receiver_target(
+                        &ext.file_path,
+                        family,
+                        caller,
+                        &member,
+                        reference.span.start_byte,
+                    ) {
                         return Some(self.reference_edge(
                             ext,
                             &target_file,
@@ -818,12 +916,15 @@ impl Resolver {
         }
 
         let mut bound_by_unfollowable_import = false;
-        if let Some(bindings) = self
-            .import_bindings
-            .get(&ext.file_path)
-            .filter(|_| receiver.is_none())
+        if receiver.is_none() && !self.rust_import_rung_declines(family, &ext.file_path, name, site)
         {
-            if let Some((target_f, target_sym)) = bindings.get(name) {
+            if let Some((target_f, target_sym)) = self.import_binding_for_site(
+                family,
+                &ext.file_path,
+                reference.enclosing_symbol.as_deref(),
+                name,
+                site,
+            ) {
                 if let Some((resolved_file, resolved_sym)) = self
                     .lookup_in_package(target_f, target_sym)
                     .filter(|(resolved_file, resolved_sym)| {
@@ -836,6 +937,18 @@ impl Resolver {
                             )
                     })
                 {
+                    if matches!(
+                        self.rust_item_visible_at(
+                            family,
+                            &ext.file_path,
+                            site,
+                            &resolved_file,
+                            &resolved_sym,
+                        ),
+                        super::rust_site_scope::RustVisResult::Hidden { .. }
+                    ) {
+                        return None;
+                    }
                     return Some(self.reference_edge(
                         ext,
                         &resolved_file,
@@ -848,15 +961,6 @@ impl Resolver {
                         },
                     ));
                 }
-                // Bound by an import, and the module it names holds no
-                // unambiguous declaration of that name — a barrel that
-                // `export *`s a package, a submodule handle. The file said where
-                // the name comes from, so no namesake elsewhere in the tree can
-                // answer for it. The call ladder abstains at this same point
-                // (rung 2a); falling through to the global tier here bound the
-                // reference to whichever repository symbol shared the spelling.
-                // Only the global tier is closed: the package rungs below read
-                // a block the language itself defines, not a spelling.
                 bound_by_unfollowable_import = true;
             }
         }
@@ -1022,6 +1126,26 @@ impl Resolver {
                 None
             };
             if let Some((target_f, _, _, target_identity)) = single_target {
+                if self.rust_unique_rung_declines(family, &ext.file_path, name, target_f, site)
+                    || !self.candidate_is_visible_from(
+                        family,
+                        &ext.file_path,
+                        target_f,
+                        target_identity,
+                    )
+                    || matches!(
+                        self.rust_item_visible_at(
+                            family,
+                            &ext.file_path,
+                            site,
+                            target_f,
+                            target_identity,
+                        ),
+                        super::rust_site_scope::RustVisResult::Hidden { .. }
+                    )
+                {
+                    return None;
+                }
                 // A Swift type nested in another type is named bare only from
                 // inside that type (see `swift_nested_type_is_out_of_scope`).
                 if family == LangFamily::Swift
@@ -1104,7 +1228,11 @@ impl Resolver {
         let identity = self.qualified_for(file, symbol);
         let tail = identity.rsplit("::").next().unwrap_or(&identity);
         let bare = tail.rsplit('.').next().unwrap_or(tail);
-        let Some(hits) = self.symbol_index.get(bare) else {
+        let Some(hits) = self
+            .symbol_index
+            .get(symbol)
+            .or_else(|| self.symbol_index.get(bare))
+        else {
             return false;
         };
         let mut seen = false;

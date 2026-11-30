@@ -62,12 +62,10 @@ pub(super) fn split_cfg_copies(
         if index.is_multiple_of(DEADLINE_CHECK_STRIDE as usize) && walk_deadline_passed() {
             return false;
         }
-        let splittable = matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method)
-            || (is_c_family
-                && matches!(
-                    symbol.kind,
-                    SymbolKind::Struct | SymbolKind::Class | SymbolKind::Enum
-                ));
+        let splittable = matches!(
+            symbol.kind,
+            SymbolKind::Function | SymbolKind::Method | SymbolKind::Struct | SymbolKind::Enum
+        ) || (is_c_family && matches!(symbol.kind, SymbolKind::Class));
         if splittable {
             groups
                 .entry(symbol.qualified_name.clone())

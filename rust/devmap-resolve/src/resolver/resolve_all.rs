@@ -32,7 +32,12 @@ use super::*;
 /// 7: 6's rules merged onto main's (ft-915ee323 track A). Two branches stamped
 /// 6 over different rules (track A and lrust/integrate), so the merge takes a
 /// number neither stamped.
-pub const RESOLUTION_REUSE_EPOCH: &str = "7";
+/// 8: lrust/integrate's rules (on its branch also called 6): Rust
+/// `Type::assoc_fn()` / `Self::assoc_fn()` / `self.m()` type-path rung
+/// (`R-use-scope`, `R-inline`, `R-cfg`, `R-inherent`), `dyn Trait` dispatch
+/// filtering via `method_impls`, and path-qualified tuple-struct constructors,
+/// merged onto 7.
+pub const RESOLUTION_REUSE_EPOCH: &str = "8";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -217,6 +222,7 @@ impl Resolver {
                     }
                 }
                 let mut local_candidates: BTreeMap<(&str, bool), Arc<GlobalCandidates>> = BTreeMap::new();
+                let mut rust_cache = super::rust_site_scope::RustPathCache::default();
                 let mut edges: Vec<ResolvedEdge> = Vec::new();
                 let mut unresolved: Vec<UnresolvedReference> = Vec::new();
                 let mut package_groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -975,15 +981,29 @@ impl Resolver {
                         if let Some(target_symbol) =
                             self.rust_file_level_function(&ext.file_path, &call.callee_name)
                         {
-                            resolution = Some(Arc::new(Resolution::SameFile {
-                                target_symbol,
-                                target_file: ext.file_path.clone(),
-                            }));
+                            if let super::rust_site_scope::RustVisResult::Hidden { reason } = self
+                                .rust_item_visible_at(
+                                    family,
+                                    &ext.file_path,
+                                    Site::of(call.span.start_byte),
+                                    &ext.file_path,
+                                    &target_symbol,
+                                )
+                            {
+                                resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                            } else {
+                                resolution = Some(Arc::new(Resolution::SameFile {
+                                    target_symbol,
+                                    target_file: ext.file_path.clone(),
+                                }));
+                            }
                         } else if let Some(found) = self.rust_qualified_call(
                             &ext.file_path,
                             "self",
                             &call.callee_name,
                             true,
+                            Site::of(call.span.start_byte),
+                            false,
                         ) {
                             resolution = Some(Arc::new(found));
                         } else {
@@ -1011,6 +1031,7 @@ impl Resolver {
                                 family,
                                 caller,
                                 &call.callee_name,
+                                call.span.start_byte,
                             ) {
                                 Some(ImplicitReceiverAnswer::Unique {
                                     target_file,
@@ -1333,7 +1354,15 @@ impl Resolver {
                                             {
                                                 self.lookup_in_package(target_f, &method)
                                             } else {
-                                                self.lookup_module_member(target_f, &method)
+                                                self.lookup_module_member_from(
+                                                    family,
+                                                    &ext.file_path,
+                                                    super::rust_site_scope::Site::of(
+                                                        call.span.start_byte,
+                                                    ),
+                                                    target_f,
+                                                    &method,
+                                                )
                                             }
                                         }).flatten().filter(|(resolved_file, resolved_sym)| {
                                             family != LangFamily::CStyle
@@ -1671,6 +1700,20 @@ impl Resolver {
                         }
                     }
 
+                    // 2d0. Rust: `Type::assoc_fn()` / `Self::assoc_fn()`, asked
+                    // before 2d. Scope names the declaration (`R-use-scope`),
+                    // and the method is picked by `R-inherent` (inherent >
+                    // trait decl > trait impl in scope).
+                    if resolution.is_none() && family == LangFamily::Rust && !implicit_candidate {
+                        if let Some(recv) = call.receiver_expr.as_deref() {
+                            if let Some(found) =
+                                self.rust_type_path_call(ext, call, recv, &mut rust_cache)
+                            {
+                                resolution = Some(Arc::new(found));
+                            }
+                        }
+                    }
+
                     // 2d. A receiver that *is* a type names it directly:
                     // `PdgBuilder::new()`, `Config.default()`. There is no
                     // binding to look up because nothing was bound — the type is
@@ -1693,6 +1736,16 @@ impl Resolver {
                     // not evidence about what `recv` means at this call site.
                     if resolution.is_none() {
                         if let Some(recv) = &call.receiver_expr {
+                            let bare_rust_type_path = family == LangFamily::Rust
+                                && !implicit_candidate
+                                && self.rung_enabled(super::RUST_TYPE_PATH_RUNG)
+                                && !self.rust_interim_files.contains_key(&ext.file_path)
+                                && Self::is_plain_ident(recv)
+                                && recv.starts_with(|ch: char| ch.is_ascii_uppercase())
+                                && !self.rust_site_scope.get(&ext.file_path).is_some_and(|s| {
+                                    s.has_only_cfg_module_globs(s.scope_at(call.span.start_byte))
+                                });
+                            if !bare_rust_type_path {
                             // `Renderer.shared.isScalable()` writes the type at
                             // the call site and then a member; the receiver
                             // text is `Renderer.shared`, which is not itself a
@@ -1709,7 +1762,24 @@ impl Resolver {
                                                 .is_some_and(|ch| ch.is_uppercase())
                                     }),
                             );
+                            let rust_site_scope_id = (family == LangFamily::Rust
+                                && self.rung_enabled(super::RUST_TYPE_PATH_RUNG))
+                            .then(|| {
+                                self.rust_site_scope
+                                    .get(&ext.file_path)
+                                    .map(|s| s.scope_at(call.span.start_byte))
+                            })
+                            .flatten();
                             for type_name in type_spellings {
+                                if let Some(scope_id) = rust_site_scope_id {
+                                    if self.rust_bound_only_in_other_scopes(
+                                        &ext.file_path,
+                                        scope_id,
+                                        type_name,
+                                    ) {
+                                        continue;
+                                    }
+                                }
                                 let key =
                                     (family, type_name.to_string(), call.callee_name.clone());
                                 if let Some(hits) = self.type_methods.get(&key) {
@@ -1721,11 +1791,25 @@ impl Resolver {
                                             Site::of(call.span.start_byte),
                                         )
                                     {
-                                        resolution = Some(Arc::new(Resolution::ReceiverType {
-                                            target_symbol: target_symbol.to_string(),
-                                            target_file: target_f.to_string(),
-                                            receiver_type: type_name.to_string(),
-                                        }));
+                                        if let super::rust_site_scope::RustVisResult::Hidden {
+                                            reason,
+                                        } = self.rust_type_and_member_visible_at(
+                                            family,
+                                            &ext.file_path,
+                                            Site::of(call.span.start_byte),
+                                            target_f,
+                                            type_name,
+                                            target_symbol,
+                                        ) {
+                                            resolution =
+                                                Some(Arc::new(Resolution::Unresolved { reason }));
+                                        } else {
+                                            resolution = Some(Arc::new(Resolution::ReceiverType {
+                                                target_symbol: target_symbol.to_string(),
+                                                target_file: target_f.to_string(),
+                                                receiver_type: type_name.to_string(),
+                                            }));
+                                        }
                                         break;
                                     }
                                     // A Swift file compiled into several targets
@@ -1766,6 +1850,7 @@ impl Resolver {
                                         break;
                                     }
                                 }
+                            }
                             }
                         }
                     }
@@ -1843,6 +1928,7 @@ impl Resolver {
                     // local or an import alias shadows the extern crate.
                     if resolution.is_none() && family == LangFamily::Rust {
                         if let Some(recv) = call.receiver_expr.as_deref() {
+                            let site = Site::of(call.span.start_byte);
                             let bare_root_is_free = Self::is_plain_ident(recv)
                                 && !self.root_is_a_value(
                                     &ext.file_path,
@@ -1850,10 +1936,22 @@ impl Resolver {
                                     recv,
                                     ext.local_binding_at(call.span.start_byte, recv),
                                 )
-                                && !self
-                                    .import_bindings
-                                    .get(&ext.file_path)
-                                    .is_some_and(|bindings| bindings.contains_key(recv));
+                                && !self.rust_import_rung_declines(
+                                    family,
+                                    &ext.file_path,
+                                    recv,
+                                    site,
+                                )
+                                && self
+                                    .import_binding_for_site(
+                                        family,
+                                        &ext.file_path,
+                                        read_scope(call.caller_symbol.as_deref(), &call.span)
+                                            .as_deref(),
+                                        recv,
+                                        site,
+                                    )
+                                    .is_none();
                             if !self.rust_self_is_a_value(&ext.file_path, call.caller_symbol.as_deref(), Some(recv))
                                 && !Self::rust_module_self_path(recv)
                             {
@@ -1862,6 +1960,8 @@ impl Resolver {
                                 recv,
                                 &call.callee_name,
                                 bare_root_is_free,
+                                site,
+                                false,
                             ) {
                                 resolution = Some(Arc::new(found));
                             }
@@ -1969,6 +2069,7 @@ impl Resolver {
                                 family,
                                 caller,
                                 &call.callee_name,
+                                call.span.start_byte,
                             ) {
                                 resolution = Some(Arc::new(Resolution::ReceiverType {
                                     target_symbol,
@@ -2045,6 +2146,7 @@ impl Resolver {
                                 family,
                                 caller,
                                 &call.callee_name,
+                                call.span.start_byte,
                             ) {
                                 resolution = Some(Arc::new(Resolution::ReceiverType {
                                     target_symbol,
@@ -2146,9 +2248,25 @@ impl Resolver {
                                     Site::of(call.span.start_byte),
                                 )
                             {
-                                resolution = Some(Arc::new(Resolution::UniqueGlobal {
-                                    target_symbol: target_identity.clone(), target_file: target_f.clone(), family,
-                                }));
+                                match self.rust_item_visible_at(
+                                    family,
+                                    &ext.file_path,
+                                    Site::of(call.span.start_byte),
+                                    target_f,
+                                    target_identity,
+                                ) {
+                                    super::rust_site_scope::RustVisResult::Hidden { reason } => {
+                                        resolution =
+                                            Some(Arc::new(Resolution::Unresolved { reason }));
+                                    }
+                                    super::rust_site_scope::RustVisResult::Visible => {
+                                        resolution = Some(Arc::new(Resolution::UniqueGlobal {
+                                            target_symbol: target_identity.clone(),
+                                            target_file: target_f.clone(),
+                                            family,
+                                        }));
+                                    }
+                                }
                             }
                         } else if candidates.declarations > 1 {
                             resolution = Some(Arc::new(match &candidates.cap {
@@ -2361,6 +2479,16 @@ impl Resolver {
                     else {
                         continue;
                     };
+                    let caller_sym = conversion
+                        .caller_symbol
+                        .clone()
+                        .unwrap_or_else(|| ext.file_path.clone());
+                    let target_qualified = self.qualified_for(target_f, target_sym);
+                    if (ext.file_path.as_str(), caller_sym.as_str())
+                        == (target_f, target_qualified.as_str())
+                    {
+                        continue;
+                    }
                     let resolution = Arc::new(Resolution::Dispatch {
                         candidates: vec![(target_f.to_string(), target_sym.to_string())].into(),
                         via_file: target_f.to_string(),
@@ -2369,11 +2497,8 @@ impl Resolver {
                     edges.push(ResolvedEdge::resolved(
                         ext.file_path.clone(),
                         target_f.to_string(),
-                        conversion
-                            .caller_symbol
-                            .clone()
-                            .unwrap_or_else(|| ext.file_path.clone()),
-                        self.qualified_for(target_f, target_sym),
+                        caller_sym,
+                        target_qualified,
                         EdgeKind::Calls,
                         resolution,
                         Some("via From.from (`?`)".to_string()),

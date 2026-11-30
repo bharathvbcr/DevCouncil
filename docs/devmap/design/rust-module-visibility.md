@@ -8,6 +8,7 @@ Accepted by Fable rulings 106–107 (Wave 10, 2026-10-29) on ruling 75's terms: 
   - Ruling 87's "parents come from `rust_mod_declarers`" becomes: parents come from a declarer map the resume builds on main (the lane's map is not on main), and a hop out of an inline module goes to the enclosing module (U3).
   - Two disagreeing parents give Visible (§6).
 - **112.** Every probe verdict is the probe runner's `results.txt` line (50 probes, kept with the probes and not committed). It is reproduced in Appendix B.
+- **Amendment, 2026-10-29 (card ft-f67dbd31, the `rust-type-paths` resume; step 1 of Fable's resume terms; ruled binding by Fable on 2026-10-29 with two amendments, see §13).** §13 adds four rules the parked lane needed and this note lacked: R-use-scope, R-cfg, R-inherent and R-inline (which refines U3). Their probes are committed, with the runner and its verbatim output, under `docs/devmap/design/probes/rust-type-paths/` (Appendix C). §13 is design only: no resolver code, no extractor code. §13 is binding as amended; §1–§12 are unchanged apart from the U3 and §9 pointers.
 
 Required by Fable ruling 88 before the K resume (ruling 87, card ft-1b21e9b6). It also serves card ft-fff6fb52 (`crate::` from roots outside `src`), which shares this model.
 Every Rust resolver brief cites this note by rule number (R1.1 and so on). A lane that departs from a rule names the rule and the ruling that waives it.
@@ -188,7 +189,7 @@ Rung names and lines are from `resolve_all.rs` at `782b9f16` [C].
 **Inputs that make a verdict Unknown (exhaustive for this design):**
 - **U1. No header.** The callee is restricted but no header is stored. Only fns keep one, and only up to `MAX_SIGNATURE_BYTES = 1024` (`rust_use.rs:570-580`, `rustsig.rs:25`) [C]. Structs, enums, traits, consts, statics and type aliases always land here. Unknown applies inside crate overlap only; step 3 still proves Hidden outside it.
 - **U2.** One name is marked restricted twice in a file, for example by `cfg` variants (lane `:126`).
-- **U3.** The callee file declares inline modules and the kind is `SelfOnly`, `Super` or `InPath`. The extractor files inline-module items under the file namespace, so `symbol_parents` and `declared_at_file_level` (`scope.rs:97-102`) say "file level" for them as well [C] (main relies on this at `rust_modules.rs:436-453`). The item's module, the file or `f::inner`, is unknown (R2.5). `Crate` is unaffected.
+- **U3.** The callee file declares inline modules and the kind is `SelfOnly`, `Super` or `InPath`. The extractor files inline-module items under the file namespace, so `symbol_parents` and `declared_at_file_level` (`scope.rs:97-102`) say "file level" for them as well [C] (main relies on this at `rust_modules.rs:436-453`). The item's module, the file or `f::inner`, is unknown (R2.5). `Crate` is unaffected. U3 is a statement about the *visibility* verdict. It is not a statement about *name scope*: an inline-module item is not in the file module's scope, whatever `declared_at_file_level` says (R-inline, §13).
 - **U4.** The declarer walk hits its bound. The lane's `RUST_DECLARER_WALK_BOUND = 64` (lane `:55`) silently stops (lane `:256`). It must yield Unknown, not "no root found".
 - **U5.** A declaration whose target cannot be placed exactly:
   - a `#[path]` inside an inline module, whose specifier omits the inline segments (`langimports/rust.rs:57-60`; R2.4) [C].
@@ -304,15 +305,18 @@ So K is **resolver-only**. R1.7(b) stands in for the missing `[[test]]`/`[[examp
 |---|---|---|---|---|
 | F-R1 | `[[test]]`/`[[example]]`/`[[bench]]` paths, `package.build` | `RustCrateManifest` (manifest pass) | the reliance on R1.7(b) | [I]: not extract schema 98, since manifests are not in the payload. But store freshness compares only manifest *refusals* (`generation.rs:1066`), so a `Cargo.toml` edit would not mark the store stale. Owner decision |
 | F-R2 | `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]` names | `RustCrateManifest` | cross-crate `pub` edges with the dependency direction wrong (R5.3) | same as F-R1 |
-| F-R3 | the byte range of each inline module, or each item's inline module path | extraction payload | U3 | **extractor change, gated (schema 98 is owner-controlled)** |
+| F-R3 | the byte range of each inline module, or each item's inline module path | extraction payload | U3; and R-use-scope / R-inline (§13), which cannot be implemented without it | **extractor change, gated (schema 98 is owner-controlled)** |
 | F-R4 | the inline segments in a `#[path]` specifier inside an inline module | extraction payload (`langimports/rust.rs:57-60`) | U5 | **extractor change, gated** |
 | F-R5 | the visibility text of non-fn restricted items, and of fn headers over 1,024 bytes | extraction payload | U1 (1,035 crate-wide items, ruling 57) | **extractor change, gated** |
+| F-R6 | per method: inherent, trait-impl (with the trait's written name) or trait default | extraction payload (`lang_helpers.rs:609`, where the impl owner is named, drops the trait; `rust_method_structural_reason` reads the `trait` field but only for dead-code exemption) | R-inherent (§13): b4 cannot be told apart without it | **extractor change, gated** |
+| F-R7 | per `use` and per inline-module range: carries a `#[cfg(...)]` attribute (a bool; the expression is never evaluated) | extraction payload (`ExtractedImport`, and the F-R3 range entry) | R-cfg (§13) | **extractor change, gated** |
+| F-R8 | per `use`: written directly in a function's outermost body block (not a nested block, not a module) | extraction payload (`rust_fn_body_uses`, start bytes) | R-use-scope (a): a block's `use` covers the whole block; the resolver cannot otherwise tell which part of a function a nested-block `use` covers | additive, added by the resume (found on the corpus, below); fail-closed: a payload without it reads every function-level `use` as nested |
 
 ## 10. Out of scope (named, not modelled)
 
 - **Card ft-1b21e9b6 part 2.** The glob and re-export gains (`bind_published_rust_reexports`, 596 and 658 true edges) and their five listed defects. This is the six-BLOCK family that ruling 18 cut. Only R3.7, that a glob never imports a hidden item, is stated here.
 - **Gap G-GLOB (ruling 106).** Main's rung 2a binds every symbol of a resolved glob's target, with no visibility test (`index.rs:1071-1093`). It is a pre-existing wrong-edge class that belongs to part 2, and K neither fixes nor widens it.
-- **Macro-generated items and module inclusion by macro:** `macro_rules!` and proc-macro output, `include!`, `#[cfg_attr(…, path = …)]`, and `cfg`-selected `mod` declarations. U2 covers only a name marked twice in one file.
+- **Macro-generated items and module inclusion by macro:** `macro_rules!` and proc-macro output, `include!`, `#[cfg_attr(…, path = …)]`, and `cfg`-selected `mod` declarations. U2 covers only a name marked twice in one file. (R-cfg in §13 covers `#[cfg]`-gated `use` items and cfg-gated *inline* modules for name scope. A cfg-selected file `mod x;` stays out of scope.)
 - **Methods and associated items** (k28), which keep main's answer.
 - **Edition 2015** `pub(in path)` without a leading keyword: rejected in 2018 and later (R3.4); 2015 was not probed [U].
 
@@ -354,6 +358,191 @@ So K is **resolver-only**. R1.7(b) stands in for the missing `[[test]]`/`[[examp
 - §6 adds no rule of its own. Each step and each Unknown input cites the rule it rests on.
 
 [U] rows are not binding.
+
+## 13. Name scope, `#[cfg]` variants and inherent-first (amendment for the `rust-type-paths` resume)
+
+Source: card ft-f67dbd31 and Fable's park ruling of 2026-10-29. The parked lane (`f7775c57`) bound `Type::f()` through a per-file flat import table and was refuted by four rustc-compiling repros: B1 (two inline modules, two `Store`s), B2 (`#[cfg]` arms), B3 (inline type beside a glob) and B4 (inherent beside a trait `new`). The repros are `.../DevCouncil-parked-orbit-wave-2026-10-29-attacks/rust-type-paths/repro/b1..b4`. The cause was a brief defect: §§1–12 model *visibility*, not *name scope*.
+
+**Labels in this section.** [V: id] is a probe in `docs/devmap/design/probes/rust-type-paths/` (Appendix C). The whole run is one sequential `run.sh` pass, rustc 1.99.0 (b940084d7 2026-09-28), edition 2021, and its verbatim output is `results.txt` in that directory. [C] is code read at the cited ref this session. [U] is not binding. The probes are small and mostly single-file. B1, B2 and B4 keep their multi-file shape (`us1`, `cf1`, `ih1`–`ih4`).
+
+### R-use-scope: a `use` binds in the scope that contains it
+
+- **(a) [V: us1, us1n, us3, us4].** A `use` binds its local names in the innermost enclosing scope: a module (the file's own module, or an inline `mod`) or, when written in a fn body or block, that block.
+  - us1: `mod one { use crate::a::Store; … Store::tag() }`, `mod two { use crate::b::Store; … }` and a file-level `use a::Store;` give `one=1 two=2 top=1`. Three scopes bind one name three ways.
+  - us1n: inside `one`, `let _: crate::b::Store = Store;` is E0308 (`mismatched types`). The binding in `one` is `a::Store`, not "the last `use` in the file".
+  - us3: `m::f` compiles; the same call at file level, `Store::tag()`, is E0433 (`cannot find type `Store` in this scope`). An inner `use` does not bind in the file scope.
+  - us4: a `use b::Store;` inside `fn f` makes `f` read `b::Store` and leaves `g`, beside it, on the file's `a::Store`: `f=2 g=1`.
+- **(b) [V: us2, us6].** Module scopes do not nest. A file-level `use a::Store;` is invisible inside an inline `mod m` (us2: E0433 at `Store::tag()`). The only way a parent's names reach a child is an explicit glob, `use super::*;`, which carries the parent's private `use` along (us6: `viaglob=1`). A child's own named `use` outranks that glob (us6: `override=2`).
+- **(c) [V: us1, us5].** One name in two scopes is two independent bindings. One name twice in **one** scope is E0252 (`the name `Store` is defined multiple times`, us5), unless `#[cfg]` keeps the two out of the same build (R-cfg). So for compiling code a per-file "last `use` wins" table is wrong exactly when two scopes disagree, and it can never be "right because the file only had one".
+- **(d) [V: il3, il4, us6].** A named `use` outranks a glob (il3, us6). An item declared directly in the module outranks a glob (il4). Both are lookups in the same scope, in this order: block chain inside the module, then the module's declared items and named `use`s, then its globs, then the prelude. The walk does **not** continue to the enclosing module (b).
+- **Resolver rule.** A bare or `Type::`-leading name written at a site resolves against the innermost scope containing the *site's span*. Where that scope is the file's own module and the file has no inline module or fn body (block) that holds a `use`, the answer is main's flat-table answer. Where it is anything else, the answer comes from that scope's table, and a miss in it is a miss: it never falls back to the flat table.
+- **Not covered [U]:** `use` inside a macro expansion; `use` in a `const` block; `extern crate` aliases; `use … as _`.
+
+### R-inline: an inline module's items are not in the enclosing module's scope (refines U3)
+
+- **[V: il1, il2, il3, il4].** An item declared inside `mod inner { … }` is a member of `f::inner`, not of the file's module.
+  - il2: with no glob and no `use`, the bare `Error::new()` at file level is E0433. Only the path `inner::Error` names the type.
+  - il1 (the B3 shape): `use std::io::*;` beside `mod inner { struct Error … }`. File-level `Error::new(ErrorKind::Other, "x")` compiles and runs (`true`): `Error` is `std::io::Error`, and `inner::Error` (whose `new` takes no argument) is not a candidate.
+  - il3: only an explicit `use inner::Error;` brings it in, and then it outranks the glob (`Error::new()` runs the zero-argument `new`).
+  - il4: an item declared at the file module's own level outranks the glob (`3`).
+- **Refinement of U3.** U3 says the extractor files inline items under the file namespace, so `symbol_parents` and `declared_at_file_level` (`scope.rs:97-102`) read "file level" for them [C]. That stays true and stays the reason a *visibility* verdict is Unknown. It is not evidence about *scope*: `declared_at_file_level(file, name)` answers "is `name` declared in this file, outside a type or callable", and must not be read as "is `name` in scope at the file module". `rust_origin_walk` at `f7775c57:rust_type_paths.rs` (the `declared` test and the `imported_elsewhere` fallback, `:85-112`) reads it the second way, which is B3 and finding 3. Main shares the defect in single-file form (card).
+- **Resolver rule.** A symbol is a member of module `m` iff the innermost inline-module range that contains its span is `m` (F-R3). "Declared at the file module's level" means contained in no inline-module range. Inline-module members are reachable at file level through a path (`inner::X`, which main's `rust_modules.rs:436-453` already follows [C]) or a `use`, never through the bare name.
+- **Without F-R3 (interim).** If the file has any inline module (`rust_inline_modules` non-empty) and the bare name is declared in the file, the resolver cannot tell the two readings apart and abstains with a reason. That loses true edges in every file with `mod tests`, so F-R3 is the fix and the interim is only a floor.
+
+### R-cfg: `#[cfg]`-gated `use`s of one name are a variant set
+
+- **Statement.** Two or more `use` items that bind one local name **in one scope** (R-use-scope c) and are each `#[cfg]`-gated form a **variant set**. The set is never reduced to one winner by DevMap, because DevMap indexes source, not a build.
+- **Evidence [V].**
+  - cf1 (the B2 shape with custom cfgs): `--cfg arm_a` runs `1`, `--cfg arm_b` runs `2`. Each arm resolves differently and is right in exactly one build. Neither: E0433 (`cannot find type `Store``). Both: E0252.
+  - cf5 (B2 verbatim, `#[cfg(unix)]` / `#[cfg(windows)]`, built on this unix host): runs `1`, the `unix` arm. The windows arm the lane bound at confidence 1.0 is the live one only for a Windows build.
+  - cf4: two gated inline modules of one name, `#[cfg(arm_a)] mod imp { use a::Store … }` and `#[cfg(arm_b)] mod imp { use b::Store … }`: `1` and `2`. Both together: E0428 (`the name `imp` is defined multiple times`). So the scope key `imp` can occur twice in one file; the two tables are variants, not one table.
+  - cf2: an **ungated** named `use` beside a gated twin compiles only while the gate is off (`1`); with `--cfg arm_b` it is E0252. In every build that compiles, the ungated named arm is the only live one.
+  - cf3: an ungated **glob** beside a gated named `use` compiles both ways and differs (`1`, then `2` with `--cfg arm_b`), because a named import outranks a glob. The set is {gated named arm, what the glob publishes}.
+  - ih9: two inherent `f` on one non-generic type compile when cfg keeps them apart (`1`, `2`; both together E0592). The same idea applies to `impl` blocks (see R-inherent).
+- **What DevMap should emit.**
+  1. **All arms gated, at least two distinct targets: a candidate set at confidence < 1.** One edge per arm's origin, as the Go build-variant set does: `Resolution::Dispatch { via_file, via_symbol: "cfg variants of <name>", candidates }` (the shape of `lane/compiler-cheap-fixes` `5ced748b`, `rust/devmap-resolve/src/resolver/go_variants.rs`, read with `git show`; not run here). That lane emits it at the Dispatch tier's confidence, 0.4 per its doc comment [C], with provenance in the edge detail and no new `Resolution`/`ResolutionKind`. So no stored reader changes, which is the vendored-reader answer (GitPulse reads `Dispatch` already).
+  2. **The predicate is Go's, transposed:** a set needs two or more declarers *every one* of which is gated, and the expressions are never evaluated. Go's text gives the reason, and cf5 gives the Rust one: evaluating `unix` against the host would turn a variant set into one arm at full confidence, right for the machine that built the graph and wrong for the reader on another target.
+  3. **Same origin from every arm:** a set of one. Bind normally; there is nothing to vary.
+  4. **Any arm that does not resolve to exactly one origin:** abstain with a ledger row, reason `rust_cfg_variant_import_unresolved`. A partial set would be a capped sample presented as the whole.
+  5. **Mixed: an ungated *named* `use` beside gated ones (cf2).** rustc proves the ungated arm is the only live one in any compiling build, so binding it at normal confidence would be correct. **Rule for this slice (Fable's ruling, 2026-10-29): abstain with a ledger row, reason `rust_cfg_gated_import_beside_ungated`.** rustc proves cf2's semantics, but the extractor's gate detection is unproven. The abstention is lifted only after F-R7 has its own attack file over the gate shapes: `cfg_attr`, a gated enclosing `mod`/`impl`, and gates the grammar hangs on other nodes.
+  6. **Glob beside gated named (cf3):** abstain with a ledger row (`rust_cfg_gated_import_beside_glob`). The set's second member is a glob search, which no Go precedent covers.
+- **Why a set rather than abstaining on every gated name.** The set shape fits: `Dispatch` carries `candidates: Arc<[(String, String)]>` plus a `via_*` label, is already emitted at one-edge-per-candidate, and the Go lane recovered about 74 of 84 missed Go calls with it (its commit message [C], not re-measured). What is *not* known is how many Rust `use` names are gated in the 13-repo corpus; that count is step 3's measurement. If it is near zero, items 1–2 are dead weight and an abstain-with-ledger on every gated name (the existing `None`) is the smaller change. This is question Q3 below.
+- **Not covered [U]:** `#[cfg_attr(…)]`; a cfg on a statement that contains the call rather than on the `use`; `cfg`-selected file `mod x;` (§10).
+
+### R-inherent: on `Type::f()` an inherent `f` outranks any trait `f`
+
+- **Scope of the rule.** The path form `Type::f(..)` where `Type` is a plain path naming one declaration (R-use-scope). The method-call form `x.m()` has a different probing order (by receiver type step) and is not covered.
+- **(a) [V: ih1, ih2].** If the type has an inherent `f`, `Type::f()` is that one, and the trait's `f` is not a candidate.
+  - ih1 (B4): inherent `Typ::new` in `a.rs`, `impl Tr for Typ { fn new }` in `b.rs`, trait not imported at the call: `1`.
+  - ih2: the same with `use crate::b::Tr;` in scope at the call: still `1`. In-scope does not promote the trait.
+- **(b) [V: ih7, ih8, ih9].** Two inherent candidates:
+  - for one non-generic type they do not compile: ih7 is E0592 (`duplicate definitions with name `f``) and also E0034 at the call;
+  - they coexist only for disjoint instantiations of a generic type (ih8: `W::<u8>::f()` is `1`, `W::<u16>::f()` is `2`) or under cfg (ih9);
+  - the written name `Type::f()` does not say which, so the resolver **abstains** with a reason. Two generic arms are not a cfg variant set; two cfg-gated impl blocks are one (R-cfg), and may be emitted as a set once F-R7 marks impl blocks. That refinement is [U] and not part of this ruling.
+- **(c) Trait-only `f` (no inherent).**
+  - **[V: ih5, ih5n]** `Typ::f()` compiles only where the trait is in scope in the **calling module**. With `use crate::m::{Tr, Typ}` it runs `2`; with only `use crate::m::Typ` it is E0599 (`no associated function or constant named `f` found for struct `Typ` in the current scope`). A trait that is not in scope at the site is not a candidate, and the real callee may be an item DevMap never indexed.
+  - **[V: ih6, ih6n]** Two traits that both give `Typ` an `f`: each module that imports one trait reaches that trait's impl (`one=1 two=2`); a module that imports both is E0034 (`multiple applicable items in scope`). So the choice among trait candidates is made by the calling scope's trait imports, and compiling code never has two live.
+  - **Rule (amended by Fable's ruling, 2026-10-29; ih6 refutes the earlier wording "exactly one indexed trait-impl candidate exists and its trait is in scope").** Filter the trait candidates **by trait-in-scope at the call site** (R-use-scope, per scope read), **then** bind iff exactly one remains. Zero remaining, or two or more, abstain with a reason. ih6 is the proof the filter comes first: `Typ` has two indexed trait impls of `f`, and each module still reaches exactly one, because it imports only one trait.
+  - **Interim, without F-R6 [U] (labelled as such; not the rule).** Before the method rows carry their trait (pre-F-R6 payloads), the resolver cannot test trait scope. There it keeps "two or more trait candidates abstain" and a single hit binds only if no other evidence contradicts it. The single-hit bind over-binds when the one indexed hit is a trait that is out of scope at the site; how often is unmeasured. A file whose method rows lack the impl kind takes this interim, with a reason, and the interim count on a warm store is reported (§13 Q1 ruling).
+- **(d) [V: ih3, ih4].** `<Typ as Tr>::f()` names the *trait* item whatever inherent items exist: `<a::Typ as b::Tr>::new()` runs `2` where `a::Typ::new()` runs `1`. A bare `Tr::f()` with no self type is E0790 and never occurs in compiling code as a `Type::f()` shape. Both are outside the lane's receiver rung, which requires a plain identifier receiver (`is_plain_ident`, `f7775c57:rust_type_paths.rs`) [C], so main's answer stays for them. Binding `<Typ as Tr>::f()` to `Typ`'s impl of `Tr` is a later slice and needs F-R6.
+- **Where the lane went wrong, against this rule.** The lane collected every impl file's `f` for the type and abstained at two (`rust_methods_of_type`, then `methods.next().is_some()`). That is stricter than (a): B4's two hits were one inherent and one trait item, and rustc picks the inherent. Main already binds the inherent at 1.0 there (card), so the abstention was a lost true edge. Ordering the rule by kind before counting hits is the fix, and it needs F-R6 to know which hit is which.
+- **Partial proxy, and why it is not enough.** `is_exported` is `false` for every trait-impl method (`lang_helpers.rs`, `rust_method_structural_reason` doc [C]), so a `pub` hit is provably inherent. A private inherent method has the same flag as a trait item, so the proxy cannot decide b4 in general.
+
+### Seam: where each rule lands
+
+The target seam is `ScopedImportBindings` (`resolver.rs:249`), the Python structure: `(file, scope) → local name → Option<(file, declared name)>`, held in `python_scoped_import_bindings` (`resolver.rs:444`) next to `python_ambiguous_scoped_imports` [C]. It is filled in the import loop of `index.rs` (`file_scoped`, `note_scoped`, `:792-1200`), where `python_innermost_container` (`pytypes.rs:1815`) turns an import's span into the innermost enclosing scope by binary search over `python_scope_containers` (`pytypes.rs:1768`), and read by `python_scope_lookup` / `python_import_binding_for` (`pytypes.rs:1195-1300`) [C]. The Python flat `import_bindings` keeps only module-scope imports. No second Rust-only map is designed here. What the seam needs for Rust:
+
+| # | Need | Why | Fact |
+|---|---|---|---|
+| S1 | **A scope index for Rust.** Build the same `ScopeIndex` (`spans: (start, end, SymbolKind, name)` plus `parents`) from the F-R3 inline-module ranges together with the file's fn symbols, and reuse `python_innermost_container`'s search. `python_scope_containers` is Python-gated by `py_scopes` (`index.rs:792`) and filters symbol kinds, so it is generalised to a per-family builder, not copied. | R-use-scope (a): which scope contains an import or a call | **F-R3** (`rust_inline_modules` is `Vec<String>` of names only, `model.rs:1675`; Rust inline `mod` emits no `Module` symbol, so a span cannot be recovered from `ext.symbols`) |
+| S2 | **Fill the table per scope; shrink the flat table.** Rust `use` items inside an inline module or fn body go to `ScopedImportBindings` under that scope; `import_bindings[file]` keeps only imports at the file module's own level. Today every `use` in a file lands in the flat table and the last one wins (the B1 cause). | R-use-scope (a), (c) | none beyond S1 |
+| S3 | **A Rust read that does not walk outward.** `python_scope_lookup` ends at the module and continues to enclosing scopes by design (function → class → module). Rust's walk is block chain → module's own table → that module's globs → prelude, and stops (b). It is a different lookup over the same storage. The two flat-table reads in `rust_origin_walk` (`rust_type_paths.rs` `:102`, `:129`) and the `contains_key` at `:202` take the site's scope. | R-use-scope (b), (d) | S1 |
+| S4 | **A member-of-module test replacing `declared_at_file_level` in the origin walk.** `symbol_parents` stays for its other callers. | R-inline | F-R3 |
+| S5 | **Widen the value type from `Option<(file, name)>` to three states: bound, conflicted (today's `None`), variants.** `note_scoped`'s `Entry::Occupied` branch (`index.rs:804-811`, "two imports of one name in one scope: whichever ran") is exactly where a differing second binding is seen: today it stores `None`. For Rust it stores `variants` when **both** are gated (R-cfg 1) and `None` + a ledger reason otherwise (R-cfg 4–6). `ScopeHit::Import(Option<&(String,String)>)` and its two readers (`pytypes.rs:1212,1222`) carry the new state; `pytypes.rs:405` (`contains_key`) is unaffected. The Python arms keep their behaviour (they never produce `variants`). | R-cfg | **F-R7** |
+| S6 | **Emission of a set.** A shared helper builds the `Dispatch` for "variants of `<name>`", factored out of `go_variants.rs` (which lives on `lane/compiler-cheap-fixes`, not on main), so the Go and Rust lanes do not carry two copies. This couples the resume to that lane's landing order (card: ccf lands first); if ccf has not landed, the helper is introduced here and ccf rebases onto it. | R-cfg | none |
+| S7 | **Globs.** The lane's `RustTypePaths.globs` (`file → [files]`) and `.named` (`file → names`) are themselves flat per-file maps, and they must be re-keyed `(file, scope)` or R-use-scope (b)/(d) is broken for globs (`mod tests { use super::*; }` is the commonest case). The extractor already spells a glob as alias `"."` (`rust_use.rs:437-441`), and rung 2a reads that spelling. Question Q2 asks whether globs live in `ScopedImportBindings` under the reserved key `"."` (a many-valued entry, so a fourth state) or stay in a scope-keyed `RustTypePaths`. | R-use-scope (d) | S1 |
+| S8 | **R-inherent is not an import rule.** It sits in the member lookup that follows the origin walk: `type_methods` hits, filtered by impl kind **before** the `≥ 2 → abstain` count (`rust_methods_of_type`). Its only contact with the seam is the trait-in-scope test (c), which is a scoped read of the trait's name through S3. | R-inherent | **F-R6** |
+
+**Compatibility of the new facts.** F-R3, F-R6 and F-R7 are additive payload fields: `#[serde(default, skip_serializing_if = …)]`, the form `go_build_constrained` uses (`model.rs:1613`) [C], so an older reader ignores them. Lane rules allow extractor-output changes under the open schema 98 without a bump, but GitPulse vendors `devmap-extract`, and the cross-app schema rule says a change one app reads is carried into every consumer in the same piece of work. Whether an additive field under an open, unpushed 98 triggers `node scripts/vendor-crates.mjs` and `check:schema-parity` is question Q1.
+
+### Where rustc disagreed with the expected statement, and where the brief's wording needed tightening
+
+1. **No disagreement on the three rules as the card states them.** Every expected verdict held: us1/us1n, cf1/cf5, ih1–ih4.
+2. **R-inherent needed a precondition the card did not state.** "An inherent `f` outranks any trait `f`" is right (ih1, ih2), but "trait `f`" is only a candidate when its trait is in scope at the site (ih5n), and the choice among traits is made by that scope (ih6, ih6n). The one-hit "bind" the lane used for the trait-only case therefore needs the scope test (c), or it over-binds.
+3. **R-cfg needed a stronger predicate than "variant set".** Gated arms beside an ungated named `use` are not a variant set at all (cf2: the ungated one is the only live arm), and a gated named arm beside a glob is a set whose second member is a glob (cf3). Only "all arms gated" fits the Go shape.
+4. **R-use-scope needed a clause the card did not state.** "A `use` binds in the module that contains it" is not enough: module scopes do not nest (us2), the one carry-over is a glob (us6), and a fn body is a scope too (us4). An implementation that scopes only inline modules, and keeps the flat table for everything else, still mis-binds us4.
+5. **ih7 also reports E0034, not only E0592.** Two inherent `f` on one non-generic type fail twice: the duplicate definition and the ambiguous call. It changes no claim.
+
+### Rulings on the questions (Fable, 2026-10-29)
+
+§13 and Appendix C are binding with the two amendments above (R-inherent (c), R-cfg item 5). The questions below were ruled as follows; the original text is kept after the rulings.
+- **Q1: the fields are allowed** under the open extract schema 98, with no separate re-vendor (they ride the pending v98 sweep). Conditions:
+  - F-R3, F-R6 and F-R7 are `#[serde(default, skip_serializing_if = …)]`, like `go_build_constrained` (`model.rs:1613`).
+  - **Fail closed on pre-field payloads.** The cache key is `0.2.5:extract-v98`, so warm stores keep old payloads. `rust_inline_modules` non-empty with the ranges empty means the payload predates F-R3, and that file takes the §13 interim (abstain with a reason). Method rows without an impl kind take the R-inherent interim. The same holds for F-R7.
+  - One test per field, each failing before its check exists.
+  - The landing note says dogfood stores need `build --full`.
+- **Q2: globs live in `ScopedImportBindings`** under the reserved key `"."` (as `rust_use.rs:437-441` spells it), as a many-valued state beside bound, conflicted and variants.
+  - One lookup order: a named binding in the innermost scope, then that scope's globs, then an explicit `use super::*`.
+  - Only the Rust builder produces the state; the Python arms are unchanged, pinned by their tests.
+  - The old `RustTypePaths.globs` and `.named` are deleted in the same change.
+- **Q3: measure first, with a pre-stated rule.** Before S5's `variants` state or S6 is built, count over the 13 snapshots the `#[cfg]`-gated `use` items, how many bind a name used as the receiver of a `Type::f()` path call in the same scope, and the total Rust path-call sites. If gated names at call sites are fewer than 50 **and** fewer than 0.5% of Rust path-call sites, R-cfg items 1–2, the `variants` state and S6 are **not built**: every gated name abstains with a ledger reason, and the resume is decoupled from compiler-cheap-fixes. Otherwise the set is built through a helper shared with ccf's `go_variants`, and the resume waits for ccf to land on main and rebases onto it. Both numbers are reported either way.
+- **Q4** is the R-cfg item 5 amendment.
+
+### Record of the resume (step 2), and where it read the rulings narrowly
+
+**Q3 measurement** (throwaway scan, `lanes/rtpr/q3b.py`; 13 snapshots of which 7 hold Rust, 3,094 `.rs` files; comments and string literals stripped; "path call" is `Type::f(` with one UpperCamel receiver, 35,928 sites):
+- A, gated name is the receiver of a path call anywhere in the file: 90 names, 206 sites (0.573%).
+- **B, the ruling's metric (same module scope): 86 names, 167 sites (0.465%).**
+- C, B and the name is declared in the same repo (an edge the resolver could emit): 30 names, 45 sites (0.125%).
+- D, C and at least two gated arms (the variant-set shape): **0**.
+- Of B, 69 names are in GitPulse, in vendored tauri/wry/tao/webkit2gtk copies; the rest of B that are not C are `Arc`, `Mutex`, `Box_`, `HashMap` and similar names no indexed declaration resolves.
+- The pre-stated rule says "fewer than 50 names AND fewer than 0.5% of sites → do not build". B has 86 names, so **read literally the rule says build**. The set was nevertheless **not built** here: no name in the corpus has two gated arms at a path call (D = 0), so S5's `variants` state and S6 would never fire, and building them would make the resume wait for compiler-cheap-fixes for no edge. This is a departure from the literal rule and is put to Fable. Every variant set abstains with a ledger reason (`rust_cfg_variant_import`), which is the no-build branch's behaviour.
+
+**Choices that read the rulings narrowly or filled a gap:**
+- **A candidate is a graph target.** "Two inherent candidates abstain" counts distinct `(file, symbol)` targets, not impl blocks. Two blocks of one type in one file give a method one identity (an existing test pins this: `repeated_inherent_impls_are_one_caller_not_a_fanout`), and an edge to that identity is the same whichever block was meant. Two files are two targets and abstain.
+- **S2 (shrink the flat table) was not done.** The flat `import_bindings` keeps every `use` of a file, last wins, for its twelve other readers (2a for bare calls, `candidates.rs`, `imports.rs`, `receiver_types.rs`, `references.rs` and others). Only the new rung and the origin walk read the scoped table. Bare-name calls through the flat table keep main's B1-class answer (`mod one { use a::helper; … } mod two { use b::helper; … }`); that is carded, not fixed here.
+- **The new rung runs before 2d** and not after it, because 2d reads a file-wide table and binds a trait method whose trait is out of scope (probe ih5n). Implicit calls (operators, `drop`, `?`) stay 2d's: they write no path and need no trait in scope. 2d also skips a type that the file binds only inside other modules (B3, probes us3 and il2).
+- **A lone gated `use` still binds**, unlike "every gated name abstains": a name bound once and gated is no variant set, and abstaining would drop edges main has (`#[cfg(feature = "x")] use a::Store;`). Gated beside gated with different targets, beside an ungated binding or declaration, and beside a glob each abstain with their own reason.
+- **Trait in scope is proven by name or by the prelude.** A renamed import, `use T as _;` and a glob of an unindexed module are not provable and read as not in scope. One provable candidate binds (ih6n shows two in scope do not compile); none, or two distinct targets, abstain. The 2021 prelude list is the standard library reference's and is not probed.
+- **A block's own `use` abstains where it differs from the module's** (`rust_block_scoped_import`): the walk cannot tell which part of the fn the site is in.
+- **Interim, per field.** F-R7: no `rust_scope_facts` marker → the rung abstains for that file (`rust_scope_facts_missing`). F-R3: inline-module names with no ranges → `rust_inline_module_ranges_missing`. F-R6: a method with no impl-kind row → the older rule (one distinct target binds, more abstain). Each has a test that fails on `f7775c57`.
+
+### Fable's rulings on the step-2 report (2026-10-30) and what the resume found
+
+- **Q1 (accepted): every variant set abstains.** The bar is measured on repo-declared names. The scan is committed and re-runnable (`docs/devmap/design/probes/rust-type-paths/q3_gated_use_scan.py <corpus-root> <repo>…`, no build):
+
+  | Level | Names | Sites | Share of 35,928 path calls |
+  |---|---|---|---|
+  | B, raw (the literal bar's metric) | 86 | 167 | 0.465% (**fails** "under 50 sites") |
+  | C, repo-declared names (the bar as ruled) | 30 | 45 | **0.125%** (meets both) |
+  | D, two or more gated arms at a path call | 0 | 0 | 0 |
+
+  **If a later corpus shows two-arm gated shapes at path calls, build the set through the Go variant helper** (`go_variants.rs` on `lane/compiler-cheap-fixes`: `Resolution::Dispatch`, one edge per arm, the Dispatch tier's confidence), with the `variants` state S5 and helper S6 described above.
+- **Q2 (abstain stays a rule):** a lone gated named `use` beside a glob is itself a two-arm shape (in-repo gated against an external glob). The two GitPulse sites (`wry/src/wkwebview/mod.rs` `WryWebViewParent::new(mtm)`, and `src/hooks/notify_adv_tests.rs` `Reason::from_token(token)`) are fixtures on a card (filed by the coordinator), and the corpus bucket reads "rule abstentions; main's edge unproven". The third lost GitPulse edge (`WebContextImpl::new_ephemeral`, `#[cfg(gtk)] use` beside `#[cfg(not(gtk))] struct`) is a real two-arm variant (item 5). The ojas retarget (`CounterRng::next_u64` inside `impl Entropy for CounterRng` reaches the inherent method of `SplitMix64`, which `ojas-data` re-exports as `CounterRng`, instead of main's self-edge) counts as a gain.
+- **F-R8 (`rust_fn_body_uses`)** is a fourth additive extractor field (§9 table). Its fail-closed test is `a_payload_without_fn_body_uses_reads_every_fn_use_as_nested`; the extractor test is `a_use_in_a_fn_body_block_is_told_from_a_nested_block_and_a_module`.
+- **Corpus-found bugs.** The first 13-repo run lost **311** edges; the lost count after each fix, with the test that fails on the head before it:
+
+  | Run | Fix | Test (`rust_name_scope.rs`) | Lost |
+  |---|---|---|---|
+  | 1 | none | | 311 |
+  | 2 | a `#[cfg(test)]` gate on a whole module made every `use` in it a "variant" (`rust_cfg_gated_import_beside_glob` on every `mod tests` with `use super::*;`); only a gated twin of the same module path (cf4) is a variant | `a_gated_module_with_the_path_to_itself_binds_its_uses` | 52 |
+  | 3 | a named `use` resolving to its own file (`use super::Store;`) was read as a declaration; now `ScopedBinding::InFile`; a block's `use` beside a module glob abstained though both reach one declaration; now `Alternatives`, which must agree | `a_block_use_and_a_module_glob_that_reach_one_declaration_bind`, `a_block_use_of_an_inline_modules_type_through_super_binds` | 45 |
+  | 4 | a `use` in a function's outermost body block shadows the module's for the whole function; one in a nested block stays an alternative (F-R8) | `a_use_in_a_fn_body_binds_in_that_fn`, `a_use_in_a_nested_block_that_differs_from_the_module_abstains` | 5 |
+  | 5 | an external trait imported by the parent and reached through `use super::*;` is in scope (`rust_binds_externally`) | `an_external_trait_reached_through_a_parent_glob_is_in_scope` (and `an_external_trait_the_site_imports_by_name_is_in_scope` for the direct import) | 4 |
+- **`DEVMAP_DISABLE_RUNG=<rung>[,<rung>]`** (Fable, perf): one generic instrument, read once by `Resolver::new`, honoured by every rung that asks `rung_enabled` (`KNOWN_RUNGS`: `rust_type_path`, which covers the scoped table, rung 2d0, its guard in 2d and the scope-aware qualified-path pick). `devmap build` marks the persisted analysis `Partial` with "rung `<name>` disabled by `DEVMAP_DISABLE_RUNG`" (an unknown name is reported, not ignored), so a measurement store never passes as real. Extractor facts are not behind the switch; they are measured in the combined gate.
+
+### Evidence on the resumed head (2026-10-30)
+
+- **Warm store (interim floor).** A DevCouncil snapshot built with main's binary, one file touched, then built incrementally with the head: 1,846 files reuse their old payloads (the cache key is `0.2.5:extract-v98`), and **4,527** calls abstain with `rust_scope_facts_missing`. The generation has 95,784 edges against 98,831 after the same store is rebuilt with `build --full` (main: 96,927), so the floor costs 1,143 edges below main until the rebuild. After `--full`: **0** such rows. Landing note: dogfood stores need `build --full`.
+- **Added edges, read in full.** The final corpus adds 4,692 Rust edges, 848 distinct (repo, target file, owner, method) pairs. 36 were a stratified sample read first. Then every distinct ReceiverType pair (748) went through an independent module-tree walker (`use` trees, `mod` files, re-exports; not DevMap's resolver): **698 EQUAL**, 4 MISMATCH, 46 unresolved by the walker. The 4 and the 46 were read in source: all true (the walker does not follow `use super::*` into `#[path]` test files, crate names, trait-declaration methods or renamed re-exports; `Resident::new` through `use common::Resident;`, `StepProvider::adamw_step` on the trait, `ProcessScanner` = `Scanner as ProcessScanner`). The 895 ImportScoped edges (88 distinct targets): 76 EQUAL, 12 unresolved, all read and true. The compiler oracle independently covers DevCouncil (1,904 of the 4,692): scored precision 99.67% against 99.65% on main and the same 24 false positives, so none of the +1,565 ReceiverType pairs there is false.
+- **Module-handle bucket (calls written through a module path), re-read:** 704 edges, 677 verified EQUAL by the walker, 27 unresolved by it (11 `crate::test_support::` into a `#[cfg(test)]` module, 1 `super::super::`, the rest read in source), none wrong.
+- **Duplicate-name hits.** The earlier list of 7 is not recoverable by id from the previous session's scratch, so the check was redone for the class: every pair whose target name exists in more than one file of its repo (584 pairs with an owner namesake; the vendored GitPulse copies of DevCouncil crates make `bounded_parent`, `byte_span_to_line_range` and `analysis_coverage_gap` exist twice). Each copy's callers resolve to their own copy (`crate::`-relative), which the walker confirmed for 698 of 748 pairs and the reading above for the rest.
+- **Perf, lane-alone (same binary, `DEVMAP_DISABLE_RUNG=rust_type_path` on vs off, full build, interleaved min-of-5 instructions retired).** After the resolver changes of this round (file-first scope tables, no per-site chain for single-scope files, visited set only past depth 2; corpus output byte-identical): DevCouncil **+0.38%** (spread 0.20%), GitPulse **+0.62%** (spread 0.45%; the machine load ran 10 to 42 during the GitPulse runs). The first measurement was +0.70% and +0.75%. The on arm also adds about 2,350 edges to GitPulse (1.2%) and their downstream cost, which the switch cannot separate. DevCouncil meets the 0.5% bar; GitPulse does not, by 0.12 points.
+
+### Pre-merge review fixes (2026-10-31, on main `779add0e`)
+
+The lane was rebased onto `779add0e` (the one conflict, `resolve_all.rs` rung 2a, resolved as ruled: the tsj rewrite of a JS `"*"` handle to the default export first, then the Rust barrel `or_else`; the Rust cases of `lane_orderings_ts_go_rust.rs` that `262aff1c` dropped are back). An independent pre-merge review returned FIX-THEN-MERGE with four critical findings; each has a test that fails on the rebased head before the fix.
+
+- **C1, an old payload in the origin walk failed open.** `rust_interim_files` was read for the calling file only, so a barrel, glob target or impl file with a pre-F-R7 payload (no gate list) read every `#[cfg]`-gated `use` as ungated. `rust_origin_walk` now abstains at any interim file it meets, and `rust_pick_method` abstains when a hit sits in one (dropping it would leave a fresh trait method as the only candidate where the inherent one wins). The named import `use crate::backend::Db;` is resolved through the barrel by the flat table before the walk starts, so the walk is entered through a glob (`use crate::backend::*;`); that is the test's shape. Test: `an_old_payload_barrel_in_the_origin_walk_abstains` (fails on the head before), `an_old_payload_impl_file_does_not_hand_the_call_to_a_trait_method` (a guard that passes on both).
+- **C2, `self.m()` read the type at file-module scope.** The caller's module scope is now used for the type (an `impl` header is written in the module, not in the method body, so `Self::f()` uses the module scope too), and the full chain for the trait-in-scope test. `implicit_receiver_target` takes the site chain. Test: `self_in_an_inline_module_reads_the_type_in_the_callers_scope`. Not done: binding `ext.rs`'s `impl crate::a::Store { fn helper }` to `a::Store` needs the qualified owner of an `impl` header resolved through the path (`reads_as_home` reads the tail only), so that call abstains instead of binding; carded.
+- **C3, a fn-body glob was ignored.** rustc probes **us7-us10** (Appendix C): a glob in a fn body shadows the module's named `use` of a name it names (us7) and the module's glob (us10); a glob that does not name the type hides nothing (us9); a nested block's glob covers only that block (us8). The scope read now layers from the module inward (`RustRead::Layers`: the first scope that names the name answers; a glob scope that names nothing passes the question outward), and a nested block's binding is an alternative to what is outside it. This also fixes the same-class case the review did not list: a nested block's named `use` beside the fn body's own was never read. A glob into an unindexed module is invisible here (the table holds indexed targets only), as at module level. Tests: `a_fn_body_glob_shadows_the_modules_use_of_the_name_it_names`, `a_fn_body_glob_that_does_not_name_the_type_hides_nothing`, `a_nested_block_glob_or_use_beside_an_outer_binding_abstains`.
+- **C4, `DEVMAP_DISABLE_RUNG` was marked `Partial` by `devmap build` only.** `devmap serve`'s resync builds production generations with `Resolver::new()` too and persisted `Ok`. Both surfaces now call `Resolver::degraded_reason()` and `AnalysisStatus::qualified_by`. The only generation-producing code outside tests is `build.rs` and the daemon's drain (`devmap-serve/src/daemon.rs`); DevMap could not enumerate callers of `Resolver::new` (constructor namesakes, gap `rtpr-resolver-new-callers`), so that list is from `rg` over non-test sources. Test: `a_generation_resolved_with_a_rung_off_is_persisted_partial_by_the_daemon` (its own process: the variable is process state).
+- **N1** an external trait in scope is the one the `impl` names: `std::fmt::Write` no longer stands in for `std::io::Write` (`an_external_trait_in_scope_is_the_one_the_impl_names`). The broader tightening (two *indexed* traits of one name, as in GitPulse's vendored DevCouncil copies) was tried and **lost three real GitPulse edges** (tauri's `self.manager()` through `sealed::ManagerBase`, imported as `use crate::sealed::ManagerBase`, which the walk reads as an import with no indexed file because the trait is declared in an inline module): it is not in. Left for a card: reading a path into an inline module as the declaration it names.
+- **N3** a resolver that met old Rust payloads says so in the persisted status (`Partial`: "N Rust file(s) carry payloads from before the Rust scope facts ... `devmap build --full`"), on both surfaces (`a_resolver_over_old_payloads_reports_it_and_a_fresh_one_does_not`). **N4** references read their site chain (`rust_chain_for_site`). **N5** a hit with no method row, in a file that has rows, abstains (`rust_impl_owner_not_ranked`; `a_hit_the_method_rows_do_not_account_for_abstains`); the `impl Tr for &Foo` form the review named is indexed under the owner text `&Foo` by `type_methods` and the rows use the same text, so it never reaches this path. **N6** `a_disabled_rung_is_off_and_says_so` asserts the exact result (no calls at all with the rung off on the B1 shape) and `a_payload_without_impl_kinds_keeps_the_older_rule` covers the one-target bind as well as the two-hit abstain.
+
+Measured on the final head against a release build of main `779add0e` (GitPulse and DevCouncil snapshots, `build --full`, RAYON_NUM_THREADS=4):
+
+- **Corpus, 13 repos.** The head adds 4,692 Rust edges (the same count as the previous round) and loses **4**, the same four: GitPulse `WebContext.new_ephemeral` (a `#[cfg(gtk)]` `use` beside a `#[cfg(not(gtk))]` struct, a real two-arm variant), `InnerWebView.new_ns_view` -> `WryWebViewParent.new` and `a_known_token_with_trailing_text_is_not_that_token` -> `Reason.from_token` (R-cfg 6 rule abstentions: true in the one build that compiles the file, Q2), and ojas `CounterRng.next_u64` (main's self-edge, which the head retargets to the inherent method; a gain). Nodes and coverage gaps are identical in all 13 repos and both arms report the same "failed to parse" count. The head with the C1-C3 and N-fixes produces **the same edge set as the head before them** on every repo that has Rust edges (the fixes change no corpus edge once N1's broader form is out).
+- **Ledger rows, by (file, symbol, callee, receiver) against main:** 0 rows moved from explained to unexplained; GitPulse has 7 rows only on the head, the abstention rows of its lost edges.
+- **Compiler oracle (same snapshot and script as above, rustc-resolved calls):** Rust recall 89.0% (31,639 of 35,563) -> **94.3%** (33,535 of 35,563); scored precision 99.65% -> **99.67%** (static-only, 33,646 scored; 69 further true by CHA, as on main).
+- **Perf, combined (three release builds per arm with distinct nonces, min-of-5 instructions retired each, interleaved, load 5.6 to 9.8):** GitPulse median-build **+0.65%** (per build +0.81%, +0.42%, +0.65%; run spread 0.04 to 0.17%); DevCouncil median-build **+0.38%** (+0.44%, +0.28%, +0.38%). Both are inside the +-1% build-layout band, so they are reported as within noise, not as a pass. **Lane-alone** (one binary, `DEVMAP_DISABLE_RUNG=rust_type_path`, min-of-5, load below 10): GitPulse **+0.81%** (spread 0.24%), DevCouncil **+0.66%** (spread 0.39%): above the 0.5% lane-alone bar; the on arm also writes 1.1% more edges on GitPulse (2,069), which the switch cannot separate.
+
+### Questions for the ruling (the hardest first), as asked
+
+- **Q1 (hardest).** F-R3, F-R6 and F-R7 are three additive extractor fields, and S1–S8 cannot be implemented without F-R3. Is that in scope for the resume under the open schema 98, and does it trigger the GitPulse re-vendor and `check:schema-parity` obligation? The alternative is a resolver-only resume, which can only do the interim floors ("abstain when a file has inline modules"), and those lose the edges the lane existed to gain.
+- **Q2.** Globs (S7): reserved key `"."` in `ScopedImportBindings` with a many-valued state, or a scope-keyed `RustTypePaths` beside it? The brief says no second Rust-only map; a scope-keyed glob list is arguably not a *binding* map, but it is a second structure.
+- **Q3.** Is the cfg-variant *set* (R-cfg 1–2) worth building before the gated-`use` count in the corpus is known? Recommendation: measure the count first (a `use`-with-`#[cfg]` scan over the 13 repos needs no resolver build), and build the set only if it is material; otherwise abstain-with-ledger on every gated name, which needs no S5 widening.
+- **Q4.** The mixed ungated-beside-gated case (R-cfg 5): keep the conservative abstention, or bind the ungated arm now that cf2 proves it?
 
 ---
 
@@ -839,3 +1028,54 @@ pip-child exit=1 errors=2 codes=[ 1 error[E0742];] first=[error[E0742]: visibili
 pip-space exit=0 errors=0 codes=[] first=[]
 pip-inself exit=0 errors=0 codes=[] first=[]
 ```
+
+## Appendix C. Probes for §13 (committed, reproducible)
+
+Directory: `docs/devmap/design/probes/rust-type-paths/` (`use-scope/`, `cfg/`, `inherent/`, `inline/`, `run.sh`, `results.txt`). Unlike A01–P27 above, the sources are committed files, not only quoted blocks.
+- **Reproduce:** from the repository root, `sh docs/devmap/design/probes/rust-type-paths/run.sh <scratch-dir>`. It needs only `rustc` (no cargo, no DevMap build). `results.txt` is its verbatim output, including each exact command line (`rustc --edition 2021 -A warnings [flags] -o <scratch>/<id> <source>`). It was produced on rustc 1.99.0 (b940084d7 2026-09-28).
+- A probe that compiles is also run, and `run=[…]` is its stdout. A probe that does not compile reports the error count, codes and first error line.
+- Shared sources: `use-scope/a.rs` and `b.rs` (`Store::tag()` is `1` and `2`), `cfg/a.rs` and `b.rs` (the same), `inherent/a.rs` (inherent `Typ::new` = `1`) and `inherent/b.rs` (`trait Tr { fn new }`, impl returns `2`).
+
+| Probe | Source | Extra flags | Verdict (from `results.txt`) | Rule |
+|---|---|---|---|---|
+| us1 | `use-scope/us1.rs` | | `exit=0 run=[one=1 two=2 top=1]` | R-use-scope a, c |
+| us1n | `use-scope/us1n.rs` | | `exit=1`, E0308 `mismatched types` | R-use-scope a |
+| us2 | `use-scope/us2.rs` | | `exit=1`, E0433 `cannot find type `Store` in this scope` | R-use-scope b |
+| us3 | `use-scope/us3.rs` | | `exit=1`, E0433 (one error, at the file-level `g`) | R-use-scope a |
+| us4 | `use-scope/us4.rs` | | `exit=0 run=[f=2 g=1]` | R-use-scope a |
+| us5 | `use-scope/us5.rs` | | `exit=1`, E0252 `the name `Store` is defined multiple times` | R-use-scope c |
+| us6 | `use-scope/us6.rs` | | `exit=0 run=[viaglob=1 override=2]` | R-use-scope b, d |
+| us7 | `use-scope/us7.rs` | | `exit=0 run=[f=2 g=1]` | R-use-scope e: a fn-body glob that names the type shadows the module's named `use` |
+| us8 | `use-scope/us8.rs` | | `exit=0 run=[f=(1, 2)]` | R-use-scope e: a nested block's glob covers only that block |
+| us9 | `use-scope/us9.rs` | | `exit=0 run=[f=1]` | R-use-scope e: a block glob that does not name the type hides nothing |
+| us10 | `use-scope/us10.rs` | | `exit=0 run=[f=2]` | R-use-scope e: a block glob outranks the module's glob |
+| cf1-a | `cfg/cf1.rs` | `--cfg arm_a` | `exit=0 run=[1]` | R-cfg |
+| cf1-b | `cfg/cf1.rs` | `--cfg arm_b` | `exit=0 run=[2]` | R-cfg |
+| cf1-none | `cfg/cf1.rs` | | `exit=1`, E0433 | R-cfg |
+| cf1-both | `cfg/cf1.rs` | `--cfg arm_a --cfg arm_b` | `exit=1`, E0252 | R-cfg |
+| cf2-off | `cfg/cf2.rs` | | `exit=0 run=[1]` | R-cfg 5 |
+| cf2-on | `cfg/cf2.rs` | `--cfg arm_b` | `exit=1`, E0252 | R-cfg 5 |
+| cf3-off | `cfg/cf3.rs` | | `exit=0 run=[1]` | R-cfg 6 |
+| cf3-on | `cfg/cf3.rs` | `--cfg arm_b` | `exit=0 run=[2]` | R-cfg 6 |
+| cf4-a | `cfg/cf4.rs` | `--cfg arm_a` | `exit=0 run=[1]` | R-cfg |
+| cf4-b | `cfg/cf4.rs` | `--cfg arm_b` | `exit=0 run=[2]` | R-cfg |
+| cf4-both | `cfg/cf4.rs` | `--cfg arm_a --cfg arm_b` | `exit=1`, E0428 `the name `imp` is defined multiple times` | R-cfg |
+| cf5-host | `cfg/cf5.rs` | | `exit=0 run=[1]` (host has `unix`, not `windows`) | R-cfg |
+| ih1 | `inherent/ih1.rs` | | `exit=0 run=[1]` | R-inherent a |
+| ih2 | `inherent/ih2.rs` | | `exit=0 run=[1]` | R-inherent a |
+| ih3 | `inherent/ih3.rs` | | `exit=0 run=[2]` | R-inherent d |
+| ih4 | `inherent/ih4.rs` | | `exit=1`, E0790 | R-inherent d |
+| ih5 | `inherent/ih5.rs` | | `exit=0 run=[2]` | R-inherent c |
+| ih5n | `inherent/ih5n.rs` | | `exit=1`, E0599 `no associated function or constant named `f` found for struct `Typ` in the current scope` | R-inherent c |
+| ih6 | `inherent/ih6.rs` | | `exit=0 run=[one=1 two=2]` | R-inherent c |
+| ih6n | `inherent/ih6n.rs` | | `exit=1`, E0034 `multiple applicable items in scope` | R-inherent c |
+| ih7 | `inherent/ih7.rs` | | `exit=1 errors=2`, E0592 `duplicate definitions with name `f`` and E0034 | R-inherent b |
+| ih8 | `inherent/ih8.rs` | | `exit=0 run=[1 2]` | R-inherent b |
+| ih9-a / ih9-b | `inherent/ih9.rs` | `--cfg arm_a` / `--cfg arm_b` | `exit=0 run=[1]` / `exit=0 run=[2]` | R-inherent b, R-cfg |
+| ih9-both | `inherent/ih9.rs` | `--cfg arm_a --cfg arm_b` | `exit=1 errors=2`, E0592 and E0034 | R-inherent b |
+| il1 | `inline/il1.rs` | | `exit=0 run=[true]` | R-inline |
+| il2 | `inline/il2.rs` | | `exit=1`, E0433 `cannot find type `Error` in this scope` | R-inline |
+| il3 | `inline/il3.rs` | | `exit=0 run=[1]` | R-inline, R-use-scope d |
+| il4 | `inline/il4.rs` | | `exit=0 run=[3]` | R-inline, R-use-scope d |
+
+Counts: 36 `rustc` invocations (`grep -c "^\$ rustc" results.txt`) over 27 distinct root sources; 22 compile and run, 14 are rejected on purpose.

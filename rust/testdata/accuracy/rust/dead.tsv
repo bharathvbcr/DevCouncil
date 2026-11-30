@@ -6,6 +6,7 @@
 #   exempt                never a dead candidate at any tier
 # Any confident-branch row (>= 0.9, or capped with confident_tier_unproven) not labelled truly_dead is a 0.9-tier false positive.
 truly_dead	corelib/src/deadprobe.rs::truly_dead_c99	C41
+truly_dead	scopes/src/c47b.rs::pathed_derive.S	C47b: local struct carrying #[derive(pm::Clone)], never instantiated
 live	corelib/src/probes2.rs::shadow_a_c48	C48: let-pattern shadowing its own initializer's callee
 live	corelib/src/probes2.rs::shadow_b_c48	C48: called inside a closure in the pattern's initializer
 live	corelib/src/probes2.rs::shadow_c_c48	C48
