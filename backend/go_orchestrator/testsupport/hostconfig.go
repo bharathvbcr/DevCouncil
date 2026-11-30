@@ -28,17 +28,25 @@ import (
 //     ~/.codex/config.toml from HOME). It is redirected anyway because the
 //     Codex CLI honours it, so a future devmap that does would still be
 //     contained.
+//   - DEVMAP_LOG_DIR and XDG_STATE_HOME: where devmap mcp, serve and hook
+//     append the per-user durable log (filelog/store.rs resolve_dir). Not
+//     configuration, but the developer's own files all the same: a developer
+//     who sets either would have a test's devmap write into their real log.
+//     With both removed the log lands under the scratch HOME
+//     (~/Library/Logs/DevCouncil, ~/.local/state/devcouncil/logs). Windows
+//     places it under LOCALAPPDATA, which is not isolated here.
 //
 // Not config locations, so not isolated: PATH and TMPDIR (binary and scratch
 // discovery), TERM/NO_COLOR/COLUMNS (presentation), DEVMAP_HOME (the index
-// state directory), DEVMAP_NON_REFLINK_DIR and RAYON_NUM_THREADS (tuning).
+// state directory), DEVMAP_NON_REFLINK_DIR and RAYON_NUM_THREADS (tuning),
+// GIT_DIR (devmap-extract only asks whether a repository is present).
 // XDG_CONFIG_HOME is read only by git, in devcouncil/verify, whose tests
 // isolate it themselves.
 //
 // Adding a variable devmap honours for a user-level config means adding it
 // here; TestHostConfigEnvCoversWhatDevmapReads fails when the Rust source reads
 // a config-directory style variable this list does not name.
-var HostConfigEnv = []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME"}
+var HostConfigEnv = []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME", "DEVMAP_LOG_DIR", "XDG_STATE_HOME"}
 
 // HostConfig is the scratch user-level configuration a test runs against.
 type HostConfig struct {
@@ -52,8 +60,9 @@ type HostConfig struct {
 // CLAUDE_CONFIG_DIR is removed rather than redirected, so devmap resolves the
 // Claude configuration the way an unpinned session does, under the scratch
 // HOME (~/.claude.json, ~/.claude): the paths the host tests already assert.
-// CODEX_HOME is removed for the same reason. The variables are restored when
-// the test ends.
+// CODEX_HOME is removed for the same reason, and DEVMAP_LOG_DIR and
+// XDG_STATE_HOME so devmap's log falls under the scratch HOME. The variables
+// are restored when the test ends.
 func IsolateHostConfig(t testing.TB) HostConfig {
 	t.Helper()
 	home := t.TempDir()

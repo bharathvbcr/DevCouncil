@@ -104,11 +104,9 @@ fn a_package_qualified_var_type_is_referenced() {
 #[test]
 fn a_bare_var_type_is_referenced() {
     let result = resolve();
-    assert!(
-        uses_from(&result, "internal/svc/svc.go::bareCaller")
-            .iter()
-            .any(|(_, target)| target == "internal/svc/svc.go::local"),
-    );
+    assert!(uses_from(&result, "internal/svc/svc.go::bareCaller")
+        .iter()
+        .any(|(_, target)| target == "internal/svc/svc.go::local"),);
 }
 
 #[test]
@@ -128,5 +126,9 @@ fn a_qualified_var_type_from_outside_never_binds_an_in_repo_namesake() {
         .filter(|u| u.source_symbol == source && u.callee_name == "Buffer")
         .map(|u| (u.callee_name.as_str(), u.class.label()))
         .collect();
-    assert_eq!(ledger, [("Buffer", "external")], "the qualifier says where it lives");
+    assert_eq!(
+        ledger,
+        [("Buffer", "external")],
+        "the qualifier says where it lives"
+    );
 }

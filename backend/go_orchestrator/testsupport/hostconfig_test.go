@@ -68,6 +68,8 @@ var nonConfigEnv = []string{
 	"DEVMAP_HOME", "RAYON_NUM_THREADS",
 	// Project-root hints: repository-scoped, not user-level.
 	"CLAUDE_PROJECT_DIR", "CURSOR_PROJECT_DIR",
+	// Whether a git repository is present (devmap-extract has_safe_git_repo).
+	"GIT_DIR",
 }
 
 // devmapCrateSources returns the src directory of devmap-cli and of every crate
@@ -349,8 +351,9 @@ func TestHostConfigEnvCoversWhatDevmapReads(t *testing.T) {
 }
 
 func TestHostConfigChildEnv(t *testing.T) {
-	t.Setenv("CLAUDE_CONFIG_DIR", "/real/seat")
-	t.Setenv("CODEX_HOME", "/real/codex")
+	for _, name := range HostConfigEnv {
+		t.Setenv(name, "/real/"+strings.ToLower(name))
+	}
 	t.Setenv("HOME", "/real/home")
 	t.Setenv("KEEP_ME", "1")
 	env := HostConfigChildEnv("/scratch")
