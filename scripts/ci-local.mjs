@@ -330,7 +330,7 @@ export function rustVerifyStep(cwd) {
  * @type {Step[]}
  */
 export const STEPS = [
-  commandStep("script tests", process.execPath, ["--test", "scripts/check-workflows.test.mjs", "scripts/sync-agent-defs.test.mjs", "scripts/ci-local.test.mjs", "scripts/code-map-bundle.test.mjs"]),
+  commandStep("script tests", process.execPath, ["--test", "scripts/check-workflows.test.mjs", "scripts/sync-agent-defs.test.mjs", "scripts/ci-local.test.mjs", "scripts/lane-gate.test.mjs", "scripts/code-map-bundle.test.mjs"]),
   // The page shell is TypeScript bundled by the pinned Bun; the checked-in bundle must be what it builds.
   commandStep("code map bundle", process.execPath, ["scripts/code-map-bundle.mjs", "check"]),
   commandStep("code map tests", "bun", ["test", "rust/devmap-query/assets/code-map"]),
