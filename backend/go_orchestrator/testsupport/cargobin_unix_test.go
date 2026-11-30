@@ -86,12 +86,15 @@ func fakeWorkspace(t *testing.T) (workspace, started string, release func()) {
 	}
 	started = filepath.Join(root, "started")
 	script := fmt.Sprintf("#!/bin/sh\necho '%s' >&2\n: > '%s'\n"+
-		"if [ -e '%s' ]; then mkdir -p target/debug && printf built > \"target/debug/$5\" && exit 0; fi\n"+
+		"if [ -e '%s' ]; then out=\"${CARGO_TARGET_DIR:-target}\" && mkdir -p \"$out/debug\" && printf built > \"$out/debug/$5\" && exit 0; fi\n"+
 		"while [ -e '%s' ]; do sleep 0.1; done\nexit 1\n", fakeCargoSays, started, succeedFrom(workspace), hold)
 	if err := os.WriteFile(filepath.Join(bin, "cargo"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// Like cargo, the script writes to CARGO_TARGET_DIR when it is set. A lane
+	// exports one, so clear it here and let a test that wants one set its own.
+	t.Setenv("CARGO_TARGET_DIR", "")
 	t.Chdir(root)
 	release = func() { _ = os.Remove(hold) }
 	t.Cleanup(release)
@@ -272,6 +275,42 @@ func TestAFinishedBuildIsHandedOutWithNoTimeLeft(t *testing.T) {
 	}
 	if data, err := os.ReadFile(got); err != nil || string(data) != "built" {
 		t.Fatalf("the late caller was handed %q, which does not hold the build (%q, %v)", got, data, err)
+	}
+}
+
+// TestCargoBinReadsTheBuildFromCargoTargetDir: a lane exports CARGO_TARGET_DIR
+// (one target directory per lane), and cargo writes its output there. The
+// helper read <workspace>/target/debug regardless, so in a lane every test that
+// drives a real binary failed with "no such file" after a build that had
+// succeeded. It must read, lock and publish under the directory cargo used.
+func TestCargoBinReadsTheBuildFromCargoTargetDir(t *testing.T) {
+	workspace, _, _ := fakeWorkspace(t)
+	setAllowSkip(t, "", false)
+	if err := os.WriteFile(succeedFrom(workspace), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lane := filepath.Join(t.TempDir(), "target-lane")
+	t.Setenv("CARGO_TARGET_DIR", lane)
+
+	rec, tb := withDeadline(testDeadlineMargin + 10*time.Second)
+	var got string
+	if !probeWithin(probeLimit, rec, func() { got = cargoBin(tb, "fake-crate", "fake-lane-target") }) {
+		t.Fatalf("cargoBin had not returned after %s for a build that succeeds at once", probeLimit)
+	}
+	if !rec.returned {
+		t.Fatalf("cargoBin did not find the build cargo left in CARGO_TARGET_DIR: fatals %q skips %q", rec.fatals, rec.skips)
+	}
+	if !strings.HasPrefix(got, lane+string(filepath.Separator)) {
+		t.Errorf("cargoBin handed out %q, outside the lane's target directory %q", got, lane)
+	}
+	if data, err := os.ReadFile(got); err != nil || string(data) != "built" {
+		t.Errorf("cargoBin handed out %q, which does not hold the build (%q, %v)", got, data, err)
+	}
+	if _, err := os.Stat(filepath.Join(lane, buildLockName)); err != nil {
+		t.Errorf("the build lock is not in the lane's target directory, so two processes sharing it would not exclude each other: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workspace, "target")); err == nil {
+		t.Errorf("a build under CARGO_TARGET_DIR created %s", filepath.Join(workspace, "target"))
 	}
 }
 

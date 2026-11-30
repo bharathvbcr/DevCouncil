@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
 // cargoRunner stands in for cargo: a `build -p PKG --bin BIN` writes
@@ -30,7 +32,7 @@ func (r *cargoRunner) Run(name string, args []string, dir string, env []string) 
 		profile = "release"
 	}
 	bin := args[slices.Index(args, "--bin")+1]
-	out := filepath.Join(cargoTargetDir(dir), profile, rustBinaryName(bin))
+	out := filepath.Join(proc.CargoTargetDir(dir), profile, rustBinaryName(bin))
 	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
 		r.t.Fatal(err)
 	}

@@ -321,7 +321,7 @@ func PlannedCommands(cs []Component, o Options) []string {
 			return append(cmds, err.Error())
 		}
 		workspace := filepath.Join(src, "rust")
-		builtDir := filepath.Join(cargoTargetDir(workspace), profile)
+		builtDir := filepath.Join(proc.CargoTargetDir(workspace), profile)
 		for _, c := range cs {
 			cmds = append(cmds, fmt.Sprintf("(cd %s && cargo %s)", shellQuote(workspace), joinQuoted(cargoBuildArgs(c, profile))))
 		}

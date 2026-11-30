@@ -485,7 +485,8 @@ func (b *build) outcome(t testing.TB, binary string) string {
 func buildAndPublish(stop time.Time, boundBy, crates, crate, binary string) (string, []byte, error) {
 	ctx, cancel := context.WithDeadline(context.Background(), stop)
 	defer cancel()
-	target := filepath.Join(crates, "target")
+	// Where cargo will write: a lane's CARGO_TARGET_DIR, not always crates/target.
+	target := proc.CargoTargetDir(crates)
 	if err := os.MkdirAll(target, 0o755); err != nil {
 		return "", nil, err
 	}

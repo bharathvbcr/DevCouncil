@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
 // NoCargoEnv selects prebuilt-binary mode. A caller that has already built
@@ -92,11 +94,7 @@ func prebuiltBinary(t testing.TB, crates, crate, binary string) (path string, ok
 	source := prebuiltEnv[binary] + "=" + override
 	switch {
 	case override == "":
-		target := os.Getenv("CARGO_TARGET_DIR")
-		if target == "" {
-			target = filepath.Join(crates, "target")
-		}
-		override = filepath.Join(target, "debug", binary)
+		override = filepath.Join(proc.CargoTargetDir(crates), "debug", binary)
 		source = NoCargoEnv + "=1 (looked for " + override + ")"
 	case !filepath.IsAbs(override):
 		t.Fatalf("cannot use a prebuilt %s: %s is a relative path, and a test's working directory is its "+
@@ -129,7 +127,7 @@ func prebuiltBinary(t testing.TB, crates, crate, binary string) (path string, ok
 	if err != nil {
 		t.Fatalf("cannot use a prebuilt %s: %v [%s]", binary, err, source)
 	}
-	stable, err := publishArtifact(filepath.Join(crates, "target"), binary, data)
+	stable, err := publishArtifact(proc.CargoTargetDir(crates), binary, data)
 	if err != nil {
 		t.Fatalf("cannot use a prebuilt %s: publishing a stable copy: %v [%s]", binary, err, source)
 	}

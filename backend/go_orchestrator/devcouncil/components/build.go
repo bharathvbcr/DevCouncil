@@ -76,20 +76,6 @@ func cargoBuildArgs(c Component, profile string) []string {
 	return append(args, "-p", c.Package, "--bin", c.Binary)
 }
 
-// cargoTargetDir is where cargo puts a build run in workspace: the
-// workspace's own target/ unless CARGO_TARGET_DIR moves it. Lanes build into
-// their own target directory, and an installer that ignored that would
-// install whatever stale binary sat in rust/target instead.
-func cargoTargetDir(workspace string) string {
-	if v := strings.TrimSpace(os.Getenv("CARGO_TARGET_DIR")); v != "" {
-		if filepath.IsAbs(v) {
-			return v
-		}
-		return filepath.Join(workspace, v)
-	}
-	return filepath.Join(workspace, "target")
-}
-
 // rustComponents maps rust IDs to catalog entries, in the order given.
 func rustComponents(ids []string) ([]Component, error) {
 	cs := make([]Component, 0, len(ids))
@@ -128,7 +114,7 @@ func installRustFromCheckout(src, prefix string, ids []string, o Options) ([]str
 			return nil, fmt.Errorf("build %s: %w", c.ID, err)
 		}
 	}
-	builtDir := filepath.Join(cargoTargetDir(workspace), profile)
+	builtDir := filepath.Join(proc.CargoTargetDir(workspace), profile)
 	// Check a private copy and install that copy. The target directory is
 	// shared: a second cargo build landing between a check of target/ and a
 	// copy out of it would install bytes nobody checked.

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
 func setupPRGateRepo(t *testing.T) (string, func(args ...string) string) {
@@ -468,7 +469,7 @@ fi
 
 func findRealBinForE2E(t *testing.T, name string) string {
 	t.Helper()
-	candidate := filepath.Join("..", "..", "..", "..", "rust", "target", "debug", name)
+	candidate := filepath.Join(proc.CargoTargetDir(filepath.Join("..", "..", "..", "..", "rust")), "debug", name)
 	if runtime.GOOS == "windows" {
 		candidate += ".exe"
 	}
