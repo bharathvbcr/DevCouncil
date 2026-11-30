@@ -76,6 +76,10 @@ on:
       - "backend/go_orchestrator/policy/**"
       - "backend/go_orchestrator/fnmatch/**"
   workflow_dispatch:
+  # The macOS and Windows legs are off pull requests; this keeps them checked
+  # even on a day nothing lands.
+  schedule:
+    - cron: '17 7 * * *'
 
 permissions:
   contents: read
@@ -115,7 +119,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
+        # Pull requests run the Linux leg only. The macOS and Windows legs run on
+        # main, train/** branches, the nightly schedule and manual dispatch.
+        os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/train/')) && '["ubuntu-latest","macos-15","windows-latest"]' || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup-rust
@@ -361,6 +367,9 @@ jobs:
   # toolchain, a pre-26 SDK or no Metal device; every other failure fails.
   sparse-encode:
     name: dc-sparse-encode (macos-15)
+    # macOS runs on main, train/** branches, the nightly schedule and manual
+    # dispatch, not on pull requests.
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/train/') }}
     timeout-minutes: 45
     runs-on: macos-15
     steps:

@@ -268,6 +268,39 @@ export function workflowsWithSplitConcurrency(workflows) {
 }
 
 /**
+ * Jobs, as `file:job`, of workflows that run on pull_request whose runner is
+ * macOS or Windows on every pull request: a literal runner, or a matrix whose
+ * `os` is a literal list naming one. A job passes when its `if:` names
+ * `schedule`, or when its matrix `os` is a `fromJSON(...)` expression that
+ * does, which is how a pull request gets only the Linux leg.
+ *
+ * @param {Record<string, string>} workflows
+ * @returns {string[]}
+ */
+export function unconditionalNonLinuxJobsOnPullRequest(workflows) {
+  const nonLinux = /macos|windows/i;
+  const bad = [];
+  for (const [name, yaml] of Object.entries(workflows)) {
+    const jobsAt = yaml.search(/^jobs\s*:/m);
+    if (jobsAt < 0 || !/^(?: {2}pull_request\s*:|on\s*:.*\bpull_request\b)/m.test(yaml.slice(0, jobsAt))) continue;
+    const blocks = yaml.slice(jobsAt).split(/^ {2}(?=[A-Za-z0-9_-]+\s*:\s*$)/m).slice(1);
+    for (const block of blocks) {
+      const id = /^([A-Za-z0-9_-]+)/.exec(block)?.[1] ?? "?";
+      const runsOn = /^ {4}runs-on\s*:\s*(.*)$/m.exec(block)?.[1] ?? "";
+      const cond = /^ {4}if\s*:\s*(.*)$/m.exec(block)?.[1] ?? "";
+      if (/schedule/.test(cond)) continue;
+      let exposed = nonLinux.test(runsOn);
+      if (/matrix\.os/.test(runsOn)) {
+        const os = /^\s+os\s*:\s*(.*)$/m.exec(block)?.[1] ?? "";
+        exposed = /fromJSON\(/.test(os) ? nonLinux.test(os) && !/schedule/.test(os) : nonLinux.test(os);
+      }
+      if (exposed) bad.push(`${name}:${id}`);
+    }
+  }
+  return bad;
+}
+
+/**
  * Swatinem/rust-cache steps with no `save-if:`, as `file:line`, in workflows
  * that run on branch pushes. Without it every branch saves its own cache entry,
  * which nothing reads. Scheduled, dispatched and pull_request-only workflows
@@ -1114,6 +1147,12 @@ export function structuralFailures(repoRoot) {
     failures.push(
       `workflows run on a branch push and a pull_request with different concurrency groups, so a push to a branch with an open PR runs twice; key the group on github.head_ref && format('refs/heads/{0}', github.head_ref) || github.ref: ${split.join(", ")}`,
     );
+  }
+  const nonLinux = unconditionalNonLinuxJobsOnPullRequest(
+    Object.fromEntries(["rust.yml", "analysis-plane.yml"].filter((n) => n in workflows).map((n) => [n, workflows[n]])),
+  );
+  for (const at of nonLinux) {
+    failures.push(`${at}: runs on a macOS or Windows runner on every pull_request (gate it on github.event_name == 'schedule' or the main/train refs)`);
   }
   for (const at of rustCacheStepsWithoutSaveIf(workflows)) {
     failures.push(`${at}: Swatinem/rust-cache step has no save-if (use github.ref == 'refs/heads/main')`);

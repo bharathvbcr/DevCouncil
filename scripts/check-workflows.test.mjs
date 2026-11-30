@@ -20,6 +20,7 @@ import {
   triggerPaths,
   workflowsMissingConcurrency,
   workflowsWithSplitConcurrency,
+  unconditionalNonLinuxJobsOnPullRequest,
   rustCacheStepsWithoutSaveIf,
   workflowsNamingAChannel,
   workspaceMembers,
@@ -266,6 +267,32 @@ jobs:
     // A workflow that never runs on a branch push is not examined.
     assert.deepEqual(rustCacheStepsWithoutSaveIf({ "a.yml": bare.replace("push:", "schedule:") }), []);
     assert.deepEqual(rustCacheStepsWithoutSaveIf(readWorkflows(fileURLToPath(new URL("../.github/workflows", import.meta.url)))), []);
+  });
+
+  it("keeps macOS and Windows runners off pull_request unless a job's condition or matrix gates them", () => {
+    const real = readWorkflows(fileURLToPath(new URL("../.github/workflows", import.meta.url)));
+    const gate = "github.event_name == 'schedule' || github.ref == 'refs/heads/main'";
+    const wf = (job) => "on:\n  pull_request:\njobs:\n  j:\n" + job;
+    const only = (job) => unconditionalNonLinuxJobsOnPullRequest({ "a.yml": wf(job) });
+    assert.deepEqual(only("    runs-on: macos-15\n"), ["a.yml:j"]);
+    assert.deepEqual(only("    runs-on: windows-latest\n"), ["a.yml:j"]);
+    assert.deepEqual(only("    runs-on: ubuntu-latest\n"), []);
+    assert.deepEqual(only("    runs-on: [self-hosted, windows-latest]\n"), ["a.yml:j"]);
+    assert.deepEqual(only("    if: ${{ " + gate + " }}\n    runs-on: windows-latest\n"), []);
+    assert.deepEqual(only("    if: ${{ github.event_name == 'push' }}\n    runs-on: windows-latest\n"), ["a.yml:j"]);
+    assert.deepEqual(only("    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [ubuntu-latest, macos-15]\n"), ["a.yml:j"]);
+    assert.deepEqual(only("    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [ubuntu-latest]\n"), []);
+    assert.deepEqual(
+      only("    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: ${{ fromJSON(" + gate + " && '[\"ubuntu-latest\",\"macos-15\"]' || '[\"ubuntu-latest\"]') }}\n"),
+      [],
+    );
+    assert.deepEqual(
+      only("    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: ${{ fromJSON('[\"ubuntu-latest\",\"macos-15\"]') }}\n"),
+      ["a.yml:j"],
+    );
+    // A workflow with no pull_request trigger is out of scope.
+    assert.deepEqual(unconditionalNonLinuxJobsOnPullRequest({ "a.yml": "on: push\njobs:\n  j:\n    runs-on: macos-15\n" }), []);
+    assert.deepEqual(unconditionalNonLinuxJobsOnPullRequest({ "rust.yml": real["rust.yml"], "analysis-plane.yml": real["analysis-plane.yml"] }), []);
   });
 
   describe("testsupport path filter", () => {
