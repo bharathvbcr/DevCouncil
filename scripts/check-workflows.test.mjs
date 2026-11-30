@@ -21,6 +21,7 @@ import {
   workflowsMissingConcurrency,
   workflowsWithSplitConcurrency,
   unconditionalNonLinuxJobsOnPullRequest,
+  gatedMatrixGroupsWithoutRunShape,
   rustCacheStepsWithoutSaveIf,
   workflowsNamingAChannel,
   workspaceMembers,
@@ -293,6 +294,22 @@ jobs:
     // A workflow with no pull_request trigger is out of scope.
     assert.deepEqual(unconditionalNonLinuxJobsOnPullRequest({ "a.yml": "on: push\njobs:\n  j:\n    runs-on: macos-15\n" }), []);
     assert.deepEqual(unconditionalNonLinuxJobsOnPullRequest({ "rust.yml": real["rust.yml"], "analysis-plane.yml": real["analysis-plane.yml"] }), []);
+    // Naming schedule is not gating on it: != 'schedule' still runs macOS on every PR.
+    assert.deepEqual(only("    if: github.event_name != 'schedule'\n    runs-on: macos-15\n"), ["a.yml:j"]);
+  });
+
+  it("keeps a gated workflow's Linux-only, full-matrix and nightly runs in different concurrency groups", () => {
+    const gated = "${{ fromJSON((github.event_name == 'schedule' || github.ref == 'refs/heads/main') && '[\"ubuntu-latest\",\"macos-15\"]' || '[\"ubuntu-latest\"]') }}";
+    const wf = (group) => `on:\n  push:\n  pull_request:\n  schedule:\n    - cron: "1 1 * * *"\nconcurrency:\n  group: ${group}\njobs:\n  t:\n    runs-on: \${{ matrix.os }}\n    strategy:\n      matrix:\n        os: ${gated}\n`;
+    const branchOnly = "${{ github.workflow }}-${{ github.head_ref && format('refs/heads/{0}', github.head_ref) || github.ref }}";
+    // A PR run (Linux only) and a train/main push run (full matrix) of one branch shared a group,
+    // so whichever started second cancelled the other; a push to main cancelled the nightly.
+    assert.deepEqual(gatedMatrixGroupsWithoutRunShape({ "a.yml": wf(branchOnly) }), ["a.yml"]);
+    const shaped = branchOnly + "-${{ github.event_name == 'schedule' && 'nightly' || ((github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/train/')) && 'full' || 'linux') }}";
+    assert.deepEqual(gatedMatrixGroupsWithoutRunShape({ "a.yml": wf(shaped) }), []);
+    // A workflow without a gated matrix is not examined.
+    assert.deepEqual(gatedMatrixGroupsWithoutRunShape({ "a.yml": "on: push\nconcurrency:\n  group: g\njobs:\n  t:\n    runs-on: ubuntu-latest\n" }), []);
+    assert.deepEqual(gatedMatrixGroupsWithoutRunShape(readWorkflows(fileURLToPath(new URL("../.github/workflows", import.meta.url)))), []);
   });
 
   describe("testsupport path filter", () => {

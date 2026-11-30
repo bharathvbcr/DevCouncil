@@ -268,11 +268,36 @@ export function workflowsWithSplitConcurrency(workflows) {
 }
 
 /**
+ * Workflows whose matrix runs a different set of legs per event (Linux only on
+ * a pull request, every OS on main, train/** and dispatch, every OS nightly)
+ * but whose concurrency group does not say which: a pull_request run and a
+ * train push run of one branch then share a group and the second cancels the
+ * first, losing the full matrix, and a push to main cancels the nightly run.
+ * The group must end in the run's shape: 'nightly', 'full' or 'linux'.
+ *
+ * @param {Record<string, string>} workflows
+ * @returns {string[]}
+ */
+export function gatedMatrixGroupsWithoutRunShape(workflows) {
+  const bad = [];
+  for (const [name, yaml] of Object.entries(workflows)) {
+    const jobsAt = yaml.search(/^jobs\s*:/m);
+    if (jobsAt < 0) continue;
+    const gated = /^\s+os\s*:\s*\$\{\{\s*fromJSON\(.*github\.event_name\s*==\s*'schedule'/m.test(yaml.slice(jobsAt));
+    if (!gated) continue;
+    const group = /^concurrency\s*:\s*\n(?:\s+#.*\n|\s+[a-z-]+\s*:.*\n)*?\s+group\s*:\s*(.*)$/m.exec(yaml.slice(0, jobsAt))?.[1] ?? "";
+    if (!["'nightly'", "'full'", "'linux'"].every((k) => group.includes(k))) bad.push(name);
+  }
+  return bad.sort();
+}
+
+/**
  * Jobs, as `file:job`, of workflows that run on pull_request whose runner is
  * macOS or Windows on every pull request: a literal runner, or a matrix whose
- * `os` is a literal list naming one. A job passes when its `if:` names
- * `schedule`, or when its matrix `os` is a `fromJSON(...)` expression that
- * does, which is how a pull request gets only the Linux leg.
+ * `os` is a literal list naming one. A job passes when its `if:` tests
+ * `github.event_name == 'schedule'`, or when its matrix `os` is a
+ * `fromJSON(...)` expression that does, which is how a pull request gets only
+ * the Linux leg. Merely naming schedule (`!= 'schedule'`) is not gating.
  *
  * @param {Record<string, string>} workflows
  * @returns {string[]}
@@ -288,11 +313,11 @@ export function unconditionalNonLinuxJobsOnPullRequest(workflows) {
       const id = /^([A-Za-z0-9_-]+)/.exec(block)?.[1] ?? "?";
       const runsOn = /^ {4}runs-on\s*:\s*(.*)$/m.exec(block)?.[1] ?? "";
       const cond = /^ {4}if\s*:\s*(.*)$/m.exec(block)?.[1] ?? "";
-      if (/schedule/.test(cond)) continue;
+      if (/github\.event_name\s*==\s*'schedule'/.test(cond)) continue;
       let exposed = nonLinux.test(runsOn);
       if (/matrix\.os/.test(runsOn)) {
         const os = /^\s+os\s*:\s*(.*)$/m.exec(block)?.[1] ?? "";
-        exposed = /fromJSON\(/.test(os) ? nonLinux.test(os) && !/schedule/.test(os) : nonLinux.test(os);
+        exposed = /fromJSON\(/.test(os) ? nonLinux.test(os) && !/github\.event_name\s*==\s*'schedule'/.test(os) : nonLinux.test(os);
       }
       if (exposed) bad.push(`${name}:${id}`);
     }
@@ -1153,6 +1178,9 @@ export function structuralFailures(repoRoot) {
   );
   for (const at of nonLinux) {
     failures.push(`${at}: runs on a macOS or Windows runner on every pull_request (gate it on github.event_name == 'schedule' or the main/train refs)`);
+  }
+  for (const name of gatedMatrixGroupsWithoutRunShape(workflows)) {
+    failures.push(`${name}: its matrix differs by event but its concurrency group does not, so a pull_request run can cancel the full-matrix push run of the same branch; end the group in 'nightly' / 'full' / 'linux'`);
   }
   for (const at of rustCacheStepsWithoutSaveIf(workflows)) {
     failures.push(`${at}: Swatinem/rust-cache step has no save-if (use github.ref == 'refs/heads/main')`);
