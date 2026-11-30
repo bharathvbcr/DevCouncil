@@ -373,6 +373,44 @@ struct RecallLabel {
     /// The true in-repo callee symbol id; `a|b` when an edge to any one of
     /// them is the call (an interface method or one of its implementations).
     truth: String,
+    /// Where the row is written, `<rel>:<start>-<end>` (0-based bytes, end
+    /// exclusive): the whole call expression for a call. `None` for a
+    /// labeller that does not emit sites.
+    site: Option<LabelSite>,
+    /// `call` or `value` (a function or method used as a value), as the
+    /// labeller read it from the syntax; `None` when it does not say.
+    form: Option<String>,
+}
+
+/// A recall row's site: a byte range in one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LabelSite {
+    file: String,
+    start: usize,
+    end: usize,
+}
+
+/// Parses `<rel>:<start>-<end>` with start < end.
+fn parse_site(site: &str) -> Result<LabelSite, String> {
+    let bad = || format!("recall site {site:?} is not <rel>:<start>-<end> with start < end");
+    let (file, range) = site.rsplit_once(':').ok_or_else(bad)?;
+    let (start, end) = range.split_once('-').ok_or_else(bad)?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if file.is_empty() || !digits(start) || !digits(end) {
+        return Err(bad());
+    }
+    let (start, end): (usize, usize) = (
+        start.parse().map_err(|_| bad())?,
+        end.parse().map_err(|_| bad())?,
+    );
+    if start >= end {
+        return Err(bad());
+    }
+    Ok(LabelSite {
+        file: file.to_string(),
+        start,
+        end,
+    })
 }
 
 #[derive(Debug)]
@@ -485,6 +523,22 @@ fn parse_labels(raw: &str) -> Result<Labels, String> {
             caller: text(o, "caller")?,
             name: text(o, "name")?,
             truth: text(o, "truth")?,
+            site: match o.get("site") {
+                None => None,
+                Some(Value::String(s)) => Some(parse_site(s)?),
+                Some(other) => {
+                    return Err(format!("recall label {o} has a non-string site {other}"))
+                }
+            },
+            form: match o.get("form") {
+                None => None,
+                Some(Value::String(f)) if f == "call" || f == "value" => Some(f.clone()),
+                Some(other) => {
+                    return Err(format!(
+                        "recall label {o} has form {other}, not \"call\" or \"value\""
+                    ))
+                }
+            },
         });
     }
     for o in v["dead"].as_array().into_iter().flatten() {
@@ -556,9 +610,10 @@ fn parse_labels(raw: &str) -> Result<Labels, String> {
                     "oracle for {language} lists route_uses but does not judge routes"
                 ));
             }
-            for u in listed.as_array().ok_or_else(|| {
-                format!("oracle for {language}: route_uses is not an array")
-            })? {
+            for u in listed
+                .as_array()
+                .ok_or_else(|| format!("oracle for {language}: route_uses is not an array"))?
+            {
                 let caller = text(u, "caller")?;
                 if !covered_callers.contains(&caller) {
                     return Err(format!(
@@ -836,6 +891,26 @@ fn score_labels(
             *entry = (e.confidence.to_millis(), kind);
         }
     }
+    // Every extracted call by its exact span, and every ledger row that
+    // carries one by its span: what a labelled call site is judged against.
+    let call_spans: BTreeSet<(&str, usize, usize)> = built
+        .extractions
+        .iter()
+        .flat_map(|x| {
+            x.calls
+                .iter()
+                .map(move |c| (x.file_path.as_str(), c.span.start_byte, c.span.end_byte))
+        })
+        .collect();
+    let mut ledger_at: BTreeMap<(&str, usize, usize), &'static str> = BTreeMap::new();
+    for u in &built.resolution.unresolved {
+        if let Some(site) = u.site {
+            ledger_at.insert(
+                (u.source_file.as_str(), site.start, site.end),
+                u.class.label(),
+            );
+        }
+    }
     let mut ledger: BTreeMap<&str, Vec<(&str, &'static str)>> = BTreeMap::new();
     for u in &built.resolution.unresolved {
         ledger
@@ -858,7 +933,11 @@ fn score_labels(
             *below_by_reason
                 .entry(language_of(&r.file_path))
                 .or_default()
-                .entry(r.exemption_reason.clone().unwrap_or_else(|| "none".to_string()))
+                .entry(
+                    r.exemption_reason
+                        .clone()
+                        .unwrap_or_else(|| "none".to_string()),
+                )
                 .or_default() += 1;
         }
     }
@@ -1050,6 +1129,8 @@ fn score_labels(
             }
         }
 
+        let site_recall = score_site_recall(lang, labels, &any_edge, &call_spans, &ledger_at)?;
+
         // The confident tier is always written, so a row has the shape
         // `dead_tier_eligibility.rs` reads. A confident-branch row nobody
         // labelled, and a label that cannot be written safely, are not scored
@@ -1166,6 +1247,7 @@ fn score_labels(
                     "rate": (recall_total > 0).then(|| recall_present as f64 / recall_total as f64),
                     "by_construct": by_construct_json,
                 },
+                "site_recall": site_recall,
                 "honest_miss": honest.json(),
                 "dead_fp_by_tier": dead_fp
                     .iter()
@@ -1179,6 +1261,97 @@ fn score_labels(
         );
     }
     Ok(out)
+}
+
+/// Per-site recall over `lang`'s labelled call sites (owner ruling
+/// 2026-11-29), beside pair recall and never gated.
+///
+/// A row is a call site the labeller marked `form: call`. It is present when
+/// DevMap extracted a call at exactly its span, recorded no ledger row at that
+/// span, and has a use edge from the caller to a truth. Edges carry no site, so
+/// the last condition is the pair's: a call DevMap dropped with neither edge nor
+/// ledger row, in a caller whose same truth is bound at another site, counts
+/// present. Missing sites are split by why: no call extracted at the span, a
+/// ledger row there (by class), or a call there with no truth edge from the
+/// caller. A `form: value` row is excluded and counted. `None` (null) when the
+/// language's rows carry no site and form; a part-sited language, or labels
+/// whose every call site misses an extracted call, is an error.
+fn score_site_recall(
+    lang: &str,
+    labels: &Labels,
+    any_edge: &BTreeSet<(&str, &str)>,
+    call_spans: &BTreeSet<(&str, usize, usize)>,
+    ledger_at: &BTreeMap<(&str, usize, usize), &'static str>,
+) -> Result<Value, String> {
+    let rows: Vec<&RecallLabel> = labels
+        .recall
+        .iter()
+        .filter(|l| l.language == lang)
+        .collect();
+    let sited = rows
+        .iter()
+        .filter(|l| l.site.is_some() && l.form.is_some())
+        .count();
+    if sited == 0 {
+        return Ok(Value::Null);
+    }
+    if sited != rows.len() {
+        return Err(format!(
+            "{lang}: {sited} of {} recall labels carry a site and form; site recall needs all or none",
+            rows.len()
+        ));
+    }
+    let (mut total, mut present, mut not_extracted, mut no_truth_edge, mut values) =
+        (0, 0, 0, 0, 0);
+    let mut ledgered: BTreeMap<&str, usize> = BTreeMap::new();
+    for l in rows {
+        let site = l.site.as_ref().expect("checked above");
+        if l.form.as_deref() == Some("value") {
+            values += 1;
+            continue;
+        }
+        let file_of_caller = l
+            .caller
+            .split_once("::")
+            .map_or(l.caller.as_str(), |(f, _)| f);
+        if site.file != file_of_caller {
+            return Err(format!(
+                "{lang}: recall site {}:{}-{} is not in the caller's file ({})",
+                site.file, site.start, site.end, l.caller
+            ));
+        }
+        total += 1;
+        let at = (site.file.as_str(), site.start, site.end);
+        if !call_spans.contains(&at) {
+            not_extracted += 1;
+        } else if let Some(class) = ledger_at.get(&at) {
+            *ledgered.entry(class).or_default() += 1;
+        } else if l
+            .truth
+            .split('|')
+            .any(|truth| any_edge.contains(&(l.caller.as_str(), truth)))
+        {
+            present += 1;
+        } else {
+            no_truth_edge += 1;
+        }
+    }
+    if total > 0 && not_extracted == total {
+        return Err(format!(
+            "{lang}: none of {total} labelled call sites is at the span of an extracted call; the labels' sites are not for this build"
+        ));
+    }
+    Ok(json!({
+        "present": present,
+        "total": total,
+        "rate": (total > 0).then(|| present as f64 / total as f64),
+        "missing": {
+            "not_extracted": not_extracted,
+            "ledgered": ledgered,
+            "no_truth_edge": no_truth_edge,
+        },
+        "excluded_value_uses": values,
+    }))
 }
 
 // ------------------------------------------------------------------ gates
@@ -2515,13 +2688,24 @@ fn an_empty_confident_tier_is_recorded_with_why_and_a_measured_one_is_not() {
     )
     .unwrap();
     let go = &scored["go"];
-    assert!(go["dead_fp_by_tier"]["0.9"]["rows"].as_u64().unwrap() > 0, "{go}");
+    assert!(
+        go["dead_fp_by_tier"]["0.9"]["rows"].as_u64().unwrap() > 0,
+        "{go}"
+    );
     assert!(go["dead_empty_tier"].is_null(), "{go}");
     let python = &scored["python"];
     assert_eq!(python["dead_fp_by_tier"]["0.9"]["rows"], 0, "{python}");
-    let why = python["dead_empty_tier"]["why"].as_str().unwrap_or_default();
-    assert!(why.contains("no python dead row reached the 0.9 tier"), "{python}");
-    assert!(python["dead_empty_tier"]["below_by_reason"].is_object(), "{python}");
+    let why = python["dead_empty_tier"]["why"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        why.contains("no python dead row reached the 0.9 tier"),
+        "{python}"
+    );
+    assert!(
+        python["dead_empty_tier"]["below_by_reason"].is_object(),
+        "{python}"
+    );
     assert!(
         !regression_gates("python", None, python, &BTreeMap::new())
             .iter()
@@ -2799,6 +2983,29 @@ fn the_go_oracle_labels_name_the_fixture_build_and_score_it_clean() {
     }
     assert!(go["recall"]["total"].as_u64().unwrap() > 50, "{go}");
     assert_eq!(go["recall"]["present"], go["recall"]["total"], "{go}");
+    // golabel's sites are DevMap's call spans: every labelled call site is a
+    // call DevMap extracted at exactly that span, and the value uses are
+    // counted out of the population, not into it.
+    let calls = labels
+        .recall
+        .iter()
+        .filter(|l| l.form.as_deref() == Some("call"))
+        .count();
+    let values = labels
+        .recall
+        .iter()
+        .filter(|l| l.form.as_deref() == Some("value"))
+        .count();
+    assert_eq!(
+        calls + values,
+        labels.recall.len(),
+        "every fixture recall row has a form"
+    );
+    let sites = &go["site_recall"];
+    assert_eq!(sites["total"], calls, "{sites}");
+    assert_eq!(sites["excluded_value_uses"], values, "{sites}");
+    assert_eq!(sites["missing"]["not_extracted"], 0, "{sites}");
+    assert_eq!(sites["present"], sites["total"], "{sites}");
     assert_eq!(go["honest_miss"]["absent"], 0, "{go}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2954,9 +3161,13 @@ fn a_closure_route_is_judged_by_route_uses_and_route_uses_never_judge_a_call() {
     let routes_fn = "app/web/web.go::Routes";
     let index = "app/web/web.go::handleIndex14";
     assert!(
-        built.resolution.edges.iter().any(|e| e.edge_kind == EdgeKind::HandlesRoute
-            && e.source_symbol == "app/web/web.go::ANY /inline"
-            && e.target_symbol == routes_fn),
+        built
+            .resolution
+            .edges
+            .iter()
+            .any(|e| e.edge_kind == EdgeKind::HandlesRoute
+                && e.source_symbol == "app/web/web.go::ANY /inline"
+                && e.target_symbol == routes_fn),
         "the fixture's inline handler is handled by Routes"
     );
     let go = vec!["go".to_string()];
@@ -3996,7 +4207,12 @@ fn attack_an_empty_tier_after_a_measured_one_passes_but_an_unmeasured_one_does_n
     let mut unlabelled = tier(0);
     unlabelled["dead_unmeasured"] = json!({ "unlabelled": 1, "malformed": 0 });
     let found = regression_gates("go", Some(&tier(10)), &unlabelled, &BTreeMap::new());
-    assert!(found.iter().any(|f| f.contains("dead") && f.contains("unmeasured")), "{found:?}");
+    assert!(
+        found
+            .iter()
+            .any(|f| f.contains("dead") && f.contains("unmeasured")),
+        "{found:?}"
+    );
 }
 
 #[test]
@@ -4751,4 +4967,163 @@ fn attack_probe8_gates_do_not_read_parse_failed_files_so_old_rows_cannot_read_as
         m["parse_failed_files"] = json!(0);
     }
     assert_eq!(open_gates(&with, &pins, &gates), baseline);
+}
+
+// ------------------------------------------------------------ site recall
+// Owner ruling 2026-11-29: recall is counted per site. Pair recall keeps its
+// meaning; `site_recall` beside it judges each labelled call site against the
+// call DevMap extracted at exactly that span and the ledger row there.
+
+/// Two calls from one caller labelled with one truth: one is the call DevMap
+/// bound, the other has a ledger row at its span. Pair recall finds both (the
+/// pair has its edge); site recall finds one and names the ledger class of the
+/// other. A span off by one byte is `not_extracted`, a value use is outside the
+/// population, and rows without a site leave the field null.
+#[test]
+fn site_recall_judges_each_call_site_and_pair_recall_does_not() {
+    let (dir, _) = go_fixture_checkout("site-recall");
+    let built = common::build(&dir);
+    // A ledger row with its site, in a caller that also has a bound call: the
+    // call extracted at some span whose name is the last segment of a use
+    // edge's target from the same caller.
+    let calls: Vec<(&str, &devmap_extract::model::ExtractedCall)> = built
+        .extractions
+        .iter()
+        .flat_map(|x| x.calls.iter().map(move |c| (x.file_path.as_str(), c)))
+        .collect();
+    let (ledger_row, bound_call, truth) = built
+        .resolution
+        .unresolved
+        .iter()
+        .filter(|u| u.site.is_some() && u.source_file.ends_with(".go"))
+        .find_map(|u| {
+            built
+                .resolution
+                .edges
+                .iter()
+                .filter(|e| e.edge_kind == EdgeKind::Calls && e.source_symbol == u.source_symbol)
+                .find_map(|edge| {
+                    let (_, call) = calls.iter().find(|(file, c)| {
+                        *file == u.source_file
+                            && c.caller_symbol.as_deref() == Some(u.source_symbol.as_str())
+                            && c.callee_name == last_segment(&edge.target_symbol)
+                    })?;
+                    Some((u, *call, edge.target_symbol.clone()))
+                })
+        })
+        .expect("the Go fixture has a caller with a ledgered call site and a bound call");
+    let ledger_site = ledger_row.site.unwrap();
+    let file = &ledger_row.source_file;
+    let site = |start: usize, end: usize| format!("{file}:{start}-{end}");
+    let row = |name: &str, site: String, form: &str| {
+        json!({ "language": "go", "construct": "atk", "caller": ledger_row.source_symbol,
+                "name": name, "truth": truth, "site": site, "form": form })
+    };
+    let bound = row(
+        &bound_call.callee_name,
+        site(bound_call.span.start_byte, bound_call.span.end_byte),
+        "call",
+    );
+    let ledgered = row(
+        &ledger_row.callee_name,
+        site(ledger_site.start, ledger_site.end),
+        "call",
+    );
+    let shifted = row(
+        &bound_call.callee_name,
+        site(bound_call.span.start_byte + 1, bound_call.span.end_byte),
+        "call",
+    );
+    let value = row(
+        &bound_call.callee_name,
+        site(bound_call.span.start_byte, bound_call.span.end_byte - 1),
+        "value",
+    );
+    let labels = attack_labels(vec![bound, ledgered, shifted, value], vec![]);
+    let scored = score_labels("Fixture", &built, &labels, &["go".to_string()]).unwrap();
+    let go = &scored["go"];
+    // Pair recall: every row's (caller, truth) edge exists.
+    assert_eq!(go["recall"]["present"], 4, "{go}");
+    assert_eq!(go["recall"]["total"], 4, "{go}");
+    let sites = &go["site_recall"];
+    assert_eq!(sites["total"], 3, "{sites}");
+    assert_eq!(sites["present"], 1, "{sites}");
+    assert_eq!(sites["missing"]["not_extracted"], 1, "{sites}");
+    assert_eq!(
+        sites["missing"]["ledgered"][ledger_row.class.label()],
+        1,
+        "{sites}"
+    );
+    assert_eq!(sites["missing"]["no_truth_edge"], 0, "{sites}");
+    assert_eq!(sites["excluded_value_uses"], 1, "{sites}");
+
+    // A bound call with no truth edge from its caller is missing too.
+    let wrong = json!({ "language": "go", "construct": "atk", "caller": ledger_row.source_symbol,
+        "name": bound_call.callee_name, "truth": "app/util/util2.go::Target02",
+        "site": site(bound_call.span.start_byte, bound_call.span.end_byte), "form": "call" });
+    let scored = score_labels(
+        "Fixture",
+        &built,
+        &attack_labels(vec![wrong], vec![]),
+        &["go".to_string()],
+    )
+    .unwrap();
+    assert_eq!(
+        scored["go"]["site_recall"]["missing"]["no_truth_edge"], 1,
+        "{}",
+        scored["go"]
+    );
+
+    // Labels without sites leave the field unmeasured, never 0 of 0.
+    let unsited = attack_labels(
+        vec![attack_recall("Target01", "app/util/util.go::Target01")],
+        vec![],
+    );
+    let scored = score_labels("Fixture", &built, &unsited, &["go".to_string()]).unwrap();
+    assert!(scored["go"]["site_recall"].is_null(), "{}", scored["go"]);
+
+    // Every call site off its span means the labels are not for this build.
+    let all_off = attack_labels(
+        vec![row(
+            &bound_call.callee_name,
+            site(bound_call.span.start_byte + 1, bound_call.span.end_byte),
+            "call",
+        )],
+        vec![],
+    );
+    let err = score_labels("Fixture", &built, &all_off, &["go".to_string()]).unwrap_err();
+    assert!(err.contains("site"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A recall `site` or `form` that does not parse is refused, and so is a
+/// language whose rows are part sited, part not.
+#[test]
+fn a_malformed_recall_site_or_form_is_refused() {
+    let base = |extra: Value| {
+        let mut row = json!({ "language": "go", "construct": "c", "caller": "a.go::F", "name": "G", "truth": "a.go::G" });
+        for (k, v) in extra.as_object().unwrap() {
+            row[k] = v.clone();
+        }
+        row
+    };
+    for bad in [
+        json!({ "site": "a.go" }),
+        json!({ "site": "a.go:5-5" }),
+        json!({ "site": "a.go:x-5" }),
+        json!({ "site": 4 }),
+        json!({ "site": "a.go:1-5", "form": "call site" }),
+        json!({ "site": "a.go:1-5", "form": true }),
+    ] {
+        let raw = json!({ "recall": [base(bad.clone())] }).to_string();
+        assert!(parse_labels(&raw).is_err(), "accepted {bad}");
+    }
+    let mixed =
+        json!({ "recall": [base(json!({ "site": "a.go:1-5", "form": "call" })), base(json!({}))] })
+            .to_string();
+    let labels = parse_labels(&mixed).unwrap();
+    let (dir, _) = go_fixture_checkout("site-mixed");
+    let built = common::build(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(score_labels("Fixture", &built, &labels, &["go".to_string()]).is_err());
 }

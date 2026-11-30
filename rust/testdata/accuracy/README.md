@@ -166,7 +166,32 @@ Labels file shape:
   for a function used as a value. golabel and tslabel emit one row per site,
   so two calls of one name from one caller are two rows. golabel also writes
   `form`: `call`, or `value` for a function or method used as a value
-  (including an uncalled method expression).
+  (including an uncalled method expression). Recall is counted per site
+  (owner ruling 2026-11-29): the denominator is labelled sites, in both
+  languages, while the found test above stays the pair's.
+* **`site_recall`** (beside `recall`, reported, never gated) judges each
+  labelled call site on its own, for a language whose rows all carry `site`
+  and `form` (Go today; null otherwise, and a part-sited language is an
+  error). Its population is the `form: call` rows. A site is `present` when
+  DevMap extracted a call at exactly its span, recorded no ledger row at that
+  span, and has a use edge from the caller to a truth. `missing` splits the
+  rest: `not_extracted` (no extracted call at the span: a missed call, or a
+  span drawn differently, such as TypeScript's call span starting at `await`),
+  `ledgered` (a ledger row at the span, by class) and `no_truth_edge` (a call
+  at the span, no ledger row, no edge to the truth). Edges carry no site, so
+  the truth-edge test is still the pair's: a call DevMap dropped with neither
+  an edge nor a ledger row, in a caller whose truth is bound at another site,
+  counts present, and the rate is an upper bound at that margin. Every call
+  and reference ledger row carries its site; only import and route rows do
+  not. Labels whose every call site misses an extracted call are an error
+  (labels for another checkout). `form: value` rows are excluded and counted
+  (`excluded_value_uses`). A value use is extracted as a reference, not a
+  call, so it has no call span to judge. And a failed bare-name value is
+  declined with neither an edge nor a ledger row (`resolve_all.rs`: the bare
+  `Name` rung declines rather than fails), so a per-site judgment could not
+  tell its miss from a decline. A receiver-qualified value (`s.Method`) does
+  get a ledger row, but it is a reference all the same. Pair recall still
+  counts every value row.
 * `oracle` is a type checker's account of a language: every use of an in-repo
   function or method it bound, from every caller it read. Every confident
   Calls/References edge to a function or method from a covered caller is
