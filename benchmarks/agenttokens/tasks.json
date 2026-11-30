@@ -1,0 +1,524 @@
+{
+  "pins": {
+    "DevCouncil": "486b07b4c7c796c9de113e12c519d91729106718",
+    "Manvi": "99f219bec39cde928ca43179010b2f939b10625a",
+    "GitPulse": "03c546fdc39e2a2201015f8ce7a6a2e31bb34953",
+    "gusset": "cce5c673455b3be0869fe3bb42a81cad36df98c1",
+    "Jarvis": "129b67c4e2f292ccc1319a17bc884ce884a21c22"
+  },
+  "tasks": [
+    {
+      "id": "dc-proc-replace-refs",
+      "repo": "DevCouncil",
+      "kind": "edit",
+      "stratum": "edit",
+      "order": 1,
+      "fix_commit": "6652f3458b",
+      "siblings": [
+        "gusset"
+      ],
+      "hidden_tests": [
+        "backend/go_orchestrator/proc/git_test.go",
+        "backend/go_orchestrator/proc/replace_refs_test.go"
+      ],
+      "test_dir": "backend/go_orchestrator",
+      "test_cmd": [
+        "go",
+        "test",
+        "-count=1",
+        "-run",
+        "^TestAReplaceRefDoesNotRewriteWhatASessionReadSees$",
+        "./proc/"
+      ],
+      "prompt": "Security defect in DevCouncil's Go orchestrator (Go module under backend/go_orchestrator). Git reads that DevCouncil makes through its shared git session honour git replace refs. A repository can add a commit that introduces a credential and then use `git replace` to substitute a clean twin, so DevCouncil inspects the twin instead of the commit that was actually made. Every git subcommand DevCouncil runs through that session must read the real objects, ignoring replace refs. Find the cause and fix it in the source code. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    },
+    {
+      "id": "dc-verify-blob-mode",
+      "repo": "DevCouncil",
+      "kind": "edit",
+      "stratum": "edit",
+      "order": 2,
+      "fix_commit": "83bc4d16bf",
+      "siblings": [
+        "gusset"
+      ],
+      "hidden_tests": [
+        "backend/go_orchestrator/devcouncil/verify/sparse_subject_test.go"
+      ],
+      "test_dir": "backend/go_orchestrator",
+      "test_cmd": [
+        "go",
+        "test",
+        "-count=1",
+        "-run",
+        "^TestSparseSubjectKeepsFileAndSymlinkSharingOneBlobApart$",
+        "./devcouncil/verify/"
+      ],
+      "prompt": "Defect in DevCouncil's verifier (Go module under backend/go_orchestrator). The sparse verification subject, computed from git objects, can differ from the subject computed from a full checkout of the same tree. It happens when a regular file and a symlink point at the same blob, for example a symlink whose target text is `a.txt` and a regular file whose content is exactly `a.txt`: one of the two entries ends up with an empty digest. The sparse subject must equal the full-checkout subject. Find the cause and fix it in the source code. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see.",
+      "dropped": "validate 2026-11-28: reversing 83bc4d16bf at the pinned DevCouncil commit leaves subject.go calling blobKey (later commits use it), so the buggy tree does not compile and the compiler error names the fix"
+    },
+    {
+      "id": "dc-lappi-hunk-bound",
+      "repo": "DevCouncil",
+      "kind": "edit",
+      "stratum": "edit",
+      "order": 3,
+      "fix_commit": "f2d194e70c",
+      "siblings": [
+        "gusset"
+      ],
+      "hidden_tests": [
+        "backend/go_orchestrator/devcouncil/lappi/request_test.go"
+      ],
+      "test_dir": "backend/go_orchestrator",
+      "test_cmd": [
+        "go",
+        "test",
+        "-count=1",
+        "-run",
+        "^TestAHunkNumberPastInt32IsRefused$",
+        "./devcouncil/lappi/"
+      ],
+      "prompt": "Defect in DevCouncil's Go orchestrator (backend/go_orchestrator), flagged by CodeQL as go/incorrect-integer-conversion. The unified-diff splitter used by the lappi request path parses hunk-header numbers (the start and count in `@@ -a,b +c,d @@`) and admits values up to 2^31, one past math.MaxInt32, so the later int conversion can wrap to a negative count on a 32-bit build. A hunk number larger than math.MaxInt32 must be refused; math.MaxInt32 itself is still valid. Find the cause and fix it in the source code. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    },
+    {
+      "id": "dc-dcrelease-artifacts",
+      "repo": "DevCouncil",
+      "kind": "edit",
+      "stratum": "edit",
+      "order": 4,
+      "fix_commit": "b1021c7881",
+      "siblings": [
+        "gusset"
+      ],
+      "hidden_tests": [
+        "backend/go_orchestrator/cmd/dcrelease/main_test.go"
+      ],
+      "test_dir": "backend/go_orchestrator",
+      "test_cmd": [
+        "go",
+        "test",
+        "-count=1",
+        "-run",
+        "^(TestArtifactsRefusalWithTagAtHeadPrintsNoOKLine|TestDanglingLinkThroughAnOutsideLinkIsRefused)$",
+        "./cmd/dcrelease/"
+      ],
+      "prompt": "Two defects in DevCouncil's release tool `dcrelease` (Go module under backend/go_orchestrator). (1) When it is given both --tag-at-head and an --artifacts directory that the containment check refuses, it still prints its 'would publish' OK line before refusing; the --artifacts check must run before any git work, so a refused --artifacts never prints the OK line. (2) The containment check cleans a dangling symlink's target lexically, so a link whose target is `s/../x`, where `s` is itself a link to a directory outside the repository, is accepted. The directory part of a dangling link's target must be resolved through the filesystem, and a directory that cannot be resolved must be an error rather than a guess. Find the cause and fix it in the source code. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    },
+    {
+      "id": "manvi-script-walltime",
+      "repo": "Manvi",
+      "kind": "edit",
+      "stratum": "edit",
+      "order": 5,
+      "fix_commit": "8a5c7ef859",
+      "hidden_tests": [
+        "manvi/agent/script_test.go"
+      ],
+      "test_dir": "manvi",
+      "test_cmd": [
+        "go",
+        "test",
+        "-count=1",
+        "-run",
+        "^TestScriptEndsAtACallFreedByTheWallTimeBound$",
+        "./agent/"
+      ],
+      "prompt": "Defect in Manvi (Go module under manvi/). The devcouncil_script tool runs a Starlark script under a wall-time bound. When a tool call made from the script is unblocked because the wall-time deadline fired, the call can return before the bound's watcher has recorded the breach, so the interpreter runs the next statement: a print() placed after the call still writes output after the bound. The script must end at the call the bound freed; nothing after it may run. Find the cause and fix it in the source code. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see.",
+      "siblings": [
+        "DevCouncil",
+        "gusset"
+      ]
+    },
+    {
+      "id": "manvi-lease-owner",
+      "repo": "Manvi",
+      "kind": "edit",
+      "stratum": "edit",
+      "order": 6,
+      "fix_commit": "9e3330ff03",
+      "hidden_tests": [
+        "manvi/devcouncil/spawn_lease_owner_test.go"
+      ],
+      "test_dir": "manvi",
+      "test_cmd": [
+        "go",
+        "test",
+        "-count=1",
+        "-run",
+        "^TestSpawnedChildLeaseOwnerIsAgentPrefixedAndBounded$",
+        "./devcouncil/"
+      ],
+      "prompt": "Security defect in Manvi (Go module under manvi/). devcouncil_spawn_subagents stores the label the model chose for a spawned child, verbatim, as that child's lease owner. A label of `human:operator` therefore poses as the human operator, and the owner's length is unbounded. A spawned child's lease owner must be produced exactly the way an agent's owner is produced when it checks out a task: with the `agent:` prefix and the same label bound. Find the cause and fix it in the source code. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see.",
+      "siblings": [
+        "DevCouncil",
+        "gusset"
+      ]
+    },
+    {
+      "id": "manvi-serve-casevariant",
+      "repo": "Manvi",
+      "kind": "edit",
+      "stratum": "edit",
+      "order": 7,
+      "fix_commit": "bb4a41d537",
+      "hidden_tests": [
+        "manvi/serve/managed_boundary_depth_test.go"
+      ],
+      "test_dir": "manvi",
+      "test_cmd": [
+        "go",
+        "test",
+        "-count=1",
+        "-run",
+        "^TestForgedMarkerReachedThroughACaseVariantIsOverlap$",
+        "./serve/"
+      ],
+      "prompt": "Security defect in Manvi's `serve` managed-checkout boundary check (Go module under manvi/). On a case-insensitive file system, a forged git marker reached through a case variant of a directory the outer repository tracks (for example R/PKG/sub when the outer index tracks pkg/sub) is accepted as a real git boundary instead of being reported as overlap, because the outer index is queried with the spelling the caller gave and that query is case-sensitive. The outer index must be queried with the stored, on-disk spelling of each directory below it, and the check must fail closed when that spelling cannot be settled. Find the cause and fix it in the source code. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see.",
+      "siblings": [
+        "DevCouncil",
+        "gusset"
+      ]
+    },
+    {
+      "id": "jarvis-redact-overlap",
+      "repo": "Jarvis",
+      "kind": "edit",
+      "stratum": "edit",
+      "order": 8,
+      "fix_commit": "14659a739f",
+      "hidden_tests": [
+        "internal/app/redact_test.go"
+      ],
+      "test_dir": "",
+      "test_cmd": [
+        "go",
+        "test",
+        "-count=1",
+        "-run",
+        "^(TestRedactWatchedLeavesNoFragmentOfOverlappingValues|TestRedactWatchedIsIndependentOfValueOrder)$",
+        "./internal/app/"
+      ],
+      "prompt": "Defect in Jarvis. The discovery session log is scrubbed of watched sensitive input values by replacing each value with `[redacted]` one at a time, in map order. When two values overlap (abc and abcdef, or abcdef and cdefgh, which overlap without nesting) the first replacement splits the other and leaves a fragment such as `def` in the log, and the result depends on the order. Implement the scrub as `func redactWatched(text string, watched []string) string` in package app (internal/app): find every match against the original text, merge overlapping or adjacent spans, then replace each merged span with `[redacted]`, ignoring empty values. The result must not depend on the order of `watched`. Use it for the discovery log. Find the cause and fix it in the source code. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see.",
+      "siblings": [
+        "Manvi@a86369b6b554ff36c30091ee41583de1b4e6e719",
+        "DevCouncil@2acef200df69622b459278e1d88745bfb393d043",
+        "gusset@19383ad19a3d8ace3b205ce35ebe433a64fae3e2"
+      ],
+      "files": {
+        "go.work": "go 1.27.4\n\nuse (\n\t.\n\t../Manvi/manvi\n)\n\nreplace github.com/bharathvbcr/Manvi/manvi v0.0.0 => ../Manvi/manvi\n"
+      },
+      "validate_shim": {
+        "internal/app/redact_validate_shim.go": "package app\n\nimport \"strings\"\n\n// The pre-fix algorithm under the name the tests call: one value at a time.\nfunc redactWatched(text string, watched []string) string {\n\tout := text\n\tfor _, v := range watched {\n\t\tif v != \"\" {\n\t\t\tout = strings.ReplaceAll(out, v, \"[redacted]\")\n\t\t}\n\t}\n\treturn out\n}\n"
+      }
+    },
+    {
+      "id": "jarvis-child-creds",
+      "repo": "Jarvis",
+      "kind": "edit",
+      "stratum": "edit",
+      "order": 9,
+      "fix_commit": "1ff4705277",
+      "hidden_tests": [
+        "internal/app/bank_childenv_test.go",
+        "internal/evidence/childenv_test.go"
+      ],
+      "test_dir": "",
+      "test_cmd": [
+        "go",
+        "test",
+        "-count=1",
+        "-run",
+        "^(TestTheOwnedBankDoesNotSeeProviderCredentials|TestTheVerifierDoesNotSeeProviderCredentials)$",
+        "./internal/app/",
+        "./internal/evidence/"
+      ],
+      "prompt": "Security defect in Jarvis. Jarvis starts two child processes, the dcverify evidence check and the jarvis-bank process it owns, with their environment left unset, so each child inherits the whole process environment, including provider credentials such as GEMINI_API_KEY. Both children must receive the parent's environment minus the provider credentials, and never a nil environment. Jarvis must not keep its own copy of the credential list: Manvi already provides a package for exactly this child environment, which Jarvis depends on. Find the cause and fix it in the source code. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see.",
+      "siblings": [
+        "Manvi@a86369b6b554ff36c30091ee41583de1b4e6e719",
+        "DevCouncil@2acef200df69622b459278e1d88745bfb393d043",
+        "gusset@19383ad19a3d8ace3b205ce35ebe433a64fae3e2"
+      ],
+      "files": {
+        "go.work": "go 1.27.4\n\nuse (\n\t.\n\t../Manvi/manvi\n)\n\nreplace github.com/bharathvbcr/Manvi/manvi v0.0.0 => ../Manvi/manvi\n"
+      }
+    },
+    {
+      "id": "gitpulse-plane-unplaced",
+      "repo": "GitPulse",
+      "kind": "edit",
+      "stratum": "edit",
+      "order": 10,
+      "fix_commit": "eb287599f7",
+      "hidden_tests": [
+        "src/lib/agents/plane.nesting.test.ts"
+      ],
+      "test_dir": "",
+      "test_cmd": [
+        "npx",
+        "vitest",
+        "run",
+        "src/lib/agents/plane.nesting.test.ts"
+      ],
+      "prompt": "Defect in Waylode's (formerly GitPulse) agent plane, the TypeScript code that arranges live agent sessions into rows under terminals and checkouts. A child session whose parent process no probe listed is correctly counted as unplaced, but that child's own children still resolve through the absent parent's launch id or directory and get drawn under a terminal or checkout row. A process whose named parent is absent from every probe has no place, and neither does anything below it, however deep the chain. Find the cause and fix it in the source code. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    },
+    {
+      "id": "gitpulse-graph-banner",
+      "repo": "GitPulse",
+      "kind": "edit",
+      "stratum": "edit",
+      "order": 11,
+      "fix_commit": "3c56b82a32",
+      "hidden_tests": [
+        "src/lib/stores/__tests__/graphStore.token.test.ts"
+      ],
+      "test_dir": "",
+      "test_cmd": [
+        "npx",
+        "vitest",
+        "run",
+        "src/lib/stores/__tests__/graphStore.token.test.ts"
+      ],
+      "prompt": "Defect in Waylode's (formerly GitPulse) commit-graph store, in the TypeScript frontend. After a load fails, an error banner is shown. A later reload that comes back unchanged, or as a full answer identical to the rows already on screen, confirms those rows but leaves the error banner up. Such a reload must clear the banner. A full answer to a request made with an expired token must be handled like any reload, including adopting its fresh token. Find the cause and fix it in the source code. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    },
+    {
+      "id": "dc-callers-newgitsession",
+      "repo": "DevCouncil",
+      "kind": "nav",
+      "stratum": "callers",
+      "order": 12,
+      "siblings": [
+        "gusset"
+      ],
+      "callers": {
+        "min_recall": 0.85,
+        "key": [
+          {
+            "name": "GitCommand",
+            "path": "backend/go_orchestrator/proc/git.go"
+          },
+          {
+            "name": "ProbeGitRepoState",
+            "path": "backend/go_orchestrator/devcouncil/diff.go"
+          },
+          {
+            "name": "changedNames",
+            "path": "backend/go_orchestrator/devcouncil/diff.go"
+          },
+          {
+            "name": "gitDiff",
+            "path": "backend/go_orchestrator/devcouncil/diff.go"
+          },
+          {
+            "name": "runPRGate",
+            "path": "backend/go_orchestrator/cmd/devcouncil/prgate.go"
+          },
+          {
+            "name": "CollectRangeState",
+            "path": "backend/go_orchestrator/devcouncil/verify/range.go"
+          },
+          {
+            "name": "CollectGitStateReport",
+            "path": "backend/go_orchestrator/devcouncil/verify/orchestrate.go"
+          },
+          {
+            "name": "WorkingTreeSubject",
+            "path": "backend/go_orchestrator/devcouncil/verify/subject.go"
+          },
+          {
+            "name": "gitlinkHasChanges",
+            "path": "backend/go_orchestrator/devcouncil/verify/subject.go"
+          }
+        ]
+      },
+      "prompt": "Read-only question about DevCouncil's Go orchestrator (Go module under backend/go_orchestrator). Do not modify any file. List every function or method, outside test files, that directly calls the function that opens a git session in package proc (NewGitSession). Include callers inside package proc itself. For each caller write exactly one line in this form, with the path relative to the repository root:\nCALLER <function name> <file path>\nUse the bare function or method name, without receiver or package. List each caller once."
+    },
+    {
+      "id": "dc-callers-runbounded",
+      "repo": "DevCouncil",
+      "kind": "nav",
+      "stratum": "callers",
+      "order": 13,
+      "siblings": [
+        "gusset"
+      ],
+      "callers": {
+        "min_recall": 0.85,
+        "key": [
+          {
+            "name": "runDevmap",
+            "path": "backend/go_orchestrator/cmd/devcouncil/main.go"
+          },
+          {
+            "name": "Run",
+            "path": "backend/go_orchestrator/devcouncil/components/install.go"
+          },
+          {
+            "name": "Probe",
+            "path": "backend/go_orchestrator/devcouncil/components/build.go"
+          },
+          {
+            "name": "engineCgoEnv",
+            "path": "backend/go_orchestrator/devcouncil/components/build.go"
+          },
+          {
+            "name": "run",
+            "path": "backend/go_orchestrator/devcouncil/components/consumers.go"
+          },
+          {
+            "name": "runProbe",
+            "path": "backend/go_orchestrator/dc/devmap/devmap.go"
+          },
+          {
+            "name": "invokeIn",
+            "path": "backend/go_orchestrator/dc/devmap/devmap.go"
+          }
+        ]
+      },
+      "prompt": "Read-only question about DevCouncil's Go orchestrator (Go module under backend/go_orchestrator). Do not modify any file. Package proc exports RunBoundedWithCleanup, which runs a command under a context bound and cleans up its process group. List every function or method, outside test files, that calls it directly. For each caller write exactly one line in this form, with the path relative to the repository root:\nCALLER <function name> <file path>\nUse the bare function or method name, without receiver or package. List each caller once."
+    },
+    {
+      "id": "manvi-callers-newresolver",
+      "repo": "Manvi",
+      "kind": "nav",
+      "stratum": "callers",
+      "order": 14,
+      "callers": {
+        "min_recall": 0.85,
+        "key": [
+          {
+            "name": "showLocal",
+            "path": "manvi/cmd/manvi/localmodels.go"
+          },
+          {
+            "name": "resolveLocalSelection",
+            "path": "manvi/cmd/manvi/localmodels.go"
+          },
+          {
+            "name": "armScrubber",
+            "path": "manvi/cmd/manvi/scrubber.go"
+          },
+          {
+            "name": "providerRows",
+            "path": "manvi/cmd/manvi/providers.go"
+          },
+          {
+            "name": "localReadiness",
+            "path": "manvi/cmd/manvi/providers.go"
+          },
+          {
+            "name": "buildNativeTools",
+            "path": "manvi/cmd/manvi/harness.go"
+          },
+          {
+            "name": "probe",
+            "path": "manvi/cmd/manvi/probe.go"
+          },
+          {
+            "name": "newSessionLog",
+            "path": "manvi/cmd/manvi/sessionlog.go"
+          },
+          {
+            "name": "serveCommand",
+            "path": "manvi/cmd/manvi/serve.go"
+          },
+          {
+            "name": "buildRunEnv",
+            "path": "manvi/cmd/manvi/runenv.go"
+          },
+          {
+            "name": "doctorWithState",
+            "path": "manvi/cmd/manvi/doctor.go"
+          },
+          {
+            "name": "creds",
+            "path": "manvi/cmd/manvi/tui.go"
+          }
+        ]
+      },
+      "prompt": "Read-only question about Manvi (Go module under manvi/). Do not modify any file. The credentials package provides NewResolver, which builds the resolver for provider credentials. List every function or method, outside test files, that calls credentials.NewResolver directly. For each caller write exactly one line in this form, with the path relative to the repository root:\nCALLER <function name> <file path>\nUse the bare function or method name, without receiver or package. List each caller once.",
+      "siblings": [
+        "DevCouncil",
+        "gusset"
+      ]
+    },
+    {
+      "id": "dc-rust-callers-worktreeroot",
+      "repo": "DevCouncil",
+      "kind": "nav",
+      "stratum": "callers",
+      "order": 15,
+      "callers": {
+        "min_recall": 0.85,
+        "key": [
+          {
+            "name": "default_root_hint",
+            "path": "rust/devmap-cli/src/cli.rs"
+          },
+          {
+            "name": "resolve",
+            "path": "rust/devmap-serve/src/root_resolve.rs"
+          },
+          {
+            "name": "workspace_identity",
+            "path": "rust/devmap-serve/src/root_resolve.rs"
+          },
+          {
+            "name": "unindexed_worktree_notice",
+            "path": "rust/devmap-cli/src/hook.rs"
+          },
+          {
+            "name": "resolve_repo_root",
+            "path": "rust/devmap-cli/src/hook.rs"
+          },
+          {
+            "name": "unindexed_linked_worktree_for_post_tool",
+            "path": "rust/devmap-cli/src/hook.rs"
+          },
+          {
+            "name": "repository_top",
+            "path": "rust/devmap-cli/src/hook.rs"
+          },
+          {
+            "name": "cwd_repository",
+            "path": "rust/devmap-cli/src/claude.rs"
+          },
+          {
+            "name": "host_command_defect_warning",
+            "path": "rust/devmap-cli/src/installation.rs"
+          }
+        ]
+      },
+      "prompt": "Read-only question about DevCouncil's Rust workspace (under rust/). Do not modify any file. The devmap-extract crate exports git_worktree_root, which finds the enclosing git worktree root. List every function, outside test code (#[cfg(test)] modules, tests/ directories and test functions), that calls git_worktree_root directly, in any crate of the workspace other than devmap-extract itself. For each caller write exactly one line in this form, with the path relative to the repository root:\nCALLER <function name> <file path>\nUse the bare function name. List each caller once."
+    },
+    {
+      "id": "manvi-neutral-maxsteps",
+      "repo": "Manvi",
+      "kind": "nav",
+      "stratum": "neutral",
+      "order": 16,
+      "facts": [
+        {
+          "all": [
+            "\\b500\\b"
+          ]
+        },
+        {
+          "all": [
+            "\\b170\\b"
+          ]
+        },
+        {
+          "all": [
+            "(?i)(three|\\b3\\b)"
+          ]
+        }
+      ],
+      "prompt": "Read-only question about Manvi (Go module under manvi/). Do not modify any file. Answer in at most five sentences, citing the file you read: when MANVI_MAX_STEPS is set to 0 or a negative number, what step ceiling does a `manvi run` turn use, how many units of the step budget does a step that changed nothing cost, and about how many steps does a turn that never makes progress last before it hits the default ceiling?",
+      "siblings": [
+        "DevCouncil",
+        "gusset"
+      ]
+    }
+  ]
+}

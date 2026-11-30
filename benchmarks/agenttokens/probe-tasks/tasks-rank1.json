@@ -1,0 +1,192 @@
+{
+  "pins": {
+    "DevCouncil": "486b07b4c7c796c9de113e12c519d91729106718",
+    "Manvi": "99f219bec39cde928ca43179010b2f939b10625a",
+    "GitPulse": "03c546fdc39e2a2201015f8ce7a6a2e31bb34953",
+    "gusset": "cce5c673455b3be0869fe3bb42a81cad36df98c1",
+    "Jarvis": "129b67c4e2f292ccc1319a17bc884ce884a21c22"
+  },
+  "tasks": [
+    {
+      "id": "dc-proc-replace-refs",
+      "repo": "DevCouncil",
+      "kind": "edit",
+      "stratum": "edit",
+      "order": 1,
+      "fix_commit": "6652f3458b",
+      "siblings": [
+        "gusset"
+      ],
+      "hidden_tests": [
+        "backend/go_orchestrator/proc/git_test.go",
+        "backend/go_orchestrator/proc/replace_refs_test.go"
+      ],
+      "test_dir": "backend/go_orchestrator",
+      "test_cmd": [
+        "go",
+        "test",
+        "-count=1",
+        "-run",
+        "^TestAReplaceRefDoesNotRewriteWhatASessionReadSees$",
+        "./proc/"
+      ],
+      "prompt": "Security defect in DevCouncil's Go orchestrator (Go module under backend/go_orchestrator). Git reads that DevCouncil makes through its shared git session honour git replace refs. A repository can add a commit that introduces a credential and then use `git replace` to substitute a clean twin, so DevCouncil inspects the twin instead of the commit that was actually made. Every git subcommand DevCouncil runs through that session must read the real objects, ignoring replace refs. Find the cause and fix it in the source code. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    },
+    {
+      "id": "dc-dcrelease-artifacts",
+      "repo": "DevCouncil",
+      "kind": "edit",
+      "stratum": "edit",
+      "order": 4,
+      "fix_commit": "b1021c7881",
+      "siblings": [
+        "gusset"
+      ],
+      "hidden_tests": [
+        "backend/go_orchestrator/cmd/dcrelease/main_test.go"
+      ],
+      "test_dir": "backend/go_orchestrator",
+      "test_cmd": [
+        "go",
+        "test",
+        "-count=1",
+        "-run",
+        "^(TestArtifactsRefusalWithTagAtHeadPrintsNoOKLine|TestDanglingLinkThroughAnOutsideLinkIsRefused)$",
+        "./cmd/dcrelease/"
+      ],
+      "prompt": "Two defects in DevCouncil's release tool `dcrelease` (Go module under backend/go_orchestrator). (1) When it is given both --tag-at-head and an --artifacts directory that the containment check refuses, it still prints its 'would publish' OK line before refusing; the --artifacts check must run before any git work, so a refused --artifacts never prints the OK line. (2) The containment check cleans a dangling symlink's target lexically, so a link whose target is `s/../x`, where `s` is itself a link to a directory outside the repository, is accepted. The directory part of a dangling link's target must be resolved through the filesystem, and a directory that cannot be resolved must be an error rather than a guess. Find the cause and fix it in the source code. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    },
+    {
+      "id": "manvi-script-walltime",
+      "repo": "Manvi",
+      "kind": "edit",
+      "stratum": "edit",
+      "order": 5,
+      "fix_commit": "8a5c7ef859",
+      "hidden_tests": [
+        "manvi/agent/script_test.go"
+      ],
+      "test_dir": "manvi",
+      "test_cmd": [
+        "go",
+        "test",
+        "-count=1",
+        "-run",
+        "^TestScriptEndsAtACallFreedByTheWallTimeBound$",
+        "./agent/"
+      ],
+      "prompt": "Defect in Manvi (Go module under manvi/). The devcouncil_script tool runs a Starlark script under a wall-time bound. When a tool call made from the script is unblocked because the wall-time deadline fired, the interpreter can still run the next statement: a print() placed after the call writes output after the bound. The script must end at the call the bound freed; nothing after it may run. Find the cause and fix it in the source code. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see.",
+      "siblings": [
+        "DevCouncil",
+        "gusset"
+      ]
+    },
+    {
+      "id": "jarvis-redact-overlap",
+      "repo": "Jarvis",
+      "kind": "edit",
+      "stratum": "edit",
+      "order": 8,
+      "fix_commit": "14659a739f",
+      "hidden_tests": [
+        "internal/app/redact_test.go"
+      ],
+      "test_dir": "",
+      "test_cmd": [
+        "go",
+        "test",
+        "-count=1",
+        "-run",
+        "^(TestRedactWatchedLeavesNoFragmentOfOverlappingValues|TestRedactWatchedIsIndependentOfValueOrder)$",
+        "./internal/app/"
+      ],
+      "prompt": "Defect in Jarvis. The discovery session log is scrubbed of watched sensitive input values by replacing each value with `[redacted]` one at a time, in map order. When two values overlap (abc and abcdef, or abcdef and cdefgh, which overlap without nesting) the first replacement splits the other and leaves a fragment such as `def` in the log, and the result depends on the order. Implement the scrub as `func redactWatched(text string, watched []string) string` in package app (internal/app): find every match against the original text, merge overlapping or adjacent spans, then replace each merged span with `[redacted]`, ignoring empty values. The result must not depend on the order of `watched`. Use it for the discovery log. Find the cause and fix it in the source code. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see.",
+      "siblings": [
+        "Manvi@a86369b6b554ff36c30091ee41583de1b4e6e719",
+        "DevCouncil@2acef200df69622b459278e1d88745bfb393d043",
+        "gusset@19383ad19a3d8ace3b205ce35ebe433a64fae3e2"
+      ],
+      "files": {
+        "go.work": "go 1.27.4\n\nuse (\n\t.\n\t../Manvi/manvi\n)\n\nreplace github.com/bharathvbcr/Manvi/manvi v0.0.0 => ../Manvi/manvi\n"
+      },
+      "validate_shim": {
+        "internal/app/redact_validate_shim.go": "package app\n\nimport \"strings\"\n\n// The pre-fix algorithm under the name the tests call: one value at a time.\nfunc redactWatched(text string, watched []string) string {\n\tout := text\n\tfor _, v := range watched {\n\t\tif v != \"\" {\n\t\t\tout = strings.ReplaceAll(out, v, \"[redacted]\")\n\t\t}\n\t}\n\treturn out\n}\n"
+      }
+    },
+    {
+      "id": "jarvis-child-creds",
+      "repo": "Jarvis",
+      "kind": "edit",
+      "stratum": "edit",
+      "order": 9,
+      "fix_commit": "1ff4705277",
+      "hidden_tests": [
+        "internal/app/bank_childenv_test.go",
+        "internal/evidence/childenv_test.go"
+      ],
+      "test_dir": "",
+      "test_cmd": [
+        "go",
+        "test",
+        "-count=1",
+        "-run",
+        "^(TestTheOwnedBankDoesNotSeeProviderCredentials|TestTheVerifierDoesNotSeeProviderCredentials)$",
+        "./internal/app/",
+        "./internal/evidence/"
+      ],
+      "prompt": "Security defect in Jarvis. Jarvis starts two child processes, the dcverify evidence check and the jarvis-bank process it owns, with their environment left unset, so each child inherits the whole process environment, including provider credentials such as GEMINI_API_KEY. Both children must receive the parent's environment minus the provider credentials, and never a nil environment. Jarvis must not keep its own copy of the credential list: Manvi already provides a package for exactly this child environment, which Jarvis depends on. Find the cause and fix it in the source code. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see.",
+      "siblings": [
+        "Manvi@a86369b6b554ff36c30091ee41583de1b4e6e719",
+        "DevCouncil@2acef200df69622b459278e1d88745bfb393d043",
+        "gusset@19383ad19a3d8ace3b205ce35ebe433a64fae3e2"
+      ],
+      "files": {
+        "go.work": "go 1.27.4\n\nuse (\n\t.\n\t../Manvi/manvi\n)\n\nreplace github.com/bharathvbcr/Manvi/manvi v0.0.0 => ../Manvi/manvi\n"
+      }
+    },
+    {
+      "id": "gitpulse-plane-unplaced-sym",
+      "repo": "GitPulse",
+      "kind": "edit",
+      "stratum": "edit",
+      "order": 10,
+      "fix_commit": "eb287599f7",
+      "hidden_tests": [
+        "src/lib/agents/plane.nesting.test.ts"
+      ],
+      "test_dir": "",
+      "test_cmd": [
+        "npx",
+        "vitest",
+        "run",
+        "src/lib/agents/plane.nesting.test.ts"
+      ],
+      "prompt": "Defect in Waylode (formerly GitPulse), in the TypeScript UI that groups live agent sessions under the terminal or checkout they run in. When a session's parent process was not seen by any probe, that session is correctly shown as having no place, but its own child sessions are still drawn under a terminal or checkout row, matched through the missing parent's launch id or directory. A process whose parent was not seen by any probe, and every process below it at any depth, must have no place. Find the cause and fix it in the source code. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    },
+    {
+      "id": "manvi-lease-owner-sym",
+      "repo": "Manvi",
+      "kind": "edit",
+      "stratum": "edit",
+      "order": 6,
+      "fix_commit": "9e3330ff03",
+      "hidden_tests": [
+        "manvi/devcouncil/spawn_lease_owner_test.go"
+      ],
+      "test_dir": "manvi",
+      "test_cmd": [
+        "go",
+        "test",
+        "-count=1",
+        "-run",
+        "^TestSpawnedChildLeaseOwnerIsAgentPrefixedAndBounded$",
+        "./devcouncil/"
+      ],
+      "prompt": "Security defect in Manvi (Go module under manvi/). When the model spawns sub-agents, the label it picks for a child becomes that child's identity on the task board verbatim, so a child labelled `human:operator` can act as the human operator, and the label's length is unbounded. A child's identity must be built exactly the way an agent's own identity is built when it checks out a task. Find the cause and fix it in the source code. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see.",
+      "siblings": [
+        "DevCouncil",
+        "gusset"
+      ]
+    }
+  ]
+}

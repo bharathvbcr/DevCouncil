@@ -1,0 +1,449 @@
+{
+  "pins": {
+    "DevCouncil": "486b07b4c7c796c9de113e12c519d91729106718",
+    "Manvi": "99f219bec39cde928ca43179010b2f939b10625a",
+    "GitPulse": "03c546fdc39e2a2201015f8ce7a6a2e31bb34953",
+    "gusset": "cce5c673455b3be0869fe3bb42a81cad36df98c1",
+    "Jarvis": "129b67c4e2f292ccc1319a17bc884ce884a21c22"
+  },
+  "tasks": [
+    {
+      "id": "manvi-callers-pathisinside",
+      "repo": "Manvi",
+      "kind": "nav",
+      "stratum": "callers",
+      "order": 17,
+      "siblings": [
+        "DevCouncil",
+        "gusset"
+      ],
+      "callers": {
+        "min_recall": 0.85,
+        "key": [
+          {
+            "name": "refuseUserConfigInside",
+            "path": "manvi/cmd/manvi/tiers.go"
+          },
+          {
+            "name": "agentWritable",
+            "path": "manvi/cmd/manvi/toolbinary.go"
+          },
+          {
+            "name": "loadTrustStore",
+            "path": "manvi/mcp/manager.go"
+          },
+          {
+            "name": "validateDeclaration",
+            "path": "manvi/mcp/manager.go"
+          },
+          {
+            "name": "spawnCwd",
+            "path": "manvi/mcp/manager.go"
+          },
+          {
+            "name": "checkoutsOverlap",
+            "path": "manvi/serve/managed.go"
+          },
+          {
+            "name": "trustedResolvedBinary",
+            "path": "manvi/ui/tui/trustedtool.go"
+          }
+        ]
+      },
+      "prompt": "Read-only question about Manvi (Go module under manvi/). Do not modify any file. Package mcp exports PathIsInside, which reports whether a path lies inside a root directory. List every function or method, outside test files, that calls mcp.PathIsInside directly. A call inside a function literal counts for the named function or method that contains it. For each caller write exactly one line in this form, with the path relative to the repository root:\nCALLER <function name> <file path>\nUse the bare function or method name, without receiver or package. List each caller once."
+    },
+    {
+      "id": "manvi-callers-truncaterunes",
+      "repo": "Manvi",
+      "kind": "nav",
+      "stratum": "callers",
+      "order": 18,
+      "siblings": [
+        "DevCouncil",
+        "gusset"
+      ],
+      "callers": {
+        "min_recall": 0.85,
+        "key": [
+          {
+            "name": "escalatedPrompt",
+            "path": "manvi/cmd/manvi/escalate.go"
+          },
+          {
+            "name": "indentLines",
+            "path": "manvi/cmd/manvi/sensor.go"
+          },
+          {
+            "name": "loadSkill",
+            "path": "manvi/devcouncil/skill_tools.go"
+          },
+          {
+            "name": "ParseVerdict",
+            "path": "manvi/devcouncil/verdict.go"
+          },
+          {
+            "name": "encodeVerifyRecord",
+            "path": "manvi/serve/verify.go"
+          },
+          {
+            "name": "item",
+            "path": "manvi/serve/verify.go"
+          },
+          {
+            "name": "boundedStrings",
+            "path": "manvi/serve/verify_checks.go"
+          },
+          {
+            "name": "runAffectedTests",
+            "path": "manvi/serve/verify_checks.go"
+          },
+          {
+            "name": "affectedInBatches",
+            "path": "manvi/serve/verify_checks.go"
+          },
+          {
+            "name": "walkNote",
+            "path": "manvi/serve/verify_checks.go"
+          },
+          {
+            "name": "judge",
+            "path": "manvi/serve/verify_checks.go"
+          }
+        ]
+      },
+      "prompt": "Read-only question about Manvi (Go module under manvi/). Do not modify any file. Package devcouncil (manvi/devcouncil) exports TruncateRunes, which shortens a string on rune boundaries. List every function or method, outside test files, that calls devcouncil.TruncateRunes directly. A call inside a function literal counts for the named function or method that contains it. For each caller write exactly one line in this form, with the path relative to the repository root:\nCALLER <function name> <file path>\nUse the bare function or method name, without receiver or package. List each caller once."
+    },
+    {
+      "id": "manvi-callers-parseplacement",
+      "repo": "Manvi",
+      "kind": "nav",
+      "stratum": "callers",
+      "order": 19,
+      "siblings": [
+        "DevCouncil",
+        "gusset"
+      ],
+      "callers": {
+        "min_recall": 0.85,
+        "key": [
+          {
+            "name": "escalate",
+            "path": "manvi/cmd/manvi/escalate.go"
+          },
+          {
+            "name": "failoverFor",
+            "path": "manvi/cmd/manvi/failover.go"
+          },
+          {
+            "name": "showAgents",
+            "path": "manvi/cmd/manvi/roles.go"
+          },
+          {
+            "name": "place",
+            "path": "manvi/cmd/manvi/subagent.go"
+          },
+          {
+            "name": "invokeSubagents",
+            "path": "manvi/devcouncil/subagent_tools.go"
+          },
+          {
+            "name": "teamPlacements",
+            "path": "manvi/devcouncil/subagent_tools.go"
+          }
+        ]
+      },
+      "prompt": "Read-only question about Manvi (Go module under manvi/). Do not modify any file. Package agents exports ParsePlacement, which reads a model spec into a placement. List every function or method, outside test files, that calls agents.ParsePlacement directly. A call inside a function literal counts for the named function or method that contains it. For each caller write exactly one line in this form, with the path relative to the repository root:\nCALLER <function name> <file path>\nUse the bare function or method name, without receiver or package. List each caller once."
+    },
+    {
+      "id": "jarvis-callers-readbounded",
+      "repo": "Jarvis",
+      "kind": "nav",
+      "stratum": "callers",
+      "order": 20,
+      "siblings": [
+        "Manvi@a86369b6b554ff36c30091ee41583de1b4e6e719",
+        "DevCouncil@2acef200df69622b459278e1d88745bfb393d043",
+        "gusset@19383ad19a3d8ace3b205ce35ebe433a64fae3e2"
+      ],
+      "callers": {
+        "min_recall": 0.85,
+        "key": [
+          {
+            "name": "Compile",
+            "path": "internal/app/app.go"
+          },
+          {
+            "name": "Start",
+            "path": "internal/app/app.go"
+          },
+          {
+            "name": "discover",
+            "path": "internal/app/discovery.go"
+          },
+          {
+            "name": "finish",
+            "path": "internal/app/discovery_journal.go"
+          },
+          {
+            "name": "CompileForTenant",
+            "path": "internal/app/drift.go"
+          },
+          {
+            "name": "inputsProfile",
+            "path": "internal/app/inputs.go"
+          },
+          {
+            "name": "loadInputsPolicy",
+            "path": "internal/app/inputs.go"
+          },
+          {
+            "name": "readInputsStore",
+            "path": "internal/app/inputs.go"
+          },
+          {
+            "name": "Configure",
+            "path": "internal/app/module.go"
+          },
+          {
+            "name": "history",
+            "path": "internal/app/module.go"
+          },
+          {
+            "name": "frame",
+            "path": "internal/app/module.go"
+          },
+          {
+            "name": "loadPolicy",
+            "path": "internal/app/policy.go"
+          },
+          {
+            "name": "profile",
+            "path": "internal/app/profile.go"
+          }
+        ]
+      },
+      "prompt": "Read-only question about Jarvis (Go module at the repository root). Do not modify any file. Package app (internal/app) has readBounded, which reads a file up to a byte limit. List every function or method, outside test files, that calls readBounded directly. A call inside a function literal counts for the named function or method that contains it. For each caller write exactly one line in this form, with the path relative to the repository root:\nCALLER <function name> <file path>\nUse the bare function or method name, without receiver or package. List each caller once."
+    },
+    {
+      "id": "gitpulse-callers-withdeadline",
+      "repo": "GitPulse",
+      "kind": "nav",
+      "stratum": "callers",
+      "order": 21,
+      "callers": {
+        "min_recall": 0.85,
+        "key": [
+          {
+            "name": "withDeferralRetryProbed",
+            "path": "src/lib/ipc/invoke.ts",
+            "aliases": [
+              "bound"
+            ]
+          },
+          {
+            "name": "loadWork",
+            "path": "src/lib/work/load.ts",
+            "aliases": [
+              "call"
+            ]
+          },
+          {
+            "name": "createWorkRefresh",
+            "path": "src/lib/work/refresh.ts",
+            "aliases": [
+              "drain"
+            ]
+          },
+          {
+            "name": "bounded",
+            "path": "src/lib/workbench/taskActions.ts"
+          },
+          {
+            "name": "startTaskTerminal",
+            "path": "src/lib/workbench/taskTerminal.ts"
+          },
+          {
+            "name": "hostFor",
+            "path": "src/lib/workbench/taskTerminal.ts"
+          },
+          {
+            "name": "stoppable",
+            "path": "src/lib/workbench/waveHost.ts"
+          }
+        ]
+      },
+      "prompt": "Read-only question about Waylode (formerly GitPulse), its TypeScript frontend under src/ and packages/. Do not modify any file. src/lib/async/deadline.ts exports withDeadline, which bounds a piece of async work with a deadline. List every function or class method, outside test files (*.test.ts and __tests__ directories), that calls withDeadline directly. A call inside an arrow function or callback counts for the named top-level function or class method that contains it. For each caller write exactly one line in this form, with the path relative to the repository root:\nCALLER <function name> <file path>\nUse the bare function or method name, without receiver or package. List each caller once."
+    },
+    {
+      "id": "gitpulse-rust-callers-gitobserved",
+      "repo": "GitPulse",
+      "kind": "nav",
+      "stratum": "callers",
+      "order": 22,
+      "callers": {
+        "min_recall": 0.85,
+        "key": [
+          {
+            "name": "read_walk_signatures",
+            "path": "src-tauri/src/engine/commit_signature.rs"
+          },
+          {
+            "name": "run_git_grep",
+            "path": "src-tauri/src/engine/content_search.rs"
+          },
+          {
+            "name": "list_tracked_ignored_paths",
+            "path": "src-tauri/src/engine/content_search.rs"
+          },
+          {
+            "name": "commit_graph_write_run",
+            "path": "src-tauri/src/engine/git_writer.rs"
+          },
+          {
+            "name": "run",
+            "path": "src-tauri/src/engine/tuning_apply.rs"
+          },
+          {
+            "name": "run_log",
+            "path": "src-tauri/src/leak_scan/range.rs"
+          },
+          {
+            "name": "stream_blob",
+            "path": "src-tauri/src/leak_scan/staged.rs"
+          }
+        ]
+      },
+      "prompt": "Read-only question about Waylode's (formerly GitPulse) Rust backend under src-tauri/. Do not modify any file. The engine::git_cli module defines git_observed, which runs git while streaming its output to an observer. List every function, outside test code (#[cfg(test)] modules, tests/ directories and test functions), that calls git_observed directly. A call inside a closure counts for the named function or method that contains it. For each caller write exactly one line in this form, with the path relative to the repository root:\nCALLER <function name> <file path>\nUse the bare function or method name, without receiver or package. List each caller once."
+    },
+    {
+      "id": "dc-callers-newgitsession",
+      "repo": "DevCouncil",
+      "kind": "nav",
+      "stratum": "callers",
+      "order": 12,
+      "siblings": [
+        "gusset"
+      ],
+      "callers": {
+        "min_recall": 0.85,
+        "key": [
+          {
+            "name": "GitCommand",
+            "path": "backend/go_orchestrator/proc/git.go"
+          },
+          {
+            "name": "ProbeGitRepoState",
+            "path": "backend/go_orchestrator/devcouncil/diff.go"
+          },
+          {
+            "name": "changedNames",
+            "path": "backend/go_orchestrator/devcouncil/diff.go"
+          },
+          {
+            "name": "gitDiff",
+            "path": "backend/go_orchestrator/devcouncil/diff.go"
+          },
+          {
+            "name": "runPRGate",
+            "path": "backend/go_orchestrator/cmd/devcouncil/prgate.go"
+          },
+          {
+            "name": "CollectRangeState",
+            "path": "backend/go_orchestrator/devcouncil/verify/range.go"
+          },
+          {
+            "name": "CollectGitStateReport",
+            "path": "backend/go_orchestrator/devcouncil/verify/orchestrate.go"
+          },
+          {
+            "name": "WorkingTreeSubject",
+            "path": "backend/go_orchestrator/devcouncil/verify/subject.go"
+          },
+          {
+            "name": "gitlinkHasChanges",
+            "path": "backend/go_orchestrator/devcouncil/verify/subject.go"
+          }
+        ]
+      },
+      "prompt": "Read-only question about DevCouncil's Go orchestrator (Go module under backend/go_orchestrator). Do not modify any file. List every function or method, outside test files, that directly calls the function that opens a git session in package proc (NewGitSession). Include callers inside package proc itself. For each caller write exactly one line in this form, with the path relative to the repository root:\nCALLER <function name> <file path>\nUse the bare function or method name, without receiver or package. List each caller once."
+    },
+    {
+      "id": "dc-rust-callers-worktreeroot",
+      "repo": "DevCouncil",
+      "kind": "nav",
+      "stratum": "callers",
+      "order": 15,
+      "callers": {
+        "min_recall": 0.85,
+        "key": [
+          {
+            "name": "default_root_hint",
+            "path": "rust/devmap-cli/src/cli.rs"
+          },
+          {
+            "name": "resolve",
+            "path": "rust/devmap-serve/src/root_resolve.rs"
+          },
+          {
+            "name": "workspace_identity",
+            "path": "rust/devmap-serve/src/root_resolve.rs"
+          },
+          {
+            "name": "unindexed_worktree_notice",
+            "path": "rust/devmap-cli/src/hook.rs"
+          },
+          {
+            "name": "resolve_repo_root",
+            "path": "rust/devmap-cli/src/hook.rs"
+          },
+          {
+            "name": "unindexed_linked_worktree_for_post_tool",
+            "path": "rust/devmap-cli/src/hook.rs"
+          },
+          {
+            "name": "repository_top",
+            "path": "rust/devmap-cli/src/hook.rs"
+          },
+          {
+            "name": "cwd_repository",
+            "path": "rust/devmap-cli/src/claude.rs"
+          },
+          {
+            "name": "host_command_defect_warning",
+            "path": "rust/devmap-cli/src/installation.rs"
+          }
+        ]
+      },
+      "prompt": "Read-only question about DevCouncil's Rust workspace (under rust/). Do not modify any file. The devmap-extract crate exports git_worktree_root, which finds the enclosing git worktree root. List every function, outside test code (#[cfg(test)] modules, tests/ directories and test functions), that calls git_worktree_root directly, in any crate of the workspace other than devmap-extract itself. For each caller write exactly one line in this form, with the path relative to the repository root:\nCALLER <function name> <file path>\nUse the bare function name. List each caller once."
+    },
+    {
+      "id": "manvi-neutral-maxsteps",
+      "repo": "Manvi",
+      "kind": "nav",
+      "stratum": "neutral",
+      "order": 16,
+      "facts": [
+        {
+          "all": [
+            "\\b500\\b"
+          ]
+        },
+        {
+          "all": [
+            "\\b170\\b"
+          ]
+        },
+        {
+          "all": [
+            "(?i)(three|\\b3\\b)"
+          ]
+        }
+      ],
+      "prompt": "Read-only question about Manvi (Go module under manvi/). Do not modify any file. Answer in at most five sentences, citing the file you read: when MANVI_MAX_STEPS is set to 0 or a negative number, what step ceiling does a `manvi run` turn use, how many units of the step budget does a step that changed nothing cost, and about how many steps does a turn that never makes progress last before it hits the default ceiling?",
+      "siblings": [
+        "DevCouncil",
+        "gusset"
+      ]
+    }
+  ]
+}
