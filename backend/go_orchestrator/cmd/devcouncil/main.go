@@ -493,6 +493,7 @@ func astArgs(rest []string) []string {
 var devmapBoolFlags = map[string]struct{}{
 	"--json": {}, "--verbose": {}, "-v": {},
 	"--help": {}, "-h": {}, "--version": {}, "-V": {},
+	"--no-freshness-walk": {},
 }
 
 var devmapValueFlags = map[string]struct{}{
