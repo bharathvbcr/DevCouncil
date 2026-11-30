@@ -513,6 +513,39 @@ in the fixture equal to the caller the extractor records.
 `real_corpus_accuracy.rs`) scores DevMap against the file and fails on any id
 the build does not have.
 
+**scholarlm's TypeScript honest-miss history.** The row superseded on
+2026-11-29 with honest-miss 0.963 was scored on 270 hand labels. The row after
+it, 0.890 against 35,093 oracle rows, was the first one labelled by tslabel,
+so the "regression 0.963 -> 0.890" that `open_gates` listed compared two label
+sets, not two DevMaps. That row had 159 silent sites:
+* 68 were module-level reads of an import. 39 of them sit in facades that also
+  re-export the name (`export { f } from`), which was filed as a local too.
+* 76 were names destructured from a call (`const { goBack } = useNav()`).
+* 8 were `X.displayName = …` receivers of components exported through a local
+  `export { X }` list.
+* 7 were oracle artefacts: a renamed destructuring key, `{ helper: h }`, read
+  as a use of `helper`.
+
+DevMap now keeps module-level reads of imports, and no export specifier is
+filed as a local. Destructured call results bind to the callee's member. A
+destructured parameter's names (`{ run = spawnSync }`) are parameters, which
+removes six wrong UniqueGlobal edges (of seven) and two wrong SameFile edges.
+tslabel no longer reads a renamed key as a use, and it now counts a call
+through a renamed binding (`back()` after `{ goBack: back }`).
+
+At e76650f3, honest-miss is 1156/1162 = 0.995, with 18 sites wrongly
+bound. The 6 still silent are 3 `vi.hoisted` mock bindings in one test and 3
+value uses of names reached through two `export *` barrels. The one UniqueGlobal
+edge left is an `import.meta` read typed by `vite-env.d.ts`'s `ImportMeta`. It
+carries a hand edge label, because it is a type edge the oracle does not judge.
+The 17 rows in the confident dead tier are hand-labelled `rg_declaration_only`:
+each one's only code hit under `rg -uu -w` is its declaration.
+
+Of the 21 confident edges the oracle judges wrong, 11 are DevMap's. Each is a
+method that delegates to a module function of its own name and is bound to
+itself. The other 10 are oracle limits: 6 annotated return types, 3 getter
+reads and 1 `Record` read (see below).
+
 How it reads a checkout:
 
 * **Projects.** Every `tsconfig.json` under the root (and every project it
@@ -592,7 +625,12 @@ What a label is worth:
   an interface that the language service's implementation search does not
   find are missing from `truth`. A property read through a type that declares
   no such property (`GENERATORS.ripple` on a `Record<Kind, Generator>`) is not
-  a site.
+  a site. A member of a value whose function annotates its return type is
+  bound to that type's member, not the code that runs. For example,
+  `const { clear } = makeTimeoutController(ms)`, where the function is declared
+  `(): { clear: () => void }` and returns `{ clear: () => clearTimeout(t) }`.
+  Another is a hook returning `Pick<Actions, "handleSkip">`. Such a call has no
+  use in the oracle, so DevMap's edge to the implementation is judged wrong.
 * Symbol ids are DevMap's own (the extractor's qualified names), so a naming
   defect in the extractor is on both sides of a label and is not caught by it;
   a binding defect is.
