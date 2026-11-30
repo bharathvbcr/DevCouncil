@@ -910,7 +910,8 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// v105 is the TypeScript scope changes the TS checker oracle found on
 /// scholarlm. A module-level read of an import (`export const svc = { f }`,
 /// `register(f)`) is now a reference, where it was dropped as a read of a
-/// shadowing local. A call or value use of a `const` destructured from a call
+/// shadowing local, and so is one of a name the file also re-exports
+/// (`export { f } from`): an export specifier no longer counts as a local. A call or value use of a `const` destructured from a call
 /// (`const { goBack } = useNav()`) now carries the receiver `useNav()`, unless
 /// a parameter (an untyped JS one included) or another binding shadows it. A
 /// destructured parameter's names (`{ run = spawnSync }`, `{ poll: pollFn }`)
