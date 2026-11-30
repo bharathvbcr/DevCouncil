@@ -383,6 +383,12 @@ fn interrupting_an_animated_lock_wait_preserves_terminal_and_store_recovery() {
                     transcript.wait(Duration::from_secs(5), |shown| !shown.is_empty()),
                     "no first frame"
                 );
+                // The signal is sent while this test still holds the writer
+                // lock, so the build cannot have got past its `writer:wait`
+                // and installed the SIGINT watcher that comes after it
+                // (`InterruptWatch::install` in commands/build.rs). Both
+                // signals therefore meet their default action, and the
+                // process must die of them rather than exit with a status.
                 assert_eq!(
                     unsafe { libc::kill(i32::try_from(pid).unwrap(), signal) },
                     0
@@ -390,7 +396,13 @@ fn interrupting_an_animated_lock_wait_preserves_terminal_and_store_recovery() {
                 drop(lock);
             },
         );
-        assert_eq!(output.status.signal(), Some(signal));
+        assert_eq!(
+            output.status.signal(),
+            Some(signal),
+            "signal {signal} sent during the lock wait did not end the build \
+             ({:?}): {terminal}",
+            output.status
+        );
         assert!(!terminal.contains("complete:"), "{terminal}");
         let rebuilt = Command::new(env!("CARGO_BIN_EXE_devmap"))
             .args(["build", "--json", "--progress", "never", "--db"])
@@ -904,6 +916,27 @@ fn terminal_output(
     };
     let before = termios();
     let mut command = Command::new(env!("CARGO_BIN_EXE_devmap"));
+    // The child stands in for a foreground job on an interactive terminal, and
+    // such a job takes SIGINT and SIGQUIT at their default actions. A
+    // disposition inherited from the harness is not that: a non-interactive
+    // shell starts its background jobs with both ignored (POSIX), exec keeps
+    // an ignored disposition, and the cargo-slot-gate wrapper runs cargo as
+    // exactly such a job, so under it every devmap these tests spawned ignored
+    // the SIGINT they sent and kept running.
+    //
+    // SAFETY: the closure runs in the forked child before exec and calls only
+    // `signal(2)`, which is async-signal-safe.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| {
+            for signal in [libc::SIGINT, libc::SIGQUIT] {
+                if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
     if json {
         command.arg("--json").stdout(std::process::Stdio::piped());
     } else {
