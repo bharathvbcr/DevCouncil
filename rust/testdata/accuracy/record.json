@@ -1239,94 +1239,6 @@
       "name": "TrailBlazer"
     },
     {
-      "corpus_commit": "7e2fd53419e7a3299b6373fa487fe369212794c7",
-      "languages": {
-        "go": {
-          "confident_edge_precision": {
-            "correct": 0,
-            "rate": null,
-            "total": 0
-          },
-          "date": "2026-10-15",
-          "dead_fp_by_tier": {},
-          "devmap_commit": "bcba2d60c0f7a4839ff0ca0a8f1d3a6643bf5add",
-          "honest_miss": {
-            "absent": 0,
-            "rate": null,
-            "recorded": 0
-          },
-          "labelled_rows": [],
-          "recall": {
-            "by_construct": {},
-            "present": 0,
-            "rate": null,
-            "total": 0
-          },
-          "unique_global_precision": {
-            "correct": 0,
-            "rate": null,
-            "total": 0
-          },
-          "unsure": 0
-        },
-        "typescript": {
-          "confident_edge_precision": {
-            "correct": 172,
-            "rate": 0.9608938547486032,
-            "total": 179
-          },
-          "date": "2026-10-15",
-          "dead_fp_by_tier": {},
-          "devmap_commit": "bcba2d60c0f7a4839ff0ca0a8f1d3a6643bf5add",
-          "honest_miss": {
-            "absent": 27,
-            "rate": 0.9629629629629628,
-            "recorded": 26
-          },
-          "labelled_rows": [],
-          "recall": {
-            "by_construct": {
-              "bare": {
-                "correct": 97,
-                "rate": 0.9603960396039604,
-                "total": 101
-              },
-              "constructor": {
-                "correct": 40,
-                "rate": 1.0,
-                "total": 40
-              },
-              "module_qualified": {
-                "correct": 2,
-                "rate": 0.2,
-                "total": 10
-              },
-              "self_method": {
-                "correct": 95,
-                "rate": 0.9223300970873788,
-                "total": 103
-              },
-              "typed_receiver": {
-                "correct": 9,
-                "rate": 0.5625,
-                "total": 16
-              }
-            },
-            "present": 243,
-            "rate": 0.9,
-            "total": 270
-          },
-          "unique_global_precision": {
-            "correct": 27,
-            "rate": 0.7941176470588235,
-            "total": 34
-          },
-          "unsure": 0
-        }
-      },
-      "name": "scholarlm"
-    },
-    {
       "corpus_commit": "f7cb935ac12e273bb83699ee5ca96b7d7b4abfcd",
       "languages": {
         "python": {
@@ -1686,6 +1598,245 @@
         }
       },
       "name": "ChronosFlow"
+    },
+    {
+      "corpus_commit": "7e2fd53419e7a3299b6373fa487fe369212794c7",
+      "languages": {
+        "go": {
+          "confident_edge_precision": {
+            "correct": 44097,
+            "rate": 0.9995919755185311,
+            "total": 44115
+          },
+          "date": "2026-11-29",
+          "dead_fp_by_tier": {
+            "0.9": {
+              "false_positive": 0,
+              "rows": 0
+            }
+          },
+          "dead_unmeasured": {
+            "malformed": 0,
+            "malformed_sample": [],
+            "sample_cap": 5,
+            "unlabelled": 0,
+            "unlabelled_sample": []
+          },
+          "devmap_commit": "155f2e824092643a8846c7164d7e65c7fea45774",
+          "honest_miss": {
+            "absent": 88,
+            "rate": 0.9431818181818182,
+            "recorded": 83,
+            "silent": 5,
+            "wrongly_bound": 0
+          },
+          "labelled_rows": [],
+          "recall": {
+            "by_construct": {
+              "bare same-package": {
+                "correct": 41617,
+                "rate": 0.9998798712219499,
+                "total": 41622
+              },
+              "call-result binding": {
+                "correct": 5912,
+                "rate": 0.997469208705922,
+                "total": 5927
+              },
+              "chain": {
+                "correct": 413,
+                "rate": 0.9975845410628019,
+                "total": 414
+              },
+              "composite binding": {
+                "correct": 1414,
+                "rate": 1.0,
+                "total": 1414
+              },
+              "composite literal": {
+                "correct": 160,
+                "rate": 1.0,
+                "total": 160
+              },
+              "copy binding": {
+                "correct": 52,
+                "rate": 1.0,
+                "total": 52
+              },
+              "element": {
+                "correct": 70,
+                "rate": 0.9859154929577465,
+                "total": 71
+              },
+              "element binding": {
+                "correct": 47,
+                "rate": 1.0,
+                "total": 47
+              },
+              "field": {
+                "correct": 900,
+                "rate": 0.989010989010989,
+                "total": 910
+              },
+              "func value": {
+                "correct": 309,
+                "rate": 1.0,
+                "total": 309
+              },
+              "generic type": {
+                "correct": 94,
+                "rate": 1.0,
+                "total": 94
+              },
+              "interface dispatch": {
+                "correct": 815,
+                "rate": 0.9890776699029126,
+                "total": 824
+              },
+              "method expression": {
+                "correct": 0,
+                "rate": 0.0,
+                "total": 1
+              },
+              "method value": {
+                "correct": 174,
+                "rate": 0.8365384615384616,
+                "total": 208
+              },
+              "method-result binding": {
+                "correct": 285,
+                "rate": 0.9930313588850174,
+                "total": 287
+              },
+              "multi-value binding": {
+                "correct": 861,
+                "rate": 0.9907940161104718,
+                "total": 869
+              },
+              "other binding": {
+                "correct": 4,
+                "rate": 1.0,
+                "total": 4
+              },
+              "other receiver": {
+                "correct": 12,
+                "rate": 1.0,
+                "total": 12
+              },
+              "own receiver": {
+                "correct": 2168,
+                "rate": 1.0,
+                "total": 2168
+              },
+              "package var": {
+                "correct": 209,
+                "rate": 1.0,
+                "total": 209
+              },
+              "package-qualified": {
+                "correct": 4955,
+                "rate": 0.9997982243744956,
+                "total": 4956
+              },
+              "param receiver": {
+                "correct": 1125,
+                "rate": 1.0,
+                "total": 1125
+              },
+              "promoted": {
+                "correct": 151,
+                "rate": 1.0,
+                "total": 151
+              },
+              "range var": {
+                "correct": 136,
+                "rate": 0.9927007299270073,
+                "total": 137
+              },
+              "type assertion": {
+                "correct": 1,
+                "rate": 1.0,
+                "total": 1
+              },
+              "var x T": {
+                "correct": 260,
+                "rate": 1.0,
+                "total": 260
+              },
+              "var x pkg.T": {
+                "correct": 17,
+                "rate": 1.0,
+                "total": 17
+              }
+            },
+            "present": 62161,
+            "rate": 0.9985863226718501,
+            "total": 62249
+          },
+          "unique_global_precision": {
+            "correct": 0,
+            "rate": null,
+            "total": 0
+          },
+          "unsure": 0
+        },
+        "typescript": {
+          "confident_edge_precision": {
+            "correct": 172,
+            "rate": 0.9608938547486032,
+            "total": 179
+          },
+          "date": "2026-10-15",
+          "dead_fp_by_tier": {},
+          "devmap_commit": "bcba2d60c0f7a4839ff0ca0a8f1d3a6643bf5add",
+          "honest_miss": {
+            "absent": 27,
+            "rate": 0.9629629629629628,
+            "recorded": 26
+          },
+          "labelled_rows": [],
+          "recall": {
+            "by_construct": {
+              "bare": {
+                "correct": 97,
+                "rate": 0.9603960396039604,
+                "total": 101
+              },
+              "constructor": {
+                "correct": 40,
+                "rate": 1.0,
+                "total": 40
+              },
+              "module_qualified": {
+                "correct": 2,
+                "rate": 0.2,
+                "total": 10
+              },
+              "self_method": {
+                "correct": 95,
+                "rate": 0.9223300970873788,
+                "total": 103
+              },
+              "typed_receiver": {
+                "correct": 9,
+                "rate": 0.5625,
+                "total": 16
+              }
+            },
+            "present": 243,
+            "rate": 0.9,
+            "total": 270
+          },
+          "unique_global_precision": {
+            "correct": 27,
+            "rate": 0.7941176470588235,
+            "total": 34
+          },
+          "unsure": 0,
+          "unverifiable": "the labels hold nothing for this language"
+        }
+      },
+      "name": "scholarlm"
     }
   ],
   "fixtures": {
@@ -1696,11 +1847,11 @@
         "found": 2,
         "truly_dead": 2
       },
-      "devmap_commit": "81df744515b5f11017a3af7508a2f86a0a27fc7c",
-      "expected_edge_rows": 52,
+      "devmap_commit": "155f2e824092643a8846c7164d7e65c7fea45774",
+      "expected_edge_rows": 60,
       "forbid_any_tier_rows": 3,
       "forbid_rows": 7,
-      "high_edges_correct": 51,
+      "high_edges_correct": 59,
       "high_edges_false": 0,
       "honest_miss": {
         "absent": 0,
@@ -1708,7 +1859,7 @@
         "recorded": 0
       },
       "precision_at_0.9": 1.0,
-      "present": 52,
+      "present": 60,
       "recall": 1.0
     },
     "kotlin": {
@@ -1718,7 +1869,7 @@
         "found": 1,
         "truly_dead": 1
       },
-      "devmap_commit": "81df744515b5f11017a3af7508a2f86a0a27fc7c",
+      "devmap_commit": "155f2e824092643a8846c7164d7e65c7fea45774",
       "expected_edge_rows": 70,
       "forbid_any_tier_rows": 5,
       "forbid_rows": 13,
@@ -1740,7 +1891,7 @@
         "found": 102,
         "truly_dead": 102
       },
-      "devmap_commit": "81df744515b5f11017a3af7508a2f86a0a27fc7c",
+      "devmap_commit": "155f2e824092643a8846c7164d7e65c7fea45774",
       "expected_edge_rows": 79,
       "forbid_any_tier_rows": 30,
       "forbid_rows": 44,
@@ -1762,7 +1913,7 @@
         "found": 1,
         "truly_dead": 1
       },
-      "devmap_commit": "81df744515b5f11017a3af7508a2f86a0a27fc7c",
+      "devmap_commit": "155f2e824092643a8846c7164d7e65c7fea45774",
       "expected_edge_rows": 203,
       "forbid_any_tier_rows": 69,
       "forbid_rows": 82,
@@ -1784,7 +1935,7 @@
         "found": 2,
         "truly_dead": 2
       },
-      "devmap_commit": "81df744515b5f11017a3af7508a2f86a0a27fc7c",
+      "devmap_commit": "155f2e824092643a8846c7164d7e65c7fea45774",
       "expected_edge_rows": 117,
       "forbid_any_tier_rows": 10,
       "forbid_rows": 17,
@@ -1806,7 +1957,7 @@
         "found": 4,
         "truly_dead": 4
       },
-      "devmap_commit": "81df744515b5f11017a3af7508a2f86a0a27fc7c",
+      "devmap_commit": "155f2e824092643a8846c7164d7e65c7fea45774",
       "expected_edge_rows": 111,
       "forbid_any_tier_rows": 31,
       "forbid_rows": 33,
@@ -1824,79 +1975,6 @@
   },
   "measured": "2026-10-10",
   "measurements": [
-    {
-      "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 8 file(s) failed to parse, 24 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound and are capped below the confident tier; 92 file(s) in a language with no call extractor at all (permanent for this build, not a transient failure); 15 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
-      "corpus_commit": "7e2fd53419e7a3299b6373fa487fe369212794c7",
-      "date": "2026-10-15",
-      "dead_rows_exempt": 14092,
-      "dead_rows_total": 14559,
-      "devmap_commit": "bcba2d60c0f7a4839ff0ca0a8f1d3a6643bf5add",
-      "includes_commits": [
-        "d0552ae16cc969a98d2055bd90efba473306c278",
-        "12dbea1b41fa77041e60015241593e0af85a86ce",
-        "c741fb54d97577a1e035daf70d82138cbbd24897",
-        "f302675b4aec6cc0ffa870a0126c15585681835a",
-        "c06a3ca813aa7e6c81fdc084c4947df418192312",
-        "b738ea6fb4039c3ebe003316d62b16860159c2d1",
-        "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
-        "5a990463dd61464d9721dffc973acaae9f95c8e4"
-      ],
-      "languages": {
-        "go": {
-          "ambiguous_global_edges": 0,
-          "dead_rows_by_tier": {
-            "0.4": 121
-          },
-          "high_confidence_edges": 86114,
-          "net_resolution_permille": 748,
-          "unattributed_rows": 29834,
-          "unresolved_rows_by_class": {
-            "builtin": 108222,
-            "external": 140050,
-            "local_binding": 3163,
-            "no_namesake": 66470,
-            "uninferred_receiver": 25567,
-            "unresolved": 1104
-          },
-          "use_edges": 88054,
-          "use_edges_by_resolution": {
-            "Dispatch": 1940,
-            "ImportScoped": 9907,
-            "ReceiverType": 11520,
-            "SameFile": 24940,
-            "SamePackage": 38427,
-            "UniqueGlobal": 1320
-          }
-        },
-        "typescript": {
-          "ambiguous_global_edges": 0,
-          "dead_rows_by_tier": {
-            "0.4": 257,
-            "0.9": 17
-          },
-          "high_confidence_edges": 23507,
-          "net_resolution_permille": 596,
-          "unattributed_rows": 20511,
-          "unresolved_rows_by_class": {
-            "builtin": 7684,
-            "external": 76368,
-            "host_global": 9882,
-            "local_binding": 1970,
-            "no_namesake": 58937,
-            "uninferred_receiver": 16301,
-            "unresolved": 2240
-          },
-          "use_edges": 23507,
-          "use_edges_by_resolution": {
-            "ImportScoped": 11487,
-            "ReceiverType": 678,
-            "SameFile": 11218,
-            "UniqueGlobal": 124
-          }
-        }
-      },
-      "name": "scholarlm"
-    },
     {
       "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 0 file(s) failed to parse, 1 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound and are capped below the confident tier; 1 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
       "corpus_commit": "f7cb935ac12e273bb83699ee5ca96b7d7b4abfcd",
@@ -2110,6 +2188,81 @@
         }
       },
       "name": "ChronosFlow"
+    },
+    {
+      "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 8 file(s) failed to parse, 24 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound; findings are capped below the confident tier only for arkts, astro, css, go, hcl, html, javascript, liquid and 7 more; rust remain eligible for it; 92 file(s) in a language with no call extractor at all (permanent for this build, not a transient failure); 13 of the 48 file(s) listed under `partial_parse` parsed with ERROR/MISSING regions that can hide a declaration or call, so those inside the charged regions are absent (the other 35 hold only regions the extraction accounts for)\" }",
+      "corpus_commit": "7e2fd53419e7a3299b6373fa487fe369212794c7",
+      "date": "2026-11-29",
+      "dead_rows_exempt": 14128,
+      "dead_rows_total": 14678,
+      "devmap_commit": "155f2e824092643a8846c7164d7e65c7fea45774",
+      "includes_commits": [
+        "d0552ae16cc969a98d2055bd90efba473306c278",
+        "12dbea1b41fa77041e60015241593e0af85a86ce",
+        "c741fb54d97577a1e035daf70d82138cbbd24897",
+        "f302675b4aec6cc0ffa870a0126c15585681835a",
+        "c06a3ca813aa7e6c81fdc084c4947df418192312",
+        "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+        "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+        "5a990463dd61464d9721dffc973acaae9f95c8e4"
+      ],
+      "languages": {
+        "go": {
+          "ambiguous_global_edges": 0,
+          "dead_rows_by_tier": {
+            "0.4": 117
+          },
+          "high_confidence_edges": 84950,
+          "net_resolution_permille": 746,
+          "unattributed_rows": 29812,
+          "unresolved_rows_by_class": {
+            "builtin": 108266,
+            "external": 141135,
+            "local_binding": 3165,
+            "no_namesake": 66555,
+            "uninferred_receiver": 25598,
+            "unresolved": 1049
+          },
+          "use_edges": 86890,
+          "use_edges_by_resolution": {
+            "Dispatch": 1940,
+            "ImportScoped": 9907,
+            "ReceiverType": 11520,
+            "SameFile": 24957,
+            "SamePackage": 38468,
+            "UniqueGlobal": 98
+          }
+        },
+        "typescript": {
+          "ambiguous_global_edges": 0,
+          "dead_rows_by_tier": {
+            "0.4": 339,
+            "0.9": 17
+          },
+          "high_confidence_edges": 24958,
+          "net_resolution_permille": 632,
+          "unattributed_rows": 19367,
+          "unresolved_rows_by_class": {
+            "builtin": 7689,
+            "external": 76366,
+            "host_global": 9886,
+            "local_binding": 2180,
+            "no_namesake": 58088,
+            "uninferred_receiver": 14773,
+            "unresolved": 2384,
+            "unresolved_member": 30
+          },
+          "use_edges": 24958,
+          "use_edges_by_resolution": {
+            "ImportScoped": 12975,
+            "ReceiverType": 686,
+            "SameFile": 11290,
+            "UniqueGlobal": 7
+          }
+        }
+      },
+      "name": "scholarlm",
+      "parse_failed_files": 8
     }
   ],
   "open_gates": [
@@ -2227,15 +2380,10 @@
     "SalEdge: typescript: honest-miss rate is unmeasured (no labels), so it cannot pass",
     "SalEdge: typescript: recall card target 0.850 is unmeasured (no labels), so it cannot pass",
     "SalEdge: typescript: recall is unmeasured (no labels), so it cannot pass",
-    "scholarlm: go: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
+    "scholarlm: go: 0.9-tier dead false-positive rate: empty tier (0 rows), so it cannot pass; whether an empty tier may pass is an open owner decision, default strict",
     "scholarlm: go: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
-    "scholarlm: go: confident edge precision is unmeasured (no labels), so it cannot pass",
-    "scholarlm: go: honest-miss rate is unmeasured (no labels), so it cannot pass",
-    "scholarlm: go: recall card target 0.950 is unmeasured (no labels), so it cannot pass",
-    "scholarlm: go: recall is unmeasured (no labels), so it cannot pass",
-    "scholarlm: typescript: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
-    "scholarlm: typescript: UniqueGlobal precision 0.794 is below 0.950",
-    "scholarlm: typescript: honest-miss rate 0.963 does not meet the absolute floor 0.980",
+    "scholarlm: go: honest-miss rate 0.943 does not meet the absolute floor 0.980",
+    "scholarlm: typescript: committed labelled row is unverifiable: the labels hold nothing for this language",
     "zstd-jni: c: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
     "zstd-jni: c: AmbiguousGlobal edges are unmeasured (no label-free measurement), so the =0 gate cannot pass",
     "zstd-jni: c: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
@@ -4040,6 +4188,175 @@
       },
       "list": "corpora",
       "superseded_on": "2026-10-16"
+    },
+    {
+      "entry": {
+        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 8 file(s) failed to parse, 24 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound and are capped below the confident tier; 92 file(s) in a language with no call extractor at all (permanent for this build, not a transient failure); 15 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
+        "corpus_commit": "7e2fd53419e7a3299b6373fa487fe369212794c7",
+        "date": "2026-10-15",
+        "dead_rows_exempt": 14092,
+        "dead_rows_total": 14559,
+        "devmap_commit": "bcba2d60c0f7a4839ff0ca0a8f1d3a6643bf5add",
+        "includes_commits": [
+          "d0552ae16cc969a98d2055bd90efba473306c278",
+          "12dbea1b41fa77041e60015241593e0af85a86ce",
+          "c741fb54d97577a1e035daf70d82138cbbd24897",
+          "f302675b4aec6cc0ffa870a0126c15585681835a",
+          "c06a3ca813aa7e6c81fdc084c4947df418192312",
+          "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+          "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+          "5a990463dd61464d9721dffc973acaae9f95c8e4"
+        ],
+        "languages": {
+          "go": {
+            "ambiguous_global_edges": 0,
+            "dead_rows_by_tier": {
+              "0.4": 121
+            },
+            "high_confidence_edges": 86114,
+            "net_resolution_permille": 748,
+            "unattributed_rows": 29834,
+            "unresolved_rows_by_class": {
+              "builtin": 108222,
+              "external": 140050,
+              "local_binding": 3163,
+              "no_namesake": 66470,
+              "uninferred_receiver": 25567,
+              "unresolved": 1104
+            },
+            "use_edges": 88054,
+            "use_edges_by_resolution": {
+              "Dispatch": 1940,
+              "ImportScoped": 9907,
+              "ReceiverType": 11520,
+              "SameFile": 24940,
+              "SamePackage": 38427,
+              "UniqueGlobal": 1320
+            }
+          },
+          "typescript": {
+            "ambiguous_global_edges": 0,
+            "dead_rows_by_tier": {
+              "0.4": 257,
+              "0.9": 17
+            },
+            "high_confidence_edges": 23507,
+            "net_resolution_permille": 596,
+            "unattributed_rows": 20511,
+            "unresolved_rows_by_class": {
+              "builtin": 7684,
+              "external": 76368,
+              "host_global": 9882,
+              "local_binding": 1970,
+              "no_namesake": 58937,
+              "uninferred_receiver": 16301,
+              "unresolved": 2240
+            },
+            "use_edges": 23507,
+            "use_edges_by_resolution": {
+              "ImportScoped": 11487,
+              "ReceiverType": 678,
+              "SameFile": 11218,
+              "UniqueGlobal": 124
+            }
+          }
+        },
+        "name": "scholarlm"
+      },
+      "list": "measurements",
+      "superseded_on": "2026-11-29"
+    },
+    {
+      "entry": {
+        "corpus_commit": "7e2fd53419e7a3299b6373fa487fe369212794c7",
+        "languages": {
+          "go": {
+            "confident_edge_precision": {
+              "correct": 0,
+              "rate": null,
+              "total": 0
+            },
+            "date": "2026-10-15",
+            "dead_fp_by_tier": {},
+            "devmap_commit": "bcba2d60c0f7a4839ff0ca0a8f1d3a6643bf5add",
+            "honest_miss": {
+              "absent": 0,
+              "rate": null,
+              "recorded": 0
+            },
+            "labelled_rows": [],
+            "recall": {
+              "by_construct": {},
+              "present": 0,
+              "rate": null,
+              "total": 0
+            },
+            "unique_global_precision": {
+              "correct": 0,
+              "rate": null,
+              "total": 0
+            },
+            "unsure": 0
+          },
+          "typescript": {
+            "confident_edge_precision": {
+              "correct": 172,
+              "rate": 0.9608938547486032,
+              "total": 179
+            },
+            "date": "2026-10-15",
+            "dead_fp_by_tier": {},
+            "devmap_commit": "bcba2d60c0f7a4839ff0ca0a8f1d3a6643bf5add",
+            "honest_miss": {
+              "absent": 27,
+              "rate": 0.9629629629629628,
+              "recorded": 26
+            },
+            "labelled_rows": [],
+            "recall": {
+              "by_construct": {
+                "bare": {
+                  "correct": 97,
+                  "rate": 0.9603960396039604,
+                  "total": 101
+                },
+                "constructor": {
+                  "correct": 40,
+                  "rate": 1.0,
+                  "total": 40
+                },
+                "module_qualified": {
+                  "correct": 2,
+                  "rate": 0.2,
+                  "total": 10
+                },
+                "self_method": {
+                  "correct": 95,
+                  "rate": 0.9223300970873788,
+                  "total": 103
+                },
+                "typed_receiver": {
+                  "correct": 9,
+                  "rate": 0.5625,
+                  "total": 16
+                }
+              },
+              "present": 243,
+              "rate": 0.9,
+              "total": 270
+            },
+            "unique_global_precision": {
+              "correct": 27,
+              "rate": 0.7941176470588235,
+              "total": 34
+            },
+            "unsure": 0
+          }
+        },
+        "name": "scholarlm"
+      },
+      "list": "corpora",
+      "superseded_on": "2026-11-29"
     }
   ]
 }

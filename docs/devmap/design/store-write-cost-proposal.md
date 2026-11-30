@@ -1,6 +1,6 @@
 # DevMap store write cost: measurements and a v28 proposal (ft-f6abefd9)
 
-Status: proposal for the owner. This covers the measurement half only; nothing schema-related is implemented.
+Status (2026-11-29): **implemented.** v28 (Appendix B) and v29 (Appendix C) are on main (schema 29, reader floor 29). They came in through `int/store-v29`, whose merge `9bb99819` (2026-10-30) is an ancestor of `155f2e82`. The owner's GO, and how it compares with the ≥30% / 786 ms gate, are recorded in `docs/devmap/DIVERGENCES.md` row B3. The sections below are the 2026-10-22 proposal as written, kept for its measurements.
 Base `f796dd8c`, store schema v27, reader floor 25. Measured 2026-10-22 by lane A, using a scratch, uncommitted build with wall-time accumulators around uncharged regions of `save_generation_timed` (see the appendix).
 Load at run start was 15.9–22.4 (median 20.8); n=5, figures are min / median.
 

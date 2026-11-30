@@ -27,6 +27,8 @@ struct Callable {
     start: usize,
     end: usize,
     id: String,
+    /// The bare name the extractor read from the declaration.
+    name: String,
     is_method: bool,
 }
 
@@ -50,6 +52,7 @@ impl Namer {
                     start: s.span.start_byte,
                     end: s.span.end_byte,
                     id: s.qualified_name.clone(),
+                    name: s.name.clone(),
                     is_method: s.kind == SymbolKind::Method,
                 })
                 .collect();
@@ -73,14 +76,22 @@ impl Namer {
             .map_or_else(|| file.to_string(), |c| c.id.clone())
     }
 
-    /// The function whose span holds `byte`. The caller has already checked
-    /// that `byte` is a declaration's name; a span alone would also contain a
-    /// parameter or a local.
-    pub fn target_at(&self, file: &str, byte: usize) -> Option<Target> {
-        self.innermost(file, byte).map(|c| Target {
-            id: c.id.clone(),
-            is_method: c.is_method,
-        })
+    /// The function declared with `name` at `byte`, the start of a declaration's
+    /// name token.
+    ///
+    /// The innermost function whose span holds `byte` is that declaration only
+    /// if the extractor produced a symbol for it. If the extractor missed it,
+    /// the innermost span is the function *around* it. That function has a
+    /// different name, and naming it would label the call with the wrong
+    /// callee. So a name that differs is `None` (an unnamed target, which the
+    /// run counts as unknown), never the enclosing function.
+    pub fn target_at(&self, file: &str, byte: usize, name: &str) -> Option<Target> {
+        self.innermost(file, byte)
+            .filter(|c| c.name == name)
+            .map(|c| Target {
+                id: c.id.clone(),
+                is_method: c.is_method,
+            })
     }
 
     /// Every id a covered-caller list can name: each file and each callable.

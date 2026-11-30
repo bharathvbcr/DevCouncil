@@ -106,6 +106,42 @@ pub struct Report {
     pub unknown_sample: Vec<String>,
 }
 
+impl Report {
+    /// Why the run stopped before it asked every site it meant to: the
+    /// session ended, the deadline passed, or `-max-sites` was reached. Empty
+    /// for a run that asked every site.
+    ///
+    /// A site that was asked and could not be answered (`no_answer`,
+    /// `request_error`, ...) does not appear here. Those are limits of the
+    /// oracle, and every real corpus has some. A cut-short run is different:
+    /// its labels cover only part of the checkout. The labels file cannot show
+    /// that, so the binary exits non-zero.
+    pub fn cut_short(&self) -> Vec<String> {
+        let count = |map: &BTreeMap<String, usize>, key: &str| map.get(key).copied().unwrap_or(0);
+        let mut why = Vec::new();
+        if let Some(failure) = &self.session_failure {
+            why.push(format!(
+                "the rust-analyzer session ended early ({failure}); {} site(s) are session_lost",
+                count(&self.unknown, "session_lost")
+            ));
+        }
+        let deadline = count(&self.unknown, "deadline");
+        if deadline > 0 {
+            why.push(format!(
+                "{deadline} site(s) were not asked: the run's deadline passed"
+            ));
+        }
+        let over_cap = count(&self.skipped, "over_cap");
+        if over_cap > 0 {
+            why.push(format!(
+                "{over_cap} site(s) were not asked: -max-sites stopped the run after {} request(s)",
+                self.asked
+            ));
+        }
+        why
+    }
+}
+
 /// The labels and the account of how they were made.
 #[derive(Debug, Clone)]
 pub struct Outcome {
@@ -395,7 +431,7 @@ impl Run<'_> {
         let Some(decl) = facts.fn_decls.get(&byte) else {
             return Resolved::NotAFunction;
         };
-        match self.namer.target_at(file, byte) {
+        match self.namer.target_at(file, byte, &decl.name) {
             Some(target) => Resolved::Function {
                 target,
                 name: decl.name.clone(),

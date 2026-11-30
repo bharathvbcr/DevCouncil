@@ -47,6 +47,18 @@ func TestCursorRuleKeepsDevmapDirective(t *testing.T) {
 	}
 }
 
+// A gap goes through `devmap gap-record`. The rule once told agents to record
+// a gap "in .devcouncil/codeintel/sessions/gaps.jsonl", a direct write the
+// state directory refuses, so an agent following it was blocked.
+func TestCursorRuleRecordsGapsThroughTheCommand(t *testing.T) {
+	if !strings.Contains(cursorRule, "devmap gap-record --tool <tool> --gap-id <id> --reason <why>") {
+		t.Fatalf("the rule must name the gap-record command:\n%s", cursorRule)
+	}
+	if strings.Contains(cursorRule, "record a gap in ") {
+		t.Fatalf("the rule must not send agents to write the gap ledger by hand:\n%s", cursorRule)
+	}
+}
+
 // The rule points only at commands that exist. `dev map query` was a Python
 // verb; the Rust CLI has no `query` subcommand, so naming it sends an agent to
 // a command that exits non-zero.

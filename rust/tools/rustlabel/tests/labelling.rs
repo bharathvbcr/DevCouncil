@@ -291,6 +291,12 @@ fn a_failed_request_is_one_unknown_and_the_run_goes_on() {
     let o = run(&[("b.rs", B)], &mut stub, &limits());
     assert_eq!(o.report.unknown["request_error"], 1, "{:?}", o.report);
     assert_eq!(o.report.labelled, 2);
+    // Every site was asked; one went unanswered. That is not a cut-short run.
+    assert!(
+        o.report.cut_short().is_empty(),
+        "{:?}",
+        o.report.cut_short()
+    );
     assert_accounted(&o);
 }
 
@@ -304,6 +310,11 @@ fn a_dead_session_makes_every_remaining_site_unknown_without_asking_again() {
     assert_eq!(o.report.unknown["session_lost"], 2, "{:?}", o.report);
     assert_eq!(stub.asked.len(), 2, "no request after the session died");
     assert!(o.report.session_failure.as_deref() == Some("timed_out"));
+    let why = o.report.cut_short();
+    assert!(
+        why.len() == 1 && why[0].contains("timed_out") && why[0].contains("2 site(s)"),
+        "{why:?}"
+    );
     assert_accounted(&o);
 }
 
@@ -319,6 +330,11 @@ fn a_run_past_its_deadline_asks_nothing_and_says_so() {
     assert!(stub.asked.is_empty());
     assert_eq!(o.report.unknown["deadline"], 3, "{:?}", o.report);
     assert!(o.labels.recall.is_empty());
+    let why = o.report.cut_short();
+    assert!(
+        why.len() == 1 && why[0].contains("3 site(s)") && why[0].contains("deadline"),
+        "{why:?}"
+    );
     assert_accounted(&o);
 }
 
@@ -337,6 +353,11 @@ fn a_site_cap_reports_both_numbers_and_never_reads_as_full_coverage() {
     assert!(!o.labels.oracle[0]
         .covered_callers
         .contains(&"b.rs::caller".to_string()));
+    let why = o.report.cut_short();
+    assert!(
+        why.len() == 1 && why[0].contains("2 site(s)") && why[0].contains("-max-sites"),
+        "{why:?}"
+    );
     assert_accounted(&o);
 }
 
@@ -358,6 +379,21 @@ fn an_answer_inside_a_function_that_is_not_its_name_is_not_a_function_target() {
     let o = run(&[("c.rs", C)], &mut stub, &limits());
     assert!(o.labels.recall.is_empty(), "{:?}", o.labels.recall);
     assert_eq!(o.report.skipped["non_function_target"], 1, "{:?}", o.report);
+    // The skip leaves the caller covered: its DevMap edges are still judged
+    // against the oracle, which holds no use for this call (the README's
+    // lower-bound caveat).
+    assert!(
+        o.labels.oracle[0]
+            .covered_callers
+            .contains(&"c.rs::caller".to_string()),
+        "{:?}",
+        o.labels.oracle[0].covered_callers
+    );
+    assert!(
+        o.labels.oracle[0].uses.is_empty(),
+        "{:?}",
+        o.labels.oracle[0].uses
+    );
     assert_accounted(&o);
 }
 

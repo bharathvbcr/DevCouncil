@@ -13,9 +13,11 @@
 //!   -o <checkout>/.devmap-accuracy/labels.json -report <checkout>/.devmap-accuracy/rustlabel-report.json
 //! ```
 //!
-//! Exit codes: 0 labelled (the report says how much of the checkout was read) ·
-//! 1 it could not label (no rust-analyzer, no std sources, a workspace that
-//! does not load) · 2 usage.
+//! Exit codes: 0 labelled every site it meant to ask (the report says how many
+//! went unanswered) · 1 it could not label (no rust-analyzer, no std sources, a
+//! workspace that does not load) · 2 usage · 3 a partial run: the session
+//! ended, the deadline passed or `-max-sites` was reached. On 3 every output is
+//! still written, and stderr says why.
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -34,7 +36,13 @@ fn main() -> ExitCode {
         }
     };
     match execute(&options) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(cut_short) if cut_short.is_empty() => ExitCode::SUCCESS,
+        Ok(cut_short) => {
+            for why in cut_short {
+                eprintln!("rustlabel: partial run: {why}");
+            }
+            ExitCode::from(3)
+        }
         Err(why) => {
             eprintln!("rustlabel: {why}");
             ExitCode::from(1)
@@ -42,7 +50,9 @@ fn main() -> ExitCode {
     }
 }
 
-fn execute(options: &rustlabel::cli::Options) -> Result<(), String> {
+/// Labels the checkout and writes every output, then returns
+/// [`rustlabel::run::Report::cut_short`]: empty when every site was asked.
+fn execute(options: &rustlabel::cli::Options) -> Result<Vec<String>, String> {
     let dead: Vec<DeadLabel> = match &options.dead {
         Some(path) => {
             let raw =
@@ -78,5 +88,5 @@ fn execute(options: &rustlabel::cli::Options) -> Result<(), String> {
         std::fs::write(path, lines).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     eprintln!("{report}");
-    Ok(())
+    Ok(outcome.report.cut_short())
 }
