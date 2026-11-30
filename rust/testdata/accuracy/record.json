@@ -2235,7 +2235,20 @@
     "scholarlm: go: recall is unmeasured (no labels), so it cannot pass",
     "scholarlm: typescript: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
     "scholarlm: typescript: UniqueGlobal precision 0.794 is below 0.950",
-    "scholarlm: typescript: honest-miss rate 0.963 does not meet the absolute floor 0.980"
+    "scholarlm: typescript: honest-miss rate 0.963 does not meet the absolute floor 0.980",
+    "zstd-jni: c: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
+    "zstd-jni: c: AmbiguousGlobal edges are unmeasured (no label-free measurement), so the =0 gate cannot pass",
+    "zstd-jni: c: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
+    "zstd-jni: c: confident edge precision is unmeasured (no labels), so it cannot pass",
+    "zstd-jni: c: corpora.json sets no recall for c, so it is ungated",
+    "zstd-jni: c: honest-miss rate is unmeasured (no labels), so it cannot pass",
+    "zstd-jni: java: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
+    "zstd-jni: java: AmbiguousGlobal edges are unmeasured (no label-free measurement), so the =0 gate cannot pass",
+    "zstd-jni: java: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
+    "zstd-jni: java: confident edge precision is unmeasured (no labels), so it cannot pass",
+    "zstd-jni: java: corpora.json sets no recall for java, so it is ungated",
+    "zstd-jni: java: honest-miss rate is unmeasured (no labels), so it cannot pass",
+    "zstd-jni: no label-free measurement at the pinned commit b753d79b75a3e4825dbce8e1636afdfc1508967f"
   ],
   "schema": 1,
   "superseded": [
