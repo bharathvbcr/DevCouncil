@@ -894,7 +894,19 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// literal). A v102 row would keep the swallowed Go declarations, bind an
 /// embedded `io.Reader` to an in-repo `Reader`, and miss those references and
 /// route handlers.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "103";
+///
+/// The PathPolicy lane's v103 reflects `PathPolicy` discovery changes (tracked directory names such
+/// as `src/build/x.rs` and arbitrary tracked root dot-directories like
+/// `.github/scripts/` are now admitted while untracked policy-excluded trees
+/// are skipped as `ExcludedByPolicy`, plus Owner Decision A2 relative `gitdir:`
+/// `info/exclude` honouring in the shared walk). A v102 generation/cache
+/// predates the policy/ignore corpus boundary and must be rebuilt.
+///
+/// v104 is both lanes' v103 payloads together, under a number neither stamped
+/// (as v79 was): main's L-Go v103 and the PathPolicy lane's v103 each wrote
+/// rows stamped "103" that lack the other's changes, so neither may be read as
+/// current.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "104";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

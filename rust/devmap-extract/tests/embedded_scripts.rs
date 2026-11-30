@@ -1128,8 +1128,10 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // line-continuation whitespace stripping, and JS/TS factory-returned object
     // methods + factory return shape facts (see cache.rs).
     // v103 is the L-Go lane's Go extraction changes (see cache.rs).
+    // The PathPolicy lane's v103 introduces PathPolicy + rule-set stamp + consolidated is_test_path.
+    // v104 is both lanes' v103 payloads together (see cache.rs).
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "103",
+        EXTRACTION_SCHEMA_VERSION, "104",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

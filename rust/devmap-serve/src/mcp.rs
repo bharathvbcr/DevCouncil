@@ -44,7 +44,10 @@
 //! [`RpcError::is_tool_input_fault`], which carries that judgement from the
 //! point that makes it to the point that acts on it.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -112,6 +115,9 @@ enum SlotMode {
 pub struct StoreSlot {
     mode: SlotMode,
     opened: Arc<Mutex<StoreLru>>,
+    /// Maps `store_path` spellings to the resolved cache key so steady-state
+    /// `cache_open` hits skip `resolve_file_alias` and pay one `metadata` stat.
+    aliases: Mutex<HashMap<PathBuf, PathBuf>>,
     /// Drops stores nobody has used for `repo_scope::STORE_IDLE_TTL`; started with the
     /// first store this slot opens, ended with the slot.
     sweeper: OnceLock<Option<IdleSweeper>>,
@@ -129,6 +135,8 @@ pub struct StoreSlot {
     /// repository its registry lists. `devmap mcp --workspace-tools` opts in.
     /// An unpinned server is not affected.
     workspace_tools_on_pin: bool,
+    #[cfg(test)]
+    stat_probes: AtomicUsize,
 }
 
 impl StoreSlot {
@@ -165,12 +173,15 @@ untracked registry lists, or call through an unpinned server.",
                 db_path: db_path.into(),
             },
             opened: Arc::new(Mutex::new(StoreLru::new())),
+            aliases: Mutex::new(HashMap::new()),
             sweeper: OnceLock::new(),
             damaged: Mutex::new(DamageMemory::default()),
             unusable_mcp_roots: Mutex::new(0),
             roots_list_seq: Mutex::new(0),
             started_as: crate::binary_identity::executable_identity(),
             workspace_tools_on_pin: false,
+            #[cfg(test)]
+            stat_probes: AtomicUsize::new(0),
         }
     }
 
@@ -199,12 +210,15 @@ untracked registry lists, or call through an unpinned server.",
                 roots_error: Mutex::new(None),
             },
             opened: Arc::new(Mutex::new(StoreLru::new())),
+            aliases: Mutex::new(HashMap::new()),
             sweeper: OnceLock::new(),
             damaged: Mutex::new(DamageMemory::default()),
             unusable_mcp_roots: Mutex::new(0),
             roots_list_seq: Mutex::new(0),
             started_as: crate::binary_identity::executable_identity(),
             workspace_tools_on_pin: false,
+            #[cfg(test)]
+            stat_probes: AtomicUsize::new(0),
         }
     }
 
@@ -217,17 +231,22 @@ untracked registry lists, or call through an unpinned server.",
             Arc::clone(&store),
             StoreOrigin::CallerOwned,
         );
+        let mut aliases = HashMap::new();
+        aliases.insert(db_path.clone(), db_path.clone());
         Self {
             mode: SlotMode::Pinned {
                 db_path: db_path.clone(),
             },
             opened: Arc::new(Mutex::new(cache)),
+            aliases: Mutex::new(aliases),
             sweeper: OnceLock::new(),
             damaged: Mutex::new(DamageMemory::default()),
             unusable_mcp_roots: Mutex::new(0),
             roots_list_seq: Mutex::new(0),
             started_as: crate::binary_identity::executable_identity(),
             workspace_tools_on_pin: false,
+            #[cfg(test)]
+            stat_probes: AtomicUsize::new(0),
         }
     }
 
@@ -524,20 +543,110 @@ with an absolute repository path."
         }
     }
 
+    #[cfg(test)]
+    fn stat_probes(&self) -> usize {
+        self.stat_probes.load(Ordering::SeqCst)
+    }
+
+    fn probe_metadata(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
+        #[cfg(test)]
+        self.stat_probes.fetch_add(1, Ordering::SeqCst);
+        std::fs::metadata(path)
+    }
+
+    fn probe_resolve_alias(&self, path: &Path) -> std::io::Result<PathBuf> {
+        #[cfg(test)]
+        self.stat_probes.fetch_add(1, Ordering::SeqCst);
+        devmap_extract::safe_fs::resolve_file_alias(path)
+    }
+
+    fn probe_damage_stamp(&self, key: &Path) -> Option<DamageStamp> {
+        #[cfg(test)]
+        self.stat_probes.fetch_add(1, Ordering::SeqCst);
+        DamageStamp::of(key)
+    }
+
+    fn remember_alias(&self, store_path: &Path, key: &Path) {
+        let mut aliases = crate::lock_recover(&self.aliases);
+        if aliases.len() >= 64 && !aliases.contains_key(store_path) {
+            aliases.clear();
+        }
+        aliases.insert(store_path.to_path_buf(), key.to_path_buf());
+    }
+
+    fn forget_alias(&self, store_path: &Path) {
+        crate::lock_recover(&self.aliases).remove(store_path);
+    }
+
+    /// Evict an opened cached store whose SQLite connection mutex was poisoned,
+    /// returning `None` so the caller reopens a fresh connection. Caller-owned
+    /// entries are never evicted and are returned as `Some`.
+    fn evict_if_poisoned(
+        &self,
+        key: &Path,
+        store_path: &Path,
+        store: Arc<Store>,
+    ) -> Option<Arc<Store>> {
+        if !store.is_poisoned() {
+            return Some(store);
+        }
+        let mut evicted = Vec::new();
+        {
+            let mut cache = crate::lock_recover(&self.opened);
+            evicted.extend(cache.evict_opened(key));
+            if key != store_path {
+                evicted.extend(cache.evict_opened(store_path));
+            }
+        }
+        let dropped = !evicted.is_empty();
+        drop(evicted);
+        if dropped {
+            self.forget_alias(store_path);
+            None
+        } else {
+            Some(store)
+        }
+    }
+
     /// The open store for `store_path`, reusing a cached connection only
     /// while the file at that path is still the one it was opened on.
     ///
-    /// A hit used to be returned before anything looked at the disk, so a
-    /// `--db`-pinned server kept serving a deleted store, and every mode kept
-    /// serving the unlinked file after a delete-and-rebuild. Each hit now
-    /// re-stats the path (one stat, see [`StoreLru::get_verified`]); a
-    /// mismatch evicts and falls through to the same absence check and open a
-    /// first call takes.
+    /// Steady-state hits use the cached alias mapping (`self.aliases`), skip
+    /// `DamageStamp::of` when `self.damaged` is empty, and perform a single
+    /// `metadata` stat inside [`StoreLru::get_verified`]; a mismatch, poisoned
+    /// connection, or miss falls through to alias validation, absence check, and
+    /// open.
     fn cache_open(&self, store_path: &Path) -> Result<Arc<Store>, String> {
-        let key = devmap_extract::safe_fs::resolve_file_alias(store_path)
+        let cached_key = crate::lock_recover(&self.aliases).get(store_path).cloned();
+        if let Some(ref key) = cached_key {
+            if let Some(cause) = self.known_damage(key, DamageKind::File) {
+                return Err(corrupt_store_message(
+                    key,
+                    &cause,
+                    CorruptContext::KnownUnchanged,
+                ));
+            }
+            // Closing a connection and freeing an edge index take time; they
+            // happen here, after the cache lock is released, never under it.
+            let (idle, lookup) = {
+                let mut cache = crate::lock_recover(&self.opened);
+                let idle = cache.evict_idle();
+                let lookup = cache.get_verified(key, |_| self.probe_metadata(store_path));
+                (idle, lookup)
+            };
+            drop(idle);
+            if let CacheLookup::Hit(store) = lookup {
+                if let Some(healthy) = self.evict_if_poisoned(key, store_path, store) {
+                    return Ok(healthy);
+                }
+            } else {
+                self.forget_alias(store_path);
+            }
+        }
+
+        let key = self
+            .probe_resolve_alias(store_path)
             .map_err(|error| format!("unsafe store path: {error}"))?;
-        // Closing a connection and freeing an edge index take time; they happen
-        // here, after the cache lock is released, never under it.
         let idle = crate::lock_recover(&self.opened).evict_idle();
         drop(idle);
         if let Some(cause) = self.known_damage(&key, DamageKind::File) {
@@ -548,12 +657,21 @@ with an absolute repository path."
             ));
         }
         {
-            let mut cache = crate::lock_recover(&self.opened);
-            for candidate in [key.as_path(), store_path] {
-                if let CacheLookup::Hit(store) =
-                    cache.get_verified(candidate, |path| std::fs::metadata(path))
-                {
-                    return Ok(store);
+            let mut candidates = Vec::with_capacity(2);
+            candidates.push(key.as_path());
+            if key.as_path() != store_path {
+                candidates.push(store_path);
+            }
+            for candidate in candidates {
+                let lookup = {
+                    let mut cache = crate::lock_recover(&self.opened);
+                    cache.get_verified(candidate, |path| self.probe_metadata(path))
+                };
+                if let CacheLookup::Hit(store) = lookup {
+                    if let Some(healthy) = self.evict_if_poisoned(candidate, store_path, store) {
+                        self.remember_alias(store_path, candidate);
+                        return Ok(healthy);
+                    }
                 }
             }
         }
@@ -561,11 +679,11 @@ with an absolute repository path."
         // the two leaves a stale identity, which costs one extra reopen on the
         // next call. Taken after, it would vouch for a file the connection
         // never opened.
-        let identity = match std::fs::metadata(store_path) {
+        let identity = match self.probe_metadata(store_path) {
             Ok(metadata) if metadata.is_file() => StoreFileIdentity::of(&metadata, store_path),
             _ => return Err(explain_absence(store_path)),
         };
-        let stamp_before = DamageStamp::of(&key);
+        let stamp_before = self.probe_damage_stamp(&key);
         let store = match open_mcp_store_classified(store_path) {
             Ok(store) => Arc::new(store),
             Err(failure) => {
@@ -578,8 +696,13 @@ with an absolute repository path."
             }
         };
         let mut cache = crate::lock_recover(&self.opened);
-        cache.insert(key, Arc::clone(&store), StoreOrigin::Opened(identity));
+        cache.insert(
+            key.clone(),
+            Arc::clone(&store),
+            StoreOrigin::Opened(identity),
+        );
         drop(cache);
+        self.remember_alias(store_path, &key);
         self.sweeper
             .get_or_init(|| IdleSweeper::start(Arc::downgrade(&self.opened), STORE_IDLE_SWEEP));
         Ok(store)
@@ -623,6 +746,7 @@ with an absolute repository path."
         let dropped = !evicted.is_empty();
         drop(evicted);
         if dropped {
+            self.forget_alias(store_path);
             Eviction::Dropped
         } else if caller_owned {
             Eviction::CallerOwned
@@ -677,9 +801,12 @@ with an absolute repository path."
     /// earlier call, is the same file in the same state, and the verdict is
     /// young enough to stand.
     fn known_damage(&self, key: &Path, kind: DamageKind) -> Option<String> {
+        if crate::lock_recover(&self.damaged).is_empty() {
+            return None;
+        }
         // Stat the file before taking the lock: the lock guards a small table,
         // and two `stat`s must not be held under it on every call.
-        let current = DamageStamp::of(key);
+        let current = self.probe_damage_stamp(key);
         crate::lock_recover(&self.damaged).recall(key, kind, current)
     }
 
@@ -3416,6 +3543,18 @@ async fn call_tool(
             )
             .await
         }
+        Ok(Ok(Err(first))) if is_store_mutex_poisoned(&first) => {
+            recover_from_poison(
+                store,
+                first,
+                &db_path,
+                attr_root,
+                (&name, params.get("arguments")),
+                &cancel,
+                started,
+            )
+            .await
+        }
         other => other,
     };
 
@@ -3452,10 +3591,15 @@ async fn call_tool(
             );
             Ok(tool_error(message))
         }
-        Ok(Err(join)) => Err(RpcError::new(
-            codes::INTERNAL_ERROR,
-            format!("tool task failed: {join}"),
-        )),
+        Ok(Err(join)) => {
+            if join.is_panic() {
+                store.evict_cached(&db_path);
+            }
+            Err(RpcError::new(
+                codes::INTERNAL_ERROR,
+                format!("tool task failed: {join}"),
+            ))
+        }
         Err(_) => {
             cancel.cancel();
             let message = format!(
@@ -3640,6 +3784,55 @@ async fn recover_from_damage(
         }
         other => other,
     }
+}
+
+fn is_store_mutex_poisoned(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.to_string().contains("store mutex poisoned"))
+}
+
+/// A query met a poisoned SQLite connection mutex on a cached store handle.
+///
+/// Unlike on-disk corruption, mutex poison belongs solely to the in-memory
+/// `Store` instance whose thread unwound while holding `conn`. Evict the
+/// poisoned entry (unless caller-owned), reopen a fresh connection, and retry
+/// the query once without recording `DamageMemory` against the file.
+async fn recover_from_poison(
+    slot: &StoreSlot,
+    first: anyhow::Error,
+    db_path: &Path,
+    attr_root: PathBuf,
+    (tool, arguments): (&str, Option<&Value>),
+    cancel: &devmap_query::Cancel,
+    started: Instant,
+) -> DispatchOutcome {
+    if matches!(slot.evict_cached(db_path), Eviction::CallerOwned) {
+        return Ok(Ok(Err(first)));
+    }
+    let engine = match slot.reopen(db_path) {
+        Ok(engine) => engine,
+        Err(reason) => {
+            return Ok(Ok(Err(anyhow::anyhow!(
+                "{reason} (the first failure on this call was: {first:#})"
+            ))));
+        }
+    };
+    let command = match to_ipc_command(tool, arguments) {
+        Ok(command) => command,
+        Err(err) => return Ok(Ok(Err(anyhow::anyhow!(err.message().to_string())))),
+    };
+    run_dispatch(
+        engine,
+        attr_root,
+        IpcRequest {
+            version: PROTOCOL_VERSION,
+            command,
+        },
+        cancel,
+        CALL_TIMEOUT.saturating_sub(started.elapsed()),
+    )
+    .await
 }
 
 /// What a search says when the full-text index is damaged.
@@ -5582,5 +5775,219 @@ mod damage_recovery_tests {
         drop((resolved, named, slot));
         std::fs::remove_dir_all(root_a).unwrap();
         std::fs::remove_dir_all(root_b).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod cache_open_stat_and_poison_tests {
+    use super::{handle_line, StoreSlot};
+    use devmap_store::Store;
+    use serde_json::{json, Value};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    struct ScratchDir(PathBuf);
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            devmap_store::db::set_generation_read_pause(None);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(tag: &str) -> ScratchDir {
+        let root = std::env::temp_dir().join(format!(
+            "devmap-mcp-slot-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        ScratchDir(root)
+    }
+
+    fn build_generations(root: &Path, count: usize) -> PathBuf {
+        let store_path = devmap_extract::paths::store_path(root);
+        std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+        let extraction = devmap_extract::extract_file("core.py", "def helper():\n    return 1\n");
+        let extractions = vec![extraction];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+        let store = Store::open(&store_path).expect("create store");
+        for _ in 0..count {
+            store
+                .save_generation(&extractions, &resolution, &analysis)
+                .expect("generation");
+        }
+        store_path
+    }
+
+    #[test]
+    fn steady_state_cache_open_costs_one_stat_and_unlink_rebuild_reopens() {
+        let scratch_dir = scratch("stat-count");
+        // Intentionally use the non-canonical `scratch_dir.0` (e.g. `/var/...`
+        // symlink on macOS) as well as canonical paths so alias caching is
+        // exercised on both.
+        let root = scratch_dir.0.clone();
+        let store_path = build_generations(&root, 2);
+
+        let modes: Vec<(&str, StoreSlot, Option<String>)> = vec![
+            ("pinned", StoreSlot::new(store_path.clone()), None),
+            ("cwd", StoreSlot::resolving(None, root.clone(), None), None),
+            (
+                "root_pin",
+                StoreSlot::resolving(
+                    None,
+                    scratch("stat-elsewhere").0.clone(),
+                    Some(root.clone()),
+                ),
+                None,
+            ),
+            (
+                "repo_path",
+                StoreSlot::resolving(None, scratch("stat-repo-cwd").0.clone(), None),
+                Some(root.display().to_string()),
+            ),
+        ];
+
+        for (label, slot, repo_path) in &modes {
+            let (first, _) = slot.open_for_call(repo_path.as_deref()).expect("cold open");
+            assert_eq!(first.latest_generation_id().unwrap(), Some(2));
+
+            let before = slot.stat_probes();
+            for _ in 0..10 {
+                let (hit, _) = slot
+                    .open_for_call(repo_path.as_deref())
+                    .expect("steady-state hit");
+                assert!(Arc::ptr_eq(&first, &hit), "{label}: must reuse handle");
+            }
+            let after = slot.stat_probes();
+            assert_eq!(
+                after - before,
+                10,
+                "{label}: expected 1 stat probe per steady-state hit, got {} for 10 hits",
+                after - before
+            );
+        }
+
+        // Unlink + rebuild at the same path must evict and reopen on every mode.
+        #[cfg(unix)]
+        {
+            let state_dir = store_path.parent().unwrap().parent().unwrap();
+            std::fs::remove_dir_all(state_dir).unwrap();
+            build_generations(&root, 1);
+
+            for (label, slot, repo_path) in &modes {
+                let (reopened, _) = slot
+                    .open_for_call(repo_path.as_deref())
+                    .expect("reopen after unlink+rebuild");
+                assert_eq!(
+                    reopened.latest_generation_id().unwrap(),
+                    Some(1),
+                    "{label}: must see rebuilt generation"
+                );
+                let before = slot.stat_probes();
+                for _ in 0..5 {
+                    let (hit, _) = slot
+                        .open_for_call(repo_path.as_deref())
+                        .expect("steady hit after reopen");
+                    assert!(Arc::ptr_eq(&reopened, &hit));
+                }
+                assert_eq!(
+                    slot.stat_probes() - before,
+                    5,
+                    "{label}: steady-state hits after reopen must cost 1 stat each"
+                );
+            }
+        }
+
+        // Pinned mode unlinked without replacement preserves explain_absence.
+        let pinned = StoreSlot::new(&store_path);
+        pinned.open_for_call(None).expect("pinned cold open");
+        std::fs::remove_file(&store_path).unwrap();
+        let missing_err = pinned
+            .open_for_call(None)
+            .err()
+            .expect("unlinked pinned store must report absence");
+        assert!(missing_err.contains("no devmap index"), "{missing_err}");
+    }
+
+    async fn call_status(slot: &Arc<StoreSlot>) -> Option<Value> {
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "devmap_status", "arguments": {}}
+        })
+        .to_string();
+        handle_line(slot, &frame).await
+    }
+
+    #[tokio::test]
+    async fn poisoned_cached_store_is_evicted_and_next_query_recovers() {
+        let scratch_dir = scratch("poison-evict");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = build_generations(&root, 1);
+        let slot = Arc::new(StoreSlot::new(&db));
+
+        // 1. Warm the cache and verify normal status succeeds.
+        let before = slot.get().expect("warm cache");
+        let ok_reply = call_status(&slot).await.expect("status reply");
+        assert_eq!(ok_reply["result"]["isError"], json!(false), "{ok_reply}");
+
+        // 2. Poison the cached Store's connection mutex directly (simulating a
+        //    panic inside a lock_conn reader).
+        static ARMED: AtomicBool = AtomicBool::new(false);
+        fn panic_when_armed() {
+            if ARMED.swap(false, Ordering::SeqCst) {
+                panic!("deliberate poison while holding store conn");
+            }
+        }
+        devmap_store::db::set_generation_read_pause(Some(panic_when_armed));
+        ARMED.store(true, Ordering::SeqCst);
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = before.status("poison-test");
+        }));
+        devmap_store::db::set_generation_read_pause(None);
+        assert!(poisoned.is_err(), "hook must have panicked");
+        assert!(before.is_poisoned(), "cached store mutex must be poisoned");
+
+        // 3. The next MCP query must detect & evict the poisoned store, reopen
+        //    a fresh connection, and succeed.
+        let recovered_reply = call_status(&slot).await.expect("recovered status reply");
+        assert_eq!(
+            recovered_reply["result"]["isError"],
+            json!(false),
+            "next query after poison must succeed: {recovered_reply}"
+        );
+        let after = slot.get().expect("fresh store cached");
+        assert!(
+            !Arc::ptr_eq(&before, &after),
+            "poisoned store handle must have been evicted"
+        );
+        assert!(!after.is_poisoned(), "reopened store must be healthy");
+
+        // 4. Also verify `recover_from_poison` (the mid-call seam when poison
+        //    occurs after `cache_open`) evicts, reopens, and succeeds.
+        let before_mid = slot.get().expect("cached store");
+        let outcome = super::recover_from_poison(
+            &slot,
+            anyhow::anyhow!("store mutex poisoned — refusing to continue (fail-closed)"),
+            &db,
+            root.clone(),
+            ("devmap_status", Some(&json!({}))),
+            &devmap_query::Cancel::new(),
+            std::time::Instant::now(),
+        )
+        .await;
+        assert!(matches!(outcome, Ok(Ok(Ok(_)))), "{outcome:?}");
+        let after_mid = slot.get().expect("fresh store after recover_from_poison");
+        assert!(!Arc::ptr_eq(&before_mid, &after_mid));
+        assert!(!after_mid.is_poisoned());
     }
 }

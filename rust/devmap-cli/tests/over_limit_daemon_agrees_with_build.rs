@@ -199,10 +199,12 @@ async fn a_watched_file_growing_past_the_limit_settles_without_retries() {
     .await
     .expect("run_loop neither served nor returned within 60 s");
 
+    devmap_serve::diag::event("serving", "");
     let reader = Store::open(&store_path).unwrap();
     // Allow the watcher to attach and the startup sweep to settle.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let generation_before = reader.latest_generation_id().unwrap();
+    devmap_serve::diag::event("t0_write_a_py", "");
     std::fs::write(root.join("a.py"), caller_of_at_least(LIMIT + 700_000)).unwrap();
 
     // Settled means: a new generation lists the file as over the limit and the
@@ -221,9 +223,11 @@ async fn a_watched_file_growing_past_the_limit_settles_without_retries() {
             && inventory.over_limit.iter().any(|row| row.path == "a.py")
             && status.pending_count == 0
         {
+            devmap_serve::diag::event("t5_observed", "settled");
             break true;
         }
         if started.elapsed() > bound {
+            devmap_serve::diag::event("t5_timeout", &format!("pending={}", status.pending_count));
             eprintln!(
                 "TIMEOUT DEBUG: gen_before={:?}, gen_now={:?}, over_limit={:?}, pending={}, status={:?}",
                 generation_before,

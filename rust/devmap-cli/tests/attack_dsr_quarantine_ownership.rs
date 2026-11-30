@@ -154,15 +154,28 @@ fn a_worktrees_schema_27_store(label: &str) -> Schema27Store {
     let owner = fixture(label);
     let db = owner.join("devmap.sqlite");
     assert!(devmap_at(&owner, &db, &["build", "."]).ok);
+    let extractions = devmap_store::Store::open_read_only(&db)
+        .unwrap()
+        .latest_extractions()
+        .unwrap();
     {
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
             .unwrap();
+        conn.execute_batch(v27_shape::REDUCE_V30_TO_V29).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V29_TO_V28).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V28_TO_V27).unwrap();
+        for ext in &extractions {
+            let json = serde_json::to_string(ext).unwrap();
+            conn.execute(
+                "UPDATE file_payloads SET extraction_json = ?1
+                  WHERE file_id = (SELECT id FROM paths WHERE path = ?2)",
+                rusqlite::params![json, ext.file_path],
+            )
+            .unwrap();
+        }
         conn.execute_batch(
-            "UPDATE file_payloads SET extraction_json = '{\"wiring\":[]}';
-             UPDATE reader_compat SET min_reader_schema = 25;
+            "UPDATE reader_compat SET min_reader_schema = 25;
              PRAGMA user_version = 27;",
         )
         .unwrap();

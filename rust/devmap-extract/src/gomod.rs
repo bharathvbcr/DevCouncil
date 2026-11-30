@@ -921,42 +921,41 @@ fn collect_project_manifests_with(
     // The same rule sources as discovery, from the same owner: a manifest the
     // cold walk skips must not be read by this one, or a `.ignore`d `go.mod`
     // would map modules for sources the graph never holds.
-    let walker = crate::walk_builder(root)
-        .filter_entry(move |entry| {
-            if entry.path() == walk_root || !entry.file_type().is_some_and(|kind| kind.is_dir()) {
-                return true;
-            }
-            match crate::is_cache_directory(entry.path()) {
-                Ok(tagged) => !tagged,
-                Err(error) => {
-                    // Let the walk report a directory it cannot open through
-                    // the below-root refusal path below. Discovery already
-                    // accounts for that hole.
-                    if fs::read_dir(entry.path()).is_err() {
-                        return true;
-                    }
-                    // An unreadable marker inside a readable directory is the
-                    // directory refused, as discovery refuses it — not the
-                    // whole pass failed. Failing it here failed every daemon
-                    // drain of the tree, while `devmap build`'s discovery had
-                    // already recorded the same directory and carried on.
-                    // Worded as discovery words it, so the two passes' rows
-                    // for one directory are one row.
-                    if let Ok(relative) = entry.path().strip_prefix(&walk_root) {
-                        crate::recover_lock(&marker_error_writer).insert(
-                            relative.to_string_lossy().replace('\\', "/"),
-                            format!("CACHEDIR.TAG could not be examined: {error}"),
-                        );
-                    }
-                    false
+    let walker = crate::walk_builder_with_filter(root, None, move |entry| {
+        if entry.path() == walk_root || !entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            return true;
+        }
+        match crate::is_cache_directory(entry.path()) {
+            Ok(tagged) => !tagged,
+            Err(error) => {
+                // Let the walk report a directory it cannot open through
+                // the below-root refusal path below. Discovery already
+                // accounts for that hole.
+                if fs::read_dir(entry.path()).is_err() {
+                    return true;
                 }
+                // An unreadable marker inside a readable directory is the
+                // directory refused, as discovery refuses it — not the
+                // whole pass failed. Failing it here failed every daemon
+                // drain of the tree, while `devmap build`'s discovery had
+                // already recorded the same directory and carried on.
+                // Worded as discovery words it, so the two passes' rows
+                // for one directory are one row.
+                if let Ok(relative) = entry.path().strip_prefix(&walk_root) {
+                    crate::recover_lock(&marker_error_writer).insert(
+                        relative.to_string_lossy().replace('\\', "/"),
+                        format!("CACHEDIR.TAG could not be examined: {error}"),
+                    );
+                }
+                false
             }
-        })
-        // In parallel: this walk is on the warm build path now, where it was
-        // a third of a no-change build single-threaded. Nothing below depends
-        // on visit order — every collection is sorted, or is a set, before it
-        // leaves this function.
-        .build_parallel();
+        }
+    })
+    // In parallel: this walk is on the warm build path now, where it was
+    // a third of a no-change build single-threaded. Nothing below depends
+    // on visit order — every collection is sorted, or is a set, before it
+    // leaves this function.
+    .build_parallel();
     let found = std::sync::Mutex::new(Found::default());
     walker.run(|| {
         Box::new(|result| {

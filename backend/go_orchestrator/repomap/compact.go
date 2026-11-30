@@ -142,7 +142,8 @@ func decodeGraph(raw []byte) (graph, error) {
 			return graph{}, fmt.Errorf("a code graph's keys are strings and this document has %v", token)
 		}
 		switch key {
-		case "encoding", "strings", "interned_tables", "schema_version", "meta", "nodes", "edges":
+		case "encoding", "strings", "interned_tables", "schema_version", "meta", "nodes", "edges",
+			"generated_head", "indexed_hash", "content_fingerprint":
 			if seenKeys[key] {
 				return graph{}, fmt.Errorf("the code graph has a repeated %s key", key)
 			}
@@ -173,6 +174,18 @@ func decodeGraph(raw []byte) (graph, error) {
 		case "schema_version":
 			if err := decoder.Decode(&g.SchemaVersion); err != nil {
 				return graph{}, fmt.Errorf("`schema_version` is not a number: %w", err)
+			}
+		case "generated_head":
+			if err := decoder.Decode(&g.GeneratedHead); err != nil {
+				return graph{}, fmt.Errorf("`generated_head` is not a string: %w", err)
+			}
+		case "indexed_hash":
+			if err := decoder.Decode(&g.IndexedHash); err != nil {
+				return graph{}, fmt.Errorf("`indexed_hash` is not a string: %w", err)
+			}
+		case "content_fingerprint":
+			if err := decoder.Decode(&g.ContentFingerprint); err != nil {
+				return graph{}, fmt.Errorf("`content_fingerprint` is not a string: %w", err)
 			}
 		case "meta":
 			if err := decoder.Decode(&g.Meta); err != nil {

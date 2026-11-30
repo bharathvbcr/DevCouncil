@@ -476,6 +476,8 @@ pub(crate) fn store_status_fields(
         // opening the database. Rendered by `devmap_serve::coverage_gaps_json`,
         // shared with the daemon's own `status`.
         "coverage_gaps": devmap_serve::coverage_gaps_json(&status),
+        "policy_rule_set": status.policy_rule_set,
+        "policy_stamp_current": status.policy_stamp_current,
         // The budget-refused subset of `coverage_gaps.parse_failed`, capped
         // with its total. `null` when no generation was measured; `total: 0`
         // is a measurement.

@@ -1304,6 +1304,9 @@ pub fn coverage_gaps_json(status: &StoreStatus) -> serde_json::Value {
         // the two numbers that explain it. A row whose stored wording does
         // not parse carries `null` for both rather than an invented zero.
         "over_limit": over_limit,
+        // Excluded by `PathPolicy` (built-in untracked directory exclusions or
+        // `DEVMAP_INDEX_EXCLUDES`): visible in status rather than silently skipped.
+        "excluded_by_policy": sample(&status.coverage_gaps.excluded_by_policy),
     })
 }
 

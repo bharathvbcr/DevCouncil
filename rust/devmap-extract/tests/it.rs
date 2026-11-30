@@ -143,6 +143,7 @@ mod notebook_completeness;
 mod one_ignore_owner;
 #[cfg(feature = "parse")]
 mod parse_repair_regressions;
+mod path_policy_and_excludes;
 #[cfg(feature = "parse")]
 mod powershell_stays_pattern_recovered;
 #[cfg(feature = "parse")]

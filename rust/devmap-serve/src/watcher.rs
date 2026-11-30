@@ -1,16 +1,17 @@
-use notify::event::ModifyKind;
+use notify::event::{CreateKind, ModifyKind, RemoveKind};
 use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Sender};
-use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
-use tracing::warn;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tracing::{info, warn};
 
 use devmap_extract::{
-    git_metadata, ignore_rule_files, is_gitignored_reporting, is_ignore_rule_file, is_ignored_path,
-    is_indexable_source, repo_relative_key,
+    git_metadata, global_excludes_path, ignore_rule_files, is_cache_directory,
+    is_gitignored_reporting, is_ignore_rule_file, paths::STATE_DIR_NAMES, repo_relative_key,
+    walk_builder_with_entry_filter, PathPolicy,
 };
 
 const MAX_IGNORE_CACHE_ENTRIES: usize = 8_192;
@@ -28,6 +29,15 @@ struct CachedIgnoreVerdict {
     ignored: bool,
 }
 
+#[derive(Debug)]
+struct CachedPathPolicy {
+    root: PathBuf,
+    git_entry_stamp: IgnoreRuleStamp,
+    git_index_stamp: Option<IgnoreRuleStamp>,
+    env_stamp: String,
+    policy: PathPolicy,
+}
+
 #[derive(Debug, Default)]
 struct IgnoreVerdictCache {
     entries: BTreeMap<(PathBuf, bool), CachedIgnoreVerdict>,
@@ -38,6 +48,12 @@ struct IgnoreVerdictCache {
     /// with the verdicts whenever a rule file changes — so an edit that fixes
     /// the line stops the message, and one that breaks a new line prints it.
     reported_rule_problems: BTreeSet<String>,
+    /// Whether an unreadable/broken root `.git` metadata pointer has already
+    /// been warned about on this watcher loop.
+    warned_broken_git_metadata: bool,
+    /// Cached `PathPolicy::for_root(root)` invalidated when `.git/index` or
+    /// `DEVMAP_INDEX_EXCLUDES` changes.
+    policy_cache: Option<CachedPathPolicy>,
 }
 
 impl IgnoreVerdictCache {
@@ -115,6 +131,41 @@ impl IgnoreVerdictCache {
             self.reported_rule_problems.clear();
         }
         is_rule
+    }
+
+    fn path_policy(&mut self, root: &Path) -> &PathPolicy {
+        let git_entry_stamp = Self::stamp_rule(root.join(".git")).unwrap_or(IgnoreRuleStamp {
+            path: root.join(".git"),
+            len: None,
+            modified: None,
+        });
+        let git_index_stamp = git_metadata(root)
+            .ok()
+            .flatten()
+            .and_then(|meta| Self::stamp_rule(meta.git_dir.join("index")).ok());
+        let env_stamp = PathPolicy::from_env().rule_set_stamp();
+        let needs_rebuild = !matches!(
+            &self.policy_cache,
+            Some(cached)
+                if cached.root == root
+                    && cached.git_entry_stamp == git_entry_stamp
+                    && cached.git_index_stamp == git_index_stamp
+                    && cached.env_stamp == env_stamp
+        );
+        if needs_rebuild {
+            self.policy_cache = Some(CachedPathPolicy {
+                root: root.to_path_buf(),
+                git_entry_stamp,
+                git_index_stamp,
+                env_stamp,
+                policy: PathPolicy::for_root(root),
+            });
+        }
+        &self
+            .policy_cache
+            .as_ref()
+            .expect("policy_cache populated above")
+            .policy
     }
 
     #[cfg(test)]
@@ -375,10 +426,35 @@ pub const GIT_HEAD_SENTINEL: &str = "\u{0}devmap:git-head-changed";
 ///
 /// `.git/index` is excluded on purpose: it changes on `git add` with no change
 /// to the working tree, and the working tree is what the graph describes.
+#[cfg(test)]
 fn is_git_ref_event(root: &Path, path: &Path) -> anyhow::Result<bool> {
-    let dirs = match git_metadata(root)? {
-        Some(metadata) => vec![metadata.git_dir, metadata.common_dir],
-        None => vec![root.join(".git")],
+    let mut warned = false;
+    is_git_ref_event_with(root, path, &mut warned)
+}
+
+fn is_git_ref_event_with(
+    root: &Path,
+    path: &Path,
+    warned_broken_git: &mut bool,
+) -> anyhow::Result<bool> {
+    let dirs = match git_metadata(root) {
+        Ok(Some(metadata)) => {
+            *warned_broken_git = false;
+            vec![metadata.git_dir, metadata.common_dir]
+        }
+        Ok(None) => {
+            *warned_broken_git = false;
+            vec![root.join(".git")]
+        }
+        Err(error) => {
+            if !*warned_broken_git {
+                *warned_broken_git = true;
+                warn!(
+                    "cannot resolve Git metadata for {root:?}: {error}; falling back to local .git ref matching"
+                );
+            }
+            vec![root.join(".git")]
+        }
     };
     Ok(dirs.iter().any(|dir| {
         let Ok(relative) = path.strip_prefix(dir) else {
@@ -447,11 +523,19 @@ fn admitted_watch_path(
             return None;
         }
     };
-    if is_ignored_path(&relative) {
-        return None;
-    }
     let metadata = std::fs::metadata(path);
     let is_dir = metadata.as_ref().is_ok_and(|metadata| metadata.is_dir());
+    let policy_excluded = {
+        let policy = ignore_cache.path_policy(root);
+        if is_dir {
+            policy.evaluate_dir(&relative).is_some()
+        } else {
+            policy.is_excluded(&relative)
+        }
+    };
+    if policy_excluded {
+        return None;
+    }
     // Fail *open*, for the reason `head_differs_from_last_generation` already
     // states: a redundant re-extract costs time, a dropped one costs
     // correctness. The undecidable cases are real — a symlink loop, a parent
@@ -472,7 +556,13 @@ fn admitted_watch_path(
         return None;
     }
     match metadata {
-        Ok(metadata) if metadata.is_dir() || is_indexable_source(&relative) => {
+        Ok(metadata)
+            if metadata.is_dir()
+                || ignore_cache
+                    .path_policy(root)
+                    .evaluate(&relative)
+                    .is_indexable() =>
+        {
             Some(absolute.to_string())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -570,7 +660,11 @@ fn watch_event_paths(
                 // Checked before the ignore rules, because `.git/` is pruned by
                 // them and this is the one thing inside it the daemon has to
                 // see.
-                match is_git_ref_event(root, &path) {
+                match is_git_ref_event_with(
+                    root,
+                    &path,
+                    &mut ignore_cache.warned_broken_git_metadata,
+                ) {
                     Ok(true) => return Some(GIT_HEAD_SENTINEL.to_string()),
                     Ok(false) => {}
                     Err(error) => {
@@ -624,10 +718,16 @@ fn offer_watch_event(
     backlog: &WatchBacklog,
     event: notify::Result<notify::Event>,
 ) {
+    if crate::diag::enabled() {
+        crate::diag::event("t1_raw", &format!("{event:?}"));
+    }
     // Counted before the send so the consumer's decrement can never run first.
     backlog.0.queued.fetch_add(1, Ordering::SeqCst);
     if tx.try_send(event).is_err() {
         backlog.0.queued.fetch_sub(1, Ordering::SeqCst);
+        if crate::diag::enabled() {
+            crate::diag::event("overflow_refused", "");
+        }
         overflowed.store(true, Ordering::SeqCst);
     }
 }
@@ -636,6 +736,461 @@ fn offer_watch_event(
 ///
 /// `debounce` is a parameter rather than the constant so a test can drive the
 /// loop on events alone instead of on elapsed time.
+#[cfg(target_os = "macos")]
+const FSEVENTS_CANARY_TTL: Duration = Duration::from_secs(15);
+#[cfg(target_os = "macos")]
+const FSEVENTS_CANARY_WAIT: Duration = Duration::from_millis(400);
+const FALLBACK_MIN_INTERVAL: Duration = Duration::from_millis(250);
+const FALLBACK_MAX_INTERVAL: Duration = Duration::from_secs(30);
+const FALLBACK_DEDUP_TTL: Duration = Duration::from_secs(15);
+const WATCH_LOOP_POLL_SLICE: Duration = Duration::from_millis(250);
+
+struct FallbackState {
+    enabled: bool,
+    force: bool,
+    snapshot: Option<MetadataSnapshot>,
+    next_scan_at: Instant,
+    delivered_stamps: HashMap<PathBuf, (Option<FileMetaStamp>, Instant)>,
+    warned_broken_git: bool,
+    #[cfg(target_os = "macos")]
+    last_canary_check: Instant,
+}
+
+impl FallbackState {
+    #[cfg(test)]
+    fn disabled() -> Self {
+        Self {
+            enabled: false,
+            force: false,
+            snapshot: None,
+            next_scan_at: Instant::now(),
+            delivered_stamps: HashMap::new(),
+            warned_broken_git: false,
+            #[cfg(target_os = "macos")]
+            last_canary_check: Instant::now(),
+        }
+    }
+
+    fn initial(root: &Path, force: bool, initial_snapshot: Option<MetadataSnapshot>) -> Self {
+        let enabled = force || fseventsd_is_degraded();
+        let snapshot = if enabled {
+            initial_snapshot.or_else(|| {
+                let policy = PathPolicy::for_root(root);
+                let (_never_tx, never_rx) = channel();
+                let mut stop = false;
+                MetadataSnapshot::capture(root, &policy, &never_rx, &mut stop)
+            })
+        } else {
+            None
+        };
+        if enabled {
+            info!("engaging read-only metadata fallback watcher for {root:?} (force={force})");
+            if crate::diag::enabled() {
+                crate::diag::event("fallback_state", &format!("engaged=true force={force}"));
+            }
+        }
+        Self {
+            enabled,
+            force,
+            snapshot,
+            next_scan_at: Instant::now() + FALLBACK_MIN_INTERVAL,
+            delivered_stamps: HashMap::new(),
+            warned_broken_git: false,
+            #[cfg(target_os = "macos")]
+            last_canary_check: Instant::now(),
+        }
+    }
+
+    fn filter_admitted(&mut self, root: &Path, admitted: Vec<String>) -> Vec<String> {
+        if !self.enabled || admitted.is_empty() {
+            return admitted;
+        }
+        let now = Instant::now();
+        if self.delivered_stamps.len() > 1024 {
+            self.delivered_stamps
+                .retain(|_, (_, at)| now.saturating_duration_since(*at) < FALLBACK_DEDUP_TTL);
+        }
+        let mut kept = Vec::with_capacity(admitted.len());
+        for path_str in admitted {
+            if path_str == GIT_HEAD_SENTINEL {
+                kept.push(path_str);
+                continue;
+            }
+            let p = Path::new(&path_str);
+            if p == root
+                || is_ignore_rule_file(p)
+                || is_git_ref_event_with(root, p, &mut self.warned_broken_git).unwrap_or(false)
+            {
+                kept.push(path_str);
+                continue;
+            }
+            let stamp = stat_stamp(p);
+            if let Some((prev_stamp, recorded_at)) = self.delivered_stamps.get(p) {
+                if now.saturating_duration_since(*recorded_at) < FALLBACK_DEDUP_TTL
+                    && *prev_stamp == stamp
+                {
+                    continue;
+                }
+            }
+            self.delivered_stamps.insert(p.to_path_buf(), (stamp, now));
+            kept.push(path_str);
+        }
+        kept
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileMetaStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+fn stat_stamp(path: &Path) -> Option<FileMetaStamp> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileMetaStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            ino: meta.ino(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(FileMetaStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
+fn poll_stop(stop_rx: &std::sync::mpsc::Receiver<()>, stop_requested: &mut bool) -> bool {
+    if !*stop_requested && stop_rx.try_recv().is_ok() {
+        *stop_requested = true;
+    }
+    *stop_requested
+}
+
+#[derive(Debug, Default)]
+struct MetadataSnapshot {
+    source_files: HashMap<PathBuf, FileMetaStamp>,
+    rule_files: HashMap<PathBuf, FileMetaStamp>,
+    git_ref_files: HashMap<PathBuf, FileMetaStamp>,
+}
+
+impl MetadataSnapshot {
+    fn capture(
+        root: &Path,
+        policy: &PathPolicy,
+        stop_rx: &std::sync::mpsc::Receiver<()>,
+        stop_requested: &mut bool,
+    ) -> Option<Self> {
+        let mut snap = Self::default();
+        let walk_root = root.to_path_buf();
+        let dir_policy = policy.clone();
+        let walker = walk_builder_with_entry_filter(root, move |entry| {
+            let path = entry.path();
+            if path == walk_root {
+                return true;
+            }
+            if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| STATE_DIR_NAMES.contains(&name))
+                {
+                    return false;
+                }
+                if let Ok(rel) = path.strip_prefix(&walk_root) {
+                    if let Ok(key) = repo_relative_key(&rel.to_string_lossy()) {
+                        if dir_policy.evaluate_dir(&key).is_some() {
+                            return false;
+                        }
+                    }
+                }
+                if is_cache_directory(path).unwrap_or(false) {
+                    return false;
+                }
+            }
+            true
+        })
+        .build();
+
+        let mut inspected = 0usize;
+        for result in walker {
+            inspected += 1;
+            if inspected.is_multiple_of(256) && poll_stop(stop_rx, stop_requested) {
+                return None;
+            }
+            let Ok(entry) = result else {
+                continue;
+            };
+            let path = entry.path();
+            if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                for rule_name in [".gitignore", ".ignore", ".git", ".jj"] {
+                    let candidate = path.join(rule_name);
+                    if let Some(stamp) = stat_stamp(&candidate) {
+                        snap.rule_files.insert(candidate, stamp);
+                    }
+                }
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            let Some(rel_str) = rel.to_str() else {
+                continue;
+            };
+            let Ok(key) = repo_relative_key(rel_str) else {
+                continue;
+            };
+            if !policy.evaluate(&key).is_indexable() {
+                continue;
+            }
+            if let Some(stamp) = stat_stamp(path) {
+                snap.source_files.insert(path.to_path_buf(), stamp);
+            }
+        }
+
+        if poll_stop(stop_rx, stop_requested) {
+            return None;
+        }
+
+        if let Some(global_excludes) = global_excludes_path() {
+            if let Some(stamp) = stat_stamp(&global_excludes) {
+                snap.rule_files.insert(global_excludes, stamp);
+            }
+        }
+
+        let mut git_dirs = BTreeSet::new();
+        match git_metadata(root) {
+            Ok(Some(meta)) => {
+                git_dirs.insert(meta.git_dir);
+                git_dirs.insert(meta.common_dir);
+            }
+            Ok(None) | Err(_) => {
+                git_dirs.insert(root.join(".git"));
+            }
+        }
+
+        for gdir in git_dirs {
+            let exclude = gdir.join("info").join("exclude");
+            if let Some(stamp) = stat_stamp(&exclude) {
+                snap.rule_files.insert(exclude, stamp);
+            }
+            for surface in ["HEAD", "packed-refs"] {
+                let candidate = gdir.join(surface);
+                if let Some(stamp) = stat_stamp(&candidate) {
+                    snap.git_ref_files.insert(candidate, stamp);
+                }
+            }
+            let refs_dir = gdir.join("refs");
+            if refs_dir.is_dir() {
+                let mut stack = vec![refs_dir];
+                while let Some(dir) = stack.pop() {
+                    if poll_stop(stop_rx, stop_requested) {
+                        return None;
+                    }
+                    let Ok(entries) = std::fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    for dir_entry in entries.flatten() {
+                        inspected += 1;
+                        if inspected.is_multiple_of(256) && poll_stop(stop_rx, stop_requested) {
+                            return None;
+                        }
+                        let entry_path = dir_entry.path();
+                        let Ok(ft) = dir_entry.file_type() else {
+                            continue;
+                        };
+                        if ft.is_dir() {
+                            stack.push(entry_path);
+                        } else if !entry_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.ends_with(".lock"))
+                        {
+                            if let Some(stamp) = stat_stamp(&entry_path) {
+                                snap.git_ref_files.insert(entry_path, stamp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Some(snap)
+    }
+}
+
+fn diff_stamp_maps(
+    old: &HashMap<PathBuf, FileMetaStamp>,
+    new: &HashMap<PathBuf, FileMetaStamp>,
+    events: &mut Vec<notify::Event>,
+) {
+    for (path, new_stamp) in new {
+        match old.get(path) {
+            None => events.push(
+                notify::Event::new(EventKind::Create(CreateKind::File)).add_path(path.clone()),
+            ),
+            Some(old_stamp) if old_stamp != new_stamp => events.push(
+                notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path.clone()),
+            ),
+            Some(_) => {}
+        }
+    }
+    for path in old.keys() {
+        if !new.contains_key(path) {
+            events.push(
+                notify::Event::new(EventKind::Remove(RemoveKind::File)).add_path(path.clone()),
+            );
+        }
+    }
+}
+
+fn diff_snapshot_events(old: &MetadataSnapshot, new: &MetadataSnapshot) -> Vec<notify::Event> {
+    let mut events = Vec::new();
+    diff_stamp_maps(&old.source_files, &new.source_files, &mut events);
+    diff_stamp_maps(&old.rule_files, &new.rule_files, &mut events);
+    diff_stamp_maps(&old.git_ref_files, &new.git_ref_files, &mut events);
+    events
+}
+
+fn adaptive_fallback_interval(scan_duration: Duration) -> Duration {
+    scan_duration
+        .saturating_mul(10)
+        .clamp(FALLBACK_MIN_INTERVAL, FALLBACK_MAX_INTERVAL)
+}
+
+#[cfg(target_os = "macos")]
+struct CanaryDirGuard(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Drop for CanaryDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_fseventsd_canary() -> bool {
+    let start = Instant::now();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let raw_dir = std::env::temp_dir().join(format!(
+        "devmap-fsevents-canary-{}-{nanos}",
+        std::process::id()
+    ));
+    if std::fs::create_dir_all(&raw_dir).is_err() {
+        return false;
+    }
+    let guard = CanaryDirGuard(raw_dir.clone());
+    let canary_dir = raw_dir.canonicalize().unwrap_or(raw_dir);
+    let (tx, rx) = channel::<notify::Result<notify::Event>>();
+    let Ok(mut canary_watcher) = RecommendedWatcher::new(
+        move |res| {
+            let _ = tx.send(res);
+        },
+        Config::default(),
+    ) else {
+        return true;
+    };
+    if canary_watcher
+        .watch(&canary_dir, RecursiveMode::NonRecursive)
+        .is_err()
+    {
+        return true;
+    }
+    let probe_path = canary_dir.join("probe");
+    let _ = std::fs::write(&probe_path, b"1");
+    let half = FSEVENTS_CANARY_WAIT / 2;
+    let deadline_first = Instant::now() + half;
+    let deadline_final = Instant::now() + FSEVENTS_CANARY_WAIT;
+    let mut nudged_second = false;
+    let mut seen = false;
+    loop {
+        let now = Instant::now();
+        if now >= deadline_final {
+            break;
+        }
+        if !nudged_second && now >= deadline_first {
+            nudged_second = true;
+            let _ = std::fs::write(&probe_path, b"2");
+        }
+        let target = if nudged_second {
+            deadline_final
+        } else {
+            deadline_first
+        };
+        let wait = target.saturating_duration_since(now);
+        match rx.recv_timeout(wait) {
+            Ok(Ok(event)) => {
+                if event
+                    .paths
+                    .iter()
+                    .any(|p| p.file_name().is_some_and(|n| n == "probe"))
+                {
+                    seen = true;
+                    break;
+                }
+            }
+            Ok(Err(_)) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    drop(canary_watcher);
+    drop(guard);
+    let degraded = !seen;
+    if crate::diag::enabled() {
+        crate::diag::event(
+            "fsevents_canary",
+            &format!(
+                "degraded={degraded} elapsed_ms={}",
+                start.elapsed().as_millis()
+            ),
+        );
+    }
+    degraded
+}
+
+#[cfg(target_os = "macos")]
+fn fseventsd_is_degraded() -> bool {
+    static CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = match lock.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some((checked_at, degraded)) = *guard {
+        if checked_at.elapsed() < FSEVENTS_CANARY_TTL {
+            return degraded;
+        }
+    }
+    let degraded = run_fseventsd_canary();
+    *guard = Some((Instant::now(), degraded));
+    degraded
+}
+
+#[cfg(not(target_os = "macos"))]
+fn fseventsd_is_degraded() -> bool {
+    false
+}
+
+#[cfg(test)]
 fn run_watch_loop<F: Fn(Vec<String>)>(
     root: &Path,
     rx: std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
@@ -645,18 +1200,43 @@ fn run_watch_loop<F: Fn(Vec<String>)>(
     debounce: Duration,
     callback: F,
 ) {
+    run_watch_loop_with_fallback(
+        root,
+        rx,
+        stop_rx,
+        overflowed,
+        backlog,
+        debounce,
+        FallbackState::disabled(),
+        callback,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_watch_loop_with_fallback<F: Fn(Vec<String>)>(
+    root: &Path,
+    rx: std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
+    stop_rx: std::sync::mpsc::Receiver<()>,
+    overflowed: &AtomicBool,
+    backlog: &WatchBacklog,
+    debounce: Duration,
+    mut fallback: FallbackState,
+    callback: F,
+) {
     let mut buffer = DebounceBuffer::new(debounce, whole_tree_rescan(root));
     let mut ignore_cache = IgnoreVerdictCache::default();
+    let mut stop_requested = false;
 
     loop {
-        if stop_rx.try_recv().is_ok() {
+        if poll_stop(&stop_rx, &mut stop_requested) {
             // Provider shutdown was requested before this signal was sent. Its
             // bounded raw queue can still contain events the debounce has not
             // seen, including a coverage-loss notice. Drain that queue before
             // flushing; a stop signal must not jump ahead of accepted edits.
             for event in rx.try_iter().take(WATCH_QUEUE_CAPACITY) {
                 let admitted = match event {
-                    Ok(event) => watch_event_paths(root, event, &mut ignore_cache),
+                    Ok(event) => fallback
+                        .filter_admitted(root, watch_event_paths(root, event, &mut ignore_cache)),
                     Err(error) => watch_error_paths(root, &error),
                 };
                 buffer.push(admitted, Instant::now());
@@ -693,7 +1273,10 @@ fn run_watch_loop<F: Fn(Vec<String>)>(
                 match rx.recv_timeout(remaining) {
                     Ok(event) => {
                         let admitted = match event {
-                            Ok(event) => watch_event_paths(root, event, &mut ignore_cache),
+                            Ok(event) => fallback.filter_admitted(
+                                root,
+                                watch_event_paths(root, event, &mut ignore_cache),
+                            ),
                             Err(error) => watch_error_paths(root, &error),
                         };
                         buffer.push(admitted, Instant::now());
@@ -736,12 +1319,127 @@ fn run_watch_loop<F: Fn(Vec<String>)>(
         }
         let now = Instant::now();
         if let Some(paths) = buffer.take_ready(now) {
+            if crate::diag::enabled() {
+                crate::diag::event("t2b_flush", &format!("{paths:?}"));
+            }
             callback(paths);
         }
         backlog.buffer_changed(&buffer);
-        match rx.recv_timeout(Duration::from_millis(250)) {
+
+        #[cfg(target_os = "macos")]
+        if !fallback.force && fallback.last_canary_check.elapsed() >= FSEVENTS_CANARY_TTL {
+            fallback.last_canary_check = Instant::now();
+            let now_degraded = fseventsd_is_degraded();
+            if now_degraded && !fallback.enabled {
+                let scan_start = Instant::now();
+                let policy = ignore_cache.path_policy(root).clone();
+                match MetadataSnapshot::capture(root, &policy, &stop_rx, &mut stop_requested) {
+                    Some(snap) => {
+                        let scan_dur = scan_start.elapsed();
+                        fallback.enabled = true;
+                        fallback.snapshot = Some(snap);
+                        fallback.next_scan_at =
+                            Instant::now() + adaptive_fallback_interval(scan_dur);
+                        // Cover any edits the OS watcher may have dropped while
+                        // degrading between startup and this canary timeout.
+                        buffer.push(whole_tree_rescan(root), Instant::now());
+                        backlog.buffer_changed(&buffer);
+                        info!(
+                            "fseventsd canary timed out; engaged metadata fallback watcher for {root:?}"
+                        );
+                        if crate::diag::enabled() {
+                            crate::diag::event(
+                                "fallback_state",
+                                "engaged=true reason=canary_timeout",
+                            );
+                        }
+                    }
+                    None => continue,
+                }
+            } else if !now_degraded && fallback.enabled {
+                fallback.enabled = false;
+                fallback.snapshot = None;
+                info!(
+                    "fseventsd canary recovered; disengaged metadata fallback watcher for {root:?}"
+                );
+                if crate::diag::enabled() {
+                    crate::diag::event("fallback_state", "engaged=false reason=canary_recovered");
+                }
+            }
+        }
+
+        if fallback.enabled && Instant::now() >= fallback.next_scan_at {
+            let scan_start = Instant::now();
+            let policy = ignore_cache.path_policy(root).clone();
+            let Some(next_snapshot) =
+                MetadataSnapshot::capture(root, &policy, &stop_rx, &mut stop_requested)
+            else {
+                continue;
+            };
+            let scan_dur = scan_start.elapsed();
+            if let Some(prev) = fallback.snapshot.as_ref() {
+                let synthetic = diff_snapshot_events(prev, &next_snapshot);
+                if !synthetic.is_empty() {
+                    for event in synthetic {
+                        let diag_desc = if crate::diag::enabled() {
+                            format!("{:?}/{:?}", event.kind, event.paths)
+                        } else {
+                            String::new()
+                        };
+                        if crate::diag::enabled() {
+                            crate::diag::event("t1_fallback", &diag_desc);
+                        }
+                        let admitted = watch_event_paths(root, event, &mut ignore_cache);
+                        let admitted = fallback.filter_admitted(root, admitted);
+                        if crate::diag::enabled() {
+                            crate::diag::event(
+                                "t2_filter",
+                                &format!("{diag_desc} -> admitted={admitted:?}"),
+                            );
+                        }
+                        buffer.push(admitted, Instant::now());
+                        backlog.buffer_changed(&buffer);
+                    }
+                }
+            }
+            fallback.snapshot = Some(next_snapshot);
+            fallback.next_scan_at = Instant::now() + adaptive_fallback_interval(scan_dur);
+            if let Some(paths) = buffer.take_ready(Instant::now()) {
+                if crate::diag::enabled() {
+                    crate::diag::event("t2b_flush", &format!("{paths:?}"));
+                }
+                callback(paths);
+            }
+            backlog.buffer_changed(&buffer);
+        }
+
+        let mut wait_budget = WATCH_LOOP_POLL_SLICE;
+        if fallback.enabled {
+            wait_budget = wait_budget.min(
+                fallback
+                    .next_scan_at
+                    .saturating_duration_since(Instant::now()),
+            );
+        }
+        if buffer.holds_paths() {
+            wait_budget = wait_budget.min(debounce.max(Duration::from_millis(10)));
+        }
+
+        match rx.recv_timeout(wait_budget) {
             Ok(Ok(event)) => {
+                let diag_desc = if crate::diag::enabled() {
+                    format!("{:?}/{:?}", event.kind, event.paths)
+                } else {
+                    String::new()
+                };
                 let admitted = watch_event_paths(root, event, &mut ignore_cache);
+                let admitted = fallback.filter_admitted(root, admitted);
+                if crate::diag::enabled() {
+                    crate::diag::event(
+                        "t2_filter",
+                        &format!("{diag_desc} -> admitted={admitted:?}"),
+                    );
+                }
                 buffer.push(admitted, Instant::now());
                 backlog.event_consumed(&buffer);
             }
@@ -752,6 +1450,9 @@ fn run_watch_loop<F: Fn(Vec<String>)>(
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if let Some(paths) = buffer.take_ready(Instant::now()) {
+                    if crate::diag::enabled() {
+                        crate::diag::event("t2b_flush", &format!("{paths:?}"));
+                    }
                     callback(paths);
                 }
                 backlog.buffer_changed(&buffer);
@@ -789,6 +1490,42 @@ pub fn start_file_watcher_observed<P: AsRef<Path>, F: Fn(Vec<String>) + Send + '
     callback: F,
     backlog: WatchBacklog,
 ) -> anyhow::Result<WatcherHandle> {
+    start_file_watcher_inner(
+        root_path,
+        callback,
+        backlog,
+        Duration::from_secs(2),
+        false,
+        false,
+    )
+}
+
+#[cfg(test)]
+fn start_file_watcher_with_test_mode<P: AsRef<Path>, F: Fn(Vec<String>) + Send + 'static>(
+    root_path: P,
+    callback: F,
+    debounce: Duration,
+    silence_os_events: bool,
+    force_fallback: bool,
+) -> anyhow::Result<WatcherHandle> {
+    start_file_watcher_inner(
+        root_path,
+        callback,
+        WatchBacklog::default(),
+        debounce,
+        silence_os_events,
+        force_fallback,
+    )
+}
+
+fn start_file_watcher_inner<P: AsRef<Path>, F: Fn(Vec<String>) + Send + 'static>(
+    root_path: P,
+    callback: F,
+    backlog: WatchBacklog,
+    debounce: Duration,
+    silence_os_events: bool,
+    force_fallback: bool,
+) -> anyhow::Result<WatcherHandle> {
     let root = root_path.as_ref().canonicalize()?;
     let (tx, rx) = sync_channel(WATCH_QUEUE_CAPACITY);
     let (stop_tx, stop_rx) = channel();
@@ -800,7 +1537,12 @@ pub fn start_file_watcher_observed<P: AsRef<Path>, F: Fn(Vec<String>) + Send + '
     let overflow_writer = Arc::clone(&overflowed);
     let offer_backlog = backlog.clone();
     let mut watcher = RecommendedWatcher::new(
-        move |event| offer_watch_event(&tx, &overflow_writer, &offer_backlog, event),
+        move |event| {
+            if silence_os_events {
+                return;
+            }
+            offer_watch_event(&tx, &overflow_writer, &offer_backlog, event);
+        },
         Config::default(),
     )
     .map_err(|error| {
@@ -809,42 +1551,56 @@ pub fn start_file_watcher_observed<P: AsRef<Path>, F: Fn(Vec<String>) + Send + '
     watcher
         .watch(&root, RecursiveMode::Recursive)
         .map_err(|error| explain_watch_error(error, "watch", &root, &read_watch_limits()))?;
-    if let Some(metadata) = git_metadata(&root)? {
-        // Linked worktrees keep HEAD and shared refs/excludes outside the source
-        // root. Watch only metadata surfaces, never shared object storage.
-        let mut watched = BTreeSet::new();
-        for (path, recursive) in [
-            (metadata.git_dir, false),
-            (metadata.common_dir.clone(), false),
-            (metadata.common_dir.join("refs"), true),
-            (metadata.common_dir.join("info"), true),
-        ] {
-            if !path.starts_with(&root) && path.exists() && watched.insert(path.clone()) {
-                watcher
-                    .watch(
-                        &path,
-                        if recursive {
-                            RecursiveMode::Recursive
-                        } else {
-                            RecursiveMode::NonRecursive
-                        },
-                    )
-                    .map_err(|error| {
-                        explain_watch_error(error, "watch", &path, &read_watch_limits())
-                    })?;
+    match git_metadata(&root) {
+        Ok(Some(metadata)) => {
+            // Linked worktrees keep HEAD and shared refs/excludes outside the source
+            // root. Watch only metadata surfaces, never shared object storage.
+            let mut watched = BTreeSet::new();
+            for (path, recursive) in [
+                (metadata.git_dir, false),
+                (metadata.common_dir.clone(), false),
+                (metadata.common_dir.join("refs"), true),
+                (metadata.common_dir.join("info"), true),
+            ] {
+                if !path.starts_with(&root) && path.exists() && watched.insert(path.clone()) {
+                    watcher
+                        .watch(
+                            &path,
+                            if recursive {
+                                RecursiveMode::Recursive
+                            } else {
+                                RecursiveMode::NonRecursive
+                            },
+                        )
+                        .map_err(|error| {
+                            explain_watch_error(error, "watch", &path, &read_watch_limits())
+                        })?;
+                }
             }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            warn!(
+                "cannot resolve Git metadata for {root:?}: {error}; watching {root:?} without external gitdir watches"
+            );
         }
     }
 
+    // Capture the baseline metadata snapshot before returning when fallback is
+    // engaged so edits arriving immediately after start_file_watcher returns are
+    // strictly newer than the baseline.
+    let fallback = FallbackState::initial(&root, force_fallback, None);
+
     let loop_backlog = backlog.clone();
     let thread = std::thread::spawn(move || {
-        run_watch_loop(
+        run_watch_loop_with_fallback(
             &root,
             rx,
             stop_rx,
             &overflowed,
             &loop_backlog,
-            Duration::from_secs(2),
+            debounce,
+            fallback,
             callback,
         );
     });
@@ -1921,12 +2677,18 @@ mod tests {
         // quiet far longer than the debounce.
         std::thread::sleep(Duration::from_millis(300));
         let edit_at = Instant::now();
+        if crate::diag::enabled() {
+            crate::diag::event("t0_main_py_write", "");
+        }
         std::fs::write(root.join("main.py"), "def second(): pass\n").unwrap();
 
         let deadline = edit_at + Duration::from_secs(6);
         let mut delivered = false;
         while Instant::now() < deadline {
             if let Ok(paths) = rx.recv_timeout(Duration::from_millis(250)) {
+                if crate::diag::enabled() {
+                    crate::diag::event("t5_batch_seen", &format!("{paths:?}"));
+                }
                 if paths.iter().any(|path| path.ends_with("main.py")) {
                     delivered = true;
                     break;
@@ -2486,5 +3248,144 @@ mod git_head_tests {
         for path in ["src/main.rs", "docs/.gitignore", "vendor/git/HEAD.rs"] {
             assert!(!is_git_ref_event(&root(), &root().join(path)), "{path}");
         }
+    }
+
+    /// A broken `.git` pointer at the repository root must not refuse watcher
+    /// startup or collapse ignored-file events into whole-tree rescans.
+    #[test]
+    fn broken_root_git_pointer_starts_watcher_and_honors_ignore_verdicts() {
+        let root = std::env::temp_dir().join(format!(
+            "devmap-broken-root-git-ptr-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join(".git"), "gitdir: /nonexistent/devmap/gitdir\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "dropped.ts\n").unwrap();
+        std::fs::write(root.join("dropped.ts"), "export const v = 1;\n").unwrap();
+        std::fs::write(root.join("kept.ts"), "export const v = 1;\n").unwrap();
+
+        assert!(
+            !is_git_ref_event(&root, &root.join("dropped.ts")),
+            "broken root .git pointer must not fail is_git_ref_event"
+        );
+
+        let mut cache = IgnoreVerdictCache::default();
+        let dropped_event = notify::Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
+            .add_path(root.join("dropped.ts"));
+        assert!(
+            watch_event_paths(&root, dropped_event, &mut cache).is_empty(),
+            "ignored path under broken root .git pointer must stay filtered, not trigger rescan"
+        );
+
+        let kept_event = notify::Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
+            .add_path(root.join("kept.ts"));
+        assert_eq!(
+            watch_event_paths(&root, kept_event, &mut cache),
+            vec![root.join("kept.ts").to_string_lossy().into_owned()],
+            "non-ignored path under broken root .git pointer must be admitted"
+        );
+
+        let handle = start_file_watcher(&root, |_| {})
+            .expect("watcher startup must tolerate broken root .git pointer");
+        handle.shutdown().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn degraded_os_watcher_fallback_delivers_edits_deletes_and_rule_changes_without_os_events() {
+        let root = std::env::temp_dir().join(format!(
+            "devmap-fallback-degraded-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git/refs/heads")).unwrap();
+        std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            root.join(".git/refs/heads/main"),
+            "1111111111111111111111111111111111111111\n",
+        )
+        .unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored.py\n").unwrap();
+        std::fs::write(root.join("main.py"), "def v1(): pass\n").unwrap();
+        std::fs::write(root.join("gone.py"), "def gone(): pass\n").unwrap();
+        std::fs::write(root.join("extra.py"), "def extra(): pass\n").unwrap();
+        let root = root.canonicalize().unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = start_file_watcher_with_test_mode(
+            &root,
+            move |paths| {
+                let _ = tx.send(paths);
+            },
+            Duration::from_millis(150),
+            true,
+            true,
+        )
+        .unwrap();
+
+        let drain_until = |pred: &dyn Fn(&[String]) -> bool, label: &str| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let mut seen = Vec::new();
+            while Instant::now() < deadline {
+                if let Ok(batch) = rx.recv_timeout(Duration::from_millis(100)) {
+                    seen.extend(batch);
+                    if pred(&seen) {
+                        return seen;
+                    }
+                }
+            }
+            panic!("timed out waiting for fallback batch ({label}); seen={seen:?}");
+        };
+
+        // 1. Ignored write must stay filtered; real edit must be delivered.
+        std::fs::write(root.join("ignored.py"), "def ign(): pass\n").unwrap();
+        std::fs::write(root.join("main.py"), "def v2(): pass\n").unwrap();
+        let batch1 = drain_until(
+            &|paths| paths.iter().any(|p| p.ends_with("main.py")),
+            "edit main.py",
+        );
+        assert!(
+            batch1.iter().all(|p| !p.ends_with("ignored.py")),
+            "ignored.py escaped fallback filter: {batch1:?}"
+        );
+
+        // 2. File deletion must be delivered.
+        std::fs::remove_file(root.join("gone.py")).unwrap();
+        drain_until(
+            &|paths| paths.iter().any(|p| p.ends_with("gone.py")),
+            "delete gone.py",
+        );
+
+        // 3. `.ignore` creation/update must request a whole-tree rescan.
+        std::fs::write(root.join(".ignore"), "extra.py\n").unwrap();
+        let root_str = root.to_string_lossy().into_owned();
+        drain_until(
+            &|paths| paths.iter().any(|p| p == &root_str),
+            ".ignore rescan",
+        );
+
+        // 4. Git ref move must emit GIT_HEAD_SENTINEL.
+        std::fs::write(
+            root.join(".git/refs/heads/main"),
+            "2222222222222222222222222222222222222222\n",
+        )
+        .unwrap();
+        drain_until(
+            &|paths| paths.iter().any(|p| p == GIT_HEAD_SENTINEL),
+            "git ref move",
+        );
+
+        handle.shutdown().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

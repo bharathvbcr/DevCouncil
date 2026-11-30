@@ -203,3 +203,7 @@ required-features = ["parse"]
 [[test]]
 name = "stateful_incremental_store"
 required-features = ["parse"]
+
+[[test]]
+name = "policy_rule_set_and_excluded_status"
+required-features = ["parse"]

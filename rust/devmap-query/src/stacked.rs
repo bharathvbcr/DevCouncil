@@ -2162,8 +2162,19 @@ impl StackedStore {
     /// [`Self::sync_file_from_disk`] for a caller that holds the delta writer lock.
     #[cfg(feature = "parse")]
     fn sync_file_from_disk_locked(&mut self, rel_path: &str) -> Result<()> {
+        let policy = devmap_extract::PathPolicy::for_root(&self.worktree_root);
+        self.sync_file_from_disk_locked_with_policy(rel_path, &policy)
+    }
+
+    /// [`Self::sync_file_from_disk_locked`] reusing a prebuilt [`PathPolicy`].
+    #[cfg(feature = "parse")]
+    fn sync_file_from_disk_locked_with_policy(
+        &mut self,
+        rel_path: &str,
+        policy: &devmap_extract::PathPolicy,
+    ) -> Result<()> {
         let normalized = normalize_rel_path(rel_path)?;
-        if devmap_extract::languages::is_ignored_path(&normalized) {
+        if policy.is_excluded(&normalized) {
             return Ok(());
         }
         let full = self.worktree_root.join(&normalized);
@@ -2174,7 +2185,7 @@ impl StackedStore {
                 self.clear_reverted_file_locked(&normalized)
             };
         }
-        if !devmap_extract::languages::is_indexable_source(&normalized) {
+        if !policy.evaluate(&normalized).is_indexable() {
             return Ok(());
         }
         let bytes = fs::read(&full).with_context(|| format!("cannot read {}", full.display()))?;
@@ -2203,6 +2214,7 @@ impl StackedStore {
         // read path.
         let _delta_lock = lock_delta_writer_at(&self.worktree_root, Store::WRITER_LOCK_WAIT)?;
         let changed_paths = git_changed_paths_against_head(&self.worktree_root, &self.base)?;
+        let policy = devmap_extract::PathPolicy::for_root(&self.worktree_root);
         let existing_delta: BTreeSet<String> = match &self.delta {
             Some(delta) => delta
                 .load_snapshot()?
@@ -2218,15 +2230,15 @@ impl StackedStore {
         let mut cleaned_files = 0usize;
 
         for rel_path in &changed_paths {
-            if devmap_extract::languages::is_ignored_path(rel_path) {
+            if policy.is_excluded(rel_path) {
                 continue;
             }
             let full = self.worktree_root.join(rel_path);
             if classify_worktree_file(&self.worktree_root, &full)? {
-                if !devmap_extract::languages::is_indexable_source(rel_path) {
+                if !policy.evaluate(rel_path).is_indexable() {
                     continue;
                 }
-                self.sync_file_from_disk_locked(rel_path)?;
+                self.sync_file_from_disk_locked_with_policy(rel_path, &policy)?;
                 synced_files += 1;
             } else if self.base.latest_path_is_indexed(rel_path)? {
                 self.record_deleted_file_locked(rel_path)?;
@@ -2280,13 +2292,11 @@ impl StackedStore {
     /// `deadline` (never more than the 10 s default), for callers with a budget.
     pub fn unsynced_paths_within(&self, deadline: std::time::Duration) -> Result<BTreeSet<String>> {
         let changed = git_changed_paths_within(&self.worktree_root, &self.base, deadline)?;
+        let policy = devmap_extract::PathPolicy::for_root(&self.worktree_root);
         let mut pending: BTreeSet<String> = changed
             .iter()
             .filter(|p| {
-                !devmap_extract::languages::is_ignored_path(p)
-                    && !is_tool_state_path(p)
-                    && devmap_extract::languages::is_indexable_source(p)
-                    && !self.delta_covers(p)
+                !is_tool_state_path(p) && policy.evaluate(p).is_indexable() && !self.delta_covers(p)
             })
             .cloned()
             .collect();

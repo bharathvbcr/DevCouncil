@@ -279,6 +279,7 @@ fn the_watcher_and_the_walk_agree_across_nested_repositories() {
         "clone/clone_only.ts",
         "clone/sub/clone_only.ts",
         "vendor/sub/sub_only.ts",
+        "vendor/sub/sub_exclude.ts",
         "jj/jj_only.ts",
         "jj/everywhere.ts",
         "broken/broken_only.ts",
@@ -332,6 +333,10 @@ fn the_watcher_stamps_every_rule_file_the_walk_reads() {
         root.join("src/.ignore"),
         root.join(".gitignore"),
         root.join("src/.gitignore"),
+        root.join(".git"),
+        root.join("src/.git"),
+        root.join(".jj"),
+        root.join("src/.jj"),
         root.join(".git/info/exclude"),
     ] {
         assert!(
@@ -345,6 +350,8 @@ fn the_watcher_stamps_every_rule_file_the_walk_reads() {
     assert!(devmap_extract::is_ignore_rule_file(
         &root.join(".gitignore")
     ));
+    assert!(devmap_extract::is_ignore_rule_file(&root.join("src/.git")));
+    assert!(devmap_extract::is_ignore_rule_file(&root.join("src/.jj")));
     assert!(!devmap_extract::is_ignore_rule_file(&root.join("src/x.ts")));
 }
 

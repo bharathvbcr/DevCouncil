@@ -21,9 +21,12 @@ fn temp_root() -> std::path::PathBuf {
 }
 
 fn staleness_query(root: &std::path::Path, args: &[&str]) -> serde_json::Value {
+    // Debug binary walks can exceed the 30ms default under concurrent load;
+    // `cli_lazy_freshness_walk` covers the default 30ms budget and overrun.
     let output = Command::new(env!("CARGO_BIN_EXE_devmap"))
         .current_dir(root)
         .env("DEVMAP_AUTOSPAWN", "0")
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "2000")
         .args(["--json", "--progress", "never", "--db"])
         .arg(root.join("index.sqlite"))
         .args(args)
@@ -104,18 +107,35 @@ fn staleness_audit_navigation_survives_repeated_edits_and_rebuilds() {
             let freshness = response
                 .get("source_freshness")
                 .expect("query envelopes must carry source_freshness");
-            assert!(
-                freshness.get("fresh").is_some_and(|v| v.is_null()),
-                "{args:?}: unverified freshness must report fresh=null: {freshness}"
+            assert_eq!(
+                freshness.get("fresh").and_then(|v| v.as_bool()),
+                Some(false),
+                "{args:?}: bounded CLI lazy walk must report stale source tree: {freshness}"
             );
             assert!(
                 freshness
                     .get("reason")
                     .and_then(|v| v.as_str())
                     .is_some_and(|reason| !reason.is_empty()),
-                "{args:?}: unverified freshness must name why: {freshness}"
+                "{args:?}: stale freshness must name why: {freshness}"
             );
         }
+        // Opting out skips the CLI lazy walk and leaves freshness unverified.
+        let opt_out = staleness_query(&root, &["--no-freshness-walk", "impact", "durable_symbol"]);
+        let opt_out_freshness = opt_out
+            .get("source_freshness")
+            .expect("opt-out query must carry source_freshness");
+        assert!(
+            opt_out_freshness.get("fresh").is_some_and(|v| v.is_null()),
+            "--no-freshness-walk must report fresh=null: {opt_out_freshness}"
+        );
+        assert!(
+            opt_out_freshness
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .is_some_and(|reason| !reason.is_empty()),
+            "--no-freshness-walk must name why: {opt_out_freshness}"
+        );
         let explore = staleness_query(&root, &["explore", "durable_symbol"]);
         assert_eq!(explore["definitions"]["shown"], 1);
         staleness_query(&root, &["build", "."]);

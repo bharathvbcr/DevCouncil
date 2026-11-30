@@ -69,6 +69,7 @@ mod caller_assets_over_stdin;
 mod claude_config_dir;
 mod claude_integration;
 mod cli_json_contract;
+mod cli_lazy_freshness_walk;
 mod closed_pipe_is_not_a_panic;
 mod common;
 mod content_bearing_keys_are_published;

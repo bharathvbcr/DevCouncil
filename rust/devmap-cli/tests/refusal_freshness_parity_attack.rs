@@ -19,8 +19,13 @@ fn devmap() -> String {
 }
 
 fn run(root: &Path, args: &[&str]) -> Output {
+    // Parity tests compare the completed lazy verdict against MCP (whose
+    // default budget is 10s). Give the debug binary enough budget for
+    // `PathPolicy::for_root`'s `git ls-files` pass under test load;
+    // `cli_lazy_freshness_walk` covers the default 30ms budget and overrun.
     Command::new(devmap())
         .args(args)
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "2000")
         .current_dir(root)
         .output()
         .unwrap_or_else(|error| panic!("devmap {args:?}: {error}"))
@@ -136,8 +141,11 @@ fn cli_json(root: &Path, args: &[&str]) -> Value {
 fn the_cli_and_the_mcp_dispatch_disclose_the_same_freshness_for_a_refusal() {
     let root = fixture("p6");
     let db = devmap_extract::paths::store_path(&root);
-    let store = Store::open_read_only(&db).unwrap();
-    let slot = Arc::new(StoreSlot::ready(db.clone(), Arc::new(store)));
+    let lazy_store = Store::open_read_only(&db).unwrap();
+    lazy_store.enable_lazy_source_verification();
+    let lazy_slot = Arc::new(StoreSlot::ready(db.clone(), Arc::new(lazy_store)));
+    let unverified_store = Store::open_read_only(&db).unwrap();
+    let unverified_slot = Arc::new(StoreSlot::ready(db.clone(), Arc::new(unverified_store)));
 
     // (label, CLI argv, MCP tool, MCP arguments)
     let cases: Vec<(&str, Vec<&str>, &str, Value)> = vec![
@@ -187,10 +195,21 @@ fn the_cli_and_the_mcp_dispatch_disclose_the_same_freshness_for_a_refusal() {
     let mut disagreements = Vec::new();
     for (label, argv, tool, arguments) in cases {
         let cli = collected(&cli_json(&root, &argv));
-        let mcp = collected(&mcp_payload(&slot, tool, arguments));
-        eprintln!("{label}: cli={cli:?} mcp={mcp:?}");
+        let mcp = collected(&mcp_payload(&lazy_slot, tool, arguments.clone()));
+        eprintln!("{label} (lazy): cli={cli:?} mcp={mcp:?}");
         if cli.is_empty() || mcp.is_empty() || cli != mcp {
-            disagreements.push(format!("{label}:\n  cli={cli:?}\n  mcp={mcp:?}"));
+            disagreements.push(format!("{label} (lazy):\n  cli={cli:?}\n  mcp={mcp:?}"));
+        }
+
+        let mut opt_out_argv = vec!["--no-freshness-walk"];
+        opt_out_argv.extend_from_slice(&argv);
+        let cli_opt_out = collected(&cli_json(&root, &opt_out_argv));
+        let mcp_unverified = collected(&mcp_payload(&unverified_slot, tool, arguments));
+        eprintln!("{label} (opt-out): cli={cli_opt_out:?} mcp={mcp_unverified:?}");
+        if cli_opt_out.is_empty() || mcp_unverified.is_empty() || cli_opt_out != mcp_unverified {
+            disagreements.push(format!(
+                "{label} (opt-out):\n  cli={cli_opt_out:?}\n  mcp={mcp_unverified:?}"
+            ));
         }
     }
     assert!(

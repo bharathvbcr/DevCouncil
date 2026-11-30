@@ -147,11 +147,40 @@ pub(crate) struct Cli {
     #[arg(long, short, global = true)]
     pub(crate) verbose: bool,
 
+    /// Skip the bounded CLI source-freshness walk on read queries (also
+    /// disabled by `DEVMAP_NO_CLI_FRESHNESS=1` or `true`).
+    #[arg(long, global = true, default_value_t = false)]
+    pub(crate) no_freshness_walk: bool,
+
     #[command(subcommand)]
     pub(crate) command: Commands,
 }
 
+pub(crate) const NO_CLI_FRESHNESS_ENV: &str = "DEVMAP_NO_CLI_FRESHNESS";
+pub(crate) const CLI_FRESHNESS_BUDGET_MS_ENV: &str = "DEVMAP_CLI_FRESHNESS_BUDGET_MS";
+
 impl Cli {
+    /// Whether the bounded CLI lazy freshness walk was opted out via
+    /// `--no-freshness-walk` or `DEVMAP_NO_CLI_FRESHNESS`.
+    pub(crate) fn freshness_walk_disabled(&self) -> bool {
+        if self.no_freshness_walk {
+            return true;
+        }
+        std::env::var(NO_CLI_FRESHNESS_ENV).ok().is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+    }
+
+    pub(crate) fn cli_freshness_walk_budget(&self) -> std::time::Duration {
+        std::env::var(CLI_FRESHNESS_BUDGET_MS_ENV)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .map(std::time::Duration::from_millis)
+            .unwrap_or(devmap_store::db::CLI_SOURCE_FRESHNESS_WALK_BUDGET)
+    }
     /// The tree this invocation is about.
     ///
     /// Only the subcommands that actually name a repository root contribute

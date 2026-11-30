@@ -210,7 +210,8 @@ fn reduce_to_v28(db: &Path) {
         .unwrap();
     }
     conn.execute_batch(
-        "ALTER TABLE file_payloads DROP COLUMN entry_wiring_json;
+        "ALTER TABLE generations DROP COLUMN policy_rule_set;
+         ALTER TABLE file_payloads DROP COLUMN entry_wiring_json;
          UPDATE reader_compat SET min_reader_schema = 28;
          PRAGMA user_version = 28;",
     )
@@ -220,15 +221,15 @@ fn reduce_to_v28(db: &Path) {
 #[test]
 fn a_new_store_holds_every_extraction_as_a_frame_with_its_entry_wiring() {
     let (dir, db) = written_store("frames");
-    assert_eq!(CURRENT_SCHEMA_VERSION, 29);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 29);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 30);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
     assert_eq!(
         one::<i64>(&db, "PRAGMA user_version"),
         i64::from(CURRENT_SCHEMA_VERSION)
     );
     assert_eq!(
         one::<i64>(&db, "SELECT min_reader_schema FROM reader_compat"),
-        29,
+        i64::from(MIN_READER_SCHEMA_VERSION),
         "a v28 reader cannot read a compressed payload, so the floor is the new schema"
     );
     let payloads = one::<i64>(&db, "SELECT COUNT(*) FROM file_payloads");
@@ -302,7 +303,10 @@ fn the_readers_answer_the_same_after_a_v28_store_is_migrated() {
 
     drop(Store::open(&db).expect("a v28 store migrates"));
 
-    assert_eq!(one::<i64>(&db, "PRAGMA user_version"), 29);
+    assert_eq!(
+        one::<i64>(&db, "PRAGMA user_version"),
+        i64::from(CURRENT_SCHEMA_VERSION)
+    );
     assert_eq!(
         one::<i64>(
             &db,

@@ -5,8 +5,8 @@ use tracing::{info, warn};
 
 use devmap_analyze::analyze_with_discovery;
 use devmap_extract::{
-    collect_project_manifests, collect_sources_with_report, extract_file, is_indexable_source,
-    source_identity, DiscoverySkipReason, MAX_SOURCE_BYTES,
+    collect_project_manifests, collect_sources_with_report, extract_file, source_identity,
+    DiscoverySkipReason, PathPolicy, MAX_SOURCE_BYTES,
 };
 use devmap_resolve::Resolver;
 use devmap_store::{current_git_head, GenerationWriteOpts, Store, GENERATION_RETENTION};
@@ -892,7 +892,7 @@ impl Daemon {
         }
         for (path, reason) in discovery.skipped_paths {
             match reason {
-                DiscoverySkipReason::NonSource => {}
+                DiscoverySkipReason::NonSource | DiscoverySkipReason::ExcludedByPolicy { .. } => {}
                 DiscoverySkipReason::EscapesRoot { .. } => {
                     // Refused, and deliberately not queued *as new work* — for
                     // the reason the arm below gives: no retry can bring a path
@@ -960,13 +960,15 @@ impl Daemon {
         Ok(report.enqueued.len())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn collect_pending_path(
         &self,
         root: &std::path::Path,
         previous: &[devmap_extract::Extraction],
         pending: &str,
     ) -> anyhow::Result<PendingDelta> {
-        self.collect_pending_path_with(root, previous, pending, &read_stable_source)
+        let policy = PathPolicy::for_root(root);
+        self.collect_pending_path_with_policy(root, previous, pending, &policy, &read_stable_source)
     }
 
     /// [`Self::collect_pending_path`] with the source read injected.
@@ -975,11 +977,24 @@ impl Daemon {
     /// existence check and the read — the window this function has to survive
     /// and the one no test can schedule from the outside. Same reason
     /// [`read_stable_source_with`] has one.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn collect_pending_path_with(
         &self,
         root: &std::path::Path,
         previous: &[devmap_extract::Extraction],
         pending: &str,
+        read_source: &dyn Fn(&std::path::Path, &str) -> anyhow::Result<String>,
+    ) -> anyhow::Result<PendingDelta> {
+        let policy = PathPolicy::for_root(root);
+        self.collect_pending_path_with_policy(root, previous, pending, &policy, read_source)
+    }
+
+    fn collect_pending_path_with_policy(
+        &self,
+        root: &std::path::Path,
+        previous: &[devmap_extract::Extraction],
+        pending: &str,
+        policy: &PathPolicy,
         read_source: &dyn Fn(&std::path::Path, &str) -> anyhow::Result<String>,
     ) -> anyhow::Result<PendingDelta> {
         let raw = std::path::Path::new(pending);
@@ -1014,7 +1029,7 @@ impl Daemon {
         let relative = match stored_path(root, &candidate)? {
             StoredKey::Key(key) => key,
             StoredKey::Refused { name, reason } => {
-                return refused_name_delta(&candidate, name, reason);
+                return refused_name_delta(&candidate, name, reason, policy);
             }
         };
         let mut delta = PendingDelta::default();
@@ -1100,7 +1115,7 @@ impl Daemon {
             let directory_prefix = match stored_path(root, &canonical)? {
                 StoredKey::Key(key) => key,
                 StoredKey::Refused { name, reason } => {
-                    return refused_name_delta(&canonical, name, reason);
+                    return refused_name_delta(&canonical, name, reason, policy);
                 }
             };
             let prefix = if directory_prefix.is_empty() {
@@ -1245,7 +1260,7 @@ impl Daemon {
             Ok(metadata) => metadata,
             Err(error) => return vanished(anyhow::Error::new(error)),
         };
-        if !metadata.is_file() || !is_indexable_source(&relative) {
+        if !metadata.is_file() || !policy.evaluate(&relative).is_indexable() {
             delta.deleted.insert(relative);
             return Ok(delta);
         }
@@ -1351,6 +1366,17 @@ impl Daemon {
         &self,
         read_head: &dyn Fn(&std::path::Path) -> anyhow::Result<String>,
     ) -> anyhow::Result<usize> {
+        // Idle ticks must not create or rewrite `devmap.sqlite.writer.lock`
+        // inside the watched tree or open a write transaction when there is no
+        // claimable work. When work is present we acquire the writer lock and
+        // re-claim below so a racing `devmap build` cannot invalidate our base.
+        if self
+            .store
+            .claim_pending_batch(self.batch_limit.min(1))?
+            .is_empty()
+        {
+            return Ok(0);
+        }
         // Serialize the complete read/compute/publish cycle. Taking this only
         // at persistence lets a competing build replace the base generation
         // after this drain has read it, invalidating its carry-forward.
@@ -1364,6 +1390,15 @@ impl Daemon {
         let claims = self.store.claim_pending_batch(self.batch_limit)?;
         if claims.is_empty() {
             return Ok(0);
+        }
+        if crate::diag::enabled() {
+            crate::diag::event(
+                "t3_claimed",
+                &format!(
+                    "{:?}",
+                    claims.iter().map(|c| c.path.clone()).collect::<Vec<_>>()
+                ),
+            );
         }
         let batch: Vec<String> = claims.iter().map(|claim| claim.path.clone()).collect();
         // Timed from the moment real work starts, so the history row reflects
@@ -1435,7 +1470,8 @@ impl Daemon {
         let head_event = batch
             .iter()
             .any(|pending| pending == crate::watcher::GIT_HEAD_SENTINEL);
-        // One reading, used both to decide and to stamp. See `head_for_drain`.
+        let policy = PathPolicy::for_root(&root);
+        let policy_rule_set = policy.rule_set_stamp();
         let head = self.head_for_drain(&root, read_head);
         let head_moved = head.moved;
         if head_event {
@@ -1445,7 +1481,13 @@ impl Daemon {
             if pending == crate::watcher::GIT_HEAD_SENTINEL {
                 continue;
             }
-            match self.collect_pending_path(&root, &previous, pending) {
+            match self.collect_pending_path_with_policy(
+                &root,
+                &previous,
+                pending,
+                &policy,
+                &read_stable_source,
+            ) {
                 Ok(delta) => {
                     affected.extend(delta.affected);
                     deleted.extend(delta.deleted);
@@ -1547,125 +1589,148 @@ impl Daemon {
         // re-extraction, and a refusal this batch met vanished into a larger
         // carried number instead of raising it. A count cannot be maintained,
         // only replaced; a set of paths can.
-        let (mut extractions, write_scope, inventory) = if payload_is_current && !head_moved {
-            let mut carried: Vec<_> = previous
-                .into_iter()
-                .filter(|extraction| !affected.contains(&extraction.file_path))
-                .collect();
-            carried.extend(fresh.iter().cloned());
-            // This branch never re-walks discovery, so it cannot re-decide the
-            // whole tree — but it does not have to. The previous generation
-            // decided every path in it, and a path this batch did not touch is
-            // still what it was: the watcher would have reported a change.
-            // Every path this batch *did* touch has just been re-decided by
-            // `candidate_kind`/`classify_pending_entry`, so its old verdict is
-            // dropped and this batch's answer stands in its place — which is
-            // how a repaired file leaves the inventory on the very drain that
-            // reads it.
-            let stored = self.store.latest_discovery_inventory()?;
-            let mut inventory: std::collections::BTreeMap<String, String> = stored
-                .refusals
-                .into_iter()
-                .filter(|refusal| !affected.contains(&refusal.path))
-                // A manifest only the manifest pass reads is re-decided by
-                // every pass, never by the watcher, so its old row goes once
-                // the pass above has read it.
-                .filter(|refusal| !manifests.repaired(&refusal.path))
-                .map(|refusal| (refusal.path, refusal.reason))
-                .collect();
-            inventory.extend(refused.clone());
-            devmap_store::add_manifest_refusals(&mut inventory, &manifests);
-            // The over-limit half by the same rule: carried minus every path
-            // this batch re-decided, plus what it found over the limit — so a
-            // file that shrank back leaves the list on the drain that reads it.
-            let mut carried_over_limit: std::collections::BTreeMap<String, String> = stored
-                .over_limit
-                .into_iter()
-                .filter(|row| !affected.contains(&row.path))
-                .map(|row| (row.path, row.reason))
-                .collect();
-            carried_over_limit.extend(over_limit.clone());
-            let row = |(path, reason)| devmap_store::DiscoveryRefusal { path, reason };
-            (
-                carried,
-                DrainWriteScope::Batch,
-                devmap_store::DiscoveryInventory {
-                    refusals: inventory.into_iter().map(row).collect(),
-                    over_limit: carried_over_limit.into_iter().map(row).collect(),
-                },
-            )
-        } else {
-            // `Some(hashes)` when the stored rows are reusable and only HEAD
-            // moved: the hashes the scan is diffed against below.
-            let (scanned, previous_hashes) = if payload_is_current && head_moved {
-                let scanned = devmap_extract::scan_tree(&self.root)?;
-                let hashes = self.store.latest_file_hashes()?;
+        let policy_stamp_matches = self
+            .store
+            .latest_policy_rule_set()?
+            .as_deref()
+            .is_none_or(|stamp| stamp == policy_rule_set.as_str());
+        let (mut extractions, write_scope, inventory, excluded_by_policy) =
+            if payload_is_current && !head_moved && policy_stamp_matches {
+                let mut carried: Vec<_> = previous
+                    .into_iter()
+                    .filter(|extraction| !affected.contains(&extraction.file_path))
+                    .collect();
+                carried.extend(fresh.iter().cloned());
+                // This branch never re-walks discovery, so it cannot re-decide the
+                // whole tree — but it does not have to. The previous generation
+                // decided every path in it, and a path this batch did not touch is
+                // still what it was: the watcher would have reported a change.
+                // Every path this batch *did* touch has just been re-decided by
+                // `candidate_kind`/`classify_pending_entry`, so its old verdict is
+                // dropped and this batch's answer stands in its place — which is
+                // how a repaired file leaves the inventory on the very drain that
+                // reads it.
                 let stored = self.store.latest_discovery_inventory()?;
-                if scanned.matches_file_hashes(&hashes)
-                    && devmap_store::DiscoveryInventory::of(&scanned.report, &manifests) == stored
-                {
-                    self.store.restamp_latest_head(&head.sha)?;
-                    self.store.clear_claimed_pending_paths(&succeeded)?;
-                    return Ok(succeeded.len());
-                }
-                warn!(
+                let mut inventory: std::collections::BTreeMap<String, String> = stored
+                    .refusals
+                    .into_iter()
+                    .filter(|refusal| !affected.contains(&refusal.path))
+                    // A manifest only the manifest pass reads is re-decided by
+                    // every pass, never by the watcher, so its old row goes once
+                    // the pass above has read it.
+                    .filter(|refusal| !manifests.repaired(&refusal.path))
+                    .map(|refusal| (refusal.path, refusal.reason))
+                    .collect();
+                inventory.extend(refused.clone());
+                devmap_store::add_manifest_refusals(&mut inventory, &manifests);
+                // The over-limit half by the same rule: carried minus every path
+                // this batch re-decided, plus what it found over the limit — so a
+                // file that shrank back leaves the list on the drain that reads it.
+                let mut carried_over_limit: std::collections::BTreeMap<String, String> = stored
+                    .over_limit
+                    .into_iter()
+                    .filter(|row| !affected.contains(&row.path))
+                    .map(|row| (row.path, row.reason))
+                    .collect();
+                carried_over_limit.extend(over_limit.clone());
+                let row = |(path, reason)| devmap_store::DiscoveryRefusal { path, reason };
+                (
+                    carried,
+                    DrainWriteScope::Batch,
+                    devmap_store::DiscoveryInventory {
+                        refusals: inventory.into_iter().map(row).collect(),
+                        over_limit: carried_over_limit.into_iter().map(row).collect(),
+                    },
+                    None,
+                )
+            } else {
+                // `Some(hashes)` when the stored rows are reusable and only HEAD
+                // moved: the hashes the scan is diffed against below.
+                let (scanned, previous_hashes) =
+                    if payload_is_current && head_moved && policy_stamp_matches {
+                        let scanned = devmap_extract::scan_tree(&self.root)?;
+                        let hashes = self.store.latest_file_hashes()?;
+                        let stored = self.store.latest_discovery_inventory()?;
+                        let excluded = devmap_store::excluded_by_policy_inventory(&scanned.report);
+                        if scanned.matches_file_hashes(&hashes)
+                            && devmap_store::DiscoveryInventory::of(&scanned.report, &manifests)
+                                == stored
+                            && excluded == self.store.latest_excluded_by_policy()?
+                            && self.store.latest_policy_rule_set()?.as_deref()
+                                == Some(policy_rule_set.as_str())
+                        {
+                            self.store.restamp_latest_head(&head.sha)?;
+                            self.store.clear_claimed_pending_paths(&succeeded)?;
+                            return Ok(succeeded.len());
+                        }
+                        warn!(
                     "git HEAD moved since the last generation; re-reading {:?} and writing \
                      the files whose hashes changed",
                     self.root
                 );
-                (scanned, Some(hashes))
-            } else {
-                (devmap_extract::scan_tree(&self.root)?, None)
+                        (scanned, Some(hashes))
+                    } else {
+                        (devmap_extract::scan_tree(&self.root)?, None)
+                    };
+                // The branch that actually walks the tree is the one that can
+                // measure it. This report was discarded as `_report`, which is what
+                // made a full re-extraction the *most* confident thing the daemon
+                // did and the least entitled to be.
+                // `build_cancel` is the shutdown flag: a retry in flight stops at
+                // its next file and the drain returns `BuildCancelled` with the
+                // claimed paths still queued (nothing acknowledged or persisted).
+                let whole_tree = devmap_store::extract_scanned_for_generation(
+                    &self.store,
+                    &scanned,
+                    None,
+                    Some(self.build_cancel.flag()),
+                )?;
+                let report = scanned.report;
+                let excluded = devmap_store::excluded_by_policy_inventory(&report);
+                // A moved HEAD over current payloads is a scan, never a
+                // carry-forward (B5) — and the scan has just measured exactly which
+                // files differ. Handing the store an empty affected set here threw
+                // that away: empty is its full-rewrite signal, which turns off the
+                // per-file digest scope and reads every live edge and ledger row in
+                // the repository back to change one file. A stale payload identity
+                // is the one case that must stay a full write, because nothing
+                // stored may be reused at all.
+                let write_scope = match previous_hashes {
+                    Some(hashes) => scanned_write_scope(&hashes, &whole_tree),
+                    None => DrainWriteScope::Full,
+                };
+                // A full walk replaces the inventory outright rather than merging
+                // into it: it re-decided every path in the tree, so a carried row
+                // could only describe a path this walk has just answered for.
+                (
+                    whole_tree,
+                    write_scope,
+                    devmap_store::DiscoveryInventory::of(&report, &manifests),
+                    Some(excluded),
+                )
             };
-            // The branch that actually walks the tree is the one that can
-            // measure it. This report was discarded as `_report`, which is what
-            // made a full re-extraction the *most* confident thing the daemon
-            // did and the least entitled to be.
-            // `build_cancel` is the shutdown flag: a retry in flight stops at
-            // its next file and the drain returns `BuildCancelled` with the
-            // claimed paths still queued (nothing acknowledged or persisted).
-            let whole_tree = devmap_store::extract_scanned_for_generation(
-                &self.store,
-                &scanned,
-                None,
-                Some(self.build_cancel.flag()),
-            )?;
-            let report = scanned.report;
-            // A moved HEAD over current payloads is a scan, never a
-            // carry-forward (B5) — and the scan has just measured exactly which
-            // files differ. Handing the store an empty affected set here threw
-            // that away: empty is its full-rewrite signal, which turns off the
-            // per-file digest scope and reads every live edge and ledger row in
-            // the repository back to change one file. A stale payload identity
-            // is the one case that must stay a full write, because nothing
-            // stored may be reused at all.
-            let write_scope = match previous_hashes {
-                Some(hashes) => scanned_write_scope(&hashes, &whole_tree),
-                None => DrainWriteScope::Full,
-            };
-            // A full walk replaces the inventory outright rather than merging
-            // into it: it re-decided every path in the tree, so a carried row
-            // could only describe a path this walk has just answered for.
-            (
-                whole_tree,
-                write_scope,
-                devmap_store::DiscoveryInventory::of(&report, &manifests),
-            )
-        };
         // Prefer the CLI's identical-tree restamp before resolve/analyze: a
         // batch whose bytes still match the latest generation (touch,
         // rewrite-same-content, empty HEAD move already handled above) must not
         // pay for a new generation or a full resolve. An empty store has no
         // generation to restamp — empty hashes matching empty hashes is not
         // that case.
-        if payload_is_current && self.store.latest_generation_id()?.is_some() {
+        if payload_is_current
+            && policy_stamp_matches
+            && self.store.latest_generation_id()?.is_some()
+        {
             let batch_hashes: std::collections::BTreeMap<String, u64> = extractions
                 .iter()
                 .map(|extraction| (extraction.file_path.clone(), extraction.content_hash))
                 .collect();
             let stored_hashes = self.store.latest_file_hashes()?;
+            let excluded_matches = match &excluded_by_policy {
+                Some(excluded) => *excluded == self.store.latest_excluded_by_policy()?,
+                None => true,
+            };
             if batch_hashes == stored_hashes
                 && inventory == self.store.latest_discovery_inventory()?
+                && excluded_matches
             {
                 self.store.restamp_latest_head(&head.sha)?;
                 self.store.clear_claimed_pending_paths(&succeeded)?;
@@ -1715,7 +1780,7 @@ impl Daemon {
                 DrainWriteScope::Full => (&extractions, Vec::new(), Vec::new()),
             };
         // Writer ownership has been held since before the base snapshot was read.
-        let generation_id = self.store.save_generation_with_metadata(
+        let (generation_id, _) = self.store.save_generation_timed_with_policy(
             write_input,
             &resolution,
             &analysis,
@@ -1737,6 +1802,8 @@ impl Daemon {
                 verify_every_row: false,
             },
             &head_sha,
+            excluded_by_policy.as_deref(),
+            Some(&policy_rule_set),
         )?;
 
         // Bound retention on the write path that runs most often. An always-on
@@ -1933,6 +2000,9 @@ impl Daemon {
                 if paths.is_empty() {
                     return;
                 }
+                if crate::diag::enabled() {
+                    crate::diag::event("t2c_callback", &format!("{paths:?}"));
+                }
                 watcher_state.activity.touch();
                 // K1(a): the watcher emits *absolute* paths while the connect-time
                 // sweep emits repo-relative ones, and the queue used to store both
@@ -1943,6 +2013,9 @@ impl Daemon {
                 note_watch_batch(&paths, &watcher_state.unapplied, |paths| {
                     Ok(store.enqueue_pending_paths_under_root(&enqueue_root, paths)?)
                 });
+                if crate::diag::enabled() {
+                    crate::diag::event("t2d_enqueued", &format!("{paths:?}"));
+                }
             },
             watch_backlog,
         )?;
@@ -2012,6 +2085,9 @@ impl Daemon {
         let maintenance_store = Arc::clone(&self.store);
         let _maintenance_task = AbortTaskOnDrop(tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(300));
+            // Skip the immediate t=0 tick so daemon startup does not emit a
+            // checkpoint and writer-lock write alongside initial reconcile.
+            interval.tick().await;
             loop {
                 interval.tick().await;
                 match maintenance_store.checkpoint_wal() {
@@ -2372,6 +2448,29 @@ impl Daemon {
                         }
                     };
                     next_attempt = tokio::time::Instant::now() + pause;
+                    if crate::diag::enabled() {
+                        if let Ok(n) = &drain_result {
+                            if *n > 0 {
+                                crate::diag::event(
+                                    "t4_drain_done",
+                                    &format!(
+                                        "drained={n} took_ms={} pause_ms={}",
+                                        drain_started.elapsed().as_millis(),
+                                        pause.as_millis()
+                                    ),
+                                );
+                            }
+                        } else if let Err(err) = &drain_result {
+                            crate::diag::event(
+                                "t4_drain_err",
+                                &format!(
+                                    "err={err} took_ms={} pause_ms={}",
+                                    drain_started.elapsed().as_millis(),
+                                    pause.as_millis()
+                                ),
+                            );
+                        }
+                    }
                     match drain_result {
                         // The drain read the shutdown flag before this loop's
                         // own shutdown arm won the select. That is the
@@ -2717,6 +2816,7 @@ fn refused_name_delta(
     candidate: &std::path::Path,
     name: String,
     reason: &'static str,
+    policy: &PathPolicy,
 ) -> anyhow::Result<PendingDelta> {
     let mut delta = PendingDelta::default();
     let metadata = match std::fs::symlink_metadata(candidate) {
@@ -2735,13 +2835,13 @@ fn refused_name_delta(
             .iter()
             .map(|(path, _)| path)
             .chain(discovery.skipped_paths.iter().map(|(path, _)| path))
-            .filter(|path| is_indexable_source(path));
+            .filter(|path| policy.evaluate(&format!("{name}/{path}")).is_indexable());
         for path in under {
             delta
                 .refused
                 .insert(format!("{name}/{path}"), reason.to_string());
         }
-    } else if is_indexable_source(&name) {
+    } else if policy.evaluate(&name).is_indexable() {
         delta.refused.insert(name, reason.to_string());
     }
     for path in delta.refused.keys() {
@@ -6903,6 +7003,93 @@ mod tests {
         assert!(
             resumed.is_ok(),
             "no walk ran after the queue went quiet; the verdict would stay null"
+        );
+    }
+
+    /// Idle ticks must not create or rewrite `devmap.sqlite.writer.lock` (or
+    /// open SQLite write transactions) inside the watched repository tree.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_drain_and_ticks_emit_zero_watched_path_writes() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("devmap-idle-zero-write-{stamp}"));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join("a.py"), "def a():\n    return 1\n").unwrap();
+        let root = root.canonicalize().unwrap();
+
+        let db_path = devmap_extract::paths::store_path(&root);
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let store = Store::open(&db_path).unwrap();
+        let lock_path = Store::writer_lock_path(&db_path);
+        let socket = std::path::PathBuf::from("/tmp").join(format!(
+            "devmap-idle-zw-{}-{}.sock",
+            std::process::id(),
+            stamp % 1_000_000
+        ));
+        let _ = fs::remove_file(&socket);
+
+        let daemon = Daemon::new(store, root.clone())
+            .with_store_path(db_path.clone())
+            .with_ipc_path(socket.clone())
+            .with_idle_poll(Duration::from_millis(20))
+            .with_max_idle(None);
+
+        // Drain the initial connect-time reconcile work first, then verify an
+        // idle `drain_pending_batch` does not create or touch the writer lock.
+        assert_eq!(daemon.reconcile_connect_time().unwrap(), 1);
+        assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+        let _ = fs::remove_file(&lock_path);
+        assert!(!lock_path.exists());
+        assert_eq!(daemon.drain_pending_batch().unwrap(), 0);
+        assert!(
+            !lock_path.exists(),
+            "idle drain_pending_batch must not create or touch {lock_path:?}"
+        );
+
+        let handle = daemon.clone();
+        let mut running = tokio::spawn(async move { daemon.run_loop().await });
+        tokio::select! {
+            biased;
+            () = handle.wait_until_serving() => {}
+            ended = &mut running => panic!("daemon exited before serving: {ended:?}"),
+        }
+        // Let startup reconcile settle before measuring idle ticks.
+        let settle = std::time::Instant::now();
+        let reader = Store::open(&db_path).unwrap();
+        while !reader.get_pending_paths().unwrap().is_empty()
+            && settle.elapsed() < Duration::from_secs(10)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = fs::remove_file(&lock_path);
+        let wal_path = db_path.with_extension("sqlite-wal");
+        let wal_before = fs::metadata(&wal_path)
+            .ok()
+            .and_then(|m| Some((m.len(), m.modified().ok()?)));
+
+        // Run ~15+ idle_poll ticks (20 ms each -> 400 ms).
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let lock_exists_after_idle = lock_path.exists();
+        let wal_after = fs::metadata(&wal_path)
+            .ok()
+            .and_then(|m| Some((m.len(), m.modified().ok()?)));
+
+        handle.request_shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(10), running).await;
+        let _ = fs::remove_file(&socket);
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(
+            !lock_exists_after_idle,
+            "idle run_loop ticks must not create or write {lock_path:?}"
+        );
+        assert_eq!(
+            wal_before, wal_after,
+            "idle run_loop ticks must not write to the WAL"
         );
     }
 }

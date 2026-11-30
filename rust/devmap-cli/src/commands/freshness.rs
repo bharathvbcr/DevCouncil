@@ -52,7 +52,16 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             // whole inventory is the expensive part, and a caller whose
             // head or file set has already moved has its answer.
             content_fingerprint: None,
-            unavailable_reason: String::new(),
+            inventory_capped_from: listing.capped_from,
+            unavailable_reason: listing
+                .capped_from
+                .map(|total| {
+                    format!(
+                        "inventory capped at {} of {total} files; a partial fingerprint is never fresh",
+                        listing.files.len()
+                    )
+                })
+                .unwrap_or_default(),
         },
     };
 
