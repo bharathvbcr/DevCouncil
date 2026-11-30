@@ -343,6 +343,13 @@ function collectNames(sf) {
       ) {
         declaredNames.add(name.text);
       }
+      // `const { goBack: back } = useNav()` is called as `back()`. The
+      // checker follows `back` to the property; without the local name here
+      // the call was skipped as `not_in_repo_name`, and the caller stayed
+      // covered, so DevMap's correct edge to `useNav.goBack` was judged wrong.
+      if (ts.isBindingElement(node) && node.propertyName && ts.isIdentifier(name)) {
+        declaredNames.add(name.text);
+      }
     }
     ts.forEachChild(node, visit);
   };
