@@ -265,6 +265,29 @@ pub(super) enum RadiusSide {
     FileCallees,
 }
 
+/// Most coverage-gap rows [`StoreQueryEngine::radius_corpus_gap`] reads to
+/// judge one walk. Past it the corpus clause is kept whole.
+const MAX_SCOPED_GAP_ROWS: usize = 4_096;
+
+/// Most reached host symbols whose string literals one walk reads.
+const MAX_SCOPED_LITERAL_SYMBOLS: usize = 512;
+
+/// Whether `path` is a Metal shader source — the only files whose entry points
+/// a host program names by string.
+fn is_metal_source(path: &str) -> bool {
+    devmap_extract::languages::detect_extractor_id(Path::new(path))
+        == Some(devmap_extract::languages::ExtractorId::Metal)
+}
+
+/// The families `devmap_extract::entry_names` reads kernel-name strings from:
+/// the languages a Metal host program is written in.
+fn names_metal_kernels(family: LangFamily) -> bool {
+    matches!(
+        family,
+        LangFamily::Rust | LangFamily::Swift | LangFamily::CStyle | LangFamily::Python
+    )
+}
+
 /// Most never-indexed paths an "outside index" answer names.
 const OUTSIDE_INDEX_SAMPLE: usize = 5;
 
@@ -952,6 +975,133 @@ impl StoreQueryEngine<'_> {
     /// receiver call whose method name no indexed symbol carries (`rows.length`,
     /// `mu.Unlock()`: 126,023 of ScholarLM's 200,790 untyped-receiver rows).
     ///
+    /// The corpus half of a walk's `walk_incomplete` ([`analysis_status_gap`]),
+    /// kept only when a file behind it could hold an edge of *this* walk.
+    ///
+    /// The reason [`Self::radius_attribution_gap`] gives for scoping the
+    /// attribution half holds for this one too. A partial read is a fact about
+    /// the repository, and stapled to every walk it said the same sentence on
+    /// every answer: on tessl (2026-12-01) every `impact` and `neighbors`
+    /// answer carried "the analysis is partial", although the 16 files behind
+    /// it were `.metal` and `.h` and the walk was over Rust, which neither can
+    /// call or be called from.
+    ///
+    /// A hole is a file the generation read incompletely or not at all: a
+    /// failed parse, a pattern recovery, a call-blind file, a partial parse
+    /// with a *charged* region (the kind that can hide a declaration or a
+    /// call), and a path discovery refused or held over the size limit. It
+    /// matters to the walk when its language family admits an edge into the
+    /// families the walk reached (toward callers) or the reached families
+    /// admit one into it (toward callees) — [`LangFamily::admits`], the
+    /// resolver's own rule — or when it is one of the files the walk reached.
+    /// Kernel names cross families in one direction only: a Metal entry point
+    /// is named by a string in a host language (`devmap_extract::entry_names`),
+    /// so a host-language hole matters to a walk toward a kernel's callers, and
+    /// a `.metal` hole to a walk from host code toward its callees.
+    ///
+    /// The clause comes back whole, never trimmed, whenever the check cannot
+    /// run: no generation, a summary that is not `Partial` (a timeout, or one
+    /// that could not be read), nothing reached, the generation gone, more
+    /// holes than [`MAX_SCOPED_GAP_ROWS`], the discovery inventory describing a
+    /// different generation, or a `Partial` verdict with no file behind it. A
+    /// check that could not run must not answer like one that found nothing.
+    pub(super) fn radius_corpus_gap(
+        &self,
+        generation: Option<u32>,
+        analysis: Option<&devmap_analyze::model::AnalysisDisclosure>,
+        reached: &BTreeSet<(String, String)>,
+        side: RadiusSide,
+        corpus: Option<String>,
+    ) -> anyhow::Result<Option<String>> {
+        use devmap_analyze::model::AnalysisStatus;
+        use devmap_analyze::ExtractionGap;
+        let Some(corpus) = corpus else {
+            return Ok(None);
+        };
+        let partial = analysis
+            .is_some_and(|analysis| matches!(analysis.status, AnalysisStatus::Partial { .. }));
+        let Some(generation) = generation.filter(|_| partial && !reached.is_empty()) else {
+            return Ok(Some(corpus));
+        };
+        let labels = [
+            ExtractionGap::ParseFailed,
+            ExtractionGap::PatternRecovered,
+            ExtractionGap::CallBlind,
+            ExtractionGap::PartialParse,
+        ]
+        .map(ExtractionGap::label);
+        let Some((rows, total)) =
+            self.store
+                .coverage_gap_rows_in(generation, &labels, MAX_SCOPED_GAP_ROWS)?
+        else {
+            return Ok(Some(corpus));
+        };
+        if total > rows.len() || self.store.latest_generation_id()? != Some(generation) {
+            return Ok(Some(corpus));
+        }
+        let inventory = self.store.latest_discovery_inventory()?;
+        let partial_label = ExtractionGap::PartialParse.label();
+        let holes: Vec<&str> = rows
+            .iter()
+            .filter(|(label, _, reason)| label != partial_label || reason.contains("; charged:"))
+            .map(|(_, path, _)| path.as_str())
+            .chain(
+                inventory
+                    .refusals
+                    .iter()
+                    .chain(inventory.over_limit.iter())
+                    .map(|row| row.path.as_str()),
+            )
+            .collect();
+        if holes.is_empty() {
+            return Ok(Some(corpus));
+        }
+        let mut families: Vec<LangFamily> = Vec::new();
+        for (_, file) in reached {
+            let family = family_of_path(file);
+            if !families.contains(&family) {
+                families.push(family);
+            }
+        }
+        let reached_kernel = reached.iter().any(|(_, file)| is_metal_source(file));
+        // Host code can lose a callee to a `.metal` hole only through a kernel
+        // name it writes as a string; a walk whose host symbols write none
+        // cannot. Past the bound, or with the generation gone, it is assumed.
+        let reached_host = match side {
+            RadiusSide::Callers => false,
+            RadiusSide::Callees | RadiusSide::FileCallees => {
+                let hosts: Vec<&str> = reached
+                    .iter()
+                    .filter(|(_, file)| names_metal_kernels(family_of_path(file)))
+                    .map(|(symbol, _)| symbol.as_str())
+                    .collect();
+                !hosts.is_empty()
+                    && (hosts.len() > MAX_SCOPED_LITERAL_SYMBOLS
+                        || self
+                            .store
+                            .writes_identifier_literal_in(generation, &hosts)?
+                            .unwrap_or(true))
+            }
+        };
+        let matters = |path: &str| {
+            if reached.iter().any(|(_, file)| file == path) {
+                return true;
+            }
+            let family = family_of_path(path);
+            match side {
+                RadiusSide::Callers => {
+                    families.iter().any(|reached| family.admits(*reached))
+                        || (reached_kernel && names_metal_kernels(family))
+                }
+                RadiusSide::Callees | RadiusSide::FileCallees => {
+                    families.iter().any(|reached| reached.admits(family))
+                        || (reached_host && is_metal_source(path))
+                }
+            }
+        };
+        Ok(holes.into_iter().any(matters).then_some(corpus))
+    }
+
     /// Falls back to the repository-wide sentence wherever the specific check
     /// cannot run — no generation on the index, a classification breakdown
     /// that is missing or inconsistent — because a check that could not run

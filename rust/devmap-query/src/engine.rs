@@ -549,18 +549,24 @@ impl<'a> StoreQueryEngine<'a> {
             }
             // The corpus half, then the sites written in this file that the
             // resolver could not bind — what this file's own list cannot show.
+            let this_file =
+                BTreeSet::from([(snapshot.file.path.clone(), snapshot.file.path.clone())]);
             let file_sites = self.radius_attribution_gap(
                 Some(snapshot.generation),
                 snapshot.analysis.as_ref(),
-                &BTreeSet::from([(snapshot.file.path.clone(), snapshot.file.path.clone())]),
+                &this_file,
                 RadiusSide::FileCallees,
+            )?;
+            let corpus = self.radius_corpus_gap(
+                Some(snapshot.generation),
+                snapshot.analysis.as_ref(),
+                &this_file,
+                RadiusSide::FileCallees,
+                analysis_status_gap(snapshot.analysis.as_ref()),
             )?;
             let coverage_gap = devmap_analyze::combine_reasons(
                 file_edge_coverage_gap(&snapshot.file.parse_outcome),
-                devmap_analyze::combine_reasons(
-                    analysis_status_gap(snapshot.analysis.as_ref()),
-                    file_sites,
-                ),
+                devmap_analyze::combine_reasons(corpus, file_sites),
             );
             self.cancel.check()?;
             let edges = snapshot
@@ -689,7 +695,13 @@ impl<'a> StoreQueryEngine<'a> {
         let (mut edges, rungs) = crate::rung::narrow(edges, min_rung);
         edges.sort_by(dependency_order);
         let coverage_gap = devmap_analyze::combine_reasons(
-            analysis_status_gap(index.analysis()),
+            self.radius_corpus_gap(
+                index.generation(),
+                index.analysis(),
+                &named,
+                RadiusSide::Callees,
+                analysis_status_gap(index.analysis()),
+            )?,
             self.radius_attribution_gap(
                 index.generation(),
                 index.analysis(),
@@ -1237,8 +1249,15 @@ impl<'a> StoreQueryEngine<'a> {
                     .chain(query_file(to))
                     .chain(walked.iter().map(|(_, file)| file.as_str())),
             )?;
+            let corpus = self.radius_corpus_gap(
+                index.generation(),
+                index.analysis(),
+                &walked,
+                radius_side,
+                analysis_status_gap(index.analysis()),
+            )?;
             let coverage_gap = devmap_analyze::combine_reasons(
-                devmap_analyze::combine_reasons(analysis_status_gap(index.analysis()), attribution),
+                devmap_analyze::combine_reasons(corpus, attribution),
                 call_blind.reason(),
             );
             let unavailable = |reason: String| {
@@ -1702,8 +1721,8 @@ impl<'a> StoreQueryEngine<'a> {
             // are exactly what this answer cannot show. Ask about the resolved
             // symbol(s) when known, falling back to the query text. (Toward
             // callers, `attach_unresolved_namesakes` asks.)
-            let coverage_gap = if reverse {
-                coverage_gap
+            let start_gap = if reverse {
+                None
             } else {
                 let named: Option<(RadiusSide, BTreeSet<(String, String)>)> =
                     if !indexed_in.is_empty() {
@@ -1723,18 +1742,20 @@ impl<'a> StoreQueryEngine<'a> {
                         }
                     };
                 match named {
-                    Some((side, keys)) => devmap_analyze::combine_reasons(
-                        coverage_gap,
-                        self.radius_attribution_gap(
-                            index.generation(),
-                            index.analysis(),
-                            &keys,
-                            side,
-                        )?,
-                    ),
-                    None => coverage_gap,
+                    Some((side, keys)) => self.radius_attribution_gap(
+                        index.generation(),
+                        index.analysis(),
+                        &keys,
+                        side,
+                    )?,
+                    None => None,
                 }
             };
+            // A leaf read whole reached only itself, so the corpus half is
+            // scoped to it as any walk's is; a target that could not be looked
+            // at keeps the corpus half whole.
+            let unscoped_gap =
+                devmap_analyze::combine_reasons(coverage_gap.clone(), start_gap.clone());
             let files: BTreeSet<&str> = indexed_in.iter().map(|(_, file)| file.as_str()).collect();
             // The files `call_blind` already read, when the target named its
             // file; a bare name is resolved to files only now, and read once.
@@ -1745,6 +1766,21 @@ impl<'a> StoreQueryEngine<'a> {
             };
             let read_whole = !files.is_empty() && files.iter().all(|file| checked.contains(*file));
             if read_whole {
+                let leaf: BTreeSet<(String, String)> = indexed_in.iter().cloned().collect();
+                let coverage_gap = devmap_analyze::combine_reasons(
+                    self.radius_corpus_gap(
+                        index.generation(),
+                        index.analysis(),
+                        &leaf,
+                        if reverse {
+                            RadiusSide::Callers
+                        } else {
+                            RadiusSide::Callees
+                        },
+                        coverage_gap,
+                    )?,
+                    start_gap,
+                );
                 let (edges, rungs) = crate::rung::narrow(Vec::new(), min_rung);
                 let mut response = budget_take(edges, req.token_budget, |_| EDGE_TOKENS);
                 response.rungs = Some(rungs);
@@ -1765,6 +1801,7 @@ impl<'a> StoreQueryEngine<'a> {
                 Some(blind) => format!("{target} has no indexed traversal start: {blind}"),
                 None => format!("{target} has no indexed traversal start"),
             };
+            let coverage_gap = unscoped_gap;
             let mut response = unavailable_response(ResolutionAvailability::Unavailable {
                 reason: reason.clone(),
             });
@@ -1816,18 +1853,23 @@ impl<'a> StoreQueryEngine<'a> {
         // would report a distribution of whatever happened to fit, and would
         // spend the budget on edges it was about to discard.
         let (traversed, rungs) = crate::rung::narrow(traversed, min_rung);
+        let reached = reached_by(starts.into_iter().collect(), &traversed);
+        let side = if reverse {
+            RadiusSide::Callers
+        } else {
+            RadiusSide::Callees
+        };
+        // Up to here `coverage_gap` is the corpus half alone (the start-less
+        // exits above returned), so it is scoped to what this walk reached.
         let coverage_gap = devmap_analyze::combine_reasons(
-            coverage_gap,
-            self.radius_attribution_gap(
+            self.radius_corpus_gap(
                 index.generation(),
                 index.analysis(),
-                &reached_by(starts.into_iter().collect(), &traversed),
-                if reverse {
-                    RadiusSide::Callers
-                } else {
-                    RadiusSide::Callees
-                },
+                &reached,
+                side,
+                coverage_gap,
             )?,
+            self.radius_attribution_gap(index.generation(), index.analysis(), &reached, side)?,
         );
         // Also before the budget, and for the same reason: the bands describe
         // the population the walk reached, not the slice that fitted. They are
@@ -2457,7 +2499,15 @@ impl<'a> StoreQueryEngine<'a> {
             &reached,
             RadiusSide::Callers,
         )?;
-        walk.coverage_gap = devmap_analyze::combine_reasons(walk.coverage_gap.take(), radius);
+        // `walk.coverage_gap` holds the corpus half alone until here.
+        let corpus = self.radius_corpus_gap(
+            index.generation(),
+            index.analysis(),
+            &reached,
+            RadiusSide::Callers,
+            walk.coverage_gap.take(),
+        )?;
+        walk.coverage_gap = devmap_analyze::combine_reasons(corpus, radius);
         Ok(walk)
     }
 

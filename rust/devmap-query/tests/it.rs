@@ -39,6 +39,8 @@ mod a_spent_bound_names_every_repository_it_did_not_examine;
 #[cfg(feature = "parse")]
 mod a_traversal_over_a_hole_says_so;
 #[cfg(feature = "parse")]
+mod a_walk_carries_only_the_corpus_holes_it_could_cross;
+#[cfg(feature = "parse")]
 mod a_walk_names_only_the_gaps_it_touches;
 #[cfg(feature = "parse")]
 mod a_wrapped_callback_is_a_function;
