@@ -5984,14 +5984,21 @@ mod cache_open_stat_and_poison_tests {
         }
 
         // Pinned mode unlinked without replacement preserves explain_absence.
-        let pinned = StoreSlot::new(&store_path);
-        pinned.open_for_call(None).expect("pinned cold open");
-        std::fs::remove_file(&store_path).unwrap();
-        let missing_err = pinned
-            .open_for_call(None)
-            .err()
-            .expect("unlinked pinned store must report absence");
-        assert!(missing_err.contains("no devmap index"), "{missing_err}");
+        // Unix only, like the unlink above: the slots above and this one hold
+        // the store open, and Windows refuses to delete a file SQLite holds
+        // (it opens without FILE_SHARE_DELETE; os error 32), so there a store
+        // cannot be unlinked under a cached handle at all.
+        #[cfg(unix)]
+        {
+            let pinned = StoreSlot::new(&store_path);
+            pinned.open_for_call(None).expect("pinned cold open");
+            std::fs::remove_file(&store_path).unwrap();
+            let missing_err = pinned
+                .open_for_call(None)
+                .err()
+                .expect("unlinked pinned store must report absence");
+            assert!(missing_err.contains("no devmap index"), "{missing_err}");
+        }
     }
 
     async fn call_status(slot: &Arc<StoreSlot>) -> Option<Value> {
