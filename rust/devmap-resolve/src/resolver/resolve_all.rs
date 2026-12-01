@@ -2568,6 +2568,20 @@ impl Resolver {
                 }
 
                 for reference in &ext.references {
+                    // A Rust field's wrapper slot (`model::RUST_HELD_BY`) or
+                    // `Weak` upgrade slot (`model::RUST_WEAK_UPGRADE`) is a fact
+                    // `index_extractions` already filed for receiver typing, not
+                    // a use of a type: the field's own reference names the type
+                    // it holds. Read here it ledgered `Arc` and `Box` and drew a
+                    // second edge from the same span.
+                    if reference.kind == ReferenceKind::Type
+                        && reference.assigned_to.as_deref().is_some_and(|slot| {
+                            slot.ends_with(devmap_extract::model::RUST_HELD_BY)
+                                || slot.ends_with(devmap_extract::model::RUST_WEAK_UPGRADE)
+                        })
+                    {
+                        continue;
+                    }
                     if matches!(
                         reference.kind,
                         ReferenceKind::Call | ReferenceKind::Constructor | ReferenceKind::JsxTag

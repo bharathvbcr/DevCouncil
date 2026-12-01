@@ -216,3 +216,67 @@ fn a_local_bound_by_a_clone_has_the_type_it_cloned() {
         assert!(binds(body, "GpuRuntime.host_access"), "unbound: {body}");
     }
 }
+
+/// A field's wrapper slot (`model::RUST_HELD_BY`) and `Weak` upgrade slot
+/// (`model::RUST_WEAK_UPGRADE`) are facts for typing a receiver, not uses of
+/// a type: the field's own reference already names the type it holds. Resolved
+/// as references, the first drew an edge to an in-repo `Arc` namesake or
+/// filed `Arc` in the ledger, and the second drew a second edge to the
+/// target from the same span.
+#[test]
+fn a_fields_wrapper_and_upgrade_slots_are_not_references() {
+    let shadow = "pub struct Arc;\npub struct Weak;\n";
+    let holder = "use std::sync::{Arc, Weak};\nuse crate::runtime::GpuRuntime;\npub struct Holder { pub rt: Arc<GpuRuntime>, pub w: Weak<GpuRuntime>, pub b: Box<Arc<GpuRuntime>> }\n";
+    let extractions: Vec<Extraction> = [
+        ("src/runtime.rs", RUNTIME),
+        ("src/shadow.rs", shadow),
+        ("src/holder.rs", holder),
+    ]
+    .iter()
+    .map(|(path, source)| extract_file(path, source))
+    .collect();
+    let is_slot = |slot: Option<&str>| {
+        slot.is_some_and(|slot| {
+            slot.ends_with(devmap_extract::model::RUST_HELD_BY)
+                || slot.ends_with(devmap_extract::model::RUST_WEAK_UPGRADE)
+        })
+    };
+    let slots = extractions
+        .iter()
+        .flat_map(|ext| &ext.references)
+        .filter(|reference| is_slot(reference.assigned_to.as_deref()))
+        .count();
+    assert!(
+        slots >= 3,
+        "the fixture must carry slot references: {slots}"
+    );
+    let mut stripped = extractions.clone();
+    for ext in &mut stripped {
+        ext.references
+            .retain(|reference| !is_slot(reference.assigned_to.as_deref()));
+    }
+    let answer = |extractions: &[Extraction]| {
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(extractions);
+        let result = resolver.resolve_all(extractions).unwrap();
+        let mut edges: Vec<String> = result
+            .edges
+            .iter()
+            .map(|edge| {
+                format!(
+                    "{} -{:?}-> {}",
+                    edge.source_symbol, edge.edge_kind, edge.target_symbol
+                )
+            })
+            .collect();
+        edges.sort();
+        let mut rows: Vec<String> = result
+            .unresolved
+            .iter()
+            .map(|row| format!("{} {:?} {}", row.source_symbol, row.kind, row.callee_name))
+            .collect();
+        rows.sort();
+        (edges, rows)
+    };
+    assert_eq!(answer(&extractions), answer(&stripped));
+}
