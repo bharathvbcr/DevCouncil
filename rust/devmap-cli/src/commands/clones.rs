@@ -30,12 +30,8 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         min_nodes,
         path,
     } = args;
-    if path
-        .as_deref()
-        .is_some_and(|path| path.trim_matches(['.', '/']).is_empty())
-    {
-        anyhow::bail!("--path must name a repository-relative file or directory, got {path:?}");
-    }
+    // `--path` is checked by the engine (`devmap_query::clone_path_scope`),
+    // which also knows the indexed root an absolute path must lie under.
     let store = open_for_read(cli)?;
     // `value_parser` has already rejected anything but the two names,
     // so a `None` here can only be "no filter requested".

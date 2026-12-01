@@ -2700,9 +2700,36 @@ impl<'a> StoreQueryEngine<'a> {
                 self.store.latest_clone_candidates()?
             };
             self.cancel.check()?;
+            let under = match under {
+                None => None,
+                Some(raw) => {
+                    let root = self.latest_repo_root()?;
+                    let scope = clone_path_scope(raw, root.as_deref()).map_err(anyhow::Error::msg)?;
+                    // Asked of the candidates first, then of every indexed file:
+                    // a file with no signed body is still a path the caller may
+                    // name, and its answer is "no groups" rather than a refusal.
+                    let indexed = candidates
+                        .iter()
+                        .any(|candidate| devmap_analyze::path_is_under(&candidate.file_path, &scope))
+                        || self.latest_scope_inputs()?.is_some_and(|(_, _, files)| {
+                            files
+                                .iter()
+                                .any(|(path, _)| devmap_analyze::path_is_under(path, &scope))
+                        });
+                    if !indexed {
+                        anyhow::bail!(
+                            "clone path {raw:?}: no indexed file is under {scope:?}, so a report \
+                             narrowed to it would be empty for want of a file, not for want of \
+                             duplicates; name a repository-relative file or directory the index holds"
+                        );
+                    }
+                    Some(scope)
+                }
+            };
             let summary = group_clones(&candidates, unsigned);
-            let touched =
-                under.map(|under| devmap_analyze::clone_signatures_under(&candidates, under));
+            let touched = under
+                .as_deref()
+                .map(|under| devmap_analyze::clone_signatures_under(&candidates, under));
             let matching: Vec<_> = summary
                 .groups
                 .into_iter()
@@ -4190,6 +4217,63 @@ pub fn parse_clone_kind(name: &str) -> Option<devmap_analyze::CloneKind> {
         "structural" => Some(devmap_analyze::CloneKind::Structural),
         _ => None,
     }
+}
+
+/// The repository-relative path a `clones` report is narrowed to, or why the
+/// one asked for cannot narrow it.
+///
+/// The one owner of the rule, so the CLI, the IPC validator and the engine
+/// cannot refuse different paths. A leading `./` and a trailing `/` are
+/// spelling. Refused: a path naming the whole repository (empty, `.`, `/`),
+/// which would keep every group while the caller reads the answer as
+/// narrowed; a `..` component, which a repository-relative path never needs;
+/// and an absolute path, unless `repo_root` is given and it lies under it, in
+/// which case it is the relative path it denotes — the convention
+/// `contained_repo_path` follows for the other path-taking commands.
+pub fn clone_path_scope(raw: &str, repo_root: Option<&str>) -> Result<String, String> {
+    let whole = || {
+        format!(
+            "clone path {raw:?} names the whole repository; omit it to see every group, or name a \
+             repository-relative file or directory"
+        )
+    };
+    let relative = if Path::new(raw).is_absolute() {
+        let Some(root) = repo_root else {
+            return Err(format!(
+                "clone path {raw:?} is absolute, and this index records no repository root to \
+                 place it under; name a repository-relative file or directory"
+            ));
+        };
+        match Path::new(raw).strip_prefix(root) {
+            Ok(rest) if rest.as_os_str().is_empty() => return Err(whole()),
+            Ok(rest) => rest.to_string_lossy().into_owned(),
+            Err(_) => {
+                return Err(format!(
+                    "clone path {raw:?} is absolute and outside the indexed repository ({root})"
+                ))
+            }
+        }
+    } else {
+        raw.to_string()
+    };
+    if Path::new(&relative)
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "clone path {raw:?} has a `..` component; name a repository-relative file or \
+             directory without one"
+        ));
+    }
+    let mut scope = relative.as_str();
+    while let Some(rest) = scope.strip_prefix("./") {
+        scope = rest;
+    }
+    let scope = scope.trim_end_matches('/');
+    if scope.is_empty() || scope == "." {
+        return Err(whole());
+    }
+    Ok(scope.to_string())
 }
 
 /// Token cost of one clone group: a header line plus one line per member.

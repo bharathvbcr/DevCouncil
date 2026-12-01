@@ -1182,13 +1182,12 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                     ));
                 }
             }
-            // An empty path, `.` or `/` would keep every group while the
-            // caller reads the answer as narrowed; refused instead.
-            if let Some(path) = path {
-                if path.trim_matches(['.', '/']).is_empty() {
-                    return Err(format!(
-                        "clone path must name a repository-relative file or directory, got {path:?}"
-                    ));
+            // Refused here when the rule can decide without the store: an
+            // empty path, `.` or `/`, or a `..` component. An absolute path
+            // needs the indexed root, which the engine reads.
+            if let Some(path) = path.as_deref() {
+                if !std::path::Path::new(path).is_absolute() {
+                    devmap_query::clone_path_scope(path, None)?;
                 }
             }
             (path.as_deref().unwrap_or(""), *budget, 1, None)

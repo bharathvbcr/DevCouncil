@@ -469,9 +469,79 @@ fn clones_under_a_path_reach_that_files_groups_and_list_every_member() {
     );
     assert!(wide_groups.groups.items[0].members_omitted > 0);
 
-    // A prefix is a directory boundary, not a string prefix.
-    let none = engine.clones(1_000_000, exact, 0, Some("a/step")).unwrap();
-    assert_eq!(none.groups.total, 0, "{:?}", none.groups.items);
+    // A prefix is a directory boundary, not a string prefix: `a/step` holds
+    // no indexed file, so it is refused rather than matched to
+    // `a/step.rs.py` or answered as an empty, clean report.
+    let none = engine.clones(1_000_000, exact, 0, Some("a/step"));
+    assert!(
+        none.as_ref()
+            .is_err_and(|error| error.to_string().contains("no indexed file")),
+        "{none:?}"
+    );
+}
+
+/// A path the report cannot be narrowed to is refused, never answered.
+///
+/// An empty group list under a path nothing is indexed under reads as "no
+/// duplicates there", which is the same answer a typo, a `..` that climbs out
+/// of the repository, or an absolute path elsewhere on the machine got.
+#[test]
+fn clones_under_a_path_outside_the_index_are_refused() {
+    use devmap_store::Store;
+
+    let body = "def advance(rows, rate):\n    total = 0\n    for row in rows:\n        if row.active:\n            total += row.amount * rate\n    return total\n";
+    let extractions = vec![
+        extract_file("a/step.py", body),
+        extract_file("b/step.py", body),
+    ];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    let store = Store::open_in_memory().unwrap();
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .unwrap();
+    let engine = StoreQueryEngine::new(&store);
+
+    for (path, why) in [
+        ("nowhere/", "no indexed file"),
+        ("a/../b/step.py", ".."),
+        ("../a/step.py", ".."),
+        ("/etc/passwd", "absolute"),
+        ("./", "whole repository"),
+        ("", "whole repository"),
+    ] {
+        let answer = engine.clones(1_000_000, None, 0, Some(path));
+        assert!(
+            answer
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains(why)),
+            "{path:?} must be refused naming {why:?}: {answer:?}"
+        );
+    }
+    // An absolute path is the relative path it denotes under the indexed root.
+    let root = Some("/repo");
+    assert_eq!(
+        devmap_query::clone_path_scope("/repo/a/", root),
+        Ok("a".to_string())
+    );
+    for (path, why) in [("/repo", "whole repository"), ("/other/a", "outside")] {
+        let refused = devmap_query::clone_path_scope(path, root);
+        assert!(
+            refused.as_ref().is_err_and(|error| error.contains(why)),
+            "{path:?}: {refused:?}"
+        );
+    }
+    // The forms that do name an indexed file still answer.
+    for path in ["a/step.py", "./a/", "a"] {
+        let answer = engine.clones(1_000_000, None, 0, Some(path)).unwrap();
+        assert_eq!(
+            answer.groups.total, 1,
+            "{path:?}: {:?}",
+            answer.groups.items
+        );
+    }
 }
 
 /// With nothing built, the report says so instead of reporting a clean tree.
