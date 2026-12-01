@@ -252,6 +252,18 @@ fn counts_the_rows_do_not_match_keep_the_clause() {
 }
 
 #[test]
+fn a_charged_partial_parse_the_rows_do_not_hold_keeps_the_clause() {
+    rust_walk_keeps_the_clause(
+        "a charged partial parse with no row is a hole nobody can place",
+        |analysis| {
+            if let Some(causes) = analysis.partial_causes.as_mut() {
+                causes.partial_charged += 1;
+            }
+        },
+    );
+}
+
+#[test]
 fn unmeasured_discovery_keeps_the_clause() {
     rust_walk_keeps_the_clause(
         "a refusal that was never counted has no row, and could be a Rust file",

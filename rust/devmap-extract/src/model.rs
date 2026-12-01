@@ -1234,6 +1234,16 @@ pub const RUST_WEAK_UPGRADE: &str = ".upgrade";
 /// so the slot cannot collide with a real field chain.
 pub const RUST_HELD_BY: &str = ".<held_by>";
 
+/// Whether a reference's `assigned_to` names one of the receiver-typing slots
+/// a field files beside its own type (`RUST_HELD_BY`, `RUST_WEAK_UPGRADE`)
+/// rather than a binding. Such a reference is a fact the resolver indexes for
+/// typing receivers, never a use of the type it names: the field's own
+/// reference is that use, and a reader counting uses must skip the slot.
+pub fn is_receiver_slot(assigned_to: Option<&str>) -> bool {
+    assigned_to
+        .is_some_and(|slot| slot.ends_with(RUST_HELD_BY) || slot.ends_with(RUST_WEAK_UPGRADE))
+}
+
 /// The binder hint for a Rust local bound to a clone of a plain path:
 /// `let r = self.rt.clone()` and `let r = Arc::clone(&self.rt)` hand the
 /// resolver `self.rt.clone()`. `Clone::clone` returns `Self`, so the local

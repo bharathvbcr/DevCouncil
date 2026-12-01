@@ -235,12 +235,7 @@ fn a_fields_wrapper_and_upgrade_slots_are_not_references() {
     .iter()
     .map(|(path, source)| extract_file(path, source))
     .collect();
-    let is_slot = |slot: Option<&str>| {
-        slot.is_some_and(|slot| {
-            slot.ends_with(devmap_extract::model::RUST_HELD_BY)
-                || slot.ends_with(devmap_extract::model::RUST_WEAK_UPGRADE)
-        })
-    };
+    let is_slot = devmap_extract::model::is_receiver_slot;
     let slots = extractions
         .iter()
         .flat_map(|ext| &ext.references)

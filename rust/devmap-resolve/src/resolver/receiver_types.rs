@@ -1302,7 +1302,10 @@ impl Resolver {
         let owner_file = imported.or_else(|| {
             // A file that imports the name from outside the index, or from a
             // local module the index does not hold, has said which `owner` it
-            // means, and the in-repo struct of that name is not it.
+            // means, and the in-repo struct of that name is not it. A glob
+            // import from either counts too: a name a Rust file neither declares
+            // nor imports by name is in scope only through a glob, and that one
+            // may be where it comes from.
             if self.names_a_non_local_import(file, &owner) {
                 return None;
             }

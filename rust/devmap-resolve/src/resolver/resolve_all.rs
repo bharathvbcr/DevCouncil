@@ -2573,10 +2573,7 @@ impl Resolver {
                     // it holds. Read here it ledgered `Arc` and `Box` and drew a
                     // second edge from the same span.
                     if reference.kind == ReferenceKind::Type
-                        && reference.assigned_to.as_deref().is_some_and(|slot| {
-                            slot.ends_with(devmap_extract::model::RUST_HELD_BY)
-                                || slot.ends_with(devmap_extract::model::RUST_WEAK_UPGRADE)
-                        })
+                        && devmap_extract::model::is_receiver_slot(reference.assigned_to.as_deref())
                     {
                         continue;
                     }
