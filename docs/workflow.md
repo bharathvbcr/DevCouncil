@@ -30,6 +30,13 @@ Run those tests through the lane wrapper, which writes a `go.work` in the
 worktree's private git dir (nothing in the tree changes) and points the linker
 at the main checkout's archive. In the main checkout it is a no-op.
 
+The archive is found only through `CGO_LDFLAGS`: `gussetfn` carries no
+`#cgo -L`, because Go 1.26.11 and 1.27.4 (GO-2026-6853) refuse a `#cgo -L`
+directory local to the build that holds a library with LLVM bitcode, and every
+Rust staticlib does. In the main checkout a bare `go test` of those packages
+therefore does not link; run it under
+`eval "$(rust/gusset-engine/cgo-env.sh --export)"` or through `npm run ci:local`.
+
 ```bash
 node scripts/lane-env.mjs -- go -C backend/go_orchestrator test ./cmd/devcouncil/... -count=1
 node scripts/lane-env.mjs --help
@@ -45,8 +52,9 @@ editing the engine, `--engine-dir <dir>` links `<dir>/libgusset.a` unchecked,
 with a warning. A lane cannot build its own archive unless a gusset checkout is
 reachable at `../../../gusset` from the lane (the engine's Cargo path
 dependency), so in practice a lane uses main's stamped archive or
-`--engine-dir`. The sibling gusset must be at the setup-gusset pin. The two
-linker "search path ... not found" warnings are harmless. Do not hand-roll a
+`--engine-dir`. The sibling gusset must be at the setup-gusset pin. The
+linker's "search path ... not found" warning for gusset's own `target/gusset`
+is harmless. Do not hand-roll a
 `-modfile`.
 
 ## Connect the chosen host

@@ -250,6 +250,10 @@ fn make_tree_writable(path: &Path) {
         #[cfg(not(unix))]
         {
             if let Ok(mut perms) = fs::metadata(path).map(|m| m.permissions()) {
+                // Off unix this clears the read-only attribute and nothing
+                // else; the lint's world-writable hazard is the unix mode
+                // path, which the branch above already takes with `from_mode`.
+                #[allow(clippy::permissions_set_readonly_false)]
                 perms.set_readonly(false);
                 let _ = fs::set_permissions(path, perms);
             }
@@ -1071,7 +1075,7 @@ impl World {
                 }
                 let lane_root = lane.root.clone();
                 let admitted_gen = lane.admitted_gen;
-                let stacked = match StackedStore::open(&lane_root) {
+                let mut stacked = match StackedStore::open(&lane_root) {
                     Ok(s) => s,
                     Err(e) => {
                         return StepOutcome::CheckFailed(CheckFailure::new(

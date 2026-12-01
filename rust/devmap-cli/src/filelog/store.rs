@@ -149,8 +149,23 @@ pub(crate) fn ensure_dir(dir: &Path) -> io::Result<()> {
 /// second hard link is refused because appending to it would also write
 /// wherever the other name lives.
 pub(crate) fn open_append(path: &Path) -> io::Result<File> {
+    open_plain(path, false)
+}
+
+/// [`open_append`] for the rotation lock sidecar, with read access as well.
+///
+/// `File::try_lock` is `LockFileEx` on Windows, which needs a handle with
+/// read or write *data* access. An append-only handle has neither (std asks
+/// for `FILE_GENERIC_WRITE & !FILE_WRITE_DATA`), so every lock attempt failed
+/// with `ERROR_ACCESS_DENIED` and no live file on Windows ever rotated. On
+/// Unix `flock` takes any descriptor; the extra read access changes nothing.
+fn open_lock(path: &Path) -> io::Result<File> {
+    open_plain(path, true)
+}
+
+fn open_plain(path: &Path, read: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
-    options.append(true).create(true);
+    options.read(read).append(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -244,7 +259,7 @@ fn free_archive_name(dir: &Path, stem: &str, stamp: &str) -> io::Result<PathBuf>
 /// Take the `<stem>.log.lock` advisory lock, waiting a bounded time. `None`
 /// when another process keeps it: the caller skips rotating and appends on.
 fn acquire_rotation_lock(dir: &Path, stem: &str) -> io::Result<Option<File>> {
-    let lock = open_append(&dir.join(format!("{stem}.log.lock")))?;
+    let lock = open_lock(&dir.join(format!("{stem}.log.lock")))?;
     for attempt in 0..20 {
         match lock.try_lock() {
             Ok(()) => return Ok(Some(lock)),
@@ -479,4 +494,30 @@ pub(crate) fn tail(dir: &Path, stem: &str, count: usize) -> io::Result<Vec<Strin
     }
     let skip = lines.len().saturating_sub(count);
     Ok(lines.split_off(skip))
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use std::io::Read;
+
+    use super::*;
+
+    /// The handle the rotation lock is taken on can read: `LockFileEx` (what
+    /// `try_lock` is on Windows) refuses one that cannot read or write data,
+    /// and append-only is neither. Read access is the part a Unix run can see.
+    #[test]
+    fn the_rotation_lock_is_taken_on_a_handle_that_can_read() {
+        let dir =
+            std::env::temp_dir().join(format!("devmap-filelog-lockhandle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lock = acquire_rotation_lock(&dir, STEM_SERVING)
+            .unwrap()
+            .expect("an uncontended lock is taken");
+        let mut byte = [0u8; 1];
+        let read = (&lock).read(&mut byte);
+        assert!(read.is_ok(), "the lock handle cannot read: {read:?}");
+        drop(lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
