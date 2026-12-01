@@ -2066,6 +2066,13 @@ pub(super) fn generic_declaration_name(node: Node, source: &str) -> Option<Strin
 /// `kernel`-typed parameter or an address space further along the signature can
 /// never promote an ordinary helper to an entry point.
 pub(crate) fn metal_shader_entry_reason_of(node: Node, source: &str) -> Option<&'static str> {
+    metal_entry_reason_at_head(node, source)
+        .or_else(|| metal_entry_reason_before_name(node, source))
+}
+
+/// The leading-bytes read [`metal_shader_entry_reason_of`] tries first: the
+/// declaration as the grammar delimited it, when it begins with the qualifier.
+fn metal_entry_reason_at_head(node: Node, source: &str) -> Option<&'static str> {
     const HEAD_WINDOW: usize = 256;
     let start = node.start_byte();
     let end = node.end_byte().min(start + HEAD_WINDOW);
@@ -2081,6 +2088,106 @@ pub(crate) fn metal_shader_entry_reason_of(node: Node, source: &str) -> Option<&
         .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
         .collect();
     crate::wiring::metal_shader_entry_reason(&word)
+}
+
+/// How many leaves the specifier walk in [`metal_entry_reason_before_name`]
+/// reads before giving up. A specifier run is a handful of tokens
+/// (`[[kernel, max_total_threads_per_threadgroup(256)]] void`); the bound only
+/// stops an adversarial file from turning one declaration into unbounded work.
+const MAX_SPECIFIER_LEAVES: usize = 64;
+
+/// The entry qualifier written in the specifier run directly before the
+/// declared name, read from the tree's leaves rather than from the
+/// declaration's own first bytes.
+///
+/// The leading read misses a kernel whose declaration the grammar started
+/// somewhere else. Metal sources stamp kernels with function-like macros
+/// written with no trailing `;` (`MK(copy_f32, float)` on its own line).
+/// `tree-sitter-cpp` cannot end that statement, so it folds the following
+/// lines into it, and the `function_definition` it recovers no longer starts
+/// at `kernel`: it starts at the macro call or at `void`, with `kernel`
+/// inside it or stranded in an ERROR node beside it. Measured on tessl
+/// (2026-12-01): `zero_f32`, `eg2t_resid_add_bf16_copy`,
+/// `matmul2d_tensorops_tn_splitk_f32` and `qwen35_moment_q8_encode` were read
+/// as helpers, so the host's `rt.pipeline("…")` strings bound to nothing and
+/// `dead` listed all four.
+///
+/// Walks back one leaf at a time from the name: over words, `*`, `&` and
+/// `::`, and over a whole `[[ … ]]` attribute group, whose words are read.
+/// Anything else ends the run — a comment, `)`, `;`, `}`, `,`, `>`, a
+/// preprocessor line — so a `kernel` in a comment, in a macro's arguments or
+/// in an earlier declaration can never promote a helper.
+fn metal_entry_reason_before_name(node: Node, source: &str) -> Option<&'static str> {
+    let mut leaf = previous_leaf(declared_name_leaf(node)?)?;
+    let mut bracket_depth = 0usize;
+    for _ in 0..MAX_SPECIFIER_LEAVES {
+        let text = get_node_text(leaf, source);
+        let text = text.trim();
+        let is_word = !text.is_empty()
+            && text
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+        if leaf.kind() == "comment" {
+            return None;
+        }
+        match text {
+            "]]" => bracket_depth += 2,
+            "]" => bracket_depth += 1,
+            "[[" | "[" if bracket_depth > 0 => {
+                bracket_depth = bracket_depth.saturating_sub(text.len());
+            }
+            // A zero-width MISSING token has no text and says nothing.
+            "" => {}
+            _ if is_word => {
+                if let Some(reason) = crate::wiring::metal_shader_entry_reason(text) {
+                    return Some(reason);
+                }
+            }
+            "*" | "&" | "::" => {}
+            // Inside an attribute group its arguments are skipped, not judged:
+            // `max_total_threads_per_threadgroup(256)` is part of the run.
+            _ if bracket_depth > 0 => {}
+            _ => return None,
+        }
+        leaf = previous_leaf(leaf)?;
+    }
+    None
+}
+
+/// The leaf that spells a C-family function definition's own name: the
+/// innermost node down its `declarator` chain, and a qualified name's `name`.
+fn declared_name_leaf(node: Node) -> Option<Node> {
+    let mut current = node;
+    for _ in 0..MAX_SPECIFIER_LEAVES {
+        match current.child_by_field_name("declarator") {
+            Some(inner) => current = inner,
+            None => break,
+        }
+    }
+    if let Some(name) = current.child_by_field_name("name") {
+        current = name;
+    }
+    (current.id() != node.id() && current.child_count() == 0).then_some(current)
+}
+
+/// The leaf immediately before `node` in document order, crossing out of
+/// ERROR nodes and statement boundaries alike; comments are leaves too.
+fn previous_leaf(node: Node) -> Option<Node> {
+    let mut current = node;
+    for _ in 0..MAX_SPECIFIER_LEAVES {
+        if let Some(previous) = current.prev_sibling() {
+            let mut leaf = previous;
+            for _ in 0..MAX_SPECIFIER_LEAVES {
+                match leaf.child_count() {
+                    0 => return Some(leaf),
+                    count => leaf = leaf.child(count - 1)?,
+                }
+            }
+            return None;
+        }
+        current = bounded_parent(current)?;
+    }
+    None
 }
 
 /// The decorator on a Python function whose root name is a parameter of an

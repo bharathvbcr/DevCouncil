@@ -627,3 +627,66 @@ fn a_rust_const_kernel_name_is_bound_to_its_item() {
         ]
     );
 }
+
+/// A kernel written right after function-like macro calls with no trailing
+/// `;` is still an entry point, and the macro line never makes a helper one.
+///
+/// The shape of tessl's `kernels/utils.metal` (2026-12-01): stamping macros
+/// on their own lines, then `kernel void zero_f32(`. The C++ grammar cannot
+/// end the macro statement, folds the next lines into it, and the recovered
+/// `function_definition` no longer begins at `kernel`. Read from the
+/// declaration's first bytes, `zero_f32` came back a helper, the host's
+/// `rt.pipeline("zero_f32")` bound to nothing, and `dead` listed it.
+///
+/// The negatives pin what the specifier walk may not do: a `kernel` in a
+/// comment above a helper, in a macro's arguments, or on an earlier line
+/// across a `)` never promotes the helper below it.
+#[test]
+fn a_kernel_after_a_semicolon_less_macro_line_is_still_an_entry_point() {
+    let source = "#include <metal_stdlib>
+using namespace metal;
+#define MK(name, T) kernel void name(device T *x [[buffer(0)]]) { x[0] = 0; }
+MK(copy_f32, float)
+MK(copy_u32, uint)
+
+kernel void zero_f32(
+    device float *x [[buffer(0)]],
+    uint gid [[thread_position_in_grid]])
+{
+    x[gid] = 0.0f;
+}
+
+MK(copy_f16, half)
+[[kernel, max_total_threads_per_threadgroup(256)]] void tagged_after_macro(device float *x [[buffer(0)]]) { x[0] = 2.0f; }
+
+MK(copy_bf16, kernel)
+void helper_after_macro(device float *x) { x[0] = 1.0f; }
+
+// launches the copy kernel
+void helper_after_comment(device float *x) { x[0] = 3.0f; }
+";
+    let extraction = extract_file("kernels/utils.metal", source);
+    let mut annotated: Vec<&str> = extraction
+        .wiring
+        .iter()
+        .filter(|annotation| annotation.kind == WiringKind::RuntimeEntryPoint)
+        .filter_map(|annotation| {
+            annotation
+                .target_symbol
+                .strip_prefix("kernels/utils.metal::")
+        })
+        .collect();
+    annotated.sort_unstable();
+    for entry in ["zero_f32", "tagged_after_macro"] {
+        assert!(
+            annotated.contains(&entry),
+            "{entry} is a kernel and must carry a runtime-entry annotation: {annotated:?}"
+        );
+    }
+    for helper in ["helper_after_macro", "helper_after_comment"] {
+        assert!(
+            !annotated.contains(&helper),
+            "{helper} is an ordinary helper and must carry none: {annotated:?}"
+        );
+    }
+}
