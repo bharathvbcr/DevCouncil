@@ -2078,9 +2078,8 @@ fn metal_entry_reason_at_head(node: Node, source: &str) -> Option<&'static str> 
     let end = node.end_byte().min(start + HEAD_WINDOW);
     let head = source.get(start..end)?.trim_start();
     if let Some(rest) = head.strip_prefix("[[") {
-        let list = rest.split("]]").next().unwrap_or(rest);
-        return list
-            .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        return attribute_names(rest)
+            .into_iter()
             .find_map(crate::wiring::metal_shader_entry_reason);
     }
     let word: String = head
@@ -2088,6 +2087,55 @@ fn metal_entry_reason_at_head(node: Node, source: &str) -> Option<&'static str> 
         .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
         .collect();
     crate::wiring::metal_shader_entry_reason(&word)
+}
+
+/// The names in a `[[ … ]]` attribute list, given the text after its `[[`:
+/// the words at the list's own level, never an argument or a string's text.
+/// `kernel, max_total_threads_per_threadgroup(256)]]` names two;
+/// `deprecated("kernel")]]` names `deprecated` alone.
+fn attribute_names(list: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut word_start: Option<usize> = None;
+    let bytes = list
+        .char_indices()
+        .chain(std::iter::once((list.len(), ' ')));
+    let mut previous = ' ';
+    for (at, ch) in bytes {
+        if let Some(open) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == open {
+                quote = None;
+            }
+            previous = ch;
+            continue;
+        }
+        let in_word = ch.is_ascii_alphanumeric() || ch == '_';
+        match (word_start, in_word) {
+            (None, true) => word_start = Some(at),
+            (Some(start), false) => {
+                if depth == 0 {
+                    names.push(&list[start..at]);
+                }
+                word_start = None;
+            }
+            _ => {}
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ']' if previous == ']' && depth == 0 => break,
+            _ => {}
+        }
+        previous = ch;
+    }
+    names
 }
 
 /// How many leaves the specifier walk in [`metal_entry_reason_before_name`]
@@ -2116,7 +2164,12 @@ const MAX_SPECIFIER_LEAVES: usize = 64;
 /// `::`, and over a whole `[[ … ]]` attribute group, whose words are read.
 /// Anything else ends the run — a comment, `)`, `;`, `}`, `,`, `>`, a
 /// preprocessor line — so a `kernel` in a comment, in a macro's arguments or
-/// in an earlier declaration can never promote a helper.
+/// in an earlier declaration can never promote a helper. A preprocessor line
+/// is recognised by the tree, not the text: `#define STAGE kernel` above a
+/// helper ends in a value leaf that reads as the word `kernel`, and `#if
+/// kernel` holds the declaration below it, so neither was stopped by
+/// punctuation. Nor is a string's text a word, inside an attribute group or
+/// out: `[[deprecated("kernel")]]` names no qualifier.
 fn metal_entry_reason_before_name(node: Node, source: &str) -> Option<&'static str> {
     let mut leaf = previous_leaf(declared_name_leaf(node)?)?;
     let mut bracket_depth = 0usize;
@@ -2127,8 +2180,15 @@ fn metal_entry_reason_before_name(node: Node, source: &str) -> Option<&'static s
             && text
                 .chars()
                 .all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
-        if leaf.kind() == "comment" {
+        if leaf.kind() == "comment" || in_preprocessor_line(leaf, node) {
             return None;
+        }
+        if in_literal(leaf) {
+            if bracket_depth == 0 {
+                return None;
+            }
+            leaf = previous_leaf(leaf)?;
+            continue;
         }
         match text {
             "]]" => bracket_depth += 2,
@@ -2152,6 +2212,58 @@ fn metal_entry_reason_before_name(node: Node, source: &str) -> Option<&'static s
         leaf = previous_leaf(leaf)?;
     }
     None
+}
+
+/// Whether `leaf` is part of a preprocessor line rather than of the code
+/// `declaration` sits in: a directive's own token or value, or a conditional
+/// directive's condition. A `#if` that *holds* the declaration is code
+/// around it, but its condition is still a directive line.
+fn in_preprocessor_line(leaf: Node, declaration: Node) -> bool {
+    let is_directive = |kind: &str| kind.starts_with("preproc") || kind.starts_with('#');
+    if is_directive(leaf.kind()) {
+        return true;
+    }
+    let mut child = leaf;
+    for _ in 0..MAX_SPECIFIER_LEAVES {
+        let Some(parent) = child.parent() else {
+            return false;
+        };
+        if is_directive(parent.kind()) {
+            let holds_declaration = parent.start_byte() <= declaration.start_byte()
+                && declaration.end_byte() <= parent.end_byte();
+            if !holds_declaration {
+                return true;
+            }
+            let is_condition = ["condition", "name"].iter().any(|field| {
+                parent
+                    .child_by_field_name(field)
+                    .is_some_and(|value| value.id() == child.id())
+            });
+            if is_condition {
+                return true;
+            }
+        }
+        child = parent;
+    }
+    // Deeper than the bound: not shown to be code, so not read as code.
+    true
+}
+
+/// Whether `leaf` is the text, quote or escape of a string or character
+/// literal, which spells data and never a qualifier.
+fn in_literal(leaf: Node) -> bool {
+    let mut current = Some(leaf);
+    for _ in 0..4 {
+        let Some(node) = current else {
+            return false;
+        };
+        let kind = node.kind();
+        if kind.contains("string") || kind.contains("char_literal") || kind == "escape_sequence" {
+            return true;
+        }
+        current = node.parent();
+    }
+    false
 }
 
 /// The leaf that spells a C-family function definition's own name: the

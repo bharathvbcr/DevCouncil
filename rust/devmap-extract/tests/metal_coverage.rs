@@ -690,3 +690,55 @@ void helper_after_comment(device float *x) { x[0] = 3.0f; }
         );
     }
 }
+
+/// The specifier walk stops at a preprocessor line and never reads a string.
+///
+/// A `kernel` that is a macro's value (`#define STAGE kernel`), a `#if`
+/// condition, or the text of a string inside an attribute group
+/// (`[[deprecated("kernel")]]`) is not a qualifier on the declaration below
+/// it, and must not make that declaration an entry point.
+#[test]
+fn a_kernel_in_a_directive_or_a_string_never_promotes_a_helper() {
+    let source = "#include <metal_stdlib>
+using namespace metal;
+#define STAGE kernel
+void helper_after_define(device float *x) { x[0] = 4.0f; }
+
+[[deprecated(\"kernel\")]] void helper_with_string_attribute(device float *x) { x[0] = 5.0f; }
+
+#if kernel
+void helper_under_if(device float *x) { x[0] = 6.0f; }
+#endif
+
+#pragma kernel
+void helper_after_pragma(device float *x) { x[0] = 7.0f; }
+
+kernel void still_a_kernel(device float *x [[buffer(0)]]) { x[0] = 8.0f; }
+";
+    let extraction = extract_file("kernels/directives.metal", source);
+    let annotated: Vec<&str> = extraction
+        .wiring
+        .iter()
+        .filter(|annotation| annotation.kind == WiringKind::RuntimeEntryPoint)
+        .filter_map(|annotation| {
+            annotation
+                .target_symbol
+                .strip_prefix("kernels/directives.metal::")
+        })
+        .collect();
+    assert!(
+        annotated.contains(&"still_a_kernel"),
+        "the real kernel must still be found: {annotated:?}"
+    );
+    for helper in [
+        "helper_after_define",
+        "helper_with_string_attribute",
+        "helper_under_if",
+        "helper_after_pragma",
+    ] {
+        assert!(
+            !annotated.contains(&helper),
+            "{helper} is an ordinary helper and must carry none: {annotated:?}"
+        );
+    }
+}
