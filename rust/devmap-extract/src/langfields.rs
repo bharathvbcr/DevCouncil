@@ -144,7 +144,7 @@ pub(crate) fn extract_field_type(
             .and_then(|ty| crate::treesitter::rust_holding_wrapper(ty, source))
         {
             references.push(ExtractedReference {
-                name: wrapper.to_string(),
+                name: wrapper,
                 kind: ReferenceKind::Type,
                 span: span.clone(),
                 enclosing_symbol: Some(enclosing.clone()),

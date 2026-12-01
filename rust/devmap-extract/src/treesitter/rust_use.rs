@@ -1446,37 +1446,52 @@ pub(super) fn param_type_bindings(
 ///
 /// Anything else answers `None`: `Option<Weak<T>>` must be unwrapped before
 /// it can be upgraded, and nothing here claims that it was.
-/// The deref-transparent wrapper a written Rust type holds its value
-/// through: `Arc<T>`, `&Arc<T>`, `std::rc::Rc<T>`, `Box<T>` answer their
-/// wrapper; anything else (`T`, `Vec<T>`, `Weak<T>`, `Arc<T, A>`) answers
-/// `None`. The outermost wrapper is the one a method call meets first.
-pub(crate) fn rust_holding_wrapper(node: Node, source: &str) -> Option<&'static str> {
+/// The deref-transparent wrappers a written Rust type holds its value
+/// through, outermost first and `/`-separated (see
+/// `crate::deref::rust_wrapper_answers`): `Arc<T>`, `&Arc<T>` and
+/// `std::rc::Rc<T>` answer their wrapper, `Box<Arc<T>>` answers `Box/Arc`;
+/// anything else (`T`, `Vec<T>`, `Weak<T>`, `Arc<T, A>`) answers `None`.
+/// The chain stops at the first type that is not such a wrapper, and at a
+/// reference inside one: `Box<&Arc<T>>::clone` copies the reference.
+pub(crate) fn rust_holding_wrapper(node: Node, source: &str) -> Option<String> {
     let mut ty = node;
+    let mut chain: Vec<&'static str> = Vec::new();
     for _ in 0..16 {
         match ty.kind() {
-            "reference_type" | "pointer_type" => ty = ty.child_by_field_name("type")?,
+            "reference_type" | "pointer_type" if chain.is_empty() => {
+                ty = ty.child_by_field_name("type")?;
+            }
             "generic_type" => {
-                let head = get_node_text(ty.child_by_field_name("type")?, source);
+                let Some(head) = ty.child_by_field_name("type") else {
+                    break;
+                };
+                let head = get_node_text(head, source);
                 let bare = head.rsplit("::").next().unwrap_or(&head).trim();
-                let args = ty.child_by_field_name("type_arguments")?;
+                let Some(wrapper) = crate::deref::RUST_DEREF_TRANSPARENT
+                    .iter()
+                    .copied()
+                    .find(|wrapper| *wrapper == bare)
+                else {
+                    break;
+                };
+                let Some(args) = ty.child_by_field_name("type_arguments") else {
+                    break;
+                };
                 let mut cursor = args.walk();
-                let types = args
+                let types: Vec<Node> = args
                     .named_children(&mut cursor)
                     .filter(|arg| arg.kind() != "lifetime")
-                    .count();
-                return (types == 1)
-                    .then(|| {
-                        crate::deref::RUST_DEREF_TRANSPARENT
-                            .iter()
-                            .copied()
-                            .find(|wrapper| *wrapper == bare)
-                    })
-                    .flatten();
+                    .collect();
+                let [only] = types.as_slice() else {
+                    break;
+                };
+                chain.push(wrapper);
+                ty = *only;
             }
-            _ => return None,
+            _ => break,
         }
     }
-    None
+    (!chain.is_empty()).then(|| chain.join("/"))
 }
 
 pub(crate) fn rust_weak_target(node: Node, source: &str) -> Option<String> {

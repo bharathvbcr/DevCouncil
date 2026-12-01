@@ -53,14 +53,43 @@ pub const RUST_WRAPPER_OWN_METHODS: &[(&str, &str, &[&str])] = &[
     ("Box", "std::boxed", &["as_ref", "as_mut"]),
 ];
 
-/// The module declaring `wrapper` when it answers `method` itself, else
+/// What an unwrapped `Weak<T>` upgrade holds its value through: an `Arc<T>`
+/// from `std::sync::Weak`, an `Rc<T>` from `std::rc::Weak`, and nothing at
+/// the call site says which. Both answer the same methods, so a call either
+/// one answers is answered whichever it is.
+pub const RUST_UPGRADED: &str = "Arc|Rc";
+
+/// The module declaring the wrapper that answers `method` itself, else
 /// `None`: the call is the wrapper's own and its operand's method of that
 /// name does not run.
-pub fn rust_wrapper_answers(wrapper: &str, method: &str) -> Option<&'static str> {
-    RUST_WRAPPER_OWN_METHODS
-        .iter()
-        .find(|(name, _, methods)| *name == wrapper && methods.contains(&method))
-        .map(|(_, module, _)| *module)
+///
+/// `held_by` is every wrapper a value is held through, outermost first and
+/// `/`-separated (`LocalBinding::held_by`): `Box<Arc<T>>` is `Box/Arc`. A
+/// call is the wrappers' own when any of them answers it, because the outer
+/// ones pass it in: `Box<Arc<T>>::clone` clones the box's contents, which is
+/// `Arc::clone`, and `T::clone` does not run.
+pub fn rust_wrapper_answers(held_by: &str, method: &str) -> Option<&'static str> {
+    let one = |wrapper: &str| {
+        RUST_WRAPPER_OWN_METHODS
+            .iter()
+            .find(|(name, _, methods)| *name == wrapper && methods.contains(&method))
+            .map(|(_, module, _)| *module)
+    };
+    held_by.split('/').find_map(|wrapper| {
+        if wrapper == RUST_UPGRADED {
+            return (one("Arc").is_some() && one("Rc").is_some()).then_some("std");
+        }
+        one(wrapper)
+    })
+}
+
+/// Whether `held_by` is a wrapper chain [`rust_wrapper_answers`] reads:
+/// every part a deref-transparent Rust wrapper or [`RUST_UPGRADED`].
+pub fn is_rust_held_by(held_by: &str) -> bool {
+    !held_by.is_empty()
+        && held_by
+            .split('/')
+            .all(|part| part == RUST_UPGRADED || RUST_DEREF_TRANSPARENT.contains(&part))
 }
 
 /// C++ wrappers that forward member access through `operator->`.
@@ -188,6 +217,12 @@ mod tests {
             "Box<T>::clone clones through T::clone"
         );
         assert_eq!(rust_wrapper_answers("Arc", "run"), None);
+        assert_eq!(rust_wrapper_answers("Box/Arc", "clone"), Some("std::sync"));
+        assert_eq!(rust_wrapper_answers("Box/Box", "clone"), None);
+        assert_eq!(rust_wrapper_answers(RUST_UPGRADED, "clone"), Some("std"));
+        assert_eq!(rust_wrapper_answers(RUST_UPGRADED, "as_mut"), None);
+        assert!(is_rust_held_by("Box/Arc") && is_rust_held_by(RUST_UPGRADED));
+        assert!(!is_rust_held_by("Box/Mutex") && !is_rust_held_by(""));
         assert_eq!(
             rust_wrapper_answers("Mutex", "clone"),
             None,

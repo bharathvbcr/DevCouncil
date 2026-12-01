@@ -121,18 +121,39 @@ impl<'tree, 'src> Binders<'tree, 'src> {
         name: &str,
         scope: Node<'tree>,
     ) -> Option<String> {
-        if !is_plain_ident(name) {
+        self.hint_at(use_node, name, scope, 0)
+    }
+
+    /// [`Self::binder_hint`], `hops` clones deep. A local bound to a clone of
+    /// another local (`let b = a.clone()`) has that local's type, so it takes
+    /// that local's hint when it has one; the resolver could not follow
+    /// `a.clone()` itself, because it no longer knows which `a` was meant.
+    fn hint_at(
+        &mut self,
+        use_node: Node<'tree>,
+        name: &str,
+        scope: Node<'tree>,
+        hops: usize,
+    ) -> Option<String> {
+        if !is_plain_ident(name) || hops > MAX_CLONE_HOPS {
             return None;
         }
         let source = self.source;
         match binder_of(self, use_node, name, scope)? {
             Binder::Value(value) => {
                 let (inner, unwrapped) = strip_unwrap(value, source);
-                wrapped_value_hint(inner, source)
-                    // Before `associated_call_hint`, which would read
-                    // `Arc::clone(&x)` as the value of a function `Arc::clone`.
-                    .or_else(|| (!unwrapped).then(|| clone_of_hint(inner, source)).flatten())
-                    .or_else(|| associated_call_hint(inner, unwrapped, source))
+                if let Some(hint) = wrapped_value_hint(inner, source) {
+                    return Some(hint);
+                }
+                // Before `associated_call_hint`, which would read
+                // `Arc::clone(&x)` as the value of a function `Arc::clone`.
+                if let Some(hint) = (!unwrapped).then(|| clone_of_hint(inner, source)).flatten() {
+                    let forwarded = cloned_local(inner, source)
+                        .filter(|(_, local)| local != name)
+                        .and_then(|(node, local)| self.hint_at(node, &local, scope, hops + 1));
+                    return Some(forwarded.unwrap_or(hint));
+                }
+                associated_call_hint(inner, unwrapped, source)
                     .or_else(|| weak_upgrade_hint(inner, unwrapped, source))
             }
             Binder::ClosureParam(closure, index) => closure_argument_hint(closure, index, source),
@@ -140,10 +161,11 @@ impl<'tree, 'src> Binders<'tree, 'src> {
         }
     }
 
-    /// The deref-transparent wrapper (`Arc`, `Rc`, `Box`) `name` holds its
+    /// The deref-transparent wrappers (`Arc`, `Rc`, `Box`) `name` holds its
     /// value through, as its binder states it: a written type (a parameter's
-    /// `&Arc<T>`, a `let x: Rc<T>`), or a value built by the wrapper
-    /// (`Arc::new(..)`, `Rc::clone(&x)`, `Box::from(..)`). See
+    /// `&Arc<T>`, a `let x: Rc<T>`, a `Box<Arc<T>>`), a value built by the
+    /// wrappers (`Arc::new(..)`, `Rc::clone(&x)`, `Box::new(Arc::new(..))`),
+    /// or an unwrapped `Weak` upgrade (`crate::deref::RUST_UPGRADED`). See
     /// `LocalBinding::held_by`.
     pub(crate) fn binder_wrapper(
         &mut self,
@@ -151,7 +173,19 @@ impl<'tree, 'src> Binders<'tree, 'src> {
         name: &str,
         scope: Node<'tree>,
     ) -> Option<String> {
-        if !is_plain_ident(name) {
+        self.wrapper_at(use_node, name, scope, 0)
+    }
+
+    /// [`Self::binder_wrapper`], `hops` clones deep: a clone of a local is
+    /// held through what that local is held through.
+    fn wrapper_at(
+        &mut self,
+        use_node: Node<'tree>,
+        name: &str,
+        scope: Node<'tree>,
+        hops: usize,
+    ) -> Option<String> {
+        if !is_plain_ident(name) || hops > MAX_CLONE_HOPS {
             return None;
         }
         let source = self.source;
@@ -159,13 +193,22 @@ impl<'tree, 'src> Binders<'tree, 'src> {
             Binder::Typed(ty) => crate::treesitter::rust_holding_wrapper(ty, source),
             Binder::Value(value) => {
                 let (inner, unwrapped) = strip_unwrap(value, source);
-                (!unwrapped)
-                    .then(|| constructed_wrapper(inner, source))
-                    .flatten()
+                if unwrapped {
+                    method_call(inner, source)
+                        .filter(|(_, method, args)| {
+                            method == "upgrade" && args.named_child_count() == 0
+                        })
+                        .map(|_| crate::deref::RUST_UPGRADED.to_string())
+                } else {
+                    constructed_wrapper(inner, source).or_else(|| {
+                        let (node, local) =
+                            cloned_local(inner, source).filter(|(_, local)| local != name)?;
+                        self.wrapper_at(node, &local, scope, hops + 1)
+                    })
+                }
             }
             _ => None,
         }
-        .map(str::to_string)
     }
 
     /// The last `let` in `block` before `child` that binds `name`.
@@ -716,10 +759,35 @@ fn weak_upgrade_hint(value: Node, unwrapped: bool, source: &str) -> Option<Strin
     Some(format!("{chain}{}()?", crate::model::RUST_WEAK_UPGRADE))
 }
 
-/// The wrapper a value is built by: `Arc::new(..)`, `std::rc::Rc::clone(&x)`,
-/// `Box::from(..)` — an associated `new`, `clone` or `from` of a
-/// deref-transparent wrapper, which returns that wrapper.
-fn constructed_wrapper(value: Node, source: &str) -> Option<&'static str> {
+/// The wrappers a value is built by, outermost first: `Arc::new(..)`,
+/// `std::rc::Rc::clone(&x)`, `Box::from(..)` — an associated `new`, `clone`
+/// or `from` of a deref-transparent wrapper, which returns that wrapper — and
+/// `Box::new(Arc::new(..))`, `Box/Arc`, where a `new` or `from` wraps a
+/// value built the same way.
+fn constructed_wrapper(value: Node, source: &str) -> Option<String> {
+    let mut chain: Vec<&'static str> = Vec::new();
+    let mut current = value;
+    for _ in 0..16 {
+        let Some((wrapper, name)) = constructed_by(current, source) else {
+            break;
+        };
+        chain.push(wrapper);
+        let argument = (name != "clone")
+            .then(|| current.child_by_field_name("arguments"))
+            .flatten()
+            .filter(|args| args.named_child_count() == 1)
+            .and_then(|args| args.named_child(0));
+        match argument {
+            Some(argument) => current = argument,
+            None => break,
+        }
+    }
+    (!chain.is_empty()).then(|| chain.join("/"))
+}
+
+/// One step of [`constructed_wrapper`]: the wrapper whose associated `new`,
+/// `clone` or `from` `value` calls, and which of the three.
+fn constructed_by(value: Node, source: &str) -> Option<(&'static str, String)> {
     if value.kind() != "call_expression" {
         return None;
     }
@@ -737,6 +805,20 @@ fn constructed_wrapper(value: Node, source: &str) -> Option<&'static str> {
         .iter()
         .copied()
         .find(|wrapper| *wrapper == owner)
+        .map(|wrapper| (wrapper, name))
+}
+
+/// How many locals a clone is followed through (`let c = b.clone()` after
+/// `let b = a.clone()`), by [`Binders::binder_hint`] and
+/// [`Binders::binder_wrapper`].
+const MAX_CLONE_HOPS: usize = 4;
+
+/// The local `x` that `value` clones, `x.clone()` or `Arc::clone(&x)`, as
+/// its identifier node and name: the use a binder search for `x` starts at.
+fn cloned_local<'tree>(value: Node<'tree>, source: &str) -> Option<(Node<'tree>, String)> {
+    let cloned = cloned_operand(value, source)?;
+    let name = get_node_text(cloned, source);
+    (cloned.kind() == "identifier" && name != "self").then_some((cloned, name))
 }
 
 /// `x.clone()` / `Arc::clone(&x)` on a plain path `x`, handed on as
@@ -744,24 +826,24 @@ fn constructed_wrapper(value: Node, source: &str) -> Option<&'static str> {
 /// type, held through `x`'s wrapper, which the resolver reads from `x`'s
 /// declaration wherever it is.
 fn clone_of_hint(value: Node, source: &str) -> Option<String> {
-    let cloned = if let Some((receiver, method, args)) = method_call(value, source) {
-        (method == "clone" && args.named_child_count() == 0).then_some(receiver)?
-    } else {
-        constructed_wrapper(value, source)?;
-        let function = value.child_by_field_name("function")?;
-        let name = get_node_text(function.child_by_field_name("name")?, source);
-        let args = value.child_by_field_name("arguments")?;
-        if name != "clone" || args.named_child_count() != 1 {
-            return None;
-        }
-        let argument = args.named_child(0)?;
-        if argument.kind() != "reference_expression" {
-            return None;
-        }
-        argument.child_by_field_name("value")?
-    };
-    let chain = plain_chain(cloned, source, 0)?;
+    let chain = plain_chain(cloned_operand(value, source)?, source, 0)?;
     Some(format!("{chain}{}", crate::model::RUST_CLONE_OF))
+}
+
+/// What `value` clones: `x` of `x.clone()` or of `Arc::clone(&x)` (any
+/// deref-transparent wrapper's associated `clone`).
+fn cloned_operand<'tree>(value: Node<'tree>, source: &str) -> Option<Node<'tree>> {
+    if let Some((receiver, method, args)) = method_call(value, source) {
+        return (method == "clone" && args.named_child_count() == 0).then_some(receiver);
+    }
+    let (_, name) = constructed_by(value, source)?;
+    let args = value.child_by_field_name("arguments")?;
+    if name != "clone" || args.named_child_count() != 1 {
+        return None;
+    }
+    let argument = args.named_child(0)?;
+    (argument.kind() == "reference_expression").then_some(())?;
+    argument.child_by_field_name("value")
 }
 
 /// `a`, `self`, `self.a.b`: a receiver made only of a root name and field

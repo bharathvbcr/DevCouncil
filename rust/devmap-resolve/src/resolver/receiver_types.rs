@@ -1300,6 +1300,12 @@ impl Resolver {
             .and_then(|bindings| bindings.get(&owner))
             .map(|(target_file, _)| target_file.clone());
         let owner_file = imported.or_else(|| {
+            // A file that imports the name from outside the index, or from a
+            // local module the index does not hold, has said which `owner` it
+            // means, and the in-repo struct of that name is not it.
+            if self.names_a_non_local_import(file, &owner) {
+                return None;
+            }
             let mut structs =
                 self.symbol_index
                     .get(&owner)?
@@ -1314,34 +1320,42 @@ impl Resolver {
         (owner_file != file).then_some((owner_file, owner))
     }
 
-    /// The deref-transparent wrapper a Rust receiver holds its value through,
+    /// The deref-transparent wrappers a Rust receiver holds its value
+    /// through, outermost first (see `devmap_extract::deref::rust_wrapper_answers`),
     /// when the call site can tell: a binding's own `held_by`, a local bound to
-    /// a clone of a path (the path's wrapper), or a field chain ending in a field
-    /// whose declaration recorded one (`model::RUST_HELD_BY`), in this file or
-    /// the one declaring the owner. `None` is "not held through one, or not
-    /// known", never a guess.
-    pub(super) fn rust_held_by(
+    /// a clone of a path or of another local (the cloned value's wrappers,
+    /// followed through each binding `bindings` finds at the call), an
+    /// unwrapped `Weak` upgrade written as the receiver, or a field chain
+    /// ending in a field whose declaration recorded them (`model::RUST_HELD_BY`),
+    /// in this file or the one declaring the owner. `None` is "not held
+    /// through one, or not known", never a guess.
+    pub(super) fn rust_held_by<'b>(
         &self,
         file: &str,
         scope: Option<&str>,
         receiver: &str,
-        binding: Option<&LocalBinding>,
+        bindings: &dyn Fn(&str) -> Option<&'b LocalBinding>,
         depth: usize,
     ) -> Option<String> {
         if depth > Self::RUST_DEREF_HOPS || receiver.is_empty() {
             return None;
         }
+        if Self::upgraded_chain(receiver)
+            .is_some_and(|chain| self.rust_weak_upgrade_target(file, scope, chain).is_some())
+        {
+            return Some(devmap_extract::deref::RUST_UPGRADED.to_string());
+        }
         if Self::is_plain_ident(receiver) {
-            let binding = binding.filter(|binding| binding.name == receiver)?;
+            let binding = bindings(receiver).filter(|binding| binding.name == receiver)?;
             if let Some(wrapper) = &binding.held_by {
-                return Some(wrapper.clone());
+                return devmap_extract::deref::is_rust_held_by(wrapper).then(|| wrapper.clone());
             }
             let chain = binding
                 .initializer
                 .as_deref()?
                 .strip_suffix(devmap_extract::model::RUST_CLONE_OF)?;
             return (chain != receiver)
-                .then(|| self.rust_held_by(file, scope, chain, None, depth + 1))
+                .then(|| self.rust_held_by(file, scope, chain, bindings, depth + 1))
                 .flatten();
         }
         if !receiver.split('.').all(Self::is_plain_ident) {
@@ -1351,21 +1365,67 @@ impl Resolver {
         let owner = if Self::receiver_is_self(prefix) {
             self.declaring_type_of(file, scope?)?.to_string()
         } else {
+            let root = Self::path_root(prefix);
             self.receiver_type_for(
                 file,
                 scope,
                 prefix,
-                binding.filter(|b| b.name == Self::path_root(prefix)),
+                bindings(root).filter(|b| b.name == root),
             )?
         };
         let slot = format!("{field}{}", devmap_extract::model::RUST_HELD_BY);
-        let wrapper = self.field_type_on(file, &owner, &slot).or_else(|| {
+        let wrapper = self.declared_slot(file, &owner, &slot).or_else(|| {
             let (owner_file, owner) = self.rust_struct_elsewhere(file, &owner)?;
-            self.field_type_on(&owner_file, &owner, &slot)
+            self.declared_slot(&owner_file, &owner, &slot)
         })?;
-        devmap_extract::deref::RUST_DEREF_TRANSPARENT
-            .contains(&wrapper.as_str())
-            .then_some(wrapper)
+        devmap_extract::deref::is_rust_held_by(&wrapper).then_some(wrapper)
+    }
+
+    /// The chain a Rust receiver upgrades in place, `w` of `w.upgrade()?`,
+    /// `self.w.upgrade().unwrap()` or `w.upgrade().expect("..")`, as written or
+    /// as the extractor records a receiver (`self.w.upgrade.unwrap`, the `?`
+    /// and the parentheses dropped). The caller confirms the chain is a `Weak`:
+    /// the recorded form cannot tell `.upgrade()` from a field named
+    /// `upgrade`. What the call meets is the `Arc`/`Rc` the upgrade yields,
+    /// or, not unwrapped, the `Option` holding it; the operand's own method of
+    /// the name runs in neither.
+    fn upgraded_chain(receiver: &str) -> Option<&str> {
+        let mut rest = receiver.trim();
+        for _ in 0..4 {
+            let next = rest
+                .strip_suffix('?')
+                .map(str::trim_end)
+                .or_else(|| rest.strip_suffix(".unwrap()"))
+                .or_else(|| rest.strip_suffix(".unwrap"))
+                .or_else(|| rest.strip_suffix(".expect"))
+                .or_else(|| {
+                    rest.strip_suffix(')')
+                        .and_then(|call| call.rsplit_once(".expect("))
+                        .map(|(inner, _)| inner)
+                });
+            match next {
+                Some(inner) => rest = inner,
+                None => break,
+            }
+        }
+        let rest = rest.strip_suffix("()").unwrap_or(rest);
+        rest.strip_suffix(devmap_extract::model::RUST_WEAK_UPGRADE)
+            .filter(|chain| !chain.is_empty() && chain.split('.').all(Self::is_plain_ident))
+    }
+
+    /// What a declaration filed under `slot` on `owner` in `file`, as written:
+    /// the same keys [`Self::field_type_on`] reads, without its nominal-type
+    /// filter, for slots that hold something other than a type name
+    /// (`model::RUST_HELD_BY`'s `Box/Arc`).
+    fn declared_slot(&self, file: &str, owner: &str, slot: &str) -> Option<String> {
+        let owner = Self::admissible_nominal_type(owner)?;
+        [
+            format!("{file}:{file}::{owner}:{slot}@type"),
+            format!("{file}:{owner}:{slot}@type"),
+        ]
+        .iter()
+        .find_map(|key| self.declared_types.get(key))
+        .cloned()
     }
 
     /// The one Python class called `name` in the corpus, as `(declaring file,

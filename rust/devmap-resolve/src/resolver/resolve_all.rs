@@ -674,11 +674,9 @@ impl Resolver {
                     // other method), so this stops the ladder before them.
                     if family == LangFamily::Rust && resolution.is_none() {
                         if let Some(recv) = call.receiver_expr.as_deref() {
-                            let binding = ext
-                                .local_binding_at(call.span.start_byte, Self::path_root(recv))
-                                .or_else(|| ext.local_binding_at(call.span.start_byte, recv));
+                            let bindings = |name: &str| ext.local_binding_at(call.span.start_byte, name);
                             if let Some((wrapper, module)) = self
-                                .rust_held_by(&ext.file_path, call.caller_symbol.as_deref(), recv, binding, 0)
+                                .rust_held_by(&ext.file_path, call.caller_symbol.as_deref(), recv, &bindings, 0)
                                 .and_then(|wrapper| {
                                     devmap_extract::deref::rust_wrapper_answers(&wrapper, &call.callee_name)
                                         .map(|module| (wrapper, module))

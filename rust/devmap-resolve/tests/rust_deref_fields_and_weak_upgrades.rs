@@ -280,3 +280,112 @@ fn a_fields_wrapper_and_upgrade_slots_are_not_references() {
     };
     assert_eq!(answer(&extractions), answer(&stripped));
 }
+
+/// A `Weak<T>` upgrade is an `Arc<T>` (or an `Rc<T>`) once unwrapped, so its
+/// own `clone` is the pointer's, exactly as on an `Arc<T>` field.
+#[test]
+fn an_upgraded_weak_answers_clone_as_the_pointer_it_is() {
+    for body in [
+        "pub fn map_host(&self) -> Option<Arc<GpuRuntime>> { let rt = self.inner.runtime.upgrade()?; Some(rt.clone()) }",
+        "pub fn map_host(&self) -> Option<Arc<GpuRuntime>> { Some(self.inner.runtime.upgrade()?.clone()) }",
+        "pub fn map_host(&self) -> Arc<GpuRuntime> { self.inner.runtime.upgrade().unwrap().clone() }",
+        "pub fn map_host(&self, w: Weak<GpuRuntime>) -> Option<Arc<GpuRuntime>> { let r = w.upgrade()?; Some(r.clone()) }",
+    ] {
+        assert!(
+            !binds_on_clone_runtime(body, "GpuRuntime.clone"),
+            "GpuRuntime.clone bound through an upgraded pointer: {body}"
+        );
+    }
+    assert!(binds_on_clone_runtime(
+        "pub fn map_host(&self) -> Option<u32> { let rt = self.inner.runtime.upgrade()?; Some(rt.host_access()) }",
+        "GpuRuntime.host_access",
+    ));
+}
+
+/// A clone of a local that is itself a clone of a pointer is the same pointer:
+/// the chain is followed through every binding, not one.
+#[test]
+fn a_clone_of_a_cloned_pointer_is_still_the_pointer() {
+    for body in [
+        "pub fn map_host(&self) -> Arc<GpuRuntime> { let a = self.rt.clone(); let b = a.clone(); b.clone() }",
+        "pub fn map_host(&self) -> Arc<GpuRuntime> { let a = Arc::clone(&self.rt); let b = a.clone(); let c = b.clone(); c.clone() }",
+    ] {
+        assert!(
+            !binds_on_clone_runtime(body, "GpuRuntime.clone"),
+            "GpuRuntime.clone bound through a cloned pointer: {body}"
+        );
+    }
+    assert!(binds_on_clone_runtime(
+        "pub fn map_host(&self) -> u32 { let a = self.rt.clone(); let b = a.clone(); b.host_access() }",
+        "GpuRuntime.host_access",
+    ));
+}
+
+/// Every wrapper a value is held through is read, not only the outermost:
+/// `Box<Arc<T>>::clone` clones the `Arc`, so `T::clone` does not run.
+#[test]
+fn a_pointer_inside_a_box_still_answers_its_own_clone() {
+    let holder = |body: &str| {
+        format!(
+            "use std::sync::Arc;
+use crate::runtime::GpuRuntime;
+pub struct GpuBuffer {{ ba: Box<Arc<GpuRuntime>>, ab: Arc<Box<GpuRuntime>>, bb: Box<Box<GpuRuntime>> }}
+impl GpuBuffer {{
+    {body}
+}}
+"
+        )
+    };
+    let binds_here = |body: &str, target: &str| {
+        let source = holder(body);
+        let result = resolve(&[
+            ("src/runtime.rs", CLONE_RUNTIME),
+            ("src/buffer.rs", &source),
+        ]);
+        calls(&result, "src/buffer.rs::GpuBuffer.map_host", target)
+    };
+    for body in [
+        "pub fn map_host(&self) -> Box<Arc<GpuRuntime>> { self.ba.clone() }",
+        "pub fn map_host(&self) -> Arc<Box<GpuRuntime>> { self.ab.clone() }",
+        "pub fn map_host(&self, b: Box<Arc<GpuRuntime>>) -> Box<Arc<GpuRuntime>> { b.clone() }",
+        "pub fn map_host(&self) -> Box<Arc<GpuRuntime>> { let b = Box::new(Arc::new(GpuRuntime {})); b.clone() }",
+    ] {
+        assert!(
+            !binds_here(body, "GpuRuntime.clone"),
+            "GpuRuntime.clone bound through a nested pointer: {body}"
+        );
+    }
+    for (body, target) in [
+        (
+            "pub fn map_host(&self) -> Box<Box<GpuRuntime>> { self.bb.clone() }",
+            "GpuRuntime.clone",
+        ),
+        (
+            "pub fn map_host(&self) -> u32 { self.ba.host_access() }",
+            "GpuRuntime.host_access",
+        ),
+    ] {
+        assert!(binds_here(body, target), "unbound: {body}");
+    }
+}
+
+/// A struct the file imports from outside the index is not the in-repo struct
+/// that happens to share its name: its fields are unknown.
+#[test]
+fn a_struct_imported_from_outside_the_index_is_not_its_namesake() {
+    let namesake = "use std::sync::Arc;\nuse crate::runtime::GpuRuntime;\npub struct Inner { pub rt: Arc<GpuRuntime> }\n";
+    let buffer = "use some_external_crate::Inner;\npub struct GpuBuffer { inner: Inner }\nimpl GpuBuffer {\n    pub fn map_host(&self) -> u32 { self.inner.rt.host_access() }\n}\n";
+    let result = resolve(&[
+        ("src/runtime.rs", RUNTIME),
+        ("src/inner.rs", namesake),
+        ("src/buffer.rs", buffer),
+    ]);
+    assert!(
+        !calls(
+            &result,
+            "src/buffer.rs::GpuBuffer.map_host",
+            "GpuRuntime.host_access"
+        ),
+        "an external Inner's field was typed from the in-repo namesake"
+    );
+}
