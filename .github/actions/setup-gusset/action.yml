@@ -83,9 +83,12 @@ runs:
         set -euo pipefail
         cargo build --release --locked
         test -f target/release/libgusset.a
-        # Key Go's build and test caches on the archive (see cgo-env.sh):
-        # without this a cached link or a cached "ok" from an older archive
-        # is replayed. (setup-go restores GOCACHE only when its cache key,
+        # CGO_LDFLAGS is the only place the archive directory is named:
+        # gussetfn/engine.go has no #cgo -L, because Go 1.26.11 and 1.27.4
+        # (GO-2026-6853) refuse a local #cgo -L directory holding a library
+        # with LLVM bitcode, and every Rust staticlib carries some. CGO_CFLAGS
+        # keys Go's build and test caches on the archive (see cgo-env.sh):
+        # without it a cached link or a cached "ok" from an older archive is
+        # replayed. (setup-go restores GOCACHE only when its cache key,
         # backend/go_orchestrator/go.mod here, is found.)
-        # The -L is already in gussetfn/engine.go; only the key is needed here.
-        ./cgo-env.sh --no-build | grep -v "^CGO_LDFLAGS=" >> "$GITHUB_ENV"
+        ./cgo-env.sh --no-build >> "$GITHUB_ENV"

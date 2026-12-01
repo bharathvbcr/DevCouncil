@@ -4,7 +4,8 @@
  * linked git worktree such as .gitpulse/worktrees/<lane>.
  *
  * backend/go_orchestrator/go.mod replaces github.com/bharathvbcr/gusset with
- * ../../../gusset, and gussetfn links rust/gusset-engine/target/release/libgusset.a.
+ * ../../../gusset, and gussetfn links rust/gusset-engine/target/release/libgusset.a,
+ * found only through CGO_LDFLAGS (gussetfn has no #cgo -L; see engine.go).
  * From a linked worktree the replace resolves under .gitpulse/worktrees/ and
  * the lane has no archive. This script writes a go.work OUTSIDE the worktree
  * (in its private git dir; nothing is tracked or ignored-by-rule) whose
@@ -37,10 +38,9 @@
  * is editing the engine and has built its own archive.
  * CGO_CFLAGS carries the hash of the archive chosen, so Go's caches follow it.
  *
- * The linker prints "ld: warning: search path ... not found" for the lane's
- * own (absent) rust/gusset-engine/target/release, and for gusset's own
- * target/gusset fallback. Both are harmless: the archive is found through -L.
- * (The second also appears in the main checkout.)
+ * The linker prints "ld: warning: search path ... not found" for gusset's own
+ * target/gusset fallback. It is harmless: the archive is found through the
+ * CGO_LDFLAGS -L. (It also appears in the main checkout.)
  */
 import { spawn, spawnSync } from "node:child_process";
 import {
