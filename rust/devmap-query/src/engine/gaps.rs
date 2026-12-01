@@ -1002,9 +1002,21 @@ impl StoreQueryEngine<'_> {
     /// The clause comes back whole, never trimmed, whenever the check cannot
     /// run: no generation, a summary that is not `Partial` (a timeout, or one
     /// that could not be read), nothing reached, the generation gone, more
-    /// holes than [`MAX_SCOPED_GAP_ROWS`], the discovery inventory describing a
-    /// different generation, or a `Partial` verdict with no file behind it. A
-    /// check that could not run must not answer like one that found nothing.
+    /// holes than [`MAX_SCOPED_GAP_ROWS`], or a `Partial` verdict with no file
+    /// behind it. A check that could not run must not answer like one that
+    /// found nothing.
+    ///
+    /// Nor when the verdict has a cause that is not a file. The status's reason
+    /// is prose with other causes appended to it, so the summary counts them
+    /// apart ([`devmap_analyze::model::PartialCauses`]), and the rows are
+    /// trusted only when they account for every count: a summary that records
+    /// no causes (written before they were recorded), one with a corpus-wide
+    /// cause (clustering that did not converge, a resolution budget, a resolver
+    /// qualification), one whose discovery refusals were never measured, or
+    /// one whose counts the generation's rows do not match keeps the clause
+    /// whole. All six labels are read from the one generation the summary
+    /// describes, rather than the discovery half from whichever generation is
+    /// latest when the read lands.
     pub(super) fn radius_corpus_gap(
         &self,
         generation: Option<u32>,
@@ -1018,18 +1030,36 @@ impl StoreQueryEngine<'_> {
         let Some(corpus) = corpus else {
             return Ok(None);
         };
-        let partial = analysis
-            .is_some_and(|analysis| matches!(analysis.status, AnalysisStatus::Partial { .. }));
-        let Some(generation) = generation.filter(|_| partial && !reached.is_empty()) else {
+        let Some(analysis) =
+            analysis.filter(|analysis| matches!(analysis.status, AnalysisStatus::Partial { .. }))
+        else {
             return Ok(Some(corpus));
         };
+        let Some(causes) = analysis
+            .partial_causes
+            .as_ref()
+            .filter(|causes| !causes.corpus_wide)
+        else {
+            return Ok(Some(corpus));
+        };
+        let Some(discovery_refused) = causes.discovery_refused else {
+            return Ok(Some(corpus));
+        };
+        let Some(generation) = generation.filter(|_| !reached.is_empty()) else {
+            return Ok(Some(corpus));
+        };
+        let parse_failed = ExtractionGap::ParseFailed.label();
+        let pattern_recovered = ExtractionGap::PatternRecovered.label();
+        let call_blind = ExtractionGap::CallBlind.label();
+        let partial_label = ExtractionGap::PartialParse.label();
         let labels = [
-            ExtractionGap::ParseFailed,
-            ExtractionGap::PatternRecovered,
-            ExtractionGap::CallBlind,
-            ExtractionGap::PartialParse,
-        ]
-        .map(ExtractionGap::label);
+            parse_failed,
+            pattern_recovered,
+            call_blind,
+            partial_label,
+            devmap_store::GAP_DISCOVERY_REFUSED,
+            devmap_store::GAP_OVER_LIMIT,
+        ];
         let Some((rows, total)) =
             self.store
                 .coverage_gap_rows_in(generation, &labels, MAX_SCOPED_GAP_ROWS)?
@@ -1039,19 +1069,31 @@ impl StoreQueryEngine<'_> {
         if total > rows.len() || self.store.latest_generation_id()? != Some(generation) {
             return Ok(Some(corpus));
         }
-        let inventory = self.store.latest_discovery_inventory()?;
-        let partial_label = ExtractionGap::PartialParse.label();
+        let charged = |label: &str, reason: &str| {
+            label != partial_label || devmap_analyze::partial_parse_severity(reason).0
+        };
+        let rows_under = |wanted: &str| rows.iter().filter(|(label, _, _)| label == wanted).count();
+        let charged_partials = rows
+            .iter()
+            .filter(|(label, _, reason)| label == partial_label && charged(label, reason))
+            .count();
+        // Equal where the summary counts every row of the label; at least where
+        // it counts only the ones it charges (a call-blind or over-limit file in
+        // a language nothing reached can still have a row). Every row stays a
+        // hole either way, so a surplus can only keep the clause.
+        let reconciled = rows_under(parse_failed) == causes.parse_failed
+            && rows_under(pattern_recovered) == causes.pattern_recovered
+            && rows_under(call_blind) >= causes.call_blind
+            && charged_partials == causes.partial_charged
+            && rows_under(devmap_store::GAP_DISCOVERY_REFUSED) == discovery_refused
+            && rows_under(devmap_store::GAP_OVER_LIMIT) >= causes.over_limit;
+        if !reconciled {
+            return Ok(Some(corpus));
+        }
         let holes: Vec<&str> = rows
             .iter()
-            .filter(|(label, _, reason)| label != partial_label || reason.contains("; charged:"))
+            .filter(|(label, _, reason)| charged(label, reason))
             .map(|(_, path, _)| path.as_str())
-            .chain(
-                inventory
-                    .refusals
-                    .iter()
-                    .chain(inventory.over_limit.iter())
-                    .map(|row| row.path.as_str()),
-            )
             .collect();
         if holes.is_empty() {
             return Ok(Some(corpus));

@@ -1761,7 +1761,7 @@ impl Daemon {
         // same way: this resolver read `DEVMAP_DISABLE_RUNG` too, and meets the
         // same old payloads.
         if let Some(reason) = resolver.degraded_reason() {
-            analysis.status = std::mem::take(&mut analysis.status).qualified_by(&reason);
+            analysis.qualify(&reason);
         }
         // The reading the carry-forward decision was made against, not a fresh
         // one: a checkout that landed while the resolve above was running must

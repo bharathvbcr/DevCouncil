@@ -1050,7 +1050,7 @@ fn run_build(
     // The persisted status says so, so neither can pass as a complete store.
     if let Some(reason) = resolver.degraded_reason() {
         progress.display.diagnostic(format_args!("{reason}"));
-        analysis.status = std::mem::take(&mut analysis.status).qualified_by(&reason);
+        analysis.qualify(&reason);
     }
 
     let opts = GenerationWriteOpts {

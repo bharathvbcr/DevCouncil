@@ -18,7 +18,7 @@ use devmap_extract::extract_file;
 use devmap_extract::model::{Extraction, ExtractionEngine, ParseOutcome, SymbolKind};
 use devmap_query::{Request, StoreQueryEngine};
 use devmap_resolve::Resolver;
-use devmap_store::{GenerationWriteOpts, Store};
+use devmap_store::{DiscoveryInventory, GenerationWriteOpts, Store};
 
 /// Shape an extraction as a refused parse, exactly as
 /// `a_traversal_over_a_hole_says_so` does.
@@ -67,6 +67,18 @@ const OTHER_RUST: &str = "pub fn unrelated() -> u32 {
 
 /// `refused` names the files whose extraction is replaced by a refusal.
 fn corpus(refused: &[&str]) -> Store {
+    corpus_with(refused, |_| {})
+}
+
+/// [`corpus`], with the summary changed by `shape` before it is stored.
+///
+/// Analysed the way both production paths analyse — with discovery measured,
+/// here as an empty inventory — because a summary whose refusals were never
+/// measured cannot say every cause of its partial verdict is a file.
+fn corpus_with(
+    refused: &[&str],
+    shape: impl FnOnce(&mut devmap_analyze::model::AnalysisSummary),
+) -> Store {
     let mut extractions = vec![
         extract_file("src/lib.rs", HOST),
         extract_file("kernels/k.metal", KERNELS),
@@ -81,14 +93,23 @@ fn corpus(refused: &[&str]) -> Store {
     let mut resolver = Resolver::new();
     resolver.index_extractions(&extractions);
     let resolution = resolver.resolve_all(&extractions).unwrap();
-    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    let mut analysis = devmap_analyze::analyze_with_discovery(
+        &extractions,
+        &resolution,
+        DiscoveryInventory::default().coverage(),
+    );
+    shape(&mut analysis);
     let store = Store::open_in_memory().expect("in-memory store");
     store
         .save_generation_with_opts(
             &extractions,
             &resolution,
             &analysis,
-            GenerationWriteOpts::default(),
+            GenerationWriteOpts {
+                discovery_refusals: Some(Vec::new()),
+                over_limit: Some(Vec::new()),
+                ..GenerationWriteOpts::default()
+            },
         )
         .expect("generation writes");
     store
@@ -182,5 +203,80 @@ fn host_code_naming_a_kernel_keeps_the_clause_for_its_callees() {
         !carries_corpus_clause(plain[0].callees.walk_incomplete.as_deref()),
         "helper writes no kernel name: {:?}",
         plain[0].callees.walk_incomplete
+    );
+}
+
+/// The Rust walk the clean case above answers without the clause, asked of a
+/// store shaped by `shape`: every case here must keep it.
+fn rust_walk_keeps_the_clause(
+    why: &str,
+    shape: impl FnOnce(&mut devmap_analyze::model::AnalysisSummary),
+) {
+    let store = corpus_with(&["kernels/other.metal"], shape);
+    let engine = StoreQueryEngine::new(&store);
+    let impact = engine.impact(request("src/lib.rs::helper")).unwrap();
+    assert!(impact.shown > 0, "entry calls helper");
+    assert!(
+        carries_corpus_clause(impact.walk_incomplete.as_deref()),
+        "{why}: {:?}",
+        impact.walk_incomplete
+    );
+}
+
+#[test]
+fn a_cause_no_file_accounts_for_keeps_the_clause_on_every_walk() {
+    rust_walk_keeps_the_clause(
+        "a resolver qualification is about the whole corpus, not the Metal file",
+        |analysis| analysis.qualify("a resolver rung was switched off"),
+    );
+}
+
+#[test]
+fn a_summary_that_records_no_causes_keeps_the_clause() {
+    rust_walk_keeps_the_clause(
+        "a summary written before causes were recorded cannot say every cause is a file",
+        |analysis| analysis.partial_causes = None,
+    );
+}
+
+#[test]
+fn counts_the_rows_do_not_match_keep_the_clause() {
+    rust_walk_keeps_the_clause(
+        "a parse failure the generation has no row for is a hole nobody can place",
+        |analysis| {
+            if let Some(causes) = analysis.partial_causes.as_mut() {
+                causes.parse_failed += 1;
+            }
+        },
+    );
+}
+
+#[test]
+fn unmeasured_discovery_keeps_the_clause() {
+    rust_walk_keeps_the_clause(
+        "a refusal that was never counted has no row, and could be a Rust file",
+        |analysis| {
+            if let Some(causes) = analysis.partial_causes.as_mut() {
+                causes.discovery_refused = None;
+            }
+        },
+    );
+}
+
+#[test]
+fn the_recorded_causes_match_the_rows_in_the_clean_case() {
+    let store = corpus(&["kernels/other.metal"]);
+    let analysis = store.latest_analysis().unwrap().unwrap();
+    let causes = analysis
+        .partial_causes
+        .expect("a partial summary records its causes");
+    assert_eq!(
+        causes,
+        devmap_analyze::model::PartialCauses {
+            parse_failed: 1,
+            discovery_refused: Some(0),
+            ..Default::default()
+        },
+        "one refused Metal file, discovery measured, nothing corpus-wide"
     );
 }
