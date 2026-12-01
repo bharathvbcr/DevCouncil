@@ -165,10 +165,21 @@ fn p1_a_dotdot_build_is_served_to_a_plain_query_and_back() {
     ok(&plain, "plain query over a `..`-built store");
     let dotdot = run(&base, &["--root", "x/../x", "--json", "search", "a"]);
     ok(&dotdot, "`..` query");
-    assert_eq!(
-        String::from_utf8_lossy(&plain.stdout),
-        String::from_utf8_lossy(&dotdot.stdout)
-    );
+    // Everything but `verified_age_ms`, which is when each process read its
+    // freshness verdict, not what the verdict says: under load the two reads
+    // land milliseconds apart (measured 3 against 0 in the gate,
+    // 2026-12-01). The same rule `refusal_freshness_parity_attack` applies.
+    let answer = |output: &std::process::Output, label: &str| {
+        let mut value = json(output, label);
+        if let Some(freshness) = value
+            .get_mut("source_freshness")
+            .and_then(|freshness| freshness.as_object_mut())
+        {
+            freshness.remove("verified_age_ms");
+        }
+        value
+    };
+    assert_eq!(answer(&plain, "plain"), answer(&dotdot, "dotdot"));
     let stale = json(&run(&base, &["--root", "x", "--json", "status"]), "status");
     assert_eq!(stale["is_fresh"], true, "{stale}");
 }
