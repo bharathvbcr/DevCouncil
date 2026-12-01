@@ -37,7 +37,14 @@ use super::*;
 /// (`R-use-scope`, `R-inline`, `R-cfg`, `R-inherent`), `dyn Trait` dispatch
 /// filtering via `method_impls`, and path-qualified tuple-struct constructors,
 /// merged onto 7.
-pub const RESOLUTION_REUSE_EPOCH: &str = "8";
+/// 9: the ojas/tessl audit's Rust rules (2026-12-01): a receiver bound by an
+/// unwrapped `Weak<T>::upgrade()` (`?`, `unwrap`, `expect`, through
+/// `ok_or`/`ok_or_else`) is a `T`, and a field chain reads the field's type
+/// from the owner's struct when it is declared in another file; a receiver
+/// held through `Arc`/`Rc`/`Box` no longer binds the operand's method for a
+/// call the wrapper answers itself (`Arc::clone`), and a local bound by a
+/// clone has the type of what it cloned.
+pub const RESOLUTION_REUSE_EPOCH: &str = "9";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
