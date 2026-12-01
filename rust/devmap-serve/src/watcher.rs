@@ -4,8 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 use tracing::{info, warn};
 
 use devmap_extract::{
@@ -747,6 +749,10 @@ const WATCH_LOOP_POLL_SLICE: Duration = Duration::from_millis(250);
 
 struct FallbackState {
     enabled: bool,
+    /// Set by the caller rather than by the canary. Only the macOS canary
+    /// re-check reads it: a forced fallback is never disengaged by a healthy
+    /// canary. Elsewhere nothing disengages the fallback, so nothing reads it.
+    #[cfg(target_os = "macos")]
     force: bool,
     snapshot: Option<MetadataSnapshot>,
     next_scan_at: Instant,
@@ -761,6 +767,7 @@ impl FallbackState {
     fn disabled() -> Self {
         Self {
             enabled: false,
+            #[cfg(target_os = "macos")]
             force: false,
             snapshot: None,
             next_scan_at: Instant::now(),
@@ -791,6 +798,7 @@ impl FallbackState {
         }
         Self {
             enabled,
+            #[cfg(target_os = "macos")]
             force,
             snapshot,
             next_scan_at: Instant::now() + FALLBACK_MIN_INTERVAL,
@@ -1088,7 +1096,7 @@ impl Drop for CanaryDirGuard {
 fn run_fseventsd_canary() -> bool {
     let start = Instant::now();
     let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+        .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let raw_dir = std::env::temp_dir().join(format!(
         "devmap-fsevents-canary-{}-{nanos}",
