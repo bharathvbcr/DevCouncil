@@ -94,11 +94,20 @@ func (f wfFile) step(t *testing.T, prefix string) wfStep {
 // whatever earlier steps did, but only when the selector was built.
 const gated = "if: ${{ !cancelled() && steps.selector.outcome == 'success' }}"
 
+// fullGated is gated plus the scope step's answer, read fail-closed: only an
+// explicit "false" leaves the full suite (and the audit, which compares the
+// selection against it) out. An empty output, from a scope step that crashed
+// or was skipped, runs it.
+const fullGated = "if: ${{ !cancelled() && steps.selector.outcome == 'success' && steps.scope.outputs.full != 'false' }}"
+
 func TestTheWorkflowRunsThePlanAndTheFullSuiteWhateverEarlierStepsDid(t *testing.T) {
 	f := loadWorkflow(t, "selected-tests.yml")
-	for _, name := range []string{"Plan the selection", "Full suite", "Audit the selection"} {
-		if s := f.step(t, name); !s.has(gated) {
-			t.Errorf("step %q lacks `%s`: a failed devmap build or index would skip it, and the full suite and the artifact with it", name, gated)
+	if s := f.step(t, "Plan the selection"); !s.has(gated) {
+		t.Errorf("step %q lacks `%s`: a failed devmap build or index would skip it, and the full suite and the artifact with it", "Plan the selection", gated)
+	}
+	for _, name := range []string{"Full suite", "Audit the selection"} {
+		if s := f.step(t, name); !s.has(fullGated) {
+			t.Errorf("step %q lacks `%s`: a failed devmap build or index would skip it, or a crashed scope step would leave the full suite out", name, fullGated)
 		}
 	}
 	if full := f.step(t, "Full suite"); full.has("continue-on-error") {
@@ -241,6 +250,81 @@ func TestAFailedSelectorBuildSaysSoInsteadOfFailingWithExit127(t *testing.T) {
 	for _, name := range []string{"Plan the selection", "Selected tests", "Full suite", "Audit the selection"} {
 		if !f.step(t, name).has("steps.selector.outcome == 'success'") {
 			t.Errorf("step %q runs the selector binary without checking that it was built", name)
+		}
+	}
+}
+
+// A pull request runs the selection alone, but only when the selector itself
+// says the plan can stand in for the full suite. Every other path runs the full
+// suite: a full-shaped run (main, train/**, nightly, dispatch), a plan scope
+// rejects, a scope step that never wrote its output.
+func TestAPullRequestLeavesTheFullSuiteOutOnlyWhenTheSelectorSaysItMay(t *testing.T) {
+	f := loadWorkflow(t, "selected-tests.yml")
+	header := strings.Join(f.header, "\n")
+	fullRun := regexp.MustCompile(`(?m)^      FULL_RUN: (.*)$`).FindStringSubmatch(header)
+	if fullRun == nil {
+		t.Fatalf("the job env sets no FULL_RUN:\n%s", header)
+	}
+	for _, want := range []string{"github.event_name == 'schedule'", "github.event_name == 'workflow_dispatch'", "github.ref == 'refs/heads/main'", "startsWith(github.ref, 'refs/heads/train/')"} {
+		if !strings.Contains(fullRun[1], want) {
+			t.Errorf("FULL_RUN does not include %s, so that run would skip the full suite: %s", want, fullRun[1])
+		}
+	}
+	if strings.Contains(fullRun[1], "pull_request") {
+		t.Errorf("FULL_RUN names pull_request; the full suite is off pull requests: %s", fullRun[1])
+	}
+	scope := f.step(t, "Decide whether the full suite runs")
+	if !scope.has("id: scope") || !scope.has(gated) || scope.has("continue-on-error") {
+		t.Errorf("the scope step must have id scope, run under %s, and not continue on error:\n%s", gated, strings.Join(scope.lines, "\n"))
+	}
+	body := strings.Join(scope.lines, "\n")
+	// full starts true and only scope's exit 0 on a non-full run turns it off.
+	start, off := strings.Index(body, "full=true"), strings.Index(body, "full=false")
+	if start < 0 || off < 0 || start > off {
+		t.Errorf("the scope step must set full=true before anything can set full=false:\n%s", body)
+	}
+	if !scope.has(`if [ "$FULL_RUN" != true ] && "$RUNNER_TEMP/dctestselect" scope --plan "$RUNNER_TEMP/selection/plan.json"; then`) {
+		t.Errorf("full=false must be reached only through FULL_RUN != true and dctestselect scope exiting 0:\n%s", body)
+	}
+	if strings.Count(body, "full=false") != 1 || !scope.has(`echo "full=$full" >> "$GITHUB_OUTPUT"`) {
+		t.Errorf("the scope step must write its one decision to GITHUB_OUTPUT:\n%s", body)
+	}
+	// Steps are in file order: the decision must exist before the suite reads it.
+	var order []string
+	for _, s := range f.steps {
+		order = append(order, s.name)
+	}
+	idx := func(prefix string) int {
+		for i, n := range order {
+			if strings.HasPrefix(n, prefix) {
+				return i
+			}
+		}
+		return -1
+	}
+	if !(idx("Plan the selection") < idx("Decide whether the full suite runs") && idx("Decide whether the full suite runs") < idx("Full suite")) {
+		t.Errorf("the scope step must sit between the plan and the full suite: %v", order)
+	}
+	if !strings.Contains(header, "BASE_BRANCH: ${{ github.base_ref || github.event.repository.default_branch || github.ref_name }}") {
+		t.Error("BASE_BRANCH must fall back to github.ref_name: a schedule payload may carry no repository, and an empty --base-ref exits 2")
+	}
+	if !strings.Contains(f.text, "  schedule:\n    - cron:") {
+		t.Error("the full suite is off pull requests, so the workflow needs a nightly schedule")
+	}
+}
+
+// The concurrency group ends in the run's shape, so a selected-only PR run does
+// not cancel the full run of a train push of the same branch, and a push to
+// main does not cancel the nightly.
+func TestTheConcurrencyGroupNamesTheRunShape(t *testing.T) {
+	f := loadWorkflow(t, "selected-tests.yml")
+	group := regexp.MustCompile(`(?m)^  group: (.*)$`).FindStringSubmatch(f.text)
+	if group == nil {
+		t.Fatal("no concurrency group")
+	}
+	for _, shape := range []string{"'nightly'", "'full'", "'selected'"} {
+		if !strings.Contains(group[1], shape) {
+			t.Errorf("the concurrency group does not name the %s shape: %s", shape, group[1])
 		}
 	}
 }

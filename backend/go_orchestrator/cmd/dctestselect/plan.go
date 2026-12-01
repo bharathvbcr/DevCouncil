@@ -250,9 +250,12 @@ func everythingTrigger(p, rustDir string) (string, bool) {
 
 // BuildPlan decides what the fast phase runs.
 //
-// The selection is an ordering and a measurement, never a gate: the full suite
-// runs after it either way. That is why every doubt widens it, and why a
-// widening costs only the fast signal.
+// On main, train/**, the nightly schedule and manual dispatch the selection is
+// an ordering and a measurement: the full suite runs after it. On a pull
+// request it is the gate, unless `scope` sends the run to the full suite (an
+// "everything" plan, an empty one, one it cannot read). That is why every doubt
+// widens it: a widening costs time, a narrowing that misses a test costs a red
+// main, which auto-revert.yml then proposes to revert.
 func BuildPlan(in Inputs) Plan {
 	p := Plan{
 		Schema: planSchema, Base: in.Base, Head: in.Head, Trigger: in.Trigger,

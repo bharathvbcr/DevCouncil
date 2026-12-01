@@ -1,15 +1,25 @@
 name: selected tests (DevMap)
 
-# Runs the tests `devmap blast` says this change reaches first, then the full
-# suite, and records what it selected and what each suite showed
-# (selection-recall.json, a record: the file keeps its name).
+# Runs the tests `devmap blast` says this change reaches first, then, on main,
+# train/**, the nightly schedule and manual dispatch, the full suite, and
+# records what it selected and what each suite showed (selection-recall.json, a
+# record: the file keeps its name).
 #
-# This job orders and records; it does not measure recall. The selection is an
+# Two run shapes. On main, train/**, nightly and dispatch the selection is an
 # ordering, never a gate: the full suite still runs and still decides the job.
-# Every doubt widens the selection (backend/go_orchestrator/cmd/dctestselect,
-# plan.go), up to running everything. The audit step reports loudly when a suite
-# or the fast phase could not be examined, and says nothing about whether the
-# selection was complete.
+# On a pull request or a push to any other branch the selection is the gate:
+# the full suite is left out unless `dctestselect scope` says the selection
+# cannot stand in for it. That is fail-closed: the full suite runs when the plan
+# is unusable or missing, when it is "everything" (the selected phase then runs
+# nothing), when it is empty, and when the step that decides crashed or was
+# skipped. A test the selection misses on a pull request is caught by the full
+# suite on main, and auto-revert.yml proposes reverting the push that broke it.
+#
+# This job orders and records; it does not measure recall. Every doubt widens
+# the selection (backend/go_orchestrator/cmd/dctestselect, plan.go), up to
+# running everything. The audit step runs only with the full suite, reports
+# loudly when a suite or the fast phase could not be examined, and says nothing
+# about whether the selection was complete.
 #
 # A separate workflow rather than steps in rust.yml: rust.yml is edited by
 # other lanes, and this one has to run on every push (almost every run here is
@@ -40,6 +50,10 @@ on:
     branches: ["**"]
   pull_request:
   workflow_dispatch:
+  # The full suite is off pull requests; this keeps it run even on a day
+  # nothing lands on main.
+  schedule:
+    - cron: '29 7 * * *'
 
 permissions:
   contents: read
@@ -47,10 +61,14 @@ permissions:
 # One run per workflow and branch: a newer push supersedes the one in flight,
 # and a push to a branch with an open pull request shares its group with the
 # pull_request run (head_ref is the PR's branch name, ref_name the push's; the
-# full ref differs between the two events). Tag refs are never cancelled, so a
-# release cannot be cut off by a later push.
+# full ref differs between the two events). The group ends in the run's shape
+# ('selected' on a pull request or an ordinary branch push, 'full' on main,
+# train/** and dispatch, 'nightly' on schedule), so a selected-only PR run never
+# cancels the full push run of a train branch and a push to main never cancels
+# the nightly run. Tag refs are never cancelled, so a release cannot be cut off
+# by a later push.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref && format('refs/heads/{0}', github.head_ref) || github.ref }}
+  group: ${{ github.workflow }}-${{ github.head_ref && format('refs/heads/{0}', github.head_ref) || github.ref }}-${{ github.event_name == 'schedule' && 'nightly' || ((github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/train/')) && 'full' || 'selected') }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 # Bound nested executor fan-out on hosted runners, as rust.yml does.
@@ -60,7 +78,8 @@ env:
 
 jobs:
   selected:
-    name: selected, then full (ubuntu)
+    # Not a required check (no ruleset names it), so the name can say what runs.
+    name: selected, then full off pull requests (ubuntu)
     timeout-minutes: 120
     # upload-artifact uses the runner's own runtime token, not GITHUB_TOKEN, so
     # nothing here needs more than a checkout.
@@ -70,7 +89,13 @@ jobs:
       RAYON_NUM_THREADS: "2"
       # Passed through the environment, never interpolated into a script.
       EVENT_BEFORE: ${{ github.event.before }}
-      BASE_BRANCH: ${{ github.base_ref || github.event.repository.default_branch }}
+      # A schedule run is on the default branch, so its own ref name is the
+      # base when the payload carries no repository; an empty base-ref makes
+      # `dctestselect plan` exit 2 and the nightly red.
+      BASE_BRANCH: ${{ github.base_ref || github.event.repository.default_branch || github.ref_name }}
+      # "true" on the runs that always run the full suite. The same refs as the
+      # concurrency group's 'full' and 'nightly' shapes.
+      FULL_RUN: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/train/') }}
     runs-on: ubuntu-latest
     steps:
       # The whole history, as mutants.yml does: the base is a merge base or the
@@ -169,10 +194,25 @@ jobs:
           "$RUNNER_TEMP/dctestselect" run --repo . --plan "$RUNNER_TEMP/selection/plan.json" --phase selected \
             --log-dir "$RUNNER_TEMP/selection"
 
-      # Still the gate. --no-fail-fast, so every failure is in the log. With no
-      # usable plan it runs the built-in full suite and says so.
-      - name: Full suite
+      # Fail closed: `full` starts true, and only a run that is not a full run
+      # AND a plan `dctestselect scope` accepts (exit 0: usable, not everything,
+      # not empty) turns it off. A crash or skip here leaves the output empty,
+      # which the conditions below read as "run the full suite".
+      - name: Decide whether the full suite runs
+        id: scope
         if: ${{ !cancelled() && steps.selector.outcome == 'success' }}
+        run: |
+          full=true
+          if [ "$FULL_RUN" != true ] && "$RUNNER_TEMP/dctestselect" scope --plan "$RUNNER_TEMP/selection/plan.json"; then
+            full=false
+          fi
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+
+      # The gate wherever it runs. --no-fail-fast, so every failure is in the
+      # log. With no usable plan it runs the built-in full suite and says so.
+      - name: Full suite
+        id: full
+        if: ${{ !cancelled() && steps.selector.outcome == 'success' && steps.scope.outputs.full != 'false' }}
         run: |
           "$RUNNER_TEMP/dctestselect" run --repo . --plan "$RUNNER_TEMP/selection/plan.json" --phase full \
             --log-dir "$RUNNER_TEMP/selection"
@@ -180,9 +220,10 @@ jobs:
       # continue-on-error until main is green (ft-7cb2d308). It exits 2 and
       # annotates when the plan, a suite or the fast phase could not be
       # examined; it is not a verdict on the selection. The artifact below is
-      # still written.
+      # still written. Exactly when the full suite runs: without it there is
+      # nothing to audit the selection against, only an "unexamined" warning.
       - name: Audit the selection against the full suite
-        if: ${{ !cancelled() && steps.selector.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.selector.outcome == 'success' && steps.scope.outputs.full != 'false' }}
         continue-on-error: true
         run: |
           "$RUNNER_TEMP/dctestselect" audit --plan "$RUNNER_TEMP/selection/plan.json" \
