@@ -275,7 +275,7 @@ pub(crate) fn sweep(engine: &StoreQueryEngine) -> (Seen, Vec<String>) {
         }
     }
     resp!("dead_symbols", engine.dead_symbols(4_000));
-    match engine.clones(4_000, None, 3) {
+    match engine.clones(4_000, None, 3, None) {
         Ok(r) => rec!("clones.groups", r.groups.source_freshness),
         Err(e) => errored.push(format!("clones: {e}")),
     }
@@ -748,7 +748,7 @@ fn flagged_surfaces(engine: &StoreQueryEngine) -> Vec<(String, bool, SourceFresh
             ));
         }
     }
-    let r = engine.clones(4_000, None, 3).unwrap();
+    let r = engine.clones(4_000, None, 3, None).unwrap();
     out.push((
         "clones.groups".to_string(),
         refused(&r.groups),

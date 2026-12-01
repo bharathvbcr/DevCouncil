@@ -700,6 +700,10 @@ pub enum IpcCommand {
         kind: Option<String>,
         #[serde(default)]
         min_nodes: u32,
+        /// A repository-relative file or directory: only the groups holding a
+        /// symbol from it. Absent for every group.
+        #[serde(default)]
+        path: Option<String>,
     },
 }
 
@@ -1164,7 +1168,9 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             min_confidence,
             ..
         } => (file.as_str(), *budget, 1, Some(*min_confidence)),
-        IpcCommand::Clones { budget, kind, .. } => {
+        IpcCommand::Clones {
+            budget, kind, path, ..
+        } => {
             // Asks the parser rather than re-listing the names: a third kind
             // added later must not be accepted here and then silently ignored
             // by the filter, which is how a caller ends up reading an
@@ -1176,7 +1182,16 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                     ));
                 }
             }
-            ("", *budget, 1, None)
+            // An empty path, `.` or `/` would keep every group while the
+            // caller reads the answer as narrowed; refused instead.
+            if let Some(path) = path {
+                if path.trim_matches(['.', '/']).is_empty() {
+                    return Err(format!(
+                        "clone path must name a repository-relative file or directory, got {path:?}"
+                    ));
+                }
+            }
+            (path.as_deref().unwrap_or(""), *budget, 1, None)
         }
     };
     if text.len() > MAX_QUERY_BYTES {
@@ -2048,13 +2063,17 @@ pub(crate) fn dispatch_with_stacked(
             budget,
             kind,
             min_nodes,
+            path,
         } => {
             // `validate` has already rejected any kind string that is neither
             // of the two, so `None` here means "no filter requested".
             let wanted = kind.as_deref().and_then(devmap_query::parse_clone_kind);
-            Ok(serde_json::to_value(
-                engine.clones(budget, wanted, min_nodes)?,
-            )?)
+            Ok(serde_json::to_value(engine.clones(
+                budget,
+                wanted,
+                min_nodes,
+                path.as_deref(),
+            )?)?)
         }
     }
 }

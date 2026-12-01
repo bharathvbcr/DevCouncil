@@ -16,6 +16,11 @@ pub(crate) struct Args {
     /// one signatures were computed with.
     #[arg(long, default_value_t = 0)]
     pub(crate) min_nodes: u32,
+    /// Report only the groups holding a symbol from this repository-relative
+    /// file or directory. Each group still lists every member, so the copy
+    /// elsewhere is shown.
+    #[arg(long)]
+    pub(crate) path: Option<String>,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -23,12 +28,21 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         budget,
         kind,
         min_nodes,
+        path,
     } = args;
+    if path
+        .as_deref()
+        .is_some_and(|path| path.trim_matches(['.', '/']).is_empty())
+    {
+        anyhow::bail!("--path must name a repository-relative file or directory, got {path:?}");
+    }
     let store = open_for_read(cli)?;
     // `value_parser` has already rejected anything but the two names,
     // so a `None` here can only be "no filter requested".
     let wanted = kind.as_deref().and_then(devmap_query::parse_clone_kind);
-    let report = store.engine().clones(*budget, wanted, *min_nodes)?;
+    let report = store
+        .engine()
+        .clones(*budget, wanted, *min_nodes, path.as_deref())?;
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {

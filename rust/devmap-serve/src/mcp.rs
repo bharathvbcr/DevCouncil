@@ -1770,7 +1770,10 @@ and a path the index does not contain are different envelopes (`presence`: `inde
                     "kind": {"type": "string", "enum": ["exact", "structural"],
                         "description": "Restrict to one clone kind. Omit for both."},
                     "min_nodes": {"type": "integer", "minimum": 1,
-                        "description": "Ignore groups whose members are smaller than this AST node count."}
+                        "description": "Ignore groups whose members are smaller than this AST node count."},
+                    "path": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Repository-relative file or directory: only the groups holding a \
+symbol from it, each with every member listed. Omit for the whole corpus."}
                 },
                 "additionalProperties": false
             }),

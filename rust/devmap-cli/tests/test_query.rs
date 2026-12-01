@@ -347,7 +347,9 @@ fn clones_round_trip_through_the_store() {
         .save_generation(&extractions, &resolution, &analysis)
         .unwrap();
 
-    let report = StoreQueryEngine::new(&store).clones(2000, None, 0).unwrap();
+    let report = StoreQueryEngine::new(&store)
+        .clones(2000, None, 0, None)
+        .unwrap();
     assert_eq!(report.signed_symbols, 2, "expected the two shared bodies");
     assert!(
         report.unsigned_symbols > 0,
@@ -377,7 +379,9 @@ fn clones_round_trip_through_the_store() {
 
     // A budget too small for the single group withholds it and says so, rather
     // than reporting an empty tree.
-    let squeezed = StoreQueryEngine::new(&store).clones(10, None, 0).unwrap();
+    let squeezed = StoreQueryEngine::new(&store)
+        .clones(10, None, 0, None)
+        .unwrap();
     assert!(squeezed.groups.items.is_empty());
     assert!(squeezed.groups.truncated, "truncation was not reported");
     assert_eq!(
@@ -390,12 +394,94 @@ fn clones_round_trip_through_the_store() {
     );
 }
 
+/// `under` reaches the groups holding a file's symbols, with every member
+/// listed, and only those.
+///
+/// The ojas audit (2026-10-06) asked for the two copies of a `step.rs`; the
+/// default budget showed 48 of 396 groups ranked corpus-wide, and they were in
+/// none of them. The fixture: one copied body shared by `a/step.rs` and
+/// `b/step.rs`, a larger duplication elsewhere that outranks it, and a group
+/// wider than the per-group member cap whose only member under the asked-for
+/// directory sorts past the cap — so a filter on the *listed* members would
+/// drop it.
+#[test]
+fn clones_under_a_path_reach_that_files_groups_and_list_every_member() {
+    use devmap_store::Store;
+
+    let small = "\n    total = 0\n    for row in rows:\n        if row.active:\n            total += row.amount * rate\n        else:\n            total -= row.penalty\n    return total\n";
+    let step = format!("def advance(rows, rate):{small}");
+    let large_body: String = (0..12)
+        .map(|i| {
+            format!("    if mode == {i}:\n        acc = acc * {i} + other.value({i}) - shift\n")
+        })
+        .collect();
+    let large = format!("def heavy(acc, other, mode, shift):\n{large_body}    return acc\n");
+    let wide = "def wide(items, scale):\n    out = []\n    for item in items:\n        if item.keep:\n            out.append(item.value * scale + item.offset)\n    return out\n";
+    let mut extractions = vec![
+        extract_file("a/step.rs.py", &step),
+        extract_file("b/step.rs.py", &step),
+        extract_file("x/big1.py", &large),
+        extract_file("x/big2.py", &large),
+    ];
+    // Members sort by path, so `zz/` lands after every `aa/` copy and past
+    // the display cap.
+    for i in 0..(devmap_analyze::clones::MAX_GROUP_MEMBERS + 4) {
+        extractions.push(extract_file(&format!("aa/w{i:03}.py"), wide));
+    }
+    extractions.push(extract_file("zz/only_here.py", wide));
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    let store = Store::open_in_memory().unwrap();
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .unwrap();
+    let engine = StoreQueryEngine::new(&store);
+
+    let exact = Some(devmap_analyze::CloneKind::Exact);
+    let all = engine.clones(1_000_000, exact, 0, None).unwrap();
+    assert_eq!(all.groups.total, 3, "{:?}", all.groups.items);
+
+    let step_groups = engine
+        .clones(1_000_000, exact, 0, Some("a/step.rs.py"))
+        .unwrap();
+    assert_eq!(
+        step_groups.groups.total, 1,
+        "{:?}",
+        step_groups.groups.items
+    );
+    let members: Vec<&str> = step_groups.groups.items[0]
+        .members
+        .iter()
+        .map(|member| member.file_path.as_str())
+        .collect();
+    assert_eq!(
+        members,
+        ["a/step.rs.py", "b/step.rs.py"],
+        "both copies are listed"
+    );
+
+    let wide_groups = engine.clones(1_000_000, exact, 0, Some("zz/")).unwrap();
+    assert_eq!(
+        wide_groups.groups.total, 1,
+        "the group whose only member under zz/ sorts past the member cap must still be found"
+    );
+    assert!(wide_groups.groups.items[0].members_omitted > 0);
+
+    // A prefix is a directory boundary, not a string prefix.
+    let none = engine.clones(1_000_000, exact, 0, Some("a/step")).unwrap();
+    assert_eq!(none.groups.total, 0, "{:?}", none.groups.items);
+}
+
 /// With nothing built, the report says so instead of reporting a clean tree.
 #[test]
 fn clones_on_an_empty_store_are_unavailable_not_clean() {
     use devmap_store::Store;
     let store = Store::open_in_memory().unwrap();
-    let report = StoreQueryEngine::new(&store).clones(2000, None, 0).unwrap();
+    let report = StoreQueryEngine::new(&store)
+        .clones(2000, None, 0, None)
+        .unwrap();
     assert!(matches!(
         report.groups.resolution,
         ResolutionAvailability::Unavailable { .. }
@@ -459,7 +545,7 @@ fn clone_filters_apply_before_the_token_budget() {
         .unwrap();
 
     let engine = StoreQueryEngine::new(&store);
-    let all = engine.clones(1_000_000, None, 0).unwrap();
+    let all = engine.clones(1_000_000, None, 0, None).unwrap();
     let exact_total = all
         .groups
         .items
@@ -481,7 +567,7 @@ fn clone_filters_apply_before_the_token_budget() {
 
     // A budget that holds exactly the heaviest group: the unfiltered page has
     // no exact group in it at all.
-    let page = engine.clones(budget, None, 0).unwrap();
+    let page = engine.clones(budget, None, 0, None).unwrap();
     assert!(page.groups.truncated, "budget must actually bite");
     assert!(
         page.groups
@@ -493,7 +579,7 @@ fn clone_filters_apply_before_the_token_budget() {
 
     // Filtering before the budget reaches them; filtering after cannot.
     let narrow = engine
-        .clones(budget, Some(devmap_analyze::CloneKind::Exact), 0)
+        .clones(budget, Some(devmap_analyze::CloneKind::Exact), 0, None)
         .unwrap();
     assert!(
         !narrow.groups.items.is_empty(),

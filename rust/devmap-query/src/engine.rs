@@ -2616,11 +2616,20 @@ impl<'a> StoreQueryEngine<'a> {
     /// subset would be returned as a complete answer. Measured on this
     /// repository: `--kind exact --min-nodes 100` under a 900-token budget
     /// reported "2 groups, not truncated" where the true answer was 29.
+    ///
+    /// `under` keeps only the groups holding a symbol from that repository-
+    /// relative file or directory, and lists every member of each, so the
+    /// copy elsewhere is in the answer. It exists because the report is
+    /// ranked by body size across the whole corpus: on ojas (2026-10-06) the
+    /// default budget showed 48 of 396 groups, and the two copies of a
+    /// `step.rs` an auditor asked about were in none of them, with no way to
+    /// ask for that file's groups short of paging through all of them.
     pub fn clones(
         &self,
         token_budget: u32,
         kind: Option<devmap_analyze::CloneKind>,
         min_nodes: u32,
+        under: Option<&str>,
     ) -> anyhow::Result<CloneReport> {
         self.exit(|| {
             if self.store.latest_generation_id()?.is_none() {
@@ -2642,11 +2651,23 @@ impl<'a> StoreQueryEngine<'a> {
             };
             self.cancel.check()?;
             let summary = group_clones(&candidates, unsigned);
+            let touched =
+                under.map(|under| devmap_analyze::clone_signatures_under(&candidates, under));
             let matching: Vec<_> = summary
                 .groups
                 .into_iter()
                 .filter(|group| kind.is_none_or(|wanted| group.kind == wanted))
                 .filter(|group| group.min_nodes >= min_nodes)
+                .filter(|group| {
+                    touched
+                        .as_ref()
+                        .is_none_or(|(exact, structural)| match group.kind {
+                            devmap_analyze::CloneKind::Exact => exact.contains(&group.signature),
+                            devmap_analyze::CloneKind::Structural => {
+                                structural.contains(&group.signature)
+                            }
+                        })
+                })
                 .collect();
             Ok(CloneReport {
                 groups: budget_take(matching, token_budget, clone_group_tokens),
