@@ -1,0 +1,99 @@
+name: auto-revert
+
+# Test after merge, Scion-style. Pull requests run DevMap's selection, not the
+# full suite (selected-tests.yml), and Linux only (rust.yml, analysis-plane.yml);
+# main runs everything. When a run of one of those workflows on a push to main
+# fails, this proposes reverting the push that broke it: it pushes
+# revert/<head sha> and opens a pull request from it. It never pushes to main,
+# whose ruleset requires a reviewed pull request. scripts/auto-revert.mjs holds
+# the rules (only a failure, only on a push to main, only when the workflow's
+# previous run there passed, never a revert, never twice) and says why when it
+# does nothing.
+#
+# Limits, all of GitHub's making, none worked around with a PAT or a new grant:
+#   - workflow_run fires only for this file as it is on the default branch, so
+#     nothing here runs until it is merged.
+#   - GITHUB_TOKEN can open the pull request only if the repository allows it
+#     ("Allow GitHub Actions to create and approve pull requests", which
+#     GitHub's Actions settings docs say governs it). With that off, the branch
+#     is still pushed and the run fails with the compare link.
+#   - The pull_request runs of a pull request GITHUB_TOKEN opened start in an
+#     approval-required state, and the branch push starts none: a maintainer
+#     approves the runs before the required checks report.
+#   - A push that changes a workflow file needs the `workflows` permission,
+#     which GITHUB_TOKEN cannot be given (GitHub community reports; the
+#     Actions docs do not say), so a culprit that edited one is expected to
+#     be reverted by hand; a refused push says so.
+#   - A push of several commits is reverted whole, not bisected: bisecting
+#     would run the suspect code in this job, which can push.
+
+on:
+  workflow_run:
+    # Names, not files: each must be some workflow's `name:`
+    # (scripts/auto-revert.test.mjs holds them to it). The required checks'
+    # workflows, and every workflow that runs more on main than on a PR.
+    workflows:
+      - "CI"
+      - "CodeQL Advanced"
+      - "npm Publish"
+      - "selected tests (DevMap)"
+      - "devmap (Rust)"
+      - "analysis components (rust/ + go clients)"
+    types: [completed]
+    branches: [main]
+  # Examine any failed run by id. A dry run (the default) prints the culprit
+  # and the revert's diff and pushes and opens nothing; off main it is always
+  # a dry run.
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Id of the failed workflow run on main to examine"
+        required: true
+        type: string
+      dry_run:
+        description: "Print the culprit and the revert diff; push and open nothing"
+        required: true
+        type: boolean
+        default: true
+
+permissions: {}
+
+# One run per watched workflow and pushed commit, queued, never cancelled. Two
+# workflows failing on one push run side by side; revert/<sha> and the pull
+# request lookup keep them from proposing it twice.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.workflow_id || 'dispatch' }}-${{ github.event.workflow_run.head_sha || inputs.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  revert:
+    name: propose reverting the push that turned main red
+    # The event's own word first; the script re-reads the run and checks again.
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.conclusion == 'failure') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      # Push revert/<sha>. Nothing here pushes to main: its ruleset refuses it.
+      contents: write
+      # Open the revert pull request.
+      pull-requests: write
+      # Read the failed run and the workflow's earlier runs on main.
+      actions: read
+    steps:
+      # The default branch's tip on workflow_run, the dispatched ref by hand;
+      # whole history, for the baseline..head range. The token stays in the
+      # checkout's git config to push the branch. No code from the suspect
+      # range runs: git only reverts it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Propose the revert
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+          # A dry run by hand when asked for, and always off main.
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && (inputs.dry_run || github.ref != 'refs/heads/main') && 'true' || 'false' }}
+        run: node scripts/auto-revert.mjs

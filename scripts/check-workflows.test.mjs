@@ -307,6 +307,14 @@ jobs:
     assert.deepEqual(gatedMatrixGroupsWithoutRunShape({ "a.yml": wf(branchOnly) }), ["a.yml"]);
     const shaped = branchOnly + "-${{ github.event_name == 'schedule' && 'nightly' || ((github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/train/')) && 'full' || 'linux') }}";
     assert.deepEqual(gatedMatrixGroupsWithoutRunShape({ "a.yml": wf(shaped) }), []);
+    // A job env that switches the run's shape on the event is gated the same way
+    // (selected-tests.yml: the selection alone on a PR, then the full suite on main).
+    const envGated = (group) => `on:\n  push:\n  pull_request:\n  schedule:\n    - cron: "1 1 * * *"\nconcurrency:\n  group: ${group}\njobs:\n  t:\n    runs-on: ubuntu-latest\n    env:\n      FULL_RUN: \${{ github.event_name == 'schedule' || github.ref == 'refs/heads/main' }}\n`;
+    assert.deepEqual(gatedMatrixGroupsWithoutRunShape({ "a.yml": envGated(branchOnly) }), ["a.yml"]);
+    const selectedShape = shaped.replace("'linux'", "'selected'");
+    assert.deepEqual(gatedMatrixGroupsWithoutRunShape({ "a.yml": envGated(selectedShape) }), []);
+    // Naming 'nightly' and 'full' without a pull-request shape is not enough.
+    assert.deepEqual(gatedMatrixGroupsWithoutRunShape({ "a.yml": envGated(shaped.replace("'linux'", "'other'")) }), ["a.yml"]);
     // A workflow without a gated matrix is not examined.
     assert.deepEqual(gatedMatrixGroupsWithoutRunShape({ "a.yml": "on: push\nconcurrency:\n  group: g\njobs:\n  t:\n    runs-on: ubuntu-latest\n" }), []);
     assert.deepEqual(gatedMatrixGroupsWithoutRunShape(readWorkflows(fileURLToPath(new URL("../.github/workflows", import.meta.url)))), []);
