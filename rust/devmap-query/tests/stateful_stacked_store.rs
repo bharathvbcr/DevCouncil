@@ -1075,7 +1075,7 @@ impl World {
                 }
                 let lane_root = lane.root.clone();
                 let admitted_gen = lane.admitted_gen;
-                let stacked = match StackedStore::open(&lane_root) {
+                let mut stacked = match StackedStore::open(&lane_root) {
                     Ok(s) => s,
                     Err(e) => {
                         return StepOutcome::CheckFailed(CheckFailure::new(
