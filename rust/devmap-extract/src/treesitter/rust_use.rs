@@ -1393,13 +1393,13 @@ pub(super) fn param_type_bindings(
                 let ty = ty_node.and_then(|ty| rust_type_name(ty, source, 0));
                 let qualifier = ty_node.and_then(|ty| rust_type_qualifier(ty, source, 0));
                 // `w: Weak<T>` also records the `T` its `upgrade()` yields,
-                // under its own key (see `model::RUST_WEAK_UPGRADE`).
+                // under its own key (see `model::RUST_UPGRADE_SLOT`).
                 if let (Some(name), Some(target)) = (
                     name.as_deref().filter(|name| is_rust_binding_ident(name)),
                     ty_node.and_then(|ty| rust_weak_target(ty, source)),
                 ) {
                     out.push((
-                        format!("{name}{}", crate::model::RUST_WEAK_UPGRADE),
+                        format!("{name}{}", crate::model::RUST_UPGRADE_SLOT),
                         target,
                         None,
                     ));
@@ -1452,7 +1452,8 @@ pub(super) fn param_type_bindings(
 /// `std::rc::Rc<T>` answer their wrapper, `Box<Arc<T>>` answers `Box/Arc`;
 /// anything else (`T`, `Vec<T>`, `Weak<T>`, `Arc<T, A>`) answers `None`.
 /// The chain stops at the first type that is not such a wrapper, and at a
-/// reference inside one: `Box<&Arc<T>>::clone` copies the reference.
+/// reference inside one. Known limit: `Box<&Arc<T>>` answers `Box`, so its
+/// `clone` (which copies the reference) is still read as the operand's.
 pub(crate) fn rust_holding_wrapper(node: Node, source: &str) -> Option<String> {
     let mut ty = node;
     let mut chain: Vec<&'static str> = Vec::new();

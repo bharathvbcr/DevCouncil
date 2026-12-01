@@ -59,25 +59,25 @@ pub const RUST_WRAPPER_OWN_METHODS: &[(&str, &str, &[&str])] = &[
 /// one answers is answered whichever it is.
 pub const RUST_UPGRADED: &str = "Arc|Rc";
 
-/// The module declaring the wrapper that answers `method` itself, else
-/// `None`: the call is the wrapper's own and its operand's method of that
-/// name does not run.
+/// The wrapper that answers `method` itself and the module declaring it,
+/// else `None`: the call is the wrapper's own and its operand's method of
+/// that name does not run.
 ///
 /// `held_by` is every wrapper a value is held through, outermost first and
 /// `/`-separated (`LocalBinding::held_by`): `Box<Arc<T>>` is `Box/Arc`. A
 /// call is the wrappers' own when any of them answers it, because the outer
 /// ones pass it in: `Box<Arc<T>>::clone` clones the box's contents, which is
 /// `Arc::clone`, and `T::clone` does not run.
-pub fn rust_wrapper_answers(held_by: &str, method: &str) -> Option<&'static str> {
+pub fn rust_wrapper_answers(held_by: &str, method: &str) -> Option<(&'static str, &'static str)> {
     let one = |wrapper: &str| {
         RUST_WRAPPER_OWN_METHODS
             .iter()
             .find(|(name, _, methods)| *name == wrapper && methods.contains(&method))
-            .map(|(_, module, _)| *module)
+            .map(|(name, module, _)| (*name, *module))
     };
     held_by.split('/').find_map(|wrapper| {
         if wrapper == RUST_UPGRADED {
-            return (one("Arc").is_some() && one("Rc").is_some()).then_some("std");
+            return (one("Arc").is_some() && one("Rc").is_some()).then_some((RUST_UPGRADED, "std"));
         }
         one(wrapper)
     })
@@ -208,18 +208,33 @@ mod tests {
 
     #[test]
     fn a_wrapper_answers_only_its_own_methods() {
-        assert_eq!(rust_wrapper_answers("Arc", "clone"), Some("std::sync"));
-        assert_eq!(rust_wrapper_answers("Rc", "as_ref"), Some("std::rc"));
-        assert_eq!(rust_wrapper_answers("Box", "as_mut"), Some("std::boxed"));
+        assert_eq!(
+            rust_wrapper_answers("Arc", "clone"),
+            Some(("Arc", "std::sync"))
+        );
+        assert_eq!(
+            rust_wrapper_answers("Rc", "as_ref"),
+            Some(("Rc", "std::rc"))
+        );
+        assert_eq!(
+            rust_wrapper_answers("Box", "as_mut"),
+            Some(("Box", "std::boxed"))
+        );
         assert_eq!(
             rust_wrapper_answers("Box", "clone"),
             None,
             "Box<T>::clone clones through T::clone"
         );
         assert_eq!(rust_wrapper_answers("Arc", "run"), None);
-        assert_eq!(rust_wrapper_answers("Box/Arc", "clone"), Some("std::sync"));
+        assert_eq!(
+            rust_wrapper_answers("Box/Arc", "clone"),
+            Some(("Arc", "std::sync"))
+        );
         assert_eq!(rust_wrapper_answers("Box/Box", "clone"), None);
-        assert_eq!(rust_wrapper_answers(RUST_UPGRADED, "clone"), Some("std"));
+        assert_eq!(
+            rust_wrapper_answers(RUST_UPGRADED, "clone"),
+            Some((RUST_UPGRADED, "std"))
+        );
         assert_eq!(rust_wrapper_answers(RUST_UPGRADED, "as_mut"), None);
         assert!(is_rust_held_by("Box/Arc") && is_rust_held_by(RUST_UPGRADED));
         assert!(!is_rust_held_by("Box/Mutex") && !is_rust_held_by(""));

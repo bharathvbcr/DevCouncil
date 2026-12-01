@@ -1234,14 +1234,23 @@ pub const RUST_WEAK_UPGRADE: &str = ".upgrade";
 /// so the slot cannot collide with a real field chain.
 pub const RUST_HELD_BY: &str = ".<held_by>";
 
-/// Whether a reference's `assigned_to` names one of the receiver-typing slots
-/// a field files beside its own type (`RUST_HELD_BY`, `RUST_WEAK_UPGRADE`)
-/// rather than a binding. Such a reference is a fact the resolver indexes for
-/// typing receivers, never a use of the type it names: the field's own
-/// reference is that use, and a reader counting uses must skip the slot.
-pub fn is_receiver_slot(assigned_to: Option<&str>) -> bool {
-    assigned_to
-        .is_some_and(|slot| slot.ends_with(RUST_HELD_BY) || slot.ends_with(RUST_WEAK_UPGRADE))
+/// The key a `Weak<T>` field or parameter files the `T` its upgrade yields
+/// under, beside its own name: `runtime.<upgrade>`. Spelled so no binding can
+/// collide with it (a field called `upgrade` is `self.upgrade`), where
+/// [`RUST_WEAK_UPGRADE`] is the call's own spelling in an initializer shape.
+pub const RUST_UPGRADE_SLOT: &str = ".<upgrade>";
+
+/// Whether a reference is one of the receiver-typing slots a field files
+/// beside its own type (`RUST_HELD_BY`, `RUST_UPGRADE_SLOT`) rather than a
+/// use of a type. Such a reference is a fact the resolver indexes for typing
+/// receivers: the field's own reference is the use, and a reader counting
+/// uses must skip the slot.
+pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
+    reference.kind == ReferenceKind::Type
+        && reference
+            .assigned_to
+            .as_deref()
+            .is_some_and(|slot| slot.ends_with(RUST_HELD_BY) || slot.ends_with(RUST_UPGRADE_SLOT))
 }
 
 /// The binder hint for a Rust local bound to a clone of a plain path:

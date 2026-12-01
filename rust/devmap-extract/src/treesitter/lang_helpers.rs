@@ -2127,7 +2127,9 @@ fn attribute_names(list: &str) -> Vec<&str> {
             _ => {}
         }
         match ch {
-            '"' | '\'' => quote = Some(ch),
+            '"' => quote = Some(ch),
+            // A digit separator (`1'024`) is no character literal.
+            '\'' if !previous.is_ascii_alphanumeric() => quote = Some(ch),
             '(' => depth += 1,
             ')' => depth = depth.saturating_sub(1),
             ']' if previous == ']' && depth == 0 => break,

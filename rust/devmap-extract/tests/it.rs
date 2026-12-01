@@ -172,6 +172,8 @@ mod rust_prelude_facts;
 mod rust_thread_local_statics;
 #[cfg(feature = "parse")]
 mod rust_use_declarations;
+#[cfg(feature = "parse")]
+mod rust_wrapper_held_by;
 mod safe_fs_controls;
 mod scan_tree_bounded;
 #[cfg(feature = "parse")]

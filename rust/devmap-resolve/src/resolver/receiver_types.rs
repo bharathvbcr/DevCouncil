@@ -463,8 +463,8 @@ impl Resolver {
         (!chain.is_empty() && chain.split('.').all(Self::is_plain_ident)).then_some(chain)
     }
 
-    /// The `T` an unwrapped `{chain}.upgrade()` holds: the `{name}.upgrade`
-    /// slot (`devmap_extract::model::RUST_WEAK_UPGRADE`) that a `Weak<T>`
+    /// The `T` an unwrapped `{chain}.upgrade()` holds: the `{name}.<upgrade>`
+    /// slot (`devmap_extract::model::RUST_UPGRADE_SLOT`) that a `Weak<T>`
     /// parameter, or the field the chain ends in, recorded. A path's owner is
     /// typed exactly as any receiver path is, and `self` is the type the
     /// scope is declared in.
@@ -474,7 +474,7 @@ impl Resolver {
         scope: Option<&str>,
         chain: &str,
     ) -> Option<String> {
-        let slot = |name: &str| format!("{name}{}", devmap_extract::model::RUST_WEAK_UPGRADE);
+        let slot = |name: &str| format!("{name}{}", devmap_extract::model::RUST_UPGRADE_SLOT);
         if Self::is_plain_ident(chain) {
             return self.lookup_declared_type_name(file, scope, &slot(chain));
         }
@@ -1325,40 +1325,47 @@ impl Resolver {
 
     /// The deref-transparent wrappers a Rust receiver holds its value
     /// through, outermost first (see `devmap_extract::deref::rust_wrapper_answers`),
-    /// when the call site can tell: a binding's own `held_by`, a local bound to
-    /// a clone of a path or of another local (the cloned value's wrappers,
-    /// followed through each binding `bindings` finds at the call), an
-    /// unwrapped `Weak` upgrade written as the receiver, or a field chain
-    /// ending in a field whose declaration recorded them (`model::RUST_HELD_BY`),
-    /// in this file or the one declaring the owner. `None` is "not held
+    /// when the call site can tell: a binding's own `held_by`, a local bound
+    /// to an unwrapped `Weak` upgrade or to a clone of a path (the path's
+    /// wrappers), an unwrapped `Weak` upgrade written as the receiver, or a
+    /// field chain ending in a field whose declaration recorded them
+    /// (`model::RUST_HELD_BY`), in this file or the one declaring the owner.
+    /// An upgrade counts only when the upgraded chain is a `Weak`: a user
+    /// method called `upgrade` returns what it declares. A clone of another
+    /// local reaches here already followed by the extractor, which can see
+    /// which binding the name meant; `binding` is the receiver's own, found at
+    /// the call, and no other name is looked up there. `None` is "not held
     /// through one, or not known", never a guess.
-    pub(super) fn rust_held_by<'b>(
+    pub(super) fn rust_held_by(
         &self,
         file: &str,
         scope: Option<&str>,
         receiver: &str,
-        bindings: &dyn Fn(&str) -> Option<&'b LocalBinding>,
+        binding: Option<&LocalBinding>,
         depth: usize,
     ) -> Option<String> {
         if depth > Self::RUST_DEREF_HOPS || receiver.is_empty() {
             return None;
         }
-        if Self::upgraded_chain(receiver)
-            .is_some_and(|chain| self.rust_weak_upgrade_target(file, scope, chain).is_some())
-        {
+        let weak_upgrade = |text: &str| {
+            Self::upgraded_chain(text)
+                .is_some_and(|chain| self.rust_weak_upgrade_target(file, scope, chain).is_some())
+        };
+        if weak_upgrade(receiver) {
             return Some(devmap_extract::deref::RUST_UPGRADED.to_string());
         }
         if Self::is_plain_ident(receiver) {
-            let binding = bindings(receiver).filter(|binding| binding.name == receiver)?;
+            let binding = binding.filter(|binding| binding.name == receiver)?;
             if let Some(wrapper) = &binding.held_by {
                 return devmap_extract::deref::is_rust_held_by(wrapper).then(|| wrapper.clone());
             }
-            let chain = binding
-                .initializer
-                .as_deref()?
-                .strip_suffix(devmap_extract::model::RUST_CLONE_OF)?;
+            let initializer = binding.initializer.as_deref()?;
+            if weak_upgrade(initializer) {
+                return Some(devmap_extract::deref::RUST_UPGRADED.to_string());
+            }
+            let chain = initializer.strip_suffix(devmap_extract::model::RUST_CLONE_OF)?;
             return (chain != receiver)
-                .then(|| self.rust_held_by(file, scope, chain, bindings, depth + 1))
+                .then(|| self.rust_held_by(file, scope, chain, None, depth + 1))
                 .flatten();
         }
         if !receiver.split('.').all(Self::is_plain_ident) {
@@ -1368,12 +1375,11 @@ impl Resolver {
         let owner = if Self::receiver_is_self(prefix) {
             self.declaring_type_of(file, scope?)?.to_string()
         } else {
-            let root = Self::path_root(prefix);
             self.receiver_type_for(
                 file,
                 scope,
                 prefix,
-                bindings(root).filter(|b| b.name == root),
+                binding.filter(|b| b.name == Self::path_root(prefix)),
             )?
         };
         let slot = format!("{field}{}", devmap_extract::model::RUST_HELD_BY);

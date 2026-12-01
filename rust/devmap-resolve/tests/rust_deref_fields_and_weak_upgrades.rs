@@ -218,7 +218,7 @@ fn a_local_bound_by_a_clone_has_the_type_it_cloned() {
 }
 
 /// A field's wrapper slot (`model::RUST_HELD_BY`) and `Weak` upgrade slot
-/// (`model::RUST_WEAK_UPGRADE`) are facts for typing a receiver, not uses of
+/// (`model::RUST_UPGRADE_SLOT`) are facts for typing a receiver, not uses of
 /// a type: the field's own reference already names the type it holds. Resolved
 /// as references, the first drew an edge to an in-repo `Arc` namesake or
 /// filed `Arc` in the ledger, and the second drew a second edge to the
@@ -226,7 +226,9 @@ fn a_local_bound_by_a_clone_has_the_type_it_cloned() {
 #[test]
 fn a_fields_wrapper_and_upgrade_slots_are_not_references() {
     let shadow = "pub struct Arc;\npub struct Weak;\n";
-    let holder = "use std::sync::{Arc, Weak};\nuse crate::runtime::GpuRuntime;\npub struct Holder { pub rt: Arc<GpuRuntime>, pub w: Weak<GpuRuntime>, pub b: Box<Arc<GpuRuntime>> }\n";
+    // `Arc` is not imported, so the in-repo `Arc` namesake is a candidate for
+    // a slot that names it.
+    let holder = "use crate::runtime::GpuRuntime;\npub struct Holder { pub rt: std::sync::Arc<GpuRuntime>, pub w: std::sync::Weak<GpuRuntime>, pub b: Box<std::sync::Arc<GpuRuntime>> }\n";
     let extractions: Vec<Extraction> = [
         ("src/runtime.rs", RUNTIME),
         ("src/shadow.rs", shadow),
@@ -239,7 +241,7 @@ fn a_fields_wrapper_and_upgrade_slots_are_not_references() {
     let slots = extractions
         .iter()
         .flat_map(|ext| &ext.references)
-        .filter(|reference| is_slot(reference.assigned_to.as_deref()))
+        .filter(|reference| is_slot(reference))
         .count();
     assert!(
         slots >= 3,
@@ -247,8 +249,7 @@ fn a_fields_wrapper_and_upgrade_slots_are_not_references() {
     );
     let mut stripped = extractions.clone();
     for ext in &mut stripped {
-        ext.references
-            .retain(|reference| !is_slot(reference.assigned_to.as_deref()));
+        ext.references.retain(|reference| !is_slot(reference));
     }
     let answer = |extractions: &[Extraction]| {
         let mut resolver = Resolver::new();
@@ -382,5 +383,96 @@ fn a_struct_imported_from_outside_the_index_is_not_its_namesake() {
             "GpuRuntime.host_access"
         ),
         "an external Inner's field was typed from the in-repo namesake"
+    );
+}
+
+/// A method called `upgrade` is not a `Weak` upgrade unless its receiver is a
+/// `Weak`: `conn.upgrade()?` on a user type returns that type, whose own
+/// `clone` runs.
+#[test]
+fn a_user_method_called_upgrade_is_not_a_weak_upgrade() {
+    let conn = "pub struct Conn;
+impl Clone for Conn {
+    fn clone(&self) -> Self { Conn }
+}
+impl Conn {
+    pub fn upgrade(&self) -> Option<Conn> { Some(Conn) }
+    pub fn run(&self) -> Option<Conn> { let c = self.upgrade()?; Some(c.clone()) }
+}
+pub fn drive(conn: &Conn) -> Option<Conn> { let c = conn.upgrade()?; Some(c.clone()) }
+";
+    let result = resolve(&[("src/conn.rs", conn)]);
+    // Whether the value of a user method through `?` is typed is another
+    // rung's question; what this one must never do is answer the call as a
+    // pointer's own `clone`, which files it external and hides the edge.
+    for caller in ["src/conn.rs::drive", "src/conn.rs::Conn.run"] {
+        let answered_as_pointer = result.unresolved.iter().any(|row| {
+            row.source_symbol == caller
+                && row.callee_name == "clone"
+                && format!("{:?}", row.resolution).contains("held through")
+        });
+        assert!(
+            !answered_as_pointer,
+            "{caller}: a Conn's clone was answered as a pointer's"
+        );
+    }
+}
+
+/// `let rt = rt.clone();` — the shadowing clone before a `move` closure — is
+/// still the pointer it cloned.
+#[test]
+fn a_shadowing_clone_of_a_pointer_is_still_the_pointer() {
+    assert!(
+        !binds_on_clone_runtime(
+            "pub fn map_host(&self, rt: Arc<GpuRuntime>) -> Arc<GpuRuntime> { let rt = rt.clone(); rt.clone() }",
+            "GpuRuntime.clone",
+        ),
+        "GpuRuntime.clone bound through a shadowing clone of an Arc"
+    );
+    assert!(binds_on_clone_runtime(
+        "pub fn map_host(&self) -> u32 { let rt = self.rt.clone(); let rt = rt.clone(); rt.host_access() }",
+        "GpuRuntime.host_access",
+    ));
+}
+
+/// A glob import from outside the index does not hide a struct the file
+/// reaches through a glob of an indexed module.
+#[test]
+fn an_external_glob_beside_a_local_one_keeps_the_local_struct() {
+    let inner = "use std::sync::Arc;\nuse crate::runtime::GpuRuntime;\npub struct Inner { pub rt: Arc<GpuRuntime> }\n";
+    let buffer = "use some_external_crate::prelude::*;\nuse crate::inner::*;\npub struct GpuBuffer { inner: Inner }\nimpl GpuBuffer {\n    pub fn map_host(&self) -> u32 { self.inner.rt.host_access() }\n}\n";
+    let result = resolve(&[
+        ("src/runtime.rs", RUNTIME),
+        ("src/inner.rs", inner),
+        ("src/buffer.rs", buffer),
+    ]);
+    assert!(calls(
+        &result,
+        "src/buffer.rs::GpuBuffer.map_host",
+        "GpuRuntime.host_access"
+    ));
+}
+
+/// The ledger row for a call a nested pointer answers names the wrapper that
+/// answered it, not the whole chain.
+#[test]
+fn a_nested_pointers_row_names_the_wrapper_that_answered() {
+    let source = "use std::sync::Arc;
+use crate::runtime::GpuRuntime;
+pub struct GpuBuffer { ba: Box<Arc<GpuRuntime>> }
+impl GpuBuffer {
+    pub fn map_host(&self) -> Box<Arc<GpuRuntime>> { self.ba.clone() }
+}
+";
+    let result = resolve(&[("src/runtime.rs", CLONE_RUNTIME), ("src/buffer.rs", source)]);
+    let row = result
+        .unresolved
+        .iter()
+        .find(|row| row.callee_name == "clone" && row.source_symbol.ends_with("map_host"))
+        .expect("the clone call is a ledger row");
+    let reason = format!("{:?}", row.resolution);
+    assert!(
+        reason.contains("std::sync::Arc") && !reason.contains("Box/Arc"),
+        "{reason}"
     );
 }

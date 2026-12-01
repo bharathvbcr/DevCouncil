@@ -4268,15 +4268,19 @@ pub fn clone_path_scope(raw: &str, repo_root: Option<&str>) -> Result<String, St
              directory without one"
         ));
     }
-    let mut scope = relative.as_str();
-    while let Some(rest) = scope.strip_prefix("./") {
-        scope = rest;
-    }
-    let scope = scope.trim_end_matches('/');
-    if scope.is_empty() || scope == "." {
+    // `./a`, `a/./b`, `a//b` and `a/` are spellings of the path the index
+    // stores as `a` and `a/b`.
+    let parts: Vec<String> = Path::new(&relative)
+        .components()
+        .filter_map(|part| match part {
+            std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
         return Err(whole());
     }
-    Ok(scope.to_string())
+    Ok(parts.join("/"))
 }
 
 /// Token cost of one clone group: a header line plus one line per member.

@@ -149,7 +149,6 @@ impl<'tree, 'src> Binders<'tree, 'src> {
                 // `Arc::clone(&x)` as the value of a function `Arc::clone`.
                 if let Some(hint) = (!unwrapped).then(|| clone_of_hint(inner, source)).flatten() {
                     let forwarded = cloned_local(inner, source)
-                        .filter(|(_, local)| local != name)
                         .and_then(|(node, local)| self.hint_at(node, &local, scope, hops + 1));
                     return Some(forwarded.unwrap_or(hint));
                 }
@@ -165,7 +164,7 @@ impl<'tree, 'src> Binders<'tree, 'src> {
     /// value through, as its binder states it: a written type (a parameter's
     /// `&Arc<T>`, a `let x: Rc<T>`, a `Box<Arc<T>>`), a value built by the
     /// wrappers (`Arc::new(..)`, `Rc::clone(&x)`, `Box::new(Arc::new(..))`),
-    /// or an unwrapped `Weak` upgrade (`crate::deref::RUST_UPGRADED`). See
+    /// or a clone of another local (that local's wrappers). See
     /// `LocalBinding::held_by`.
     pub(crate) fn binder_wrapper(
         &mut self,
@@ -193,19 +192,19 @@ impl<'tree, 'src> Binders<'tree, 'src> {
             Binder::Typed(ty) => crate::treesitter::rust_holding_wrapper(ty, source),
             Binder::Value(value) => {
                 let (inner, unwrapped) = strip_unwrap(value, source);
+                // An unwrapped value is no wrapper this pass can name: an
+                // `x.upgrade()?` is an `Arc`/`Rc` only when `x` is a `Weak`,
+                // which the resolver confirms from the initializer shape.
                 if unwrapped {
-                    method_call(inner, source)
-                        .filter(|(_, method, args)| {
-                            method == "upgrade" && args.named_child_count() == 0
-                        })
-                        .map(|_| crate::deref::RUST_UPGRADED.to_string())
-                } else {
-                    constructed_wrapper(inner, source).or_else(|| {
-                        let (node, local) =
-                            cloned_local(inner, source).filter(|(_, local)| local != name)?;
-                        self.wrapper_at(node, &local, scope, hops + 1)
-                    })
+                    return None;
                 }
+                constructed_wrapper(inner, source).or_else(|| {
+                    // `let rt = rt.clone()` too: the binder search for the
+                    // cloned `rt` starts before this `let`, so it finds the
+                    // binding being shadowed.
+                    let (node, local) = cloned_local(inner, source)?;
+                    self.wrapper_at(node, &local, scope, hops + 1)
+                })
             }
             _ => None,
         }
@@ -763,8 +762,15 @@ fn weak_upgrade_hint(value: Node, unwrapped: bool, source: &str) -> Option<Strin
 /// `std::rc::Rc::clone(&x)`, `Box::from(..)` — an associated `new`, `clone`
 /// or `from` of a deref-transparent wrapper, which returns that wrapper — and
 /// `Box::new(Arc::new(..))`, `Box/Arc`, where a `new` or `from` wraps a
-/// value built the same way.
+/// value built the same way. `Arc::from` and `Rc::from` of a box are the
+/// exception: they take the box's contents (`Arc::from(Box::new(x))` is an
+/// `Arc`, not an `Arc<Box<_>>`), so that box is not a layer.
 fn constructed_wrapper(value: Node, source: &str) -> Option<String> {
+    fn only_argument(call: Node<'_>) -> Option<Node<'_>> {
+        call.child_by_field_name("arguments")
+            .filter(|args| args.named_child_count() == 1)
+            .and_then(|args| args.named_child(0))
+    }
     let mut chain: Vec<&'static str> = Vec::new();
     let mut current = value;
     for _ in 0..16 {
@@ -772,11 +778,16 @@ fn constructed_wrapper(value: Node, source: &str) -> Option<String> {
             break;
         };
         chain.push(wrapper);
-        let argument = (name != "clone")
-            .then(|| current.child_by_field_name("arguments"))
-            .flatten()
-            .filter(|args| args.named_child_count() == 1)
-            .and_then(|args| args.named_child(0));
+        let argument = match name.as_str() {
+            "clone" => None,
+            "from" if wrapper != "Box" => {
+                only_argument(current).map(|argument| match constructed_by(argument, source) {
+                    Some(("Box", _)) => only_argument(argument).unwrap_or(argument),
+                    _ => argument,
+                })
+            }
+            _ => only_argument(current),
+        };
         match argument {
             Some(argument) => current = argument,
             None => break,

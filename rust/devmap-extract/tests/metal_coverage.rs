@@ -714,6 +714,8 @@ void helper_under_if(device float *x) { x[0] = 6.0f; }
 void helper_after_pragma(device float *x) { x[0] = 7.0f; }
 
 kernel void still_a_kernel(device float *x [[buffer(0)]]) { x[0] = 8.0f; }
+
+[[max_total_threads_per_threadgroup(1'024), kernel]] void kernel_after_digit_separator(device float *x [[buffer(0)]]) { x[0] = 9.0f; }
 ";
     let extraction = extract_file("kernels/directives.metal", source);
     let annotated: Vec<&str> = extraction
@@ -726,10 +728,12 @@ kernel void still_a_kernel(device float *x [[buffer(0)]]) { x[0] = 8.0f; }
                 .strip_prefix("kernels/directives.metal::")
         })
         .collect();
-    assert!(
-        annotated.contains(&"still_a_kernel"),
-        "the real kernel must still be found: {annotated:?}"
-    );
+    for kernel in ["still_a_kernel", "kernel_after_digit_separator"] {
+        assert!(
+            annotated.contains(&kernel),
+            "{kernel} is a kernel and must still be found: {annotated:?}"
+        );
+    }
     for helper in [
         "helper_after_define",
         "helper_with_string_attribute",

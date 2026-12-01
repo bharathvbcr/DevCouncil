@@ -534,7 +534,7 @@ fn clones_under_a_path_outside_the_index_are_refused() {
         );
     }
     // The forms that do name an indexed file still answer.
-    for path in ["a/step.py", "./a/", "a"] {
+    for path in ["a/step.py", "./a/", "a", "a/./step.py", "a//step.py"] {
         let answer = engine.clones(1_000_000, None, 0, Some(path)).unwrap();
         assert_eq!(
             answer.groups.total, 1,

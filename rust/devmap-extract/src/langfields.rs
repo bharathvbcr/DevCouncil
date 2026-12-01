@@ -154,7 +154,7 @@ pub(crate) fn extract_field_type(
         }
     }
     // A `Weak<T>` field also records the `T` its `upgrade()` yields, in its
-    // own slot (see `model::RUST_WEAK_UPGRADE`).
+    // own slot (see `model::RUST_UPGRADE_SLOT`).
     if lang == "rust" {
         if let Some(target) = node
             .child_by_field_name("type")
@@ -165,7 +165,7 @@ pub(crate) fn extract_field_type(
                 kind: ReferenceKind::Type,
                 span: span.clone(),
                 enclosing_symbol: Some(enclosing.clone()),
-                assigned_to: Some(format!("{}{}", field.name, crate::model::RUST_WEAK_UPGRADE)),
+                assigned_to: Some(format!("{}{}", field.name, crate::model::RUST_UPGRADE_SLOT)),
                 receiver_expr: None,
             });
         }

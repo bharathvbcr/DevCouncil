@@ -1127,8 +1127,7 @@ impl ScanFile {
         // A receiver-typing slot repeats a field's type; the field's own
         // reference is the use, and counting the slot would count it twice.
         references.retain(|reference| {
-            wanted(&reference.name)
-                && !devmap_extract::model::is_receiver_slot(reference.assigned_to.as_deref())
+            wanted(&reference.name) && !devmap_extract::model::is_receiver_slot(reference)
         });
         references.shrink_to_fit();
         Self {

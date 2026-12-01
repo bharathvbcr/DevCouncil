@@ -327,7 +327,7 @@ impl AnalysisStatus {
     /// turns that into the persisted status, so `devmap build` and the daemon's
     /// resync cannot word or order it differently.
     #[must_use]
-    pub fn qualified_by(self, reason: &str) -> AnalysisStatus {
+    pub(crate) fn qualified_by(self, reason: &str) -> AnalysisStatus {
         match self {
             AnalysisStatus::Ok => AnalysisStatus::Partial {
                 reason: reason.to_string(),

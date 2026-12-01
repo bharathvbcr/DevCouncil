@@ -674,12 +674,13 @@ impl Resolver {
                     // other method), so this stops the ladder before them.
                     if family == LangFamily::Rust && resolution.is_none() {
                         if let Some(recv) = call.receiver_expr.as_deref() {
-                            let bindings = |name: &str| ext.local_binding_at(call.span.start_byte, name);
+                            let binding = ext
+                                .local_binding_at(call.span.start_byte, Self::path_root(recv))
+                                .or_else(|| ext.local_binding_at(call.span.start_byte, recv));
                             if let Some((wrapper, module)) = self
-                                .rust_held_by(&ext.file_path, call.caller_symbol.as_deref(), recv, &bindings, 0)
-                                .and_then(|wrapper| {
-                                    devmap_extract::deref::rust_wrapper_answers(&wrapper, &call.callee_name)
-                                        .map(|module| (wrapper, module))
+                                .rust_held_by(&ext.file_path, call.caller_symbol.as_deref(), recv, binding, 0)
+                                .and_then(|held_by| {
+                                    devmap_extract::deref::rust_wrapper_answers(&held_by, &call.callee_name)
                                 })
                             {
                                 resolution = Some(Arc::new(Resolution::Unresolved {
@@ -2567,14 +2568,12 @@ impl Resolver {
 
                 for reference in &ext.references {
                     // A Rust field's wrapper slot (`model::RUST_HELD_BY`) or
-                    // `Weak` upgrade slot (`model::RUST_WEAK_UPGRADE`) is a fact
+                    // `Weak` upgrade slot (`model::RUST_UPGRADE_SLOT`) is a fact
                     // `index_extractions` already filed for receiver typing, not
                     // a use of a type: the field's own reference names the type
                     // it holds. Read here it ledgered `Arc` and `Box` and drew a
                     // second edge from the same span.
-                    if reference.kind == ReferenceKind::Type
-                        && devmap_extract::model::is_receiver_slot(reference.assigned_to.as_deref())
-                    {
+                    if devmap_extract::model::is_receiver_slot(reference) {
                         continue;
                     }
                     if matches!(
