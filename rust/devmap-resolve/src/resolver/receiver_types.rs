@@ -165,6 +165,13 @@ impl Resolver {
                 );
             }
         }
+        // `w.upgrade().unwrap().m()`: what the upgraded `Arc` derefs to, from
+        // the `Weak<T>` slot `w`'s declaration recorded.
+        if let Some(chain) = Self::rust_weak_upgrade_chain(name) {
+            if self.family_of_file(file) == Some(LangFamily::Rust) {
+                return self.rust_weak_upgrade_target(file, scope, chain);
+            }
+        }
         // A Rust `self` / `Self` is the type the call is written inside, which
         // `implicit_receiver_target` reads from the caller's own parent. No
         // declared-type slot can say otherwise: the file-wide `self@type` holds
@@ -428,6 +435,59 @@ impl Resolver {
         )
         .then_some(root)
         .filter(|root| Self::is_plain_ident(root))
+    }
+
+    /// The `Weak<T>` binding or field path a Rust receiver upgrades and then
+    /// unwraps, as the extractor spells the receiver: `w.upgrade.unwrap`,
+    /// `self.inner.rt.upgrade.expect`, `w.upgrade.ok_or_else.unwrap`,
+    /// `w.upgrade()?` → the
+    /// path before `upgrade`. An upgrade nothing unwraps is an `Option`, which
+    /// has no `T` methods, and answers `None`.
+    pub(super) fn rust_weak_upgrade_chain(receiver: &str) -> Option<&str> {
+        // `w.upgrade()?.m()` keeps the `?` form's text as the receiver.
+        if let Some(chain) = receiver
+            .strip_suffix("()?")
+            .and_then(|call| call.strip_suffix(devmap_extract::model::RUST_WEAK_UPGRADE))
+        {
+            return (!chain.is_empty() && chain.split('.').all(Self::is_plain_ident))
+                .then_some(chain);
+        }
+        let unwrapped = receiver
+            .strip_suffix(".unwrap")
+            .or_else(|| receiver.strip_suffix(".expect"))?;
+        let upgraded = unwrapped
+            .strip_suffix(".ok_or")
+            .or_else(|| unwrapped.strip_suffix(".ok_or_else"))
+            .unwrap_or(unwrapped);
+        let chain = upgraded.strip_suffix(devmap_extract::model::RUST_WEAK_UPGRADE)?;
+        (!chain.is_empty() && chain.split('.').all(Self::is_plain_ident)).then_some(chain)
+    }
+
+    /// The `T` an unwrapped `{chain}.upgrade()` holds: the `{name}.upgrade`
+    /// slot (`devmap_extract::model::RUST_WEAK_UPGRADE`) that a `Weak<T>`
+    /// parameter, or the field the chain ends in, recorded. A path's owner is
+    /// typed exactly as any receiver path is, and `self` is the type the
+    /// scope is declared in.
+    pub(super) fn rust_weak_upgrade_target(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        chain: &str,
+    ) -> Option<String> {
+        let slot = |name: &str| format!("{name}{}", devmap_extract::model::RUST_WEAK_UPGRADE);
+        if Self::is_plain_ident(chain) {
+            return self.lookup_declared_type_name(file, scope, &slot(chain));
+        }
+        let (prefix, field) = chain.rsplit_once('.')?;
+        if !Self::is_plain_ident(field) {
+            return None;
+        }
+        let owner = if Self::receiver_is_self(prefix) {
+            self.declaring_type_of(file, scope?)?.to_string()
+        } else {
+            self.receiver_type_for(file, scope, prefix, None)?
+        };
+        self.field_type_through(file, scope, &owner, &slot(field))
     }
 
     /// The types a Rust literal can have, as its receiver text spells it:
@@ -700,6 +760,25 @@ impl Resolver {
             let header = self.rust_signatures.get(&(callee_file, callee_identity))?;
             let header = rustsig::parse_header(header)?;
             return Self::admissible_nominal_type(rustsig::closure_parameter(&header, arg, param)?);
+        }
+        // `{chain}.upgrade()?`: a `Weak<T>` field or binding upgraded and
+        // unwrapped. Not a function's value, so not a header question.
+        if let Some(chain) = shape
+            .strip_suffix("()?")
+            .and_then(|call| call.strip_suffix(devmap_extract::model::RUST_WEAK_UPGRADE))
+        {
+            return self.rust_weak_upgrade_target(file, scope, chain);
+        }
+        // `{chain}.clone()`: a local bound to a clone of a plain path has the
+        // path's type, because `Clone::clone` returns `Self`.
+        if let Some(chain) = shape.strip_suffix(devmap_extract::model::RUST_CLONE_OF) {
+            if chain.is_empty() || !chain.split('.').all(Self::is_plain_ident) {
+                return None;
+            }
+            if Self::receiver_is_self(chain) {
+                return self.declaring_type_of(file, scope?).map(str::to_string);
+            }
+            return self.receiver_type_for(file, scope, chain, None);
         }
         let (call, unwrapped) = match shape.strip_suffix("()?") {
             Some(call) => (call, true),
@@ -1160,6 +1239,11 @@ impl Resolver {
         owner: &str,
         field: &str,
     ) -> Option<String> {
+        if self.family_of_file(file) == Some(LangFamily::Rust) {
+            return self
+                .field_type_on(file, owner, field)
+                .or_else(|| self.rust_field_type_elsewhere(file, owner, field));
+        }
         if self.family_of_file(file) != Some(LangFamily::Python) {
             return self.field_type_on(file, owner, field);
         }
@@ -1183,6 +1267,105 @@ impl Resolver {
             || self.unique_indexed_type(LangFamily::Python, &nominal)
             || self.names_one_type_in_both(file, &owner_file, &nominal))
         .then_some(nominal)
+    }
+
+    /// A Rust field of a type declared in *another* file: `self.inner.rt`
+    /// written in `buffer.rs` with `struct Inner { rt: Arc<Runtime> }` in
+    /// `inner.rs`.
+    ///
+    /// The field slots are keyed by the declaring file, so the reading file's
+    /// own lookup cannot see them, and every chain through a struct from
+    /// another module stopped at its first field — measured 2026-12-01 on a
+    /// three-file fixture, `self.inner.rt.run()` and the `Weak` upgrade of
+    /// `self.inner.runtime` both stayed untyped. The owner is the file this one
+    /// binds the name to with a `use`, else the one Rust struct of that name in
+    /// the corpus; the field's written type, a name in the owner's file, is
+    /// handed on only when it names one type from the reader's side as well —
+    /// the rule [`Self::field_type_through`] applies to Python.
+    fn rust_field_type_elsewhere(&self, file: &str, owner: &str, field: &str) -> Option<String> {
+        let (owner_file, owner) = self.rust_struct_elsewhere(file, owner)?;
+        let nominal = self.field_type_on(&owner_file, &owner, field)?;
+        (self.unique_indexed_type(LangFamily::Rust, &nominal)
+            || self.names_one_type_in_both(file, &owner_file, &nominal))
+        .then_some(nominal)
+    }
+
+    /// The file declaring the Rust struct `owner` when it is not `file`: the
+    /// file this one imports it from, else the one Rust struct of that name.
+    fn rust_struct_elsewhere(&self, file: &str, owner: &str) -> Option<(String, String)> {
+        let owner = Self::admissible_nominal_type(owner)?;
+        let imported = self
+            .import_bindings
+            .get(file)
+            .and_then(|bindings| bindings.get(&owner))
+            .map(|(target_file, _)| target_file.clone());
+        let owner_file = imported.or_else(|| {
+            let mut structs =
+                self.symbol_index
+                    .get(&owner)?
+                    .iter()
+                    .filter(|(_, kind, family, _)| {
+                        LangFamily::Rust.admits(*family)
+                            && matches!(kind, SymbolKind::Struct | SymbolKind::Class)
+                    });
+            let (path, ..) = structs.next()?;
+            structs.next().is_none().then(|| path.clone())
+        })?;
+        (owner_file != file).then_some((owner_file, owner))
+    }
+
+    /// The deref-transparent wrapper a Rust receiver holds its value through,
+    /// when the call site can tell: a binding's own `held_by`, a local bound to
+    /// a clone of a path (the path's wrapper), or a field chain ending in a field
+    /// whose declaration recorded one (`model::RUST_HELD_BY`), in this file or
+    /// the one declaring the owner. `None` is "not held through one, or not
+    /// known", never a guess.
+    pub(super) fn rust_held_by(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        receiver: &str,
+        binding: Option<&LocalBinding>,
+        depth: usize,
+    ) -> Option<String> {
+        if depth > Self::RUST_DEREF_HOPS || receiver.is_empty() {
+            return None;
+        }
+        if Self::is_plain_ident(receiver) {
+            let binding = binding.filter(|binding| binding.name == receiver)?;
+            if let Some(wrapper) = &binding.held_by {
+                return Some(wrapper.clone());
+            }
+            let chain = binding
+                .initializer
+                .as_deref()?
+                .strip_suffix(devmap_extract::model::RUST_CLONE_OF)?;
+            return (chain != receiver)
+                .then(|| self.rust_held_by(file, scope, chain, None, depth + 1))
+                .flatten();
+        }
+        if !receiver.split('.').all(Self::is_plain_ident) {
+            return None;
+        }
+        let (prefix, field) = receiver.rsplit_once('.')?;
+        let owner = if Self::receiver_is_self(prefix) {
+            self.declaring_type_of(file, scope?)?.to_string()
+        } else {
+            self.receiver_type_for(
+                file,
+                scope,
+                prefix,
+                binding.filter(|b| b.name == Self::path_root(prefix)),
+            )?
+        };
+        let slot = format!("{field}{}", devmap_extract::model::RUST_HELD_BY);
+        let wrapper = self.field_type_on(file, &owner, &slot).or_else(|| {
+            let (owner_file, owner) = self.rust_struct_elsewhere(file, &owner)?;
+            self.field_type_on(&owner_file, &owner, &slot)
+        })?;
+        devmap_extract::deref::RUST_DEREF_TRANSPARENT
+            .contains(&wrapper.as_str())
+            .then_some(wrapper)
     }
 
     /// The one Python class called `name` in the corpus, as `(declaring file,

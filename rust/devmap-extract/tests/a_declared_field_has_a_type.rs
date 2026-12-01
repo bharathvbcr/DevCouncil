@@ -188,6 +188,12 @@ fn a_wrapper_reduces_and_a_generic_keeps_its_head() {
     for (path, source, field, expected) in [
         // Unwrapped: the operand denotes the same value.
         ("a.rs", "struct S {\n    r: &'a Lease,\n}\n", "r", "Lease"),
+        // A Rust smart pointer method calls auto-deref through (`self.b.m()`
+        // is `Lease::m`), as `RUST_DEREF_TRANSPARENT` already reads a
+        // parameter or local of the same type.
+        ("a.rs", "struct S {\n    b: Box<Lease>,\n}\n", "b", "Lease"),
+        ("a.rs", "struct S {\n    a: Arc<Lease>,\n}\n", "a", "Lease"),
+        ("a.rs", "struct S {\n    c: Rc<Lease>,\n}\n", "c", "Lease"),
         (
             "a.swift",
             "struct S {\n    var o: Lease?\n}\n",
@@ -212,8 +218,13 @@ fn a_wrapper_reduces_and_a_generic_keeps_its_head() {
             "P",
             "Lease",
         ),
-        // Head of a generic: a `Box<Lease>` is a `Box`.
-        ("a.rs", "struct S {\n    b: Box<Lease>,\n}\n", "b", "Box"),
+        // Head of a generic: a `Vec<Lease>` is a `Vec`.
+        (
+            "a.rs",
+            "struct S {\n    many: Vec<Lease>,\n}\n",
+            "many",
+            "Vec",
+        ),
         (
             "a.java",
             "class S {\n    List<Lease> many;\n}\n",

@@ -1,0 +1,218 @@
+//! Rust receivers typed through `Arc`/`Rc`/`Box` fields and `Weak::upgrade`.
+//!
+//! The ojas/tessl audit (2026-10-06, §7) found `GpuBuffer::map_host` missing
+//! as a caller of `GpuRuntime::host_access` in tessl. The call is
+//! `let runtime = self.inner.runtime.upgrade().ok_or_else(..)?;
+//! runtime.host_access()` with `runtime: Weak<GpuRuntime>`, and three things
+//! each broke it on its own (measured 2026-12-01 on fixtures):
+//!
+//! * a field written `Arc<T>`, `Rc<T>` or `Box<T>` was typed by its head, so
+//!   `self.rt.host_access()` on `rt: Arc<GpuRuntime>` bound nothing while the
+//!   same call on a parameter of that type resolved;
+//! * nothing typed the `T` a `Weak<T>` upgrade yields once unwrapped;
+//! * a field of a struct declared in another file was invisible to the chain.
+//!
+//! The negatives pin what must stay unbound: a `Weak<T>` has no `T` methods,
+//! and an upgrade nothing unwraps is an `Option`.
+
+use devmap_extract::extract_file;
+use devmap_extract::model::Extraction;
+use devmap_resolve::model::ResolutionResult;
+use devmap_resolve::Resolver;
+
+fn resolve(files: &[(&str, &str)]) -> ResolutionResult {
+    let extractions: Vec<Extraction> = files
+        .iter()
+        .map(|(path, source)| extract_file(path, source))
+        .collect();
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    resolver.resolve_all(&extractions).unwrap()
+}
+
+fn calls(result: &ResolutionResult, source: &str, target_suffix: &str) -> bool {
+    result.edges.iter().any(|edge| {
+        edge.source_symbol == source
+            && format!("{:?}", edge.edge_kind) == "Calls"
+            && edge.target_symbol.ends_with(target_suffix)
+    })
+}
+
+const RUNTIME: &str = "\
+pub struct GpuRuntime;
+impl GpuRuntime {
+    pub fn host_access(&self) -> u32 { 1 }
+    pub fn is_some(&self) -> bool { true }
+    pub fn strong_count(&self) -> usize { 1 }
+}
+";
+
+fn buffer(body: &str) -> String {
+    format!(
+        "use std::sync::{{Arc, Weak}};
+use crate::runtime::GpuRuntime;
+pub struct Inner {{ pub runtime: Weak<GpuRuntime>, pub rt: Arc<GpuRuntime>, pub boxed: Box<GpuRuntime> }}
+pub struct GpuBuffer {{ inner: Arc<Inner>, rt: Arc<GpuRuntime> }}
+impl GpuBuffer {{
+    {body}
+}}
+"
+    )
+}
+
+fn binds(body: &str, target: &str) -> bool {
+    let source = buffer(body);
+    let result = resolve(&[("src/runtime.rs", RUNTIME), ("src/buffer.rs", &source)]);
+    calls(&result, "src/buffer.rs::GpuBuffer.map_host", target)
+}
+
+#[test]
+fn the_audited_weak_upgrade_reaches_its_target() {
+    assert!(binds(
+        "pub fn map_host(&self) -> Result<u32, String> { let runtime = self.inner.runtime.upgrade().ok_or_else(|| \"gone\".to_string())?; Ok(runtime.host_access()) }",
+        "GpuRuntime.host_access",
+    ));
+}
+
+#[test]
+fn every_unwrapped_upgrade_shape_reaches_its_target() {
+    for body in [
+        "pub fn map_host(&self) -> u32 { let runtime = self.inner.runtime.upgrade().unwrap(); runtime.host_access() }",
+        "pub fn map_host(&self) -> u32 { let runtime = self.inner.runtime.upgrade().expect(\"live\"); runtime.host_access() }",
+        "pub fn map_host(&self) -> Option<u32> { let runtime = self.inner.runtime.upgrade()?; Some(runtime.host_access()) }",
+        "pub fn map_host(&self) -> Result<u32, &'static str> { let runtime = self.inner.runtime.upgrade().ok_or(\"gone\")?; Ok(runtime.host_access()) }",
+        "pub fn map_host(&self) -> u32 { self.inner.runtime.upgrade().unwrap().host_access() }",
+        "pub fn map_host(&self, w: Weak<GpuRuntime>) -> Option<u32> { let r = w.upgrade()?; Some(r.host_access()) }",
+        "pub fn map_host(&self, w: &Weak<GpuRuntime>) -> u32 { w.upgrade().unwrap().host_access() }",
+        "pub fn map_host(&self, w: &Weak<GpuRuntime>) -> Option<u32> { Some(w.upgrade()?.host_access()) }",
+    ] {
+        assert!(binds(body, "GpuRuntime.host_access"), "unbound: {body}");
+    }
+}
+
+#[test]
+fn a_field_behind_arc_rc_or_box_is_its_operand() {
+    for body in [
+        "pub fn map_host(&self) -> u32 { self.rt.host_access() }",
+        "pub fn map_host(&self) -> u32 { self.inner.rt.host_access() }",
+        "pub fn map_host(&self) -> u32 { self.inner.boxed.host_access() }",
+    ] {
+        assert!(binds(body, "GpuRuntime.host_access"), "unbound: {body}");
+    }
+}
+
+#[test]
+fn a_weak_has_no_methods_of_its_target_and_an_unwrapped_option_none() {
+    assert!(
+        !binds(
+            "pub fn map_host(&self) -> usize { self.inner.runtime.strong_count() }",
+            "GpuRuntime.strong_count",
+        ),
+        "a call on the Weak itself is Weak::strong_count, never the target's"
+    );
+    assert!(
+        !binds(
+            "pub fn map_host(&self) -> bool { let r = self.inner.runtime.upgrade(); r.is_some() }",
+            "GpuRuntime.is_some",
+        ),
+        "an upgrade nothing unwrapped is an Option; Option::is_some is not the target's"
+    );
+}
+
+#[test]
+fn a_field_of_a_struct_declared_in_another_file_types_the_chain() {
+    let inner = "use std::sync::{Arc, Weak};\nuse crate::runtime::GpuRuntime;\npub struct Inner { pub runtime: Weak<GpuRuntime>, pub rt: Arc<GpuRuntime> }\n";
+    let buffer = "use std::sync::Arc;\nuse crate::inner::Inner;\npub struct GpuBuffer { inner: Arc<Inner> }\nimpl GpuBuffer {\n    pub fn map_host(&self) -> Result<u32, String> { let runtime = self.inner.runtime.upgrade().ok_or_else(|| \"gone\".to_string())?; Ok(runtime.host_access()) }\n    pub fn direct(&self) -> u32 { self.inner.rt.host_access() }\n}\n";
+    let result = resolve(&[
+        ("src/runtime.rs", RUNTIME),
+        ("src/inner.rs", inner),
+        ("src/buffer.rs", buffer),
+    ]);
+    assert!(calls(
+        &result,
+        "src/buffer.rs::GpuBuffer.map_host",
+        "GpuRuntime.host_access"
+    ));
+    assert!(calls(
+        &result,
+        "src/buffer.rs::GpuBuffer.direct",
+        "GpuRuntime.host_access"
+    ));
+}
+
+/// `Arc<T>` and `Rc<T>` answer `clone`, `clone_from` and `as_ref`
+/// themselves: method lookup reaches `&Arc<T>` (where `Clone` and `AsRef`
+/// are implemented) before it derefs to `T`, and `Arc::clone` never calls
+/// `T::clone`. Seeing through the pointer for those three would draw an
+/// edge to a method that does not run.
+const CLONE_RUNTIME: &str = "\
+pub struct GpuRuntime;
+impl Clone for GpuRuntime {
+    fn clone(&self) -> Self { GpuRuntime }
+}
+impl GpuRuntime {
+    pub fn host_access(&self) -> u32 { 1 }
+    pub fn as_ref(&self) -> &Self { self }
+}
+";
+
+fn binds_on_clone_runtime(body: &str, target: &str) -> bool {
+    let source = buffer(body);
+    let result = resolve(&[
+        ("src/runtime.rs", CLONE_RUNTIME),
+        ("src/buffer.rs", &source),
+    ]);
+    calls(&result, "src/buffer.rs::GpuBuffer.map_host", target)
+}
+
+#[test]
+fn a_shared_pointers_own_methods_are_not_its_operands() {
+    for (body, method) in [
+        ("pub fn map_host(&self) -> Arc<GpuRuntime> { self.rt.clone() }", "GpuRuntime.clone"),
+        ("pub fn map_host(&self) -> Arc<GpuRuntime> { self.inner.rt.clone() }", "GpuRuntime.clone"),
+        ("pub fn map_host(&self, rt: Arc<GpuRuntime>) -> Arc<GpuRuntime> { rt.clone() }", "GpuRuntime.clone"),
+        ("pub fn map_host(&self, rt: &Arc<GpuRuntime>) -> Arc<GpuRuntime> { rt.clone() }", "GpuRuntime.clone"),
+        ("pub fn map_host(&self, rt: std::rc::Rc<GpuRuntime>) -> std::rc::Rc<GpuRuntime> { rt.clone() }", "GpuRuntime.clone"),
+        ("pub fn map_host(&self) -> Arc<GpuRuntime> { let rt = Arc::new(GpuRuntime {}); rt.clone() }", "GpuRuntime.clone"),
+        ("pub fn map_host(&self) -> Arc<GpuRuntime> { let rt: Arc<GpuRuntime> = Arc::new(GpuRuntime {}); rt.clone() }", "GpuRuntime.clone"),
+        ("pub fn map_host(&self) -> Arc<GpuRuntime> { let rt = self.rt.clone(); rt.clone() }", "GpuRuntime.clone"),
+        ("pub fn map_host(&self) -> Arc<GpuRuntime> { let rt = Arc::clone(&self.rt); rt.clone() }", "GpuRuntime.clone"),
+        ("pub fn map_host(&self) -> u32 { self.rt.as_ref().host_access() }", "GpuRuntime.as_ref"),
+    ] {
+        assert!(!binds_on_clone_runtime(body, method), "{method} bound through the pointer: {body}");
+    }
+}
+
+#[test]
+fn a_box_clone_and_a_values_clone_still_reach_the_operand() {
+    for body in [
+        // `Box<T: Clone>::clone` clones the box's contents through `T::clone`.
+        "pub fn map_host(&self, b: Box<GpuRuntime>) -> Box<GpuRuntime> { b.clone() }",
+        "pub fn map_host(&self, r: &GpuRuntime) -> GpuRuntime { r.clone() }",
+    ] {
+        assert!(
+            binds_on_clone_runtime(body, "GpuRuntime.clone"),
+            "unbound: {body}"
+        );
+    }
+    // And every other method still sees through the pointer.
+    assert!(binds_on_clone_runtime(
+        "pub fn map_host(&self, rt: Arc<GpuRuntime>) -> u32 { rt.host_access() }",
+        "GpuRuntime.host_access",
+    ));
+}
+
+/// `let r = self.rt.clone()` is a value of `self.rt`'s type: `Clone`
+/// returns `Self`. So is `Arc::clone(&self.rt)`.
+#[test]
+fn a_local_bound_by_a_clone_has_the_type_it_cloned() {
+    for body in [
+        "pub fn map_host(&self) -> u32 { let r = self.rt.clone(); r.host_access() }",
+        "pub fn map_host(&self) -> u32 { let r = self.inner.rt.clone(); r.host_access() }",
+        "pub fn map_host(&self) -> u32 { let r = Arc::clone(&self.rt); r.host_access() }",
+        "pub fn map_host(&self, rt: &Arc<GpuRuntime>) -> u32 { let r = rt.clone(); r.host_access() }",
+        "pub fn map_host(&self, rt: std::rc::Rc<GpuRuntime>) -> u32 { let r = std::rc::Rc::clone(&rt); r.host_access() }",
+    ] {
+        assert!(binds(body, "GpuRuntime.host_access"), "unbound: {body}");
+    }
+}

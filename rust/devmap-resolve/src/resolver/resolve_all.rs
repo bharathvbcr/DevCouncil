@@ -606,6 +606,9 @@ impl Resolver {
                     // member of this name (set by the typed-receiver rung).
                     let mut rust_member_miss = false;
                     let mut typed_member_absent = false;
+                    // A Rust call the receiver's wrapper answers itself
+                    // (`Arc::clone`): the module declaring that wrapper.
+                    let mut wrapper_answers: Option<&'static str> = None;
                     if resolution.is_none() {
                         if let Some(index) = &go_index {
                             match self.go_call(ext, index, call) {
@@ -653,6 +656,34 @@ impl Resolver {
                                     ));
                                 }
                                 GoCall::Pass => {}
+                            }
+                        }
+                    }
+
+                    // 0b. A Rust receiver held through `Arc`/`Rc`/`Box` whose wrapper
+                    // answers the method itself: `rt.clone()` on an `Arc<T>` is
+                    // `Arc::clone`, and `T::clone` does not run. Every receiver
+                    // rung below sees through the wrapper (correctly, for every
+                    // other method), so this stops the ladder before them.
+                    if family == LangFamily::Rust && resolution.is_none() {
+                        if let Some(recv) = call.receiver_expr.as_deref() {
+                            let binding = ext
+                                .local_binding_at(call.span.start_byte, Self::path_root(recv))
+                                .or_else(|| ext.local_binding_at(call.span.start_byte, recv));
+                            if let Some((wrapper, module)) = self
+                                .rust_held_by(&ext.file_path, call.caller_symbol.as_deref(), recv, binding, 0)
+                                .and_then(|wrapper| {
+                                    devmap_extract::deref::rust_wrapper_answers(&wrapper, &call.callee_name)
+                                        .map(|module| (wrapper, module))
+                                })
+                            {
+                                resolution = Some(Arc::new(Resolution::Unresolved {
+                                    reason: format!(
+                                        "the receiver is held through {module}::{wrapper}, whose own {:?} answers this call",
+                                        call.callee_name
+                                    ),
+                                }));
+                                wrapper_answers = Some(module);
                             }
                         }
                     }
@@ -2392,7 +2423,11 @@ impl Resolver {
                         // D17 / R5: a call the ladder could not resolve is recorded,
                         // never dropped. Silence here is indistinguishable from
                         // "there was no call", which is the failure R5 forbids.
-                        let class = if typed_member_absent {
+                        let class = if let Some(module) = wrapper_answers {
+                            UnresolvedClass::External {
+                                module: module.to_string(),
+                            }
+                        } else if typed_member_absent {
                             UnresolvedClass::UnresolvedMember
                         } else {
                             cpp_class.or(csharp_class).or(go_class).unwrap_or_else(|| {

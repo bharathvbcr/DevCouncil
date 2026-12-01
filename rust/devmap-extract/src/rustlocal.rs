@@ -129,11 +129,43 @@ impl<'tree, 'src> Binders<'tree, 'src> {
             Binder::Value(value) => {
                 let (inner, unwrapped) = strip_unwrap(value, source);
                 wrapped_value_hint(inner, source)
+                    // Before `associated_call_hint`, which would read
+                    // `Arc::clone(&x)` as the value of a function `Arc::clone`.
+                    .or_else(|| (!unwrapped).then(|| clone_of_hint(inner, source)).flatten())
                     .or_else(|| associated_call_hint(inner, unwrapped, source))
+                    .or_else(|| weak_upgrade_hint(inner, unwrapped, source))
             }
             Binder::ClosureParam(closure, index) => closure_argument_hint(closure, index, source),
             Binder::Typed(_) | Binder::OkPattern(..) | Binder::Loop(_) => None,
         }
+    }
+
+    /// The deref-transparent wrapper (`Arc`, `Rc`, `Box`) `name` holds its
+    /// value through, as its binder states it: a written type (a parameter's
+    /// `&Arc<T>`, a `let x: Rc<T>`), or a value built by the wrapper
+    /// (`Arc::new(..)`, `Rc::clone(&x)`, `Box::from(..)`). See
+    /// `LocalBinding::held_by`.
+    pub(crate) fn binder_wrapper(
+        &mut self,
+        use_node: Node<'tree>,
+        name: &str,
+        scope: Node<'tree>,
+    ) -> Option<String> {
+        if !is_plain_ident(name) {
+            return None;
+        }
+        let source = self.source;
+        match binder_of(self, use_node, name, scope)? {
+            Binder::Typed(ty) => crate::treesitter::rust_holding_wrapper(ty, source),
+            Binder::Value(value) => {
+                let (inner, unwrapped) = strip_unwrap(value, source);
+                (!unwrapped)
+                    .then(|| constructed_wrapper(inner, source))
+                    .flatten()
+            }
+            _ => None,
+        }
+        .map(str::to_string)
     }
 
     /// The last `let` in `block` before `child` that binds `name`.
@@ -348,6 +380,7 @@ fn type_of_local<'tree>(
             let (inner, unwrapped) = strip_unwrap(value, source);
             if unwrapped {
                 lock_guard_target(binders, inner, scope, hops)
+                    .or_else(|| weak_upgrade_target(binders, inner, scope, hops))
             } else {
                 None
             }
@@ -630,6 +663,123 @@ fn lock_guard_target<'tree>(
     let local = get_node_text(receiver, source);
     let ty = type_of_local(binders, receiver, &local, scope, hops + 1)?;
     single_argument_of(peel(ty, source)?, &[lock], source)
+}
+
+/// The receiver of `x.upgrade()` in a value an unwrap has already been
+/// peeled from, with one `.ok_or(..)` / `.ok_or_else(..)` between them peeled
+/// too: `Option::ok_or*` turns `Some(v)` into `Ok(v)`, so the `?` or
+/// `.unwrap()` above it hands out the same `Arc<T>` the upgrade did.
+fn upgraded<'tree>(value: Node<'tree>, source: &str) -> Option<Node<'tree>> {
+    let mut call = value;
+    if let Some((receiver, method, args)) = method_call(call, source) {
+        if matches!(method.as_str(), "ok_or" | "ok_or_else") && args.named_child_count() == 1 {
+            call = receiver;
+        }
+    }
+    let (receiver, method, args) = method_call(call, source)?;
+    (method == "upgrade" && args.named_child_count() == 0).then_some(receiver)
+}
+
+/// `w.upgrade()` unwrapped, on a local or parameter whose binder types it
+/// `Weak<T>` (through `&` and `Arc`/`Rc`/`Box`): the `T` the upgraded `Arc`
+/// derefs to. The caller has already established the unwrap — an upgrade left
+/// as an `Option` has no `T` methods and types nothing.
+fn weak_upgrade_target<'tree>(
+    binders: &mut Binders<'tree, '_>,
+    value: Node<'tree>,
+    scope: Node<'tree>,
+    hops: usize,
+) -> Option<Node<'tree>> {
+    let source = binders.source;
+    let receiver = upgraded(value, source)?;
+    if receiver.kind() != "identifier" {
+        return None;
+    }
+    let local = get_node_text(receiver, source);
+    let ty = type_of_local(binders, receiver, &local, scope, hops + 1)?;
+    single_argument_of(peel(ty, source)?, &["Weak"], source)
+}
+
+/// The resolver's half of an unwrapped upgrade this file cannot type alone:
+/// `self.inner.runtime.upgrade().ok_or_else(..)?` names a field whose
+/// declaration — and its `Weak<T>` — may be in another file. Handed on as
+/// `{chain}.upgrade()?`, which the resolver reads against the
+/// `{field}.upgrade` slot the declaration recorded
+/// (`model::RUST_WEAK_UPGRADE`). Only a plain path of names is handed on;
+/// anything with a call or an index in it is not a field chain.
+fn weak_upgrade_hint(value: Node, unwrapped: bool, source: &str) -> Option<String> {
+    if !unwrapped {
+        return None;
+    }
+    let receiver = upgraded(value, source)?;
+    let chain = plain_chain(receiver, source, 0)?;
+    Some(format!("{chain}{}()?", crate::model::RUST_WEAK_UPGRADE))
+}
+
+/// The wrapper a value is built by: `Arc::new(..)`, `std::rc::Rc::clone(&x)`,
+/// `Box::from(..)` — an associated `new`, `clone` or `from` of a
+/// deref-transparent wrapper, which returns that wrapper.
+fn constructed_wrapper(value: Node, source: &str) -> Option<&'static str> {
+    if value.kind() != "call_expression" {
+        return None;
+    }
+    let function = value.child_by_field_name("function")?;
+    if function.kind() != "scoped_identifier" {
+        return None;
+    }
+    let owner = get_node_text(function.child_by_field_name("path")?, source);
+    let owner = owner.rsplit("::").next().unwrap_or(&owner).trim();
+    let name = get_node_text(function.child_by_field_name("name")?, source);
+    if !matches!(name.as_str(), "new" | "clone" | "from") {
+        return None;
+    }
+    crate::deref::RUST_DEREF_TRANSPARENT
+        .iter()
+        .copied()
+        .find(|wrapper| *wrapper == owner)
+}
+
+/// `x.clone()` / `Arc::clone(&x)` on a plain path `x`, handed on as
+/// `{x}.clone()` (`model::RUST_CLONE_OF`): the local is a value of `x`'s
+/// type, held through `x`'s wrapper, which the resolver reads from `x`'s
+/// declaration wherever it is.
+fn clone_of_hint(value: Node, source: &str) -> Option<String> {
+    let cloned = if let Some((receiver, method, args)) = method_call(value, source) {
+        (method == "clone" && args.named_child_count() == 0).then_some(receiver)?
+    } else {
+        constructed_wrapper(value, source)?;
+        let function = value.child_by_field_name("function")?;
+        let name = get_node_text(function.child_by_field_name("name")?, source);
+        let args = value.child_by_field_name("arguments")?;
+        if name != "clone" || args.named_child_count() != 1 {
+            return None;
+        }
+        let argument = args.named_child(0)?;
+        if argument.kind() != "reference_expression" {
+            return None;
+        }
+        argument.child_by_field_name("value")?
+    };
+    let chain = plain_chain(cloned, source, 0)?;
+    Some(format!("{chain}{}", crate::model::RUST_CLONE_OF))
+}
+
+/// `a`, `self`, `self.a.b`: a receiver made only of a root name and field
+/// accesses, spelled without whitespace.
+fn plain_chain(node: Node, source: &str, depth: usize) -> Option<String> {
+    if depth > MAX_PEEL {
+        return None;
+    }
+    match node.kind() {
+        "identifier" | "self" => Some(get_node_text(node, source)),
+        "field_expression" => {
+            let value = plain_chain(node.child_by_field_name("value")?, source, depth + 1)?;
+            let field = node.child_by_field_name("field")?;
+            (field.kind() == "field_identifier")
+                .then(|| format!("{value}.{}", get_node_text(field, source)))
+        }
+        _ => None,
+    }
 }
 
 /// The element a `for` loop binds over a local collection.

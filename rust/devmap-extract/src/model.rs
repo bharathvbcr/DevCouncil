@@ -1212,6 +1212,34 @@ pub enum ReferenceKind {
 /// method and never resolves it as a reference.
 pub const OPAQUE_BASE: &str = "<opaque>";
 
+/// The suffix a Rust binding's name carries in the `Type` reference that
+/// records what its `Weak<T>` upgrades to.
+///
+/// A `Weak<T>` field or parameter is recorded twice: once as itself (`Weak`,
+/// the type whose methods it has — `upgrade`, `strong_count`), and once under
+/// `{name}.upgrade` as the `T` that `upgrade()` hands out once unwrapped.
+/// The second fact is a separate slot rather than the binding's type for the
+/// reason `crate::deref` gives: a `Weak<T>` has no `T` methods, and typing it
+/// as `T` would invent edges from every `Weak` method call. The resolver
+/// reads the slot only for `x.upgrade()` followed by `?`, `.unwrap()`,
+/// `.expect(..)` or `.ok_or(..)`/`.ok_or_else(..)` then `?`. A `.` cannot
+/// occur in an identifier, so the key can never collide with a binding.
+pub const RUST_WEAK_UPGRADE: &str = ".upgrade";
+
+/// The slot naming the deref-transparent wrapper (`Arc`, `Rc`, `Box`) a Rust
+/// field is held through: `rt: Arc<Runtime>` records `Runtime` as `rt`'s
+/// type and `Arc` under `rt.<held_by>`. The type is what every method but
+/// the wrapper's own reaches; the wrapper is what answers those
+/// (`deref::RUST_WRAPPER_OWN_METHODS`). `<` cannot appear in a receiver path,
+/// so the slot cannot collide with a real field chain.
+pub const RUST_HELD_BY: &str = ".<held_by>";
+
+/// The binder hint for a Rust local bound to a clone of a plain path:
+/// `let r = self.rt.clone()` and `let r = Arc::clone(&self.rt)` hand the
+/// resolver `self.rt.clone()`. `Clone::clone` returns `Self`, so the local
+/// has the path's type and is held through the path's wrapper.
+pub const RUST_CLONE_OF: &str = ".clone()";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedReference {
     pub name: String,
@@ -2802,6 +2830,13 @@ pub struct LocalBinding {
     /// factory call name). Absent when the RHS is not a recognisable shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initializer: Option<String>,
+    /// Rust: the deref-transparent wrapper (`Arc`, `Rc`, `Box`) the binding
+    /// holds its value through, when its binder says so — a written type
+    /// (`rt: &Arc<T>`) or a construction (`Arc::new(..)`, `Arc::clone(&x)`).
+    /// `declared_type` is then the operand, and this is what answers the
+    /// wrapper's own methods (`deref::RUST_WRAPPER_OWN_METHODS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<String>,
 }
 
 impl Extraction {

@@ -269,20 +269,28 @@ fn local_binding_optional_fields_serialize_when_set() {
         scope: Some("f.rs::typed_let".into()),
         declared_type: Some("Engine".into()),
         initializer: Some("Engine::new".into()),
+        held_by: Some("Arc".into()),
     };
     let json = serde_json::to_value(&binding).expect("serialize");
     assert_eq!(json["declared_type"], "Engine");
     assert_eq!(json["initializer"], "Engine::new");
+    assert_eq!(json["held_by"], "Arc");
     let sparse = LocalBinding {
         start_byte: 1,
         name: "y".into(),
         scope: None,
         declared_type: None,
         initializer: None,
+        held_by: None,
     };
     let sparse_json = serde_json::to_value(&sparse).expect("serialize");
     assert!(sparse_json.get("declared_type").is_none());
     assert!(sparse_json.get("initializer").is_none());
+    assert!(sparse_json.get("held_by").is_none());
+    // A payload written before the field existed still reads.
+    let old: LocalBinding = serde_json::from_str(r#"{"start_byte":1,"name":"y","scope":null}"#)
+        .expect("a binding without held_by deserializes");
+    assert_eq!(old.held_by, None);
 }
 
 #[test]

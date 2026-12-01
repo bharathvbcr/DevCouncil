@@ -36,6 +36,33 @@
 /// Rust wrappers that are `Deref<Target = T>`.
 pub const RUST_DEREF_TRANSPARENT: &[&str] = &["Arc", "Rc", "Box"];
 
+/// The methods a Rust deref-transparent wrapper answers itself when called
+/// with method syntax, and the standard-library module that declares it.
+///
+/// Method lookup tries `Arc<T>` and `&Arc<T>` before it derefs to `T`, and
+/// `Clone` and `AsRef` (both in the prelude) are implemented on the pointer:
+/// `rt.clone()` on an `Arc<T>` is `Arc::clone`, which bumps a count and never
+/// calls `T::clone`; `rt.as_ref()` is the pointer's `AsRef<T>`. Seeing
+/// through the pointer for these would draw an edge to a method that does not
+/// run. `Box<T: Clone>::clone` does clone through `T::clone`, so `clone` is
+/// not listed for `Box`; `borrow` is absent because `Borrow` is not in the
+/// prelude, so `rc.borrow()` reaches a `RefCell` inside through deref.
+pub const RUST_WRAPPER_OWN_METHODS: &[(&str, &str, &[&str])] = &[
+    ("Arc", "std::sync", &["clone", "clone_from", "as_ref"]),
+    ("Rc", "std::rc", &["clone", "clone_from", "as_ref"]),
+    ("Box", "std::boxed", &["as_ref", "as_mut"]),
+];
+
+/// The module declaring `wrapper` when it answers `method` itself, else
+/// `None`: the call is the wrapper's own and its operand's method of that
+/// name does not run.
+pub fn rust_wrapper_answers(wrapper: &str, method: &str) -> Option<&'static str> {
+    RUST_WRAPPER_OWN_METHODS
+        .iter()
+        .find(|(name, _, methods)| *name == wrapper && methods.contains(&method))
+        .map(|(_, module, _)| *module)
+}
+
 /// C++ wrappers that forward member access through `operator->`.
 ///
 /// `weak_ptr` is deliberately absent: it has none, and must be `.lock()`ed into
@@ -148,6 +175,30 @@ mod tests {
         );
         assert_eq!(strip_deref_transparent("Service"), "Service");
         assert_eq!(strip_deref_transparent(""), "");
+    }
+
+    #[test]
+    fn a_wrapper_answers_only_its_own_methods() {
+        assert_eq!(rust_wrapper_answers("Arc", "clone"), Some("std::sync"));
+        assert_eq!(rust_wrapper_answers("Rc", "as_ref"), Some("std::rc"));
+        assert_eq!(rust_wrapper_answers("Box", "as_mut"), Some("std::boxed"));
+        assert_eq!(
+            rust_wrapper_answers("Box", "clone"),
+            None,
+            "Box<T>::clone clones through T::clone"
+        );
+        assert_eq!(rust_wrapper_answers("Arc", "run"), None);
+        assert_eq!(
+            rust_wrapper_answers("Mutex", "clone"),
+            None,
+            "not a transparent wrapper"
+        );
+        for (wrapper, _, _) in RUST_WRAPPER_OWN_METHODS {
+            assert!(
+                RUST_DEREF_TRANSPARENT.contains(wrapper),
+                "{wrapper} owns methods but is not transparent"
+            );
+        }
     }
 
     /// Malformed and adversarial text must terminate and never panic.
