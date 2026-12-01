@@ -51,6 +51,18 @@ panic = "unwind"
 # actually exercise stays unoptimised and debuggable. This is only expressible
 # because the hash is a crate now — a hand-rolled module cannot be given its
 # own profile without optimising the crate that contains it.
+[profile.dev]
+# File:line debug info only: backtraces and lldb breakpoints keep working, but
+# lldb cannot print locals or types. Measured 2026-12-01 on an 18-core Apple
+# silicon Mac, cold `cargo test -p devmap-query -p devmap-serve --no-run`,
+# CARGO_BUILD_JOBS=2, two interleaved pairs on a shared host: target dir
+# 8.11 GB -> 7.43 GB both times; build 119 s -> 106 s and 113 s -> 112 s
+# (within noise). Every lane keeps its own target, so the disk saving is per
+# lane. The test profile inherits this. For a debugging session that needs
+# locals: `CARGO_PROFILE_DEV_DEBUG=full cargo build`. Waylode's src-tauri has
+# used the same setting since 2026-11-03.
+debug = "line-tables-only"
+
 [profile.dev.package.sha2]
 opt-level = 3
 
