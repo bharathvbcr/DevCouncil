@@ -1772,8 +1772,11 @@ and a path the index does not contain are different envelopes (`presence`: `inde
                     "min_nodes": {"type": "integer", "minimum": 1,
                         "description": "Ignore groups whose members are smaller than this AST node count."},
                     "path": {"type": "string", "minLength": 1, "maxLength": 4096,
-                        "description": "Repository-relative file or directory: only the groups holding a \
-symbol from it, each with every member listed. Omit for the whole corpus."}
+                        "description": "Repository-relative file or directory (an absolute path under the \
+indexed root is read as the relative path it denotes): only the groups holding a symbol from it, each \
+with every member listed. Omit for the whole corpus. Refused, never answered empty: a path naming the \
+whole repository, a `..` component, an absolute path outside the root, and a path no indexed file is \
+under."}
                 },
                 "additionalProperties": false
             }),

@@ -2704,24 +2704,27 @@ impl<'a> StoreQueryEngine<'a> {
                 None => None,
                 Some(raw) => {
                     let root = self.latest_repo_root()?;
-                    let scope = clone_path_scope(raw, root.as_deref()).map_err(anyhow::Error::msg)?;
+                    let scope = clone_path_scope(raw, root.as_deref())
+                        .map_err(|message| anyhow::Error::new(InvalidParameter { message }))?;
                     // Asked of the candidates first, then of every indexed file:
                     // a file with no signed body is still a path the caller may
                     // name, and its answer is "no groups" rather than a refusal.
-                    let indexed = candidates
-                        .iter()
-                        .any(|candidate| devmap_analyze::path_is_under(&candidate.file_path, &scope))
-                        || self.latest_scope_inputs()?.is_some_and(|(_, _, files)| {
-                            files
-                                .iter()
-                                .any(|(path, _)| devmap_analyze::path_is_under(path, &scope))
-                        });
+                    let indexed = candidates.iter().any(|candidate| {
+                        devmap_analyze::path_is_under(&candidate.file_path, &scope)
+                    }) || self.latest_scope_inputs()?.is_some_and(|(_, _, files)| {
+                        files
+                            .iter()
+                            .any(|(path, _)| devmap_analyze::path_is_under(path, &scope))
+                    });
                     if !indexed {
-                        anyhow::bail!(
-                            "clone path {raw:?}: no indexed file is under {scope:?}, so a report \
-                             narrowed to it would be empty for want of a file, not for want of \
-                             duplicates; name a repository-relative file or directory the index holds"
-                        );
+                        return Err(anyhow::Error::new(InvalidParameter {
+                            message: format!(
+                                "clone path {raw:?}: no indexed file is under {scope:?}, so a \
+                                 report narrowed to it would be empty for want of a file, not for \
+                                 want of duplicates; name a repository-relative file or directory \
+                                 the index holds"
+                            ),
+                        }));
                     }
                     Some(scope)
                 }
@@ -4341,6 +4344,24 @@ impl std::fmt::Display for PathOutsideRepoRoot {
 }
 
 impl std::error::Error for PathOutsideRepoRoot {}
+
+/// A parameter value the engine refused after reading the index: a transport
+/// reports it as a rejected parameter, as it does [`PathOutsideRepoRoot`],
+/// not as a query that broke. For the checks only the index can make — a
+/// `clones` path no indexed file is under — which a request validator
+/// cannot run before the store is open.
+#[derive(Debug)]
+pub struct InvalidParameter {
+    pub message: String,
+}
+
+impl std::fmt::Display for InvalidParameter {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for InvalidParameter {}
 
 /// Resolve a caller-supplied path against the indexed repository root, or
 /// refuse it.

@@ -2317,10 +2317,13 @@ async fn dispatch_with_timeout(
         // already uses for a bad parameter value, so a client cannot read "you
         // asked for something outside the repository" as a server fault and
         // retry it.
-        Ok(Ok(Err(error))) => match error.downcast_ref::<devmap_query::PathOutsideRepoRoot>() {
-            Some(_) => failure("invalid_parameters", error.to_string()),
-            None => failure("request_failed", error.to_string()),
-        },
+        Ok(Ok(Err(error)))
+            if error.is::<devmap_query::PathOutsideRepoRoot>()
+                || error.is::<devmap_query::InvalidParameter>() =>
+        {
+            failure("invalid_parameters", error.to_string())
+        }
+        Ok(Ok(Err(error))) => failure("request_failed", error.to_string()),
     }
 }
 
@@ -3957,6 +3960,33 @@ mod tests {
         assert_eq!(value["ok"], true);
         assert_eq!(value["protocol_version"], PROTOCOL_VERSION);
         assert_eq!(value["result"]["pending_count"], 0);
+    }
+
+    /// A `clones` path the report cannot be narrowed to is a rejected
+    /// parameter on the socket, whichever layer refuses it: `..` at
+    /// validation, and an absolute path with no recorded root or a path no
+    /// indexed file is under in the engine, which alone can read the index.
+    #[tokio::test]
+    async fn a_refused_clones_path_is_an_invalid_parameter() {
+        let store = Arc::new(corpus_store(3, None));
+        for path in ["../things.py", "/etc", "nowhere/"] {
+            let (mut client, server) = tokio::io::duplex(16 * 1024);
+            let task = tokio::spawn(handle_stream(server, Arc::clone(&store)));
+            let request = serde_json::json!({"version": 1, "cmd": "clones", "path": path});
+            client
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            task.await.unwrap().unwrap();
+            let value: Value = serde_json::from_str(response.trim()).unwrap();
+            assert_eq!(value["ok"], false, "{path}: {value}");
+            assert_eq!(
+                value["error"]["code"], "invalid_parameters",
+                "{path}: {value}"
+            );
+        }
     }
 
     /// `search` with `budget: 0` answered `ok: true, shown: 0, hidden: 26`
