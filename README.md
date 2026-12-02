@@ -22,6 +22,8 @@ in a `.devmap/` directory in your repository (add it to `.gitignore`).
 
 ## Install
 
+### Prebuilt DevMap (fastest, no Rust or Go toolchain required)
+
 macOS and Linux:
 
 ```bash
@@ -34,12 +36,25 @@ Windows (PowerShell):
 powershell -ExecutionPolicy Bypass -c "irm https://github.com/bharathvbcr/DevCouncil/releases/latest/download/devmap-cli-installer.ps1 | iex"
 ```
 
-The installers put one self-contained `devmap` binary in `~/.local/bin`. You
-can also download the archive for your platform (macOS arm64 and x86_64,
-Linux x86_64, Windows x64) from
-[Releases](https://github.com/bharathvbcr/DevCouncil/releases) and check it
-against its `.sha256`. To build from source instead, see the
-[quickstart](docs/quickstart.md).
+The installers put one self-contained `devmap` binary in `~/.local/bin` and add it to `PATH`. You can also download the archive for your platform (macOS arm64 and x86_64, Linux x86_64, Windows x64) from [Releases](https://github.com/bharathvbcr/DevCouncil/releases) and check it against its `.sha256`.
+
+### Choose your install scope (from source or companion suite)
+
+| Scope | What it installs | Command (from a clone) |
+|---|---|---|
+| **DevMap only** | `devmap` code graph CLI + MCP server | `bash scripts/install.sh --only=devmap` |
+| **Analysis suite** (for Manvi & Waylode) | `devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact` | `bash scripts/install.sh analysis` |
+| **Full DevCouncil** | Go host (`devcouncil` / `dev`) + analysis suite (requires Go + sibling `../gusset`) | `bash scripts/install.sh` |
+
+### Verify your installation
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"   # ensure ~/.local/bin is in ~/.zshrc or ~/.bashrc
+devmap --version
+devmap doctor --json
+```
+
+See the [quickstart](docs/quickstart.md) for Windows presets, Cargo-only install (`cargo install --git ... devmap-cli`), schema-consumer checks, and troubleshooting.
 
 ## Sixty seconds with DevMap
 

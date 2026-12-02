@@ -37,7 +37,8 @@ if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
     $Match = Select-String -LiteralPath $VersionFile -Pattern '^const Version = "([^"]+)"$' -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($Match) { $Tag = "v" + $Match.Matches[0].Groups[1].Value }
     [Console]::Error.WriteLine("go is required: this script builds the DevCouncil host, and the host is the installer.")
-    [Console]::Error.WriteLine("Without Go, install devmap alone: cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag $Tag --locked devmap-cli")
+    [Console]::Error.WriteLine('Without Go, install prebuilt devmap (no toolchain): powershell -ExecutionPolicy Bypass -c "irm https://github.com/bharathvbcr/DevCouncil/releases/latest/download/devmap-cli-installer.ps1 | iex"')
+    [Console]::Error.WriteLine("Or build devmap alone with Cargo: cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag $Tag --locked devmap-cli")
     exit 1
 }
 

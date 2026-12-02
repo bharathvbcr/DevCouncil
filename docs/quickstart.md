@@ -1,8 +1,16 @@
 # Quickstart
 
 Install DevMap, index a repository, and explore its code without a model key.
-The Go host, task store, verifier and text search are optional additions.
+The Go host, task store, verifier, redactor and text search are optional additions.
 [Documentation index](README.md)
+
+## Setup paths at a glance
+
+| Goal | What gets installed | Prerequisites |
+|---|---|---|
+| **Code map only (fastest)** | `devmap` in `~/.local/bin` | None (prebuilt installer) or Rust/Cargo |
+| **Analysis suite (for Manvi & Waylode)** | `devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact` | Git, Rust/Cargo, C compiler (`cc`), Go (for `scripts/install.sh`) |
+| **Full DevCouncil suite** | Go host (`devcouncil`/`dev`) + analysis suite | Above + sibling `../gusset` checkout |
 
 ## 1. Install a prebuilt DevMap
 
@@ -21,20 +29,20 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/bharathvbcr/DevCou
 ```
 
 The shell and PowerShell installers write `devmap` to `~/.local/bin`, the same
-directory `scripts/install.sh` uses, and add it to PATH.
-`DEVMAP_CLI_NO_MODIFY_PATH=1` leaves PATH alone. To install by hand, download the
+directory `scripts/install.sh` uses, and add it to `PATH`.
+`DEVMAP_CLI_NO_MODIFY_PATH=1` leaves `PATH` alone. To install by hand, download the
 archive for your platform from
 [Releases](https://github.com/bharathvbcr/DevCouncil/releases), check it with
-`shasum -a 256 -c <archive>.sha256`, and put `devmap` on PATH. Then go to
+`shasum -a 256 -c <archive>.sha256`, and put `devmap` on `PATH`. Then go to
 [step 2](#2-index-your-project).
 
 ## 1b. Or build the component you need
 
 Prerequisites: Git and a Rust/Cargo toolchain compatible with
-[`rust/Cargo.toml`](../rust/Cargo.toml) and its lockfile. Building the Go host
+[`rust/Cargo.toml`](../rust/Cargo.toml) and its lockfile, plus a C compiler (`xcode-select --install` on macOS) for tree-sitter grammars. Building via `scripts/install.sh` or building the Go host
 also requires the toolchain declared in
 [`backend/go_orchestrator/go.mod`](../backend/go_orchestrator/go.mod)
-(currently Go 1.27.4), plus a sibling checkout of
+(currently Go 1.27.4); building the Go host additionally needs a sibling checkout of
 [Gusset](https://github.com/bharathvbcr/gusset) at `../gusset`, at the revision
 pinned in [`.github/actions/setup-gusset/action.yml`](../.github/actions/setup-gusset/action.yml). Node 18+ is only for the optional npm launcher.
 
@@ -45,7 +53,10 @@ cd DevCouncil
 # macOS / Linux: standalone DevMap
 bash scripts/install.sh --only=devmap
 
-# Alternatively, install the full native suite
+# Analysis suite: DevMap + dcstore + dcverify + dcgrep + dcredact (no Go host)
+bash scripts/install.sh analysis
+
+# Full native suite (Go host + analysis suite)
 bash scripts/install.sh
 ```
 
@@ -53,16 +64,33 @@ Windows, in PowerShell from the clone:
 
 ```powershell
 .\scripts\install.ps1 -Components devmap
+# Analysis suite:
+.\scripts\install.ps1 -Components analysis
 # Or the full suite:
 .\scripts\install.ps1
 ```
 
-The Unix installer defaults to `~/.local/bin`; put that directory on PATH:
+The Unix installer defaults to `~/.local/bin`. Add it permanently so shells, IDE hooks, and Manvi find every binary cleanly:
 
 ```bash
+# zsh (~/.zshrc) or bash (~/.bashrc)
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
 export PATH="$HOME/.local/bin:$PATH"
+
+# Verify binary + schema handshake
 devmap --version
+devmap doctor --json
 ```
+
+### Troubleshooting first-time setup
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `command not found: devmap` | `~/.local/bin` (or `~/.cargo/bin`) missing from shell `PATH` | Add `export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"` to `~/.zshrc` / `~/.bashrc` and reload shell |
+| Old binary still answers (`PATH` shadowing) | Stale copy earlier in `PATH` (e.g. `~/.cargo/bin` vs `~/.local/bin`) | Run `which -a devmap dcstore` and remove the stale copy or adjust `PATH` order |
+| Tree-sitter C compilation failure on macOS | Missing Xcode Command Line Tools (`cc`) | Run `xcode-select --install` and retry |
+| Go host install says `gusset` is missing | Go host links `../gusset` locally via cgo | Use `bash scripts/install.sh analysis` if you do not need `devcouncil`, or clone `gusset` next to `DevCouncil` |
+| Schema mismatch warning in Manvi / Waylode | Outdated `devmap` or `dcstore` on `PATH` | Run `bash scripts/install.sh analysis` to align all binaries with the workspace schema |
 
 The scripts are bootstraps: each builds the Go host into a temporary directory
 and runs `devcouncil install` with the same arguments, so
