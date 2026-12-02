@@ -125,9 +125,12 @@ impl<'tree, 'src> Binders<'tree, 'src> {
     }
 
     /// [`Self::binder_hint`], `hops` clones deep. A local bound to a clone of
-    /// another local (`let b = a.clone()`) has that local's type, so it takes
-    /// that local's hint when it has one; the resolver could not follow
-    /// `a.clone()` itself, because it no longer knows which `a` was meant.
+    /// another local (`let b = a.clone()`) has that local's type, so when that
+    /// local is itself a clone of a path (`let a = self.rt.clone()`) it takes
+    /// that hint: the resolver could not follow `a.clone()` itself, because it
+    /// no longer knows which `a` was meant. Any other shape stays
+    /// `a.clone()`: `Arc::new(open())` reads as `Arc::new()`, which has lost
+    /// the type `open` returns, while the resolver still types `a` itself.
     fn hint_at(
         &mut self,
         use_node: Node<'tree>,
@@ -149,7 +152,8 @@ impl<'tree, 'src> Binders<'tree, 'src> {
                 // `Arc::clone(&x)` as the value of a function `Arc::clone`.
                 if let Some(hint) = (!unwrapped).then(|| clone_of_hint(inner, source)).flatten() {
                     let forwarded = cloned_local(inner, source)
-                        .and_then(|(node, local)| self.hint_at(node, &local, scope, hops + 1));
+                        .and_then(|(node, local)| self.hint_at(node, &local, scope, hops + 1))
+                        .filter(|shape| shape.ends_with(crate::model::RUST_CLONE_OF));
                     return Some(forwarded.unwrap_or(hint));
                 }
                 associated_call_hint(inner, unwrapped, source)

@@ -476,3 +476,50 @@ impl GpuBuffer {
         "{reason}"
     );
 }
+
+/// A shadowing clone (`let g = Arc::clone(&g);`) of a local whose own hint
+/// is a wrapper constructor keeps the `g.clone()` hint: forwarding the outer
+/// `Arc::new()` shape, which has lost the type `open` returns, typed the
+/// receiver `Arc` and cost the edge. The shape of ojas-wgpu's stress test.
+#[test]
+fn a_shadowing_clone_does_not_take_a_wrapper_constructors_hint() {
+    let runtime = "pub trait Module { fn host_access(&self) -> u32; }
+pub struct GpuRuntime;
+impl Module for GpuRuntime { fn host_access(&self) -> u32 { 1 } }
+";
+    let source = "use std::sync::Arc;
+use crate::runtime::{GpuRuntime, Module};
+fn open() -> GpuRuntime { GpuRuntime }
+fn work(g: &GpuRuntime) -> u32 { g.host_access() }
+fn watch<T>(f: impl FnOnce() -> T) -> T { f() }
+fn drive() {
+    watch(|| {
+        let g = Arc::new(open());
+        let bad = {
+            let g = Arc::clone(&g);
+            std::thread::spawn(move || {
+                let _y = g.host_access();
+            })
+        };
+        work(&g)
+    });
+}
+";
+    let extraction = devmap_extract::extract_file("src/drive.rs", source);
+    let shadow: Vec<_> = extraction
+        .local_bindings
+        .iter()
+        .filter(|binding| binding.name == "g" && binding.held_by.is_some())
+        .map(|binding| binding.initializer.as_deref())
+        .collect();
+    assert!(
+        !shadow.is_empty() && shadow.iter().all(|shape| *shape == Some("g.clone()")),
+        "{shadow:?}"
+    );
+    let result = resolve(&[("src/runtime.rs", runtime), ("src/drive.rs", source)]);
+    assert!(calls(
+        &result,
+        "src/drive.rs::drive",
+        "GpuRuntime.host_access"
+    ));
+}
