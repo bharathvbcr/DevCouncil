@@ -73,11 +73,6 @@ pub(crate) async fn run(cli: &Cli, progress: Option<&ProgressReporter>) -> anyho
     let Some(tag) = cli.command.query_tag() else {
         return dispatch(cli, progress).await;
     };
-    let Some(session_id) = devmap_serve::session_log::host_session_id() else {
-        let outcome = dispatch(cli, progress).await;
-        let _ = crate::output::take_answered();
-        return outcome;
-    };
     let started = std::time::Instant::now();
     let outcome = dispatch(cli, progress).await;
     let tool = tool_label_for_tag(tag);
@@ -86,7 +81,11 @@ pub(crate) async fn run(cli: &Cli, progress: Option<&ProgressReporter>) -> anyho
     devmap_serve::session_log::append_query_from(
         Some(devmap_serve::session_log::ORIGIN_CLI),
         &cli.db(),
-        Some(session_id),
+        // A query with no host session id is still logged, unattributed: the
+        // prompt nudge reads an unattributed row as "this host cannot name its
+        // sessions" and stays silent, where an empty log would have it tell an
+        // agent that queried through the CLI that it never asked.
+        devmap_serve::session_log::host_session_id(),
         &tool,
         None,
         answer.as_ref(),

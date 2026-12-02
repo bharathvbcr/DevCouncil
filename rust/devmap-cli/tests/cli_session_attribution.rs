@@ -137,7 +137,7 @@ fn cli_query_with_session_id_writes_marker_and_origin_cli_rows() {
 }
 
 #[test]
-fn cli_query_without_session_id_writes_nothing_and_exits_zero() {
+fn cli_query_without_session_id_is_logged_unattributed_and_exits_zero() {
     let (repo, home) = scratch("no-session");
     let db = build_fixture_repo(&repo, &home);
 
@@ -147,22 +147,30 @@ fn cli_query_without_session_id_writes_nothing_and_exits_zero() {
         "{}",
         String::from_utf8_lossy(&unset_out.stderr)
     );
-    assert!(
-        !sessions_dir(&db).exists(),
-        "unset session id must not create {}",
-        sessions_dir(&db).display()
-    );
-
     let blank_out = run_devmap(&repo, &home, Some("   \t\n "), &["search", "entry"]);
     assert!(
         blank_out.status.success(),
         "{}",
         String::from_utf8_lossy(&blank_out.stderr)
     );
+
+    // Both rows land, from the CLI, with no session: the prompt nudge keys its
+    // silence on unattributed rows, so dropping them would have it tell a host
+    // that cannot name its sessions that it never queried.
+    let rows = read_live(&db).expect("live log").records;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for row in &rows {
+        assert_eq!(row["origin"], "cli", "{row:?}");
+        assert!(
+            row.get("session_id").is_none_or(Value::is_null),
+            "an unset or blank id must not be recorded as a session: {row:?}"
+        );
+    }
+    // No session, so no per-session queried marker either.
+    let queried = queried_dir(&db);
     assert!(
-        !sessions_dir(&db).exists(),
-        "whitespace-only session id must not create {}",
-        sessions_dir(&db).display()
+        !queried.exists() || std::fs::read_dir(&queried).unwrap().next().is_none(),
+        "no queried marker without a session id"
     );
 
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
