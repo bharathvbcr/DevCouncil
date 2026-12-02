@@ -96,30 +96,52 @@ fn instants_format_as_utc_iso_and_archive_stamps() {
 
 // --- location and switches ---------------------------------------------
 
+/// An absolute path on the host running the test. `resolve_dir` judges
+/// absoluteness with the host's `Path`, which is right in production (the
+/// platform asked about is the one running), so a fixture spelled `/Users/a`
+/// is not absolute on Windows and must not be used to test the other rows.
+fn host_abs(rel: &str) -> String {
+    let root = if cfg!(windows) { r"C:\" } else { "/" };
+    Path::new(root).join(rel).to_string_lossy().into_owned()
+}
+
 #[test]
 fn the_directory_is_per_user_per_platform_and_overridable() {
-    let home = env_of(&[("HOME", "/Users/a"), ("LOCALAPPDATA", "/lad")]);
+    let (home_dir, lad, state, elsewhere) = (
+        host_abs("Users/a"),
+        host_abs("lad"),
+        host_abs("state"),
+        host_abs("elsewhere"),
+    );
+    let home = env_of(&[("HOME", &home_dir), ("LOCALAPPDATA", &lad)]);
     assert_eq!(
         store::resolve_dir(&home, Platform::Mac).unwrap(),
-        Path::new("/Users/a/Library/Logs/DevCouncil")
+        Path::new(&home_dir)
+            .join("Library")
+            .join("Logs")
+            .join("DevCouncil")
     );
     assert_eq!(
         store::resolve_dir(&home, Platform::Other).unwrap(),
-        Path::new("/Users/a/.local/state/devcouncil/logs")
+        Path::new(&home_dir)
+            .join(".local")
+            .join("state")
+            .join("devcouncil")
+            .join("logs")
     );
     assert_eq!(
         store::resolve_dir(&home, Platform::Windows).unwrap(),
-        Path::new("/lad").join("DevCouncil").join("logs")
+        Path::new(&lad).join("DevCouncil").join("logs")
     );
-    let xdg = env_of(&[("HOME", "/Users/a"), ("XDG_STATE_HOME", "/state")]);
+    let xdg = env_of(&[("HOME", &home_dir), ("XDG_STATE_HOME", &state)]);
     assert_eq!(
         store::resolve_dir(&xdg, Platform::Other).unwrap(),
-        Path::new("/state/devcouncil/logs")
+        Path::new(&state).join("devcouncil").join("logs")
     );
-    let over = env_of(&[("HOME", "/Users/a"), ("DEVMAP_LOG_DIR", "/elsewhere")]);
+    let over = env_of(&[("HOME", &home_dir), ("DEVMAP_LOG_DIR", &elsewhere)]);
     assert_eq!(
         store::resolve_dir(&over, Platform::Mac).unwrap(),
-        Path::new("/elsewhere")
+        Path::new(&elsewhere)
     );
 }
 

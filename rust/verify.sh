@@ -354,7 +354,19 @@ step_self_build() {
   # calibrated on a 1.1k-file repository, and the corpus this port is run against
   # is 12,831 files, which legitimately uses more. It is kept, and a
   # scale-invariant budget is added below — both, not either.
-  RSS_GATE=$(( 2 * 1024*1024*1024 ))
+  #
+  # Re-derived 2026-12-01: the 2 GiB bound had become a measure of this
+  # repository's size, not of the build's cost. CI self-build peaks on main:
+  # 1,904 MiB over 2,880 files (run 46087219290), 1,928 over 2,889
+  # (46160873300), 1,945 over 2,912 (46202804900), 2,088 over 3,181 (train
+  # 46720243528) -- a steady ~656-672 KiB/file, under the 734 KiB/file this
+  # gate's per-file base was calibrated on, so the crossing came from growth
+  # alone (the reason the flat 10 s build budget was retired on 2026-11-24).
+  # The per-file budget below remains the regression guard. This bound now
+  # guards the runner: 4 GiB is a quarter of a 16 GiB GitHub Linux runner and
+  # sits above the 12,831-file corpus's 3.40-3.55 GiB, so only a blow-up of
+  # the old multi-GiB kind, not a bigger tree, trips it.
+  RSS_GATE=$(( 4 * 1024*1024*1024 ))
 
   # Scale-invariant memory budget.
   #

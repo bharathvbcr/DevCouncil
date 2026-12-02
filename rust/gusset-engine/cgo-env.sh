@@ -30,6 +30,15 @@
 # restores GOCACHE, so the same holds there. A -D naming the hash changes the
 # flags whenever the archive changes, which is the only thing Go looks at.
 #
+# Why CGO_LDFLAGS and not a #cgo -L: it is the only place the archive's
+# directory is named. Go 1.26.11 and 1.27.4 (GO-2026-6853) walk every -L
+# directory a #cgo line names that is local to the build (under the go
+# command's working directory, GOMODCACHE or TMPDIR) and refuse any library in
+# it carrying LLVM bitcode; every Rust staticlib does (the prebuilt std objects
+# embed it) and target/release also holds cargo's intermediate archives. A -L
+# from CGO_LDFLAGS is not walked. gussetfn/cgo_directives_test.go keeps the
+# #cgo lines free of -L.
+#
 # Always runs the incremental cargo build: building only when the archive is
 # missing linked whatever an older checkout left behind.
 set -euo pipefail

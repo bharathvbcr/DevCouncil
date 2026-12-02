@@ -70,8 +70,17 @@ struct HookRun {
 }
 
 fn run_hook(event: &str, stdin: &[u8], extra: &[&str]) -> HookRun {
+    run_hook_without(event, stdin, extra, &[])
+}
+
+/// [`run_hook`] with `unset` removed from the child's environment.
+fn run_hook_without(event: &str, stdin: &[u8], extra: &[&str], unset: &[&str]) -> HookRun {
     let started = Instant::now();
-    let mut child = Command::new(DEVMAP)
+    let mut command = Command::new(DEVMAP);
+    for key in unset {
+        command.env_remove(key);
+    }
+    let mut child = command
         .args(extra)
         .arg("hook")
         .arg(event)
@@ -91,6 +100,30 @@ fn run_hook(event: &str, stdin: &[u8], extra: &[&str]) -> HookRun {
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         elapsed: started.elapsed(),
     }
+}
+
+/// What a hook process costs before it does any work: launch, load and an
+/// immediate exit on a payload (`{}`) that names no repository. The minimum
+/// of three runs after a warm-up, so it is the runner's floor, never inflated
+/// by one slow start.
+///
+/// The latency tests below hold the hook's *own* work to their bound by
+/// subtracting this. Their claim is that the hook returns without waiting for
+/// the build it detaches; the bound is on that. Starting the ~110 MB debug
+/// binary is the runner's cost, not the hook's: windows-latest failed this
+/// at 204 ms of wall clock that included creating the process, and the same
+/// binary's cold loader cost is recorded at ~950 ms on a loaded Mac (see
+/// `cursor_payload_selects_file_path_root`).
+///
+/// `{}` resolves no root from the payload, and the project-directory
+/// variables (the selector's last tier) are removed, so these runs detach
+/// nothing whatever session the tests run under: the subtraction never
+/// cancels the detach it is there to isolate.
+fn idle_hook_cost() -> Duration {
+    const UNSET: &[&str] = &["CLAUDE_PROJECT_DIR", "CURSOR_PROJECT_DIR"];
+    let idle = || run_hook_without("post-tool-use", b"{}", &[], UNSET);
+    let _ = idle();
+    (0..3).map(|_| idle().elapsed).min().expect("three runs")
 }
 
 #[test]
@@ -340,6 +373,8 @@ fn post_tool_use_returns_under_200ms_while_detached() {
         "{}",
         String::from_utf8_lossy(&build.stderr)
     );
+    // Measured before the timed run, so it also warms the loader for it.
+    let idle = idle_hook_cost();
     // Touch a file so the next build has work.
     std::fs::write(root.join("a.py"), "def a():\n    return 2\n").unwrap();
     let payload = json!({ "cwd": root.to_string_lossy() });
@@ -349,9 +384,10 @@ fn post_tool_use_returns_under_200ms_while_detached() {
         &[],
     );
     assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let work = run.elapsed.saturating_sub(idle);
     assert!(
-        run.elapsed < Duration::from_millis(200),
-        "expected <200ms, got {:?}",
+        work < Duration::from_millis(200),
+        "expected <200ms of hook work, got {work:?} ({:?} wall, {idle:?} of it launching a hook that does nothing)",
         run.elapsed
     );
     // Detached build lock should exist briefly (or already cleaned).
@@ -374,9 +410,8 @@ fn a_shell_post_tool_use_returns_under_200ms_and_says_nothing() {
         "{}",
         String::from_utf8_lossy(&build.stderr)
     );
-    // Warm the loader and the page cache, as the sibling edit-path test does by
-    // accident, so the timed run measures the hook.
-    let _ = run_hook("post-tool-use", b"{}", &[]);
+    // Warms the loader and the page cache too, so the timed runs measure the hook.
+    let idle = idle_hook_cost();
     std::fs::write(root.join("a.py"), "def a():\n    return 2\n").unwrap();
     for command in ["git merge feature", "git status", "printf x > a.py"] {
         let payload = json!({
@@ -390,9 +425,10 @@ fn a_shell_post_tool_use_returns_under_200ms_and_says_nothing() {
             &[],
         );
         assert_eq!(run.code, Some(0), "{command}: {}", run.stderr);
+        let work = run.elapsed.saturating_sub(idle);
         assert!(
-            run.elapsed < Duration::from_millis(200),
-            "{command}: expected <200ms, got {:?}",
+            work < Duration::from_millis(200),
+            "{command}: expected <200ms of hook work, got {work:?} ({:?} wall, {idle:?} of it launching a hook that does nothing)",
             run.elapsed
         );
         assert!(

@@ -268,12 +268,15 @@ export function workflowsWithSplitConcurrency(workflows) {
 }
 
 /**
- * Workflows whose matrix runs a different set of legs per event (Linux only on
- * a pull request, every OS on main, train/** and dispatch, every OS nightly)
- * but whose concurrency group does not say which: a pull_request run and a
- * train push run of one branch then share a group and the second cancels the
- * first, losing the full matrix, and a push to main cancels the nightly run.
- * The group must end in the run's shape: 'nightly', 'full' or 'linux'.
+ * Workflows that run a different shape per event (a Linux-only matrix, or the
+ * selection without the full suite, on a pull request; the full matrix or suite
+ * on main, train/** and dispatch; the same nightly) but whose concurrency group
+ * does not say which: a pull_request run and a train push run of one branch
+ * then share a group and the second cancels the first, losing the full run, and
+ * a push to main cancels the nightly run. A workflow is shaped when its matrix
+ * `os` is a fromJSON on `github.event_name == 'schedule'`, or when a job's
+ * `env:` value tests it. The group must name 'nightly', 'full' and the
+ * pull-request shape, 'linux' or 'selected'.
  *
  * @param {Record<string, string>} workflows
  * @returns {string[]}
@@ -283,10 +286,14 @@ export function gatedMatrixGroupsWithoutRunShape(workflows) {
   for (const [name, yaml] of Object.entries(workflows)) {
     const jobsAt = yaml.search(/^jobs\s*:/m);
     if (jobsAt < 0) continue;
-    const gated = /^\s+os\s*:\s*\$\{\{\s*fromJSON\(.*github\.event_name\s*==\s*'schedule'/m.test(yaml.slice(jobsAt));
+    const jobs = yaml.slice(jobsAt);
+    const gated =
+      /^\s+os\s*:\s*\$\{\{\s*fromJSON\(.*github\.event_name\s*==\s*'schedule'/m.test(jobs) ||
+      /^ {6}[A-Z][A-Z0-9_]*\s*:\s*\$\{\{.*github\.event_name\s*==\s*'schedule'/m.test(jobs);
     if (!gated) continue;
     const group = /^concurrency\s*:\s*\n(?:\s+#.*\n|\s+[a-z-]+\s*:.*\n)*?\s+group\s*:\s*(.*)$/m.exec(yaml.slice(0, jobsAt))?.[1] ?? "";
-    if (!["'nightly'", "'full'", "'linux'"].every((k) => group.includes(k))) bad.push(name);
+    const shaped = ["'nightly'", "'full'"].every((k) => group.includes(k)) && ["'linux'", "'selected'"].some((k) => group.includes(k));
+    if (!shaped) bad.push(name);
   }
   return bad.sort();
 }
@@ -1180,7 +1187,7 @@ export function structuralFailures(repoRoot) {
     failures.push(`${at}: runs on a macOS or Windows runner on every pull_request (gate it on github.event_name == 'schedule' or the main/train refs)`);
   }
   for (const name of gatedMatrixGroupsWithoutRunShape(workflows)) {
-    failures.push(`${name}: its matrix differs by event but its concurrency group does not, so a pull_request run can cancel the full-matrix push run of the same branch; end the group in 'nightly' / 'full' / 'linux'`);
+    failures.push(`${name}: what it runs differs by event but its concurrency group does not, so a pull_request run can cancel the full push run of the same branch; end the group in 'nightly' / 'full' / 'linux' or 'selected'`);
   }
   for (const at of rustCacheStepsWithoutSaveIf(workflows)) {
     failures.push(`${at}: Swatinem/rust-cache step has no save-if (use github.ref == 'refs/heads/main')`);

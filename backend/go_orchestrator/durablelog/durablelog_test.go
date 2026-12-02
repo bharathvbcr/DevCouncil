@@ -2,6 +2,8 @@ package durablelog
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -80,12 +82,14 @@ func TestMarkersAndLineFormat(t *testing.T) {
 	if ok, _ := regexp.MatchString(`^--- devcouncil mcp end pid \d+ at \S+ \(outcome exit 1\) ---$`, lines[2]); !ok {
 		t.Errorf("end marker %q", lines[2])
 	}
-	info, _ := os.Stat(filepath.Join(dir, "devcouncil.log"))
-	if info.Mode().Perm() != 0o600 {
-		t.Errorf("file mode %v", info.Mode().Perm())
-	}
-	if d, _ := os.Stat(dir); d.Mode().Perm() != 0o700 {
-		t.Errorf("dir mode %v", d.Mode().Perm())
+	if enforcesPOSIXModes {
+		info, _ := os.Stat(filepath.Join(dir, "devcouncil.log"))
+		if info.Mode().Perm() != 0o600 {
+			t.Errorf("file mode %v", info.Mode().Perm())
+		}
+		if d, _ := os.Stat(dir); d.Mode().Perm() != 0o700 {
+			t.Errorf("dir mode %v", d.Mode().Perm())
+		}
 	}
 }
 
@@ -187,8 +191,12 @@ func TestRotatesAtSizeWithCollisionSuffix(t *testing.T) {
 	if !suffixed {
 		t.Errorf("same-second rotations should collide into .1/.2 names: %v", arch)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "devcouncil.log.lock")); err != nil {
+	_, err := os.Stat(filepath.Join(dir, "devcouncil.log.lock"))
+	switch {
+	case lockSidecarPersists && err != nil:
 		t.Errorf("lock sidecar: %v", err)
+	case !lockSidecarPersists && !errors.Is(err, fs.ErrNotExist):
+		t.Errorf("lock sidecar left behind after rotation (err %v)", err)
 	}
 }
 
@@ -366,18 +374,24 @@ func TestDisabledAndRelativeDirAndTestDefault(t *testing.T) {
 }
 
 func TestDefaultDirPerOS(t *testing.T) {
-	home := func() (string, error) { return "/home/u", nil }
+	// defaultDir joins and tests absoluteness with the host's filepath, which
+	// is right because production passes runtime.GOOS. So every expectation is
+	// built with the host's filepath too, and the XDG value is an absolute path
+	// on whatever host runs this ("/xdg" is not absolute on Windows).
+	h := filepath.FromSlash("/home/u")
+	xdg := filepath.Join(t.TempDir(), "xdg")
+	home := func() (string, error) { return h, nil }
 	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
 	for _, tc := range []struct {
 		goos string
 		env  map[string]string
 		want string
 	}{
-		{"darwin", nil, "/home/u/Library/Logs/DevCouncil"},
+		{"darwin", nil, filepath.Join(h, "Library", "Logs", "DevCouncil")},
 		{"windows", map[string]string{"LOCALAPPDATA": `C:\L`}, filepath.Join(`C:\L`, "DevCouncil", "logs")},
-		{"linux", map[string]string{"XDG_STATE_HOME": "/xdg"}, "/xdg/devcouncil/logs"},
-		{"linux", nil, "/home/u/.local/state/devcouncil/logs"},
-		{"linux", map[string]string{"XDG_STATE_HOME": "rel"}, "/home/u/.local/state/devcouncil/logs"},
+		{"linux", map[string]string{"XDG_STATE_HOME": xdg}, filepath.Join(xdg, "devcouncil", "logs")},
+		{"linux", nil, filepath.Join(h, ".local", "state", "devcouncil", "logs")},
+		{"linux", map[string]string{"XDG_STATE_HOME": "rel"}, filepath.Join(h, ".local", "state", "devcouncil", "logs")},
 	} {
 		if got := defaultDir(tc.goos, env(tc.env), home, "DevCouncil"); got != tc.want {
 			t.Errorf("%s %v = %q, want %q", tc.goos, tc.env, got, tc.want)

@@ -140,8 +140,10 @@ function requireGussetAtPin(sibling) {
  * like a Go bug. Name the missing checkout, and build the archive when the
  * checkout is already there.
  *
- * Returns the CGO_CFLAGS that key Go's caches on the archive, for the steps
- * that declare this one in `needs`.
+ * Returns the CGO_LDFLAGS that name the archive's directory and the CGO_CFLAGS
+ * that key Go's caches on it, for the steps that declare this one in `needs`.
+ * CGO_LDFLAGS is the only place that directory is named: gussetfn has no
+ * #cgo -L (see engine.go, GO-2026-6853).
  *
  * @param {import("./ci-local-checks.mjs").StepContext} ctx
  */
@@ -169,7 +171,7 @@ function ensureGussetEngine(ctx) {
       "--locked",
       "--manifest-path",
       "rust/gusset-engine/Cargo.toml",
-      // Where gussetfn's #cgo -L and the hash below look, whatever
+      // Where the CGO_LDFLAGS and the hash below look, whatever
       // CARGO_TARGET_DIR says.
       "--target-dir",
       "rust/gusset-engine/target",
@@ -178,8 +180,13 @@ function ensureGussetEngine(ctx) {
   if (!existsSync(archive)) {
     throw fail(1, `${archive} is missing after cargo build`);
   }
+  // Go splits CGO_LDFLAGS on spaces; refuse, by name, a path it would split.
+  const libdir = path.dirname(archive);
+  if (/\s/.test(libdir)) {
+    throw fail(2, `${libdir} contains whitespace, which CGO_LDFLAGS cannot carry`, { cannotRun: true });
+  }
   // Go hashes cgo flags, not the libraries they link: key the caches on the archive.
-  return { env: { CGO_CFLAGS: engineCflags(archive, ctx.env) } };
+  return { env: { CGO_LDFLAGS: `-L${libdir}`, CGO_CFLAGS: engineCflags(archive, ctx.env) } };
 }
 
 /**

@@ -5,14 +5,20 @@
 //	dctestselect plan  [--repo DIR] [--devmap BIN] [--event E --ref-name R --before SHA --base-ref B | --base REV] --out plan.json
 //	dctestselect run   --plan plan.json --phase selected|full [--log-dir DIR]
 //	dctestselect audit --plan plan.json [--log-dir DIR] --sha SHA --out selection-recall.json
+//	dctestselect scope --plan plan.json
 //
-// The selection orders the work; it never replaces the full suite. So every
-// doubt widens it.
+// On main, train/**, the nightly schedule and manual dispatch the selection
+// orders the work and the full suite runs after it. On a pull request or an
+// ordinary branch push the selection is the whole run unless `scope` says the
+// full suite must run. So every doubt widens it, and every plan `scope` cannot
+// trust runs the full suite.
 //
 // Exit codes: plan 0 a plan was written (possibly "everything") · 2 it could
 // not be written. run 0 every command passed · 1 a command failed · 2 a
 // command could not run. audit 0 everything was examined · 2 a suite or the
 // fast phase was not examined, or the artifact could not be written. The artifact is written on every path that can write it.
+// scope 0 the selection may stand in for the full suite · 1 the full suite
+// must run · 2 usage.
 package main
 
 import (
@@ -38,7 +44,7 @@ func main() {
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: dctestselect plan|run|audit [flags]")
+		fmt.Fprintln(stderr, "usage: dctestselect plan|run|audit|scope [flags]")
 		return 2
 	}
 	var err error
@@ -50,6 +56,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		code, err = runCmdPhase(ctx, args[1:], stdout, stderr)
 	case "audit":
 		code, err = auditCmd(args[1:], stdout)
+	case "scope":
+		code, err = scopeCmd(args[1:], stdout)
 	default:
 		err = fmt.Errorf("unknown command %q", args[0])
 		code = 2
