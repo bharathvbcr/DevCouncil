@@ -77,6 +77,17 @@ const PRE_TOOL_SKELETON_ROWS: usize = 40;
 /// of a very busy repository — a duplicate line, not a wrong one.
 pub const MAX_PRE_TOOL_MARKERS: usize = 64;
 
+/// Maximum status probes one session may run on `PreToolUse` when early
+/// probes time out or find the store not yet `query_ready`.
+///
+/// Why 3: a single transient timeout (cold SQLite cache or a concurrent
+/// startup build) must not silence the session forever, so releasing the
+/// primary `nav.<stem>` claim lets a later navigation call retry. Capping at 3
+/// prevents a permanently degraded or timing-out store from paying
+/// [`PRE_TOOL_USE_BUDGET`] on every navigation tool call for the rest of the
+/// session.
+const MAX_PRE_TOOL_PROBES: usize = 3;
+
 /// Longest prefix of a shell command inspected for a search verb. A command is
 /// classified by how it starts, so reading further buys nothing.
 const MAX_COMMAND_SNIFF_BYTES: usize = 256;
@@ -940,6 +951,12 @@ fn store_exists(root: &Path) -> bool {
     has_sqlite_store(root) || has_stack_lease(root)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_EXTRA_UNSAFE_ROOT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn is_unsafe_root(root: &Path) -> bool {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut banned = vec![PathBuf::from("/"), std::env::temp_dir()];
@@ -948,6 +965,12 @@ fn is_unsafe_root(root: &Path) -> bool {
             banned.push(PathBuf::from(home));
         }
     }
+    #[cfg(test)]
+    TEST_EXTRA_UNSAFE_ROOT.with(|cell| {
+        if let Some(extra) = cell.borrow().as_ref() {
+            banned.push(extra.clone());
+        }
+    });
     for extra in ["/tmp", "/private/tmp", "/var/tmp"] {
         banned.push(PathBuf::from(extra));
     }
@@ -1130,7 +1153,21 @@ fn summarize_status(raw: &str) -> String {
         return format!("NOT QUERYABLE{why} — run `devmap build --manifest`");
     }
 
+    let degraded_clauses: Vec<&str> = text("degraded_reason")
+        .map(|reason| {
+            reason
+                .split(';')
+                .map(str::trim)
+                .filter(|clause| !clause.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_resolver_newer = degraded_clauses
+        .iter()
+        .any(|clause| clause.starts_with(devmap_store::RESOLVER_NEWER_REASON));
+
     let rebuild_required = flag("rebuild_required").unwrap_or(false);
+    let mut reported_resolver_newer = false;
     let mut clause = String::from(if rebuild_required {
         "stale"
     } else if flag("is_fresh").unwrap_or(false) {
@@ -1145,16 +1182,17 @@ fn summarize_status(raw: &str) -> String {
         // A store a NEWER devmap wrote is the exception: a build here would
         // replace its edges with this older resolver's, so the agent is told to
         // update devmap and is not sent to rebuild.
-        if text("degraded_reason")
-            .is_some_and(|reason| reason.contains(devmap_store::RESOLVER_NEWER_REASON))
-        {
+        if has_resolver_newer {
+            reported_resolver_newer = true;
             "ready (store written by a newer devmap; do not rebuild with this one)"
         } else {
             "ready (older resolver; run `devmap build`)"
         }
-    } else {
-        // Queryable, but the tree has moved since the generation was built.
+    } else if index_is_behind_the_tree(&status) {
+        // Queryable, and the tree has moved since the generation was built.
         "ready (source moved)"
+    } else {
+        "ready (not confirmed current)"
     });
 
     if let (Some(nodes), Some(edges)) = (count("node_count"), count("edge_count")) {
@@ -1169,7 +1207,21 @@ fn summarize_status(raw: &str) -> String {
         }
     }
     if let Some(reason) = text("degraded_reason") {
-        clause.push_str(&format!("; degraded: {}", truncate(reason, 50)));
+        let degraded_display = if reported_resolver_newer {
+            let siblings: Vec<&str> = degraded_clauses
+                .iter()
+                .copied()
+                .filter(|clause| !clause.starts_with(devmap_store::RESOLVER_NEWER_REASON))
+                .collect();
+            if siblings.is_empty() {
+                reason.to_string()
+            } else {
+                siblings.join("; ")
+            }
+        } else {
+            reason.to_string()
+        };
+        clause.push_str(&format!("; degraded: {}", truncate(&degraded_display, 50)));
     }
     let blind = lossy_coverage_total(&status);
     if blind > 0 {
@@ -1352,7 +1404,7 @@ const PRE_TOOL_SKELETON_CONTEXT_CAP: usize = 3500;
 const PROMPT_NUDGE: &str = "DevMap has recorded no query from this session. Before grepping or \
      reading files to find code, ask the index: devmap_search / devmap_explore for where a \
      symbol lives, devmap_ask_evidence for a behaviour you cannot name, devmap_impact before \
-     changing one (CLI: `devmap search|explore|ask --evidence|impact ... --json`).";
+     changing one (CLI: `devmap search|explore|ask --evidence|impact --json`).";
 
 /// Most prompt nudges one session receives, whatever else is true.
 ///
@@ -1426,7 +1478,10 @@ fn pre_tool_use_sync(
     // a refused probe that consumed the once-per-session claim and then said
     // nothing would leave the agent silent for the rest of the session.
     let refusal = canonical_hook_executable(executable, root, "probe").err();
-    if claim_once(&marker_dir(root), &session_marker_name(payload)) == Claim::Skip {
+    let dir = marker_dir(root);
+    let stem = session_marker_stem(payload);
+    let marker_name = format!("{MARKER_PREFIX}{stem}");
+    if claim_once(&dir, &marker_name) == Claim::Skip {
         return Ok(None);
     }
     if let Some(error) = refusal {
@@ -1442,14 +1497,27 @@ fn pre_tool_use_sync(
     // No `--auto-rebuild` here, unlike SessionStart: a rebuild triggered by a
     // `Read` is a surprise the agent did not ask for, and the cost lands inside
     // a tool call the host is blocking on.
-    let Some(status_text) = probe(
+    let status_text = probe(
         executable,
         root,
         &["--json", "status"],
         started,
         PRE_TOOL_USE_BUDGET,
-    )?
-    else {
+    )?;
+    let query_ready = status_text
+        .as_deref()
+        .and_then(parse_status)
+        .and_then(|status| status.get("query_ready").and_then(Value::as_bool))
+        == Some(true);
+    if !query_ready {
+        // Release the primary claim while retry slots remain so a transient
+        // timeout or startup `query_ready: false` does not silence the session;
+        // once `MAX_PRE_TOOL_PROBES` attempts are spent, keep `nav.<stem>` so
+        // the rest of the session stays quiet.
+        release_pre_tool_claim(&dir, &marker_name, &stem);
+        return Ok(None);
+    }
+    let Some(status_text) = status_text else {
         return Ok(None);
     };
     // When the payload names a file and the index is query-ready, replace the
@@ -1490,7 +1558,7 @@ fn pre_tool_use_sync(
 /// and the index answered. Truncation of that list ends with an explicit
 /// "list cut" line rather than a silently shorter paste.
 fn compose_pre_tool_use(status_text: &str, root: &Path, skeleton: Option<&str>) -> Option<String> {
-    let status: Value = serde_json::from_str(status_text).ok()?;
+    let status = parse_status(status_text)?;
     if !status
         .get("query_ready")
         .and_then(Value::as_bool)
@@ -1508,13 +1576,35 @@ fn compose_pre_tool_use(status_text: &str, root: &Path, skeleton: Option<&str>) 
         .map(str::trim)
         .filter(|reason| !reason.is_empty())
         .map(|reason| {
+            let clauses: Vec<&str> = reason
+                .split(';')
+                .map(str::trim)
+                .filter(|clause| !clause.is_empty())
+                .collect();
+            let has_resolver_newer = clauses
+                .iter()
+                .any(|clause| clause.starts_with(devmap_store::RESOLVER_NEWER_REASON));
             // A store a newer devmap wrote must not be rebuilt by this one, and
-            // the cap would cut the reason before it says so: it is named whole.
-            if reason.contains(devmap_store::RESOLVER_NEWER_REASON) {
-                return format!(
-                    "DevMap index is degraded: {}; update devmap instead of rebuilding with \
-                     this one. Treat its answers as a lower bound.\n",
+            // the cap would cut the reason before it says so: it is named whole,
+            // while any sibling clauses remain bounded by DEGRADED_REASON_CAP.
+            if has_resolver_newer {
+                let newer_clause = format!(
+                    "{}; update devmap instead of rebuilding with this one",
                     devmap_store::RESOLVER_NEWER_REASON
+                );
+                let others: Vec<&str> = clauses
+                    .into_iter()
+                    .filter(|clause| !clause.starts_with(devmap_store::RESOLVER_NEWER_REASON))
+                    .collect();
+                let combined = if others.is_empty() {
+                    newer_clause
+                } else {
+                    let bounded_others =
+                        truncate(&context_line(&others.join("; ")), DEGRADED_REASON_CAP);
+                    format!("{newer_clause}; {bounded_others}")
+                };
+                return format!(
+                    "DevMap index is degraded: {combined}. Treat its answers as a lower bound.\n"
                 );
             }
             format!(
@@ -1544,15 +1634,10 @@ fn compose_pre_tool_use(status_text: &str, root: &Path, skeleton: Option<&str>) 
         .get("is_fresh")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    // "Behind the working tree" is the typed claim `index_is_behind_the_tree`
-    // and `summarize_status` make: the source compared unequal, or edits are
-    // pending. `is_fresh` is also false for a resolver mismatch and when
-    // freshness was not measured; the tree has not necessarily moved then.
-    let behind = status.get("source_freshness").and_then(Value::as_bool) == Some(false)
-        || status
-            .get("pending_count")
-            .and_then(Value::as_u64)
-            .is_some_and(|pending| pending > 0);
+    // "Behind the working tree" uses `index_is_behind_the_tree` so
+    // `!rebuild_required` and `stacked.is_none()` stay consistent with
+    // `summarize_status` and `session_start_within`.
+    let behind = index_is_behind_the_tree(&status);
     let name = repo_context_label(root, "this repository");
     let freshness = if behind {
         "behind the working tree, so its answers are a lower bound"
@@ -2645,7 +2730,7 @@ const MARKER_PREFIX: &str = "nav.";
 /// session identifier falls back to the process id, which nudges once per hook
 /// process — wrong in the harmless direction, where a host that omits the field
 /// gets a few extra lines rather than none at all.
-fn session_marker_name(payload: &Value) -> String {
+fn session_marker_stem(payload: &Value) -> String {
     let raw = payload_str(
         payload,
         &[
@@ -2658,7 +2743,26 @@ fn session_marker_name(payload: &Value) -> String {
     )
     .and_then(session_log::normalize_session_id)
     .unwrap_or_else(|| format!("anon-{}", std::process::id()));
-    format!("{MARKER_PREFIX}{}", session_log::session_file_stem(&raw))
+    session_log::session_file_stem(&raw)
+}
+
+#[cfg(test)]
+fn session_marker_name(payload: &Value) -> String {
+    format!("{MARKER_PREFIX}{}", session_marker_stem(payload))
+}
+
+/// Release the primary `nav.<stem>` marker after an unsuccessful probe so a
+/// later navigation call can try again, up to [`MAX_PRE_TOOL_PROBES`] total.
+fn release_pre_tool_claim(dir: &Path, marker_name: &str, stem: &str) {
+    let claimed_retry = (0..MAX_PRE_TOOL_PROBES.saturating_sub(1)).any(|attempt| {
+        claim_once(dir, &format!("{MARKER_PREFIX}probe{attempt}.{stem}")) == Claim::First
+    });
+    if claimed_retry {
+        use devmap_extract::safe_fs::PinnedDir;
+        if let Ok(pinned) = PinnedDir::open(dir, false) {
+            let _ = pinned.remove_child(OsStr::new(marker_name));
+        }
+    }
 }
 
 /// Outcome of trying to be the first navigation hook of a session.
@@ -5214,6 +5318,65 @@ mod tests {
         assert!(lane.nothing_was_created_in_the_lane());
     }
 
+    struct ForcedUnsafeRoot;
+
+    impl ForcedUnsafeRoot {
+        fn new(path: &Path) -> Self {
+            TEST_EXTRA_UNSAFE_ROOT.with(|cell| *cell.borrow_mut() = Some(path.to_path_buf()));
+            Self
+        }
+    }
+
+    impl Drop for ForcedUnsafeRoot {
+        fn drop(&mut self) {
+            TEST_EXTRA_UNSAFE_ROOT.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+
+    /// PostToolUse never seeds a linked worktree when either the worktree or
+    /// its main checkout is an unsafe root ($HOME, `/`, or temp dir).
+    #[cfg(unix)]
+    #[test]
+    fn post_tool_use_never_seeds_when_worktree_or_main_is_unsafe_root() {
+        for (case, target_is_main) in [
+            ("unsafe linked worktree", false),
+            ("unsafe main checkout", true),
+        ] {
+            let lane = Lane::new("post-seed-unsafe", true);
+            let unsafe_path = if target_is_main {
+                lane.main.clone()
+            } else {
+                lane.lane.clone()
+            };
+            let _forced = ForcedUnsafeRoot::new(&unsafe_path);
+            let outcome = run_hook(
+                HookEvent::PostToolUse,
+                &lane.edit_payload("PostToolUse", "Edit"),
+                &lane.exe,
+                None,
+            );
+            assert_eq!(outcome.exit_code, 0, "{case}: {:?}", outcome.stderr_line);
+            assert!(outcome.stdout.is_none(), "{case}: {:?}", outcome.stdout);
+            assert!(
+                outcome
+                    .stderr_line
+                    .as_deref()
+                    .is_some_and(|line| line.contains("no-op")),
+                "{case}: expected no-op stderr, got {:?}",
+                outcome.stderr_line
+            );
+            assert_eq!(
+                lane.builds_started(),
+                0,
+                "{case}: unsafe root spawned a build"
+            );
+            assert!(
+                lane.nothing_was_created_in_the_lane() && !lane.lane.join(".devmap").exists(),
+                "{case}: unsafe root created state in the worktree"
+            );
+        }
+    }
+
     // ---- SessionStart catching an index up to a tree that has moved ----------------
 
     #[cfg(unix)]
@@ -7437,11 +7600,81 @@ mod tests {
             "query_ready": true,
             "is_fresh": false,
             "rebuild_required": false,
+            "source_freshness": false,
             "node_count": 1,
             "edge_count": 2,
         })
         .to_string();
         assert!(summarize_status(&raw).starts_with("ready (source moved)"));
+    }
+
+    #[test]
+    fn an_unconfirmed_freshness_index_is_not_called_source_moved() {
+        let raw = serde_json::json!({
+            "query_ready": true,
+            "is_fresh": false,
+            "source_freshness": null,
+            "pending_count": 0,
+            "node_count": 1,
+            "edge_count": 2,
+        })
+        .to_string();
+        let summary = summarize_status(&raw);
+        assert!(
+            summary.starts_with("ready (not confirmed current)"),
+            "{summary}"
+        );
+        assert!(!summary.contains("source moved"), "{summary}");
+    }
+
+    #[test]
+    fn combined_degraded_reason_with_newer_resolver_preserves_siblings_in_summary() {
+        for (reason, sibling) in [
+            (
+                "a; stored edges were written by a newer devmap (stamp 9)",
+                "a",
+            ),
+            (
+                "stored edges were written by a newer devmap (stamp 9); b",
+                "b",
+            ),
+        ] {
+            let raw = serde_json::json!({
+                "query_ready": true,
+                "is_fresh": false,
+                "rebuild_required": false,
+                "source_freshness": true,
+                "analyzer_freshness": false,
+                "degraded_reason": reason,
+                "node_count": 1,
+                "edge_count": 2,
+            })
+            .to_string();
+            let summary = summarize_status(&raw);
+            let clause = summary.split(';').next().unwrap_or_default();
+            assert!(clause.contains("newer devmap"), "{summary}");
+            assert!(!clause.contains("run `devmap build`"), "{summary}");
+            assert!(!clause.contains("older resolver"), "{summary}");
+            assert!(
+                summary.contains(&format!("; degraded: {sibling}")),
+                "sibling {sibling:?} missing from {summary}"
+            );
+        }
+
+        // Only a semicolon-separated clause starting with RESOLVER_NEWER_REASON matches.
+        let embedded = serde_json::json!({
+            "query_ready": true,
+            "is_fresh": false,
+            "rebuild_required": false,
+            "source_freshness": true,
+            "analyzer_freshness": false,
+            "degraded_reason": format!("prefix {}", devmap_store::ResolverStamp::Newer.reason()),
+            "node_count": 1,
+            "edge_count": 2,
+        })
+        .to_string();
+        let summary = summarize_status(&embedded);
+        assert!(summary.starts_with("ready (older resolver"), "{summary}");
     }
 
     /// A store whose edges were resolved by another resolver is queryable and
@@ -9191,6 +9424,7 @@ mod tests {
             first.contains("update devmap instead of rebuilding"),
             "{text}"
         );
+        assert!(!first.contains(" x"), "{first}");
         assert!(!text.contains("behind the working tree"), "{text}");
 
         for behind in [
@@ -9200,6 +9434,81 @@ mod tests {
             let text = compose_pre_tool_use(behind, Path::new("/repo/Demo"), None).unwrap();
             assert!(text.contains("behind the working tree"), "{text}");
         }
+    }
+
+    #[test]
+    fn compose_pre_tool_use_behind_checks_rebuild_required_and_stacked() {
+        for status in [
+            r#"{"query_ready":true,"is_fresh":false,"rebuild_required":true,"source_freshness":false,"node_count":1}"#,
+            r#"{"query_ready":true,"is_fresh":false,"stacked":{},"source_freshness":false,"node_count":1}"#,
+        ] {
+            let text = compose_pre_tool_use(status, Path::new("/repo/Demo"), None).expect("emits");
+            assert!(!text.contains("behind the working tree"), "{text}");
+            assert!(text.contains("not confirmed current"), "{text}");
+        }
+    }
+
+    #[test]
+    fn combined_degraded_reason_with_newer_resolver_preserves_siblings_in_pre_tool_use() {
+        for (reason, sibling) in [
+            (
+                "a; stored edges were written by a newer devmap (stamp 9)",
+                "a",
+            ),
+            (
+                "stored edges were written by a newer devmap (stamp 9); b",
+                "b",
+            ),
+        ] {
+            let status = json!({
+                "query_ready": true,
+                "is_fresh": false,
+                "analyzer_freshness": false,
+                "source_freshness": true,
+                "pending_count": 0,
+                "node_count": 10,
+                "edge_count": 20,
+                "generation_id": 3,
+                "degraded_reason": reason,
+            });
+            let text = compose_pre_tool_use(&status.to_string(), Path::new("/repo/Demo"), None)
+                .expect("emits");
+            let first = text.lines().next().unwrap_or_default();
+            assert!(
+                first.contains(devmap_store::RESOLVER_NEWER_REASON),
+                "{first}"
+            );
+            assert!(
+                first.contains("update devmap instead of rebuilding with this one"),
+                "{first}"
+            );
+            assert!(!first.contains("(stamp 9)"), "{first}");
+            assert!(first.contains(&format!("; {sibling}.")), "{first}");
+        }
+
+        // Long sibling stays bounded by DEGRADED_REASON_CAP without cutting the
+        // newer-resolver instruction.
+        let long_sibling = "z".repeat(DEGRADED_REASON_CAP + 80);
+        let status = json!({
+            "query_ready": true,
+            "is_fresh": false,
+            "analyzer_freshness": false,
+            "source_freshness": true,
+            "node_count": 10,
+            "degraded_reason": format!(
+                "{long_sibling}; {} (stamp 9) tail",
+                devmap_store::RESOLVER_NEWER_REASON
+            ),
+        });
+        let text = compose_pre_tool_use(&status.to_string(), Path::new("/repo/Demo"), None)
+            .expect("emits");
+        let first = text.lines().next().unwrap_or_default();
+        assert!(
+            first.contains("update devmap instead of rebuilding with this one"),
+            "{first}"
+        );
+        assert!(first.contains('…'), "expected bounded sibling: {first}");
+        assert!(!first.contains("(stamp 9)"), "{first}");
     }
 
     #[test]
@@ -9257,6 +9566,7 @@ mod tests {
             "the window was not open"
         );
         let _forced = ForcedCanWait::new(false);
+        let started = Instant::now();
         let outcome = run_hook(
             HookEvent::PostToolUse,
             &shell_payload(&lane.main, "git merge feature"),
@@ -9267,6 +9577,59 @@ mod tests {
         assert!(
             eventually(|| lane.builds_started() == 1),
             "a shell write inside the window was dropped"
+        );
+        assert!(
+            started.elapsed() < SHELL_BUILD_WINDOW,
+            "build waited out the window instead of starting immediately: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            shell_build_window_remaining(&lane.main).is_some(),
+            "the earlier window should still be open when the build starts immediately"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_worktree_shell_write_inside_the_window_starts_a_seeded_build_immediately() {
+        let lane = Lane::new("wt-window-no-wait", true);
+        fs::write(&lane.release, b"").unwrap();
+        claim_shell_build_window(&lane.lane);
+        assert!(
+            shell_build_window_remaining(&lane.lane).is_some(),
+            "the linked worktree window was not open"
+        );
+        let _forced = ForcedCanWait::new(false);
+        let started = Instant::now();
+        let outcome = run_hook(
+            HookEvent::PostToolUse,
+            &shell_payload(&lane.lane, "git merge feature"),
+            &lane.exe,
+            None,
+        );
+        assert_eq!(outcome.exit_code, 0, "{:?}", outcome.stderr_line);
+        assert!(
+            eventually(|| lane.builds_started() == 1),
+            "a linked-worktree shell write inside the window was dropped"
+        );
+        assert!(
+            started.elapsed() < SHELL_BUILD_WINDOW,
+            "seeded build waited out the window instead of starting immediately: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            shell_build_window_remaining(&lane.lane).is_some(),
+            "the linked worktree's earlier window should still be open"
+        );
+        let expected = format!(
+            "--root\n{}\nbuild\n--seed-from\n{}\n",
+            lane.lane.display(),
+            lane.main.display()
+        );
+        assert!(
+            eventually(|| fs::read_to_string(&lane.args).is_ok_and(|got| got == expected)),
+            "expected seeded build args {expected:?}, got {:?}",
+            fs::read_to_string(&lane.args)
         );
     }
 
@@ -9745,6 +10108,309 @@ mod tests {
         let _ = fs::remove_dir_all(&bin);
     }
 
+    #[cfg(unix)]
+    fn write_pretool_script(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(dir).unwrap();
+        let script = dir.join("fake-devmap.sh");
+        fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_tool_use_releases_claim_on_timeout_and_emits_on_recovery() {
+        let root = scratch("pretool-timeout-recover");
+        store_bearing(&root);
+        let bin = root.with_file_name(format!(
+            "{}-bin",
+            root.file_name().and_then(|n| n.to_str()).unwrap_or("stub")
+        ));
+        let once = bin.join("timed-out-once");
+        let exe = write_pretool_script(
+            &bin,
+            &format!(
+                "if [ ! -e '{o}' ]; then : > '{o}'; sleep 3; exit 0; fi\ncat <<'EOF'\n{s}\nEOF",
+                o = once.display(),
+                s = healthy_status(),
+            ),
+        );
+        let payload = json!({
+            "session_id": "timeout-recover-1",
+            "cwd": root.to_string_lossy(),
+            "tool_name": "Grep",
+        });
+        let stem = session_marker_stem(&payload);
+        let marker = marker_dir(&root).join(format!("{MARKER_PREFIX}{stem}"));
+        let bytes = serde_json::to_string(&payload).unwrap();
+
+        let first = run_hook(HookEvent::PreToolUse, bytes.as_bytes(), &exe, None);
+        assert_eq!(first.exit_code, 0, "{:?}", first.stderr_line);
+        assert!(
+            first.stdout.is_none(),
+            "timed-out first call must stay silent: {:?}",
+            first.stdout
+        );
+        assert!(
+            !marker.exists(),
+            "timed-out first call must release nav.<stem> marker"
+        );
+
+        let second = run_hook(HookEvent::PreToolUse, bytes.as_bytes(), &exe, None);
+        assert_eq!(second.exit_code, 0, "{:?}", second.stderr_line);
+        assert!(
+            second.stdout.is_some(),
+            "recovered second call must emit the directive"
+        );
+        assert!(
+            marker.exists(),
+            "emitted second call must keep nav.<stem> marker"
+        );
+
+        let third = run_hook(HookEvent::PreToolUse, bytes.as_bytes(), &exe, None);
+        assert_eq!(third.exit_code, 0, "{:?}", third.stderr_line);
+        assert!(
+            third.stdout.is_none(),
+            "third call after directive must stay silent: {:?}",
+            third.stdout
+        );
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&bin);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_tool_use_releases_claim_when_not_query_ready_and_emits_when_ready() {
+        let root = scratch("pretool-not-ready-recover");
+        store_bearing(&root);
+        let bin = root.with_file_name(format!(
+            "{}-bin",
+            root.file_name().and_then(|n| n.to_str()).unwrap_or("stub")
+        ));
+        let flag = bin.join("not-ready-once");
+        let exe = write_pretool_script(
+            &bin,
+            &format!(
+                "if [ ! -e '{f}' ]; then : > '{f}'; printf '%s\\n' '{{\"query_ready\":false,\"node_count\":10}}'; exit 0; fi\ncat <<'EOF'\n{s}\nEOF",
+                f = flag.display(),
+                s = healthy_status(),
+            ),
+        );
+        let payload = json!({
+            "session_id": "not-ready-recover-1",
+            "cwd": root.to_string_lossy(),
+            "tool_name": "Grep",
+        });
+        let stem = session_marker_stem(&payload);
+        let marker = marker_dir(&root).join(format!("{MARKER_PREFIX}{stem}"));
+        let bytes = serde_json::to_string(&payload).unwrap();
+
+        let first = run_hook(HookEvent::PreToolUse, bytes.as_bytes(), &exe, None);
+        assert_eq!(first.exit_code, 0, "{:?}", first.stderr_line);
+        assert!(first.stdout.is_none());
+        assert!(
+            !marker.exists(),
+            "query_ready:false first call must release nav.<stem>"
+        );
+
+        let second = run_hook(HookEvent::PreToolUse, bytes.as_bytes(), &exe, None);
+        assert_eq!(second.exit_code, 0, "{:?}", second.stderr_line);
+        assert!(
+            second.stdout.is_some(),
+            "query_ready:true second call must emit directive"
+        );
+        assert!(marker.exists());
+
+        let third = run_hook(HookEvent::PreToolUse, bytes.as_bytes(), &exe, None);
+        assert!(third.stdout.is_none());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&bin);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_tool_use_caps_retries_on_permanently_degraded_index() {
+        let root = scratch("pretool-cap-degraded");
+        store_bearing(&root);
+        let bin = root.with_file_name(format!(
+            "{}-bin",
+            root.file_name().and_then(|n| n.to_str()).unwrap_or("stub")
+        ));
+        let counter = bin.join("probe-count");
+        let exe = write_pretool_script(
+            &bin,
+            &format!(
+                "echo 1 >> '{c}'\nprintf '%s\\n' '{{\"query_ready\":false,\"node_count\":10}}'",
+                c = counter.display(),
+            ),
+        );
+        let payload = json!({
+            "session_id": "cap-degraded-1",
+            "cwd": root.to_string_lossy(),
+            "tool_name": "Grep",
+        });
+        let stem = session_marker_stem(&payload);
+        let marker = marker_dir(&root).join(format!("{MARKER_PREFIX}{stem}"));
+        let bytes = serde_json::to_string(&payload).unwrap();
+
+        for attempt in 0..(MAX_PRE_TOOL_PROBES + 3) {
+            let outcome = run_hook(HookEvent::PreToolUse, bytes.as_bytes(), &exe, None);
+            assert_eq!(outcome.exit_code, 0, "{:?}", outcome.stderr_line);
+            assert!(outcome.stdout.is_none());
+            if attempt + 1 < MAX_PRE_TOOL_PROBES {
+                assert!(
+                    !marker.exists(),
+                    "attempt {attempt}: nav.<stem> should be released while retries remain"
+                );
+            } else {
+                assert!(
+                    marker.exists(),
+                    "attempt {attempt}: nav.<stem> must stay after MAX_PRE_TOOL_PROBES"
+                );
+            }
+        }
+        let probes = fs::read_to_string(&counter)
+            .map(|text| text.lines().count())
+            .unwrap_or(0);
+        assert_eq!(probes, MAX_PRE_TOOL_PROBES);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&bin);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_tool_use_concurrent_burst_emits_at_most_one_directive() {
+        let root = scratch("pretool-burst");
+        store_bearing(&root);
+        let bin = root.with_file_name(format!(
+            "{}-bin",
+            root.file_name().and_then(|n| n.to_str()).unwrap_or("stub")
+        ));
+        let counter = bin.join("probe-count");
+        let exe = write_pretool_script(
+            &bin,
+            &format!(
+                "echo 1 >> '{c}'\nsleep 0.05\ncat <<'EOF'\n{s}\nEOF",
+                c = counter.display(),
+                s = healthy_status(),
+            ),
+        );
+        let payload = json!({
+            "session_id": "burst-1",
+            "cwd": root.to_string_lossy(),
+            "tool_name": "Grep",
+        });
+        let bytes = std::sync::Arc::new(serde_json::to_string(&payload).unwrap().into_bytes());
+        let exe = std::sync::Arc::new(exe);
+        let threads = 6;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let barrier = std::sync::Arc::clone(&barrier);
+                let bytes = std::sync::Arc::clone(&bytes);
+                let exe = std::sync::Arc::clone(&exe);
+                thread::spawn(move || {
+                    barrier.wait();
+                    run_hook(HookEvent::PreToolUse, &bytes, &exe, None)
+                })
+            })
+            .collect();
+        let outcomes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for outcome in &outcomes {
+            assert_eq!(outcome.exit_code, 0, "{:?}", outcome.stderr_line);
+        }
+        let emitted = outcomes.iter().filter(|o| o.stdout.is_some()).count();
+        assert_eq!(emitted, 1, "concurrent burst must emit exactly 1 directive");
+        let probes = fs::read_to_string(&counter)
+            .map(|text| text.lines().count())
+            .unwrap_or(0);
+        assert_eq!(probes, 1, "concurrent burst must serialize onto 1 probe");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&bin);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_tool_use_releases_claim_on_nonzero_exit_and_keeps_claim_when_empty() {
+        // Non-zero exit with unreadable output releases nav.<stem> and retries.
+        let root = scratch("pretool-exit1-recover");
+        store_bearing(&root);
+        let bin = root.with_file_name(format!(
+            "{}-bin",
+            root.file_name().and_then(|n| n.to_str()).unwrap_or("stub")
+        ));
+        let flag = bin.join("failed-once");
+        let exe = write_pretool_script(
+            &bin,
+            &format!(
+                "if [ ! -e '{f}' ]; then : > '{f}'; exit 1; fi\ncat <<'EOF'\n{s}\nEOF",
+                f = flag.display(),
+                s = healthy_status(),
+            ),
+        );
+        let payload = json!({
+            "session_id": "exit1-recover-1",
+            "cwd": root.to_string_lossy(),
+            "tool_name": "Grep",
+        });
+        let stem = session_marker_stem(&payload);
+        let marker = marker_dir(&root).join(format!("{MARKER_PREFIX}{stem}"));
+        let bytes = serde_json::to_string(&payload).unwrap();
+
+        let first = run_hook(HookEvent::PreToolUse, bytes.as_bytes(), &exe, None);
+        assert_eq!(first.exit_code, 0, "{:?}", first.stderr_line);
+        assert!(first.stdout.is_none());
+        assert!(!marker.exists(), "non-zero exit must release nav.<stem>");
+
+        let second = run_hook(HookEvent::PreToolUse, bytes.as_bytes(), &exe, None);
+        assert_eq!(second.exit_code, 0, "{:?}", second.stderr_line);
+        assert!(second.stdout.is_some());
+        assert!(marker.exists());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&bin);
+
+        // query_ready: true with node_count: 0 stays silent AND keeps nav.<stem>.
+        let root = scratch("pretool-empty-keeps");
+        store_bearing(&root);
+        let bin = root.with_file_name(format!(
+            "{}-bin",
+            root.file_name().and_then(|n| n.to_str()).unwrap_or("stub")
+        ));
+        let counter = bin.join("probe-count");
+        let exe = write_pretool_script(
+            &bin,
+            &format!(
+                "echo 1 >> '{c}'\nprintf '%s\\n' '{{\"query_ready\":true,\"node_count\":0}}'",
+                c = counter.display(),
+            ),
+        );
+        let payload = json!({
+            "session_id": "empty-keeps-1",
+            "cwd": root.to_string_lossy(),
+            "tool_name": "Grep",
+        });
+        let stem = session_marker_stem(&payload);
+        let marker = marker_dir(&root).join(format!("{MARKER_PREFIX}{stem}"));
+        let bytes = serde_json::to_string(&payload).unwrap();
+
+        for _ in 0..3 {
+            let outcome = run_hook(HookEvent::PreToolUse, bytes.as_bytes(), &exe, None);
+            assert_eq!(outcome.exit_code, 0);
+            assert!(outcome.stdout.is_none());
+            assert!(
+                marker.exists(),
+                "query_ready:true + node_count:0 must keep nav.<stem>"
+            );
+        }
+        let probes = fs::read_to_string(&counter)
+            .map(|text| text.lines().count())
+            .unwrap_or(0);
+        assert_eq!(probes, 1, "empty query-ready store must probe once");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&bin);
+    }
+
     fn prompt(root: &Path, session: &str) -> HookOutcome {
         let payload = json!({
             "session_id": session,
@@ -9790,6 +10456,10 @@ mod tests {
         assert_eq!(before.exit_code, 0);
         let text = nudge_text(&before).expect("a query-free session must be nudged");
         assert!(text.contains("devmap_search"), "{text}");
+        assert!(
+            text.contains("devmap search|explore|ask --evidence|impact --json"),
+            "{text}"
+        );
 
         session_log::append_query(&db, Some("quiet-1"), "devmap_explore", None, None, None, 1);
         for _ in 0..3 {
