@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use devmap_serve::session_log::{
     live_log_path, queried_dir, read_live, session_file_stem, sessions_dir, HOST_SESSION_ENV,
-    MAX_SESSION_BYTES,
+    MAX_ROW_BYTES, MAX_SESSION_BYTES,
 };
 use serde_json::Value;
 
@@ -311,9 +311,11 @@ fn status_and_doctor_report_session_log_warning_at_cap_and_null_below() {
         "{doctor_missing}"
     );
 
-    // Below cap (MAX_SESSION_BYTES - 1) -> null warning.
+    // Room left for the longest row -> null warning. (One byte short of the cap
+    // is not "below": the appender refuses every row there, so it warns.)
     std::fs::create_dir_all(log.parent().unwrap()).unwrap();
-    std::fs::write(&log, vec![b' '; (MAX_SESSION_BYTES - 1) as usize]).unwrap();
+    let roomy = MAX_SESSION_BYTES - MAX_ROW_BYTES as u64 - 1;
+    std::fs::write(&log, vec![b' '; roomy as usize]).unwrap();
     let status_below = parse_one_json(
         &run_devmap(&repo, &home, None, &["--json", "status"]),
         "status below cap",
@@ -329,6 +331,17 @@ fn status_and_doctor_report_session_log_warning_at_cap_and_null_below() {
     assert!(
         doctor_below["session_log_warning"].is_null(),
         "{doctor_below}"
+    );
+
+    // Too full for the longest row -> non-null warning.
+    std::fs::write(&log, vec![b' '; (MAX_SESSION_BYTES - 1) as usize]).unwrap();
+    let status_full = parse_one_json(
+        &run_devmap(&repo, &home, None, &["--json", "status"]),
+        "status one byte short of cap",
+    );
+    assert!(
+        status_full["session_log_warning"].is_string(),
+        "{status_full}"
     );
 
     // At cap (MAX_SESSION_BYTES) -> non-null warning, query_ready/is_fresh/degraded_reason unchanged.

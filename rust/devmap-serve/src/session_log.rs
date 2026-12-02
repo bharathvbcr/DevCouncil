@@ -308,7 +308,7 @@ pub fn append_query_from(
         devmap_extract::safe_fs::inspect_regular(db_path)?;
         let mut file =
             SafeFile::open(&live_log_path(db_path), Access::Append, Creation::IfMissing)?;
-        if line.len() > 16 * 1024
+        if line.len() > MAX_ROW_BYTES
             || file.metadata()?.len().saturating_add(line.len() as u64 + 1) > MAX_SESSION_BYTES
         {
             return Err(std::io::Error::new(
@@ -417,6 +417,9 @@ fn now_ms() -> u64 {
 
 const ARGS_CAP: usize = 2048;
 pub const MAX_SESSION_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Longest single row the live log accepts; a longer one is refused outright.
+pub const MAX_ROW_BYTES: usize = 16 * 1024;
 
 fn sanitize_args(args: Option<&Value>) -> Value {
     let Some(value) = args else {
@@ -527,7 +530,13 @@ pub fn read_log(db_path: &Path, file_name: &str) -> std::io::Result<Ledger<Map<S
     Ok(parse_jsonl(&text))
 }
 
-/// Read-only check for whether the live query log has reached [`MAX_SESSION_BYTES`].
+/// Read-only check for whether the live query log is too full to be sure of
+/// taking the next row.
+///
+/// The appender refuses a row that would carry the log past
+/// [`MAX_SESSION_BYTES`], so the log stops short of the cap and never reaches
+/// it: the warning fires once there is no longer room for a row of
+/// [`MAX_ROW_BYTES`], which is when queries can start going unrecorded.
 ///
 /// Opens through [`SafeFile`] without creating directories or files and without
 /// following symlinks. Missing, linked, or unreadable paths return `None` so
@@ -537,9 +546,10 @@ pub fn live_log_cap_warning(db_path: &Path) -> Option<String> {
     let path = live_log_path(db_path);
     let file = SafeFile::open(&path, Access::Read, Creation::Never).ok()?;
     let len = file.metadata().ok()?.len();
-    (len >= MAX_SESSION_BYTES).then(|| {
+    (len.saturating_add(MAX_ROW_BYTES as u64 + 1) > MAX_SESSION_BYTES).then(|| {
         format!(
-            "session query log {} is at {len} bytes (cap {MAX_SESSION_BYTES} bytes); \
+            "session query log {} is at {len} bytes, within one row of its \
+             {MAX_SESSION_BYTES}-byte cap, so new queries may go unrecorded; \
              run `devmap session-report` to rotate it",
             path.display()
         )
@@ -806,9 +816,22 @@ mod tests {
 
         let log = live_log_path(&db);
         fs::create_dir_all(log.parent().unwrap()).unwrap();
-        // Below cap: no warning.
-        fs::write(&log, vec![b' '; (MAX_SESSION_BYTES - 1) as usize]).unwrap();
+        // Room left for the longest row: no warning.
+        let roomy = MAX_SESSION_BYTES - MAX_ROW_BYTES as u64 - 1;
+        fs::write(&log, vec![b' '; roomy as usize]).unwrap();
         assert!(live_log_cap_warning(&db).is_none());
+
+        // One byte short of the cap: the appender refuses every row, so this is
+        // the state the warning exists for, though the cap is never reached.
+        fs::write(&log, vec![b' '; (MAX_SESSION_BYTES - 1) as usize]).unwrap();
+        append_query(&db, Some("sess-full"), "devmap_search", None, None, None, 1);
+        assert_eq!(
+            fs::metadata(&log).unwrap().len(),
+            MAX_SESSION_BYTES - 1,
+            "a row was taken by a log one byte short of its cap"
+        );
+        let warning = live_log_cap_warning(&db).expect("a log that refuses rows must warn");
+        assert!(warning.contains("may go unrecorded"), "{warning}");
 
         // At cap: warning names path, bytes, cap, and `devmap session-report`.
         fs::write(&log, vec![b' '; MAX_SESSION_BYTES as usize]).unwrap();
