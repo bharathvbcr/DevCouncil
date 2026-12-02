@@ -1162,9 +1162,11 @@ fn summarize_status(raw: &str) -> String {
                 .collect()
         })
         .unwrap_or_default();
-    let has_resolver_newer = degraded_clauses
-        .iter()
-        .any(|clause| clause.starts_with(devmap_store::RESOLVER_NEWER_REASON));
+    // Detected anywhere in the reason, not only at the head of a clause: a miss
+    // here advises a rebuild that would roll a newer devmap's edges back, so a
+    // producer that prefixes the reason must still get the update advice.
+    let has_resolver_newer = text("degraded_reason")
+        .is_some_and(|reason| reason.contains(devmap_store::RESOLVER_NEWER_REASON));
 
     let rebuild_required = flag("rebuild_required").unwrap_or(false);
     let mut reported_resolver_newer = false;
@@ -1211,7 +1213,7 @@ fn summarize_status(raw: &str) -> String {
             let siblings: Vec<&str> = degraded_clauses
                 .iter()
                 .copied()
-                .filter(|clause| !clause.starts_with(devmap_store::RESOLVER_NEWER_REASON))
+                .filter(|clause| !clause.contains(devmap_store::RESOLVER_NEWER_REASON))
                 .collect();
             if siblings.is_empty() {
                 reason.to_string()
@@ -1581,9 +1583,9 @@ fn compose_pre_tool_use(status_text: &str, root: &Path, skeleton: Option<&str>) 
                 .map(str::trim)
                 .filter(|clause| !clause.is_empty())
                 .collect();
-            let has_resolver_newer = clauses
-                .iter()
-                .any(|clause| clause.starts_with(devmap_store::RESOLVER_NEWER_REASON));
+            // Anywhere in the reason, as in `summarize_status`: a miss advises
+            // the rebuild this guard exists to prevent.
+            let has_resolver_newer = reason.contains(devmap_store::RESOLVER_NEWER_REASON);
             // A store a newer devmap wrote must not be rebuilt by this one, and
             // the cap would cut the reason before it says so: it is named whole,
             // while any sibling clauses remain bounded by DEGRADED_REASON_CAP.
@@ -1594,7 +1596,7 @@ fn compose_pre_tool_use(status_text: &str, root: &Path, skeleton: Option<&str>) 
                 );
                 let others: Vec<&str> = clauses
                     .into_iter()
-                    .filter(|clause| !clause.starts_with(devmap_store::RESOLVER_NEWER_REASON))
+                    .filter(|clause| !clause.contains(devmap_store::RESOLVER_NEWER_REASON))
                     .collect();
                 let combined = if others.is_empty() {
                     newer_clause
@@ -7661,7 +7663,9 @@ mod tests {
             );
         }
 
-        // Only a semicolon-separated clause starting with RESOLVER_NEWER_REASON matches.
+        // A newer-resolver reason that does not open its clause is still that
+        // reason: reading it as an older resolver would advise the rebuild that
+        // replaces the newer edges.
         let embedded = serde_json::json!({
             "query_ready": true,
             "is_fresh": false,
@@ -7674,7 +7678,18 @@ mod tests {
         })
         .to_string();
         let summary = summarize_status(&embedded);
-        assert!(summary.starts_with("ready (older resolver"), "{summary}");
+        assert!(
+            summary.starts_with("ready (store written by a newer devmap"),
+            "{summary}"
+        );
+        assert!(!summary.contains("older resolver"), "{summary}");
+        let pre_tool =
+            compose_pre_tool_use(&embedded, Path::new("/repo/Demo"), None).expect("emits");
+        let first = pre_tool.lines().next().unwrap_or_default();
+        assert!(
+            first.contains("update devmap instead of rebuilding with this one"),
+            "{first}"
+        );
     }
 
     /// A store whose edges were resolved by another resolver is queryable and
