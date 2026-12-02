@@ -146,11 +146,16 @@ type graph struct {
 			// reason SchemaVersion is: the producers that predate the key emit
 			// nothing, and "360 edges naming 0 distinct endpoints" is not a
 			// smaller report but an impossible one.
-			DistinctEdgeEndpointsWithoutNode *int              `json:"distinct_edge_endpoints_without_node"`
-			DuplicateEdgesDropped            int               `json:"duplicate_edges_dropped"`
-			DuplicateNodeIDsDropped          int               `json:"duplicate_node_ids_dropped"`
-			InventoryCappedFrom              *int              `json:"inventory_capped_from"`
-			Unavailable                      map[string]string `json:"unavailable"`
+			DistinctEdgeEndpointsWithoutNode *int `json:"distinct_edge_endpoints_without_node"`
+			DuplicateEdgesDropped            int  `json:"duplicate_edges_dropped"`
+			DuplicateNodeIDsDropped          int  `json:"duplicate_node_ids_dropped"`
+			// RouteNodes and DuplicateRouteIDsDropped are pointers for the
+			// reason DistinctEdgeEndpointsWithoutNode is: a producer that
+			// predates them emits nothing, and that is not "no routes".
+			RouteNodes               *int              `json:"route_nodes"`
+			DuplicateRouteIDsDropped *int              `json:"duplicate_route_ids_dropped"`
+			InventoryCappedFrom      *int              `json:"inventory_capped_from"`
+			Unavailable              map[string]string `json:"unavailable"`
 		} `json:"devmap_rust"`
 	} `json:"meta"`
 }
@@ -202,6 +207,13 @@ type Provenance struct {
 	DistinctOrphanEndpoints *int `json:"distinct_orphan_endpoints,omitempty"`
 	DuplicateEdgesDropped   int  `json:"duplicate_edges_dropped"`
 	DuplicateNodeIDsDropped int  `json:"duplicate_node_ids_dropped"`
+	// RouteNodes counts the nodes the producer wrote for declared HTTP routes,
+	// and DuplicateRouteIDsDropped the part of DuplicateNodeIDsDropped that was
+	// route ids. The index counts symbols and never routes, so the node-count
+	// check takes both out before it compares. Nil when the producer predates
+	// them.
+	RouteNodes               *int `json:"route_nodes,omitempty"`
+	DuplicateRouteIDsDropped *int `json:"duplicate_route_ids_dropped,omitempty"`
 }
 
 // Map answers the two questions the neighbour rung asks.
@@ -458,6 +470,16 @@ func build(g graph) *Map {
 		OrphanEndpoints:         rust.EdgeEndpointsWithoutNode,
 		DuplicateEdgesDropped:   rust.DuplicateEdgesDropped,
 		DuplicateNodeIDsDropped: rust.DuplicateNodeIDsDropped,
+	}
+	// Copied rather than aliased, for the reason given below for the distinct
+	// orphan count.
+	if n := rust.RouteNodes; n != nil {
+		v := *n
+		m.prov.RouteNodes = &v
+	}
+	if n := rust.DuplicateRouteIDsDropped; n != nil {
+		v := *n
+		m.prov.DuplicateRouteIDsDropped = &v
 	}
 	if len(rust.Unavailable) > 0 {
 		m.stampUnavailable = make(map[string]string, len(rust.Unavailable))
@@ -890,12 +912,34 @@ func (m *Map) DisagreementsWith(indexGeneration, indexNodes int) []string {
 			m.prov.Nodes))
 		return out
 	}
-	expected := indexNodes - m.prov.DuplicateNodeIDsDropped
-	if m.prov.Nodes != expected {
-		out = append(out, fmt.Sprintf(
-			"the code graph holds %d node(s) and the index reports %d (less %d dropped as "+
-				"duplicates), so the two do not describe the same tree",
-			m.prov.Nodes, indexNodes, m.prov.DuplicateNodeIDsDropped))
+	//
+	// The index counts symbols; the artifact also holds one node per declared
+	// HTTP route, which the index does not count. So the comparison is symbols
+	// with symbols: the artifact's nodes less its route nodes, against the
+	// index's symbols less the symbol ids the producer dropped. A producer
+	// that predates the route counts is compared as before.
+	routes, routeDrops := 0, 0
+	if m.prov.RouteNodes != nil {
+		routes = *m.prov.RouteNodes
+	}
+	if m.prov.DuplicateRouteIDsDropped != nil {
+		routeDrops = *m.prov.DuplicateRouteIDsDropped
+	}
+	symbolDrops := m.prov.DuplicateNodeIDsDropped - routeDrops
+	expected := indexNodes - symbolDrops
+	if got := m.prov.Nodes - routes; got != expected {
+		if routes > 0 {
+			out = append(out, fmt.Sprintf(
+				"the code graph holds %d symbol node(s) (%d nodes less %d route nodes) and "+
+					"the index reports %d (less %d dropped as duplicates), so the two do not "+
+					"describe the same tree",
+				got, m.prov.Nodes, routes, indexNodes, symbolDrops))
+		} else {
+			out = append(out, fmt.Sprintf(
+				"the code graph holds %d node(s) and the index reports %d (less %d dropped as "+
+					"duplicates), so the two do not describe the same tree",
+				m.prov.Nodes, indexNodes, symbolDrops))
+		}
 	}
 	return out
 }

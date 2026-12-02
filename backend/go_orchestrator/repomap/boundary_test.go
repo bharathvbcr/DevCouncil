@@ -285,6 +285,52 @@ func TestStalenessIsDetectedRatherThanAsserted(t *testing.T) {
 		mentions(t, "the node-count report", notes, "do not describe the same tree")
 	})
 
+	// The index counts symbols and never routes, and the artifact writes one
+	// node per declared HTTP route on top of its symbols. Every repository with
+	// a route read as DIVERGED: DevCouncil's own index held 37303 symbols less
+	// 17 duplicates, and its artifact 37291 nodes, five of them routes.
+	routed := func(symbols, routes, dropped, routeDropped int) *Map {
+		t.Helper()
+		ns := make([]map[string]any, 0, symbols+routes)
+		for i := 0; i < symbols; i++ {
+			ns = append(ns, map[string]any{
+				"id": fmt.Sprintf("a/x%d.go", i), "kind": "file",
+				"path": fmt.Sprintf("a/x%d.go", i), "area": "a"})
+		}
+		for i := 0; i < routes; i++ {
+			ns = append(ns, map[string]any{
+				"id": fmt.Sprintf("a/r.py::GET /r%d", i), "kind": "route",
+				"path": "a/r.py", "area": "a"})
+		}
+		m, err := Load(writeGraph(t, map[string]any{
+			"schema_version": SupportedSchema, "nodes": ns, "edges": []any{},
+			"meta": map[string]any{"devmap_rust": map[string]any{
+				"generation_id":               4,
+				"duplicate_node_ids_dropped":  dropped,
+				"route_nodes":                 routes,
+				"duplicate_route_ids_dropped": routeDropped,
+			}},
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	t.Run("route nodes are not symbols the index is missing", func(t *testing.T) {
+		// 5 symbols in the index, 2 dropped as duplicates (one a route id):
+		// the artifact holds 4 symbol nodes and 2 route nodes.
+		if notes := routed(4, 2, 2, 1).DisagreementsWith(4, 5); len(notes) != 0 {
+			t.Fatalf("an artifact whose extra nodes are its routes was reported as another tree: %v", notes)
+		}
+	})
+
+	t.Run("a missing symbol is still found beside the routes", func(t *testing.T) {
+		notes := routed(3, 2, 1, 1).DisagreementsWith(4, 5)
+		mentions(t, "the routed node-count report", notes, "do not describe the same tree",
+			"3 symbol node(s)", "less 2 route nodes")
+	})
+
 	t.Run("an unstamped artifact is of unknown age", func(t *testing.T) {
 		m, err := Load(writeGraph(t, map[string]any{
 			"schema_version": SupportedSchema, "nodes": oneNode(), "edges": []any{}}))
