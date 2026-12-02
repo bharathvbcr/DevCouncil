@@ -523,3 +523,33 @@ fn drive() {
         "GpuRuntime.host_access"
     ));
 }
+
+/// A clone of a local built by a wrapped associated call
+/// (`Arc::new(BandCell::new())`) still takes that call's hint, shadowed or
+/// not: the shape of ojas-simd's `close_waits_for_a_running_band` and tessl's
+/// `prepare_commit`. Only a wrapper's own call is refused as a hint.
+#[test]
+fn a_clone_of_a_wrapped_associated_value_takes_its_hint() {
+    let cell = "pub struct BandCell;
+impl BandCell {
+    pub fn new() -> Self { BandCell }
+    pub fn run(&self) -> u32 { 1 }
+    pub fn close(&self) -> u32 { 2 }
+}
+";
+    let source = "use std::sync::Arc;
+use crate::cell::BandCell;
+fn drive() {
+    let cell = Arc::new(BandCell::new());
+    let worker = {
+        let cell = Arc::clone(&cell);
+        std::thread::spawn(move || cell.run())
+    };
+    let cb = Arc::clone(&cell);
+    std::thread::spawn(move || cb.close());
+}
+";
+    let result = resolve(&[("src/cell.rs", cell), ("src/drive.rs", source)]);
+    assert!(calls(&result, "src/drive.rs::drive", "BandCell.run"));
+    assert!(calls(&result, "src/drive.rs::drive", "BandCell.close"));
+}

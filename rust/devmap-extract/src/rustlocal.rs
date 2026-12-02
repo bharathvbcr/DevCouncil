@@ -125,12 +125,12 @@ impl<'tree, 'src> Binders<'tree, 'src> {
     }
 
     /// [`Self::binder_hint`], `hops` clones deep. A local bound to a clone of
-    /// another local (`let b = a.clone()`) has that local's type, so when that
-    /// local is itself a clone of a path (`let a = self.rt.clone()`) it takes
-    /// that hint: the resolver could not follow `a.clone()` itself, because it
-    /// no longer knows which `a` was meant. Any other shape stays
-    /// `a.clone()`: `Arc::new(open())` reads as `Arc::new()`, which has lost
-    /// the type `open` returns, while the resolver still types `a` itself.
+    /// another local (`let b = a.clone()`) has that local's type, so it takes
+    /// that local's hint (`self.rt.clone()`, `FeedbackState::new()`): the
+    /// resolver could not follow `a.clone()` itself, because it no longer
+    /// knows which `a` was meant. A value wrapper's own call stays `a.clone()`:
+    /// `Arc::new(open())` reads as `Arc::new()`, which has lost the type
+    /// `open` returns, while the resolver can still type `a` itself.
     fn hint_at(
         &mut self,
         use_node: Node<'tree>,
@@ -153,7 +153,7 @@ impl<'tree, 'src> Binders<'tree, 'src> {
                 if let Some(hint) = (!unwrapped).then(|| clone_of_hint(inner, source)).flatten() {
                     let forwarded = cloned_local(inner, source)
                         .and_then(|(node, local)| self.hint_at(node, &local, scope, hops + 1))
-                        .filter(|shape| shape.ends_with(crate::model::RUST_CLONE_OF));
+                        .filter(|shape| !names_a_value_wrapper(shape));
                     return Some(forwarded.unwrap_or(hint));
                 }
                 associated_call_hint(inner, unwrapped, source)
@@ -245,6 +245,18 @@ impl<'tree, 'src> Binders<'tree, 'src> {
     }
 }
 
+/// The value wrappers [`wrapped_value_hint`] peels.
+const VALUE_WRAPPERS: &[&str] = &["Rc", "Arc", "Box", "RefCell", "Cell", "Mutex", "RwLock"];
+
+/// Whether `shape` is a value wrapper's own associated call (`Arc::new()`,
+/// `std::sync::Arc::new()`): the wrapper's type, with the type of what it
+/// wraps lost.
+fn names_a_value_wrapper(shape: &str) -> bool {
+    shape.rsplit_once("::").is_some_and(|(owner, _)| {
+        VALUE_WRAPPERS.contains(&owner.rsplit("::").next().unwrap_or(owner))
+    })
+}
+
 /// The initializer shape of the value a smart pointer or cell wraps:
 /// `Rc::new(RefCell::new(Bag { .. }))` is a `Bag` for every method call that
 /// reaches it through `borrow_mut()`, and `Arc::new(Mutex::new(Bag::new()))`
@@ -256,7 +268,6 @@ impl<'tree, 'src> Binders<'tree, 'src> {
 /// as the wrapped value (see `rust_wrapper_chain_root`), and a call on the
 /// wrapper itself that is not valid Rust cannot reach it.
 fn wrapped_value_hint(call: Node, source: &str) -> Option<String> {
-    const WRAPPERS: &[&str] = &["Rc", "Arc", "Box", "RefCell", "Cell", "Mutex", "RwLock"];
     let mut value = call;
     let mut wrapped = false;
     for _ in 0..MAX_PEEL {
@@ -277,7 +288,7 @@ fn wrapped_value_hint(call: Node, source: &str) -> Option<String> {
         let owner = get_node_text(function.child_by_field_name("path")?, source);
         let owner = owner.rsplit("::").next()?.trim();
         let method = get_node_text(function.child_by_field_name("name")?, source);
-        if !WRAPPERS.contains(&owner) || method != "new" {
+        if !VALUE_WRAPPERS.contains(&owner) || method != "new" {
             // The innermost expression: an associated-function call is read as
             // it always was, and anything else answers nothing.
             return wrapped
