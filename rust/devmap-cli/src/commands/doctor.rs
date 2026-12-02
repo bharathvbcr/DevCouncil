@@ -71,6 +71,7 @@ fn doctor_report(
         "hooks_marker_dir_warning": crate::hook::marker_dir_refusal(
             &crate::hook::canonicalize_existing(root).unwrap_or_else(|_| root.to_path_buf()),
         ),
+        "session_log_warning": devmap_serve::session_log::live_log_cap_warning(db),
         "mcp_registrations": mcp_registration_inventory(),
         "git": git_report(root),
     });

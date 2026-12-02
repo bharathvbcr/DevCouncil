@@ -56,6 +56,14 @@ pub(crate) mod trace;
 pub(crate) mod version;
 pub(crate) mod workspace;
 
+/// Resolve the MCP tool name for a CLI query tag, falling back to `devmap_<tag>`
+/// for CLI-only query commands that have no MCP twin.
+pub(crate) fn tool_label_for_tag(tag: &str) -> String {
+    devmap_serve::tool_for_command(tag)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("devmap_{tag}"))
+}
+
 /// Run the command and, when it is one an agent uses to query the index, put
 /// it on the session's record the way the MCP server does (live-log row and
 /// queried marker), so a session that asks through the CLI is not told it has
@@ -65,17 +73,20 @@ pub(crate) async fn run(cli: &Cli, progress: Option<&ProgressReporter>) -> anyho
     let Some(tag) = cli.command.query_tag() else {
         return dispatch(cli, progress).await;
     };
+    let Some(session_id) = devmap_serve::session_log::host_session_id() else {
+        let outcome = dispatch(cli, progress).await;
+        let _ = crate::output::take_answered();
+        return outcome;
+    };
     let started = std::time::Instant::now();
     let outcome = dispatch(cli, progress).await;
-    let tool = devmap_serve::tool_for_command(tag)
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("devmap_{tag}"));
+    let tool = tool_label_for_tag(tag);
     let error = outcome.as_ref().err().map(|error| error.to_string());
     let answer = crate::output::take_answered();
     devmap_serve::session_log::append_query_from(
         Some(devmap_serve::session_log::ORIGIN_CLI),
         &cli.db(),
-        devmap_serve::session_log::host_session_id(),
+        Some(session_id),
         &tool,
         None,
         answer.as_ref(),

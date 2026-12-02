@@ -261,11 +261,18 @@ pub fn append_query_from(
     error: Option<&str>,
     latency_ms: u64,
 ) {
-    let honesty = structured.map(classify).unwrap_or(Honesty {
-        truncated: false,
-        walk_incomplete: None,
-        empty: false,
-    });
+    let (truncated, walk_incomplete, empty) = match structured {
+        Some(value) => {
+            let honesty = classify(value);
+            (
+                json!(honesty.truncated),
+                honesty.walk_incomplete.unwrap_or(Value::Null),
+                json!(honesty.empty && error.is_none()),
+            )
+        }
+        None if origin == Some(ORIGIN_CLI) => (Value::Null, Value::Null, Value::Null),
+        None => (json!(false), Value::Null, json!(false)),
+    };
     let session_id = session_id.and_then(normalize_session_id);
     let mut record = json!({
         "ts_ms": now_ms(),
@@ -274,9 +281,9 @@ pub fn append_query_from(
         "args": sanitize_args(args),
         "ok": error.is_none(),
         "error": error,
-        "truncated": honesty.truncated,
-        "walk_incomplete": honesty.walk_incomplete,
-        "empty": honesty.empty && error.is_none(),
+        "truncated": truncated,
+        "walk_incomplete": walk_incomplete,
+        "empty": empty,
         "latency_ms": latency_ms,
     });
     if let (Some(origin), Some(object)) = (origin, record.as_object_mut()) {
@@ -520,6 +527,25 @@ pub fn read_log(db_path: &Path, file_name: &str) -> std::io::Result<Ledger<Map<S
     Ok(parse_jsonl(&text))
 }
 
+/// Read-only check for whether the live query log has reached [`MAX_SESSION_BYTES`].
+///
+/// Opens through [`SafeFile`] without creating directories or files and without
+/// following symlinks. Missing, linked, or unreadable paths return `None` so
+/// `status` and `doctor` never create files or fail on telemetry state.
+pub fn live_log_cap_warning(db_path: &Path) -> Option<String> {
+    use devmap_extract::safe_fs::{Access, Creation};
+    let path = live_log_path(db_path);
+    let file = SafeFile::open(&path, Access::Read, Creation::Never).ok()?;
+    let len = file.metadata().ok()?.len();
+    (len >= MAX_SESSION_BYTES).then(|| {
+        format!(
+            "session query log {} is at {len} bytes (cap {MAX_SESSION_BYTES} bytes); \
+             run `devmap session-report` to rotate it",
+            path.display()
+        )
+    })
+}
+
 /// Rotate within the checked session directory. Only a missing log is a no-op.
 pub fn rotate_live(db_path: &Path, stamp: &str) -> std::io::Result<bool> {
     use devmap_extract::safe_fs::{through_a_racing_rename, Access, Creation, PinnedDir};
@@ -717,6 +743,138 @@ mod tests {
             !sessions_dir(&db).exists(),
             "must not create the sessions directory for a store that was never opened"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_text_mode_records_null_honesty_while_mcp_keeps_booleans() {
+        let (dir, db) = store_in("honesty-null");
+        // Text-mode CLI (`origin: Some("cli")`, `structured: None`) writes null honesty.
+        append_query_from(
+            Some(ORIGIN_CLI),
+            &db,
+            Some("sess-cli"),
+            "devmap_search",
+            None,
+            None,
+            None,
+            3,
+        );
+        // JSON-mode CLI (`origin: Some("cli")`, `structured: Some(...)`) writes classified booleans.
+        append_query_from(
+            Some(ORIGIN_CLI),
+            &db,
+            Some("sess-cli"),
+            "devmap_search",
+            None,
+            Some(&json!({"items": [], "truncated": true})),
+            None,
+            4,
+        );
+        // MCP (`origin: None`, `structured: None`) keeps boolean false unchanged.
+        append_query(&db, Some("sess-mcp"), "devmap_search", None, None, None, 5);
+
+        let rows = read_live(&db).unwrap().records;
+        assert_eq!(rows.len(), 3, "{rows:?}");
+
+        assert_eq!(rows[0]["origin"], "cli");
+        assert!(rows[0]["truncated"].is_null(), "{:?}", rows[0]);
+        assert!(rows[0]["walk_incomplete"].is_null(), "{:?}", rows[0]);
+        assert!(rows[0]["empty"].is_null(), "{:?}", rows[0]);
+
+        assert_eq!(rows[1]["origin"], "cli");
+        assert_eq!(rows[1]["truncated"], json!(true));
+        assert!(rows[1]["walk_incomplete"].is_null(), "{:?}", rows[1]);
+        assert_eq!(rows[1]["empty"], json!(true));
+
+        assert!(rows[2].get("origin").is_none(), "{:?}", rows[2]);
+        assert_eq!(rows[2]["truncated"], json!(false));
+        assert!(rows[2]["walk_incomplete"].is_null(), "{:?}", rows[2]);
+        assert_eq!(rows[2]["empty"], json!(false));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_log_cap_warning_reports_at_cap_and_handles_missing_below_cap_and_symlinks() {
+        let (dir, db) = store_in("cap-warning");
+        assert!(live_log_cap_warning(&db).is_none());
+        assert!(
+            !sessions_dir(&db).exists(),
+            "cap warning probe must not create sessions/"
+        );
+
+        let log = live_log_path(&db);
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        // Below cap: no warning.
+        fs::write(&log, vec![b' '; (MAX_SESSION_BYTES - 1) as usize]).unwrap();
+        assert!(live_log_cap_warning(&db).is_none());
+
+        // At cap: warning names path, bytes, cap, and `devmap session-report`.
+        fs::write(&log, vec![b' '; MAX_SESSION_BYTES as usize]).unwrap();
+        let warning = live_log_cap_warning(&db).expect("expected warning at cap");
+        assert!(warning.contains(&log.display().to_string()), "{warning}");
+        assert!(
+            warning.contains(&MAX_SESSION_BYTES.to_string()),
+            "{warning}"
+        );
+        assert!(warning.contains("devmap session-report"), "{warning}");
+
+        // Symlinked live.jsonl is handled cleanly without crashing or following links.
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside.jsonl");
+            fs::write(&outside, vec![b' '; MAX_SESSION_BYTES as usize]).unwrap();
+            fs::remove_file(&log).unwrap();
+            std::os::unix::fs::symlink(&outside, &log).unwrap();
+            assert!(live_log_cap_warning(&db).is_none());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_query_from_stays_bounded_and_never_panics_when_capped_or_symlinked() {
+        let (dir, db) = store_in("bounded-fail");
+        let log = live_log_path(&db);
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(&log, vec![b' '; MAX_SESSION_BYTES as usize]).unwrap();
+
+        let started = std::time::Instant::now();
+        append_query_from(
+            Some(ORIGIN_CLI),
+            &db,
+            Some("sess-cap"),
+            "devmap_search",
+            None,
+            None,
+            None,
+            1,
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(fs::metadata(&log).unwrap().len(), MAX_SESSION_BYTES);
+
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside.jsonl");
+            fs::write(&outside, b"").unwrap();
+            fs::remove_file(&log).unwrap();
+            std::os::unix::fs::symlink(&outside, &log).unwrap();
+            let started = std::time::Instant::now();
+            append_query_from(
+                Some(ORIGIN_CLI),
+                &db,
+                Some("sess-sym"),
+                "devmap_search",
+                None,
+                None,
+                None,
+                1,
+            );
+            assert!(started.elapsed() < std::time::Duration::from_secs(2));
+            assert_eq!(fs::metadata(&outside).unwrap().len(), 0);
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

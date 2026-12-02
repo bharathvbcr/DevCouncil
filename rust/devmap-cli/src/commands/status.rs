@@ -59,6 +59,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                             .and_then(serde_json::Value::as_bool)
                             .unwrap_or(false),
                     ));
+                    attach_session_log_warning(&mut payload, &cli.db());
                     emit_json(cli, &serde_json::Value::Object(payload))?;
                     return Ok(());
                 }
@@ -84,6 +85,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                     });
                     if let Some(obj) = payload.as_object_mut() {
                         attach_rebuild_fields(obj, false);
+                        attach_session_log_warning(obj, &cli.db());
                     }
                     extend_host_contract(&mut payload, None, None);
                     emit_json(cli, &payload)?;
@@ -119,6 +121,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         });
         if let Some(obj) = payload.as_object_mut() {
             attach_rebuild_fields(obj, false);
+            attach_session_log_warning(obj, &cli.db());
         }
         extend_host_contract(&mut payload, None, None);
         emit_json(cli, &payload)?;
@@ -183,6 +186,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             // Only migratable schema-behind auto-rebuilds; a newer or
             // Python store cannot be fixed by `devmap build`.
             attach_rebuild_fields(obj, migratable);
+            attach_session_log_warning(obj, &cli.db());
         }
         if *auto_rebuild
             && payload
@@ -288,6 +292,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
     ));
+    attach_session_log_warning(&mut payload, &cli.db());
     emit_json(cli, &serde_json::Value::Object(payload))?;
     Ok(())
 }
@@ -538,6 +543,16 @@ fn attach_rebuild_fields(
             Some(r) => serde_json::json!(r),
             None => serde_json::Value::Null,
         },
+    );
+}
+
+fn attach_session_log_warning(
+    fields: &mut serde_json::Map<String, serde_json::Value>,
+    db: &std::path::Path,
+) {
+    fields.insert(
+        "session_log_warning".into(),
+        serde_json::json!(devmap_serve::session_log::live_log_cap_warning(db)),
     );
 }
 

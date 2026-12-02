@@ -279,8 +279,11 @@ fn build_report(
     let mut walk_incomplete = 0u64;
     let mut empty = 0u64;
     let mut errors = 0u64;
+    let mut by_origin: Map<String, Value> = Map::new();
     let mut tools: Map<String, Value> = Map::new();
     for row in &queries {
+        let origin = row.get("origin").and_then(Value::as_str).unwrap_or("mcp");
+        bump(&mut by_origin, origin);
         let tool = row
             .get("tool")
             .and_then(Value::as_str)
@@ -293,10 +296,14 @@ fn build_report(
                 "walk_incomplete": 0,
                 "empty": 0,
                 "errors": 0,
+                "by_origin": {},
             })
         });
         if let Some(obj) = entry.as_object_mut() {
             bump(obj, "count");
+            if let Some(tool_origins) = obj.get_mut("by_origin").and_then(Value::as_object_mut) {
+                bump(tool_origins, origin);
+            }
             if row.get("truncated") == Some(&Value::Bool(true)) {
                 bump(obj, "truncated");
                 truncated += 1;
@@ -340,6 +347,7 @@ fn build_report(
         "query_count": queries.len(),
         "session_query_count": session_query_count,
         "queries_by_session": by_session,
+        "queries_by_origin": by_origin,
         "unattributed_query_count": unattributed,
         "unreadable_lines": unreadable,
         "unreadable_query_lines": live.malformed,
@@ -527,12 +535,20 @@ treating an empty list as 'does not exist'. Do not fall back to GitNexus — rec
     )
 }
 
+fn format_origin_counts(origins: &Map<String, Value>) -> String {
+    origins
+        .iter()
+        .map(|(origin, count)| format!("{origin}: {}", count.as_u64().unwrap_or(0)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn render_markdown(report: &Value) -> String {
     let mut out = String::new();
     out.push_str("# DevMap session insights\n\n");
     out.push_str(&format!("{}\n\n", brief(report)));
     out.push_str(&format!(
-        "- stamp: {}\n- store: {}\n- session_id: {}\n\n",
+        "- stamp: {}\n- store: {}\n- session_id: {}\n",
         report.get("stamp").and_then(Value::as_str).unwrap_or("-"),
         report.get("store").and_then(Value::as_str).unwrap_or("-"),
         report
@@ -540,16 +556,35 @@ fn render_markdown(report: &Value) -> String {
             .and_then(Value::as_str)
             .unwrap_or("-"),
     ));
+    if let Some(by_origin) = report
+        .get("queries_by_origin")
+        .and_then(Value::as_object)
+        .filter(|map| !map.is_empty())
+    {
+        out.push_str(&format!(
+            "- queries_by_origin: {}\n",
+            format_origin_counts(by_origin)
+        ));
+    }
+    out.push('\n');
     out.push_str("## Tools\n\n");
     if let Some(tools) = report.get("tools").and_then(Value::as_object) {
         if tools.is_empty() {
-            out.push_str("No MCP queries this session.\n\n");
+            out.push_str("No queries this session.\n\n");
         } else {
-            out.push_str("| tool | count | truncated | walk_incomplete | empty | errors |\n");
-            out.push_str("|---|---:|---:|---:|---:|---:|\n");
+            out.push_str(
+                "| tool | count | origins | truncated | walk_incomplete | empty | errors |\n",
+            );
+            out.push_str("|---|---:|---|---:|---:|---:|---:|\n");
             for (name, stats) in tools {
+                let origins = stats
+                    .get("by_origin")
+                    .and_then(Value::as_object)
+                    .filter(|map| !map.is_empty())
+                    .map(format_origin_counts)
+                    .unwrap_or_else(|| "-".to_string());
                 out.push_str(&format!(
-                    "| `{name}` | {} | {} | {} | {} | {} |\n",
+                    "| `{name}` | {} | {origins} | {} | {} | {} | {} |\n",
                     stats.get("count").and_then(Value::as_u64).unwrap_or(0),
                     stats.get("truncated").and_then(Value::as_u64).unwrap_or(0),
                     stats
@@ -1039,5 +1074,93 @@ mod tests {
             "gaps": []
         });
         assert!(brief(&report).contains("no queries"));
+    }
+
+    #[test]
+    fn report_counts_cli_and_mcp_origins_and_renders_split() {
+        let db = scratch_db("origins");
+        fs::write(&db, b"store-present").unwrap();
+
+        // 1 MCP row (no origin key) + 2 CLI rows (one text-mode null honesty, one json honesty)
+        session_log::append_query(
+            &db,
+            Some("s1"),
+            "devmap_search",
+            None,
+            Some(&json!({"items": [{"name": "a"}]})),
+            None,
+            2,
+        );
+        session_log::append_query_from(
+            Some(session_log::ORIGIN_CLI),
+            &db,
+            Some("s1"),
+            "devmap_search",
+            None,
+            None,
+            None,
+            3,
+        );
+        session_log::append_query_from(
+            Some(session_log::ORIGIN_CLI),
+            &db,
+            Some("s1"),
+            "devmap_impact",
+            None,
+            Some(&json!({"edges": [], "truncated": true})),
+            None,
+            4,
+        );
+
+        let report = build_report(&db, "live.jsonl", "session-origins", Some("s1")).unwrap();
+        assert_eq!(report["query_count"], json!(3), "{report}");
+        assert_eq!(report["session_query_count"], json!(3), "{report}");
+        assert_eq!(
+            report["queries_by_origin"],
+            json!({"cli": 2, "mcp": 1}),
+            "{report}"
+        );
+        assert_eq!(
+            report["tools"]["devmap_search"]["by_origin"],
+            json!({"cli": 1, "mcp": 1}),
+            "{report}"
+        );
+        assert_eq!(
+            report["tools"]["devmap_impact"]["by_origin"],
+            json!({"cli": 1}),
+            "{report}"
+        );
+        // Text-mode null honesty must not inflate truncated/walk_incomplete/empty.
+        assert_eq!(report["truncated"], json!(1), "{report}");
+        assert_eq!(report["empty"], json!(0), "{report}");
+
+        let markdown = render_markdown(&report);
+        assert!(
+            markdown.contains("- queries_by_origin: cli: 2, mcp: 1"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("| `devmap_search` | 2 | cli: 1, mcp: 1 |"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("| `devmap_impact` | 1 | cli: 1 |"),
+            "{markdown}"
+        );
+
+        // Empty report uses origin-neutral prose.
+        let empty_db = scratch_db("origins-empty");
+        let empty_report =
+            build_report(&empty_db, "live.jsonl", "session-empty", Some("s1")).unwrap();
+        assert_eq!(empty_report["queries_by_origin"], json!({}));
+        let empty_md = render_markdown(&empty_report);
+        assert!(empty_md.contains("No queries this session."), "{empty_md}");
+        assert!(
+            !empty_md.contains("No MCP queries this session."),
+            "{empty_md}"
+        );
+
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+        let _ = fs::remove_dir_all(empty_db.parent().unwrap());
     }
 }

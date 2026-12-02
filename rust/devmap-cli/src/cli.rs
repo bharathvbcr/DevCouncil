@@ -1186,4 +1186,126 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn every_query_tag_resolves_to_a_devmap_label_and_unmapped_tags_keep_prefix() {
+        let query_invocations: &[(&[&str], &str, &str)] = &[
+            (&["devmap", "search", "foo"], "search", "devmap_search"),
+            (&["devmap", "ask", "foo"], "ask", "devmap_ask"),
+            (
+                &["devmap", "ask", "--evidence", "foo"],
+                "ask_evidence",
+                "devmap_ask_evidence",
+            ),
+            (&["devmap", "deps", "foo"], "deps", "devmap_dependencies"),
+            (&["devmap", "impact", "foo"], "impact", "devmap_impact"),
+            (
+                &["devmap", "neighbors", "foo"],
+                "neighbors",
+                "devmap_neighbors",
+            ),
+            (&["devmap", "trace", "a", "b"], "trace", "devmap_trace"),
+            (&["devmap", "dead"], "dead", "devmap_dead_symbols"),
+            (
+                &["devmap", "skeleton", "src/lib.rs"],
+                "skeleton",
+                "devmap_skeleton",
+            ),
+            (
+                &["devmap", "suspects", "foo", "--since", "HEAD~1"],
+                "suspects",
+                "devmap_suspects",
+            ),
+            (
+                &["devmap", "blast", "--since", "HEAD~1"],
+                "blast",
+                "devmap_blast",
+            ),
+            (&["devmap", "explore", "foo"], "explore", "devmap_explore"),
+            (
+                &["devmap", "literals", "foo"],
+                "literals",
+                "devmap_literals",
+            ),
+            (&["devmap", "doc-drift"], "doc_drift", "devmap_doc_drift"),
+            (
+                &["devmap", "affected", "foo"],
+                "affected",
+                "devmap_affected_tests",
+            ),
+            (
+                &[
+                    "devmap",
+                    "preview",
+                    "--file",
+                    "src/lib.rs",
+                    "--content",
+                    "-",
+                ],
+                "preview",
+                "devmap_preview",
+            ),
+            (&["devmap", "clones"], "clones", "devmap_clones"),
+            (
+                &["devmap", "cypher", "MATCH (a)-[r]->(b) RETURN a, b LIMIT 1"],
+                "cypher",
+                "devmap_cypher",
+            ),
+            (&["devmap", "routes"], "routes", "devmap_routes"),
+            (
+                &["devmap", "api-impact", "GET /health"],
+                "api_impact",
+                "devmap_api_impact",
+            ),
+        ];
+
+        for (argv, expected_tag, expected_tool) in query_invocations {
+            let parsed = Cli::try_parse_from(*argv)
+                .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+            let tag = parsed
+                .command
+                .query_tag()
+                .unwrap_or_else(|| panic!("{argv:?} should return a query_tag"));
+            assert_eq!(tag, *expected_tag, "{argv:?}");
+            let label = commands::tool_label_for_tag(tag);
+            assert!(
+                label.starts_with("devmap_") && label.len() > "devmap_".len(),
+                "{argv:?} -> {label:?}"
+            );
+            assert_eq!(label, *expected_tool, "{argv:?}");
+        }
+
+        // Non-query commands must not return a query_tag.
+        for argv in [
+            &["devmap", "status"][..],
+            &["devmap", "doctor"][..],
+            &["devmap", "paths"][..],
+            &["devmap", "build"][..],
+            &["devmap", "session-report"][..],
+            &[
+                "devmap",
+                "gap-record",
+                "--tool",
+                "t",
+                "--gap-id",
+                "g",
+                "--reason",
+                "r",
+            ][..],
+        ] {
+            let parsed = Cli::try_parse_from(argv)
+                .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+            assert!(
+                parsed.command.query_tag().is_none(),
+                "{argv:?} should not carry a query_tag"
+            );
+        }
+
+        // A CLI-only tag without an MCP twin resolves to devmap_<tag> instead of being dropped.
+        assert_eq!(devmap_serve::tool_for_command("cli_only_probe"), None);
+        assert_eq!(
+            commands::tool_label_for_tag("cli_only_probe"),
+            "devmap_cli_only_probe"
+        );
+    }
 }
