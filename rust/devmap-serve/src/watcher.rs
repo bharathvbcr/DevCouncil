@@ -3038,10 +3038,101 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The review's case on a real tree: `gen/` is not ignored, `*_pb2.py` is,
-    /// and codegen keeps creating and removing siblings in `gen/`. At the last
-    /// recheck and at stop, the ignored file is not queued.
+    std::thread_local! {
+        /// What each churn-tolerant read [`strict_reads_disturbed`] made
+        /// answered: whether the file is ignored.
+        static TOLERATED_ANSWERS: std::cell::RefCell<Vec<Option<bool>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The kernel's verdict, except that every strict read is disturbed:
+    /// what a strict read of a file among churning siblings answers, by
+    /// construction rather than by racing the filesystem's ctime.
+    fn strict_reads_disturbed(
+        root: &Path,
+        path: &Path,
+        is_dir: bool,
+        churn: SiblingChurn,
+    ) -> anyhow::Result<IgnoreVerdict> {
+        ASKED.with(|asked| asked.borrow_mut().push(churn));
+        match churn {
+            SiblingChurn::Disturbs => Ok(IgnoreVerdict::Unsettled),
+            SiblingChurn::Tolerated => {
+                let verdict = ignore_verdict_with(root, path, is_dir, churn)?;
+                TOLERATED_ANSWERS.with(|answers| answers.borrow_mut().push(verdict.ignored()));
+                Ok(verdict)
+            }
+        }
+    }
+
+    /// The review's case, on every filesystem: `gen/` is not ignored,
+    /// `*_pb2.py` is, and every strict read of `gen/x_pb2.py` is disturbed by
+    /// its churning siblings. The path is held through its rechecks; the last
+    /// asking tolerates the churn, reads it as ignored on the real tree, and
+    /// does not queue it — at exhaustion and at stop alike.
     #[test]
+    fn an_ignored_file_whose_strict_reads_are_disturbed_is_not_queued_at_exhaustion_or_stop() {
+        let root = scratch_root("disturbed-strict-reads");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("gen")).unwrap();
+        std::fs::write(root.join(".gitignore"), "*_pb2.py\n").unwrap();
+        std::fs::write(root.join("gen/x_pb2.py"), "X = 1\n").unwrap();
+        let target = root.join("gen/x_pb2.py").to_string_lossy().into_owned();
+        ASKED.with(|asked| asked.borrow_mut().clear());
+        TOLERATED_ANSWERS.with(|answers| answers.borrow_mut().clear());
+        let mut cache = IgnoreVerdictCache {
+            verdict: strict_reads_disturbed,
+            ..IgnoreVerdictCache::default()
+        };
+        let mut buffer = DebounceBuffer::new(Duration::from_secs(2), whole_tree_rescan(&root));
+        buffer.hold(target.clone(), 0, Instant::now());
+        for recheck in 1..MAX_UNSETTLED_RECHECKS {
+            let released = release_batch(&root, buffer.flush(), &mut cache, &mut buffer, false);
+            assert_eq!(released, None, "recheck {recheck} queued a disturbed path");
+            assert_eq!(
+                buffer.unsettled.get(&target).map(|held| held.rechecks),
+                Some(recheck),
+                "a disturbed strict read must hold the path"
+            );
+        }
+        let at_exhaustion = release_batch(&root, buffer.flush(), &mut cache, &mut buffer, false);
+        assert_eq!(at_exhaustion, None, "queued at its last recheck");
+        assert!(
+            !buffer.holds_paths(),
+            "the last recheck must let the path go"
+        );
+        let mut expected = vec![SiblingChurn::Disturbs; MAX_UNSETTLED_RECHECKS as usize - 1];
+        expected.push(SiblingChurn::Tolerated);
+        assert_eq!(ASKED.with(|asked| asked.borrow().clone()), expected);
+
+        buffer.hold(target.clone(), 0, Instant::now());
+        let at_stop = release_batch(&root, buffer.flush(), &mut cache, &mut buffer, true);
+        assert_eq!(at_stop, None, "queued at stop");
+        assert!(!buffer.holds_paths());
+        expected.push(SiblingChurn::Tolerated);
+        assert_eq!(ASKED.with(|asked| asked.borrow().clone()), expected);
+        assert_eq!(
+            TOLERATED_ANSWERS.with(|answers| answers.borrow().clone()),
+            vec![Some(true), Some(true)],
+            "the tolerated read must settle the file as ignored"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The same case with real churn, where the filesystem can show it to a
+    /// strict read. A strict walk sees a sibling come and go only through the
+    /// directory's ctime, so it needs a ctime that moves between walks of a
+    /// few hundred microseconds: APFS has one, and Linux from 6.13 (multigrain
+    /// timestamps); before 6.13 ctime moves on the coarse kernel tick, a walk
+    /// rarely straddles one, and the precondition below fails rather than
+    /// letting this test pass without exercising anything. The test above
+    /// covers the logic everywhere.
+    #[test]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        ignore = "needs a ctime that sees a sibling come and go within one walk; \
+                  see an_ignored_file_whose_strict_reads_are_disturbed_is_not_queued_at_exhaustion_or_stop"
+    )]
     fn an_ignored_file_among_churning_siblings_is_not_queued_at_exhaustion_or_stop() {
         use std::sync::atomic::AtomicBool;
         let root = scratch_root("churning-siblings");
@@ -3063,19 +3154,24 @@ mod tests {
                 }
             })
         };
-        // Precondition: the churn is visible to a strict read on this
-        // filesystem. Where it is not (a ctime too coarse to see a sibling come
-        // and go), the asking below never needs to tolerate anything and the
-        // test would pass without exercising it, so it fails here instead.
-        let strictly_unsettled = (0..5).any(|_| {
-            matches!(
+        // Precondition, measured: a strict read sees the churn. Without it the
+        // asking below never needs to tolerate anything, and the test would
+        // pass without exercising it, so it fails here instead.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut strictly_unsettled = false;
+        while !strictly_unsettled && Instant::now() < deadline {
+            strictly_unsettled = matches!(
                 ignore_verdict_with(&root, Path::new(&target), false, SiblingChurn::Disturbs),
                 Ok(IgnoreVerdict::Unsettled)
-            )
-        });
+            );
+        }
         assert!(
             strictly_unsettled,
-            "fixture precondition: no strict read of the file saw its siblings churn"
+            "fixture precondition: in 2 s of strict reads, none saw the siblings churn. A strict \
+             walk sees a sibling come and go only through the directory's ctime; on Linux \
+             before 6.13 ctime moves on the coarse kernel tick and a walk rarely straddles one. \
+             This variant needs nanosecond ctime (APFS, Linux 6.13+); the disturbed-strict-reads \
+             test covers the logic without it."
         );
         let mut cache = IgnoreVerdictCache::default();
         let mut buffer = DebounceBuffer::new(Duration::from_secs(2), whole_tree_rescan(&root));
