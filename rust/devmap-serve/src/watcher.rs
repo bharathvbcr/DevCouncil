@@ -11,18 +11,23 @@ use std::time::{Duration, Instant, SystemTime};
 use tracing::{info, warn};
 
 use devmap_extract::{
-    git_metadata, global_excludes_path, ignore_rule_files, ignore_verdict, is_cache_directory,
+    git_metadata, global_excludes_path, ignore_rule_files, ignore_verdict_with, is_cache_directory,
     is_ignore_rule_file, paths::STATE_DIR_NAMES, repo_relative_key, walk_builder_with_entry_filter,
-    IgnoreVerdict, PathPolicy,
+    IgnoreVerdict, PathPolicy, SiblingChurn,
 };
 
 const MAX_IGNORE_CACHE_ENTRIES: usize = 8_192;
 
 /// How many releases of the debounce buffer ask a held path's ignore verdict
-/// again before it is queued anyway. Each recheck is one debounce window after
-/// the last, so a path that never settles is queued a few windows late rather
-/// than never.
+/// again. Each recheck is one debounce window after the last; the last one
+/// tolerates sibling churn, and a path still unsettled then is let go.
 const MAX_UNSETTLED_RECHECKS: u32 = 3;
+
+/// How long stopping may spend asking held paths again. Each answer is a few
+/// stats and walks, so the budget is checked between paths; it cannot cut
+/// short one blocked syscall (a hung network mount), which the per-event
+/// verdicts on the watch loop are exposed to in the same way.
+const STOP_RECHECK_BUDGET: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct IgnoreRuleStamp {
@@ -47,20 +52,17 @@ struct CachedPathPolicy {
 }
 
 /// Where [`IgnoreVerdictCache`] gets a verdict it does not hold.
-type VerdictSource = fn(&Path, &Path, bool) -> anyhow::Result<IgnoreVerdict>;
+type VerdictSource = fn(&Path, &Path, bool, SiblingChurn) -> anyhow::Result<IgnoreVerdict>;
 
 #[derive(Debug)]
 struct IgnoreVerdictCache {
     /// The extract kernel's verdict; a test substitutes one it can schedule.
     verdict: VerdictSource,
-    /// Only [`IgnoreVerdict::Settled`] answers. An absent-path answer
-    /// describes one instant, and keeping it handed "not ignored" to an ignored
-    /// file deleted and then recreated under the same name.
+    /// Only [`IgnoreVerdict::Settled`] answers read with
+    /// [`SiblingChurn::Disturbs`]. An absent-path answer describes one
+    /// instant, and keeping it handed "not ignored" to an ignored file deleted
+    /// and then recreated under the same name.
     entries: BTreeMap<(PathBuf, bool), CachedIgnoreVerdict>,
-    /// Paths [`admitted_watch_path`] could not judge because their entry kept
-    /// moving ([`IgnoreVerdict::Unsettled`]). Not a queue: emptied into the
-    /// debounce buffer, which holds them, after every event and every recheck.
-    unsettled: Vec<String>,
     rebuilds: usize,
     /// Rule-file diagnostics already logged, so a `.gitignore` line the kernel
     /// cannot compile is reported once rather than once per event for the life
@@ -79,9 +81,8 @@ struct IgnoreVerdictCache {
 impl Default for IgnoreVerdictCache {
     fn default() -> Self {
         Self {
-            verdict: ignore_verdict,
+            verdict: ignore_verdict_with,
             entries: BTreeMap::new(),
-            unsettled: Vec::new(),
             rebuilds: 0,
             reported_rule_problems: BTreeSet::new(),
             warned_broken_git_metadata: false,
@@ -121,7 +122,20 @@ impl IgnoreVerdictCache {
 
     /// Whether `path` is ignored, or `None` while its entry moves too much to
     /// tell ([`IgnoreVerdict::Unsettled`]). Only a settled verdict is kept.
+    #[cfg(test)]
     fn check(&mut self, root: &Path, path: &Path, is_dir: bool) -> anyhow::Result<Option<bool>> {
+        self.check_with(root, path, is_dir, SiblingChurn::Disturbs)
+    }
+
+    /// [`Self::check`], reading sibling churn per `churn`. An answer read with
+    /// [`SiblingChurn::Tolerated`] is a last answer, used and never kept.
+    fn check_with(
+        &mut self,
+        root: &Path,
+        path: &Path,
+        is_dir: bool,
+        churn: SiblingChurn,
+    ) -> anyhow::Result<Option<bool>> {
         let key = (path.to_path_buf(), is_dir);
         let rule_stamps = Self::rule_stamps(root, path, is_dir)?;
         if let Some(cached) = self.entries.get(&key) {
@@ -130,20 +144,22 @@ impl IgnoreVerdictCache {
             }
         }
 
-        let verdict = (self.verdict)(root, path, is_dir)?;
+        let verdict = (self.verdict)(root, path, is_dir, churn)?;
         for problem in verdict.problems() {
             if self.reported_rule_problems.insert(problem.clone()) {
                 warn!("{problem}");
             }
         }
         self.rebuilds = self.rebuilds.saturating_add(1);
-        let IgnoreVerdict::Settled { ignored, .. } = verdict else {
+        let (IgnoreVerdict::Settled { ignored, .. }, SiblingChurn::Disturbs) = (&verdict, churn)
+        else {
             // Neither an absent-path answer nor no answer is a fact about the
-            // path, so neither is kept, and neither may leave a stale one
-            // standing either.
+            // path, and a churn-tolerant one is blind to a rename away and
+            // back, so none is kept, and none may leave a stale one standing.
             self.entries.remove(&key);
             return Ok(verdict.ignored());
         };
+        let ignored = *ignored;
         if self.entries.len() >= MAX_IGNORE_CACHE_ENTRIES && !self.entries.contains_key(&key) {
             self.entries.clear();
         }
@@ -155,11 +171,6 @@ impl IgnoreVerdictCache {
             },
         );
         Ok(Some(ignored))
-    }
-
-    /// The paths held back since the last call, for the debounce buffer.
-    fn take_unsettled(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.unsettled)
     }
 
     /// Clear every verdict when a rule file the walk reads changes.
@@ -341,11 +352,11 @@ impl DebounceBuffer {
         self.last_event = Some(now);
     }
 
-    /// [`Self::push`] what one event admitted, and hold what the ignore cache
-    /// could not yet judge.
-    fn absorb(&mut self, admitted: Vec<String>, cache: &mut IgnoreVerdictCache, now: Instant) {
-        self.push(admitted, now);
-        for path in cache.take_unsettled() {
+    /// [`Self::push`] what one event queues, and hold what it could not yet
+    /// judge.
+    fn absorb(&mut self, paths: WatchPaths, now: Instant) {
+        self.push(paths.queue, now);
+        for path in paths.hold {
             self.hold(path, 0, now);
         }
     }
@@ -426,10 +437,13 @@ impl DebounceBuffer {
 /// Every held path is asked again. A verdict now settled delivers or drops it.
 /// One still unsettled goes back into `buffer` with one more recheck counted,
 /// so its next chance comes a debounce window later: a bounded retry spaced by
-/// that window, not a growing backoff. After [`MAX_UNSETTLED_RECHECKS`], or
-/// when `last_chance` says the watcher is stopping and no later release will
-/// come, it is queued with a warning that names it — a redundant re-extract
-/// costs time, a dropped edit costs correctness.
+/// that window, not a growing backoff. The last asking — after
+/// [`MAX_UNSETTLED_RECHECKS`], or when `last_chance` says the watcher is
+/// stopping and no later release will come — is [`Attempt::Last`]: it
+/// tolerates sibling churn, and a path that still has no answer is dropped
+/// with a warning, never queued. Stopping spends at most
+/// [`STOP_RECHECK_BUDGET`] asking; paths it did not reach are dropped and
+/// named the same way.
 fn release_batch(
     root: &Path,
     batch: Option<Batch>,
@@ -442,21 +456,36 @@ fn release_batch(
         unsettled,
     } = batch?;
     let now = Instant::now();
+    let deadline = now + STOP_RECHECK_BUDGET;
     let mut rechecked = false;
+    let mut unasked = Vec::new();
     for (held, rechecks) in unsettled {
+        if last_chance && Instant::now() >= deadline {
+            unasked.push(held);
+            continue;
+        }
         let rechecks = rechecks.saturating_add(1);
-        let on_unsettled = if last_chance || rechecks >= MAX_UNSETTLED_RECHECKS {
-            OnUnsettled::FailOpen
+        let attempt = if last_chance || rechecks >= MAX_UNSETTLED_RECHECKS {
+            Attempt::Last
         } else {
-            OnUnsettled::Hold
+            Attempt::MayHold
         };
-        if let Some(admitted) = admitted_watch_path(root, Path::new(&held), cache, on_unsettled) {
-            paths.push(admitted);
-            rechecked = true;
+        match admitted_watch_path(root, Path::new(&held), cache, attempt) {
+            Admission::Queue(admitted) => {
+                paths.push(admitted);
+                rechecked = true;
+            }
+            Admission::Hold(still) => buffer.hold(still, rechecks, now),
+            Admission::Refuse => {}
         }
-        for still in cache.take_unsettled() {
-            buffer.hold(still, rechecks, now);
-        }
+    }
+    if !unasked.is_empty() {
+        warn!(
+            "the watcher is stopping and {} held path(s) with no ignore verdict were not asked \
+             again within {STOP_RECHECK_BUDGET:?}; they are dropped, not queued: {:?}",
+            unasked.len(),
+            &unasked[..unasked.len().min(16)]
+        );
     }
     if rechecked {
         paths.sort();
@@ -622,36 +651,50 @@ fn is_git_ref_event_with(
     }))
 }
 
-/// What [`admitted_watch_path`] does with a path whose ignore verdict is
-/// [`IgnoreVerdict::Unsettled`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OnUnsettled {
-    /// Hand it to the ignore cache's outbox, for the debounce buffer to hold
-    /// and [`release_batch`] to ask again.
-    Hold,
-    /// The last time of asking: queue it, with a warning that names it.
-    FailOpen,
+/// What [`admitted_watch_path`] decided about one watched path.
+#[derive(Debug, PartialEq, Eq)]
+enum Admission {
+    /// Queue this entry.
+    Queue(String),
+    /// No ignore verdict yet: the debounce buffer holds this entry and
+    /// [`release_batch`] asks again. Returned, not handed over on the side, so
+    /// no caller can lose it.
+    Hold(String),
+    /// Nothing to index here: a settled fact about the path, or a last answer
+    /// that was still no answer.
+    Refuse,
 }
 
-/// The queue entry one watched path becomes, or `None` if there is nothing to
-/// index there now.
+/// How [`admitted_watch_path`] treats a path whose ignore verdict is
+/// [`IgnoreVerdict::Unsettled`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attempt {
+    /// [`Admission::Hold`] it, to be asked again at the next release.
+    MayHold,
+    /// The last time of asking: read sibling churn as
+    /// [`SiblingChurn::Tolerated`], and refuse a path still unsettled, with a
+    /// warning that names it.
+    Last,
+}
+
+/// What one watched path becomes: a queue entry, a held entry, or nothing.
 ///
-/// `None` is a positive claim — "this path is not work" — so it must never be
-/// the answer given when the question could not be answered. That is why this
-/// returns a plain `Option` and not a `Result`: the caller had an `Err` arm
-/// that logged and returned `None`, which spelled "the ignore check failed"
+/// [`Admission::Refuse`] is a positive claim — "this path is not work" — so it
+/// must never be the answer given when the question could not be answered.
+/// That is why this returns no `Result`: the caller had an `Err` arm that
+/// logged and returned nothing, which spelled "the ignore check failed"
 /// exactly like "the ignore check said ignore", and a `warn!` nobody reads was
-/// all that separated a frozen index from a quiet one. The one other `None` is
-/// a handover, not a verdict: with [`OnUnsettled::Hold`], a path whose entry
-/// kept moving is put in the ignore cache's outbox, and the debounce buffer
-/// holds it for a later answer.
+/// all that separated a frozen index from a quiet one. A check that could not
+/// run still queues; one that ran and could not settle is held.
 fn admitted_watch_path(
     root: &Path,
     path: &Path,
     ignore_cache: &mut IgnoreVerdictCache,
-    on_unsettled: OnUnsettled,
-) -> Option<String> {
-    let relative = path.strip_prefix(root).ok()?;
+    attempt: Attempt,
+) -> Admission {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return Admission::Refuse;
+    };
     // A name whose bytes are not UTF-8 cannot be a queue entry: the pending
     // queue is keyed by `String` and so is every stored extraction. Lossy
     // conversion does not produce this path, it produces a *different* one —
@@ -663,7 +706,7 @@ fn admitted_watch_path(
     //
     // Refused and named instead, which is what `collect_sources_with_report`
     // already answers for the same name (`DiscoverySkipReason::NonUtf8Path`)
-    // and what the connect-time sweep already logs. `None` is honest here in a
+    // and what the connect-time sweep already logs. `Refuse` is honest here in a
     // way it would not be for an undecidable ignore verdict: this is a settled
     // fact about the name, not a check that failed to run, and no retry can
     // change it.
@@ -673,7 +716,7 @@ fn admitted_watch_path(
              queue entry and is absent from the graph — this is a refusal, not a \
              clean tree"
         );
-        return None;
+        return Admission::Refuse;
     };
     // The key discovery would store this name under, from the one function
     // that decides it. On Unix `\` is a byte of a name: folding it made
@@ -687,7 +730,7 @@ fn admitted_watch_path(
                 "watcher skipped {path:?}: {reason}; it is absent from the graph — this \
                  is a refusal, not a clean tree"
             );
-            return None;
+            return Admission::Refuse;
         }
     };
     let metadata = std::fs::metadata(path);
@@ -702,7 +745,7 @@ fn admitted_watch_path(
     };
     if policy_excluded {
         refused_watch_path("policy_excluded", path);
-        return None;
+        return Admission::Refuse;
     }
     // Fail *open* when the check cannot run, for the reason
     // `head_differs_from_last_generation` already states: a redundant
@@ -711,24 +754,29 @@ fn admitted_watch_path(
     // on a network mount — and the store's queue is where an unresolvable path
     // becomes visible (it is retried, then quarantined), not this filter.
     //
-    // A check that ran and could not settle is different: the entry, or the
-    // directory above it, moved under every walk, which is a moment rather
-    // than a condition. Queued at once, an ignored file caught mid-rename was
-    // indexed; so it is held and asked again, and queued only if it never
-    // settles.
-    let ignored = match ignore_cache.check(root, path, is_dir) {
+    // A check that ran and could not settle is different. Unsettled means
+    // every walk missed the path while something it read moved; a walk misses
+    // a file no rule names only while that file is itself moving, so most
+    // unsettled paths are ignored files in a busy directory. Queued, they
+    // were indexed. So the path is held and asked again, the last time
+    // tolerating sibling churn, and if even that has no answer it is dropped
+    // with a warning — never queued.
+    let churn = match attempt {
+        Attempt::MayHold => SiblingChurn::Disturbs,
+        Attempt::Last => SiblingChurn::Tolerated,
+    };
+    let ignored = match ignore_cache.check_with(root, path, is_dir, churn) {
         Ok(Some(ignored)) => ignored,
-        Ok(None) => match on_unsettled {
-            OnUnsettled::Hold => {
-                ignore_cache.unsettled.push(absolute.to_string());
-                return None;
-            }
-            OnUnsettled::FailOpen => {
+        Ok(None) => match attempt {
+            Attempt::MayHold => return Admission::Hold(absolute.to_string()),
+            Attempt::Last => {
                 warn!(
-                    "{path:?} kept moving through every ignore check; queueing it rather \
-                     than dropping an edit, so it is indexed even if an ignore rule names it"
+                    "{path:?} kept moving through every ignore check, even reading changes \
+                     beside it as churn; dropping it rather than queueing what is most likely \
+                     an ignored file"
                 );
-                false
+                refused_watch_path("unsettled", path);
+                return Admission::Refuse;
             }
         },
         Err(error) => {
@@ -741,7 +789,7 @@ fn admitted_watch_path(
     };
     if ignored {
         refused_watch_path("ignored", path);
-        return None;
+        return Admission::Refuse;
     }
     match metadata {
         Ok(metadata)
@@ -751,24 +799,24 @@ fn admitted_watch_path(
                     .evaluate(&relative)
                     .is_indexable() =>
         {
-            Some(absolute.to_string())
+            Admission::Queue(absolute.to_string())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // Removed files and directories no longer have metadata. Admit
             // them so deletion reconciliation can remove previously indexed
             // descendants; the daemon re-checks indexability and scope.
-            Some(absolute.to_string())
+            Admission::Queue(absolute.to_string())
         }
         Err(error) => {
             // An unknown file type can also be an unreadable directory whose
             // indexed descendants changed. Let the durable drain classify and
             // retry it instead of discarding an observed change here.
             warn!("cannot inspect watched path {path:?}; queueing it for retry: {error}");
-            Some(absolute.to_string())
+            Admission::Queue(absolute.to_string())
         }
         Ok(_) => {
             refused_watch_path("not_indexable", path);
-            None
+            Admission::Refuse
         }
     }
 }
@@ -814,6 +862,48 @@ fn is_directory_self_modify(kind: &EventKind, is_dir: bool) -> bool {
         )
 }
 
+/// What one watcher event asks of the debounce buffer.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WatchPaths {
+    /// Entries to queue.
+    queue: Vec<String>,
+    /// Entries with no ignore verdict yet, for the buffer to hold and ask
+    /// again. Part of the answer rather than a side channel, so a caller that
+    /// queues an event's paths cannot drop these by forgetting a second step.
+    hold: Vec<String>,
+}
+
+impl WatchPaths {
+    fn queued(queue: Vec<String>) -> Self {
+        Self {
+            queue,
+            hold: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.queue.is_empty() && self.hold.is_empty()
+    }
+
+    /// The same paths, with the queue passed through `filter`; held paths are
+    /// not queue entries yet, so no queue filter applies to them.
+    fn filter_queue(self, filter: impl FnOnce(Vec<String>) -> Vec<String>) -> Self {
+        Self {
+            queue: filter(self.queue),
+            hold: self.hold,
+        }
+    }
+}
+
+/// An event that queues exactly these paths and holds none.
+#[cfg(test)]
+impl PartialEq<Vec<String>> for WatchPaths {
+    fn eq(&self, other: &Vec<String>) -> bool {
+        self.hold.is_empty() && &self.queue == other
+    }
+}
+
 /// The paths one watcher event asks the daemon to re-examine.
 ///
 /// Split out of the receive loop so each class of event can be asserted
@@ -823,7 +913,7 @@ fn watch_event_paths(
     root: &Path,
     event: notify::Event,
     ignore_cache: &mut IgnoreVerdictCache,
-) -> Vec<String> {
+) -> WatchPaths {
     // The OS telling us it dropped events is the one notice that must never be
     // filtered, and it arrives shaped like nothing else: `EventKind::Other`
     // carrying `Flag::Rescan` and *no paths at all*
@@ -840,49 +930,49 @@ fn watch_event_paths(
              ({:?}); requesting a whole-tree rescan",
             event.info().unwrap_or("no detail")
         );
-        return whole_tree_rescan(root);
+        return WatchPaths::queued(whole_tree_rescan(root));
     }
     if matches!(
         event.kind,
         EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
     ) {
         let kind = event.kind;
-        event
-            .paths
-            .into_iter()
-            .filter_map(|path| {
-                if ignore_cache.observe_rule_event(&path) {
-                    // Rules can expose or hide files without touching source.
-                    return whole_tree_rescan(root).into_iter().next();
+        let mut paths = WatchPaths::default();
+        for path in event.paths {
+            if ignore_cache.observe_rule_event(&path) {
+                // Rules can expose or hide files without touching source.
+                paths.queue.extend(whole_tree_rescan(root));
+                continue;
+            }
+            // Checked before the ignore rules, because `.git/` is pruned by
+            // them and this is the one thing inside it the daemon has to see.
+            match is_git_ref_event_with(root, &path, &mut ignore_cache.warned_broken_git_metadata) {
+                Ok(true) => {
+                    paths.queue.push(GIT_HEAD_SENTINEL.to_string());
+                    continue;
                 }
-                // Checked before the ignore rules, because `.git/` is pruned by
-                // them and this is the one thing inside it the daemon has to
-                // see.
-                match is_git_ref_event_with(
-                    root,
-                    &path,
-                    &mut ignore_cache.warned_broken_git_metadata,
-                ) {
-                    Ok(true) => return Some(GIT_HEAD_SENTINEL.to_string()),
-                    Ok(false) => {}
-                    Err(error) => {
-                        warn!(
-                            "cannot resolve Git metadata for {root:?}: {error}; requesting rescan"
-                        );
-                        return whole_tree_rescan(root).into_iter().next();
-                    }
+                Ok(false) => {}
+                Err(error) => {
+                    warn!("cannot resolve Git metadata for {root:?}: {error}; requesting rescan");
+                    paths.queue.extend(whole_tree_rescan(root));
+                    continue;
                 }
-                // Only Windows reports a directory as modified because of what
-                // changed inside it; elsewhere such an event is a real change
-                // to the directory (a mode that lost `+x`) and stays admitted.
-                if cfg!(windows) && is_directory_self_modify(&kind, path.is_dir()) {
-                    return None;
-                }
-                admitted_watch_path(root, &path, ignore_cache, OnUnsettled::Hold)
-            })
-            .collect()
+            }
+            // Only Windows reports a directory as modified because of what
+            // changed inside it; elsewhere such an event is a real change to
+            // the directory (a mode that lost `+x`) and stays admitted.
+            if cfg!(windows) && is_directory_self_modify(&kind, path.is_dir()) {
+                continue;
+            }
+            match admitted_watch_path(root, &path, ignore_cache, Attempt::MayHold) {
+                Admission::Queue(entry) => paths.queue.push(entry),
+                Admission::Hold(entry) => paths.hold.push(entry),
+                Admission::Refuse => {}
+            }
+        }
+        paths
     } else {
-        Vec::new()
+        WatchPaths::default()
     }
 }
 
@@ -1440,11 +1530,11 @@ fn run_watch_loop_with_fallback<F: Fn(Vec<String>)>(
             // flushing; a stop signal must not jump ahead of accepted edits.
             for event in rx.try_iter().take(WATCH_QUEUE_CAPACITY) {
                 let admitted = match event {
-                    Ok(event) => fallback
-                        .filter_admitted(root, watch_event_paths(root, event, &mut ignore_cache)),
-                    Err(error) => watch_error_paths(root, &error),
+                    Ok(event) => watch_event_paths(root, event, &mut ignore_cache)
+                        .filter_queue(|queue| fallback.filter_admitted(root, queue)),
+                    Err(error) => WatchPaths::queued(watch_error_paths(root, &error)),
                 };
-                buffer.absorb(admitted, &mut ignore_cache, Instant::now());
+                buffer.absorb(admitted, Instant::now());
             }
             if overflowed.swap(false, Ordering::Relaxed) {
                 buffer.push(whole_tree_rescan(root), Instant::now());
@@ -1480,13 +1570,11 @@ fn run_watch_loop_with_fallback<F: Fn(Vec<String>)>(
                 match rx.recv_timeout(remaining) {
                     Ok(event) => {
                         let admitted = match event {
-                            Ok(event) => fallback.filter_admitted(
-                                root,
-                                watch_event_paths(root, event, &mut ignore_cache),
-                            ),
-                            Err(error) => watch_error_paths(root, &error),
+                            Ok(event) => watch_event_paths(root, event, &mut ignore_cache)
+                                .filter_queue(|queue| fallback.filter_admitted(root, queue)),
+                            Err(error) => WatchPaths::queued(watch_error_paths(root, &error)),
                         };
-                        buffer.absorb(admitted, &mut ignore_cache, Instant::now());
+                        buffer.absorb(admitted, Instant::now());
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break true,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break false,
@@ -1604,15 +1692,15 @@ fn run_watch_loop_with_fallback<F: Fn(Vec<String>)>(
                         if crate::diag::enabled() {
                             crate::diag::event("t1_fallback", &diag_desc);
                         }
-                        let admitted = watch_event_paths(root, event, &mut ignore_cache);
-                        let admitted = fallback.filter_admitted(root, admitted);
+                        let admitted = watch_event_paths(root, event, &mut ignore_cache)
+                            .filter_queue(|queue| fallback.filter_admitted(root, queue));
                         if crate::diag::enabled() {
                             crate::diag::event(
                                 "t2_filter",
                                 &format!("{diag_desc} -> admitted={admitted:?}"),
                             );
                         }
-                        buffer.absorb(admitted, &mut ignore_cache, Instant::now());
+                        buffer.absorb(admitted, Instant::now());
                         backlog.buffer_changed(&buffer);
                     }
                 }
@@ -1653,20 +1741,20 @@ fn run_watch_loop_with_fallback<F: Fn(Vec<String>)>(
                 } else {
                     String::new()
                 };
-                let admitted = watch_event_paths(root, event, &mut ignore_cache);
-                let admitted = fallback.filter_admitted(root, admitted);
+                let admitted = watch_event_paths(root, event, &mut ignore_cache)
+                    .filter_queue(|queue| fallback.filter_admitted(root, queue));
                 if crate::diag::enabled() {
                     crate::diag::event(
                         "t2_filter",
                         &format!("{diag_desc} -> admitted={admitted:?}"),
                     );
                 }
-                buffer.absorb(admitted, &mut ignore_cache, Instant::now());
+                buffer.absorb(admitted, Instant::now());
                 backlog.event_consumed(&buffer);
             }
             Ok(Err(error)) => {
-                let admitted = watch_error_paths(root, &error);
-                buffer.absorb(admitted, &mut ignore_cache, Instant::now());
+                let admitted = WatchPaths::queued(watch_error_paths(root, &error));
+                buffer.absorb(admitted, Instant::now());
                 backlog.event_consumed(&buffer);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -2028,8 +2116,8 @@ mod tests {
         assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
         let mut cache = IgnoreVerdictCache::default();
         assert_eq!(
-            admitted_watch_path(&root, &path, &mut cache, OnUnsettled::Hold),
-            Some(path.to_str().unwrap().to_string()),
+            admitted_watch_path(&root, &path, &mut cache, Attempt::MayHold),
+            Admission::Queue(path.to_str().unwrap().to_string()),
             "failure to stat a changed source must survive as pending work"
         );
         std::fs::remove_dir_all(root).unwrap();
@@ -2504,19 +2592,18 @@ mod tests {
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::write(root.join("agent.py"), "def owner(): pass\n").unwrap();
         let mut cache = IgnoreVerdictCache {
-            verdict: |_, _, _| Ok(IgnoreVerdict::Unsettled),
+            verdict: |_, _, _, _| Ok(IgnoreVerdict::Unsettled),
             ..IgnoreVerdictCache::default()
         };
         let edited = notify::Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
             .add_path(root.join("agent.py"));
-        assert!(
-            watch_event_paths(&root, edited, &mut cache).is_empty(),
-            "a path with no settled verdict was queued at once"
-        );
         assert_eq!(
-            cache.take_unsettled(),
-            vec![root.join("agent.py").to_string_lossy().into_owned()],
-            "the unsettled path must be handed on to be held, not dropped"
+            watch_event_paths(&root, edited, &mut cache),
+            WatchPaths {
+                queue: Vec::new(),
+                hold: vec![root.join("agent.py").to_string_lossy().into_owned()],
+            },
+            "a path with no settled verdict must be held: not queued at once, not dropped"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2526,9 +2613,18 @@ mod tests {
         /// they run out. Per test thread, so tests cannot see each other's.
         static SCRIPT: std::cell::RefCell<std::collections::VecDeque<IgnoreVerdict>> =
             const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+        /// How each scripted verdict was asked to read sibling churn, in order.
+        static ASKED: std::cell::RefCell<Vec<SiblingChurn>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    fn scripted_verdict(_: &Path, _: &Path, _: bool) -> anyhow::Result<IgnoreVerdict> {
+    fn scripted_verdict(
+        _: &Path,
+        _: &Path,
+        _: bool,
+        churn: SiblingChurn,
+    ) -> anyhow::Result<IgnoreVerdict> {
+        ASKED.with(|asked| asked.borrow_mut().push(churn));
         Ok(SCRIPT
             .with(|script| script.borrow_mut().pop_front())
             .unwrap_or(IgnoreVerdict::Unsettled))
@@ -2536,6 +2632,7 @@ mod tests {
 
     fn scripted_cache(verdicts: Vec<IgnoreVerdict>) -> IgnoreVerdictCache {
         SCRIPT.with(|script| *script.borrow_mut() = verdicts.into());
+        ASKED.with(|asked| asked.borrow_mut().clear());
         IgnoreVerdictCache {
             verdict: scripted_verdict,
             ..IgnoreVerdictCache::default()
@@ -2560,7 +2657,7 @@ mod tests {
         let edited = notify::Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
             .add_path(root.join("agent.py"));
         let admitted = watch_event_paths(&root, edited, cache);
-        buffer.absorb(admitted, cache, Instant::now());
+        buffer.absorb(admitted, Instant::now());
         assert!(
             buffer.holds_paths(),
             "a held path must keep the watcher busy, or status reads fresh over it"
@@ -2597,11 +2694,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A path that never settles is asked again at each release, a debounce
-    /// window apart, and queued — not lost — once the rechecks run out.
+    /// A held path is asked again at each release, a debounce window apart, a
+    /// bounded number of times; a repeated event does not reset the count; and
+    /// the last asking tolerates sibling churn, which is what settles an
+    /// ignored file in a busy directory — or, as here, finds a file no rule
+    /// names, which is then queued.
     #[test]
-    fn a_path_that_never_settles_is_queued_after_bounded_rechecks() {
-        let mut cache = scripted_cache(Vec::new());
+    fn a_held_path_is_asked_a_bounded_number_of_times_the_last_tolerating_churn() {
+        let mut cache = scripted_cache(vec![
+            IgnoreVerdict::Unsettled,
+            IgnoreVerdict::Unsettled,
+            IgnoreVerdict::Unsettled,
+            settled(false),
+        ]);
         let (root, mut buffer, held) = hold_one("never-settles", &mut cache);
         let start = Instant::now();
         for recheck in 1..MAX_UNSETTLED_RECHECKS {
@@ -2624,17 +2729,99 @@ mod tests {
         assert_eq!(
             release_batch(&root, batch, &mut cache, &mut buffer, false),
             Some(vec![held]),
-            "after its last recheck an unsettled path must be queued, not held forever"
+            "a last asking that finds the file must queue it"
+        );
+        assert!(!buffer.holds_paths());
+        let asked = ASKED.with(|asked| asked.borrow().clone());
+        assert_eq!(
+            asked,
+            [
+                SiblingChurn::Disturbs,
+                SiblingChurn::Disturbs,
+                SiblingChurn::Disturbs,
+                SiblingChurn::Tolerated
+            ],
+            "every asking but the last reads churn strictly; the last tolerates it"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Unsettled means every walk missed the path, and a walk misses a
+    /// non-ignored file only while it is moving; sibling churn never hides it.
+    /// So running out of rechecks, or stopping, is no reason to queue it: that
+    /// indexed ignored files whose directory was busy.
+    #[test]
+    fn a_path_that_never_settles_is_not_queued_at_exhaustion_or_stop() {
+        let mut cache = scripted_cache(Vec::new());
+        let (root, mut buffer, _) = hold_one("unsettled-exhausted", &mut cache);
+        for recheck in 1..=MAX_UNSETTLED_RECHECKS {
+            let batch = buffer.flush();
+            assert!(batch.is_some(), "recheck {recheck}: the path was not held");
+            assert_eq!(
+                release_batch(&root, batch, &mut cache, &mut buffer, false),
+                None,
+                "recheck {recheck} of {MAX_UNSETTLED_RECHECKS} queued an unsettled path"
+            );
+        }
+        assert!(!buffer.holds_paths(), "exhausted, the path must be let go");
+        let _ = std::fs::remove_dir_all(&root);
+
+        let mut cache = scripted_cache(Vec::new());
+        let (root, mut buffer, _) = hold_one("unsettled-at-stop", &mut cache);
+        let batch = buffer.flush();
+        assert_eq!(
+            release_batch(&root, batch, &mut cache, &mut buffer, true),
+            None,
+            "stopping queued an unsettled path"
         );
         assert!(!buffer.holds_paths());
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Stopping is the last release: a held path is queued then rather than
-    /// going away with the watcher.
+    /// The review's case on a real tree: `gen/` is not ignored, `*_pb2.py` is,
+    /// and codegen keeps creating and removing siblings in `gen/`. At the last
+    /// recheck and at stop, the ignored file is not queued.
     #[test]
-    fn stopping_queues_a_held_path_rather_than_losing_it() {
-        let mut cache = scripted_cache(Vec::new());
+    fn an_ignored_file_among_churning_siblings_is_not_queued_at_exhaustion_or_stop() {
+        use std::sync::atomic::AtomicBool;
+        let root = scratch_root("churning-siblings");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("gen")).unwrap();
+        std::fs::write(root.join(".gitignore"), "*_pb2.py\n").unwrap();
+        std::fs::write(root.join("gen/x_pb2.py"), "X = 1\n").unwrap();
+        let target = root.join("gen/x_pb2.py").to_string_lossy().into_owned();
+        let stop = Arc::new(AtomicBool::new(false));
+        let churn = {
+            let (gen, stop) = (root.join("gen"), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut index = 0u64;
+                while !stop.load(Ordering::SeqCst) {
+                    index += 1;
+                    let scratch = gen.join(format!("tmp-{index}.py"));
+                    let _ = std::fs::write(&scratch, "pass\n");
+                    let _ = std::fs::remove_file(&scratch);
+                }
+            })
+        };
+        let mut cache = IgnoreVerdictCache::default();
+        let mut buffer = DebounceBuffer::new(Duration::from_secs(2), whole_tree_rescan(&root));
+        buffer.hold(target.clone(), MAX_UNSETTLED_RECHECKS - 1, Instant::now());
+        let at_exhaustion = release_batch(&root, buffer.flush(), &mut cache, &mut buffer, false);
+        buffer.hold(target.clone(), 0, Instant::now());
+        let at_stop = release_batch(&root, buffer.flush(), &mut cache, &mut buffer, true);
+        stop.store(true, Ordering::SeqCst);
+        churn.join().unwrap();
+        assert_eq!(at_exhaustion, None, "queued at its last recheck");
+        assert_eq!(at_stop, None, "queued at stop");
+        assert!(!buffer.holds_paths());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Stopping is the last release: a held path is asked once more, tolerating
+    /// sibling churn, and queued if that asking finds it.
+    #[test]
+    fn stopping_asks_a_held_path_once_more_and_queues_it_if_a_walk_finds_it() {
+        let mut cache = scripted_cache(vec![IgnoreVerdict::Unsettled, settled(false)]);
         let (root, mut buffer, held) = hold_one("held-at-stop", &mut cache);
         let batch = buffer.flush();
         assert_eq!(
@@ -2642,6 +2829,10 @@ mod tests {
             Some(vec![held])
         );
         assert!(!buffer.holds_paths());
+        assert_eq!(
+            ASKED.with(|asked| asked.borrow().last().copied()),
+            Some(SiblingChurn::Tolerated)
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2696,40 +2887,72 @@ mod tests {
         (root, batches_rx.try_iter().collect())
     }
 
+    static NEVER_SETTLES_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
     /// Through the real loop: a path that never settles is held across the
-    /// event, the debounce releases and their rechecks, and is queued once the
-    /// rechecks run out — before the watcher is stopped.
+    /// event and every debounce release, asked again at each, and never
+    /// queued. It is unsettled only because every walk missed it, which is
+    /// what an ignored file does; queueing it indexed ignored files.
     #[test]
-    fn the_watch_loop_queues_a_never_settling_path_after_its_rechecks() {
+    fn the_watch_loop_holds_a_never_settling_path_and_never_queues_it() {
+        fn never_settles(
+            _: &Path,
+            _: &Path,
+            _: bool,
+            _: SiblingChurn,
+        ) -> anyhow::Result<IgnoreVerdict> {
+            NEVER_SETTLES_CALLS.fetch_add(1, Ordering::SeqCst);
+            Ok(IgnoreVerdict::Unsettled)
+        }
         let (root, batches) = loop_with_verdict(
             "loop-never-settles",
-            |_, _, _| Ok(IgnoreVerdict::Unsettled),
+            never_settles,
             Duration::from_millis(50),
             Duration::from_secs(3),
         );
-        assert_eq!(
-            batches,
-            vec![vec![root.join("agent.py").to_string_lossy().into_owned()]],
-            "the held path must reach the queue exactly once, after its rechecks"
+        assert!(
+            batches.is_empty(),
+            "a path that never settled was queued: {batches:?}"
+        );
+        let calls = NEVER_SETTLES_CALLS.load(Ordering::SeqCst);
+        assert!(
+            calls > MAX_UNSETTLED_RECHECKS as usize,
+            "the held path was asked {calls} time(s); the event and every recheck must ask"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Through the real loop: stopping is the last release, so a path still
-    /// held is queued then. The debounce outlives the test, so the delivery
-    /// can only be the stop path's.
+    static HELD_AT_STOP_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    /// Through the real loop: stopping asks a held path once more, and does
+    /// not queue it when that answer is still no answer. The debounce
+    /// outlives the test, so the only recheck is the stop path's.
     #[test]
-    fn the_watch_loop_queues_a_held_path_when_it_is_told_to_stop() {
+    fn the_watch_loop_asks_a_held_path_again_at_stop_and_does_not_queue_it() {
+        fn held_at_stop(
+            _: &Path,
+            _: &Path,
+            _: bool,
+            _: SiblingChurn,
+        ) -> anyhow::Result<IgnoreVerdict> {
+            HELD_AT_STOP_CALLS.fetch_add(1, Ordering::SeqCst);
+            Ok(IgnoreVerdict::Unsettled)
+        }
         let (root, batches) = loop_with_verdict(
             "loop-held-at-stop",
-            |_, _, _| Ok(IgnoreVerdict::Unsettled),
+            held_at_stop,
             Duration::from_secs(30),
             Duration::from_millis(900),
         );
-        assert_eq!(
-            batches,
-            vec![vec![root.join("agent.py").to_string_lossy().into_owned()]],
-            "a held path must not go away with the watcher"
+        assert!(
+            batches.is_empty(),
+            "a path still unsettled at stop was queued: {batches:?}"
+        );
+        assert!(
+            HELD_AT_STOP_CALLS.load(Ordering::SeqCst) >= 2,
+            "the stop path did not ask the held path again"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2741,7 +2964,12 @@ mod tests {
     /// settles as ignored at its first recheck, is never queued.
     #[test]
     fn the_watch_loop_drops_a_held_path_that_settles_ignored() {
-        fn unsettled_then_ignored(_: &Path, _: &Path, _: bool) -> anyhow::Result<IgnoreVerdict> {
+        fn unsettled_then_ignored(
+            _: &Path,
+            _: &Path,
+            _: bool,
+            _: SiblingChurn,
+        ) -> anyhow::Result<IgnoreVerdict> {
             Ok(
                 if SETTLES_IGNORED_CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
                     IgnoreVerdict::Unsettled
@@ -2832,8 +3060,8 @@ mod tests {
         let mut cache = IgnoreVerdictCache::default();
 
         assert_eq!(
-            admitted_watch_path(&root, &path, &mut cache, OnUnsettled::Hold),
-            None,
+            admitted_watch_path(&root, &path, &mut cache, Attempt::MayHold),
+            Admission::Refuse,
             "a path that cannot be a queue entry must be refused; the lossy \
              spelling names a file that does not exist, and the drain reconciles \
              that as a deletion"
@@ -2844,8 +3072,8 @@ mod tests {
         let ordinary = root.join("cafe.py");
         std::fs::write(&ordinary, "def cafe():\n    return 1\n").unwrap();
         assert_eq!(
-            admitted_watch_path(&root, &ordinary, &mut cache, OnUnsettled::Hold),
-            Some(ordinary.to_string_lossy().into_owned()),
+            admitted_watch_path(&root, &ordinary, &mut cache, Attempt::MayHold),
+            Admission::Queue(ordinary.to_string_lossy().into_owned()),
             "a representable source is still queued"
         );
 
@@ -2869,13 +3097,13 @@ mod tests {
         let mut cache = IgnoreVerdictCache::default();
 
         assert_eq!(
-            admitted_watch_path(&root, &impostor, &mut cache, OnUnsettled::Hold),
-            None,
+            admitted_watch_path(&root, &impostor, &mut cache, Attempt::MayHold),
+            Admission::Refuse,
             "a name discovery refuses must not be queued under any spelling"
         );
         assert_eq!(
-            admitted_watch_path(&root, &real, &mut cache, OnUnsettled::Hold),
-            Some(real.to_string_lossy().into_owned()),
+            admitted_watch_path(&root, &real, &mut cache, Attempt::MayHold),
+            Admission::Queue(real.to_string_lossy().into_owned()),
             "the real path keeps its entry"
         );
 
@@ -3452,7 +3680,7 @@ mod tests {
         assert!(watch_event_paths(&root, parent, &mut cache).is_empty());
         let child =
             notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(root.join("src/y.ts"));
-        assert_eq!(watch_event_paths(&root, child, &mut cache).len(), 1);
+        assert_eq!(watch_event_paths(&root, child, &mut cache).queue.len(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 
