@@ -1098,11 +1098,12 @@ function excludesPullRequest(condition) {
 const NPM_VALUE_OPTIONS = new Set(["--prefix", "-C", "--cache", "--registry", "--userconfig", "--globalconfig", "--workspace", "-w", "--omit", "--include", "--install-strategy", "--loglevel"]);
 
 /**
- * Packages a run body has npm fetch by name: an `npm install` / `npm i` /
- * `npm add` with a package argument, and any `npx` or `npm exec`. A
- * name, even with an exact version, is resolved against the registry at run
- * time with no integrity to check; `npm ci` from a committed lockfile is
- * the pinned form (Scorecard's Pinned-Dependencies asks for the same).
+ * Packages a run body has npm resolve against the registry: every
+ * `npm install` / `npm i` / `npm add` (with a package argument, that
+ * package; bare, the package.json ranges, which may rewrite the lockfile
+ * instead of honouring it) and any `npx` or `npm exec`. Only `npm ci`
+ * from a committed lockfile is the pinned form (Scorecard's
+ * Pinned-Dependencies asks for the same).
  * Backslash-continued lines are joined first, and a `#` comment ends a line.
  *
  * @param {string} body
@@ -1123,6 +1124,7 @@ export function npmPackagesByName(body) {
       if (word !== "npm") continue;
       const sub = words[i + 1];
       if (sub !== "install" && sub !== "i" && sub !== "add" && sub !== "in") break;
+      const before = found.length;
       for (let j = i + 2; j < words.length; j++) {
         const arg = words[j];
         if (NPM_VALUE_OPTIONS.has(arg)) {
@@ -1132,6 +1134,7 @@ export function npmPackagesByName(body) {
         if (arg.startsWith("-")) continue;
         found.push(arg.replace(/^["']|["']$/g, ""));
       }
+      if (found.length === before) found.push("package.json ranges via npm " + sub);
       break;
     }
   }

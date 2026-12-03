@@ -927,6 +927,17 @@ jobs:
       assert.ok(tslabelGoldenMissing(noGuard, "w").some((f) => f.includes("all three tests")));
     });
 
+    it("fails check:workflows when only the tslabel install drops npm ci", () => {
+      const tslabelOnly = ignoredYaml.replace(
+        /(rust\/tools\/tslabel\/shim\/package-lock\.json "\$tools\/"\n\s*)npm ci/,
+        "$1npm install",
+      );
+      assert.notEqual(tslabelOnly, ignoredYaml);
+      assert.ok(
+        supplyChainFailures({ "ignored-tests.yml": tslabelOnly }).some((f) => f.includes("package.json ranges via npm install")),
+      );
+    });
+
     it("does not count a commented-out step", () => {
       const commented = ignoredYaml
         .split("\n")
@@ -1049,8 +1060,9 @@ describe("check:workflows adversarial pins", () => {
     assert.deepEqual(npmPackagesByName("cd x && npm add left-pad; echo ok"), ["left-pad"]);
     assert.deepEqual(npmPackagesByName("npx some-tool --flag"), ["a package via npx"]);
     assert.deepEqual(npmPackagesByName("npm exec -- some-tool"), ["a package via npm exec"]);
-    assert.deepEqual(npmPackagesByName("npm ci --prefix /t --ignore-scripts\nnpm install\nnpm run build"), []);
+    assert.deepEqual(npmPackagesByName("npm ci --prefix /t --ignore-scripts\nnpm run build"), []);
+    assert.deepEqual(npmPackagesByName('npm install --prefix "$t" --no-audit'), ["package.json ranges via npm install"]);
     assert.deepEqual(npmPackagesByName("echo hi # npm install left-pad"), []);
-    assert.deepEqual(npmPackagesByName("npm install --omit dev --prefix /t"), []);
+    assert.deepEqual(npmPackagesByName("npm install --omit dev --prefix /t"), ["package.json ranges via npm install"]);
   });
 });
