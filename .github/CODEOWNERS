@@ -11,4 +11,5 @@
 /.github/CODEOWNERS    @bharathvbcr
 /.github/workflows/**  @bharathvbcr
 /.github/actions/**    @bharathvbcr
+/.github/ci-tools/**   @bharathvbcr
 /action.yml            @bharathvbcr
