@@ -128,7 +128,7 @@ pub mod tsconfig;
 pub mod wiring;
 pub mod workspaces;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -835,6 +835,24 @@ pub fn ignore_verdict_with(
     is_gitignored_observed(root, path, is_dir, churn, &mut |_| {})
 }
 
+/// [`ignore_verdict_with`] for many paths at once, one answer per path in
+/// the order given.
+///
+/// The same verdicts, by the same code: a single path is a batch of one. What
+/// a batch saves is the walking. Every walk lists each directory on the way to
+/// every path once, so its cost follows the number of distinct directories,
+/// not the number of paths, and every path still gets its own stamps, its own
+/// two-walk stability count and its own absent or unsettled answer. The outer
+/// `Err` is a walk that could not start (the root itself unreadable); an inner
+/// one is a question about that path alone that could not be answered.
+pub fn ignore_verdicts_with(
+    root: &Path,
+    paths: &[PathBuf],
+    churn: SiblingChurn,
+) -> anyhow::Result<Vec<anyhow::Result<IgnoreVerdict>>> {
+    ignore_verdicts_observed(root, paths, churn, &mut |_| {})
+}
+
 /// Where in [`is_gitignored_observed`] a probe is being called. A test uses it
 /// to change the tree at exactly the moments a concurrent editor can.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -955,11 +973,6 @@ impl EntryStamp {
     }
 }
 
-/// The stamp of every entry from the root down to the target, in that order.
-fn chain_stamps(chain: &[PathBuf]) -> anyhow::Result<Vec<Option<EntryStamp>>> {
-    chain.iter().map(|entry| entry_stamp(entry)).collect()
-}
-
 /// Whether anything the walk actually read moved between the two stamps of
 /// `chain`, for a walk whose deepest yielded entry was `chain[reached]`.
 ///
@@ -1013,15 +1026,89 @@ fn is_gitignored_observed(
     churn: SiblingChurn,
     probe: &mut dyn FnMut(WalkPhase),
 ) -> anyhow::Result<IgnoreVerdict> {
-    let root_abs = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let target_abs = resolve_target_under_root(root, &root_abs, path)?;
-    if target_abs == root_abs {
-        return Ok(IgnoreVerdict::Settled {
-            ignored: false,
-            problems: Vec::new(),
-        });
+    ignore_verdicts_observed(root, &[path.to_path_buf()], churn, probe)?
+        .pop()
+        .expect("one verdict per path asked")
+}
+
+/// One path [`ignore_verdicts_observed`] is deciding.
+struct Target {
+    abs: PathBuf,
+    /// [`chain_to`] the target: index `d` is what the walk yields at depth `d`.
+    chain: Vec<PathBuf>,
+}
+
+/// The stamp of every distinct entry on the chains of `targets`. A stat that
+/// could not run is kept as its message, for the targets whose chain it is on.
+fn stamp_chains(targets: &[&Target]) -> HashMap<PathBuf, Result<Option<EntryStamp>, String>> {
+    let mut stamps = HashMap::new();
+    for target in targets {
+        for entry in &target.chain {
+            if !stamps.contains_key(entry) {
+                let stamp = entry_stamp(entry).map_err(|error| format!("{error:#}"));
+                stamps.insert(entry.clone(), stamp);
+            }
+        }
     }
-    let chain = chain_to(&root_abs, &target_abs);
+    stamps
+}
+
+/// `target`'s chain stamps, in chain order, or the first stat that failed.
+fn target_stamps(
+    stamps: &HashMap<PathBuf, Result<Option<EntryStamp>, String>>,
+    target: &Target,
+) -> anyhow::Result<Vec<Option<EntryStamp>>> {
+    target
+        .chain
+        .iter()
+        .map(|entry| match stamps.get(entry) {
+            Some(Ok(stamp)) => Ok(*stamp),
+            Some(Err(message)) => Err(anyhow::anyhow!("{message}")),
+            None => Err(anyhow::anyhow!("{entry:?} was not stamped")),
+        })
+        .collect()
+}
+
+fn ignore_verdicts_observed(
+    root: &Path,
+    paths: &[PathBuf],
+    churn: SiblingChurn,
+    probe: &mut dyn FnMut(WalkPhase),
+) -> anyhow::Result<Vec<anyhow::Result<IgnoreVerdict>>> {
+    let root_abs = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut results: Vec<Option<anyhow::Result<IgnoreVerdict>>> =
+        paths.iter().map(|_| None).collect();
+    let mut targets: Vec<(usize, Target)> = Vec::new();
+    for (index, path) in paths.iter().enumerate() {
+        match resolve_target_under_root(root, &root_abs, path) {
+            Err(error) => results[index] = Some(Err(error)),
+            Ok(abs) if abs == root_abs => {
+                results[index] = Some(Ok(IgnoreVerdict::Settled {
+                    ignored: false,
+                    problems: Vec::new(),
+                }))
+            }
+            Ok(abs) => targets.push((
+                index,
+                Target {
+                    chain: chain_to(&root_abs, &abs),
+                    abs,
+                },
+            )),
+        }
+    }
+    // Siblings share their deepest existing ancestor, so the absent answer is
+    // walked once per directory however many paths in it are gone.
+    let mut absent: HashMap<PathBuf, IgnoreVerdict> = HashMap::new();
+    let mut absent_verdict = |target: &Target| -> anyhow::Result<IgnoreVerdict> {
+        let key = target.abs.parent().unwrap_or(&root_abs).to_path_buf();
+        if let Some(verdict) = absent.get(&key) {
+            return Ok(verdict.clone());
+        }
+        let verdict = absent_entry_verdict(&root_abs, &target.abs)?;
+        absent.insert(key, verdict.clone());
+        Ok(verdict)
+    };
 
     // "Ignored" is a *negative* observation: the walk never yielded the entry.
     // A walk that reads a directory while an editor renames or replaces the
@@ -1035,39 +1122,84 @@ fn is_gitignored_observed(
     // written meanwhile has not moved (an ignored log or build output is
     // written all the time, and must still be settled as ignored rather than
     // left undecided on every event). A disturbed walk is walked again, and an
-    // entry that keeps moving is [`IgnoreVerdict::Unsettled`].
-    let mut misses = 0;
+    // entry that keeps moving is [`IgnoreVerdict::Unsettled`]. Each path keeps
+    // its own count; one walk serves every path still undecided.
+    let mut misses = vec![0u8; targets.len()];
+    let mut pending: Vec<usize> = (0..targets.len()).collect();
     for _ in 0..IGNORE_WALK_ATTEMPTS {
-        let before = chain_stamps(&chain)?;
-        if before.last().is_none_or(Option::is_none) {
-            return absent_entry_verdict(&root_abs, &target_abs);
+        let walking: Vec<&Target> = pending.iter().map(|&at| &targets[at].1).collect();
+        let before = stamp_chains(&walking);
+        pending.retain(|&at| {
+            let (index, target) = &targets[at];
+            let settled = match target_stamps(&before, target) {
+                Err(error) => Some(Err(error)),
+                Ok(stamps) if stamps.last().is_none_or(Option::is_none) => {
+                    Some(absent_verdict(target))
+                }
+                Ok(_) => None,
+            };
+            let undecided = settled.is_none();
+            if let Some(verdict) = settled {
+                results[*index] = Some(verdict);
+            }
+            undecided
+        });
+        if pending.is_empty() {
+            break;
         }
         probe(WalkPhase::BeforeWalk);
-        let walk = walk_target_chain(&root_abs, &chain)?;
+        let walking: Vec<&Target> = pending.iter().map(|&at| &targets[at].1).collect();
+        let walk = walk_chains(&root_abs, &walking)?;
         probe(WalkPhase::AfterWalk);
-        if walk.admitted {
-            return Ok(IgnoreVerdict::Settled {
-                ignored: false,
-                problems: walk.problems,
-            });
-        }
-        let after = chain_stamps(&chain)?;
-        if after.last().is_none_or(Option::is_none) {
-            return absent_entry_verdict(&root_abs, &target_abs);
-        }
-        if walk.disturbed || walk_was_disturbed(&before, &after, walk.reached, churn) {
-            misses = 0;
-        } else {
-            misses += 1;
-            if misses == 2 {
-                return Ok(IgnoreVerdict::Settled {
-                    ignored: true,
-                    problems: walk.problems,
-                });
+        let after = stamp_chains(&walking);
+        pending.retain(|&at| {
+            let (index, target) = &targets[at];
+            let settled = if walk.yielded.contains(&target.abs) {
+                Some(Ok(IgnoreVerdict::Settled {
+                    ignored: false,
+                    problems: walk.problems.clone(),
+                }))
+            } else if let Some(error) = walk.unlistable_on(target) {
+                Some(Err(error))
+            } else {
+                match (
+                    target_stamps(&before, target),
+                    target_stamps(&after, target),
+                ) {
+                    (Err(error), _) | (_, Err(error)) => Some(Err(error)),
+                    (Ok(_), Ok(stamps)) if stamps.last().is_none_or(Option::is_none) => {
+                        Some(absent_verdict(target))
+                    }
+                    (Ok(before), Ok(after)) => {
+                        let reached = walk.reached(&target.chain);
+                        if walk.vanished_on(&target.chain)
+                            || walk_was_disturbed(&before, &after, reached, churn)
+                        {
+                            misses[at] = 0;
+                            None
+                        } else {
+                            misses[at] += 1;
+                            (misses[at] == 2).then(|| {
+                                Ok(IgnoreVerdict::Settled {
+                                    ignored: true,
+                                    problems: walk.problems.clone(),
+                                })
+                            })
+                        }
+                    }
+                }
+            };
+            let undecided = settled.is_none();
+            if let Some(verdict) = settled {
+                results[*index] = Some(verdict);
             }
-        }
+            undecided
+        });
     }
-    Ok(IgnoreVerdict::Unsettled)
+    Ok(results
+        .into_iter()
+        .map(|verdict| verdict.unwrap_or(Ok(IgnoreVerdict::Unsettled)))
+        .collect())
 }
 
 /// The verdict for a path with nothing at it.
@@ -1084,11 +1216,18 @@ fn absent_entry_verdict(root_abs: &Path, target_abs: &Path) -> anyhow::Result<Ig
         .find(|ancestor| ancestor.starts_with(root_abs) && fs::symlink_metadata(ancestor).is_ok())
         .unwrap_or(root_abs);
     if deepest_existing != root_abs {
-        let walk = walk_target_chain(root_abs, &chain_to(root_abs, deepest_existing))?;
+        let existing = Target {
+            abs: deepest_existing.to_path_buf(),
+            chain: chain_to(root_abs, deepest_existing),
+        };
+        let walk = walk_chains(root_abs, &[&existing])?;
+        if let Some(error) = walk.unlistable_on(&existing) {
+            return Err(error);
+        }
         return Ok(IgnoreVerdict::Absent {
             // A chain entry that vanished under this walk is not evidence of
             // a rule: fail open, as for a path with no ignored ancestor.
-            ignored: !walk.admitted && !walk.disturbed,
+            ignored: !walk.yielded.contains(&existing.abs) && !walk.vanished_on(&existing.chain),
             problems: walk.problems,
         });
     }
@@ -1098,68 +1237,101 @@ fn absent_entry_verdict(root_abs: &Path, target_abs: &Path) -> anyhow::Result<Ig
     })
 }
 
-/// What one walk restricted to a target's ancestor chain saw.
-struct ChainWalk {
-    /// The walk yielded the target itself.
-    admitted: bool,
-    /// The depth of the deepest chain entry the walk yielded: the root is 0.
-    reached: usize,
-    /// A directory in the chain vanished while the walk was reading it: moved
-    /// away under the walk, so the miss is not an observation of the rules.
-    disturbed: bool,
+/// What one walk restricted to some targets' ancestor chains saw.
+struct ChainsWalk {
+    /// Every chain entry and target the walk yielded.
+    yielded: HashSet<PathBuf>,
+    /// Directories above a target that were not there to list: moved away
+    /// under the walk, so a miss below them is not an observation of the rules.
+    vanished: HashSet<PathBuf>,
+    /// Directories above a target the walk could not list, and why.
+    unlistable: HashMap<PathBuf, String>,
     /// Rule lines that could not be compiled, once each.
     problems: Vec<String>,
 }
 
-/// One walk from `root_abs` restricted to `chain` (as [`chain_to`] builds it),
-/// whose last entry is the target.
+impl ChainsWalk {
+    /// The depth of the deepest entry of `chain` the walk yielded; the root is
+    /// 0. Membership by path is membership at that depth, since `chain[d]` is
+    /// the one entry a walk from the root yields there under that name.
+    fn reached(&self, chain: &[PathBuf]) -> usize {
+        chain
+            .iter()
+            .rposition(|entry| self.yielded.contains(entry))
+            .unwrap_or(0)
+    }
+
+    fn vanished_on(&self, chain: &[PathBuf]) -> bool {
+        chain.iter().any(|entry| self.vanished.contains(entry))
+    }
+
+    fn unlistable_on(&self, target: &Target) -> Option<anyhow::Error> {
+        target.chain.iter().find_map(|entry| {
+            self.unlistable.get(entry).map(|why| {
+                anyhow::anyhow!(
+                    "cannot list {entry:?} to evaluate the ignore rules for {:?}: {why}",
+                    target.abs
+                )
+            })
+        })
+    }
+}
+
+/// One walk from `root_abs` restricted to the chains of `targets`: each
+/// directory on any of them is listed once, and nothing else is descended.
 ///
 /// Only rule files that cannot be compiled are tolerated, as the cold walk
-/// tolerates them. A directory in the chain the walk could not list is a walk
-/// that did not run, not one that missed the target, so it is an error; one
-/// that was not there to list moved under the walk and is reported as
-/// `disturbed`. Neither may be counted as the miss an ignored file causes.
-fn walk_target_chain(root_abs: &Path, chain: &[PathBuf]) -> anyhow::Result<ChainWalk> {
-    let target_abs = chain.last().map_or(root_abs, PathBuf::as_path);
+/// tolerates them. A directory above a target the walk could not list is a
+/// walk that did not run for that target, not one that missed it, so the
+/// target's answer is an error; one that was not there to list moved under the
+/// walk. Neither may be counted as the miss an ignored file causes. A failure
+/// at the root fails the whole walk.
+fn walk_chains(root_abs: &Path, targets: &[&Target]) -> anyhow::Result<ChainsWalk> {
+    let mut above: HashSet<PathBuf> = HashSet::new();
+    let mut wanted: HashSet<PathBuf> = HashSet::new();
+    for target in targets {
+        wanted.insert(target.abs.clone());
+        above.extend(
+            target.chain[..target.chain.len().saturating_sub(1)]
+                .iter()
+                .cloned(),
+        );
+    }
+    let above = std::sync::Arc::new(above);
+    let wanted = std::sync::Arc::new(wanted);
     let problems = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let walk_root = root_abs.to_path_buf();
-    let walk_target = target_abs.to_path_buf();
-    let walker = walk_builder_with_filter(
-        root_abs,
-        Some(std::sync::Arc::clone(&problems)),
-        move |entry| {
-            let p = entry.path();
-            p == walk_root
-                || p == walk_target
-                || (walk_target.starts_with(p)
-                    && entry.file_type().is_some_and(|kind| kind.is_dir()))
-        },
-    )
-    .build();
+    let walker = {
+        let (walk_root, above, wanted) = (
+            root_abs.to_path_buf(),
+            std::sync::Arc::clone(&above),
+            std::sync::Arc::clone(&wanted),
+        );
+        walk_builder_with_filter(
+            root_abs,
+            Some(std::sync::Arc::clone(&problems)),
+            move |entry| {
+                let p = entry.path();
+                p == walk_root
+                    || wanted.contains(p)
+                    || (above.contains(p) && entry.file_type().is_some_and(|kind| kind.is_dir()))
+            },
+        )
+        .build()
+    };
 
-    let mut admitted = false;
-    let mut reached = 0;
-    let mut disturbed = false;
+    let mut walk = ChainsWalk {
+        yielded: HashSet::new(),
+        vanished: HashSet::new(),
+        unlistable: HashMap::new(),
+        problems: Vec::new(),
+    };
     for result in walker {
         match result {
             Ok(entry) => {
                 if let Some(err) = entry.error() {
                     push_ignore_error(&mut recover_lock(&problems), err, None);
                 }
-                // Only an entry that *is* the chain entry at its depth counts,
-                // so nothing else the walk yields can misalign the stamps
-                // [`walk_was_disturbed`] compares.
-                let depth = entry.depth();
-                if chain
-                    .get(depth)
-                    .is_some_and(|expected| entry.path() == expected)
-                {
-                    reached = reached.max(depth);
-                }
-                if entry.path() == target_abs {
-                    admitted = true;
-                    break;
-                }
+                walk.yielded.insert(entry.path().to_path_buf());
             }
             Err(err) => {
                 let failed_at = walk_error_path(&err);
@@ -1167,33 +1339,25 @@ fn walk_target_chain(root_abs: &Path, chain: &[PathBuf]) -> anyhow::Result<Chain
                     return Err(err.into());
                 }
                 if let (Some(io), Some(path)) = (err.io_error(), failed_at) {
-                    if chain.iter().any(|entry| entry == path) {
+                    if above.contains(path) {
                         if io.kind() == std::io::ErrorKind::NotFound {
-                            disturbed = true;
-                            continue;
+                            walk.vanished.insert(path.to_path_buf());
+                        } else {
+                            walk.unlistable.insert(path.to_path_buf(), err.to_string());
                         }
-                        let message = format!(
-                            "cannot list {path:?} to evaluate the ignore rules for {target_abs:?}"
-                        );
-                        return Err(anyhow::Error::new(err).context(message));
+                        continue;
                     }
                 }
                 push_ignore_error(&mut recover_lock(&problems), &err, None);
             }
         }
     }
-    let mut deduped = Vec::new();
     for msg in recover_lock(&problems).iter() {
-        if !deduped.contains(msg) {
-            deduped.push(msg.clone());
+        if !walk.problems.contains(msg) {
+            walk.problems.push(msg.clone());
         }
     }
-    Ok(ChainWalk {
-        admitted,
-        reached,
-        disturbed,
-        problems: deduped,
-    })
+    Ok(walk)
 }
 
 fn push_ignore_error(
@@ -3281,6 +3445,66 @@ mod ignore_walk_stability_tests {
             "tolerating sibling churn, an ignored file that held still was not settled: \
              {tolerant:?}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A batch answers every path exactly as asking for it alone does, across
+    /// every kind of answer: ignored, not ignored, absent, a child of an
+    /// ignored directory (present and absent), a negated rule, and a nested
+    /// `.gitignore` applying to its own directory and below.
+    #[test]
+    fn a_batch_and_single_paths_agree_on_every_kind_of_verdict() {
+        use super::{ignore_verdict_with, ignore_verdicts_with};
+        let root = scratch_repo("batch-agrees");
+        std::fs::write(root.join(".gitignore"), "*.env\n!keep.env\nbuild/\n").unwrap();
+        for (path, body) in [
+            ("secret.env", "S=1\n"),
+            ("keep.env", "K=1\n"),
+            ("main.py", "x = 1\n"),
+            ("build/out.py", "x = 1\n"),
+            ("sub/.gitignore", "local_*.py\n"),
+            ("sub/local_x.py", "x = 1\n"),
+            ("sub/kept.py", "x = 1\n"),
+            ("sub/deeper/local_y.py", "x = 1\n"),
+            ("sub/deeper/kept.py", "x = 1\n"),
+        ] {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, body).unwrap();
+        }
+        let expected = [
+            ("secret.env", Some(true)),
+            ("keep.env", Some(false)),
+            ("main.py", Some(false)),
+            ("gone.py", Some(false)),
+            ("build/out.py", Some(true)),
+            ("build/gone.py", Some(true)),
+            ("build", Some(true)),
+            ("sub/local_x.py", Some(true)),
+            ("sub/kept.py", Some(false)),
+            ("sub/deeper/local_y.py", Some(true)),
+            ("sub/deeper/kept.py", Some(false)),
+            ("sub/deeper/gone.py", Some(false)),
+        ];
+        let paths: Vec<PathBuf> = expected.iter().map(|(path, _)| root.join(path)).collect();
+        let batch = ignore_verdicts_with(&root, &paths, SiblingChurn::Disturbs).unwrap();
+        assert_eq!(batch.len(), paths.len());
+        for ((path, ignored), from_batch) in expected.iter().zip(batch) {
+            let from_batch = from_batch.unwrap();
+            let alone = ignore_verdict_with(&root, &root.join(path), false, SiblingChurn::Disturbs)
+                .unwrap();
+            assert_eq!(
+                from_batch, alone,
+                "{path}: the batch and a single ask disagree"
+            );
+            assert_eq!(from_batch.ignored(), *ignored, "{path}: {from_batch:?}");
+            let absent = path.contains("gone");
+            assert_eq!(
+                matches!(from_batch, IgnoreVerdict::Absent { .. }),
+                absent,
+                "{path}: {from_batch:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
