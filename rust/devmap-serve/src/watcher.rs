@@ -52,6 +52,9 @@ pub(crate) struct IgnoreRuleStamp {
     kind: RuleEntryKind,
     len: Option<u64>,
     modified: Option<SystemTime>,
+    /// The inode, on unix: a save by rename can keep the length and land
+    /// inside one modification-time tick, and only the new inode shows it.
+    ino: Option<u64>,
 }
 
 impl IgnoreRuleStamp {
@@ -65,8 +68,20 @@ impl IgnoreRuleStamp {
             kind: RuleEntryKind::Missing,
             len: None,
             modified: None,
+            ino: None,
         }
     }
+}
+
+#[cfg(unix)]
+fn inode(metadata: &std::fs::Metadata) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Some(metadata.ino())
+}
+
+#[cfg(not(unix))]
+fn inode(_: &std::fs::Metadata) -> Option<u64> {
+    None
 }
 
 /// Stamp one rule or boundary file. A file is stamped by length and
@@ -78,6 +93,7 @@ pub(crate) fn stamp_ignore_rule(rule: PathBuf) -> anyhow::Result<IgnoreRuleStamp
             kind: RuleEntryKind::File,
             len: Some(metadata.len()),
             modified: metadata.modified().ok(),
+            ino: inode(&metadata),
         }),
         Ok(metadata) => Ok(IgnoreRuleStamp {
             path: rule,
@@ -88,6 +104,7 @@ pub(crate) fn stamp_ignore_rule(rule: PathBuf) -> anyhow::Result<IgnoreRuleStamp
             },
             len: None,
             modified: None,
+            ino: inode(&metadata),
         }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             Ok(IgnoreRuleStamp::missing(rule))
@@ -2893,6 +2910,41 @@ mod tests {
             held.values().filter(|&&rechecks| rechecks == 0).count(),
             10 - asked,
             "a path carried over is charged no recheck: {held:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A save by rename (write a temporary file, rename it over the rule)
+    /// can keep the length, and land inside one modification-time tick of the
+    /// file it replaces; the new inode is what tells the two apart.
+    #[cfg(unix)]
+    #[test]
+    fn a_same_length_save_by_rename_changes_the_rule_stamp() {
+        let root = scratch_root("rename-save");
+        std::fs::create_dir_all(&root).unwrap();
+        let rule = root.join(".gitignore");
+        std::fs::write(&rule, "a.py\n").unwrap();
+        let modified = std::fs::metadata(&rule).unwrap().modified().unwrap();
+        let before = stamp_ignore_rule(rule.clone()).unwrap();
+        let saved = root.join(".gitignore.tmp");
+        std::fs::write(&saved, "b.py\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&saved)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        std::fs::rename(&saved, &rule).unwrap();
+        let metadata = std::fs::metadata(&rule).unwrap();
+        assert_eq!(
+            (metadata.len(), metadata.modified().unwrap()),
+            (5, modified),
+            "fixture precondition: same length, same modification time"
+        );
+        let after = stamp_ignore_rule(rule.clone()).unwrap();
+        assert_ne!(
+            before, after,
+            "a save by rename left the rule's stamp unchanged"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
