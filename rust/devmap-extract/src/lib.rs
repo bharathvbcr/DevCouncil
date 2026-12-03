@@ -742,7 +742,71 @@ pub fn is_gitignored(root: &Path, path: &Path, is_dir: bool) -> anyhow::Result<b
 pub fn is_gitignored_reporting(
     root: &Path,
     path: &Path,
+    is_dir: bool,
+) -> anyhow::Result<(bool, Vec<String>)> {
+    is_gitignored_observed(root, path, is_dir, &mut |_| {})
+}
+
+/// Where in [`is_gitignored_observed`] a probe is being called. A test uses it
+/// to change the tree at exactly the moments a concurrent editor can.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalkPhase {
+    BeforeWalk,
+    AfterWalk,
+}
+
+/// How many times an existing path's walk is repeated before the answer is
+/// given up as undecidable. Two consecutive misses over an unmoved entry are
+/// what an *ignored* verdict needs, so three attempts tolerate one disturbed
+/// observation.
+const IGNORE_WALK_ATTEMPTS: usize = 3;
+
+/// What identifies one directory entry across a walk: it changes when the entry
+/// is replaced, renamed, or rewritten, which is the whole of what a concurrent
+/// editor does to a source file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EntryStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: (i64, i64),
+}
+
+/// The stamp of `path`, or `None` when nothing is there. Any other failure
+/// is an error: "I could not look" is not "it is absent".
+fn entry_stamp(path: &Path) -> anyhow::Result<Option<EntryStamp>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            #[cfg(unix)]
+            let stamp = {
+                use std::os::unix::fs::MetadataExt;
+                EntryStamp {
+                    len: meta.len(),
+                    modified: meta.modified().ok(),
+                    ino: meta.ino(),
+                    ctime: (meta.ctime(), meta.ctime_nsec()),
+                }
+            };
+            #[cfg(not(unix))]
+            let stamp = EntryStamp {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            };
+            Ok(Some(stamp))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(anyhow::Error::new(error)
+            .context(format!("cannot stat {path:?} to evaluate its ignore rules"))),
+    }
+}
+
+fn is_gitignored_observed(
+    root: &Path,
+    path: &Path,
     _is_dir: bool,
+    probe: &mut dyn FnMut(WalkPhase),
 ) -> anyhow::Result<(bool, Vec<String>)> {
     let root_abs = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let target_abs = resolve_target_under_root(root, &root_abs, path)?;
@@ -750,22 +814,61 @@ pub fn is_gitignored_reporting(
         return Ok((false, Vec::new()));
     }
 
-    if fs::symlink_metadata(&target_abs).is_ok() {
+    // "Ignored" is a *negative* observation: the walk never yielded the entry.
+    // A walk that reads a directory while an editor renames or replaces the
+    // entry can fail to yield it just as it does for an ignored one, and the
+    // watcher caches this verdict per path until a rule file changes. One
+    // missed read therefore silently dropped every later edit to the file (the
+    // 128-worktree capacity run lost an editor's new symbol this way). So an
+    // existing entry is called ignored only after two consecutive walks both
+    // missed it with the entry itself unmoved across them; an entry that moved
+    // is walked again, and one that will not hold still is undecidable (an
+    // error, which the watcher fails open on and does not cache).
+    let mut misses = 0;
+    for _ in 0..IGNORE_WALK_ATTEMPTS {
+        let Some(before) = entry_stamp(&target_abs)? else {
+            return absent_entry_verdict(&root_abs, &target_abs);
+        };
+        probe(WalkPhase::BeforeWalk);
         let (admitted, problems) = walk_target_chain(&root_abs, &target_abs)?;
-        return Ok((!admitted, problems));
+        probe(WalkPhase::AfterWalk);
+        if admitted {
+            return Ok((false, problems));
+        }
+        match entry_stamp(&target_abs)? {
+            None => return absent_entry_verdict(&root_abs, &target_abs),
+            Some(after) if after == before => {
+                misses += 1;
+                if misses == 2 {
+                    return Ok((true, problems));
+                }
+            }
+            Some(_) => misses = 0,
+        }
     }
+    anyhow::bail!(
+        "{target_abs:?} kept changing while its ignore rules were evaluated, so whether it is \
+         ignored cannot be told"
+    )
+}
 
-    // Deleted / absent path: `WalkBuilder` only visits entries that exist on
-    // disk, so check the deepest existing ancestor through `walk_builder`
-    // first. If an existing ancestor directory is ignored, the deleted path
-    // under it is ignored; otherwise fail open so deletion reconciliation can
-    // reconcile any previously indexed row.
+/// The verdict for a path with nothing at it.
+///
+/// Deleted / absent path: `WalkBuilder` only visits entries that exist on
+/// disk, so check the deepest existing ancestor through `walk_builder`
+/// first. If an existing ancestor directory is ignored, the deleted path
+/// under it is ignored; otherwise fail open so deletion reconciliation can
+/// reconcile any previously indexed row.
+fn absent_entry_verdict(
+    root_abs: &Path,
+    target_abs: &Path,
+) -> anyhow::Result<(bool, Vec<String>)> {
     let deepest_existing = target_abs
         .ancestors()
-        .find(|ancestor| ancestor.starts_with(&root_abs) && fs::symlink_metadata(ancestor).is_ok())
-        .unwrap_or(&root_abs);
+        .find(|ancestor| ancestor.starts_with(root_abs) && fs::symlink_metadata(ancestor).is_ok())
+        .unwrap_or(root_abs);
     if deepest_existing != root_abs {
-        let (admitted, problems) = walk_target_chain(&root_abs, deepest_existing)?;
+        let (admitted, problems) = walk_target_chain(root_abs, deepest_existing)?;
         return Ok((!admitted, problems));
     }
     Ok((false, Vec::new()))
@@ -2416,5 +2519,108 @@ mod direct_input_bounds {
         assert!(extraction.calls.is_empty());
         let at_limit = "#".repeat(super::MAX_SOURCE_BYTES as usize);
         assert!(!super::extract_file("boundary.py", &at_limit).is_parse_failure());
+    }
+}
+
+#[cfg(test)]
+mod ignore_walk_stability_tests {
+    use super::{is_gitignored_observed, WalkPhase};
+    use std::path::{Path, PathBuf};
+
+    fn scratch_repo(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "devmap-ignore-stability-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored.py\n").unwrap();
+        std::fs::write(root.join("agent.py"), "def owner(): pass\n").unwrap();
+        std::fs::write(root.join("ignored.py"), "x = 1\n").unwrap();
+        root.canonicalize().unwrap()
+    }
+
+    fn away(root: &Path) -> PathBuf {
+        root.join("agent.away")
+    }
+
+    /// An editor's rename-away-and-back, landing around the walk.
+    fn hide_during_walk(root: &Path, phase: WalkPhase) {
+        match phase {
+            WalkPhase::BeforeWalk => std::fs::rename(root.join("agent.py"), away(root)).unwrap(),
+            WalkPhase::AfterWalk => std::fs::rename(away(root), root.join("agent.py")).unwrap(),
+        }
+    }
+
+    /// The walk missed a source file because it was renamed away while the
+    /// walk read its directory, and it was back by the time anyone looked. That
+    /// is not an ignore verdict.
+    #[test]
+    fn a_walk_that_missed_a_moving_file_is_walked_again_not_called_ignored() {
+        let root = scratch_repo("missed-once");
+        let mut calls = 0;
+        let (ignored, _) = is_gitignored_observed(&root, &root.join("agent.py"), false, &mut |phase| {
+            if calls < 2 {
+                hide_during_walk(&root, phase);
+            }
+            calls += 1;
+        })
+        .unwrap();
+        assert!(
+            !ignored,
+            "a source file that no rule names was called ignored because one walk missed it"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A file gone when the walk ends is the absent-path case: fail open.
+    #[test]
+    fn a_file_that_vanished_under_the_walk_is_not_called_ignored() {
+        let root = scratch_repo("vanished");
+        let mut calls = 0;
+        let (ignored, _) = is_gitignored_observed(&root, &root.join("agent.py"), false, &mut |phase| {
+            if calls == 0 {
+                assert_eq!(phase, WalkPhase::BeforeWalk);
+                std::fs::remove_file(root.join("agent.py")).unwrap();
+            }
+            calls += 1;
+        })
+        .unwrap();
+        assert!(!ignored);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An entry that will not hold still across any attempt is undecidable, and
+    /// says so: the watcher fails open on an error and caches nothing.
+    #[test]
+    fn an_entry_that_never_holds_still_is_undecidable_not_ignored() {
+        let root = scratch_repo("churning");
+        let verdict = is_gitignored_observed(&root, &root.join("agent.py"), false, &mut |phase| {
+            hide_during_walk(&root, phase);
+        });
+        assert!(
+            verdict.is_err(),
+            "a path whose every walk was disturbed got a verdict: {verdict:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Positive control: a rule that names the file still ignores it, and an
+    /// unnamed one still is not, with nothing moving.
+    #[test]
+    fn a_stable_file_keeps_its_ignore_verdict() {
+        let root = scratch_repo("stable");
+        let verdict = |name: &str| {
+            is_gitignored_observed(&root, &root.join(name), false, &mut |_| {})
+                .unwrap()
+                .0
+        };
+        assert!(verdict("ignored.py"));
+        assert!(!verdict("agent.py"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
