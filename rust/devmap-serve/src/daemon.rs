@@ -254,6 +254,8 @@ pub struct Daemon {
     store: Arc<Store>,
     root: std::path::PathBuf,
     batch_limit: usize,
+    /// Where the drain's ignore verdicts come from; a test substitutes one.
+    ignore_verdicts: DrainVerdictSource,
     idle_poll: Duration,
     ipc_path: std::path::PathBuf,
     /// How long the daemon may sit with no IPC request, no pending work and
@@ -525,6 +527,7 @@ impl Daemon {
             store: Arc::new(store),
             root,
             batch_limit: DEFAULT_DRAIN_BATCH_LIMIT,
+            ignore_verdicts: devmap_extract::ignore_verdicts_with,
             idle_poll: Duration::from_secs(2),
             ipc_path,
             max_idle: None,
@@ -731,6 +734,13 @@ impl Daemon {
 
     pub fn with_batch_limit(mut self, batch_limit: usize) -> Self {
         self.batch_limit = batch_limit.max(1);
+        self
+    }
+
+    /// Ask the drain's ignore verdicts of `source` instead of the kernel.
+    #[cfg(test)]
+    fn with_ignore_verdicts(mut self, source: DrainVerdictSource) -> Self {
+        self.ignore_verdicts = source;
         self
     }
 
@@ -968,7 +978,15 @@ impl Daemon {
         pending: &str,
     ) -> anyhow::Result<PendingDelta> {
         let policy = PathPolicy::for_root(root);
-        self.collect_pending_path_with_policy(root, previous, pending, &policy, &read_stable_source)
+        let verdicts = DrainVerdicts::none(self.ignore_verdicts);
+        self.collect_pending_path_with_policy(
+            root,
+            previous,
+            pending,
+            &policy,
+            &verdicts,
+            &read_stable_source,
+        )
     }
 
     /// [`Self::collect_pending_path`] with the source read injected.
@@ -986,17 +1004,24 @@ impl Daemon {
         read_source: &dyn Fn(&std::path::Path, &str) -> anyhow::Result<String>,
     ) -> anyhow::Result<PendingDelta> {
         let policy = PathPolicy::for_root(root);
-        self.collect_pending_path_with_policy(root, previous, pending, &policy, read_source)
+        let verdicts = DrainVerdicts::none(self.ignore_verdicts);
+        self.collect_pending_path_with_policy(
+            root,
+            previous,
+            pending,
+            &policy,
+            &verdicts,
+            read_source,
+        )
     }
 
-    fn collect_pending_path_with_policy(
+    /// The path a queue entry names, under the canonical `root`, or why it
+    /// names none: a parent traversal, or a place outside the root.
+    fn pending_candidate(
         &self,
         root: &std::path::Path,
-        previous: &[devmap_extract::Extraction],
         pending: &str,
-        policy: &PathPolicy,
-        read_source: &dyn Fn(&std::path::Path, &str) -> anyhow::Result<String>,
-    ) -> anyhow::Result<PendingDelta> {
+    ) -> anyhow::Result<std::path::PathBuf> {
         let raw = std::path::Path::new(pending);
         if raw
             .components()
@@ -1020,6 +1045,19 @@ impl Daemon {
                 root
             );
         }
+        Ok(candidate)
+    }
+
+    fn collect_pending_path_with_policy(
+        &self,
+        root: &std::path::Path,
+        previous: &[devmap_extract::Extraction],
+        pending: &str,
+        policy: &PathPolicy,
+        verdicts: &DrainVerdicts,
+        read_source: &dyn Fn(&std::path::Path, &str) -> anyhow::Result<String>,
+    ) -> anyhow::Result<PendingDelta> {
+        let candidate = self.pending_candidate(root, pending)?;
 
         // The key this name is stored under, decided before anything else, as
         // the cold walk decides it. A pending entry is a `&str`, so the name is
@@ -1116,7 +1154,7 @@ impl Daemon {
             // had its removal queued, its recreation dropped as ignored, and
             // then every file under it indexed here. So the directory meets the
             // same check a queued file does, first.
-            match ignored_at_drain(root, &candidate).map_err(|error| {
+            match verdicts.ignored(root, &candidate).map_err(|error| {
                 error.context(format!(
                     "cannot evaluate the ignore rules for queued directory {relative:?}"
                 ))
@@ -1299,7 +1337,7 @@ impl Daemon {
             delta.deleted.insert(relative);
             return Ok(delta);
         }
-        match ignored_at_drain(root, &candidate).map_err(|error| {
+        match verdicts.ignored(root, &candidate).map_err(|error| {
             error.context(format!(
                 "cannot evaluate the ignore rules for queued {relative:?}"
             ))
@@ -1428,13 +1466,29 @@ impl Daemon {
         // inside the watched tree or open a write transaction when there is no
         // claimable work. When work is present we acquire the writer lock and
         // re-claim below so a racing `devmap build` cannot invalidate our base.
-        if self
-            .store
-            .claim_pending_batch(self.batch_limit.min(1))?
-            .is_empty()
-        {
+        let unlocked_claims = self.store.claim_pending_batch(self.batch_limit)?;
+        if unlocked_claims.is_empty() {
             return Ok(0);
         }
+        let root = self.root.canonicalize().map_err(|error| {
+            anyhow::anyhow!("cannot canonicalize daemon root {:?}: {error}", self.root)
+        })?;
+        // The ignore check every queued path meets is a question about the
+        // tree, not the store, so it is answered here, before the writer lock,
+        // which is then held for the store's reads and writes alone. Answered
+        // for the whole batch at once: one walk lists each directory the batch
+        // touches once, where a check per path walked from the root per path
+        // (about 1.8 ms each on this repository's shape, all of it under the
+        // lock). The file is read after its check, under the lock, as before;
+        // a path queued between this read of the queue and the claim below is
+        // asked on its own when it is reached.
+        let candidates: Vec<std::path::PathBuf> = unlocked_claims
+            .iter()
+            .filter(|claim| claim.path != crate::watcher::GIT_HEAD_SENTINEL)
+            .filter_map(|claim| self.pending_candidate(&root, &claim.path).ok())
+            .collect();
+        drop(unlocked_claims);
+        let verdicts = DrainVerdicts::for_paths(self.ignore_verdicts, &root, &candidates);
         // Serialize the complete read/compute/publish cycle. Taking this only
         // at persistence lets a competing build replace the base generation
         // after this drain has read it, invalidating its carry-forward.
@@ -1470,9 +1524,6 @@ impl Daemon {
         // such failures quarantined the entire batch, which is precisely the
         // count of permanently stuck rows measured on this repository's store.
 
-        let root = self.root.canonicalize().map_err(|error| {
-            anyhow::anyhow!("cannot canonicalize daemon root {:?}: {error}", self.root)
-        })?;
         let previous = self.store.latest_extractions()?;
         let mut affected = std::collections::BTreeSet::new();
         let mut deleted = std::collections::BTreeSet::new();
@@ -1544,6 +1595,7 @@ impl Daemon {
                 &previous,
                 pending,
                 &policy,
+                &verdicts,
                 &read_stable_source,
             ) {
                 Ok(delta) => {
@@ -2875,8 +2927,16 @@ fn repo_relative_key(relative: &str) -> Result<String, &'static str> {
     Ok(relative.to_string())
 }
 
-/// Whether the cold walk would leave this existing file out, asked once, at the
-/// one point a queued file is read for extraction.
+/// Where the drain's ignore verdicts come from:
+/// [`devmap_extract::ignore_verdicts_with`], unless a test substitutes one.
+type DrainVerdictSource = fn(
+    &std::path::Path,
+    &[std::path::PathBuf],
+    devmap_extract::SiblingChurn,
+) -> anyhow::Result<Vec<anyhow::Result<devmap_extract::IgnoreVerdict>>>;
+
+/// Whether the cold walk would leave each queued path out, worked out for a
+/// whole drain batch at once, before the writer lock is taken.
 ///
 /// The watcher's filter cannot be the only check: it judges each event, and a
 /// queue entry can outlive the judgment that let it in. The removal of an
@@ -2885,26 +2945,96 @@ fn repo_relative_key(relative: &str) -> Result<String, &'static str> {
 /// path is in place by the time the drain reads it, and the watcher dropping
 /// the recreation as ignored did not stop the drain indexing it.
 ///
-/// `Some(true)` reconciles the path as removed, which is what a full build of
-/// the tree holds for it. `None` is a path that stayed unsettled even read
-/// with sibling churn tolerated, which a file no rule names does only while it
-/// is itself moving: neither extracted nor reconciled. `Err` is a check that
-/// could not run, retried and then quarantined like any other question here
-/// that cannot be answered.
-fn ignored_at_drain(
-    root: &std::path::Path,
-    candidate: &std::path::Path,
-) -> anyhow::Result<Option<bool>> {
-    if let Some(ignored) = devmap_extract::ignore_verdict(root, candidate, false)?.ignored() {
-        return Ok(Some(ignored));
+/// An answer is `Some(true)` (reconcile the path as removed, which is what a
+/// full build of the tree holds for it), `Some(false)` (read it), `None` (still
+/// unsettled even with sibling churn tolerated, which a file no rule names is
+/// only while it is itself moving: neither read nor reconciled), or an error:
+/// a check that could not run, retried and then quarantined like any other
+/// question the drain cannot answer.
+struct DrainVerdicts {
+    source: DrainVerdictSource,
+    known: std::collections::HashMap<std::path::PathBuf, Result<Option<bool>, String>>,
+}
+
+impl DrainVerdicts {
+    /// Nothing worked out yet: every path is asked on its own.
+    fn none(source: DrainVerdictSource) -> Self {
+        Self {
+            source,
+            known: std::collections::HashMap::new(),
+        }
     }
-    Ok(devmap_extract::ignore_verdict_with(
-        root,
-        candidate,
-        false,
-        devmap_extract::SiblingChurn::Tolerated,
-    )?
-    .ignored())
+
+    /// Answers for `candidates`: one batch read strictly, then one more,
+    /// tolerating sibling churn, for the ones that did not settle.
+    fn for_paths(
+        source: DrainVerdictSource,
+        root: &std::path::Path,
+        candidates: &[std::path::PathBuf],
+    ) -> Self {
+        let mut verdicts = Self::none(source);
+        if candidates.is_empty() {
+            return verdicts;
+        }
+        let unsettled = verdicts.ask(root, candidates, devmap_extract::SiblingChurn::Disturbs);
+        if !unsettled.is_empty() {
+            verdicts.ask(root, &unsettled, devmap_extract::SiblingChurn::Tolerated);
+        }
+        verdicts
+    }
+
+    /// Record the answers `source` gives for `paths`; return the paths it
+    /// could not settle, which are recorded only when `churn` is the last read.
+    fn ask(
+        &mut self,
+        root: &std::path::Path,
+        paths: &[std::path::PathBuf],
+        churn: devmap_extract::SiblingChurn,
+    ) -> Vec<std::path::PathBuf> {
+        let last = churn == devmap_extract::SiblingChurn::Tolerated;
+        let mut unsettled = Vec::new();
+        match (self.source)(root, paths, churn) {
+            Err(error) => {
+                let message = format!("{error:#}");
+                for path in paths {
+                    self.known.insert(path.clone(), Err(message.clone()));
+                }
+            }
+            Ok(answers) => {
+                for (path, answer) in paths.iter().zip(answers) {
+                    match answer {
+                        Err(error) => {
+                            self.known.insert(path.clone(), Err(format!("{error:#}")));
+                        }
+                        Ok(verdict) => match verdict.ignored() {
+                            None if !last => unsettled.push(path.clone()),
+                            ignored => {
+                                self.known.insert(path.clone(), Ok(ignored));
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        unsettled
+    }
+
+    /// The answer for `candidate`. A path the batch did not include — queued
+    /// after the batch was read — is asked on its own, by the same rules.
+    fn ignored(
+        &self,
+        root: &std::path::Path,
+        candidate: &std::path::Path,
+    ) -> anyhow::Result<Option<bool>> {
+        let answer = match self.known.get(candidate) {
+            Some(answer) => answer.clone(),
+            None => Self::for_paths(self.source, root, &[candidate.to_path_buf()])
+                .known
+                .remove(candidate)
+                .unwrap_or_else(|| Err(format!("no ignore verdict was given for {candidate:?}"))),
+        };
+        answer.map_err(|message| anyhow::anyhow!("{message}"))
+    }
 }
 
 /// The delta for a changed name discovery refuses, as a cold build of the tree
@@ -6116,6 +6246,113 @@ mod tests {
             "the failure must say which check could not run: {error:#}"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The drain's undecided branch, deterministically: a queued file whose
+    /// ignore check stays unsettled even tolerating sibling churn is neither
+    /// read nor reconciled. Its rows stay as they were and its claim is
+    /// acknowledged.
+    #[test]
+    fn a_queued_file_with_no_ignore_verdict_keeps_its_rows_and_is_not_read() {
+        let (root, daemon) = drained_store("drain-undecided");
+        let daemon = daemon.with_ignore_verdicts(|_, paths, _| {
+            Ok(paths
+                .iter()
+                .map(|_| Ok(devmap_extract::IgnoreVerdict::Unsettled))
+                .collect())
+        });
+        let main_rows = |daemon: &Daemon| {
+            daemon
+                .store
+                .latest_extractions()
+                .unwrap()
+                .into_iter()
+                .find(|extraction| extraction.file_path == "main.py")
+                .map(|extraction| format!("{extraction:?}"))
+        };
+        let before = main_rows(&daemon);
+        assert!(before.is_some(), "precondition: main.py is indexed");
+        fs::write(
+            root.join("main.py"),
+            "def main():\n    return 1\n\ndef added():\n    return 2\n",
+        )
+        .unwrap();
+        daemon
+            .store
+            .enqueue_pending_paths(&[root.join("main.py").display().to_string()])
+            .unwrap();
+        daemon.drain_pending_batch().unwrap();
+        assert_eq!(
+            main_rows(&daemon),
+            before,
+            "a file with no ignore verdict was read or reconciled"
+        );
+        assert!(
+            matches!(daemon.store.queued_path_count(), Ok(0)),
+            "the undecided path's claim must be acknowledged, not retried"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    std::thread_local! {
+        /// The store whose writer lock [`lock_is_free`] probes.
+        static PROBED_STORE: std::cell::RefCell<Option<std::path::PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+        /// Whether the writer lock was free each time the drain asked for verdicts.
+        static LOCK_FREE_WHEN_ASKED: std::cell::RefCell<Vec<bool>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// A verdict source that records whether the store's writer lock could be
+    /// taken by another thread at the moment it was asked, then answers as the
+    /// kernel does.
+    fn lock_is_free(
+        root: &std::path::Path,
+        paths: &[std::path::PathBuf],
+        churn: devmap_extract::SiblingChurn,
+    ) -> anyhow::Result<Vec<anyhow::Result<devmap_extract::IgnoreVerdict>>> {
+        let db = PROBED_STORE.with(|store| store.borrow().clone()).unwrap();
+        let free = std::thread::spawn(move || {
+            Store::lock_writer_at(&db, std::time::Duration::ZERO).is_ok()
+        })
+        .join()
+        .unwrap();
+        LOCK_FREE_WHEN_ASKED.with(|asked| asked.borrow_mut().push(free));
+        devmap_extract::ignore_verdicts_with(root, paths, churn)
+    }
+
+    /// The batch's ignore verdicts are worked out before the drain takes the
+    /// store's writer lock, so the lock is held for the store's work alone.
+    #[test]
+    fn the_drain_asks_for_ignore_verdicts_before_it_takes_the_writer_lock() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("devmap-verdicts-unlocked-{stamp}"));
+        let root = base.join("repo");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join("a.py"), "def a():\n    return 1\n").unwrap();
+        fs::write(root.join("b.py"), "def b():\n    return 1\n").unwrap();
+        let db = base.join("devmap.sqlite");
+        let store = Store::open(&db).unwrap();
+        store
+            .enqueue_pending_paths(&[
+                root.join("a.py").display().to_string(),
+                root.join("b.py").display().to_string(),
+            ])
+            .unwrap();
+        PROBED_STORE.with(|probed| *probed.borrow_mut() = Some(db.clone()));
+        LOCK_FREE_WHEN_ASKED.with(|asked| asked.borrow_mut().clear());
+        let daemon = Daemon::new(store, root.clone()).with_ignore_verdicts(lock_is_free);
+        assert_eq!(daemon.drain_pending_batch().unwrap(), 2);
+        let asked = LOCK_FREE_WHEN_ASKED.with(|asked| asked.borrow().clone());
+        assert_eq!(
+            asked,
+            vec![true],
+            "the batch must be asked once, with the writer lock not yet held"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     /// The daemon resolves through tsconfig `paths`, and a config-only edit
