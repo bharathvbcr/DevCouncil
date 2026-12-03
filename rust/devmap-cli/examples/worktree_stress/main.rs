@@ -588,6 +588,9 @@ fn execute(
         let daemon_logs = &daemon_logs;
         parallel(args.build_workers, (0..n).collect(), |i| {
             let deadline = Instant::now() + Duration::from_secs(120);
+            // What the last poll saw, so a worktree that never converges says
+            // why: work still queued, an edit never indexed, or a stale name.
+            let mut last = String::from("no snapshot was read");
             while Instant::now() < deadline {
                 if let Some(status) = daemons[i].lock().expect("child").try_wait()? {
                     return Err(daemon_exited(i, "resync", status, &daemon_logs[i]));
@@ -601,6 +604,13 @@ fn execute(
                 let expected: std::collections::HashSet<String> = (0..2)
                     .map(|a| format!("owner_w{i}_a{a}_r{cycle}"))
                     .collect();
+                let mut missing: Vec<&String> = expected.difference(&names).collect();
+                missing.sort();
+                last = format!(
+                    "pending={}, missing={missing:?}, must_disappear present={}",
+                    snap.pending,
+                    names.contains("must_disappear")
+                );
                 if snap.pending == 0
                     && expected.is_subset(&names)
                     && !names.contains("must_disappear")
@@ -612,7 +622,11 @@ fn execute(
                 }
                 thread::sleep(Duration::from_millis(100));
             }
-            bail!("worktree {i} did not converge after round {cycle}")
+            bail!(
+                "worktree {i} did not converge after round {cycle} within 120 s; last poll: \
+                 {last}; daemon log tail:\n{}",
+                log_tail(&daemon_logs[i], 8192)
+            )
         })?;
 
         let pids: Vec<String> = active
@@ -769,6 +783,22 @@ fn ready_one(
 /// The error for daemon `i` exiting during `phase`, carrying its exit status
 /// and the end of its own log. A log that cannot be read is said so, not
 /// reported as empty.
+/// The last `bytes` of a daemon's log, for a failure report; a log that
+/// cannot be read says so instead.
+fn log_tail(log_path: &Path, bytes: u64) -> String {
+    let tail = File::open(log_path).and_then(|mut log| {
+        let len = log.metadata()?.len();
+        log.seek(SeekFrom::Start(len.saturating_sub(bytes)))?;
+        let mut buf = Vec::new();
+        log.read_to_end(&mut buf)?;
+        Ok(buf)
+    });
+    match tail {
+        Ok(buf) => String::from_utf8_lossy(&buf).into_owned(),
+        Err(error) => format!("(log {} could not be read: {error})", log_path.display()),
+    }
+}
+
 fn daemon_exited(i: usize, phase: &str, status: ExitStatus, log_path: &Path) -> anyhow::Error {
     let tail = File::open(log_path).and_then(|mut log| {
         let len = log.metadata()?.len();
