@@ -1264,6 +1264,29 @@ impl Daemon {
             delta.deleted.insert(relative);
             return Ok(delta);
         }
+        match ignored_at_drain(root, &candidate).map_err(|error| {
+            error.context(format!(
+                "cannot evaluate the ignore rules for queued {relative:?}"
+            ))
+        })? {
+            Some(false) => {}
+            Some(true) => {
+                info!(
+                    "queued source {relative:?} is excluded by the ignore rules; reconciling it \
+                     as removed, as a full build of this tree would, rather than indexing it"
+                );
+                delta.deleted.insert(relative);
+                return Ok(delta);
+            }
+            None => {
+                warn!(
+                    "queued source {relative:?} kept moving through every ignore check, even \
+                     reading changes beside it as churn; leaving its rows as they were rather \
+                     than indexing what is most likely an ignored file"
+                );
+                return Ok(PendingDelta::default());
+            }
+        }
         let source = match read_source(&canonical, &relative) {
             Ok(source) => source,
             Err(error) => return vanished(error),
@@ -2815,6 +2838,38 @@ fn repo_relative_key(relative: &str) -> Result<String, &'static str> {
         return Err(BACKSLASH_NAME_REFUSAL);
     }
     Ok(relative.to_string())
+}
+
+/// Whether the cold walk would leave this existing file out, asked once, at the
+/// one point a queued file is read for extraction.
+///
+/// The watcher's filter cannot be the only check: it judges each event, and a
+/// queue entry can outlive the judgment that let it in. The removal of an
+/// ignored file answers "not ignored" — nothing is there, so deletion
+/// reconciliation may run — and the path is queued; a file recreated at the
+/// path is in place by the time the drain reads it, and the watcher dropping
+/// the recreation as ignored did not stop the drain indexing it.
+///
+/// `Some(true)` reconciles the path as removed, which is what a full build of
+/// the tree holds for it. `None` is a path that stayed unsettled even read
+/// with sibling churn tolerated, which a file no rule names does only while it
+/// is itself moving: neither extracted nor reconciled. `Err` is a check that
+/// could not run, retried and then quarantined like any other question here
+/// that cannot be answered.
+fn ignored_at_drain(
+    root: &std::path::Path,
+    candidate: &std::path::Path,
+) -> anyhow::Result<Option<bool>> {
+    if let Some(ignored) = devmap_extract::ignore_verdict(root, candidate, false)?.ignored() {
+        return Ok(Some(ignored));
+    }
+    Ok(devmap_extract::ignore_verdict_with(
+        root,
+        candidate,
+        false,
+        devmap_extract::SiblingChurn::Tolerated,
+    )?
+    .ignored())
 }
 
 /// The delta for a changed name discovery refuses, as a cold build of the tree
@@ -5895,6 +5950,40 @@ mod tests {
         let daemon = Daemon::new(store, root.clone());
         assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
         (root, daemon)
+    }
+
+    /// The removal of an ignored file is queued (its verdict, from nothing
+    /// being there, fails open so the drain can drop any rows), and the file is
+    /// recreated before the drain runs. The watcher dropped the recreation as
+    /// ignored; the drain must not then read the queued path, find a file and
+    /// index it. One ignore check at the point a queued file is read.
+    #[test]
+    fn a_queued_path_the_rules_ignore_is_reconciled_as_removed_not_extracted() {
+        let (root, daemon) = drained_store("drain-ignored");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".gitignore"), "secret.py\n").unwrap();
+        fs::write(root.join("secret.py"), "def leaked():\n    return 1\n").unwrap();
+        daemon
+            .store
+            .enqueue_pending_paths(&[root.join("secret.py").display().to_string()])
+            .unwrap();
+        daemon.drain_pending_batch().unwrap();
+        let indexed: Vec<String> = daemon
+            .store
+            .latest_extractions()
+            .unwrap()
+            .into_iter()
+            .map(|extraction| extraction.file_path)
+            .collect();
+        assert!(
+            !indexed.iter().any(|path| path == "secret.py"),
+            "the drain indexed a file the ignore rules exclude: {indexed:?}"
+        );
+        assert!(
+            indexed.iter().any(|path| path == "main.py"),
+            "positive control: the ordinary file stays indexed: {indexed:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// The daemon resolves through tsconfig `paths`, and a config-only edit
