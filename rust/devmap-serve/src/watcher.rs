@@ -29,11 +29,69 @@ const MAX_UNSETTLED_RECHECKS: u32 = 3;
 /// verdicts on the watch loop are exposed to in the same way.
 const STOP_RECHECK_BUDGET: Duration = Duration::from_secs(2);
 
+/// What is at a rule or boundary file's path, as far as the rules care.
+///
+/// A boundary marker (`.git`, `.jj`) is usually a directory, and one
+/// appearing or going away moves what the rules say as surely as an edit to a
+/// `.gitignore` does; a stamp that read every non-file as "nothing there" could
+/// not see it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuleEntryKind {
+    Missing,
+    File,
+    Directory,
+    Other,
+}
+
+/// One rule or boundary file as it stood when a verdict was read under it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct IgnoreRuleStamp {
+pub(crate) struct IgnoreRuleStamp {
     path: PathBuf,
+    kind: RuleEntryKind,
     len: Option<u64>,
     modified: Option<SystemTime>,
+}
+
+impl IgnoreRuleStamp {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn missing(path: PathBuf) -> Self {
+        Self {
+            path,
+            kind: RuleEntryKind::Missing,
+            len: None,
+            modified: None,
+        }
+    }
+}
+
+/// Stamp one rule or boundary file. A file is stamped by length and
+/// modification time; anything else by what it is.
+pub(crate) fn stamp_ignore_rule(rule: PathBuf) -> anyhow::Result<IgnoreRuleStamp> {
+    match std::fs::metadata(&rule) {
+        Ok(metadata) if metadata.is_file() => Ok(IgnoreRuleStamp {
+            path: rule,
+            kind: RuleEntryKind::File,
+            len: Some(metadata.len()),
+            modified: metadata.modified().ok(),
+        }),
+        Ok(metadata) => Ok(IgnoreRuleStamp {
+            path: rule,
+            kind: if metadata.is_dir() {
+                RuleEntryKind::Directory
+            } else {
+                RuleEntryKind::Other
+            },
+            len: None,
+            modified: None,
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(IgnoreRuleStamp::missing(rule))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[derive(Debug)]
@@ -92,31 +150,10 @@ impl Default for IgnoreVerdictCache {
 }
 
 impl IgnoreVerdictCache {
-    fn stamp_rule(rule: PathBuf) -> anyhow::Result<IgnoreRuleStamp> {
-        match std::fs::metadata(&rule) {
-            Ok(metadata) if metadata.is_file() => Ok(IgnoreRuleStamp {
-                path: rule,
-                len: Some(metadata.len()),
-                modified: metadata.modified().ok(),
-            }),
-            Ok(_) => Ok(IgnoreRuleStamp {
-                path: rule,
-                len: None,
-                modified: None,
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(IgnoreRuleStamp {
-                path: rule,
-                len: None,
-                modified: None,
-            }),
-            Err(error) => Err(error.into()),
-        }
-    }
-
     fn rule_stamps(root: &Path, path: &Path, is_dir: bool) -> anyhow::Result<Vec<IgnoreRuleStamp>> {
         ignore_rule_files(root, path, is_dir)?
             .into_iter()
-            .map(Self::stamp_rule)
+            .map(stamp_ignore_rule)
             .collect()
     }
 
@@ -193,15 +230,12 @@ impl IgnoreVerdictCache {
     }
 
     fn path_policy(&mut self, root: &Path) -> &PathPolicy {
-        let git_entry_stamp = Self::stamp_rule(root.join(".git")).unwrap_or(IgnoreRuleStamp {
-            path: root.join(".git"),
-            len: None,
-            modified: None,
-        });
+        let git_entry_stamp = stamp_ignore_rule(root.join(".git"))
+            .unwrap_or_else(|_| IgnoreRuleStamp::missing(root.join(".git")));
         let git_index_stamp = git_metadata(root)
             .ok()
             .flatten()
-            .and_then(|meta| Self::stamp_rule(meta.git_dir.join("index")).ok());
+            .and_then(|meta| stamp_ignore_rule(meta.git_dir.join("index")).ok());
         let env_stamp = PathPolicy::from_env().rule_set_stamp();
         let needs_rebuild = !matches!(
             &self.policy_cache,
@@ -2775,6 +2809,25 @@ mod tests {
             "stopping queued an unsettled path"
         );
         assert!(!buffer.holds_paths());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A boundary marker (`.git`, `.jj`) is a directory or a gitfile, and its
+    /// appearing or going away moves what the rules say: `vendor/.git` takes
+    /// `vendor/` out from under the root's `.gitignore`. So a rule entry's
+    /// stamp must tell a directory from nothing at all.
+    #[test]
+    fn a_rule_entry_stamp_tells_a_directory_from_nothing() {
+        let root = scratch_root("stamp-kind");
+        std::fs::create_dir_all(root.join("vendor")).unwrap();
+        let marker = root.join("vendor/.git");
+        let missing = stamp_ignore_rule(marker.clone()).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        let directory = stamp_ignore_rule(marker.clone()).unwrap();
+        assert_ne!(
+            missing, directory,
+            "a boundary directory appearing left its stamp unchanged"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
