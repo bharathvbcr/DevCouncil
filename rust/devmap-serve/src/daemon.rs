@@ -1480,9 +1480,10 @@ impl Daemon {
         // touches once, where a check per path walked from the root per path
         // (about 1.8 ms each on this repository's shape, all of it under the
         // lock). That puts the lock wait and the rest of the batch between a
-        // path's check and its read, which used to be adjacent. So an answer
-        // taken while nothing was at the path is not kept (see
-        // `DrainVerdicts::for_paths`); a rule edited in that window is answered
+        // path's check and its read, which used to be adjacent. So a path with
+        // nothing at it is not asked about here, and one that reappears is
+        // asked on its own when it is reached (see `DrainVerdicts::for_paths`);
+        // a rule edited in that window is answered
         // by the whole-tree rescan the watcher queues for every rule edit; and
         // a path queued between this read of the queue and the claim below is
         // asked on its own when it is reached.
@@ -2979,12 +2980,26 @@ impl DrainVerdicts {
     /// asked about, and recreated while the drain waited for the lock was
     /// indexed on the strength of it. Such paths are asked again on their own
     /// when they are reached.
+    ///
+    /// For the same reason a path with nothing at it now is not put in the
+    /// batch at all, by the stat the drain's own existence check makes: its
+    /// answer would be dropped, and working one out walks its parent, which
+    /// for a mass delete (a branch switch, an `rm -rf`) is most of the cost
+    /// of the drain. One that reappears before the drain reaches it is asked
+    /// on its own then.
     fn for_paths(
         source: DrainVerdictSource,
         root: &std::path::Path,
         candidates: &[std::path::PathBuf],
     ) -> Self {
-        Self::answered(source, root, candidates, false)
+        let present: Vec<std::path::PathBuf> = candidates
+            .iter()
+            .filter(|candidate| {
+                !matches!(std::fs::metadata(candidate), Err(error) if path_is_absent(&error))
+            })
+            .cloned()
+            .collect();
+        Self::answered(source, root, &present, false)
     }
 
     fn answered(
@@ -6388,6 +6403,74 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    /// A batch of queued files that are all gone costs no ignore walk at all:
+    /// not before the writer lock, where an absent path is left out of the
+    /// batch, and not under it, where the drain never asks about a path it
+    /// found nothing at. A mass delete (a branch switch, an `rm -rf`) drains
+    /// at the cost of its stats.
+    #[test]
+    fn a_batch_of_deleted_files_asks_for_no_verdict_under_the_writer_lock() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("devmap-verdicts-deleted-{stamp}"));
+        let root = base.join("repo");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let names = ["a.py", "b.py", "pkg/c.py", "pkg/d.py"];
+        for name in names {
+            let file = root.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "def f():\n    return 1\n").unwrap();
+        }
+        let db = base.join("devmap.sqlite");
+        let store = Store::open(&db).unwrap();
+        store
+            .enqueue_pending_paths(&[root.display().to_string()])
+            .unwrap();
+        PROBED_STORE.with(|probed| *probed.borrow_mut() = Some(db.clone()));
+        let daemon = Daemon::new(store, root.clone()).with_ignore_verdicts(lock_is_free);
+        while daemon.drain_pending_batch().unwrap() > 0 {}
+        let indexed = |daemon: &Daemon| -> Vec<String> {
+            let mut files: Vec<String> = daemon
+                .store
+                .latest_extractions()
+                .unwrap()
+                .into_iter()
+                .map(|extraction| extraction.file_path)
+                .collect();
+            files.sort();
+            files
+        };
+        assert_eq!(indexed(&daemon), ["a.py", "b.py", "pkg/c.py", "pkg/d.py"]);
+        for name in names {
+            fs::remove_file(root.join(name)).unwrap();
+        }
+        daemon
+            .store
+            .enqueue_pending_paths(
+                &names
+                    .iter()
+                    .map(|name| root.join(name).display().to_string())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        LOCK_FREE_WHEN_ASKED.with(|asked| asked.borrow_mut().clear());
+        while daemon.drain_pending_batch().unwrap() > 0 {}
+        let asked = LOCK_FREE_WHEN_ASKED.with(|asked| asked.borrow().clone());
+        assert_eq!(
+            asked,
+            Vec::<bool>::new(),
+            "deleted paths must cost no ignore walk, before the writer lock or under it \
+             (true: asked with the lock free; false: asked holding it)"
+        );
+        assert!(
+            indexed(&daemon).is_empty(),
+            "the deleted files' rows must be removed"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
     std::thread_local! {
         /// A file [`answer_then_recreate`] writes once it has answered.
         static RECREATE_AFTER_ASKING: std::cell::RefCell<Option<std::path::PathBuf>> =
@@ -6419,9 +6502,16 @@ mod tests {
         let secret = root.join("secret.py");
         RECREATE_AFTER_ASKING.with(|file| *file.borrow_mut() = Some(secret.clone()));
         let daemon = daemon.with_ignore_verdicts(answer_then_recreate);
+        // `main.py` is there to be asked about, so the batch is read before the
+        // lock and the file reappears after it, as it would while the drain
+        // waits for the lock.
+        fs::write(root.join("main.py"), "def main():\n    return 2\n").unwrap();
         daemon
             .store
-            .enqueue_pending_paths(&[secret.display().to_string()])
+            .enqueue_pending_paths(&[
+                root.join("main.py").display().to_string(),
+                secret.display().to_string(),
+            ])
             .unwrap();
         daemon.drain_pending_batch().unwrap();
         assert!(
