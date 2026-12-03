@@ -1154,11 +1154,13 @@ impl Daemon {
             // had its removal queued, its recreation dropped as ignored, and
             // then every file under it indexed here. So the directory meets the
             // same check a queued file does, first.
-            match verdicts.ignored(root, &candidate, true).map_err(|error| {
-                error.context(format!(
-                    "cannot evaluate the ignore rules for queued directory {relative:?}"
-                ))
-            })? {
+            match verdicts
+                .ignored(root, &candidate, true, &canonical)
+                .map_err(|error| {
+                    error.context(format!(
+                        "cannot evaluate the ignore rules for queued directory {relative:?}"
+                    ))
+                })? {
                 Some(false) => {}
                 Some(true) => {
                     info!(
@@ -1337,11 +1339,13 @@ impl Daemon {
             delta.deleted.insert(relative);
             return Ok(delta);
         }
-        match verdicts.ignored(root, &candidate, false).map_err(|error| {
-            error.context(format!(
-                "cannot evaluate the ignore rules for queued {relative:?}"
-            ))
-        })? {
+        match verdicts
+            .ignored(root, &candidate, false, &canonical)
+            .map_err(|error| {
+                error.context(format!(
+                    "cannot evaluate the ignore rules for queued {relative:?}"
+                ))
+            })? {
             Some(false) => {}
             Some(true) => {
                 info!(
@@ -1485,8 +1489,11 @@ impl Daemon {
         // `DrainVerdicts`): a path with nothing at it is not asked about here;
         // the rule and boundary files are stamped again once the lock is held,
         // and a change sends the whole batch back to be asked under it; a path
-        // whose type changed, or that was queued again since this read of the
-        // queue, is asked on its own where the drain reaches it.
+        // whose type or resolution changed, or that was queued again since this
+        // read of the queue, is asked on its own where the drain reaches it. A
+        // rule edited after the stamps are taken again, during the drain itself,
+        // is healed by the whole-tree rescan the watcher queues for every rule
+        // edit.
         let candidates: Vec<std::path::PathBuf> = unlocked_claims
             .iter()
             .filter(|claim| claim.path != crate::watcher::GIT_HEAD_SENTINEL)
@@ -2990,12 +2997,22 @@ type DrainVerdictSource = fn(
 /// compared where the drain reaches it, and the drain forgets the answer for a
 /// path queued again since (see [`Self::forget`]). Whatever fails one of those
 /// is asked again under the lock.
+/// What a queued path was when its verdict was asked: the type of what it
+/// names and the path it resolved to. An ancestor swapped for a link (`rm -r
+/// x; ln -s build x`) leaves the leaf a file but moves what the drain reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Resolved {
+    is_dir: bool,
+    canonical: std::path::PathBuf,
+}
+
 struct DrainVerdicts {
     source: DrainVerdictSource,
     known: std::collections::HashMap<std::path::PathBuf, Result<Option<bool>, String>>,
-    /// Whether each path put in the batch was a directory then. A path with no
-    /// type here (its stat failed) is asked again where the drain reaches it.
-    was_dir: std::collections::HashMap<std::path::PathBuf, bool>,
+    /// What each path put in the batch was then: whether a directory, and
+    /// what it resolved to. A path with nothing here (its stat or its
+    /// resolution failed) is asked again where the drain reaches it.
+    resolved: std::collections::HashMap<std::path::PathBuf, Resolved>,
     /// The rule and boundary files the answers were read under, stamped
     /// before they were asked; `None` when one could not be stamped, which no
     /// later stamp can be shown to match.
@@ -3008,7 +3025,7 @@ impl DrainVerdicts {
         Self {
             source,
             known: std::collections::HashMap::new(),
-            was_dir: std::collections::HashMap::new(),
+            resolved: std::collections::HashMap::new(),
             rules: Some(Vec::new()),
         }
     }
@@ -3035,12 +3052,20 @@ impl DrainVerdicts {
         root: &std::path::Path,
         candidates: &[std::path::PathBuf],
     ) -> Self {
-        let mut was_dir = std::collections::HashMap::new();
+        let mut resolved = std::collections::HashMap::new();
         let mut present = Vec::new();
         for candidate in candidates {
             match std::fs::metadata(candidate) {
                 Ok(metadata) => {
-                    was_dir.insert(candidate.clone(), metadata.is_dir());
+                    if let Ok(canonical) = candidate.canonicalize() {
+                        resolved.insert(
+                            candidate.clone(),
+                            Resolved {
+                                is_dir: metadata.is_dir(),
+                                canonical,
+                            },
+                        );
+                    }
                     present.push(candidate.clone());
                 }
                 Err(error) if path_is_absent(&error) => {}
@@ -3051,7 +3076,7 @@ impl DrainVerdicts {
         // seen as a change too.
         let rules = Self::stamp_rules(root, &present);
         let mut verdicts = Self::answered(source, root, &present, false);
-        verdicts.was_dir = was_dir;
+        verdicts.resolved = resolved;
         verdicts.rules = rules;
         verdicts
     }
@@ -3100,7 +3125,7 @@ impl DrainVerdicts {
     /// replaced by a newer one.
     fn forget(&mut self, candidate: &std::path::Path) {
         self.known.remove(candidate);
-        self.was_dir.remove(candidate);
+        self.resolved.remove(candidate);
     }
 
     fn answered(
@@ -3175,19 +3200,24 @@ impl DrainVerdicts {
     }
 
     /// The answer for `candidate`, which the drain found to be a directory or
-    /// not as `is_dir` says. A path the batch did not include — queued after
-    /// the batch was read, or with nothing at it then — or one whose type has
-    /// changed since is asked on its own, by the same rules: `build/` names
-    /// directories only, and the answer for a file named `build` says nothing
-    /// about the directory that replaced it.
+    /// not as `is_dir` says, resolving to `canonical`. A path the batch did
+    /// not include — queued after the batch was read, or with nothing at it
+    /// then — or one whose type or resolution has changed since is asked on its
+    /// own, by the same rules: `build/` names directories only, so the answer
+    /// for a file named `build` says nothing about the directory that replaced
+    /// it, and a path read through a link swapped in for an ancestor is not the
+    /// path that was asked about.
     fn ignored(
         &self,
         root: &std::path::Path,
         candidate: &std::path::Path,
         is_dir: bool,
+        canonical: &std::path::Path,
     ) -> anyhow::Result<Option<bool>> {
-        let recorded = match (self.known.get(candidate), self.was_dir.get(candidate)) {
-            (Some(answer), Some(&was_dir)) if was_dir == is_dir => Some(answer.clone()),
+        let recorded = match (self.known.get(candidate), self.resolved.get(candidate)) {
+            (Some(answer), Some(then)) if then.is_dir == is_dir && then.canonical == canonical => {
+                Some(answer.clone())
+            }
             _ => None,
         };
         let answer = match recorded {
@@ -6715,9 +6745,23 @@ mod tests {
                 "queued {queued:?} put an ignored directory's file in the graph: {indexed:?}"
             );
         }
-        // A link to a file is transparent, to the cold walk and the drain
-        // alike: `devmap build` of this tree indexes `link.py`, under its own
-        // name, with the bytes it points at inside `build/`.
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Pins parity with `devmap build` as it stands, not the rule that an
+    /// ignored file is never indexed: a link to a file is transparent to the
+    /// cold walk, which indexes `link.py` under its own name with the bytes it
+    /// points at inside the ignored `build/`, and the drain does the same.
+    /// Whether a link into an ignored directory should be indexed at all is an
+    /// open owner decision; if it changes, both paths change together.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_an_ignored_file_is_indexed_as_devmap_build_indexes_it_today() {
+        let (root, daemon) = drained_store("drain-link-to-ignored-file");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".gitignore"), "build/\n").unwrap();
+        fs::create_dir_all(root.join("build/sub")).unwrap();
+        fs::write(root.join("build/sub/gen.py"), "def gen():\n    return 1\n").unwrap();
         std::os::unix::fs::symlink("build/sub/gen.py", root.join("link.py")).unwrap();
         daemon
             .store
@@ -6725,6 +6769,46 @@ mod tests {
             .unwrap();
         while daemon.drain_pending_batch().unwrap() > 0 {}
         assert_eq!(indexed_paths(&daemon), ["link.py", "main.py"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A path's answer is about what it resolved to when asked. `x/` is a
+    /// real directory then, and `x/gen.py` is not ignored; before the lock
+    /// `x` is swapped for a link to the ignored `build/`. The drain now reads
+    /// `build/gen.py` under the name `x/gen.py`, which `devmap build` never
+    /// indexes (it does not descend a link), so the answer must be asked again.
+    #[cfg(unix)]
+    #[test]
+    fn an_ancestor_swapped_for_a_link_since_it_was_asked_is_asked_again() {
+        let (root, daemon) = drained_store("drain-ancestor-swapped");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".gitignore"), "build/\n").unwrap();
+        fs::create_dir_all(root.join("build")).unwrap();
+        fs::write(root.join("build/gen.py"), "def hidden():\n    return 1\n").unwrap();
+        fs::create_dir_all(root.join("x")).unwrap();
+        fs::write(root.join("x/gen.py"), "def shown():\n    return 1\n").unwrap();
+        let swapped = root.join("x");
+        AFTER_ANSWERING.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::remove_dir_all(&swapped).unwrap();
+                std::os::unix::fs::symlink("build", &swapped).unwrap();
+            }))
+        });
+        let daemon = daemon.with_ignore_verdicts(answer_between_hooks);
+        daemon
+            .store
+            .enqueue_pending_paths(&[root.join("x/gen.py").display().to_string()])
+            .unwrap();
+        while daemon.drain_pending_batch().unwrap() > 0 {}
+        assert!(
+            root.join("x").is_symlink(),
+            "fixture precondition: x is a link"
+        );
+        let indexed = indexed_paths(&daemon);
+        assert!(
+            !indexed.iter().any(|path| path.starts_with("x/")),
+            "a file read through a link swapped in after its answer was indexed: {indexed:?}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
