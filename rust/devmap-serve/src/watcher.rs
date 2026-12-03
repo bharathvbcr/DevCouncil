@@ -1412,6 +1412,7 @@ fn run_watch_loop<F: Fn(Vec<String>)>(
         backlog,
         debounce,
         FallbackState::disabled(),
+        IgnoreVerdictCache::default(),
         callback,
     );
 }
@@ -1425,10 +1426,10 @@ fn run_watch_loop_with_fallback<F: Fn(Vec<String>)>(
     backlog: &WatchBacklog,
     debounce: Duration,
     mut fallback: FallbackState,
+    mut ignore_cache: IgnoreVerdictCache,
     callback: F,
 ) {
     let mut buffer = DebounceBuffer::new(debounce, whole_tree_rescan(root));
-    let mut ignore_cache = IgnoreVerdictCache::default();
     let mut stop_requested = false;
 
     loop {
@@ -1829,6 +1830,7 @@ fn start_file_watcher_inner<P: AsRef<Path>, F: Fn(Vec<String>) + Send + 'static>
             &loop_backlog,
             debounce,
             fallback,
+            IgnoreVerdictCache::default(),
             callback,
         );
     });
@@ -2640,6 +2642,131 @@ mod tests {
             Some(vec![held])
         );
         assert!(!buffer.holds_paths());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Drive the real watch loop over one queued edit to `agent.py` with an
+    /// injected verdict source, stopping it after `stop_after`, and return
+    /// every batch it delivered.
+    fn loop_with_verdict(
+        tag: &str,
+        verdict: VerdictSource,
+        debounce: Duration,
+        stop_after: Duration,
+    ) -> (PathBuf, Vec<Vec<String>>) {
+        let root = scratch_root(tag);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join("agent.py"), "def owner(): pass\n").unwrap();
+        let (tx, rx) = sync_channel(WATCH_QUEUE_CAPACITY);
+        let overflowed = Arc::new(AtomicBool::new(false));
+        offer_watch_event(
+            &tx,
+            &overflowed,
+            &WatchBacklog::default(),
+            Ok(
+                notify::Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
+                    .add_path(root.join("agent.py")),
+            ),
+        );
+        let (stop_tx, stop_rx) = channel();
+        let (batches_tx, batches_rx) = channel();
+        let loop_root = root.clone();
+        let thread = std::thread::spawn(move || {
+            run_watch_loop_with_fallback(
+                &loop_root,
+                rx,
+                stop_rx,
+                &overflowed,
+                &WatchBacklog::default(),
+                debounce,
+                FallbackState::disabled(),
+                IgnoreVerdictCache {
+                    verdict,
+                    ..IgnoreVerdictCache::default()
+                },
+                move |paths| {
+                    let _ = batches_tx.send(paths);
+                },
+            );
+        });
+        std::thread::sleep(stop_after);
+        let _ = stop_tx.send(());
+        drop(tx);
+        thread.join().expect("the watch loop must stop cleanly");
+        (root, batches_rx.try_iter().collect())
+    }
+
+    /// Through the real loop: a path that never settles is held across the
+    /// event, the debounce releases and their rechecks, and is queued once the
+    /// rechecks run out — before the watcher is stopped.
+    #[test]
+    fn the_watch_loop_queues_a_never_settling_path_after_its_rechecks() {
+        let (root, batches) = loop_with_verdict(
+            "loop-never-settles",
+            |_, _, _| Ok(IgnoreVerdict::Unsettled),
+            Duration::from_millis(50),
+            Duration::from_secs(3),
+        );
+        assert_eq!(
+            batches,
+            vec![vec![root.join("agent.py").to_string_lossy().into_owned()]],
+            "the held path must reach the queue exactly once, after its rechecks"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Through the real loop: stopping is the last release, so a path still
+    /// held is queued then. The debounce outlives the test, so the delivery
+    /// can only be the stop path's.
+    #[test]
+    fn the_watch_loop_queues_a_held_path_when_it_is_told_to_stop() {
+        let (root, batches) = loop_with_verdict(
+            "loop-held-at-stop",
+            |_, _, _| Ok(IgnoreVerdict::Unsettled),
+            Duration::from_secs(30),
+            Duration::from_millis(900),
+        );
+        assert_eq!(
+            batches,
+            vec![vec![root.join("agent.py").to_string_lossy().into_owned()]],
+            "a held path must not go away with the watcher"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    static SETTLES_IGNORED_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    /// Through the real loop: a path held because it was moving, which then
+    /// settles as ignored at its first recheck, is never queued.
+    #[test]
+    fn the_watch_loop_drops_a_held_path_that_settles_ignored() {
+        fn unsettled_then_ignored(_: &Path, _: &Path, _: bool) -> anyhow::Result<IgnoreVerdict> {
+            Ok(
+                if SETTLES_IGNORED_CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+                    IgnoreVerdict::Unsettled
+                } else {
+                    IgnoreVerdict::Settled {
+                        ignored: true,
+                        problems: Vec::new(),
+                    }
+                },
+            )
+        }
+        let (root, batches) = loop_with_verdict(
+            "loop-settles-ignored",
+            unsettled_then_ignored,
+            Duration::from_millis(50),
+            Duration::from_secs(1),
+        );
+        assert!(
+            SETTLES_IGNORED_CALLS.load(Ordering::SeqCst) >= 2,
+            "the held path was never asked again"
+        );
+        assert!(
+            batches.is_empty(),
+            "a held path that settled as ignored was queued: {batches:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

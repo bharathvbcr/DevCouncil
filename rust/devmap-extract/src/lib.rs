@@ -2713,7 +2713,7 @@ mod direct_input_bounds {
 
 #[cfg(test)]
 mod ignore_walk_stability_tests {
-    use super::{is_gitignored_observed, EntryStamp, IgnoreVerdict, WalkPhase};
+    use super::{is_gitignored_observed, IgnoreVerdict, WalkPhase};
     use std::path::{Path, PathBuf};
 
     fn scratch_repo(tag: &str) -> PathBuf {
@@ -3010,6 +3010,7 @@ mod ignore_walk_stability_tests {
     #[cfg(unix)]
     #[test]
     fn an_entry_recreated_under_a_reused_inode_has_moved() {
+        use super::EntryStamp;
         let at = |secs| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
         let before = EntryStamp {
             modified: Some(at(100)),
