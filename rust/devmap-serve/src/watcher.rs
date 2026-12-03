@@ -8,7 +8,7 @@ use std::sync::Arc;
 #[cfg(target_os = "macos")]
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use devmap_extract::{
     git_metadata, global_excludes_path, ignore_rule_files, ignore_verdict_with, is_cache_directory,
@@ -23,11 +23,13 @@ const MAX_IGNORE_CACHE_ENTRIES: usize = 8_192;
 /// tolerates sibling churn, and a path still unsettled then is let go.
 const MAX_UNSETTLED_RECHECKS: u32 = 3;
 
-/// How long stopping may spend asking held paths again. Each answer is a few
-/// stats and walks, so the budget is checked between paths; it cannot cut
-/// short one blocked syscall (a hung network mount), which the per-event
-/// verdicts on the watch loop are exposed to in the same way.
-const STOP_RECHECK_BUDGET: Duration = Duration::from_secs(2);
+/// How long one release of the debounce buffer may spend asking held paths
+/// again. Each answer is a few stats and walks, so the budget is checked
+/// between paths; it cannot cut short one blocked syscall (a hung network
+/// mount), which the per-event verdicts on the watch loop are exposed to in the
+/// same way. An ordinary release carries the paths it did not reach to the next
+/// one; stopping, which has no next one, drops them.
+const RECHECK_BUDGET: Duration = Duration::from_secs(2);
 
 /// What is at a rule or boundary file's path, as far as the rules care.
 ///
@@ -475,9 +477,11 @@ impl DebounceBuffer {
 /// [`MAX_UNSETTLED_RECHECKS`], or when `last_chance` says the watcher is
 /// stopping and no later release will come — is [`Attempt::Last`]: it
 /// tolerates sibling churn, and a path that still has no answer is dropped
-/// with a warning, never queued. Stopping spends at most
-/// [`STOP_RECHECK_BUDGET`] asking; paths it did not reach are dropped and
-/// named the same way.
+/// with a warning, never queued. A release spends at most [`RECHECK_BUDGET`]
+/// asking. The paths an ordinary release did not reach stay held as they were,
+/// with no recheck counted, for the next release; the ones ahead of them use up
+/// their rechecks and leave, so every held path is reached. Stopping drops the
+/// ones it did not reach and names them the same way.
 fn release_batch(
     root: &Path,
     batch: Option<Batch>,
@@ -490,12 +494,18 @@ fn release_batch(
         unsettled,
     } = batch?;
     let now = Instant::now();
-    let deadline = now + STOP_RECHECK_BUDGET;
+    let deadline = now + RECHECK_BUDGET;
     let mut rechecked = false;
     let mut unasked = Vec::new();
+    let mut carried = 0usize;
     for (held, rechecks) in unsettled {
-        if last_chance && Instant::now() >= deadline {
-            unasked.push(held);
+        if Instant::now() >= deadline {
+            if last_chance {
+                unasked.push(held);
+            } else {
+                buffer.hold(held, rechecks, now);
+                carried += 1;
+            }
             continue;
         }
         let rechecks = rechecks.saturating_add(1);
@@ -513,10 +523,16 @@ fn release_batch(
             Admission::Refuse => {}
         }
     }
+    if carried > 0 {
+        debug!(
+            "{carried} held path(s) were not asked again within {RECHECK_BUDGET:?}; they stay \
+             held for the next release"
+        );
+    }
     if !unasked.is_empty() {
         warn!(
             "the watcher is stopping and {} held path(s) with no ignore verdict were not asked \
-             again within {STOP_RECHECK_BUDGET:?}; they are dropped, not queued: {:?}",
+             again within {RECHECK_BUDGET:?}; they are dropped, not queued: {:?}",
             unasked.len(),
             &unasked[..unasked.len().min(16)]
         );
@@ -2831,6 +2847,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    static SLOW_RELEASE_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    /// An ordinary release spends at most its budget asking held paths again;
+    /// the ones it did not reach stay held with their recheck counts as they
+    /// were, for the next release, rather than holding the watch loop.
+    #[test]
+    fn an_ordinary_release_asks_within_its_budget_and_carries_the_rest() {
+        fn slow(_: &Path, _: &Path, _: bool, _: SiblingChurn) -> anyhow::Result<IgnoreVerdict> {
+            SLOW_RELEASE_CALLS.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(400));
+            Ok(IgnoreVerdict::Unsettled)
+        }
+        let root = scratch_root("release-budget");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let mut cache = IgnoreVerdictCache {
+            verdict: slow,
+            ..IgnoreVerdictCache::default()
+        };
+        let mut buffer = DebounceBuffer::new(Duration::from_secs(2), whole_tree_rescan(&root));
+        for index in 0..10 {
+            let path = root.join(format!("held_{index}.py"));
+            std::fs::write(&path, "pass\n").unwrap();
+            buffer.hold(path.to_string_lossy().into_owned(), 0, Instant::now());
+        }
+        let started = Instant::now();
+        let released = release_batch(&root, buffer.flush(), &mut cache, &mut buffer, false);
+        let took = started.elapsed();
+        assert_eq!(released, None, "nothing settled, so nothing is delivered");
+        assert!(
+            took < Duration::from_secs(3),
+            "an ordinary release asked for {took:?}, past its budget"
+        );
+        let asked = SLOW_RELEASE_CALLS.load(Ordering::SeqCst);
+        assert!(asked < 10, "the budget did not cut the release short");
+        let held = buffer.flush().expect("every path is still held").unsettled;
+        assert_eq!(held.len(), 10, "a path was dropped: {held:?}");
+        assert_eq!(
+            held.values().filter(|&&rechecks| rechecks == 1).count(),
+            asked,
+            "each path asked counts one recheck: {held:?}"
+        );
+        assert_eq!(
+            held.values().filter(|&&rechecks| rechecks == 0).count(),
+            10 - asked,
+            "a path carried over is charged no recheck: {held:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The review's case on a real tree: `gen/` is not ignored, `*_pb2.py` is,
     /// and codegen keeps creating and removing siblings in `gen/`. At the last
     /// recheck and at stop, the ignored file is not queued.
@@ -2856,6 +2922,20 @@ mod tests {
                 }
             })
         };
+        // Precondition: the churn is visible to a strict read on this
+        // filesystem. Where it is not (a ctime too coarse to see a sibling come
+        // and go), the asking below never needs to tolerate anything and the
+        // test would pass without exercising it, so it fails here instead.
+        let strictly_unsettled = (0..5).any(|_| {
+            matches!(
+                ignore_verdict_with(&root, Path::new(&target), false, SiblingChurn::Disturbs),
+                Ok(IgnoreVerdict::Unsettled)
+            )
+        });
+        assert!(
+            strictly_unsettled,
+            "fixture precondition: no strict read of the file saw its siblings churn"
+        );
         let mut cache = IgnoreVerdictCache::default();
         let mut buffer = DebounceBuffer::new(Duration::from_secs(2), whole_tree_rescan(&root));
         buffer.hold(target.clone(), MAX_UNSETTLED_RECHECKS - 1, Instant::now());
@@ -2926,7 +3006,7 @@ mod tests {
             "all {calls} held paths were asked: the stop budget was not applied"
         );
         assert!(
-            took < STOP_RECHECK_BUDGET + Duration::from_secs(1),
+            took < RECHECK_BUDGET + Duration::from_secs(1),
             "stopping took {took:?} asking held paths"
         );
         let _ = std::fs::remove_dir_all(&root);
