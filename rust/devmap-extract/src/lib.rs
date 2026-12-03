@@ -859,10 +859,7 @@ fn is_gitignored_observed(
 /// first. If an existing ancestor directory is ignored, the deleted path
 /// under it is ignored; otherwise fail open so deletion reconciliation can
 /// reconcile any previously indexed row.
-fn absent_entry_verdict(
-    root_abs: &Path,
-    target_abs: &Path,
-) -> anyhow::Result<(bool, Vec<String>)> {
+fn absent_entry_verdict(root_abs: &Path, target_abs: &Path) -> anyhow::Result<(bool, Vec<String>)> {
     let deepest_existing = target_abs
         .ancestors()
         .find(|ancestor| ancestor.starts_with(root_abs) && fs::symlink_metadata(ancestor).is_ok())
@@ -2563,13 +2560,14 @@ mod ignore_walk_stability_tests {
     fn a_walk_that_missed_a_moving_file_is_walked_again_not_called_ignored() {
         let root = scratch_repo("missed-once");
         let mut calls = 0;
-        let (ignored, _) = is_gitignored_observed(&root, &root.join("agent.py"), false, &mut |phase| {
-            if calls < 2 {
-                hide_during_walk(&root, phase);
-            }
-            calls += 1;
-        })
-        .unwrap();
+        let (ignored, _) =
+            is_gitignored_observed(&root, &root.join("agent.py"), false, &mut |phase| {
+                if calls < 2 {
+                    hide_during_walk(&root, phase);
+                }
+                calls += 1;
+            })
+            .unwrap();
         assert!(
             !ignored,
             "a source file that no rule names was called ignored because one walk missed it"
@@ -2582,14 +2580,15 @@ mod ignore_walk_stability_tests {
     fn a_file_that_vanished_under_the_walk_is_not_called_ignored() {
         let root = scratch_repo("vanished");
         let mut calls = 0;
-        let (ignored, _) = is_gitignored_observed(&root, &root.join("agent.py"), false, &mut |phase| {
-            if calls == 0 {
-                assert_eq!(phase, WalkPhase::BeforeWalk);
-                std::fs::remove_file(root.join("agent.py")).unwrap();
-            }
-            calls += 1;
-        })
-        .unwrap();
+        let (ignored, _) =
+            is_gitignored_observed(&root, &root.join("agent.py"), false, &mut |phase| {
+                if calls == 0 {
+                    assert_eq!(phase, WalkPhase::BeforeWalk);
+                    std::fs::remove_file(root.join("agent.py")).unwrap();
+                }
+                calls += 1;
+            })
+            .unwrap();
         assert!(!ignored);
         let _ = std::fs::remove_dir_all(&root);
     }
