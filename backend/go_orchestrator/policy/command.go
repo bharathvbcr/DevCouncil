@@ -325,6 +325,12 @@ func (g CommandGate) evaluateSingleCommand(command string, task *dc.Task, depth 
 		return d
 	}
 	g.noteDirectoryChanges(&f, command, normalized, taskID)
+	// A command string handed to cmd.exe is judged command by command in place
+	// of the operand rung, which would read its /C as a path; see
+	// command_cmdexe.go.
+	if cs := readCmdString(shellWords(command)); cs.runs {
+		return g.judgeCmdString(&f, cs, normalized, task, taskID, depth)
+	}
 	g.noteUnverifiableOperands(&f, command, normalized, taskID)
 	if d, found := f.verdict(); found {
 		return d
@@ -348,6 +354,28 @@ func (f *clauseFindings) noteUnreadable(d Decision) {
 	if f.unreadable == nil {
 		f.unreadable = &d
 	}
+}
+
+// noteInner records the decision about a command the clause runs inside it —
+// a substitution span, a cmd /C string. A hard refusal for what that command
+// does is returned with stop=true, to be reported at once; an unreadable or
+// soft refusal and a warning are noted for verdict.
+func (f *clauseFindings) noteInner(d Decision) (hard Decision, stop bool) {
+	switch {
+	case d.Action == Deny && IsUnreadableRule(d.Rule):
+		f.noteUnreadable(d)
+	case d.Action == Deny && d.Severity == Hard:
+		return d, true
+	case d.Action == Deny:
+		if f.softInner == nil {
+			f.softInner = &d
+		}
+	case d.Action == Warn:
+		if f.warnDecision == nil {
+			f.warnDecision = &d
+		}
+	}
+	return Decision{}, false
 }
 
 // verdict reports the most important finding, if there is one: an unreadable
@@ -427,18 +455,9 @@ func (g CommandGate) judgeSubstitutions(f *clauseFindings, raw, normalized strin
 				// $(…) launders nothing.
 				d.Reason = fmt.Sprintf("Substituted command `%s` was denied: %s", clipForReason(span), d.Reason)
 				d.Target = normalized
-				switch {
-				case IsUnreadableRule(d.Rule):
-					f.noteUnreadable(d)
-				case d.Severity == Hard:
-					return d, true
-				case f.softInner == nil:
-					f.softInner = &d
-				}
-				continue
 			}
-			if d.Action == Warn && f.warnDecision == nil {
-				f.warnDecision = &d
+			if hard, stop := f.noteInner(d); stop {
+				return hard, true
 			}
 		}
 	}
