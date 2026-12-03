@@ -34,11 +34,12 @@ import (
 // !VAR! where delayed expansion is on), parentheses, quotes that do not
 // balance or that cmd.exe reads differently from sh (', "" and a backslash
 // before a quote), characters sh expands or splits on and cmd.exe passes
-// through ($, `, \, ;, #, ~, globs, braces, @, :), control and non-ASCII
+// through ($, `, \, ;, #, ~, globs, braces, @, :), , and = outside quotes
+// (where a .cmd or .bat script splits its parameters), control and non-ASCII
 // characters, a command word cmd.exe reads as one of its built-ins or splits
-// differently (cd.., echo., type, set, start, …), a word in another case, and
-// cmd itself inside the string. /K and every other switch are refused as
-// before.
+// differently (cd.., echo., type, set, start, …), a word in another case or
+// with an extension (the gate knows cp, not cp.exe), and cmd itself inside the
+// string. /K and every other switch are refused.
 //
 // What stays outside the model, and bounds what admitting a line here means:
 // AutoRun commands (cmd.exe runs them before the string unless /D is given;
@@ -47,7 +48,9 @@ import (
 // leave literal quote characters in a program's arguments; cmd.exe's rule that
 // keeps the outer quotes when the whole string names an executable whose name
 // holds a space (/S turns that rule off); and the current directory, which
-// cmd.exe searches for a program before PATH, as CreateProcess does.
+// cmd.exe searches for a program before PATH, as CreateProcess does; and what
+// a .cmd or .bat script a program name resolves to does with its arguments
+// (one that expands %~1 unquoted re-reads a quoted & | < > as operators).
 
 // cmdString is what reading one clause as a cmd.exe invocation found.
 type cmdString struct {
@@ -208,6 +211,12 @@ func cmdStringUnfaithful(s string) (RuleID, string) {
 			continue
 		}
 		switch c {
+		case ',', '=':
+			// A bare program name may resolve to a .cmd or .bat script, whose
+			// parameters split at , and = as well as at spaces, so `tool a,../x`
+			// would hand it ../x as an argument of its own while the gate judged
+			// one word. Quoted, they stay one parameter.
+			return reparse("holds `%c` outside quotes, where a batch script splits its arguments and sh does not", c)
 		case '<', '>':
 			next, reason := cmdRedirection(s, i)
 			if reason != "" {
@@ -298,34 +307,36 @@ func cmdCommandWordUnmodelled(segment string) (RuleID, string) {
 		return unmodelled("its command word is quoted or is a redirection, which cmd.exe resolves differently from sh; " +
 			"start the command with the bare program name")
 	}
-	if !cmdWordShape(word.text) {
-		return unmodelled("its command word `%s` is not a lower-case name of letters, digits, `_`, `.` and `-`; "+
-			"cmd.exe finds programs without regard to case and splits a name at characters sh does not, so name the "+
-			"program in lower case", word.text)
-	}
-	base, _, _ := strings.Cut(word.text, ".")
-	switch {
-	case base == "cmd":
+	name := word.text
+	if base, _, _ := strings.Cut(name, "."); base == "cmd" {
 		return RuleCommandReparse, "`cmd /C` runs `" + clipForReason(segment) + "`, a second cmd.exe, " +
 			"whose own command string the gate does not read. Run the commands directly."
-	case cmdBuiltins[base] && cmdModelledBuiltins[word.text]:
+	}
+	if !cmdWordShape(name) {
+		return unmodelled("its command word `%s` is not a bare lower-case name of letters, digits, `_` and `-`: "+
+			"cmd.exe finds programs without regard to case, reads `cd..` and `echo.` as its built-ins, and the "+
+			"gate knows what a program writes by its bare name (`cp`, not `cp.exe`), so name the program that way", name)
+	}
+	switch {
+	case cmdModelledBuiltins[name]:
 		return "", ""
-	case cmdBuiltins[base]:
-		return unmodelled("`%s` is cmd.exe's built-in `%s`, which the gate has no model of; run a program, "+
-			"or run the step without cmd /C", word.text, base)
-	case cmdNameCollisions[base]:
+	case cmdBuiltins[name]:
+		return unmodelled("`%s` is a cmd.exe built-in, which the gate has no model of; run a program, "+
+			"or run the step without cmd /C", name)
+	case cmdNameCollisions[name]:
 		return unmodelled("`%s` is a Windows program that writes files the gate's program of that name does not; "+
-			"run the step without cmd /C", word.text)
+			"run the step without cmd /C", name)
 	}
 	return "", ""
 }
 
-// cmdWordShape reports whether a command word is a lower-case program name.
+// cmdWordShape reports whether a command word is a bare lower-case program
+// name, with no extension.
 func cmdWordShape(word string) bool {
 	for i := 0; i < len(word); i++ {
 		c := word[i]
 		alnum := c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_'
-		if !alnum && (i == 0 || c != '.' && c != '-') {
+		if !alnum && (i == 0 || c != '-') {
 			return false
 		}
 	}

@@ -38,7 +38,7 @@ func TestCmdStringIsAdmittedWhenEveryCommandInItIs(t *testing.T) {
 		"cmd /C \"echo \\\"a & mytool ../x\\\" & exit 1\"",
 		// POSIX quoting of the outer word is read the way sh reads it.
 		"cmd /C 'echo a'' & exit 3'",
-		"cmd /C 'mytool src/main.go --flag=value, x+y'",
+		"cmd /C 'mytool src/main.go \"--flag=value,x\" x+y -o-'",
 	} {
 		d := gate.EvaluateCommand(command, cmdTestTask())
 		if d.Action == Deny {
@@ -179,6 +179,13 @@ func TestCmdStringRefusesWhatItCannotReadFaithfully(t *testing.T) {
 		"cmd /C 'echo.'",
 		"cmd /C 'echo/x'",
 		"cmd /C 'exit.exe'",
+		"cmd /C 'cp.exe a.txt b.txt'",
+		"cmd /C 'git.exe push --force'",
+		"cmd /C 'mytool.cmd x'",
+		// , and = split a batch script's parameters.
+		"cmd /C 'mytool a,../x'",
+		"cmd /C 'mytool .git=foo'",
+		"cmd /C 'mytool --out=../x'",
 		"cmd /C 'start mytool'",
 		"cmd /C 'call mytool'",
 		"cmd /C 'sort /O ../out in.txt'",

@@ -13,7 +13,7 @@ import (
 func TestCmdStringWritesFaceTheWriteGate(t *testing.T) {
 	g := newGate(t, nil)
 	task := testTask()
-	task.AllowedCommands = []string{"echo *", "exit *"}
+	task.AllowedCommands = []string{"echo *", "exit *", "cp *"}
 
 	for _, c := range []struct {
 		command string
@@ -23,6 +23,9 @@ func TestCmdStringWritesFaceTheWriteGate(t *testing.T) {
 		{"cmd /S /C \"echo x 2> ../err.log & exit 0\"", policy.RuleOutsideRoot},
 		{"cmd /C 'echo x > .env'", policy.RuleSecretPath},
 		{"cmd /C 'echo x > internal/other.go'", policy.RuleUnplannedScope},
+		// A file a command writes through its arguments, as on the line itself.
+		{"cmd /C 'cp a.txt internal/other.go'", policy.RuleUnplannedScope},
+		{"cmd /C 'echo hi & cp a.txt ../outside.txt'", policy.RuleOutsideRoot},
 	} {
 		d, err := g.EvaluateCommand(c.command, task)
 		if err != nil {
@@ -48,6 +51,8 @@ func TestCmdStringWritesFaceTheWriteGate(t *testing.T) {
 	for _, command := range []string{
 		"cmd /C 'echo %X% > .env'",
 		"cmd /K 'echo x'",
+		// An extension would take cp past the tables that know what it writes.
+		"cmd /C 'cp.exe a.txt internal/other.go'",
 	} {
 		d, err := g.EvaluateCommand(command, task)
 		if err != nil {
