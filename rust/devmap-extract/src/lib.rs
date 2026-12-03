@@ -756,14 +756,14 @@ enum WalkPhase {
 }
 
 /// How many times an existing path's walk is repeated before the answer is
-/// given up as undecidable. Two consecutive misses over an unmoved entry are
-/// what an *ignored* verdict needs, so three attempts tolerate one disturbed
-/// observation.
+/// given up as undecidable. Two consecutive misses over an entry that did not
+/// move are what an *ignored* verdict needs, so three attempts tolerate one
+/// disturbed observation.
 const IGNORE_WALK_ATTEMPTS: usize = 3;
 
-/// What identifies one directory entry across a walk: it changes when the entry
-/// is replaced, renamed, or rewritten, which is the whole of what a concurrent
-/// editor does to a source file.
+/// What identifies one directory entry across a walk. [`EntryStamp::moved_since`]
+/// reads it to tell an entry that left its directory, which a walk can miss,
+/// from one whose contents were written in place, which no walk misses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EntryStamp {
     len: u64,
@@ -802,6 +802,30 @@ fn entry_stamp(path: &Path) -> anyhow::Result<Option<EntryStamp>> {
     }
 }
 
+impl EntryStamp {
+    /// Whether the entry may have left its directory between the two stamps:
+    /// replaced by another file (a new inode, as an atomic save does) or renamed
+    /// away and back (the status-change time moved while the contents did not).
+    /// A write in place moves the modification time with it and leaves the
+    /// entry where a directory read finds it, so it is not a move: an ignored
+    /// log appended to during every walk is still missed by every walk for
+    /// the right reason. Windows exposes neither an inode nor a status-change
+    /// time through the standard library, so there a rename away and back is
+    /// not seen, and the verdict rests on two consecutive misses alone.
+    fn moved_since(&self, before: &EntryStamp) -> bool {
+        #[cfg(unix)]
+        {
+            self.ino != before.ino
+                || (self.ctime != before.ctime && self.modified == before.modified)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = before;
+            false
+        }
+    }
+}
+
 fn is_gitignored_observed(
     root: &Path,
     path: &Path,
@@ -821,9 +845,12 @@ fn is_gitignored_observed(
     // missed read therefore silently dropped every later edit to the file (the
     // 128-worktree capacity run lost an editor's new symbol this way). So an
     // existing entry is called ignored only after two consecutive walks both
-    // missed it with the entry itself unmoved across them; an entry that moved
-    // is walked again, and one that will not hold still is undecidable (an
-    // error, which the watcher fails open on and does not cache).
+    // missed it with the entry staying in its directory across them. An entry
+    // whose contents were written meanwhile has not moved (an ignored log or
+    // build output is written all the time, and must still be cached as
+    // ignored rather than failing open on every event). An entry that moved is
+    // walked again, and one that keeps moving is undecidable (an error, which
+    // the watcher fails open on and does not cache).
     let mut misses = 0;
     for _ in 0..IGNORE_WALK_ATTEMPTS {
         let Some(before) = entry_stamp(&target_abs)? else {
@@ -837,17 +864,17 @@ fn is_gitignored_observed(
         }
         match entry_stamp(&target_abs)? {
             None => return absent_entry_verdict(&root_abs, &target_abs),
-            Some(after) if after == before => {
+            Some(after) if after.moved_since(&before) => misses = 0,
+            Some(_) => {
                 misses += 1;
                 if misses == 2 {
                     return Ok((true, problems));
                 }
             }
-            Some(_) => misses = 0,
         }
     }
     anyhow::bail!(
-        "{target_abs:?} kept changing while its ignore rules were evaluated, so whether it is \
+        "{target_abs:?} kept moving while its ignore rules were evaluated, so whether it is \
          ignored cannot be told"
     )
 }
@@ -2594,7 +2621,9 @@ mod ignore_walk_stability_tests {
     }
 
     /// An entry that will not hold still across any attempt is undecidable, and
-    /// says so: the watcher fails open on an error and caches nothing.
+    /// says so: the watcher fails open on an error and caches nothing. Unix
+    /// only: Windows has no status-change time to see a rename away and back.
+    #[cfg(unix)]
     #[test]
     fn an_entry_that_never_holds_still_is_undecidable_not_ignored() {
         let root = scratch_repo("churning");
@@ -2604,6 +2633,55 @@ mod ignore_walk_stability_tests {
         assert!(
             verdict.is_err(),
             "a path whose every walk was disturbed got a verdict: {verdict:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Two walks in a row disturbed by a rename away and back, then a clean
+    /// one: two misses alone are not a verdict when the entry moved under them.
+    /// Unix only, for the reason above.
+    #[cfg(unix)]
+    #[test]
+    fn two_disturbed_walks_then_a_clean_one_is_not_ignored() {
+        let root = scratch_repo("twice");
+        let mut calls = 0;
+        let (ignored, _) =
+            is_gitignored_observed(&root, &root.join("agent.py"), false, &mut |phase| {
+                if calls < 4 {
+                    hide_during_walk(&root, phase);
+                }
+                calls += 1;
+            })
+            .unwrap();
+        assert!(
+            !ignored,
+            "two walks disturbed by a moving file were taken as two ignore misses"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An ignored file written to during every walk, as a log or build output
+    /// is, keeps its verdict: a write in place is not a move, so it must not
+    /// fall through to the undecidable error the watcher would fail open on.
+    #[test]
+    fn an_ignored_file_written_during_every_walk_is_still_ignored() {
+        use std::io::Write;
+        let root = scratch_repo("written");
+        let target = root.join("ignored.py");
+        let mut writes = 0u32;
+        let verdict = is_gitignored_observed(&root, &target, false, &mut |_| {
+            writes += 1;
+            let mut log = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&target)
+                .unwrap();
+            writeln!(log, "x = {writes}").unwrap();
+            // Give the modification time a tick to move on coarse clocks.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        });
+        assert!(
+            matches!(verdict, Ok((true, _))),
+            "an ignored file being written to was not called ignored: {verdict:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
