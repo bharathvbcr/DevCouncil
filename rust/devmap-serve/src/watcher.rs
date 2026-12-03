@@ -2836,6 +2836,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    static SLOW_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Stopping spends at most its budget asking held paths again, and drops
+    /// the ones it did not reach rather than queueing them or waiting on.
+    #[test]
+    fn stopping_asks_held_paths_within_its_budget_and_drops_the_rest() {
+        fn slow(_: &Path, _: &Path, _: bool, _: SiblingChurn) -> anyhow::Result<IgnoreVerdict> {
+            SLOW_CALLS.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(400));
+            Ok(IgnoreVerdict::Unsettled)
+        }
+        let root = scratch_root("stop-budget");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let mut cache = IgnoreVerdictCache {
+            verdict: slow,
+            ..IgnoreVerdictCache::default()
+        };
+        let mut buffer = DebounceBuffer::new(Duration::from_secs(2), whole_tree_rescan(&root));
+        for index in 0..10 {
+            let path = root.join(format!("held_{index}.py"));
+            std::fs::write(&path, "pass\n").unwrap();
+            buffer.hold(path.to_string_lossy().into_owned(), 0, Instant::now());
+        }
+        let started = Instant::now();
+        let released = release_batch(&root, buffer.flush(), &mut cache, &mut buffer, true);
+        let took = started.elapsed();
+        assert_eq!(
+            released, None,
+            "a held path with no answer was queued at stop"
+        );
+        assert!(!buffer.holds_paths());
+        let calls = SLOW_CALLS.load(Ordering::SeqCst);
+        assert!(
+            calls < 10,
+            "all {calls} held paths were asked: the stop budget was not applied"
+        );
+        assert!(
+            took < STOP_RECHECK_BUDGET + Duration::from_secs(1),
+            "stopping took {took:?} asking held paths"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Drive the real watch loop over one queued edit to `agent.py` with an
     /// injected verdict source, stopping it after `stop_after`, and return
     /// every batch it delivered.
