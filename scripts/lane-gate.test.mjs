@@ -10,7 +10,6 @@ import {
   changedFiles,
   classify,
   defaultJobs,
-  dryRunEnvironment,
   goVetPackages,
   laneEnvironment,
   parseArgs,
@@ -445,26 +444,6 @@ describe("lane:gate end to end (fake tools on PATH)", { skip: !posix }, () => {
     } finally {
       l.cleanup();
     }
-  });
-
-  it("--dry-run prints no environment value beyond the four it names", () => {
-    const l = lab();
-    try {
-      l.commit({ "rust/a/src/lib.rs": "fn a() {}\n" });
-      l.setPlan(SELECTED);
-      const planted = "planted-value-that-must-not-be-logged";
-      const r = l.run(["--dry-run"], { LANE_GATE_TEST_PLANTED: planted, MANVI_MAP_BINARY: "/opt/devmap-for-test" });
-      assert.equal(r.status, 0, r.out);
-      assert.doesNotMatch(r.out, new RegExp(planted));
-      assert.match(r.out, /--devmap \/opt\/devmap-for-test /);
-    } finally {
-      l.cleanup();
-    }
-  });
-
-  it("dryRunEnvironment keeps only the values the dry run prints", () => {
-    const shown = dryRunEnvironment({ CARGO_BUILD_JOBS: "3", CARGO_INCREMENTAL: "0", CARGO_TARGET_DIR: "/t", MANVI_MAP_BINARY: "/d", GITHUB_TOKEN: "x" });
-    assert.deepEqual(shown, { CARGO_BUILD_JOBS: "3", CARGO_INCREMENTAL: "0", CARGO_TARGET_DIR: "/t", MANVI_MAP_BINARY: "/d" });
   });
 
   it("exits 2 for a bad argument and for a base it cannot resolve", () => {

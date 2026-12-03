@@ -503,37 +503,19 @@ export function changedGoPackages(goFiles) {
 }
 
 /**
- * The environment values --dry-run prints, and only those.
- *
- * @param {NodeJS.ProcessEnv} env
- * @returns {{ CARGO_BUILD_JOBS: string | undefined, CARGO_INCREMENTAL: string | undefined, CARGO_TARGET_DIR: string | undefined, MANVI_MAP_BINARY: string | undefined }}
- */
-export function dryRunEnvironment(env) {
-  return {
-    CARGO_BUILD_JOBS: env.CARGO_BUILD_JOBS,
-    CARGO_INCREMENTAL: env.CARGO_INCREMENTAL,
-    CARGO_TARGET_DIR: env.CARGO_TARGET_DIR,
-    MANVI_MAP_BINARY: env.MANVI_MAP_BINARY,
-  };
-}
-
-/**
  * What --dry-run prints: the steps and the commands they would run, without
  * running the plan (the plan-dependent ones are written in terms of it).
  *
- * It takes the four environment values it prints, not the child environment:
- * that is a copy of process.env, and nothing else in it belongs in a log.
- *
- * @param {{ repo: string, changes: ReturnType<typeof changedFiles>, shown: ReturnType<typeof dryRunEnvironment> }} ctx
+ * @param {{ repo: string, changes: ReturnType<typeof changedFiles>, env: NodeJS.ProcessEnv }} ctx
  * @returns {string[]}
  */
-export function dryRunLines({ repo, changes, shown }) {
+export function dryRunLines({ repo, changes, env }) {
   const { rust, go } = classify(existing(repo, changes.files));
   const lane = "node " + path.join(repo, "scripts", "lane-env.mjs") + " --";
   const lines = [
     "lane:gate dry run: nothing is executed",
     "base " + changes.base + " (" + (changes.branch || "detached HEAD") + "); " + changes.committed.length + " committed, " + changes.uncommitted.length + " uncommitted/untracked path(s)",
-    "child environment: CARGO_BUILD_JOBS=" + shown.CARGO_BUILD_JOBS + " CARGO_INCREMENTAL=" + shown.CARGO_INCREMENTAL + " CARGO_TARGET_DIR=" + shown.CARGO_TARGET_DIR,
+    "child environment: CARGO_BUILD_JOBS=" + env.CARGO_BUILD_JOBS + " CARGO_INCREMENTAL=" + env.CARGO_INCREMENTAL + " CARGO_TARGET_DIR=" + env.CARGO_TARGET_DIR,
     "",
   ];
   const edition = rustEdition(repo) ?? "<edition>";
@@ -547,7 +529,7 @@ export function dryRunLines({ repo, changes, shown }) {
   }
   lines.push(
     "test plan        go -C " + GO_DIR + " build -o <tmp>/dctestselect ./cmd/dctestselect",
-    "                 <tmp>/dctestselect plan --repo " + repo + " --devmap " + (shown.MANVI_MAP_BINARY || "devmap") + " --base " + changes.base + " --out <tmp>/plan.json",
+    "                 <tmp>/dctestselect plan --repo " + repo + " --devmap " + (env.MANVI_MAP_BINARY || "devmap") + " --base " + changes.base + " --out <tmp>/plan.json",
     "cargo check      (in " + RUST_DIR + ") cargo check --locked --all-targets -p <crates from the plan>   [widened plan: the full suite's workspace]",
     "go vet           " + lane + " go -C " + GO_DIR + " vet -p 2 <packages from the plan>   [widened plan: the changed packages only; ./... with --full-on-widen]",
     "selected tests   " + lane + " <tmp>/dctestselect run --repo " + repo + " --plan <tmp>/plan.json --phase selected --log-dir <tmp>/logs   [widened plan: SKIP \"full suite deferred to merge train\", exit 2; --full-on-widen: --phase full]",
@@ -576,7 +558,7 @@ export function main(argv) {
   }
   const env = laneEnvironment(process.env, { repo, branch: changes.branch, jobs: opts.jobs });
   if (opts.dryRun) {
-    for (const l of dryRunLines({ repo, changes, shown: dryRunEnvironment(env) })) console.log(l);
+    for (const l of dryRunLines({ repo, changes, env })) console.log(l);
     return 0;
   }
   const workDir = mkdtempSync(path.join(tmpdir(), "lane-gate-"));
