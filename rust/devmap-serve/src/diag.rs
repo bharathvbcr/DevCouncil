@@ -26,7 +26,10 @@ pub fn event(kind: &str, detail: &str) {
     let Some(sink) = sink else { return };
     let epoch = EPOCH.get_or_init(Instant::now);
     let ms = epoch.elapsed().as_secs_f64() * 1000.0;
-    let line = format!("{{\"ms\":{ms:.2},\"kind\":{kind:?},\"detail\":{detail:?}}}\n");
+    let line = format!(
+        "{{\"pid\":{},\"ms\":{ms:.2},\"kind\":{kind:?},\"detail\":{detail:?}}}\n",
+        std::process::id()
+    );
     if let Ok(mut file) = sink.lock() {
         let _ = file.write_all(line.as_bytes());
     }

@@ -536,6 +536,7 @@ fn admitted_watch_path(
         }
     };
     if policy_excluded {
+        refused_watch_path("policy_excluded", path);
         return None;
     }
     // Fail *open*, for the reason `head_differs_from_last_generation` already
@@ -555,6 +556,7 @@ fn admitted_watch_path(
         }
     };
     if ignored {
+        refused_watch_path("ignored", path);
         return None;
     }
     match metadata {
@@ -580,7 +582,17 @@ fn admitted_watch_path(
             warn!("cannot inspect watched path {path:?}; queueing it for retry: {error}");
             Some(absolute.to_string())
         }
-        _ => None,
+        Ok(_) => {
+            refused_watch_path("not_indexable", path);
+            None
+        }
+    }
+}
+
+/// Record, when diagnostics are on, why the watcher refused to queue a path.
+fn refused_watch_path(reason: &str, path: &Path) {
+    if crate::diag::enabled() {
+        crate::diag::event("t2_refused", &format!("{reason} {path:?}"));
     }
 }
 
