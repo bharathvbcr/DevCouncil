@@ -361,7 +361,7 @@ fn status_and_doctor_report_session_log_warning_at_cap_and_null_below() {
     let sw = status_cap["session_log_warning"]
         .as_str()
         .expect("status session_log_warning should be non-null at cap");
-    assert!(sw.contains("sessions/live.jsonl"), "{sw}");
+    assert!(sw.contains(&live_log_suffix()), "{sw}");
     assert!(sw.contains(&MAX_SESSION_BYTES.to_string()), "{sw}");
     assert!(sw.contains("devmap session-report"), "{sw}");
     assert_eq!(status_cap["query_ready"], true, "{status_cap}");
@@ -375,7 +375,7 @@ fn status_and_doctor_report_session_log_warning_at_cap_and_null_below() {
     let dw = doctor_cap["session_log_warning"]
         .as_str()
         .expect("doctor session_log_warning should be non-null at cap");
-    assert!(dw.contains("sessions/live.jsonl"), "{dw}");
+    assert!(dw.contains(&live_log_suffix()), "{dw}");
     assert!(dw.contains(&MAX_SESSION_BYTES.to_string()), "{dw}");
     assert!(dw.contains("devmap session-report"), "{dw}");
 
@@ -407,4 +407,13 @@ fn status_and_doctor_report_session_log_warning_at_cap_and_null_below() {
     );
 
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+/// The live log's file name under its sessions directory, as the platform
+/// spells a path: the warning names the file with the native separator.
+fn live_log_suffix() -> String {
+    std::path::Path::new("sessions")
+        .join("live.jsonl")
+        .display()
+        .to_string()
 }
