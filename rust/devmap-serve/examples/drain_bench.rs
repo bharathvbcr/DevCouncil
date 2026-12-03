@@ -6,14 +6,15 @@
 //! ```text
 //! git ls-files > /tmp/manifest.txt
 //! cargo run --release --example drain_bench -p devmap-serve -- \
-//!   <paths> <scratch_dir> [/tmp/manifest.txt <checkout_root>]
+//!   [--delete] <paths> <scratch_dir> [/tmp/manifest.txt <checkout_root>]
 //! ```
 //!
 //! # What is measured
 //!
 //! A fresh fixture under `<scratch_dir>`, seeded with one full generation (not
-//! timed); then every chosen file is edited, every path queued, and the time
-//! until the queue is empty is printed as `files=… drained=… ms=…`.
+//! timed); then every chosen file is edited (with `--delete`, removed), every
+//! path queued, and the time until the queue is empty is printed as
+//! `files=… drained=… ms=…`.
 //!
 //! Without a manifest the fixture is synthetic: `<paths>` Python files, twenty
 //! to a directory, three levels deep, with a root and some nested
@@ -41,7 +42,11 @@ use devmap_store::Store;
 const PER_DIR: usize = 20;
 
 fn main() -> anyhow::Result<()> {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    let delete = args.get(1).is_some_and(|arg| arg == "--delete");
+    if delete {
+        args.remove(1);
+    }
     let files: usize = args[1].parse()?;
     let work = PathBuf::from(&args[2]);
     let _ = std::fs::remove_dir_all(&work);
@@ -100,7 +105,11 @@ fn main() -> anyhow::Result<()> {
     let daemon = Daemon::new(store, root.clone());
     while daemon.drain_pending_batch()? > 0 {}
     for (index, file) in paths.iter().enumerate() {
-        std::fs::write(file, format!("def f{index}():\n    return {}\n", index + 1))?;
+        if delete {
+            std::fs::remove_file(file)?;
+        } else {
+            std::fs::write(file, format!("def f{index}():\n    return {}\n", index + 1))?;
+        }
     }
     let queued: Vec<String> = paths
         .iter()
