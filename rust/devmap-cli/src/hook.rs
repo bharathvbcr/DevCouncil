@@ -5320,8 +5320,10 @@ mod tests {
         assert!(lane.nothing_was_created_in_the_lane());
     }
 
+    #[cfg(unix)]
     struct ForcedUnsafeRoot;
 
+    #[cfg(unix)]
     impl ForcedUnsafeRoot {
         fn new(path: &Path) -> Self {
             TEST_EXTRA_UNSAFE_ROOT.with(|cell| *cell.borrow_mut() = Some(path.to_path_buf()));
@@ -5329,6 +5331,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for ForcedUnsafeRoot {
         fn drop(&mut self) {
             TEST_EXTRA_UNSAFE_ROOT.with(|cell| *cell.borrow_mut() = None);
