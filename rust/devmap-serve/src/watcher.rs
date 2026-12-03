@@ -349,7 +349,19 @@ struct DebounceBuffer {
     /// file caught mid-rename would be indexed; dropped, a source caught
     /// mid-save would be lost. Holding them in the batch gives them its clock,
     /// its busy signal and its flush on stop; [`release_batch`] asks again.
-    unsettled: BTreeMap<String, u32>,
+    unsettled: BTreeMap<String, Held>,
+    /// The order the next newly held path is given.
+    next_held: u64,
+}
+
+/// A path held for a verdict: how many releases have asked again, and when
+/// it was first held, as an order. A release asks the fewest-asked first and,
+/// among those, the longest-held; a path carried over unasked keeps both, so
+/// it goes ahead of every later arrival and is reached however many come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Held {
+    rechecks: u32,
+    order: u64,
 }
 
 /// What one release of the [`DebounceBuffer`] hands over.
@@ -357,9 +369,9 @@ struct DebounceBuffer {
 struct Batch {
     /// Paths to deliver.
     paths: Vec<String>,
-    /// Paths held for a verdict, with their recheck counts, for
+    /// Paths held for a verdict, with their recheck counts and order, for
     /// [`release_batch`] to ask again.
-    unsettled: BTreeMap<String, u32>,
+    unsettled: BTreeMap<String, Held>,
 }
 
 impl DebounceBuffer {
@@ -372,6 +384,7 @@ impl DebounceBuffer {
             collapse_to,
             collapsed: false,
             unsettled: BTreeMap::new(),
+            next_held: 0,
         }
     }
 
@@ -420,6 +433,13 @@ impl DebounceBuffer {
     /// window: an entry that keeps moving must not hold back the edits batched
     /// with it, which is the same starvation `push` refuses to filtered noise.
     fn hold(&mut self, path: String, rechecks: u32, now: Instant) {
+        let order = self.next_held;
+        self.next_held = self.next_held.wrapping_add(1);
+        self.carry(path, Held { rechecks, order }, now);
+    }
+
+    /// [`Self::hold`] a path a release has already held, keeping its order.
+    fn carry(&mut self, path: String, held: Held, now: Instant) {
         if self.oldest_pending.is_none() {
             self.oldest_pending = Some(now);
         }
@@ -430,8 +450,9 @@ impl DebounceBuffer {
         if self.collapsed || self.pending.contains(&path) {
             return;
         }
-        let held = self.unsettled.entry(path).or_insert(rechecks);
-        *held = (*held).max(rechecks);
+        let entry = self.unsettled.entry(path).or_insert(held);
+        entry.rechecks = entry.rechecks.max(held.rechecks);
+        entry.order = entry.order.min(held.order);
         self.collapse_if_over_cap();
     }
 
@@ -495,9 +516,10 @@ impl DebounceBuffer {
 /// stopping and no later release will come — is [`Attempt::Last`]: it
 /// tolerates sibling churn, and a path that still has no answer is dropped
 /// with a warning, never queued. A release spends at most [`RECHECK_BUDGET`]
-/// asking. The paths an ordinary release did not reach stay held as they were,
-/// with no recheck counted, for the next release; the ones ahead of them use up
-/// their rechecks and leave, so every held path is reached. Stopping drops the
+/// asking, fewest-asked and longest-held first (see [`Held`]). The paths an
+/// ordinary release did not reach stay held as they were, with no recheck
+/// counted and their place kept, so they go ahead of every later arrival at
+/// the next release: every held path is reached. Stopping drops the
 /// ones it did not reach and names them the same way.
 fn release_batch(
     root: &Path,
@@ -515,28 +537,37 @@ fn release_batch(
     let mut rechecked = false;
     let mut unasked = Vec::new();
     let mut carried = 0usize;
-    for (held, rechecks) in unsettled {
+    let mut unsettled: Vec<(String, Held)> = unsettled.into_iter().collect();
+    unsettled.sort_by_key(|(_, held)| (held.rechecks, held.order));
+    for (path, held) in unsettled {
         if Instant::now() >= deadline {
             if last_chance {
-                unasked.push(held);
+                unasked.push(path);
             } else {
-                buffer.hold(held, rechecks, now);
+                buffer.carry(path, held, now);
                 carried += 1;
             }
             continue;
         }
-        let rechecks = rechecks.saturating_add(1);
+        let rechecks = held.rechecks.saturating_add(1);
         let attempt = if last_chance || rechecks >= MAX_UNSETTLED_RECHECKS {
             Attempt::Last
         } else {
             Attempt::MayHold
         };
-        match admitted_watch_path(root, Path::new(&held), cache, attempt) {
+        match admitted_watch_path(root, Path::new(&path), cache, attempt) {
             Admission::Queue(admitted) => {
                 paths.push(admitted);
                 rechecked = true;
             }
-            Admission::Hold(still) => buffer.hold(still, rechecks, now),
+            Admission::Hold(still) => buffer.carry(
+                still,
+                Held {
+                    rechecks,
+                    order: held.order,
+                },
+                now,
+            ),
             Admission::Refuse => {}
         }
     }
@@ -2784,13 +2815,16 @@ mod tests {
                 None,
                 "recheck {recheck} of {MAX_UNSETTLED_RECHECKS} queued an unsettled path early"
             );
-            assert_eq!(buffer.unsettled.get(&held), Some(&recheck));
+            assert_eq!(
+                buffer.unsettled.get(&held).map(|held| held.rechecks),
+                Some(recheck)
+            );
         }
         // A repeated event for the path does not reset its count.
         buffer.hold(held.clone(), 0, Instant::now());
         assert_eq!(
-            buffer.unsettled.get(&held),
-            Some(&(MAX_UNSETTLED_RECHECKS - 1))
+            buffer.unsettled.get(&held).map(|held| held.rechecks),
+            Some(MAX_UNSETTLED_RECHECKS - 1)
         );
         let batch = buffer.take_ready(start + Duration::from_secs(3_600));
         assert_eq!(
@@ -2902,12 +2936,12 @@ mod tests {
         let held = buffer.flush().expect("every path is still held").unsettled;
         assert_eq!(held.len(), 10, "a path was dropped: {held:?}");
         assert_eq!(
-            held.values().filter(|&&rechecks| rechecks == 1).count(),
+            held.values().filter(|held| held.rechecks == 1).count(),
             asked,
             "each path asked counts one recheck: {held:?}"
         );
         assert_eq!(
-            held.values().filter(|&&rechecks| rechecks == 0).count(),
+            held.values().filter(|held| held.rechecks == 0).count(),
             10 - asked,
             "a path carried over is charged no recheck: {held:?}"
         );
@@ -2945,6 +2979,61 @@ mod tests {
         assert_ne!(
             before, after,
             "a save by rename left the rule's stamp unchanged"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    std::thread_local! {
+        /// The paths [`slow_and_recorded`] was asked about, in order.
+        static ASKED_PATHS: std::cell::RefCell<Vec<String>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn slow_and_recorded(
+        _: &Path,
+        path: &Path,
+        _: bool,
+        _: SiblingChurn,
+    ) -> anyhow::Result<IgnoreVerdict> {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        ASKED_PATHS.with(|asked| asked.borrow_mut().push(name));
+        std::thread::sleep(Duration::from_millis(250));
+        Ok(IgnoreVerdict::Unsettled)
+    }
+
+    /// Releases ask the paths that have waited longest first, so a held path
+    /// is reached however many arrive after it. `z_late.py` sorts after every
+    /// other path, and more of those arrive before each release than its
+    /// budget can ask about; in path order it would never be asked.
+    #[test]
+    fn every_held_path_is_reached_however_many_arrive_after_it() {
+        let root = scratch_root("held-order");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        ASKED_PATHS.with(|asked| asked.borrow_mut().clear());
+        let mut cache = IgnoreVerdictCache {
+            verdict: slow_and_recorded,
+            ..IgnoreVerdictCache::default()
+        };
+        let mut buffer = DebounceBuffer::new(Duration::from_secs(2), whole_tree_rescan(&root));
+        let late = root.join("z_late.py");
+        std::fs::write(&late, "pass\n").unwrap();
+        buffer.hold(late.to_string_lossy().into_owned(), 0, Instant::now());
+        for release in 0..2 {
+            for index in 0..12 {
+                let early = root.join(format!("a_{release}_{index:02}.py"));
+                std::fs::write(&early, "pass\n").unwrap();
+                buffer.hold(early.to_string_lossy().into_owned(), 0, Instant::now());
+            }
+            release_batch(&root, buffer.flush(), &mut cache, &mut buffer, false);
+        }
+        let asked = ASKED_PATHS.with(|asked| asked.borrow().clone());
+        assert!(
+            asked.len() < 2 * 13,
+            "fixture precondition: the budget must leave paths unasked: {asked:?}"
+        );
+        assert!(
+            asked.iter().any(|name| name == "z_late.py"),
+            "the path held first was never asked: {asked:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -3248,7 +3337,10 @@ mod tests {
             .take_ready(start + Duration::from_secs(2))
             .expect("the settled edit must mature at its own time");
         assert_eq!(batch.paths, ["real.py".to_string()]);
-        assert_eq!(batch.unsettled.get("moving.py"), Some(&0));
+        assert_eq!(
+            batch.unsettled.get("moving.py").map(|held| held.rechecks),
+            Some(0)
+        );
     }
 
     /// A name whose bytes are not UTF-8 must be refused, not fabricated into a
