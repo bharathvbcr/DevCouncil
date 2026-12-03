@@ -213,10 +213,14 @@ fn the_unusable_rule_line_is_reported_alongside_the_verdict() {
     write(&root, "before.py", "def before(): pass\n");
     write(&root, "src.py", "def src(): pass\n");
 
-    let (ignored, problems) =
-        devmap_extract::is_gitignored_reporting(&root, &root.join("src.py"), false)
-            .expect("a partly-unusable rule file must still produce a verdict");
-    assert!(!ignored, "the verdict itself is unchanged");
+    let verdict = devmap_extract::ignore_verdict(&root, &root.join("src.py"), false)
+        .expect("a partly-unusable rule file must still produce a verdict");
+    assert_eq!(
+        verdict.ignored(),
+        Some(false),
+        "the verdict itself is unchanged"
+    );
+    let problems = verdict.problems();
     assert_eq!(
         problems.len(),
         1,
@@ -237,8 +241,9 @@ fn the_unusable_rule_line_is_reported_alongside_the_verdict() {
     let clean = scratch_repo("reporting-clean");
     write(&clean, ".gitignore", "build/\n");
     write(&clean, "src.py", "def src(): pass\n");
-    let (_, none) = devmap_extract::is_gitignored_reporting(&clean, &clean.join("src.py"), false)
+    let clean_verdict = devmap_extract::ignore_verdict(&clean, &clean.join("src.py"), false)
         .expect("a well-formed rule file must produce a verdict");
+    let none = clean_verdict.problems();
     assert!(
         none.is_empty(),
         "a well-formed tree must report no problems: {none:?}"
