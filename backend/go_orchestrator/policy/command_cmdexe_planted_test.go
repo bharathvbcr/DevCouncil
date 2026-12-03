@@ -36,6 +36,8 @@ func TestCmdStringRefusesWritingAProgramItCouldRun(t *testing.T) {
 		"cmd /C 'echo x > a.msc'",
 		"cmd /C 'echo x > a.com'",
 		"cmd /C 'echo x > mytool & mytool'",
+		// Any write before a program lookup (N1), not only one named like a program.
+		"cmd /C 'echo x > notes.txt & mytool'",
 	} {
 		d := gate.EvaluateCommand(command, task)
 		if d.Action != Deny || d.Severity != Hard || !IsUnreadableRule(d.Rule) {
@@ -46,7 +48,6 @@ func TestCmdStringRefusesWritingAProgramItCouldRun(t *testing.T) {
 		}
 	}
 	for _, command := range []string{
-		"cmd /C 'echo x > notes.txt & mytool'",
 		"cmd /C 'echo x > mytool.txt & exit 0'",
 		"cmd /C 'echo x > git & exit 0'",
 	} {
@@ -76,8 +77,8 @@ func TestCmdStringRefusesAPlantedProgram(t *testing.T) {
 	} {
 		gate := CommandGate{HardRules: true, Root: plantedRoot(t, c.planted...)}
 		d := gate.EvaluateCommand(c.command, task)
-		if d.Action != Deny || d.Severity != Hard || !IsUnreadableRule(d.Rule) {
-			t.Errorf("planted %q: %q = %s/%s/%s (%s); want a hard refusal", c.planted, c.command, d.Action, d.Rule, d.Severity, d.Reason)
+		if d.Action != Deny || d.Severity != Hard || d.Rule != RuleCommandEngineUnavailable {
+			t.Errorf("planted %q: %q = %s/%s/%s (%s); want hard %s", c.planted, c.command, d.Action, d.Rule, d.Severity, d.Reason, RuleCommandEngineUnavailable)
 		}
 		if set, err := RedirectWritesInRoot(c.command, gate.Root); err != nil || !set.Opaque {
 			t.Errorf("planted %q: %q: %+v, %v; want its writes opaque", c.planted, c.command, set, err)
@@ -88,7 +89,7 @@ func TestCmdStringRefusesAPlantedProgram(t *testing.T) {
 		command string
 	}{
 		{nil, "cmd /C 'git status'"},
-		{[]string{"git.txt", "gitx.cmd"}, "cmd /C 'git status'"},
+		{[]string{"notgit.txt", "gitx.cmd"}, "cmd /C 'git status'"},
 		// /S strips the outer quotes whatever they hold.
 		{[]string{"mytool x.exe"}, "cmd /S /C 'mytool x'"},
 		// A string with an operator is never kept whole.

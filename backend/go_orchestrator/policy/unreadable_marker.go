@@ -10,8 +10,15 @@ package policy
 // gate.Gate and the serve plane — never by the ladder, which does not.
 const DegradedUnreadableOnly = "policy.unreadable_only"
 
-// WithUnreadableOnly returns d carrying DegradedUnreadableOnly, once.
+// WithUnreadableOnly returns d carrying DegradedUnreadableOnly, once — unless
+// its target names the cmd program anywhere. The cmd model refuses every run
+// of cmd it cannot read and makes its writes opaque; a line that names cmd and
+// was refused another way may still run it where the model did not see a run
+// (a launcher or wrapper it does not know), so it is never vouched for.
 func WithUnreadableOnly(d Decision) Decision {
+	if namesCmdProgram(d.Target) {
+		return d
+	}
 	for _, have := range d.Degraded {
 		if have == DegradedUnreadableOnly {
 			return d

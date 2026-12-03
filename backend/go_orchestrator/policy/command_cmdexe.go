@@ -177,9 +177,33 @@ func readCmdString(clause string) cmdString {
 		return cmdString{runs: true, rule: RuleCommandReparse, reason: reason}
 	}
 	var programs []string
+	wrote := ""
 	for _, segment := range SplitCommandChain(inner) {
-		if name := shellWords(segment)[0].text; !cmdModelledBuiltins[name] {
-			programs = append(programs, name)
+		segmentWords := shellWords(segment)
+		if len(segmentWords) == 0 {
+			return cmdString{runs: true, rule: RuleCommandReparse, reason: "`cmd /C` holds an empty command."}
+		}
+		name := segmentWords[0].text
+		if cmdModelledBuiltins[name] {
+			if wrote == "" && cmdSegmentMayWrite(segment, name) {
+				wrote = segment
+			}
+			continue
+		}
+		// cmd.exe looks the program up when it reaches this command, in a
+		// directory an earlier command may just have written to. What that
+		// command wrote is not always a name the gate can read (cp to a
+		// directory, an archive, a checkout, a program it does not model), so
+		// any possible write before a lookup is refused.
+		if wrote != "" {
+			return cmdString{runs: true, rule: RuleCommandOperandUnverifiable, reason: "`cmd /C` runs `" +
+				clipForReason(segment) + "` after `" + clipForReason(wrote) + "`, which may write files the gate " +
+				"cannot all name, and cmd.exe looks `" + name + "` up in its working directory before PATH, so " +
+				"what runs may be a file that command wrote. Run the steps as separate commands."}
+		}
+		programs = append(programs, name)
+		if cmdSegmentMayWrite(segment, name) {
+			wrote = segment
 		}
 	}
 	cs := cmdString{runs: true, inner: inner, written: written, stripsQuotes: stripsQuotes, programs: programs}
@@ -189,8 +213,12 @@ func readCmdString(clause string) cmdString {
 	return cs
 }
 
+// cmdLaunchers are Windows programs that run the program named after them.
+var cmdLaunchers = map[string]bool{"conhost": true, "runas": true, "psexec": true, "psexec64": true, "wt": true}
+
 // cmdProgramAt returns the index of the word that runs cmd.exe in a clause, or
-// -1: the command word, or a word a wrapper runs (`xargs cmd`, `-exec cmd`).
+// -1: the command word, or a word after a wrapper or launcher (`xargs -0 cmd`,
+// `-execdir cmd`, `conhost cmd`).
 func cmdProgramAt(words []shellWord, spans []shellWordSpan) int {
 	runsCmd := func(i int) bool {
 		return isCmdProgram(words[i].text) || isCmdProgram(strings.NewReplacer(`"`, "", "'", "").Replace(spans[i].raw))
@@ -198,11 +226,15 @@ func cmdProgramAt(words []shellWord, spans []shellWordSpan) int {
 	if at := argumentCommandWord(words); at >= 0 && runsCmd(at) {
 		return at
 	}
-	for i := 1; i < len(words); i++ {
-		prev := strings.TrimSuffix(strings.ToLower(path.Base(words[i-1].text)), ".exe")
-		if commandWrappers[prev] && runsCmd(i) {
+	// Behind a wrapper or launcher, whatever options it took: `xargs -0 cmd`,
+	// `nice -n 5 cmd`, `conhost cmd`. A cmd word after one is a run of cmd.
+	wrapped := false
+	for i := range words {
+		if wrapped && runsCmd(i) {
 			return i
 		}
+		base := strings.TrimSuffix(strings.ToLower(path.Base(strings.ReplaceAll(words[i].text, `\`, "/"))), ".exe")
+		wrapped = wrapped || commandWrappers[base] || cmdLaunchers[base]
 	}
 	return -1
 }
@@ -337,8 +369,9 @@ func cmdWindowsPaths(s string) (string, string) {
 }
 
 // cmdWritesProgram reports a file the command string writes that cmd.exe could
-// then run in place of a program: one whose extension cmd.exe runs, or one with
-// no extension named like a command in the string. cmd.exe looks in the
+// then run in place of a program: one whose extension cmd.exe runs by default,
+// or one named like a command in the string with any extension or none
+// (PATHEXT may name any extension). cmd.exe looks in the
 // current directory before PATH, so `echo … > git.cmd & git status` runs what
 // it wrote.
 func cmdWritesProgram(inner string, programs []string) string {
@@ -355,12 +388,12 @@ func cmdWritesProgram(inner string, programs []string) string {
 		if k := strings.LastIndexByte(name, '/'); k >= 0 {
 			name = name[k+1:]
 		}
-		name = strings.TrimRight(name, ". ")
-		ext, hasExt := "", false
+		stem, name := cmdFileStem(name)
+		ext := ""
 		if k := strings.LastIndexByte(name, '.'); k >= 0 {
-			ext, hasExt = name[k+1:], true
+			ext = name[k+1:]
 		}
-		if hasExt && slices.Contains(cmdRunnableExts, ext) || !hasExt && slices.Contains(programs, name) {
+		if slices.Contains(cmdRunnableExts, ext) || slices.Contains(programs, stem) || slices.Contains(programs, name) {
 			return "`cmd /C` writes `" + target + "`, a file cmd.exe would run in place of a program, since it " +
 				"looks in the current directory before PATH. Write the file with the editing tools, and do not run it from cmd /C."
 		}
@@ -368,13 +401,48 @@ func cmdWritesProgram(inner string, programs []string) string {
 	return ""
 }
 
+// cmdSegmentMayWrite reports whether one command of a command string may
+// write a file: it names a target, writes one the gate cannot name (opaque,
+// unjudgeable, unjudged, a sibling worktree), or runs a program the gate does
+// not know to write nothing (anything but its read-only and inert programs).
+func cmdSegmentMayWrite(segment, name string) bool {
+	if !readsOnlyCommands[name] && !inertCommands[name] && !cmdModelledBuiltins[name] {
+		return true
+	}
+	set, err := RedirectWrites(segment)
+	return err != nil || set.Opaque || len(set.Targets) > 0 || len(set.Unjudgeable) > 0 ||
+		set.Unjudged != "" || len(set.SiblingWrites) > 0
+}
+
+// cmdFileStem is a file name as cmd.exe matches it against a program: lower
+// case, its trailing dots and spaces dropped, and its last extension removed
+// (PATHEXT may name any extension).
+func cmdFileStem(name string) (stem, full string) {
+	full = strings.TrimRight(strings.ToLower(name), ". ")
+	stem = full
+	if k := strings.LastIndexByte(full, '.'); k > 0 {
+		stem = full[:k]
+	}
+	return stem, full
+}
+
 // cmdPlantedProgram reports a file in the working directory that cmd.exe would
 // run in place of the program the gate judged: `<command>.<ext>` for a command
 // in the string (cmd.exe looks there before PATH), and, without /S, a file
 // named like the whole string when it holds a space and no operator (cmd.exe
 // then keeps the outer quotes and runs that file). One ReadDir of root. With no
-// root, or one that cannot be read, nothing was checked, and that is refused.
+// root, or one that cannot be read, nothing was checked, and that is refused
+// when the string looks a program up or may keep its quotes.
+//
+// Contract: the directory checked is the gate's root, so this holds only when
+// cmd.exe runs with its working directory at that root. GitPulse runs a
+// worktree's setup command in the worktree and asks the gate with that
+// worktree as the root; a host that runs cmd elsewhere is not covered.
 func cmdPlantedProgram(root string, cs cmdString) string {
+	keepsQuotes := !cs.stripsQuotes && strings.ContainsAny(cs.written, " \t") && !strings.ContainsAny(cs.written, "&|<>")
+	if len(cs.programs) == 0 && !keepsQuotes {
+		return ""
+	}
 	if root == "" {
 		return "`cmd /C` runs programs cmd.exe looks up in its working directory first, and the gate was given " +
 			"no working directory to check for a file planted there."
@@ -384,31 +452,28 @@ func cmdPlantedProgram(root string, cs cmdString) string {
 		return fmt.Sprintf("`cmd /C` runs programs cmd.exe looks up in its working directory first, and the "+
 			"gate could not read that directory (%v) to check for a file planted there.", err)
 	}
-	present := make(map[string]bool, len(entries))
+	byName := make(map[string]string, 2*len(entries))
 	for _, e := range entries {
-		present[strings.TrimRight(strings.ToLower(e.Name()), ". ")] = true
-	}
-	planted := func(name string) string {
-		for _, ext := range cmdRunnableExts {
-			if present[name+"."+ext] {
-				return name + "." + ext
-			}
+		stem, full := cmdFileStem(e.Name())
+		byName[full] = e.Name()
+		if _, taken := byName[stem]; !taken {
+			byName[stem] = e.Name()
 		}
-		return ""
 	}
 	for _, program := range cs.programs {
-		if file := planted(program); file != "" {
+		if file, ok := byName[program]; ok {
 			return "`cmd /C` runs `" + program + "`, and the working directory holds `" + file + "`, which " +
-				"cmd.exe runs in its place, since it looks there before PATH."
+				"cmd.exe may run in its place: it looks there before PATH, under any extension PATHEXT names."
 		}
 	}
-	if !cs.stripsQuotes && strings.ContainsAny(cs.written, " \t") && !strings.ContainsAny(cs.written, "&|<>") {
-		whole := strings.TrimRight(strings.ToLower(strings.TrimSpace(cs.written)), ". ")
-		file := planted(whole)
-		if present[whole] {
-			file = whole
+	if keepsQuotes {
+		whole, _ := cmdFileStem(strings.TrimSpace(cs.written))
+		_, full := cmdFileStem(strings.TrimSpace(cs.written))
+		file, ok := byName[full]
+		if !ok {
+			file, ok = byName[whole]
 		}
-		if file != "" {
+		if ok {
 			return "`cmd /C` is handed `" + cs.written + "` without /S, and the working directory holds `" + file +
 				"`: cmd.exe keeps the outer quotes when the whole string names a program, and runs that file."
 		}
@@ -516,7 +581,15 @@ func (g CommandGate) judgeCmdString(f *clauseFindings, cs cmdString, normalized 
 	case cs.reason != "":
 		f.noteUnreadable(g.noteHardRules(deny(cs.rule, cs.reason, normalized, taskID)))
 	case planted != "":
-		f.noteUnreadable(g.noteHardRules(deny(RuleCommandOperandUnverifiable, planted, normalized, taskID)))
+		// Not an unreadable rule, so no plane attaches the marker a host
+		// softens on, whether or not it can repeat this check (a plane that
+		// judges writes without the root cannot). command.engine_unavailable
+		// is the hard command rule for "a judgement the gate depends on could
+		// not be made": here, which program cmd.exe runs. A rule of its own
+		// would be an additive change to contracts/verdict.schema.json, which
+		// GitPulse and Manvi vendor and check, so it waits for a coordinated
+		// change in all three.
+		return g.noteHardRules(deny(RuleCommandEngineUnavailable, planted, normalized, taskID))
 	case depth >= maxSubstitutionDepth:
 		f.noteUnreadable(g.noteHardRules(deny(RuleCommandReparse,
 			"`cmd /C` nested beyond the analysis limit is not allowed; run the inner commands separately.",
@@ -580,4 +653,15 @@ func (s *redirectScan) descendCmdStrings(command string) error {
 		}
 	}
 	return nil
+}
+
+// namesCmdProgram reports whether any word of a command line names the cmd
+// program, spelled any way Windows resolves to it (see isCmdProgram).
+func namesCmdProgram(line string) bool {
+	for _, sp := range scanShellWords(line) {
+		if isCmdProgram(sp.text) || isCmdProgram(strings.NewReplacer(`"`, "", "'", "").Replace(sp.raw)) {
+			return true
+		}
+	}
+	return false
 }
