@@ -33,12 +33,9 @@ func TestCmdStringIsAdmittedWhenEveryCommandInItIs(t *testing.T) {
 		"cmd '/C' 'exit 3'",
 		"cmd /C 'echo boom 2>&1 || exit 1'",
 		"cmd /C exit",
-		// A quoted & is text to cmd.exe as it is to sh.
-		"cmd /C 'echo \"a & b\" & exit 1'",
-		"cmd /C \"echo \\\"a & mytool ../x\\\" & exit 1\"",
 		// POSIX quoting of the outer word is read the way sh reads it.
 		"cmd /C 'echo a'' & exit 3'",
-		"cmd /C 'mytool src/main.go \"--flag=value,x\" x+y -o-'",
+		"cmd /C 'mytool src/main.go x+y -o-'",
 	} {
 		d := gate.EvaluateCommand(command, cmdTestTask())
 		if d.Action == Deny {
@@ -222,7 +219,6 @@ func TestRedirectWritesReadInsideCmdString(t *testing.T) {
 		{"cmd /C 'echo x 2> ../err.log'", []string{"../err.log"}},
 		{"cmd /C 'echo boom 1>&2 & exit 3'", nil},
 		{"cmd /C 'cp a.txt b.txt'", []string{"b.txt"}},
-		{"cmd /C 'echo \"x > y\"'", nil},
 	} {
 		set, err := RedirectWrites(c.command)
 		if err != nil {
@@ -238,6 +234,13 @@ func TestRedirectWritesReadInsideCmdString(t *testing.T) {
 		"cmd /C 'echo %X% > out.txt'",
 		"cmd /C 'echo x > a^b'",
 		"cmd /Q /C 'echo x > out.txt'",
+		// A " is a quote to cmd.exe and a literal to the program it runs.
+		"cmd /C 'echo \"x > y\"'",
+		// cmd with no command string reads its commands from its input, which
+		// the line does not show: it is refused and its writes are opaque,
+		// though it used to be read here as an ordinary program writing out.
+		"cmd > out 2>&1",
+		"cmd /home/cfg/x > /kfile",
 	} {
 		set, err := RedirectWrites(command)
 		if err != nil {
@@ -245,21 +248,6 @@ func TestRedirectWritesReadInsideCmdString(t *testing.T) {
 		}
 		if !set.Opaque || set.OpaqueReason == "" {
 			t.Errorf("%q: %+v; want it opaque, with the reason", command, set)
-		}
-	}
-	// cmd as an ordinary program, with no command string, is read as before:
-	// a path holding /c or /k, and a redirection target, are not switches.
-	for _, c := range []struct {
-		command string
-		targets []string
-	}{
-		{"cmd > out 2>&1", []string{"out"}},
-		{"cmd > /tmp/keys/x", []string{"/tmp/keys/x"}},
-		{"cmd /home/cfg/x > /kfile", []string{"/kfile"}},
-	} {
-		set, err := RedirectWrites(c.command)
-		if err != nil || set.Opaque || !slices.Equal(set.Targets, c.targets) {
-			t.Errorf("%s: %+v, %v; want %q, not opaque", c.command, set, err, c.targets)
 		}
 	}
 }

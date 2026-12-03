@@ -2,6 +2,7 @@ package policy
 
 import (
 	"fmt"
+	"os"
 	"path"
 	"slices"
 	"strings"
@@ -17,55 +18,54 @@ import (
 // as one quoted word. shellWords dequotes that word back to the argv element,
 // and the element is what the gate models: the string cmd.exe is handed.
 //
-// The model is narrow on purpose. It covers `cmd` or `cmd.exe` (any case) as
-// the first word, then any of /S and /D, then /C, then exactly one word: the
-// command string. Inside the string it covers commands of plain words joined
-// by &, &&, | and ||, double quotes that balance, and the redirections >, >>, <
-// and N>&M. Read that way, the string splits into the same commands, words and
-// redirections under cmd.exe's grammar as under sh's, so each command is judged
-// by this same gate, exactly as a substitution span is (evaluate, one level
-// deeper), and the files they write are judged by the redirect rung (see
-// redirectScan.descendCmdStrings). The line is admitted iff every command in
-// the string is.
+// The model owns every run of the cmd program: by any spelling Windows
+// resolves to it (any case, a path or drive prefix, trailing dots and spaces,
+// ::$DATA), in command position or behind a wrapper (`xargs cmd`), with or
+// without a command string. It admits exactly one shape: `cmd` or `cmd.exe`
+// as the first word, then any of /S and /D, then /C, then exactly one word,
+// the command string. Every other run of cmd is refused hard, and its writes
+// are opaque, in every posture: cmd.exe reads /R as /C, finds a switch inside
+// a word, and with no /C runs whatever arrives on its input.
 //
-// Everything outside that subset is refused, because there the two grammars
-// part and a verdict about the gate's reading would be a verdict about a
-// command cmd.exe does not run: its escape (^), its expansions (%VAR%, and
-// !VAR! where delayed expansion is on), parentheses, quotes that do not
-// balance or that cmd.exe reads differently from sh (', "" and a backslash
-// before a quote), characters sh expands or splits on and cmd.exe passes
-// through ($, `, \, ;, #, ~, globs, braces, @, :), , and = outside quotes
-// (where a .cmd or .bat script splits its parameters), control and non-ASCII
-// characters, a command word cmd.exe reads as one of its built-ins or splits
-// differently (cd.., echo., type, set, start, …), a word in another case or
-// with an extension (the gate knows cp, not cp.exe), and cmd itself inside the
-// string. /K and every other switch are refused.
+// Inside the string the model covers commands of plain words joined by &, &&,
+// | and ||, and the redirections >, >>, < and N>&M. Read that way, the string
+// splits into the same commands, words and redirections under cmd.exe's
+// grammar as under sh's, so each command is judged by this same gate, exactly
+// as a substitution span is (evaluate, one level deeper), and the files they
+// write are judged by the redirect rung (redirectScan.descendCmdStrings).
+// Paths in it are also read the Windows way (cmdWindowsPaths), and both
+// readings are judged. The line is admitted iff every command in the string
+// is, under both.
+//
+// Everything outside that subset is refused, because there the readings part
+// and a verdict about the gate's reading would be a verdict about a command
+// that does not run: cmd.exe's escape (^), its expansions (%VAR%, and !VAR!
+// where delayed expansion is on), parentheses, any double quote (the spawner
+// writes it as \", which cmd.exe and the program's C runtime read
+// differently), ', characters sh expands or splits on and cmd.exe passes
+// through ($, `, \, ;, #, ~, globs, braces, @, :), , and = (where a .cmd or
+// .bat script splits its parameters), control and non-ASCII characters, a
+// command word cmd.exe reads as one of its built-ins or splits differently
+// (cd.., echo., type, set, start, …), a word in another case or with an
+// extension (the gate knows cp, not cp.exe), Windows writers the gate has no
+// model of (sort, expand, replace), and cmd itself inside the string.
+//
+// cmd.exe looks in its working directory for a program before PATH, so the
+// model also refuses a string that writes a file cmd.exe could run
+// (cmdWritesProgram) and one whose program has a file planted in the root
+// (cmdPlantedProgram, which also covers cmd.exe keeping the outer quotes when
+// /S is absent and the whole string names a file there).
 //
 // What stays outside the model, and bounds what admitting a line here means:
 // AutoRun commands (cmd.exe runs them before the string unless /D is given;
-// they are machine configuration, not the line); how the spawner re-quotes the
-// argument for CreateProcess, which for a string holding double quotes can
-// leave literal quote characters in a program's arguments; cmd.exe's rule that
-// keeps the outer quotes when the whole string names an executable whose name
-// holds a space (/S turns that rule off); and the current directory, which
-// cmd.exe searches for a program before PATH, as CreateProcess does; and what
-// a .cmd or .bat script a program name resolves to does with its arguments
-// (one that expands %~1 unquoted re-reads a quoted & | < > as operators).
-
-// cmdString is what reading one clause as a cmd.exe invocation found.
-type cmdString struct {
-	// runs reports that the clause hands cmd.exe a command string: its command
-	// word is cmd or cmd.exe and a later word is a /C or /K switch. A clause
-	// that runs cmd with no command string is not this model's to judge.
-	runs bool
-	// inner is the command string, set when the clause has the modelled shape
-	// and the string reads the same to cmd.exe as to this gate.
-	inner string
-	// rule and reason refuse a clause that runs a command string the gate
-	// cannot read faithfully.
-	rule   RuleID
-	reason string
-}
+// they are machine configuration, not the line); a program planted in a PATH
+// directory rather than the working directory; what a .cmd or .bat script a
+// program name resolves to does with its arguments; and, on a plane that
+// judges writes without the root (gate.EvaluateRedirects with no root, as
+// Manvi's serve plane calls it), a planted program is refused by the ladder
+// alone, under a rule a host may soften. GitPulse could close the first two
+// by spawning `cmd /D /S /C` with NoDefaultCurrentDirectoryInExePath set;
+// those are GitPulse changes.
 
 // cmdBuiltins are cmd.exe's internal commands. cmd.exe runs them itself, under
 // rules of its own that no table of this gate describes, so a name here is not
@@ -85,138 +85,184 @@ var cmdBuiltins = map[string]bool{
 // same way: echo prints its words and exit ends the shell.
 var cmdModelledBuiltins = map[string]bool{"echo": true, "exit": true}
 
-// cmdNameCollisions are Windows programs that share a name with one the gate
-// tables as read-only, and write: sort.exe takes /O FILE.
-var cmdNameCollisions = map[string]bool{"sort": true}
+// cmdNameCollisions are Windows programs the gate has no faithful model of
+// under that name, and that write: sort.exe takes /O FILE (the gate tables
+// sort as read-only), expand.exe and replace.exe write their destination.
+var cmdNameCollisions = map[string]bool{"sort": true, "expand": true, "replace": true}
 
-// cmdRefusedChars are the characters a command string may not hold anywhere,
-// quoted or not: cmd.exe's metacharacters, and those sh reads and cmd.exe
-// passes through. See the comment at the top of this file.
-const cmdRefusedChars = "^%!()\\'$`;#~*?[]{}@:"
+// cmdRunnableExts are the extensions cmd.exe runs a program by (PATHEXT's
+// defaults, and ps1), lower case.
+var cmdRunnableExts = []string{"com", "exe", "bat", "cmd", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msc", "ps1"}
+
+// cmdRefusedChars are the characters a command string may not hold anywhere:
+// cmd.exe's metacharacters, the double quote (see cmdStringUnfaithful), and
+// those sh reads and cmd.exe passes through. See the comment at the top of
+// this file.
+const cmdRefusedChars = "\"^%!()\\'$`;#~*?[]{}@:"
+
+// cmdString is what reading one clause as a cmd.exe invocation found.
+type cmdString struct {
+	// runs reports that the clause runs the cmd program at all. Every such
+	// clause is this model's to judge: one it does not read is refused.
+	runs bool
+	// inner is the command string as the gate judges it: read the Windows way
+	// (cmdWindowsPaths). Set when the clause has the modelled shape and the
+	// string reads the same to cmd.exe as to this gate.
+	inner string
+	// written is the command string as written, which is what cmd.exe matches
+	// against a file name when it keeps the outer quotes (no /S).
+	written string
+	// stripsQuotes reports /S: cmd.exe strips the outer quotes whatever they
+	// hold.
+	stripsQuotes bool
+	// programs are the command words of the commands in the string that
+	// cmd.exe looks up as programs (its built-ins it runs itself).
+	programs []string
+	// rule and reason refuse a clause that runs cmd in a way the gate cannot
+	// read faithfully.
+	rule   RuleID
+	reason string
+}
 
 // readCmdString reads a clause as a cmd.exe invocation.
-func readCmdString(words []shellWord) cmdString {
-	at := argumentCommandWord(words)
-	if at < 0 || !isCmdProgram(words[at].text) {
-		return cmdString{}
+func readCmdString(clause string) cmdString {
+	spans := scanShellWords(clause)
+	words := make([]shellWord, len(spans))
+	for i, sp := range spans {
+		words[i] = sp.shellWord
 	}
-	hasString := false
-	for i := at + 1; i < len(words) && !hasString; i++ {
-		if target, isRedirect := redirectionPrefix(words[i].text); isRedirect && !words[i].quotedHead {
-			if target {
-				i++
-			}
-			continue
-		}
-		hasString = cmdStringSwitch(words[i].text)
-	}
-	if !hasString {
+	at := cmdProgramAt(words, spans)
+	if at < 0 {
 		return cmdString{}
 	}
 	refuse := func(format string, args ...any) cmdString {
 		return cmdString{runs: true, rule: RuleCommandOperandUnverifiable, reason: fmt.Sprintf(format, args...) +
-			" The gate models cmd.exe only as `cmd [/S] [/D] /C \"<command>\"`: the first word of the command, " +
-			"then /S or /D, then /C, then one quoted command string."}
+			" The gate models cmd.exe only as `cmd [/S] [/D] /C '<command>'`: the first word of the command, " +
+			"then /S or /D, then /C, then one command string; every other way of running cmd is refused."}
 	}
 	if at != 0 || !strings.EqualFold(words[0].text, "cmd") && !strings.EqualFold(words[0].text, "cmd.exe") {
-		return refuse("`%s` is handed a command string behind an assignment, a redirection, a wrapper or a path, "+
-			"so what runs it, and how, is not the modelled invocation.", words[at].text)
+		return refuse("`%s` runs cmd.exe behind an assignment, a redirection, a wrapper, a path or another spelling "+
+			"of its name, so what runs it, and how, is not the modelled invocation.", words[at].text)
 	}
 	for _, w := range words {
 		if w.expands {
-			return refuse("`%s` is expanded by the shell, so the command string cmd.exe runs cannot be read from the line.", w.text)
+			return refuse("`%s` is expanded by the shell, so what cmd.exe is handed cannot be read from the line.", w.text)
 		}
 	}
 	i := 1
+	stripsQuotes := false
 	for i < len(words) && (strings.EqualFold(words[i].text, "/s") || strings.EqualFold(words[i].text, "/d")) {
+		stripsQuotes = stripsQuotes || strings.EqualFold(words[i].text, "/s")
 		i++
 	}
 	if i >= len(words) || !strings.EqualFold(words[i].text, "/c") {
-		switchWord := "the end of the line"
+		switchWord := "nothing"
 		if i < len(words) {
 			switchWord = "`" + words[i].text + "`"
 		}
-		return refuse("cmd.exe is handed %s where only /S and /D, then /C, are modelled: /K keeps the interpreter "+
-			"reading commands the line does not show, and every other switch changes how it reads the string.", switchWord)
+		return refuse("cmd.exe is handed %s where only /S and /D, then /C, are modelled: with no /C it reads "+
+			"commands from its input, which the line does not show; /K keeps it reading them; /R is /C under "+
+			"another name; and every other switch changes how it reads the string.", switchWord)
 	}
 	if n := len(words) - i - 1; n != 1 {
 		return refuse("cmd.exe is handed %d words after /C, and it joins them into one command string under rules "+
 			"the gate does not model.", n)
 	}
-	inner := words[i+1].text
-	if rule, reason := cmdStringUnfaithful(inner); reason != "" {
+	written := words[i+1].text
+	if rule, reason := cmdStringUnfaithful(written); reason != "" {
 		return cmdString{runs: true, rule: rule, reason: reason}
 	}
-	return cmdString{runs: true, inner: inner}
-}
-
-// isCmdProgram reports whether a command word runs cmd.exe, by name or path.
-func isCmdProgram(word string) bool {
-	base := strings.ToLower(path.Base(strings.ReplaceAll(word, `\`, "/")))
-	return base == "cmd" || base == "cmd.exe"
-}
-
-// cmdStringSwitch reports whether a word holds the switch that hands cmd.exe
-// a command string: /C or /K, alone, after other one-letter switches (/S/C,
-// /V:ON/C) or with the string attached (/Cecho). A path such as /home/x is not
-// a run of switches and is not read as one.
-func cmdStringSwitch(word string) bool {
-	rest := strings.ToLower(word)
-	for len(rest) >= 2 && rest[0] == '/' {
-		if rest[1] == 'c' || rest[1] == 'k' {
-			return true
-		}
-		rest = rest[2:]
-		if strings.HasPrefix(rest, ":") {
-			next := strings.IndexByte(rest, '/')
-			if next < 0 {
-				return false
-			}
-			rest = rest[next:]
+	inner, reason := cmdWindowsPaths(written)
+	if reason != "" {
+		return cmdString{runs: true, rule: RuleCommandReparse, reason: reason}
+	}
+	var programs []string
+	for _, segment := range SplitCommandChain(inner) {
+		if name := shellWords(segment)[0].text; !cmdModelledBuiltins[name] {
+			programs = append(programs, name)
 		}
 	}
-	return false
+	cs := cmdString{runs: true, inner: inner, written: written, stripsQuotes: stripsQuotes, programs: programs}
+	if reason := cmdWritesProgram(inner, programs); reason != "" {
+		return cmdString{runs: true, rule: RuleCommandOperandUnverifiable, reason: reason}
+	}
+	return cs
+}
+
+// cmdProgramAt returns the index of the word that runs cmd.exe in a clause, or
+// -1: the command word, or a word a wrapper runs (`xargs cmd`, `-exec cmd`).
+func cmdProgramAt(words []shellWord, spans []shellWordSpan) int {
+	runsCmd := func(i int) bool {
+		return isCmdProgram(words[i].text) || isCmdProgram(strings.NewReplacer(`"`, "", "'", "").Replace(spans[i].raw))
+	}
+	if at := argumentCommandWord(words); at >= 0 && runsCmd(at) {
+		return at
+	}
+	for i := 1; i < len(words); i++ {
+		prev := strings.TrimSuffix(strings.ToLower(path.Base(words[i-1].text)), ".exe")
+		if commandWrappers[prev] && runsCmd(i) {
+			return i
+		}
+	}
+	return -1
+}
+
+// isCmdProgram reports whether a word names cmd.exe the way Windows resolves a
+// program name: in any case, behind any path or drive prefix, and with the
+// trailing dots and spaces and the ::$DATA stream suffix Windows drops.
+func isCmdProgram(word string) bool {
+	s := strings.ToLower(strings.ReplaceAll(word, `\`, "/"))
+	if i := strings.LastIndexByte(s, '/'); i >= 0 {
+		s = s[i+1:]
+	}
+	for {
+		trimmed := strings.TrimSuffix(strings.TrimRight(s, ". "), "::$data")
+		if trimmed == s {
+			break
+		}
+		s = trimmed
+	}
+	if i := strings.LastIndexByte(s, ':'); i >= 0 {
+		s = strings.TrimRight(s[i+1:], ". ")
+	}
+	return s == "cmd" || s == "cmd.exe"
 }
 
 // cmdStringUnfaithful reports why cmd.exe would read a command string other
 // than as this gate reads it, or "" when the two readings agree.
+//
+// A double quote is refused outright. cmd.exe toggles quoting at each one, but
+// the spawner that hands it the string (Rust std, libuv, Go) writes an inner "
+// as \", and the target program's C runtime reads that as a literal quote, so
+// a quoted span reaches the program split at its spaces: `cp "a -t ../x c" f`
+// hands cp a -t ../x.
 func cmdStringUnfaithful(s string) (RuleID, string) {
 	reparse := func(format string, args ...any) (RuleID, string) {
 		return RuleCommandReparse, "`cmd /C` re-parses its command string as cmd.exe code, and this one " +
-			fmt.Sprintf(format, args...) + ", which the gate cannot read the way cmd.exe does. Use a string of " +
-			"plain commands joined by &, &&, | or ||, or run the commands without cmd /C."
+			fmt.Sprintf(format, args...) + ", which the gate cannot read the way cmd.exe and the programs it " +
+			"runs do. Use a string of plain words joined by &, &&, | or ||, or run the commands without cmd /C."
 	}
 	if strings.TrimSpace(s) == "" {
 		return reparse("is empty")
 	}
 	var segments []string
-	start, inQuote := 0, false
+	start := 0
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		switch {
 		case c == '\t':
 		case c < 0x20 || c > 0x7e:
 			return reparse("holds a control or non-ASCII character (%#x)", c)
-		case strings.IndexByte(cmdRefusedChars, c) >= 0:
-			return reparse("holds `%c`", c)
-		}
-		if c == '"' {
-			if i+1 < len(s) && s[i+1] == '"' {
-				return reparse("holds two adjacent quotes")
-			}
-			inQuote = !inQuote
-			continue
-		}
-		if inQuote {
-			continue
-		}
-		switch c {
-		case ',', '=':
+		case c == ',' || c == '=':
 			// A bare program name may resolve to a .cmd or .bat script, whose
 			// parameters split at , and = as well as at spaces, so `tool a,../x`
 			// would hand it ../x as an argument of its own while the gate judged
-			// one word. Quoted, they stay one parameter.
-			return reparse("holds `%c` outside quotes, where a batch script splits its arguments and sh does not", c)
+			// one word.
+			return reparse("holds `%c`, where a batch script splits its arguments and sh does not", c)
+		case strings.IndexByte(cmdRefusedChars, c) >= 0:
+			return reparse("holds `%c`", c)
+		}
+		switch c {
 		case '<', '>':
 			next, reason := cmdRedirection(s, i)
 			if reason != "" {
@@ -234,9 +280,6 @@ func cmdStringUnfaithful(s string) (RuleID, string) {
 			start = i + 1
 		}
 	}
-	if inQuote {
-		return reparse("has quotes that do not balance")
-	}
 	segments = append(segments, strings.TrimSpace(s[start:]))
 	if slices.Contains(segments, "") {
 		return reparse("has an operator with no command on one side")
@@ -253,6 +296,124 @@ func cmdStringUnfaithful(s string) (RuleID, string) {
 		}
 	}
 	return "", ""
+}
+
+// cmdWindowsPaths rewrites every word of a command string that passed
+// cmdStringUnfaithful the way Windows resolves it as a path: the trailing dots
+// of each segment dropped (`.git./hooks` is `.git/hooks`, `.env.` is `.env`).
+// The string holds no quote, so a word holds no space. A segment of three or
+// more dots is refused, since what Windows makes of it is not one answer. Case
+// needs no rewriting: the path rules already match without regard to it.
+func cmdWindowsPaths(s string) (string, string) {
+	var b strings.Builder
+	start := -1
+	for i := 0; i <= len(s); i++ {
+		if i < len(s) && strings.IndexByte(" \t&|<>", s[i]) < 0 {
+			if start < 0 {
+				start = i
+			}
+			continue
+		}
+		if start >= 0 {
+			parts := strings.Split(s[start:i], "/")
+			for k, part := range parts {
+				if part != "" && strings.Trim(part, ".") == "" {
+					if len(part) > 2 {
+						return "", "`cmd /C` names a path segment of only dots (`" + part + "`), which Windows " +
+							"resolves under rules the gate does not model. Spell the path out."
+					}
+					continue
+				}
+				parts[k] = strings.TrimRight(part, ".")
+			}
+			b.WriteString(strings.Join(parts, "/"))
+			start = -1
+		}
+		if i < len(s) {
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String(), ""
+}
+
+// cmdWritesProgram reports a file the command string writes that cmd.exe could
+// then run in place of a program: one whose extension cmd.exe runs, or one with
+// no extension named like a command in the string. cmd.exe looks in the
+// current directory before PATH, so `echo … > git.cmd & git status` runs what
+// it wrote.
+func cmdWritesProgram(inner string, programs []string) string {
+	set, err := RedirectWrites(inner)
+	if err != nil || set.Opaque {
+		return "`cmd /C` writes files the gate cannot name, any of which cmd.exe could run in place of a program."
+	}
+	targets := set.Targets
+	for _, sib := range set.SiblingWrites {
+		targets = append(targets, sib.Targets...)
+	}
+	for _, target := range targets {
+		name := strings.ToLower(target)
+		if k := strings.LastIndexByte(name, '/'); k >= 0 {
+			name = name[k+1:]
+		}
+		name = strings.TrimRight(name, ". ")
+		ext, hasExt := "", false
+		if k := strings.LastIndexByte(name, '.'); k >= 0 {
+			ext, hasExt = name[k+1:], true
+		}
+		if hasExt && slices.Contains(cmdRunnableExts, ext) || !hasExt && slices.Contains(programs, name) {
+			return "`cmd /C` writes `" + target + "`, a file cmd.exe would run in place of a program, since it " +
+				"looks in the current directory before PATH. Write the file with the editing tools, and do not run it from cmd /C."
+		}
+	}
+	return ""
+}
+
+// cmdPlantedProgram reports a file in the working directory that cmd.exe would
+// run in place of the program the gate judged: `<command>.<ext>` for a command
+// in the string (cmd.exe looks there before PATH), and, without /S, a file
+// named like the whole string when it holds a space and no operator (cmd.exe
+// then keeps the outer quotes and runs that file). One ReadDir of root. With no
+// root, or one that cannot be read, nothing was checked, and that is refused.
+func cmdPlantedProgram(root string, cs cmdString) string {
+	if root == "" {
+		return "`cmd /C` runs programs cmd.exe looks up in its working directory first, and the gate was given " +
+			"no working directory to check for a file planted there."
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return fmt.Sprintf("`cmd /C` runs programs cmd.exe looks up in its working directory first, and the "+
+			"gate could not read that directory (%v) to check for a file planted there.", err)
+	}
+	present := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		present[strings.TrimRight(strings.ToLower(e.Name()), ". ")] = true
+	}
+	planted := func(name string) string {
+		for _, ext := range cmdRunnableExts {
+			if present[name+"."+ext] {
+				return name + "." + ext
+			}
+		}
+		return ""
+	}
+	for _, program := range cs.programs {
+		if file := planted(program); file != "" {
+			return "`cmd /C` runs `" + program + "`, and the working directory holds `" + file + "`, which " +
+				"cmd.exe runs in its place, since it looks there before PATH."
+		}
+	}
+	if !cs.stripsQuotes && strings.ContainsAny(cs.written, " \t") && !strings.ContainsAny(cs.written, "&|<>") {
+		whole := strings.TrimRight(strings.ToLower(strings.TrimSpace(cs.written)), ". ")
+		file := planted(whole)
+		if present[whole] {
+			file = whole
+		}
+		if file != "" {
+			return "`cmd /C` is handed `" + cs.written + "` without /S, and the working directory holds `" + file +
+				"`: cmd.exe keeps the outer quotes when the whole string names a program, and runs that file."
+		}
+	}
+	return ""
 }
 
 // cmdRedirection checks the redirection operator at s[i] (< or >) and returns
@@ -347,17 +508,31 @@ func cmdWordShape(word string) bool {
 // the gate cannot read is refused, and one it can is judged by this same gate,
 // one level deeper, as a substitution span is.
 func (g CommandGate) judgeCmdString(f *clauseFindings, cs cmdString, normalized string, task *dc.Task, taskID string, depth int) Decision {
+	planted := ""
+	if cs.reason == "" {
+		planted = cmdPlantedProgram(g.Root, cs)
+	}
 	switch {
 	case cs.reason != "":
 		f.noteUnreadable(g.noteHardRules(deny(cs.rule, cs.reason, normalized, taskID)))
+	case planted != "":
+		f.noteUnreadable(g.noteHardRules(deny(RuleCommandOperandUnverifiable, planted, normalized, taskID)))
 	case depth >= maxSubstitutionDepth:
 		f.noteUnreadable(g.noteHardRules(deny(RuleCommandReparse,
 			"`cmd /C` nested beyond the analysis limit is not allowed; run the inner commands separately.",
 			normalized, taskID)))
 	default:
+		// The string is judged as Windows reads its paths and as written, and
+		// the more important verdict stands: reading it the Windows way may
+		// only add refusals, never clear one the written form drew.
 		d := g.evaluate(cs.inner, task, depth+1)
+		if cs.written != cs.inner {
+			if both, refused := mostImportant([]Decision{d, g.evaluate(cs.written, task, depth+1)}); refused {
+				d = both
+			}
+		}
 		if d.Action == Deny {
-			d.Reason = fmt.Sprintf("`cmd /C` runs `%s`, which was denied: %s", clipForReason(cs.inner), d.Reason)
+			d.Reason = fmt.Sprintf("`cmd /C` runs `%s`, which was denied: %s", clipForReason(cs.written), d.Reason)
 			d.Target = normalized
 		}
 		if hard, stop := f.noteInner(d); stop {
@@ -373,22 +548,34 @@ func (g CommandGate) judgeCmdString(f *clauseFindings, cs cmdString, normalized 
 // descendCmdStrings reads the command string of every clause that hands one to
 // cmd.exe as the command line it is: its redirections and the files its
 // commands write are this line's writes (descend, as for a substitution span).
-// A string the gate cannot read writes files nobody named, so the line is
-// opaque, with the reason the ladder gives for refusing it.
+// A run of cmd the gate cannot read writes files nobody named, so the line is
+// opaque, with the reason the ladder gives for refusing it; so is one that
+// would run a program planted in the root, when the scan knows the root.
 func (s *redirectScan) descendCmdStrings(command string) error {
 	for _, clause := range SplitCommandChain(command) {
-		cs := readCmdString(shellWords(clause))
+		cs := readCmdString(clause)
+		reason := cs.reason
+		if cs.runs && reason == "" && s.root != "" {
+			reason = cmdPlantedProgram(s.root, cs)
+		}
 		switch {
 		case !cs.runs:
-		case cs.reason != "":
+		case reason != "":
 			s.opaque = true
 			if s.opaqueReason == "" {
-				s.opaqueReason = "This command hands cmd.exe a command string the gate cannot read, so the files it " +
-					"writes were not judged: " + cs.reason
+				s.opaqueReason = "This command runs cmd.exe in a way the gate cannot read, so the files it " +
+					"writes were not judged: " + reason
 			}
 		default:
+			// Both readings' writes are the line's: the Windows one is the file
+			// that is opened, the written one what the gate refused before.
 			if err := s.descend(cs.inner); err != nil {
 				return err
+			}
+			if cs.written != cs.inner {
+				if err := s.descend(cs.written); err != nil {
+					return err
+				}
 			}
 		}
 	}

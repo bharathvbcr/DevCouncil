@@ -328,7 +328,7 @@ func (g CommandGate) evaluateSingleCommand(command string, task *dc.Task, depth 
 	// A command string handed to cmd.exe is judged command by command in place
 	// of the operand rung, which would read its /C as a path; see
 	// command_cmdexe.go.
-	if cs := readCmdString(shellWords(command)); cs.runs {
+	if cs := readCmdString(command); cs.runs {
 		return g.judgeCmdString(&f, cs, normalized, task, taskID, depth)
 	}
 	g.noteUnverifiableOperands(&f, command, normalized, taskID)
