@@ -203,7 +203,7 @@ jobs:
           mkdir -p "$tools"
           cp .github/ci-tools/claude-code/package.json .github/ci-tools/claude-code/package-lock.json "$tools/"
           npm ci --prefix "$tools" --ignore-scripts --no-audit --no-fund
-          # The package's postinstall copies the platform binary over its stub.
+          # The package's postinstall puts the platform's native binary in place.
           # It is the one install script this needs, so it runs by name.
           node "$tools/node_modules/@anthropic-ai/claude-code/install.cjs"
           export PATH="$tools/node_modules/.bin:$PATH"
