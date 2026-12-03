@@ -3508,6 +3508,79 @@ mod ignore_walk_stability_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// One target in a batch that keeps moving does not unsettle another in a
+    /// different directory: each keeps its own stamps and its own count.
+    #[cfg(unix)]
+    #[test]
+    fn a_moving_path_in_a_batch_leaves_the_others_settled() {
+        use super::ignore_verdicts_observed;
+        let root = scratch_repo("batch-moving");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::fs::write(root.join("a/agent.py"), "def owner(): pass\n").unwrap();
+        std::fs::write(root.join("b/ignored.py"), "x = 1\n").unwrap();
+        let paths = vec![root.join("a/agent.py"), root.join("b/ignored.py")];
+        let verdicts =
+            ignore_verdicts_observed(&root, &paths, SiblingChurn::Disturbs, &mut |phase| {
+                past_ctime_tick();
+                match phase {
+                    WalkPhase::BeforeWalk => {
+                        std::fs::rename(root.join("a/agent.py"), root.join("a/agent.away")).unwrap()
+                    }
+                    WalkPhase::AfterWalk => {
+                        std::fs::rename(root.join("a/agent.away"), root.join("a/agent.py")).unwrap()
+                    }
+                }
+            })
+            .unwrap();
+        assert!(
+            matches!(verdicts[0], Ok(IgnoreVerdict::Unsettled)),
+            "the path moved under every walk: {:?}",
+            verdicts[0]
+        );
+        assert!(
+            settled(true)(&verdicts[1]),
+            "a still path in another directory was not settled: {:?}",
+            verdicts[1]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A directory that cannot be listed fails the paths below it and no
+    /// other path in the batch.
+    #[cfg(unix)]
+    #[test]
+    fn an_unlistable_directory_fails_only_the_paths_below_it() {
+        use super::ignore_verdicts_with;
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch_repo("batch-unlistable");
+        let locked = root.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("a.py"), "x = 1\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o300)).unwrap();
+        if std::fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("skipped: permissions do not bind for this user");
+            return;
+        }
+        let paths = vec![
+            locked.join("a.py"),
+            root.join("agent.py"),
+            root.join("ignored.py"),
+        ];
+        let verdicts = ignore_verdicts_with(&root, &paths, SiblingChurn::Disturbs);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let verdicts = verdicts.unwrap();
+        assert!(
+            verdicts[0].is_err(),
+            "below the unlistable directory: {:?}",
+            verdicts[0]
+        );
+        assert!(settled(false)(&verdicts[1]), "{:?}", verdicts[1]);
+        assert!(settled(true)(&verdicts[2]), "{:?}", verdicts[2]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Positive control: a rule that names the file still ignores it, and an
     /// unnamed one still is not, with nothing moving.
     #[test]
