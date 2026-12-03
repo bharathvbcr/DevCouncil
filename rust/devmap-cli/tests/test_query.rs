@@ -511,7 +511,16 @@ fn clones_under_a_path_outside_the_index_are_refused() {
         ("/etc/passwd", "absolute"),
         ("./", "whole repository"),
         ("", "whole repository"),
-    ] {
+    ]
+    .into_iter()
+    // Windows spellings that are not repository-relative either: a
+    // drive-relative path and a rooted one with backslashes.
+    .chain(
+        cfg!(windows)
+            .then_some([("C:a\\step.py", "absolute"), ("\\a\\step.py", "absolute")])
+            .into_iter()
+            .flatten(),
+    ) {
         let answer = engine.clones(1_000_000, None, 0, Some(path));
         assert!(
             answer
