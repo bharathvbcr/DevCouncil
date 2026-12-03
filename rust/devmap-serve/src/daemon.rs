@@ -1479,7 +1479,11 @@ impl Daemon {
         // for the whole batch at once: one walk lists each directory the batch
         // touches once, where a check per path walked from the root per path
         // (about 1.8 ms each on this repository's shape, all of it under the
-        // lock). The file is read after its check, under the lock, as before;
+        // lock). That puts the lock wait and the rest of the batch between a
+        // path's check and its read, which used to be adjacent. So an answer
+        // taken while nothing was at the path is not kept (see
+        // `DrainVerdicts::for_paths`); a rule edited in that window is answered
+        // by the whole-tree rescan the watcher queues for every rule edit; and
         // a path queued between this read of the queue and the claim below is
         // asked on its own when it is reached.
         let candidates: Vec<std::path::PathBuf> = unlocked_claims
@@ -2965,20 +2969,47 @@ impl DrainVerdicts {
         }
     }
 
-    /// Answers for `candidates`: one batch read strictly, then one more,
-    /// tolerating sibling churn, for the ones that did not settle.
+    /// Answers for `candidates`, to be read before the lock: one batch read
+    /// strictly, then one more, tolerating sibling churn, for the ones that
+    /// did not settle.
+    ///
+    /// An absent-path answer is not kept. The drain consults this only once
+    /// it has found something at the path, so an answer taken while nothing
+    /// was there is about an instant already past: an ignored file removed,
+    /// asked about, and recreated while the drain waited for the lock was
+    /// indexed on the strength of it. Such paths are asked again on their own
+    /// when they are reached.
     fn for_paths(
         source: DrainVerdictSource,
         root: &std::path::Path,
         candidates: &[std::path::PathBuf],
     ) -> Self {
+        Self::answered(source, root, candidates, false)
+    }
+
+    fn answered(
+        source: DrainVerdictSource,
+        root: &std::path::Path,
+        candidates: &[std::path::PathBuf],
+        keep_absent: bool,
+    ) -> Self {
         let mut verdicts = Self::none(source);
         if candidates.is_empty() {
             return verdicts;
         }
-        let unsettled = verdicts.ask(root, candidates, devmap_extract::SiblingChurn::Disturbs);
+        let unsettled = verdicts.ask(
+            root,
+            candidates,
+            devmap_extract::SiblingChurn::Disturbs,
+            keep_absent,
+        );
         if !unsettled.is_empty() {
-            verdicts.ask(root, &unsettled, devmap_extract::SiblingChurn::Tolerated);
+            verdicts.ask(
+                root,
+                &unsettled,
+                devmap_extract::SiblingChurn::Tolerated,
+                keep_absent,
+            );
         }
         verdicts
     }
@@ -2990,6 +3021,7 @@ impl DrainVerdicts {
         root: &std::path::Path,
         paths: &[std::path::PathBuf],
         churn: devmap_extract::SiblingChurn,
+        keep_absent: bool,
     ) -> Vec<std::path::PathBuf> {
         let last = churn == devmap_extract::SiblingChurn::Tolerated;
         let mut unsettled = Vec::new();
@@ -3006,6 +3038,7 @@ impl DrainVerdicts {
                         Err(error) => {
                             self.known.insert(path.clone(), Err(format!("{error:#}")));
                         }
+                        Ok(devmap_extract::IgnoreVerdict::Absent { .. }) if !keep_absent => {}
                         Ok(verdict) => match verdict.ignored() {
                             None if !last => unsettled.push(path.clone()),
                             ignored => {
@@ -3028,7 +3061,7 @@ impl DrainVerdicts {
     ) -> anyhow::Result<Option<bool>> {
         let answer = match self.known.get(candidate) {
             Some(answer) => answer.clone(),
-            None => Self::for_paths(self.source, root, &[candidate.to_path_buf()])
+            None => Self::answered(self.source, root, &[candidate.to_path_buf()], true)
                 .known
                 .remove(candidate)
                 .unwrap_or_else(|| Err(format!("no ignore verdict was given for {candidate:?}"))),
@@ -6353,6 +6386,60 @@ mod tests {
             "the batch must be asked once, with the writer lock not yet held"
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    std::thread_local! {
+        /// A file [`answer_then_recreate`] writes once it has answered.
+        static RECREATE_AFTER_ASKING: std::cell::RefCell<Option<std::path::PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Answers as the kernel does, then recreates a file: what an editor or a
+    /// build does while the drain waits for the writer lock.
+    fn answer_then_recreate(
+        root: &std::path::Path,
+        paths: &[std::path::PathBuf],
+        churn: devmap_extract::SiblingChurn,
+    ) -> anyhow::Result<Vec<anyhow::Result<devmap_extract::IgnoreVerdict>>> {
+        let answers = devmap_extract::ignore_verdicts_with(root, paths, churn);
+        if let Some(file) = RECREATE_AFTER_ASKING.with(|file| file.borrow_mut().take()) {
+            fs::write(file, "def leaked():\n    return 1\n").unwrap();
+        }
+        answers
+    }
+
+    /// An answer taken while nothing was at a queued path is about that
+    /// instant. An ignored file recreated after the batch was asked, before the
+    /// drain reads it, must not be indexed on the strength of it.
+    #[test]
+    fn an_absent_answer_taken_before_the_lock_is_not_used_for_a_file_recreated_since() {
+        let (root, daemon) = drained_store("drain-absent-then-recreated");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".gitignore"), "secret.py\n").unwrap();
+        let secret = root.join("secret.py");
+        RECREATE_AFTER_ASKING.with(|file| *file.borrow_mut() = Some(secret.clone()));
+        let daemon = daemon.with_ignore_verdicts(answer_then_recreate);
+        daemon
+            .store
+            .enqueue_pending_paths(&[secret.display().to_string()])
+            .unwrap();
+        daemon.drain_pending_batch().unwrap();
+        assert!(
+            secret.exists(),
+            "fixture precondition: the file was recreated"
+        );
+        let indexed: Vec<String> = daemon
+            .store
+            .latest_extractions()
+            .unwrap()
+            .into_iter()
+            .map(|extraction| extraction.file_path)
+            .collect();
+        assert!(
+            !indexed.iter().any(|path| path == "secret.py"),
+            "an ignored file recreated after an absent answer was indexed: {indexed:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// The daemon resolves through tsconfig `paths`, and a config-only edit
