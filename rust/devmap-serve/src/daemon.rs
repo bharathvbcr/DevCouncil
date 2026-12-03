@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use devmap_analyze::analyze_with_discovery;
 use devmap_extract::{
@@ -1154,7 +1154,7 @@ impl Daemon {
             // had its removal queued, its recreation dropped as ignored, and
             // then every file under it indexed here. So the directory meets the
             // same check a queued file does, first.
-            match verdicts.ignored(root, &candidate).map_err(|error| {
+            match verdicts.ignored(root, &candidate, true).map_err(|error| {
                 error.context(format!(
                     "cannot evaluate the ignore rules for queued directory {relative:?}"
                 ))
@@ -1337,7 +1337,7 @@ impl Daemon {
             delta.deleted.insert(relative);
             return Ok(delta);
         }
-        match verdicts.ignored(root, &candidate).map_err(|error| {
+        match verdicts.ignored(root, &candidate, false).map_err(|error| {
             error.context(format!(
                 "cannot evaluate the ignore rules for queued {relative:?}"
             ))
@@ -1480,24 +1480,37 @@ impl Daemon {
         // touches once, where a check per path walked from the root per path
         // (about 1.8 ms each on this repository's shape, all of it under the
         // lock). That puts the lock wait and the rest of the batch between a
-        // path's check and its read, which used to be adjacent. So a path with
-        // nothing at it is not asked about here, and one that reappears is
-        // asked on its own when it is reached (see `DrainVerdicts::for_paths`);
-        // a rule edited in that window is answered
-        // by the whole-tree rescan the watcher queues for every rule edit; and
-        // a path queued between this read of the queue and the claim below is
-        // asked on its own when it is reached.
+        // path's check and its read, which used to be adjacent, so an answer is
+        // used under the lock only while what it was about still holds (see
+        // `DrainVerdicts`): a path with nothing at it is not asked about here;
+        // the rule and boundary files are stamped again once the lock is held,
+        // and a change sends the whole batch back to be asked under it; a path
+        // whose type changed, or that was queued again since this read of the
+        // queue, is asked on its own where the drain reaches it.
         let candidates: Vec<std::path::PathBuf> = unlocked_claims
             .iter()
             .filter(|claim| claim.path != crate::watcher::GIT_HEAD_SENTINEL)
             .filter_map(|claim| self.pending_candidate(&root, &claim.path).ok())
             .collect();
-        drop(unlocked_claims);
+        let asked_for: std::collections::HashMap<String, devmap_store::PendingClaim> =
+            unlocked_claims
+                .into_iter()
+                .map(|claim| (claim.path.clone(), claim))
+                .collect();
         let verdicts = DrainVerdicts::for_paths(self.ignore_verdicts, &root, &candidates);
         // Serialize the complete read/compute/publish cycle. Taking this only
         // at persistence lets a competing build replace the base generation
         // after this drain has read it, invalidating its carry-forward.
         let _writer = self.store.lock_writer(Store::WRITER_LOCK_WAIT)?;
+        let mut verdicts = if verdicts.rules_unchanged() {
+            verdicts
+        } else {
+            info!(
+                "an ignore rule or repository boundary changed while this drain waited for \
+                 the writer lock; asking the batch's ignore verdicts again under it"
+            );
+            DrainVerdicts::for_paths(self.ignore_verdicts, &root, &candidates)
+        };
         if let Some(previous) = self.store.bind_repo_root(&self.root)? {
             info!(
                 "store rebound from {previous:?}, which no longer exists, to {}",
@@ -1508,6 +1521,18 @@ impl Daemon {
         if claims.is_empty() {
             return Ok(0);
         }
+        // An answer belongs to the queue entry it was worked out for. A claim
+        // here that is not the one read before the lock is a newer event for
+        // the path; acknowledging it on the older answer — an undecided one
+        // leaves the rows untouched — would lose that event for good.
+        for claim in &claims {
+            if asked_for.get(&claim.path) != Some(claim) {
+                if let Ok(candidate) = self.pending_candidate(&root, &claim.path) {
+                    verdicts.forget(&candidate);
+                }
+            }
+        }
+        drop(asked_for);
         if crate::diag::enabled() {
             crate::diag::event(
                 "t3_claimed",
@@ -2956,9 +2981,25 @@ type DrainVerdictSource = fn(
 /// only while it is itself moving: neither read nor reconciled), or an error:
 /// a check that could not run, retried and then quarantined like any other
 /// question the drain cannot answer.
+///
+/// An answer is about the path's name and type under the rules as they stood
+/// when it was worked out, so each is used only while all three still hold:
+/// the rule and boundary files are stamped before the batch is asked and
+/// stamped again once the lock is held (see [`Self::rules_unchanged`]), the
+/// type of each path is recorded from the stat that put it in the batch and
+/// compared where the drain reaches it, and the drain forgets the answer for a
+/// path queued again since (see [`Self::forget`]). Whatever fails one of those
+/// is asked again under the lock.
 struct DrainVerdicts {
     source: DrainVerdictSource,
     known: std::collections::HashMap<std::path::PathBuf, Result<Option<bool>, String>>,
+    /// Whether each path put in the batch was a directory then. A path with no
+    /// type here (its stat failed) is asked again where the drain reaches it.
+    was_dir: std::collections::HashMap<std::path::PathBuf, bool>,
+    /// The rule and boundary files the answers were read under, stamped
+    /// before they were asked; `None` when one could not be stamped, which no
+    /// later stamp can be shown to match.
+    rules: Option<Vec<crate::watcher::IgnoreRuleStamp>>,
 }
 
 impl DrainVerdicts {
@@ -2967,6 +3008,8 @@ impl DrainVerdicts {
         Self {
             source,
             known: std::collections::HashMap::new(),
+            was_dir: std::collections::HashMap::new(),
+            rules: Some(Vec::new()),
         }
     }
 
@@ -2992,14 +3035,72 @@ impl DrainVerdicts {
         root: &std::path::Path,
         candidates: &[std::path::PathBuf],
     ) -> Self {
-        let present: Vec<std::path::PathBuf> = candidates
-            .iter()
-            .filter(|candidate| {
-                !matches!(std::fs::metadata(candidate), Err(error) if path_is_absent(&error))
+        let mut was_dir = std::collections::HashMap::new();
+        let mut present = Vec::new();
+        for candidate in candidates {
+            match std::fs::metadata(candidate) {
+                Ok(metadata) => {
+                    was_dir.insert(candidate.clone(), metadata.is_dir());
+                    present.push(candidate.clone());
+                }
+                Err(error) if path_is_absent(&error) => {}
+                Err(_) => present.push(candidate.clone()),
+            }
+        }
+        // Stamped before asking, so an edit made while the batch is walked is
+        // seen as a change too.
+        let rules = Self::stamp_rules(root, &present);
+        let mut verdicts = Self::answered(source, root, &present, false);
+        verdicts.was_dir = was_dir;
+        verdicts.rules = rules;
+        verdicts
+    }
+
+    /// Stamp every rule and boundary file the answers for `paths` read: the
+    /// watcher's stamps, over the union of the files
+    /// [`devmap_extract::ignore_rule_files`] names for each distinct parent,
+    /// each stamped once.
+    fn stamp_rules(
+        root: &std::path::Path,
+        paths: &[std::path::PathBuf],
+    ) -> Option<Vec<crate::watcher::IgnoreRuleStamp>> {
+        let mut parents = std::collections::HashSet::new();
+        let mut files = std::collections::BTreeSet::new();
+        for path in paths {
+            if !parents.insert(path.parent()) {
+                continue;
+            }
+            match devmap_extract::ignore_rule_files(root, path, false) {
+                Ok(rule_files) => files.extend(rule_files),
+                Err(error) => {
+                    debug!("cannot list the ignore rules for {path:?}: {error:#}");
+                    return None;
+                }
+            }
+        }
+        files
+            .into_iter()
+            .map(|file| crate::watcher::stamp_ignore_rule(file).ok())
+            .collect()
+    }
+
+    /// Whether every rule and boundary file the answers were read under is
+    /// as it was when they were asked.
+    fn rules_unchanged(&self) -> bool {
+        self.rules.as_ref().is_some_and(|stamps| {
+            stamps.iter().all(|stamp| {
+                crate::watcher::stamp_ignore_rule(stamp.path().to_path_buf())
+                    .is_ok_and(|now| now == *stamp)
             })
-            .cloned()
-            .collect();
-        Self::answered(source, root, &present, false)
+        })
+    }
+
+    /// Drop the answer for `candidate`, which is then asked again where the
+    /// drain reaches it: the queue entry it was worked out for has been
+    /// replaced by a newer one.
+    fn forget(&mut self, candidate: &std::path::Path) {
+        self.known.remove(candidate);
+        self.was_dir.remove(candidate);
     }
 
     fn answered(
@@ -3019,6 +3120,12 @@ impl DrainVerdicts {
             keep_absent,
         );
         if !unsettled.is_empty() {
+            // Tolerating sibling churn, a read can misjudge a file that was
+            // itself renamed away and back across both walks as left out —
+            // never the other way, since only a walk that finds the file
+            // answers "not ignored". In the drain that is a delete, then a
+            // heal: its rows are removed, and the event its return raised, or
+            // the watcher's rescan, puts them back.
             verdicts.ask(
                 root,
                 &unsettled,
@@ -3067,15 +3174,24 @@ impl DrainVerdicts {
         unsettled
     }
 
-    /// The answer for `candidate`. A path the batch did not include — queued
-    /// after the batch was read — is asked on its own, by the same rules.
+    /// The answer for `candidate`, which the drain found to be a directory or
+    /// not as `is_dir` says. A path the batch did not include — queued after
+    /// the batch was read, or with nothing at it then — or one whose type has
+    /// changed since is asked on its own, by the same rules: `build/` names
+    /// directories only, and the answer for a file named `build` says nothing
+    /// about the directory that replaced it.
     fn ignored(
         &self,
         root: &std::path::Path,
         candidate: &std::path::Path,
+        is_dir: bool,
     ) -> anyhow::Result<Option<bool>> {
-        let answer = match self.known.get(candidate) {
-            Some(answer) => answer.clone(),
+        let recorded = match (self.known.get(candidate), self.was_dir.get(candidate)) {
+            (Some(answer), Some(&was_dir)) if was_dir == is_dir => Some(answer.clone()),
+            _ => None,
+        };
+        let answer = match recorded {
+            Some(answer) => answer,
             None => Self::answered(self.source, root, &[candidate.to_path_buf()], true)
                 .known
                 .remove(candidate)
@@ -6530,6 +6646,305 @@ mod tests {
             "an ignored file recreated after an absent answer was indexed: {indexed:?}"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    std::thread_local! {
+        /// Run once, just before [`answer_between_hooks`] answers.
+        static BEFORE_ANSWERING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+        /// Run once, just after [`answer_between_hooks`] answers: what another
+        /// process does while the drain waits for the writer lock.
+        static AFTER_ANSWERING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Answers as the kernel does, between two one-shot hooks.
+    fn answer_between_hooks(
+        root: &std::path::Path,
+        paths: &[std::path::PathBuf],
+        churn: devmap_extract::SiblingChurn,
+    ) -> anyhow::Result<Vec<anyhow::Result<devmap_extract::IgnoreVerdict>>> {
+        if let Some(before) = BEFORE_ANSWERING.with(|hook| hook.borrow_mut().take()) {
+            before();
+        }
+        let answers = devmap_extract::ignore_verdicts_with(root, paths, churn);
+        if let Some(after) = AFTER_ANSWERING.with(|hook| hook.borrow_mut().take()) {
+            after();
+        }
+        answers
+    }
+
+    fn indexed_paths(daemon: &Daemon) -> Vec<String> {
+        let mut files: Vec<String> = daemon
+            .store
+            .latest_extractions()
+            .unwrap()
+            .into_iter()
+            .map(|extraction| extraction.file_path)
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// The drain reads what a queued path resolves to: `out` links to the
+    /// ignored `build/`, and none of `out`, `out/sub` and `out/sub/gen.py` may
+    /// put `build/` in the graph. `out` itself is a linked directory, which
+    /// the drain never expands. The walk does not follow links (the cold walk
+    /// indexes nothing through one), so the verdict walk never reaches a path
+    /// spelled through `out` and answers it as left out, as a full build does.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_reached_through_a_link_meets_the_rules_of_what_the_drain_reads() {
+        let (root, daemon) = drained_store("drain-linked-component");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".gitignore"), "build/\n").unwrap();
+        fs::create_dir_all(root.join("build/sub")).unwrap();
+        fs::write(root.join("build/sub/gen.py"), "def gen():\n    return 1\n").unwrap();
+        std::os::unix::fs::symlink("build", root.join("out")).unwrap();
+        for queued in ["out", "out/sub", "out/sub/gen.py"] {
+            daemon
+                .store
+                .enqueue_pending_paths(&[root.join(queued).display().to_string()])
+                .unwrap();
+            while daemon.drain_pending_batch().unwrap() > 0 {}
+            let indexed = indexed_paths(&daemon);
+            assert!(
+                !indexed
+                    .iter()
+                    .any(|path| path.starts_with("build/") || path.starts_with("out/")),
+                "queued {queued:?} put an ignored directory's file in the graph: {indexed:?}"
+            );
+        }
+        // A link to a file is transparent, to the cold walk and the drain
+        // alike: `devmap build` of this tree indexes `link.py`, under its own
+        // name, with the bytes it points at inside `build/`.
+        std::os::unix::fs::symlink("build/sub/gen.py", root.join("link.py")).unwrap();
+        daemon
+            .store
+            .enqueue_pending_paths(&[root.join("link.py").display().to_string()])
+            .unwrap();
+        while daemon.drain_pending_batch().unwrap() > 0 {}
+        assert_eq!(indexed_paths(&daemon), ["link.py", "main.py"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A rule edited after the batch's verdicts were worked out and before the
+    /// drain took the writer lock is read under the lock: `secret.py`,
+    /// answered "not ignored", is added to `.gitignore` in that window.
+    #[test]
+    fn a_rule_edited_between_the_verdicts_and_the_lock_is_read_under_the_lock() {
+        let (root, daemon) = drained_store("drain-rule-edit-before-lock");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+        let secret = root.join("secret.py");
+        fs::write(&secret, "TOKEN = 1\n").unwrap();
+        let rules = root.join(".gitignore");
+        AFTER_ANSWERING.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::write(&rules, "*.log\nsecret.py\n").unwrap();
+            }))
+        });
+        let daemon = daemon.with_ignore_verdicts(answer_between_hooks);
+        daemon
+            .store
+            .enqueue_pending_paths(&[secret.display().to_string()])
+            .unwrap();
+        while daemon.drain_pending_batch().unwrap() > 0 {}
+        let indexed = indexed_paths(&daemon);
+        assert!(
+            !indexed.iter().any(|path| path == "secret.py"),
+            "a file ignored by a rule written before the lock was indexed: {indexed:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The other half of keeping no absent answer: the file is present when
+    /// the batch is put together, gone while it is asked about (so the answer
+    /// is an absent-path one, "not ignored"), and back before the drain reads
+    /// it. That answer must not let an ignored file in.
+    #[test]
+    fn an_absent_answer_for_a_file_gone_only_while_it_was_asked_is_not_used() {
+        let (root, daemon) = drained_store("drain-gone-while-asked");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".gitignore"), "secret.py\n").unwrap();
+        let secret = root.join("secret.py");
+        fs::write(&secret, "TOKEN = 1\n").unwrap();
+        let (gone, back) = (secret.clone(), secret.clone());
+        BEFORE_ANSWERING.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || fs::remove_file(&gone).unwrap()))
+        });
+        AFTER_ANSWERING.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::write(&back, "TOKEN = 2\n").unwrap();
+            }))
+        });
+        let daemon = daemon.with_ignore_verdicts(answer_between_hooks);
+        daemon
+            .store
+            .enqueue_pending_paths(&[secret.display().to_string()])
+            .unwrap();
+        while daemon.drain_pending_batch().unwrap() > 0 {}
+        assert!(secret.exists(), "fixture precondition: the file is back");
+        let indexed = indexed_paths(&daemon);
+        assert!(
+            !indexed.iter().any(|path| path == "secret.py"),
+            "an ignored file was indexed on an absent-path answer: {indexed:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `build/` names directories only. `build` is a file when the batch is
+    /// asked about ("not ignored") and a directory holding a source by the
+    /// time the drain reaches it; the drain must not expand it on the file's
+    /// answer.
+    #[test]
+    fn a_name_that_turned_into_a_directory_since_it_was_asked_is_asked_again() {
+        let (root, daemon) = drained_store("drain-type-flip");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".gitignore"), "build/\n").unwrap();
+        let build = root.join("build");
+        fs::write(&build, "not a directory yet\n").unwrap();
+        let flipped = build.clone();
+        AFTER_ANSWERING.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::remove_file(&flipped).unwrap();
+                fs::create_dir(&flipped).unwrap();
+                fs::write(flipped.join("out.py"), "def out():\n    return 1\n").unwrap();
+            }))
+        });
+        let daemon = daemon.with_ignore_verdicts(answer_between_hooks);
+        daemon
+            .store
+            .enqueue_pending_paths(&[build.display().to_string()])
+            .unwrap();
+        while daemon.drain_pending_batch().unwrap() > 0 {}
+        assert!(build.is_dir(), "fixture precondition: build is a directory");
+        let indexed = indexed_paths(&daemon);
+        assert!(
+            !indexed.iter().any(|path| path.starts_with("build")),
+            "an ignored directory was expanded on its file's answer: {indexed:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A repository boundary is part of the rules: `vendor/.git` puts
+    /// `vendor/` outside the root's `.gitignore`. Removed after the batch was
+    /// asked about and before the lock, it brings `vendor/secret.py` back under
+    /// the root's rule, and the drain must read that, not the answer before it.
+    #[test]
+    fn a_repository_boundary_removed_before_the_lock_is_read_under_the_lock() {
+        let (root, daemon) = drained_store("drain-boundary-removed-before-lock");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".gitignore"), "secret.py\n").unwrap();
+        fs::create_dir_all(root.join("vendor/.git")).unwrap();
+        let secret = root.join("vendor/secret.py");
+        fs::write(&secret, "TOKEN = 1\n").unwrap();
+        let boundary = root.join("vendor/.git");
+        AFTER_ANSWERING.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || fs::remove_dir_all(&boundary).unwrap()))
+        });
+        let daemon = daemon.with_ignore_verdicts(answer_between_hooks);
+        daemon
+            .store
+            .enqueue_pending_paths(&[secret.display().to_string()])
+            .unwrap();
+        while daemon.drain_pending_batch().unwrap() > 0 {}
+        let indexed = indexed_paths(&daemon);
+        assert!(
+            !indexed.iter().any(|path| path == "vendor/secret.py"),
+            "a file the root's rules ignore once the boundary is gone was indexed: {indexed:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    std::thread_local! {
+        /// How many times [`unsettled_until_requeued`] has been asked.
+        static TIMES_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Unsettled for every path on the batch's two askings, running
+    /// [`AFTER_ANSWERING`] after the second; the kernel's answer from then on.
+    fn unsettled_until_requeued(
+        root: &std::path::Path,
+        paths: &[std::path::PathBuf],
+        churn: devmap_extract::SiblingChurn,
+    ) -> anyhow::Result<Vec<anyhow::Result<devmap_extract::IgnoreVerdict>>> {
+        let call = TIMES_ASKED.with(|times| {
+            times.set(times.get() + 1);
+            times.get()
+        });
+        if call > 2 {
+            return devmap_extract::ignore_verdicts_with(root, paths, churn);
+        }
+        let answers = paths
+            .iter()
+            .map(|_| Ok(devmap_extract::IgnoreVerdict::Unsettled))
+            .collect();
+        if call == 2 {
+            if let Some(after) = AFTER_ANSWERING.with(|hook| hook.borrow_mut().take()) {
+                after();
+            }
+        }
+        Ok(answers)
+    }
+
+    /// An answer belongs to the queue entry it was worked out for. The file
+    /// was moving when the batch was asked about (no answer), then settled and
+    /// was queued again before the lock; the claim under the lock is that
+    /// newer entry, and acknowledging it on the old non-answer, rows untouched,
+    /// would lose the edit for good.
+    #[test]
+    fn an_edit_queued_after_an_undecided_answer_is_not_acknowledged_on_it() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("devmap-requeued-undecided-{stamp}"));
+        let root = base.join("repo");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let main = root.join("main.py");
+        fs::write(&main, "def old_name():\n    return 1\n").unwrap();
+        let db = base.join("devmap.sqlite");
+        let store = Store::open(&db).unwrap();
+        store
+            .enqueue_pending_paths(&[main.display().to_string()])
+            .unwrap();
+        TIMES_ASKED.with(|times| times.set(usize::MAX / 2));
+        let daemon =
+            Daemon::new(store, root.clone()).with_ignore_verdicts(unsettled_until_requeued);
+        while daemon.drain_pending_batch().unwrap() > 0 {}
+        let (edited, queue) = (main.clone(), db.clone());
+        AFTER_ANSWERING.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::write(&edited, "def fresh_name():\n    return 2\n").unwrap();
+                Store::open(&queue)
+                    .unwrap()
+                    .enqueue_pending_paths(&[edited.display().to_string()])
+                    .unwrap();
+            }))
+        });
+        TIMES_ASKED.with(|times| times.set(0));
+        daemon
+            .store
+            .enqueue_pending_paths(&[main.display().to_string()])
+            .unwrap();
+        while daemon.drain_pending_batch().unwrap() > 0 {}
+        let symbols: Vec<String> = daemon
+            .store
+            .latest_extractions()
+            .unwrap()
+            .into_iter()
+            .filter(|extraction| extraction.file_path == "main.py")
+            .flat_map(|extraction| extraction.symbols)
+            .map(|symbol| symbol.name)
+            .collect();
+        assert!(
+            symbols.iter().any(|name| name == "fresh_name"),
+            "the edit queued after the undecided answer was acknowledged and lost: {symbols:?}, \
+             queued: {:?}",
+            daemon.store.queued_path_count()
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     /// The daemon resolves through tsconfig `paths`, and a config-only edit
