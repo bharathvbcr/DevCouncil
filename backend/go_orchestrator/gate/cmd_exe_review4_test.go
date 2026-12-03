@@ -8,14 +8,16 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
-// R4: a line refused on another clause still names cmd, in a clause run by a
-// launcher the model does not know; the marker is never attached to it, by
-// gate.Gate or by a plane that composes the ladder as Manvi's serve plane does.
+// R4: a line refused on another clause still runs cmd, in a clause behind a
+// launcher; the marker is never attached to it, by gate.Gate or by a plane that
+// composes the ladder as Manvi's serve plane does. (R5: the launcher is one the
+// model knows. An allowlisted program the gate does not know may run anything,
+// cmd included; that is what allowlisting it means, and it is out of scope.)
 func TestUnreadableOnlyIsNotAttachedWhenAnotherClauseNamesCmd(t *testing.T) {
-	line := "cd x && mylauncher cmd /C 'echo hi'"
+	line := "cd x && gsudo cmd /C 'echo hi'"
 	g := newGate(t, nil)
 	task := testTask()
-	task.AllowedCommands = []string{"*", "mylauncher *"}
+	task.AllowedCommands = []string{"*", "gsudo *"}
 	d, err := g.EvaluateCommand(line, task)
 	if err != nil {
 		t.Fatal(err)
@@ -24,7 +26,7 @@ func TestUnreadableOnlyIsNotAttachedWhenAnotherClauseNamesCmd(t *testing.T) {
 		t.Errorf("gate: %q = %+v; want a refusal without %s", line, d, policy.DegradedUnreadableOnly)
 	}
 
-	scope := &dc.Task{ID: "host", AllowedCommands: []string{"*", "mylauncher *"}}
+	scope := &dc.Task{ID: "host", AllowedCommands: []string{"*", "gsudo *"}}
 	served := policy.CommandGate{HardRules: true, Root: t.TempDir()}.EvaluateCommand(line, scope)
 	unreadable := served.Blocked() && served.Severity == policy.Hard && policy.IsUnreadableRule(served.Rule)
 	refusal, err := EvaluateRedirects(line, "host", false, func(target string) (policy.Decision, error) {

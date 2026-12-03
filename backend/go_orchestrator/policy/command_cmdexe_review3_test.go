@@ -103,10 +103,12 @@ func TestCmdBehindWrapperOptionsIsTheModels(t *testing.T) {
 	}
 }
 
-// N3 backstop: a refused line that names cmd anywhere never carries the
-// softening marker, whatever refused it.
+// N3 backstop: a refused line that runs cmd in any clause never carries the
+// softening marker, whatever refused it. R5 narrowed "names cmd anywhere" to
+// command position: cmd as an argument (echo cmd, ls .../CMD.EXE.) keeps the
+// marker, below.
 func TestUnreadableOnlyIsNeverAddedToALineNamingCmd(t *testing.T) {
-	for _, target := range []string{"cd src && echo cmd", "cd x && conhost cmd.exe", "cd x; ls C:/Windows/System32/CMD.EXE."} {
+	for _, target := range []string{"cd src && cmd /C x", "cd x && conhost cmd.exe", "cd x; C:/Windows/System32/CMD.EXE. /C x"} {
 		d := WithUnreadableOnly(Decision{Action: Deny, Rule: RuleCommandDirectoryChange, Severity: Hard, Target: target})
 		for _, have := range d.Degraded {
 			if have == DegradedUnreadableOnly {
@@ -114,9 +116,11 @@ func TestUnreadableOnlyIsNeverAddedToALineNamingCmd(t *testing.T) {
 			}
 		}
 	}
-	d := WithUnreadableOnly(Decision{Action: Deny, Rule: RuleCommandDirectoryChange, Severity: Hard, Target: "cd src && ls"})
-	if len(d.Degraded) != 1 || d.Degraded[0] != DegradedUnreadableOnly {
-		t.Errorf("cd src && ls: %v; want the marker, as before", d.Degraded)
+	for _, target := range []string{"cd src && ls", "cd src && echo cmd", "cd x; ls C:/Windows/System32/CMD.EXE."} {
+		d := WithUnreadableOnly(Decision{Action: Deny, Rule: RuleCommandDirectoryChange, Severity: Hard, Target: target})
+		if len(d.Degraded) != 1 || d.Degraded[0] != DegradedUnreadableOnly {
+			t.Errorf("%q: %v; want the marker", target, d.Degraded)
+		}
 	}
 }
 

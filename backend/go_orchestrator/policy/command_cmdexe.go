@@ -824,15 +824,45 @@ func (s *redirectScan) descendCmdStrings(command string) error {
 	return nil
 }
 
-// NamesCmdProgram reports whether any word of a command line names the cmd
-// program, spelled any way Windows resolves to it (see isCmdProgram). A host
-// that attaches DegradedUnreadableOnly to a refusal asks it of the full line.
+// NamesCmdProgram reports whether a command line runs the cmd program in any
+// clause: a word in command position, spelled any way Windows resolves to it
+// (see isCmdProgram). A host that attaches DegradedUnreadableOnly to a refusal
+// asks it of the full line.
+//
+// Command position is what cmdProgramAt reads: the first word of each clause
+// (after &&, ||, ;, |, & and newlines), the program a wrapper, launcher or find
+// -exec runs past its options, and the same inside every live $( ) and
+// backtick span. An argument never counts, so `go vet ./cmd` does not name cmd
+// and keeps the marker. A wrapper whose options the gate cannot step over, or a
+// command the shell computes, falls back to any word, as cmdProgramAt does.
 func NamesCmdProgram(line string) bool { return namesCmdProgram(line) }
 
 // namesCmdProgram is NamesCmdProgram.
-func namesCmdProgram(line string) bool {
-	for _, sp := range scanShellWords(line) {
-		if isCmdProgram(sp.text) || isCmdProgram(strings.NewReplacer(`"`, "", "'", "").Replace(sp.raw)) {
+func namesCmdProgram(line string) bool { return namesCmdProgramAt(line, 0) }
+
+// namesCmdProgramAt is namesCmdProgram at a substitution nesting depth. A span
+// nested past maxSubstitutionDepth, or one the scanner cannot close, answers
+// true: a backstop that cannot read the line withholds the marker.
+func namesCmdProgramAt(line string, depth int) bool {
+	if depth > maxSubstitutionDepth {
+		return true
+	}
+	for _, clause := range SplitCommandChain(line) {
+		spans := scanShellWords(clause)
+		words := make([]shellWord, len(spans))
+		for i, sp := range spans {
+			words[i] = sp.shellWord
+		}
+		if cmdProgramAt(words, spans) >= 0 {
+			return true
+		}
+	}
+	subs, err := liveSubstitutions(line)
+	if err != nil {
+		return true
+	}
+	for _, sub := range subs {
+		if namesCmdProgramAt(sub, depth+1) {
 			return true
 		}
 	}
