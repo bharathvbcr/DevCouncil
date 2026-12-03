@@ -1110,6 +1110,41 @@ impl Daemon {
             if !canonical.starts_with(root) {
                 anyhow::bail!("watched directory resolves outside daemon root: {canonical:?}");
             }
+            // The expansion below walks from inside this directory, and a walk
+            // never matches its own root against the rules: an ignored
+            // directory removed and recreated (`rm -rf build && mkdir build`)
+            // had its removal queued, its recreation dropped as ignored, and
+            // then every file under it indexed here. So the directory meets the
+            // same check a queued file does, first.
+            match ignored_at_drain(root, &candidate).map_err(|error| {
+                error.context(format!(
+                    "cannot evaluate the ignore rules for queued directory {relative:?}"
+                ))
+            })? {
+                Some(false) => {}
+                Some(true) => {
+                    info!(
+                        "queued directory {relative:?} is excluded by the ignore rules; \
+                         reconciling everything under it as removed, as a full build of \
+                         this tree would, rather than indexing it"
+                    );
+                    let under = format!("{relative}/");
+                    for extraction in previous {
+                        if extraction.file_path.starts_with(&under) {
+                            delta.affected.insert(extraction.file_path.clone());
+                            delta.deleted.insert(extraction.file_path.clone());
+                        }
+                    }
+                    return Ok(delta);
+                }
+                None => {
+                    warn!(
+                        "queued directory {relative:?} kept moving through every ignore check; \
+                         leaving the rows under it as they were rather than expanding it"
+                    );
+                    return Ok(delta);
+                }
+            }
             // The canonical spelling can differ from the queued one through a
             // linked component, so its name is asked again, by the same rule.
             let directory_prefix = match stored_path(root, &canonical)? {
@@ -5982,6 +6017,103 @@ mod tests {
         assert!(
             indexed.iter().any(|path| path == "main.py"),
             "positive control: the ordinary file stays indexed: {indexed:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// An ignored directory removed and recreated takes the file's path: its
+    /// removal is queued, its recreation dropped as ignored, and the drain
+    /// then finds a directory at the queued path and expands it.
+    #[test]
+    fn a_queued_directory_the_rules_ignore_is_not_expanded_into_the_index() {
+        let (root, daemon) = drained_store("drain-ignored-dir");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".gitignore"), "build/\n").unwrap();
+        fs::create_dir_all(root.join("build")).unwrap();
+        fs::write(
+            root.join("build/out.py"),
+            "def generated():\n    return 1\n",
+        )
+        .unwrap();
+        daemon
+            .store
+            .enqueue_pending_paths(&[root.join("build").display().to_string()])
+            .unwrap();
+        daemon.drain_pending_batch().unwrap();
+        let indexed: Vec<String> = daemon
+            .store
+            .latest_extractions()
+            .unwrap()
+            .into_iter()
+            .map(|extraction| extraction.file_path)
+            .collect();
+        assert!(
+            !indexed.iter().any(|path| path.starts_with("build/")),
+            "the drain indexed files under an ignored directory: {indexed:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A row already in the graph for a file the rules now exclude is removed
+    /// when the path is drained, as a full build of the tree would leave it.
+    #[test]
+    fn a_drained_path_the_rules_now_ignore_loses_its_row() {
+        let (root, daemon) = drained_store("drain-ignored-row");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join("secret.py"), "def leaked():\n    return 1\n").unwrap();
+        let queue = || {
+            daemon
+                .store
+                .enqueue_pending_paths(&[root.join("secret.py").display().to_string()])
+                .unwrap();
+            daemon.drain_pending_batch().unwrap();
+            daemon
+                .store
+                .latest_extractions()
+                .unwrap()
+                .into_iter()
+                .map(|extraction| extraction.file_path)
+                .collect::<Vec<String>>()
+        };
+        assert!(
+            queue().iter().any(|path| path == "secret.py"),
+            "precondition: with no rule naming it, the file is indexed"
+        );
+        fs::write(root.join(".gitignore"), "secret.py\n").unwrap();
+        let indexed = queue();
+        assert!(
+            !indexed.iter().any(|path| path == "secret.py"),
+            "the row of a file the rules now exclude survived its drain: {indexed:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A queued file under a directory that cannot be listed: whether the rules
+    /// exclude it cannot be told, and that is a failure the queue retries and
+    /// then quarantines — neither an extraction nor a removal.
+    #[cfg(unix)]
+    #[test]
+    fn a_queued_file_whose_ignore_check_cannot_run_fails_rather_than_being_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, daemon) = drained_store("drain-unlistable");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let locked = root.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("a.py"), "def a():\n    return 1\n").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o300)).unwrap();
+        if fs::read_dir(&locked).is_ok() {
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("skipped: permissions do not bind for this user");
+            return;
+        }
+        let canonical_root = root.canonicalize().unwrap();
+        let previous = daemon.store.latest_extractions().unwrap();
+        let outcome = daemon.collect_pending_path(&canonical_root, &previous, "locked/a.py");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = outcome.expect_err("an ignore check that could not run must fail the path");
+        assert!(
+            format!("{error:#}").contains("ignore rules"),
+            "the failure must say which check could not run: {error:#}"
         );
         let _ = fs::remove_dir_all(&root);
     }
