@@ -805,7 +805,34 @@ impl IgnoreVerdict {
 /// be read); that is a different answer from [`IgnoreVerdict::Unsettled`],
 /// where every check ran and the tree would not hold still for it.
 pub fn ignore_verdict(root: &Path, path: &Path, is_dir: bool) -> anyhow::Result<IgnoreVerdict> {
-    is_gitignored_observed(root, path, is_dir, &mut |_| {})
+    ignore_verdict_with(root, path, is_dir, SiblingChurn::Disturbs)
+}
+
+/// What a change to the listing of the directory a walk read means to
+/// [`ignore_verdict_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SiblingChurn {
+    /// Any change to that directory's status-change time is a disturbance.
+    /// It is how an entry renamed away, written and renamed back is seen,
+    /// since the entry's own stamp cannot tell that from a write in place; it
+    /// also counts siblings created or removed meanwhile. The answer to keep.
+    Disturbs,
+    /// Siblings created or removed in that directory are tolerated: only a
+    /// move of the entry itself, or a rename of a directory above it, is a
+    /// disturbance. Blind to rename-away-write-back, so it is the last answer
+    /// for a path [`SiblingChurn::Disturbs`] left unsettled — an ignored file
+    /// in a directory codegen keeps writing to — and never one to cache.
+    Tolerated,
+}
+
+/// [`ignore_verdict`], with how sibling churn is read chosen by the caller.
+pub fn ignore_verdict_with(
+    root: &Path,
+    path: &Path,
+    is_dir: bool,
+    churn: SiblingChurn,
+) -> anyhow::Result<IgnoreVerdict> {
+    is_gitignored_observed(root, path, is_dir, churn, &mut |_| {})
 }
 
 /// Where in [`is_gitignored_observed`] a probe is being called. A test uses it
@@ -879,9 +906,18 @@ impl EntryStamp {
     /// it is not a move: an ignored log appended to during every walk is still
     /// missed by every walk for the right reason. A rename away, a write and a
     /// rename back looks exactly like that write from here; the directory's
-    /// own stamp ([`Self::listing_changed_since`]) is what sees it. Windows
-    /// exposes neither an inode nor a status-change time through the standard
-    /// library, so there only a new birth time is seen.
+    /// own stamp ([`Self::listing_changed_since`]) is what sees it.
+    ///
+    /// Two blind spots remain. On Linux the status-change time may come from
+    /// a coarse clock (ticks of a few milliseconds): always before 6.13, and
+    /// after it on any filesystem that has not opted in to fine-grained
+    /// timestamps. A rename within one tick of the entry's previous change
+    /// then leaves every time where it was, and only the next walk's stamps
+    /// can see a later move. And Windows exposes neither an inode nor a
+    /// status-change time through the standard library, so there only a new
+    /// birth time is seen — and not even that for a file deleted and
+    /// recreated under the same name within about 15 seconds, because NTFS
+    /// tunneling hands the new file the old one's creation time.
     fn moved_since(&self, before: &EntryStamp) -> bool {
         if self.born != before.born {
             return true;
@@ -927,34 +963,54 @@ fn chain_stamps(chain: &[PathBuf]) -> anyhow::Result<Vec<Option<EntryStamp>>> {
 /// Whether anything the walk actually read moved between the two stamps of
 /// `chain`, for a walk whose deepest yielded entry was `chain[reached]`.
 ///
-/// The walk missed `chain[reached + 1]` while listing `chain[reached]`. Only
-/// those two can explain the miss: a directory above was listed in full (the
-/// walk went below it), and nothing below the missed entry was read at all.
-/// Comparing the deeper directories would make a busy ignored tree — a
-/// `target/` the compiler writes into, below the `target/` the walk prunes —
-/// look like it was always moving, and never let it settle as ignored.
+/// The walk missed `chain[reached + 1]` while listing `chain[reached]`, so
+/// three things can explain the miss: the missed entry moved, the listing it
+/// was read from changed (read per `churn`), or a directory between the root
+/// and that listing was renamed away and back under the walk, which fails the
+/// read below it. Those directories are compared with
+/// [`EntryStamp::moved_since`] — a rename moves the status-change time and not
+/// the contents — so files created and removed inside them do not count.
+/// Nothing below the missed entry was read at all: comparing it would make a
+/// busy ignored tree — a `target/` the compiler writes into, below the
+/// `target/` the walk prunes — look like it was always moving, and never let
+/// it settle as ignored.
 fn walk_was_disturbed(
     before: &[Option<EntryStamp>],
     after: &[Option<EntryStamp>],
     reached: usize,
+    churn: SiblingChurn,
 ) -> bool {
-    let listed = (before.get(reached), after.get(reached));
-    let missed = (before.get(reached + 1), after.get(reached + 1));
-    let listing_changed = match listed {
-        (Some(Some(before)), Some(Some(after))) => after.listing_changed_since(before),
-        _ => true,
+    let stamps = |index: usize| match (before.get(index), after.get(index)) {
+        (Some(Some(before)), Some(Some(after))) => Some((before, after)),
+        _ => None,
     };
-    let entry_moved = match missed {
-        (Some(Some(before)), Some(Some(after))) => after.moved_since(before),
-        _ => true,
-    };
-    listing_changed || entry_moved
+    let moved =
+        |index: usize| stamps(index).is_none_or(|(before, after)| after.moved_since(before));
+    let ancestor_moved = (1..reached).any(moved);
+    let listing_changed = stamps(reached).is_none_or(|(before, after)| match churn {
+        SiblingChurn::Disturbs => after.listing_changed_since(before),
+        SiblingChurn::Tolerated => after.moved_since(before),
+    });
+    ancestor_moved || listing_changed || moved(reached + 1)
+}
+
+/// The root, every directory between, and `target_abs`: index `d` is the
+/// entry a walk from the root yields at depth `d`.
+fn chain_to(root_abs: &Path, target_abs: &Path) -> Vec<PathBuf> {
+    let mut chain: Vec<PathBuf> = target_abs
+        .ancestors()
+        .take_while(|ancestor| ancestor.starts_with(root_abs))
+        .map(Path::to_path_buf)
+        .collect();
+    chain.reverse();
+    chain
 }
 
 fn is_gitignored_observed(
     root: &Path,
     path: &Path,
     _is_dir: bool,
+    churn: SiblingChurn,
     probe: &mut dyn FnMut(WalkPhase),
 ) -> anyhow::Result<IgnoreVerdict> {
     let root_abs = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
@@ -965,14 +1021,7 @@ fn is_gitignored_observed(
             problems: Vec::new(),
         });
     }
-    // The root, every directory between, and the target: index `d` is the
-    // entry the walk yields at depth `d`.
-    let mut chain: Vec<PathBuf> = target_abs
-        .ancestors()
-        .take_while(|ancestor| ancestor.starts_with(&root_abs))
-        .map(Path::to_path_buf)
-        .collect();
-    chain.reverse();
+    let chain = chain_to(&root_abs, &target_abs);
 
     // "Ignored" is a *negative* observation: the walk never yielded the entry.
     // A walk that reads a directory while an editor renames or replaces the
@@ -994,7 +1043,7 @@ fn is_gitignored_observed(
             return absent_entry_verdict(&root_abs, &target_abs);
         }
         probe(WalkPhase::BeforeWalk);
-        let walk = walk_target_chain(&root_abs, &target_abs)?;
+        let walk = walk_target_chain(&root_abs, &chain)?;
         probe(WalkPhase::AfterWalk);
         if walk.admitted {
             return Ok(IgnoreVerdict::Settled {
@@ -1006,7 +1055,7 @@ fn is_gitignored_observed(
         if after.last().is_none_or(Option::is_none) {
             return absent_entry_verdict(&root_abs, &target_abs);
         }
-        if walk_was_disturbed(&before, &after, walk.reached) {
+        if walk.disturbed || walk_was_disturbed(&before, &after, walk.reached, churn) {
             misses = 0;
         } else {
             misses += 1;
@@ -1035,9 +1084,11 @@ fn absent_entry_verdict(root_abs: &Path, target_abs: &Path) -> anyhow::Result<Ig
         .find(|ancestor| ancestor.starts_with(root_abs) && fs::symlink_metadata(ancestor).is_ok())
         .unwrap_or(root_abs);
     if deepest_existing != root_abs {
-        let walk = walk_target_chain(root_abs, deepest_existing)?;
+        let walk = walk_target_chain(root_abs, &chain_to(root_abs, deepest_existing))?;
         return Ok(IgnoreVerdict::Absent {
-            ignored: !walk.admitted,
+            // A chain entry that vanished under this walk is not evidence of
+            // a rule: fail open, as for a path with no ignored ancestor.
+            ignored: !walk.admitted && !walk.disturbed,
             problems: walk.problems,
         });
     }
@@ -1053,11 +1104,23 @@ struct ChainWalk {
     admitted: bool,
     /// The depth of the deepest chain entry the walk yielded: the root is 0.
     reached: usize,
+    /// A directory in the chain vanished while the walk was reading it: moved
+    /// away under the walk, so the miss is not an observation of the rules.
+    disturbed: bool,
     /// Rule lines that could not be compiled, once each.
     problems: Vec<String>,
 }
 
-fn walk_target_chain(root_abs: &Path, target_abs: &Path) -> anyhow::Result<ChainWalk> {
+/// One walk from `root_abs` restricted to `chain` (as [`chain_to`] builds it),
+/// whose last entry is the target.
+///
+/// Only rule files that cannot be compiled are tolerated, as the cold walk
+/// tolerates them. A directory in the chain the walk could not list is a walk
+/// that did not run, not one that missed the target, so it is an error; one
+/// that was not there to list moved under the walk and is reported as
+/// `disturbed`. Neither may be counted as the miss an ignored file causes.
+fn walk_target_chain(root_abs: &Path, chain: &[PathBuf]) -> anyhow::Result<ChainWalk> {
+    let target_abs = chain.last().map_or(root_abs, PathBuf::as_path);
     let problems = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let walk_root = root_abs.to_path_buf();
     let walk_target = target_abs.to_path_buf();
@@ -1076,21 +1139,44 @@ fn walk_target_chain(root_abs: &Path, target_abs: &Path) -> anyhow::Result<Chain
 
     let mut admitted = false;
     let mut reached = 0;
+    let mut disturbed = false;
     for result in walker {
         match result {
             Ok(entry) => {
                 if let Some(err) = entry.error() {
                     push_ignore_error(&mut recover_lock(&problems), err, None);
                 }
-                reached = reached.max(entry.depth());
+                // Only an entry that *is* the chain entry at its depth counts,
+                // so nothing else the walk yields can misalign the stamps
+                // [`walk_was_disturbed`] compares.
+                let depth = entry.depth();
+                if chain
+                    .get(depth)
+                    .is_some_and(|expected| entry.path() == expected)
+                {
+                    reached = reached.max(depth);
+                }
                 if entry.path() == target_abs {
                     admitted = true;
                     break;
                 }
             }
             Err(err) => {
-                if err.is_io() && walk_error_path(&err).is_none_or(|path| path == root_abs) {
+                let failed_at = walk_error_path(&err);
+                if err.is_io() && failed_at.is_none_or(|path| path == root_abs) {
                     return Err(err.into());
+                }
+                if let (Some(io), Some(path)) = (err.io_error(), failed_at) {
+                    if chain.iter().any(|entry| entry == path) {
+                        if io.kind() == std::io::ErrorKind::NotFound {
+                            disturbed = true;
+                            continue;
+                        }
+                        let message = format!(
+                            "cannot list {path:?} to evaluate the ignore rules for {target_abs:?}"
+                        );
+                        return Err(anyhow::Error::new(err).context(message));
+                    }
                 }
                 push_ignore_error(&mut recover_lock(&problems), &err, None);
             }
@@ -1105,6 +1191,7 @@ fn walk_target_chain(root_abs: &Path, target_abs: &Path) -> anyhow::Result<Chain
     Ok(ChainWalk {
         admitted,
         reached,
+        disturbed,
         problems: deduped,
     })
 }
@@ -2713,7 +2800,7 @@ mod direct_input_bounds {
 
 #[cfg(test)]
 mod ignore_walk_stability_tests {
-    use super::{is_gitignored_observed, IgnoreVerdict, WalkPhase};
+    use super::{is_gitignored_observed, IgnoreVerdict, SiblingChurn, WalkPhase};
     use std::path::{Path, PathBuf};
 
     fn scratch_repo(tag: &str) -> PathBuf {
@@ -2737,11 +2824,13 @@ mod ignore_walk_stability_tests {
         root.join("agent.away")
     }
 
-    /// Linux before 6.13 stamps ctime from a coarse clock, so a rename within
-    /// one tick of the previous change leaves ctime where it was and the
-    /// disturbance is invisible to a stamp. Each disturbance waits past the
-    /// tick first, so these tests assert what a stamp can see rather than
-    /// racing the clock.
+    /// Linux may stamp ctime from a coarse clock — always before 6.13, and
+    /// after it on a filesystem that has not opted in to fine-grained
+    /// timestamps — so a rename within one tick of the previous change leaves
+    /// ctime where it was and the disturbance is invisible to a stamp. Each
+    /// disturbance waits past the tick first, so these tests assert what a
+    /// stamp can see rather than racing the clock. (Production has no such
+    /// wait: see [`super::EntryStamp::moved_since`] for that blind spot.)
     fn past_ctime_tick() {
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
@@ -2766,12 +2855,18 @@ mod ignore_walk_stability_tests {
     fn a_walk_that_missed_a_moving_file_is_walked_again_not_called_ignored() {
         let root = scratch_repo("missed-once");
         let mut calls = 0;
-        let verdict = is_gitignored_observed(&root, &root.join("agent.py"), false, &mut |phase| {
-            if calls < 2 {
-                hide_during_walk(&root, phase);
-            }
-            calls += 1;
-        });
+        let verdict = is_gitignored_observed(
+            &root,
+            &root.join("agent.py"),
+            false,
+            SiblingChurn::Disturbs,
+            &mut |phase| {
+                if calls < 2 {
+                    hide_during_walk(&root, phase);
+                }
+                calls += 1;
+            },
+        );
         assert!(
             settled(false)(&verdict),
             "a source file that no rule names was called ignored because one walk missed it: \
@@ -2786,13 +2881,19 @@ mod ignore_walk_stability_tests {
     fn a_file_that_vanished_under_the_walk_is_not_called_ignored() {
         let root = scratch_repo("vanished");
         let mut calls = 0;
-        let verdict = is_gitignored_observed(&root, &root.join("agent.py"), false, &mut |phase| {
-            if calls == 0 {
-                assert_eq!(phase, WalkPhase::BeforeWalk);
-                std::fs::remove_file(root.join("agent.py")).unwrap();
-            }
-            calls += 1;
-        });
+        let verdict = is_gitignored_observed(
+            &root,
+            &root.join("agent.py"),
+            false,
+            SiblingChurn::Disturbs,
+            &mut |phase| {
+                if calls == 0 {
+                    assert_eq!(phase, WalkPhase::BeforeWalk);
+                    std::fs::remove_file(root.join("agent.py")).unwrap();
+                }
+                calls += 1;
+            },
+        );
         assert!(
             matches!(verdict, Ok(IgnoreVerdict::Absent { ignored: false, .. })),
             "a file that vanished mid-walk must fail open as an absent-path answer: {verdict:?}"
@@ -2809,7 +2910,14 @@ mod ignore_walk_stability_tests {
         std::fs::write(root.join(".gitignore"), "ignored.py\nbuild/\n").unwrap();
         std::fs::create_dir_all(root.join("build")).unwrap();
         let verdict = |relative: &str| {
-            is_gitignored_observed(&root, &root.join(relative), false, &mut |_| {}).unwrap()
+            is_gitignored_observed(
+                &root,
+                &root.join(relative),
+                false,
+                SiblingChurn::Disturbs,
+                &mut |_| {},
+            )
+            .unwrap()
         };
         assert!(matches!(
             verdict("gone.py"),
@@ -2844,9 +2952,15 @@ mod ignore_walk_stability_tests {
     #[test]
     fn an_entry_that_never_holds_still_is_undecidable_not_ignored() {
         let root = scratch_repo("churning");
-        let verdict = is_gitignored_observed(&root, &root.join("agent.py"), false, &mut |phase| {
-            hide_during_walk(&root, phase);
-        });
+        let verdict = is_gitignored_observed(
+            &root,
+            &root.join("agent.py"),
+            false,
+            SiblingChurn::Disturbs,
+            &mut |phase| {
+                hide_during_walk(&root, phase);
+            },
+        );
         assert!(
             matches!(verdict, Ok(IgnoreVerdict::Unsettled)),
             "a path whose every walk was disturbed got a verdict: {verdict:?}"
@@ -2862,12 +2976,18 @@ mod ignore_walk_stability_tests {
     fn two_disturbed_walks_then_a_clean_one_is_not_ignored() {
         let root = scratch_repo("twice");
         let mut calls = 0;
-        let verdict = is_gitignored_observed(&root, &root.join("agent.py"), false, &mut |phase| {
-            if calls < 4 {
-                hide_during_walk(&root, phase);
-            }
-            calls += 1;
-        });
+        let verdict = is_gitignored_observed(
+            &root,
+            &root.join("agent.py"),
+            false,
+            SiblingChurn::Disturbs,
+            &mut |phase| {
+                if calls < 4 {
+                    hide_during_walk(&root, phase);
+                }
+                calls += 1;
+            },
+        );
         assert!(
             settled(false)(&verdict),
             "two walks disturbed by a moving file were taken as two ignore misses: {verdict:?}"
@@ -2884,16 +3004,17 @@ mod ignore_walk_stability_tests {
         let root = scratch_repo("written");
         let target = root.join("ignored.py");
         let mut writes = 0u32;
-        let verdict = is_gitignored_observed(&root, &target, false, &mut |_| {
-            writes += 1;
-            let mut log = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&target)
-                .unwrap();
-            writeln!(log, "x = {writes}").unwrap();
-            // Give the modification time a tick to move on coarse clocks.
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        });
+        let verdict =
+            is_gitignored_observed(&root, &target, false, SiblingChurn::Disturbs, &mut |_| {
+                writes += 1;
+                let mut log = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&target)
+                    .unwrap();
+                writeln!(log, "x = {writes}").unwrap();
+                // Give the modification time a tick to move on coarse clocks.
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            });
         assert!(
             settled(true)(&verdict),
             "an ignored file being written to was not called ignored: {verdict:?}"
@@ -2911,26 +3032,32 @@ mod ignore_walk_stability_tests {
         use std::io::Write;
         let root = scratch_repo("away-written-back");
         let mut calls = 0;
-        let verdict = is_gitignored_observed(&root, &root.join("agent.py"), false, &mut |phase| {
-            if calls < 4 {
-                past_ctime_tick();
-                match phase {
-                    WalkPhase::BeforeWalk => {
-                        std::fs::rename(root.join("agent.py"), away(&root)).unwrap()
-                    }
-                    WalkPhase::AfterWalk => {
-                        let mut away_file = std::fs::OpenOptions::new()
-                            .append(true)
-                            .open(away(&root))
-                            .unwrap();
-                        writeln!(away_file, "def later(): pass").unwrap();
-                        drop(away_file);
-                        std::fs::rename(away(&root), root.join("agent.py")).unwrap();
+        let verdict = is_gitignored_observed(
+            &root,
+            &root.join("agent.py"),
+            false,
+            SiblingChurn::Disturbs,
+            &mut |phase| {
+                if calls < 4 {
+                    past_ctime_tick();
+                    match phase {
+                        WalkPhase::BeforeWalk => {
+                            std::fs::rename(root.join("agent.py"), away(&root)).unwrap()
+                        }
+                        WalkPhase::AfterWalk => {
+                            let mut away_file = std::fs::OpenOptions::new()
+                                .append(true)
+                                .open(away(&root))
+                                .unwrap();
+                            writeln!(away_file, "def later(): pass").unwrap();
+                            drop(away_file);
+                            std::fs::rename(away(&root), root.join("agent.py")).unwrap();
+                        }
                     }
                 }
-            }
-            calls += 1;
-        });
+                calls += 1;
+            },
+        );
         assert!(
             settled(false)(&verdict),
             "a file renamed away, written and renamed back during two walks was called \
@@ -2949,8 +3076,12 @@ mod ignore_walk_stability_tests {
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(root.join("sub/agent.py"), "def owner(): pass\n").unwrap();
         let mut calls = 0;
-        let verdict =
-            is_gitignored_observed(&root, &root.join("sub/agent.py"), false, &mut |phase| {
+        let verdict = is_gitignored_observed(
+            &root,
+            &root.join("sub/agent.py"),
+            false,
+            SiblingChurn::Disturbs,
+            &mut |phase| {
                 if calls < 4 {
                     past_ctime_tick();
                     match phase {
@@ -2963,7 +3094,8 @@ mod ignore_walk_stability_tests {
                     }
                 }
                 calls += 1;
-            });
+            },
+        );
         assert!(
             settled(false)(&verdict),
             "a file whose directory was renamed away and back during two walks was called \
@@ -2982,8 +3114,12 @@ mod ignore_walk_stability_tests {
         std::fs::create_dir_all(root.join("build/deep")).unwrap();
         std::fs::write(root.join("build/deep/out.py"), "x = 1\n").unwrap();
         let mut churn = 0u32;
-        let verdict =
-            is_gitignored_observed(&root, &root.join("build/deep/out.py"), false, &mut |_| {
+        let verdict = is_gitignored_observed(
+            &root,
+            &root.join("build/deep/out.py"),
+            false,
+            SiblingChurn::Disturbs,
+            &mut |_| {
                 past_ctime_tick();
                 churn += 1;
                 for dir in ["build", "build/deep"] {
@@ -2993,7 +3129,8 @@ mod ignore_walk_stability_tests {
                         std::fs::remove_file(&scratch).unwrap();
                     }
                 }
-            });
+            },
+        );
         assert!(
             settled(true)(&verdict),
             "an ignored build output was not settled ignored while its tree churned: \
@@ -3037,13 +3174,130 @@ mod ignore_walk_stability_tests {
         assert!(!written.moved_since(&before));
     }
 
+    /// A grandparent renamed away and back while the walk was below it makes
+    /// the read of the parent fail, and the miss looks like any other: the
+    /// parent and the file never changed. Only the grandparent's stamp, a
+    /// rename (status-change time moved, contents did not), can say so.
+    #[cfg(unix)]
+    #[test]
+    fn a_grandparent_that_moved_under_the_walk_disturbs_it() {
+        use super::{walk_was_disturbed, EntryStamp};
+        let at = |secs| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        let stamp = |ino: u64, ctime: u64, mtime: u64| {
+            Some(EntryStamp {
+                modified: Some(at(mtime)),
+                born: Some(at(1)),
+                ino,
+                ctime: (ctime as i64, 0),
+            })
+        };
+        // root, g, p, file: the walk reached p and missed the file.
+        let before = vec![
+            stamp(1, 10, 10),
+            stamp(2, 10, 10),
+            stamp(3, 10, 10),
+            stamp(4, 10, 10),
+        ];
+        let mut after = before.clone();
+        after[1] = stamp(2, 20, 10);
+        assert!(
+            walk_was_disturbed(&before, &after, 2, SiblingChurn::Disturbs),
+            "a grandparent renamed away and back during the walk was not seen"
+        );
+        // Control: files created and removed inside the grandparent move both
+        // of its times, which is churn rather than a rename.
+        after[1] = stamp(2, 20, 20);
+        assert!(!walk_was_disturbed(
+            &before,
+            &after,
+            2,
+            SiblingChurn::Disturbs
+        ));
+    }
+
+    /// A directory in the chain that cannot be listed (here, readable bits
+    /// removed; in production EMFILE or EACCES) is a walk that could not run,
+    /// not a walk that missed the file: the answer is an error, never a miss.
+    #[cfg(unix)]
+    #[test]
+    fn an_unlistable_directory_in_the_chain_is_an_error_not_a_miss() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch_repo("unlistable");
+        let locked = root.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("agent.py"), "def owner(): pass\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o300)).unwrap();
+        if std::fs::read_dir(&locked).is_ok() {
+            // Running as root: permissions do not bind, so there is nothing to test.
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("skipped: permissions do not bind for this user");
+            return;
+        }
+        let verdict = is_gitignored_observed(
+            &root,
+            &locked.join("agent.py"),
+            false,
+            SiblingChurn::Disturbs,
+            &mut |_| {},
+        );
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            verdict.is_err(),
+            "a walk that could not list a directory above the file counted as a miss: \
+             {verdict:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Codegen creating files beside an ignored one changes the listing every
+    /// walk reads. Read strictly, the ignored file never settles; tolerating
+    /// sibling churn — the last answer the watcher and the drain ask for — it
+    /// settles as ignored, because the file itself and every directory above
+    /// it held still.
+    #[cfg(unix)]
+    #[test]
+    fn sibling_churn_unsettles_a_strict_verdict_and_is_tolerated_when_asked() {
+        let root = scratch_repo("sibling-churn");
+        std::fs::write(root.join(".gitignore"), "*_pb2.py\n").unwrap();
+        std::fs::create_dir_all(root.join("gen")).unwrap();
+        std::fs::write(root.join("gen/x_pb2.py"), "X = 1\n").unwrap();
+        let target = root.join("gen/x_pb2.py");
+        let mut created = 0u32;
+        let mut churn = |_: WalkPhase| {
+            past_ctime_tick();
+            created += 1;
+            std::fs::write(root.join(format!("gen/tmp-{created}.py")), "pass\n").unwrap();
+        };
+        let strict =
+            is_gitignored_observed(&root, &target, false, SiblingChurn::Disturbs, &mut churn);
+        assert!(
+            matches!(strict, Ok(IgnoreVerdict::Unsettled)),
+            "precondition: read strictly, churn beside the file leaves it unsettled: {strict:?}"
+        );
+        let tolerant =
+            is_gitignored_observed(&root, &target, false, SiblingChurn::Tolerated, &mut churn);
+        assert!(
+            settled(true)(&tolerant),
+            "tolerating sibling churn, an ignored file that held still was not settled: \
+             {tolerant:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Positive control: a rule that names the file still ignores it, and an
     /// unnamed one still is not, with nothing moving.
     #[test]
     fn a_stable_file_keeps_its_ignore_verdict() {
         let root = scratch_repo("stable");
-        let verdict =
-            |name: &str| is_gitignored_observed(&root, &root.join(name), false, &mut |_| {});
+        let verdict = |name: &str| {
+            is_gitignored_observed(
+                &root,
+                &root.join(name),
+                false,
+                SiblingChurn::Disturbs,
+                &mut |_| {},
+            )
+        };
         assert!(settled(true)(&verdict("ignored.py")));
         assert!(settled(false)(&verdict("agent.py")));
         let _ = std::fs::remove_dir_all(&root);
