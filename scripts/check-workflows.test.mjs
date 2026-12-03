@@ -16,6 +16,7 @@ import {
   structuralFailures,
   testsupportPathsMissing,
   supplyChainFailures,
+  npmPackagesByName,
   testedPackages,
   triggerPaths,
   workflowsMissingConcurrency,
@@ -674,15 +675,17 @@ jobs:
       );
     });
 
-    it("fails when claude-code is installed without an exact version", () => {
-      const failures = supplyChainFailures({
-        "ignored-tests.yml": "on: push\njobs:\n  t:\n    steps:\n      - run: npm install --global @anthropic-ai/claude-code\n",
-      });
-      assert.ok(failures.some((f) => f.includes("claude-code install is not an exact version")));
+    it("fails an npm install of a named package, even at an exact version, and accepts npm ci", () => {
+      for (const spec of ["@anthropic-ai/claude-code", "@anthropic-ai/claude-code@2.1.300"]) {
+        const failures = supplyChainFailures({
+          "ignored-tests.yml": "on: push\njobs:\n  t:\n    steps:\n      - run: npm install --global " + spec + "\n",
+        });
+        assert.ok(failures.some((f) => f.includes("npm fetches " + spec + " by name")), spec);
+      }
       assert.deepEqual(
         supplyChainFailures({
           "ignored-tests.yml":
-            "on: push\njobs:\n  t:\n    steps:\n      - run: npm install --global @anthropic-ai/claude-code@2.1.300\n",
+            'on: push\njobs:\n  t:\n    steps:\n      - run: npm ci --prefix "$RUNNER_TEMP/t" --ignore-scripts\n      - run: node "$RUNNER_TEMP/t/node_modules/@anthropic-ai/claude-code/install.cjs"\n',
         }),
         [],
       );
@@ -914,7 +917,7 @@ jobs:
     });
 
     it("rejects a runner without the locked install, the env, the tests, or the three-passed guard", () => {
-      const noInstall = ignoredYaml.replace('npm ci --prefix "$tools"', 'npm install --prefix "$tools"');
+      const noInstall = ignoredYaml.replaceAll('npm ci --prefix "$tools"', 'npm install --prefix "$tools"');
       assert.ok(tslabelGoldenMissing(noInstall, "w").some((f) => f.includes("npm ci")));
       const noEnv = ignoredYaml.replace("TSLABEL_NODE_MODULES=", "TSLABEL_MODULES=");
       assert.ok(tslabelGoldenMissing(noEnv, "w").some((f) => f.includes("TSLABEL_NODE_MODULES")));
@@ -1023,12 +1026,31 @@ describe("check:workflows adversarial pins", () => {
     }
   });
 
-  it("rejects a claude-code install that is not an exact x.y.z", () => {
-    for (const spec of ["@^1.0.0", "@latest", "", "@1.0.0-beta"]) {
+  it("rejects a claude-code install by name at any version spec", () => {
+    for (const spec of ["@^1.0.0", "@latest", "", "@1.0.0-beta", "@2.1.310"]) {
       const failures = supplyChainFailures({
         "w.yml": wf("      - run: npm i -g @anthropic-ai/claude-code" + spec + "\n"),
       });
-      assert.ok(failures.some((f) => f.includes("claude-code install")), spec);
+      assert.ok(failures.some((f) => f.includes("npm fetches @anthropic-ai/claude-code" + spec)), spec);
     }
+  });
+
+  it("rejects a choco install without --version", () => {
+    const bare = supplyChainFailures({ "w.yml": wf("      - run: choco install sqlite --no-progress -y\n") });
+    assert.ok(bare.some((f) => f.includes("choco install without --version")));
+    for (const pinned of ["choco install sqlite --version=3.54.1 -y", "choco install sqlite --version 3.54.1 -y"]) {
+      const ok = supplyChainFailures({ "w.yml": wf("      - run: " + pinned + "\n") });
+      assert.ok(!ok.some((f) => f.includes("choco")), pinned);
+    }
+  });
+
+  it("finds named npm packages across continuations, chains and option values, and not in comments", () => {
+    assert.deepEqual(npmPackagesByName('npm install --prefix "$t" --no-audit \\\n  playwright@1.55.0'), ["playwright@1.55.0"]);
+    assert.deepEqual(npmPackagesByName("cd x && npm add left-pad; echo ok"), ["left-pad"]);
+    assert.deepEqual(npmPackagesByName("npx some-tool --flag"), ["a package via npx"]);
+    assert.deepEqual(npmPackagesByName("npm exec -- some-tool"), ["a package via npm exec"]);
+    assert.deepEqual(npmPackagesByName("npm ci --prefix /t --ignore-scripts\nnpm install\nnpm run build"), []);
+    assert.deepEqual(npmPackagesByName("echo hi # npm install left-pad"), []);
+    assert.deepEqual(npmPackagesByName("npm install --omit dev --prefix /t"), []);
   });
 });

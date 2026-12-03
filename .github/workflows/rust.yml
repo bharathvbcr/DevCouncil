@@ -112,11 +112,12 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     timeout-minutes: 120
-    # upload-artifact writes a run artifact. Cache saves on the other jobs
-    # succeed with contents: read; this is the only job that uploads.
+    # Cache saves succeed with contents: read, and so does the artifact
+    # upload: upload-artifact authenticates with the
+    # runner's own token, not GITHUB_TOKEN scopes: pr-gate-post's analysis job
+    # uploads with contents: read alone (run 47163046226).
     permissions:
       contents: read
-      actions: write
     env:
       RAYON_NUM_THREADS: "2"
     runs-on: ${{ matrix.os }}

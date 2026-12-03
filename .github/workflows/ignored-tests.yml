@@ -63,15 +63,18 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: "20"
-      # Playwright is installed outside the repository, at a pinned version, so
-      # no browser package enters a dependency graph this repository ships.
+      # Playwright is installed outside the repository from its own lockfile
+      # (.github/ci-tools/playwright; `npm ci`: the pinned version and
+      # integrity, or nothing), so no browser package enters a dependency graph
+      # this repository ships.
       - name: Provision Playwright and Chromium
         shell: bash
         run: |
           set -euo pipefail
           tools="$RUNNER_TEMP/playwright"
           mkdir -p "$tools"
-          npm install --prefix "$tools" --no-audit --no-fund playwright@1.55.0
+          cp .github/ci-tools/playwright/package.json .github/ci-tools/playwright/package-lock.json "$tools/"
+          npm ci --prefix "$tools" --ignore-scripts --no-audit --no-fund
           "$tools/node_modules/.bin/playwright" install --with-deps chromium
           browser="$(node -e "console.log(require('$tools/node_modules/playwright').chromium.executablePath())")"
           test -x "$browser" || { echo "::error::Chromium was not installed at $browser"; exit 1; }
@@ -190,11 +193,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Pinned. An unpinned install on 2026-10-26 shipped a CLI whose
+          # Pinned by .github/ci-tools/claude-code (exact version, lockfile
+          # integrity). An unpinned install on 2026-10-26 shipped a CLI whose
           # `plugin validate` had no `--json`, and the ignored test failed
           # closed on `unknown option '--json'`. 2.1.310 is the release whose
           # `--help` documents `--json` and `--strict` together.
-          npm install --global --no-audit --no-fund @anthropic-ai/claude-code@2.1.310
+          tools="$RUNNER_TEMP/claude-code"
+          mkdir -p "$tools"
+          cp .github/ci-tools/claude-code/package.json .github/ci-tools/claude-code/package-lock.json "$tools/"
+          npm ci --prefix "$tools" --ignore-scripts --no-audit --no-fund
+          # The package's postinstall copies the platform binary over its stub.
+          # It is the one install script this needs, so it runs by name.
+          node "$tools/node_modules/@anthropic-ai/claude-code/install.cjs"
+          export PATH="$tools/node_modules/.bin:$PATH"
+          echo "$tools/node_modules/.bin" >> "$GITHUB_PATH"
           command -v claude || { echo "::error::the claude CLI is not on PATH after install"; exit 1; }
           claude --version
           claude plugin validate --help | grep -q -- '--json' || {

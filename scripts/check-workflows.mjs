@@ -1094,6 +1094,50 @@ function excludesPullRequest(condition) {
   );
 }
 
+/** npm options whose value is the next word, so that word is not a package. */
+const NPM_VALUE_OPTIONS = new Set(["--prefix", "-C", "--cache", "--registry", "--userconfig", "--globalconfig", "--workspace", "-w", "--omit", "--include", "--install-strategy", "--loglevel"]);
+
+/**
+ * Packages a run body has npm fetch by name: an `npm install` / `npm i` /
+ * `npm add` with a package argument, and any `npx` or `npm exec`. A
+ * name, even with an exact version, is resolved against the registry at run
+ * time with no integrity to check; `npm ci` from a committed lockfile is
+ * the pinned form (Scorecard's Pinned-Dependencies asks for the same).
+ * Backslash-continued lines are joined first, and a `#` comment ends a line.
+ *
+ * @param {string} body
+ * @returns {string[]}
+ */
+export function npmPackagesByName(body) {
+  /** @type {string[]} */
+  const found = [];
+  const joined = body.replace(/\\\r?\n/g, " ");
+  for (const raw of joined.split(/\r?\n|&&|\|\||;|\|/)) {
+    const words = raw.replace(/(^|\s)#.*$/, "").trim().split(/\s+/).filter(Boolean);
+    for (let i = 0; i < words.length; i++) {
+      const word = words[i].replace(/^["']|["']$/g, "");
+      if (word === "npx" || (word === "npm" && words[i + 1] === "exec")) {
+        found.push(word === "npx" ? "a package via npx" : "a package via npm exec");
+        break;
+      }
+      if (word !== "npm") continue;
+      const sub = words[i + 1];
+      if (sub !== "install" && sub !== "i" && sub !== "add" && sub !== "in") break;
+      for (let j = i + 2; j < words.length; j++) {
+        const arg = words[j];
+        if (NPM_VALUE_OPTIONS.has(arg)) {
+          j++;
+          continue;
+        }
+        if (arg.startsWith("-")) continue;
+        found.push(arg.replace(/^["']|["']$/g, ""));
+      }
+      break;
+    }
+  }
+  return found;
+}
+
 /**
  * Supply-chain failures for workflow and composite-action YAML.
  * `files` maps a display name to its text. An absent permissions block is not
@@ -1108,6 +1152,14 @@ export function supplyChainFailures(files) {
   for (const [name, yaml] of Object.entries(files)) {
     for (const body of runBodies(yaml)) {
       if (pipesCurlToShell(body)) failures.push(`${name}: run pipes curl output to a shell`);
+      for (const line of body.split(/\r?\n/)) {
+        if (/\bchoco(?:\.exe)?\s+install\b/.test(line) && !/\s--version[=\s]\S/.test(line)) {
+          failures.push(`${name}: choco install without --version`);
+        }
+      }
+      for (const spec of npmPackagesByName(body)) {
+        failures.push(`${name}: npm fetches ${spec} by name; install it with npm ci from a committed package-lock.json`);
+      }
       // Bracket access reaches the same values: matrix['dist_args'] is matrix.dist_args.
       const exprs = actionExpressions(body).map(dotted);
       if (exprs.some((expr) => /\bmatrix\b/.test(expr))) {
@@ -1125,10 +1177,6 @@ export function supplyChainFailures(files) {
       }
     }
     for (const uses of unpinnedUses(yaml)) failures.push(`${name}: unpinned action ${uses}`);
-    for (const match of yaml.matchAll(/@anthropic-ai\/claude-code(?:@([^\s'"]+))?/g)) {
-      if (match[1] && /^\d+\.\d+\.\d+$/.test(match[1])) continue;
-      failures.push(`${name}: claude-code install is not an exact version`);
-    }
     const pulls = triggersPullRequest(yaml);
     const jobsAt = yaml.search(/^jobs\s*:/m);
     const head = jobsAt === -1 ? yaml : yaml.slice(0, jobsAt);
