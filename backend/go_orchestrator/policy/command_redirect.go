@@ -158,13 +158,17 @@ func RedirectWritesInRoot(command, root string) (RedirectSet, error) {
 			})
 		}
 	}
-	return finish(RedirectSet{
+	set := RedirectSet{
 		Targets:       distinct,
 		Deletes:       deletes,
 		Opaque:        found.opaque,
 		Unjudged:      found.unjudged,
 		SiblingWrites: siblingWrites,
-	}), nil
+	}
+	if found.opaque {
+		set.OpaqueReason = found.opaqueReason
+	}
+	return finish(set), nil
 }
 
 // dedupeStrings returns the distinct strings of in, first-seen order, at most
@@ -274,10 +278,13 @@ type redirectFindings struct {
 	// deleted counts, per target, the commands in the line that remove it. A
 	// deleted target is also in targets, once per command that names it; it is
 	// a delete only when every one of those is a removal.
-	deleted  map[string]int
-	opaque   bool
-	unjudged string
-	siblings []siblingRedirectFindings
+	deleted map[string]int
+	opaque  bool
+	// opaqueReason says why, when the scan knows better than the generic
+	// "a substitution chooses it" (a cmd /C string it cannot read).
+	opaqueReason string
+	unjudged     string
+	siblings     []siblingRedirectFindings
 }
 
 type siblingRedirectFindings struct {
@@ -291,6 +298,9 @@ func (f *redirectFindings) mergeFrom(o redirectFindings) {
 	f.targets = append(f.targets, o.targets...)
 	f.unjudgeable = append(f.unjudgeable, o.unjudgeable...)
 	f.opaque = f.opaque || o.opaque
+	if f.opaqueReason == "" {
+		f.opaqueReason = o.opaqueReason
+	}
 	if f.unjudged == "" {
 		f.unjudged = o.unjudged
 	}
@@ -384,14 +394,18 @@ func redirectTargetsMemo(command, root string, depth int, memo scanMemo) (redire
 		return redirectFindings{}, err
 	}
 	s.addArgumentWrites()
+	if err := s.descendCmdStrings(command); err != nil {
+		return redirectFindings{}, err
+	}
 	s.reconcileWithSubstitutions(command)
 	found := redirectFindings{
-		targets:     s.targets,
-		unjudgeable: s.unjudgeable,
-		deleted:     s.deleted,
-		opaque:      s.opaque,
-		unjudged:    s.unjudged,
-		siblings:    s.siblings,
+		targets:      s.targets,
+		unjudgeable:  s.unjudgeable,
+		deleted:      s.deleted,
+		opaque:       s.opaque,
+		opaqueReason: s.opaqueReason,
+		unjudged:     s.unjudged,
+		siblings:     s.siblings,
 	}
 	memo[key] = found
 	return found, nil
@@ -405,12 +419,13 @@ type redirectScan struct {
 	depth int
 	memo  scanMemo
 
-	targets     []string
-	unjudgeable []string
-	deleted     map[string]int
-	opaque      bool
-	unjudged    string
-	siblings    []siblingRedirectFindings
+	targets      []string
+	unjudgeable  []string
+	deleted      map[string]int
+	opaque       bool
+	opaqueReason string
+	unjudged     string
+	siblings     []siblingRedirectFindings
 
 	// masked is this command line as the argument scan reads it: every
 	// substitution span scanOperators descends into is replaced by
@@ -493,6 +508,9 @@ func (s *redirectScan) descend(inner string) error {
 	s.unjudgeable = append(s.unjudgeable, inside.unjudgeable...)
 	s.noteDeleted(inside.deleted)
 	s.opaque = s.opaque || inside.opaque
+	if s.opaqueReason == "" {
+		s.opaqueReason = inside.opaqueReason
+	}
 	s.noteUnjudged(inside.unjudged)
 	for _, sib := range inside.siblings {
 		appendSiblingRedirectFindings(&s.siblings, sib.root, sib.targets, sib.deleted, sib.unjudged)

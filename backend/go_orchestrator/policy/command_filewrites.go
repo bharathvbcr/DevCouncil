@@ -645,8 +645,8 @@ func gitApplyUnjudged(args []shellWord) string {
 }
 
 // xargsValueShort and xargsValueLong are xargs's options that take the next
-// word as their value.
-const xargsValueShort = "aEILnPsd"
+// word as their value (GNU, and BSD's -J, -R and -S).
+const xargsValueShort = "aEILnPsdJRS"
 
 var xargsValueLong = []string{"arg-file", "delimiter", "max-args", "max-lines", "max-procs", "max-chars", "process-slot-var"}
 

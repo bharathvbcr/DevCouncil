@@ -201,6 +201,9 @@ func TestDequoteConcatenatesAcrossQuotes(t *testing.T) {
 }
 
 func TestRedirectTargetsExtraction(t *testing.T) {
+	// prog is any program the gate does not model. These rows used cmd for
+	// that, until cmd became cmd.exe, which the gate models (and refuses with no
+	// command string: TestRedirectWritesReadInsideCmdString).
 	tests := []struct {
 		input   string
 		targets []string
@@ -210,18 +213,18 @@ func TestRedirectTargetsExtraction(t *testing.T) {
 		{"git diff > patch.diff", []string{"patch.diff"}, false, false},
 		{"dev map >> out.json", []string{"out.json"}, false, false},
 		{"dev map > /tmp/out.json", []string{"/tmp/out.json"}, false, false},
-		{"cmd > out 2>&1", []string{"out"}, false, false},
-		{"cmd 2> err.log", []string{"err.log"}, false, false},
-		{"cmd &> all.log", []string{"all.log"}, false, false},
-		{`cmd > 'my file.txt'`, []string{"my file.txt"}, false, false},
+		{"prog > out 2>&1", []string{"out"}, false, false},
+		{"prog 2> err.log", []string{"err.log"}, false, false},
+		{"prog &> all.log", []string{"all.log"}, false, false},
+		{`prog > 'my file.txt'`, []string{"my file.txt"}, false, false},
 		// The tilde and $HOME resolve, so the write is judged where it lands
 		// (expandBindings); an unbound variable is judged by its spelling.
-		{"cmd > $HOME/x", []string{"/home/agent/x"}, false, false},
-		{"cmd > ~/.ssh/keys", []string{"/home/agent/.ssh/keys"}, false, false},
-		{"cmd > $OUT", []string{"$OUT"}, false, false},
-		{"cmd < input.txt", nil, false, false}, // reads are not gated here
-		{"cmd << EOF", nil, false, false},      // heredoc introducer, not a path
-		{"cmd >", nil, false, true},            // dangling redirect
+		{"prog > $HOME/x", []string{"/home/agent/x"}, false, false},
+		{"prog > ~/.ssh/keys", []string{"/home/agent/.ssh/keys"}, false, false},
+		{"prog > $OUT", []string{"$OUT"}, false, false},
+		{"prog < input.txt", nil, false, false}, // reads are not gated here
+		{"prog << EOF", nil, false, false},      // heredoc introducer, not a path
+		{"prog >", nil, false, true},            // dangling redirect
 		{"echo hi", nil, false, false},
 		// A redirection inside a substitution is a write like any other. Nothing
 		// else in the ladder judges it: the surrounding line reads as an `echo`
@@ -240,7 +243,7 @@ func TestRedirectTargetsExtraction(t *testing.T) {
 		// An expansion inside a substituted redirect resolves as it does outside.
 		{"echo $(echo hi > $HOME/x)", []string{"/home/agent/x"}, false, false},
 		// A target the shell computes is a path this gate cannot name either.
-		{"cmd > `pick-a-file`", nil, true, false},
+		{"prog > `pick-a-file`", nil, true, false},
 		// An unbounded span is refused rather than scanned past.
 		{"echo $(echo hi > .env", nil, false, true},
 		{"echo `echo hi > .env", nil, false, true},
