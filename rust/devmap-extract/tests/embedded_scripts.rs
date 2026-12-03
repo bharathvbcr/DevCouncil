@@ -1138,7 +1138,7 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // v107 adds the Rust lane: `method_impls` and `cfg_attr_spans` split from
     // `cfg_spans` in `RustScopeFacts` (see cache.rs).
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "108",
+        EXTRACTION_SCHEMA_VERSION, "109",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

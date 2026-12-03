@@ -166,6 +166,8 @@ Standing rule: any "no callers" claim in a language whose measured net call-reso
 
 ## `tree-sitter-rust` 0.23.3 vs 0.24.2 offline evaluation (measured on `155f2e82`)
 
+**Adopted 2026-12-03** (extraction schema `109`): `0.23.3` failed DevCouncil's own `pr-gate`, because `dc-verify`'s stub check has no repair pass and degraded every Rust file holding `&raw`. The `&raw` and `unsafe extern` repairs in `parse_repair::repair_rust` were removed; the `#[cfg(...)]` struct-pattern repair stays. The evaluation below is the record that led here.
+
 `rust/Cargo.toml` stays on `tree-sitter-rust = "0.23"` (`0.23.3`, ABI 14) on `155f2e82`, paired with `parse_repair::repair_rust` (`rust/devmap-extract/src/parse_repair.rs`). An offline evaluation bumping `tree-sitter-rust` to the cached `0.24.2` crate (ABI 15) measured:
 
 - **Direct grammar parsing vs `extract_file` (`parse_repair_regressions`):**

@@ -7,7 +7,7 @@
   "schema_constants": {
     "devmap_store_schema": 30,
     "devmap_min_reader_schema": 30,
-    "devmap_extraction_schema": "108",
+    "devmap_extraction_schema": "109",
     "dc_store_schema": 11,
     "dc_store_workbench_schema": 17,
     "devmap_mcp_tool_count": 21,
