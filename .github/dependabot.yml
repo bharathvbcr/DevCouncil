@@ -20,6 +20,15 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+  # CI-only tools installed with npm ci from these lockfiles (ignored-tests.yml).
+  # Without this entry a pinned version would only move by hand.
+  - package-ecosystem: npm
+    directories:
+      - "/.github/ci-tools/playwright"
+      - "/.github/ci-tools/claude-code"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
   - package-ecosystem: github-actions
     directories:
       - "/"
