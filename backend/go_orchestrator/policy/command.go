@@ -158,6 +158,15 @@ func (g CommandGate) EvaluateCommand(command string, task *dc.Task) (d Decision)
 		taskID = task.ID
 	}
 	defer failClosed(&d, RuleCommandEngineUnavailable, command, taskID, g.HardRules)
+	// A refusal for what the gate could not read names the clause it read.
+	// When the line names cmd anywhere, it names the whole line instead, so a
+	// host attaching DegradedUnreadableOnly (WithUnreadableOnly reads Target)
+	// sees the cmd word in another clause; see NamesCmdProgram.
+	defer func() {
+		if d.Action == Deny && IsUnreadableRule(d.Rule) && !namesCmdProgram(d.Target) && namesCmdProgram(command) {
+			d.Target = command
+		}
+	}()
 	// Length is checked once, here, before any rung reads the line. Every rung
 	// below is a scan and several recurse, so an unbounded line is an unbounded
 	// amount of work handed to the gate by whoever composed the string — and

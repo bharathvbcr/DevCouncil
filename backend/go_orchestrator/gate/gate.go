@@ -288,7 +288,11 @@ func (g *Gate) EvaluateCommand(command string, task *dc.Task) (policy.Decision, 
 	// "the gate could not read this", and the marker is what lets a host tell
 	// that from "the gate forbids this". The ladder does not add it: it does
 	// not judge redirects.
-	if decision.Blocked() && decision.Severity == policy.Hard && policy.IsUnreadableRule(decision.Rule) {
+	// A line that names cmd anywhere is never vouched for (see
+	// policy.WithUnreadableOnly); asked of the full line, since the decision's
+	// target may be one clause of it.
+	if decision.Blocked() && decision.Severity == policy.Hard && policy.IsUnreadableRule(decision.Rule) &&
+		!policy.NamesCmdProgram(command) {
 		decision = policy.WithUnreadableOnly(decision)
 	}
 	return g.settle(decision, mode, modeOrigin, flags.PolicyCommandMode), nil

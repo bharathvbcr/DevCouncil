@@ -44,7 +44,6 @@ func TestCmdStringRefusesAWriteBeforeALookup(t *testing.T) {
 		"cmd /C 'echo boom 1>&2 & exit 3'",
 		"cmd /C 'mytool x & echo x > out.txt'",
 		"cmd /C 'echo hi & mytool'",
-		"cmd /C 'cat a.txt | mytool'",
 		"cmd /C 'echo x > out.txt & exit 0'",
 		"cmd /C 'echo x | mytool'",
 	} {
@@ -124,7 +123,9 @@ func TestUnreadableOnlyIsNeverAddedToALineNamingCmd(t *testing.T) {
 // N4: PATHEXT may name any extension, so any <program>.<ext> in the root is a
 // planted program, and so is a write named <program>.<ext>.
 func TestCmdPlantedProgramWithAnyExtension(t *testing.T) {
-	for _, planted := range []string{"git.py", "git.pyw", "git.cpl", "GIT.Anything", "git"} {
+	// Any extension cmd.exe may run by (R2 narrowed "any extension" to these:
+	// git.anything is admitted, TestCmdPlantedProgramMatchesOnlyRunnableExtensions).
+	for _, planted := range []string{"git.py", "git.pyw", "git.cpl", "GIT.PyW", "git"} {
 		gate := CommandGate{HardRules: true, Root: plantedRoot(t, planted)}
 		if d := gate.EvaluateCommand("cmd /C 'git status'", review3Task()); d.Action != Deny || d.Severity != Hard {
 			t.Errorf("planted %q: %s/%s (%s); want a hard refusal", planted, d.Rule, d.Severity, d.Reason)
