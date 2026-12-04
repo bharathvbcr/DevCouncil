@@ -940,8 +940,9 @@ impl EntryStamp {
         self.born != before.born || self.identity_moved_since(before)
     }
 
-    /// The part of [`Self::moved_since`] only Unix can see: a reused inode, or
-    /// a status-change time that moved while the contents did not.
+    /// The part of [`Self::moved_since`] only Unix can see: a replaced inode (an
+    /// atomic save), or a status-change time that moved while the contents did
+    /// not.
     #[cfg(unix)]
     fn identity_moved_since(&self, before: &EntryStamp) -> bool {
         self.ino != before.ino || (self.ctime != before.ctime && self.modified == before.modified)
