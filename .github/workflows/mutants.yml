@@ -82,11 +82,12 @@ jobs:
   shard:
     name: full run, ${{ matrix.crate }}
     if: github.event_name != 'pull_request'
-    # The missed-mutant artifact is the only thing this job writes. Checkout
-    # and the cache restore with contents: read; the upload needs actions: write.
+    # The missed-mutant artifact is the only thing this job writes, and it needs
+    # no token scope: upload-artifact authenticates with the
+    # runner's own token, not GITHUB_TOKEN scopes: pr-gate-post's analysis job
+    # uploads with contents: read alone (run 47163046226).
     permissions:
       contents: read
-      actions: write
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:

@@ -70,9 +70,11 @@ jobs:
   fuzz:
     name: fuzz (${{ matrix.target }})
     needs: select
+    # The crash artifact upload needs no token scope: upload-artifact authenticates with the
+    # runner's own token, not GITHUB_TOKEN scopes: pr-gate-post's analysis job
+    # uploads with contents: read alone (run 47163046226).
     permissions:
       contents: read
-      actions: write
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:

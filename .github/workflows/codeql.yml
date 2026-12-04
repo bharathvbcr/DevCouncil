@@ -21,11 +21,10 @@ on:
   schedule:
     - cron: '34 21 * * 0'
 
+# Read-only by default. The analyze job carries the grants it needs,
+# security-events: write among them, on its own permissions block.
 permissions:
   contents: read
-  security-events: write
-  packages: read
-  actions: read
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
