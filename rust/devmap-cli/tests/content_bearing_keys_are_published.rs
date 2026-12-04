@@ -268,8 +268,8 @@ fn file_text_appears_only_under_published_content_keys() {
 fn a_secret_path_definition_carries_the_withheld_marker_and_a_normal_one_does_not() {
     let root = fixture();
 
-    let withheld_explore = json(&root, &["explore", "OpenVault"]);
-    let item = &withheld_explore["definitions"]["items"][0];
+    let secret = json(&root, &["explore", "OpenVault"]);
+    let item = &secret["definitions"]["items"][0];
     assert_eq!(item["file_path"], "secrets/vault.go");
     assert_eq!(
         item["source"], "",
@@ -299,7 +299,7 @@ fn a_secret_path_definition_carries_the_withheld_marker_and_a_normal_one_does_no
         }
     }
 
-    for answer in [&withheld_explore, &evidence] {
+    for answer in [&secret, &evidence] {
         assert!(
             !answer.to_string().contains(SECRET_TOKEN),
             "secret text reached the answer"
@@ -315,12 +315,12 @@ fn a_secret_path_receiver_is_withheld_and_an_ordinary_one_is_published() {
     let root = fixture();
     let impact = json(&root, &["impact", "resolve_with"]);
     let sites = impact["unresolved_namesakes"]["sites"].as_array().unwrap();
-    let withheld_site = sites
+    let secret = sites
         .iter()
         .find(|site| site["source_file"] == "secrets/keys.rs")
         .unwrap_or_else(|| panic!("no unresolved site in secrets/keys.rs: {impact}"));
-    assert_eq!(withheld_site["receiver"], "", "{withheld_site}");
-    assert_eq!(withheld_site["withheld"], "secret_path", "{withheld_site}");
+    assert_eq!(secret["receiver"], "", "{secret}");
+    assert_eq!(secret["withheld"], "secret_path", "{secret}");
     let plain = sites
         .iter()
         .find(|site| site["source_file"] == "src/recv.rs")

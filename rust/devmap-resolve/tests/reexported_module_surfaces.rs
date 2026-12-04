@@ -781,10 +781,10 @@ fn a_pub_crate_glob_does_not_publish_a_private_child() {
             "pub fn go() {\n    crate::facade::secret();\n    crate::facade::visible();\n}\n",
         ),
     ]);
-    let private_fn_files = call_files(&resolution, "pkg/src/caller.rs", "secret");
+    let secret = call_files(&resolution, "pkg/src/caller.rs", "secret");
     assert!(
-        private_fn_files.is_empty(),
-        "a private fn is not a glob name: {private_fn_files:?}"
+        secret.is_empty(),
+        "a private fn is not a glob name: {secret:?}"
     );
     let visible = call_files(&resolution, "pkg/src/caller.rs", "visible");
     assert_eq!(
