@@ -202,6 +202,30 @@ fn makefile_and_workflow_yaml_have_zero_dead_or_unwired_candidates() {
         ),
         extract_file("conf.yaml", "key: value\n"),
     ];
+    assert!(
+        extractions[0]
+            .symbols
+            .iter()
+            .any(|sym| sym.name == "bench-crossover"),
+        "Makefile must recover its build target before liveness is checked: {:?}",
+        extractions[0].symbols
+    );
+    assert!(
+        extractions[1]
+            .symbols
+            .iter()
+            .any(|sym| sym.name == "walkthrough"),
+        "workflow YAML must recover its job before liveness is checked: {:?}",
+        extractions[1].symbols
+    );
+    assert!(
+        extractions[2]
+            .symbols
+            .iter()
+            .all(|sym| sym.kind == devmap_extract::model::SymbolKind::File),
+        "ordinary YAML must recover no non-File declarations: {:?}",
+        extractions[2].symbols
+    );
     for ext in &extractions {
         assert!(
             !ext.file_liveness().is_candidate(),

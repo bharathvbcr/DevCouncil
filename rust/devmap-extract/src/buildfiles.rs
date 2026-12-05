@@ -66,8 +66,38 @@ fn split_make_rule_lhs(line: &str) -> Option<&str> {
     None
 }
 
+/// GNU Make built-in special targets that declare Make behavior rather than
+/// user build targets.
+const MAKE_SPECIAL_TARGETS: &[&str] = &[
+    ".PHONY",
+    ".SUFFIXES",
+    ".DEFAULT",
+    ".PRECIOUS",
+    ".INTERMEDIATE",
+    ".NOTINTERMEDIATE",
+    ".SECONDARY",
+    ".SECONDEXPANSION",
+    ".DELETE_ON_ERROR",
+    ".IGNORE",
+    ".LOW_RESOLUTION_TIME",
+    ".SILENT",
+    ".EXPORT_ALL_VARIABLES",
+    ".NOTPARALLEL",
+    ".ONESHELL",
+    ".POSIX",
+    ".NOEXPORT",
+    ".MAKE",
+    ".WAIT",
+    ".EXTRA_PREREQS",
+    ".RECIPEPREFIX",
+    ".SHELLFLAGS",
+    ".FEATURES",
+    ".INCLUDE_DIRS",
+    ".VARIABLES",
+];
+
 fn is_valid_make_target(target: &str) -> bool {
-    if target.is_empty() || target.len() > 128 || target.starts_with('.') {
+    if target.is_empty() || target.len() > 128 || MAKE_SPECIAL_TARGETS.contains(&target) {
         return false;
     }
     let mut has_alnum = false;
@@ -185,27 +215,21 @@ pub fn scan_makefile(file_path: &str, source: &str) -> FallbackScan {
             continue;
         }
 
-        // Non-tab indented lines (spaces only) are not column-0 rules.
-        if line.starts_with(' ') {
-            close_active_rule(&mut active_rule, &mut symbols);
-            in_skipped_continuation = has_line_continuation(line);
-            continue;
-        }
-
-        // Column-0 non-comment, non-blank line: close any previous rule first.
+        // Non-tab, non-comment, non-blank line: close any previous rule first,
+        // then parse directives and rule headers after any leading spaces.
         close_active_rule(&mut active_rule, &mut symbols);
 
-        if is_make_define_start(line) {
+        if is_make_define_start(trimmed_ws) {
             in_define = true;
             continue;
         }
 
-        if is_make_directive(line) {
+        if is_make_directive(trimmed_ws) {
             in_skipped_continuation = has_line_continuation(line);
             continue;
         }
 
-        let Some(lhs) = split_make_rule_lhs(line) else {
+        let Some(lhs) = split_make_rule_lhs(trimmed_ws) else {
             in_skipped_continuation = has_line_continuation(line);
             continue;
         };
@@ -462,6 +486,269 @@ fn parse_yaml_scalar_value(raw: &str) -> Option<String> {
     Some(cleaned.to_string())
 }
 
+/// Advance past a quoted YAML scalar inside a flow collection, returning the
+/// unquoted text and the byte index immediately after the closing quote.
+fn parse_flow_quoted_token(s: &str, quote: u8) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&quote) {
+        return None;
+    }
+    if quote == b'"' {
+        let mut out = String::new();
+        let mut chars = s[1..].char_indices();
+        while let Some((rel, ch)) = chars.next() {
+            if ch == '\\' {
+                if let Some((_, escaped)) = chars.next() {
+                    out.push(escaped);
+                }
+                continue;
+            }
+            if ch == '"' {
+                return Some((out, 1 + rel + 1));
+            }
+            out.push(ch);
+        }
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = s[1..].char_indices().peekable();
+    while let Some((rel, ch)) = chars.next() {
+        if ch == '\'' {
+            if let Some(&(_, '\'')) = chars.peek() {
+                chars.next();
+                out.push('\'');
+                continue;
+            }
+            return Some((out, 1 + rel + 1));
+        }
+        out.push(ch);
+    }
+    None
+}
+
+/// Skip whitespace and `# ...` line comments inside a YAML flow collection.
+fn skip_flow_ws_and_comments(s: &str, mut pos: usize) -> usize {
+    let bytes = s.as_bytes();
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b' ' | b'\t' | b'\r' | b'\n' => pos += 1,
+            b'#' => {
+                while pos < bytes.len() && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    pos
+}
+
+/// Extract an optional top-level `name:` scalar from a flow job value `{ ... }`.
+fn extract_flow_job_display_name(value_slice: &str) -> Option<String> {
+    let trimmed = value_slice.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut pos = 1usize;
+    loop {
+        pos = skip_flow_ws_and_comments(trimmed, pos);
+        if pos >= bytes.len() || bytes[pos] == b'}' {
+            return None;
+        }
+        let (key, next_pos) = if bytes[pos] == b'"' || bytes[pos] == b'\'' {
+            let (k, consumed) = parse_flow_quoted_token(&trimmed[pos..], bytes[pos])?;
+            (k, pos + consumed)
+        } else {
+            let start = pos;
+            while pos < bytes.len()
+                && !matches!(
+                    bytes[pos],
+                    b':' | b',' | b'}' | b'{' | b'[' | b']' | b'\n' | b'\r'
+                )
+            {
+                pos += 1;
+            }
+            (trimmed[start..pos].trim().to_string(), pos)
+        };
+        pos = skip_flow_ws_and_comments(trimmed, next_pos);
+        if pos >= bytes.len() || bytes[pos] != b':' {
+            return None;
+        }
+        pos = skip_flow_ws_and_comments(trimmed, pos + 1);
+        let val_start = pos;
+        let mut depth = 0usize;
+        while pos < bytes.len() {
+            match bytes[pos] {
+                b'"' | b'\'' => {
+                    if let Some((_, consumed)) =
+                        parse_flow_quoted_token(&trimmed[pos..], bytes[pos])
+                    {
+                        pos += consumed;
+                    } else {
+                        return None;
+                    }
+                }
+                b'{' | b'[' => {
+                    depth += 1;
+                    pos += 1;
+                }
+                b'}' | b']' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                    pos += 1;
+                }
+                b',' if depth == 0 => break,
+                b'#' if pos > val_start
+                    && matches!(bytes[pos - 1], b' ' | b'\t' | b'\r' | b'\n') =>
+                {
+                    while pos < bytes.len() && bytes[pos] != b'\n' {
+                        pos += 1;
+                    }
+                }
+                _ => pos += 1,
+            }
+        }
+        if key == "name" {
+            let raw_val = trimmed[val_start..pos].trim();
+            if let Some(name) = parse_yaml_scalar_value(raw_val) {
+                return Some(name);
+            }
+        }
+        if pos < bytes.len() && bytes[pos] == b',' {
+            pos += 1;
+        }
+    }
+}
+
+/// Scan a YAML flow-style `jobs: { ... }` mapping starting at `open_brace_byte`
+/// in `source`. Returns the byte offset immediately after the matching `}` (or
+/// `source.len()` if unclosed) so the line loop can skip past it.
+fn scan_flow_jobs(
+    file_path: &str,
+    source: &str,
+    open_brace_byte: usize,
+    symbols: &mut Vec<ExtractedSymbol>,
+    seen: &mut HashSet<(String, usize)>,
+    truncated: &mut usize,
+) -> usize {
+    let bytes = source.as_bytes();
+    if bytes.get(open_brace_byte) != Some(&b'{') {
+        return open_brace_byte;
+    }
+    let mut pos = open_brace_byte + 1;
+    while pos < bytes.len() {
+        pos = skip_flow_ws_and_comments(source, pos);
+        if pos >= bytes.len() {
+            return source.len();
+        }
+        if bytes[pos] == b'}' {
+            return pos + 1;
+        }
+        if bytes[pos] == b',' {
+            pos += 1;
+            continue;
+        }
+        let key_start = pos;
+        let (key, after_key) = if bytes[pos] == b'"' || bytes[pos] == b'\'' {
+            let Some((k, consumed)) = parse_flow_quoted_token(&source[pos..], bytes[pos]) else {
+                return source.len();
+            };
+            (k, pos + consumed)
+        } else {
+            let mut end = pos;
+            while end < bytes.len()
+                && !matches!(
+                    bytes[end],
+                    b':' | b',' | b'}' | b'{' | b'[' | b']' | b'\n' | b'\r'
+                )
+            {
+                end += 1;
+            }
+            (source[pos..end].trim().to_string(), end)
+        };
+        pos = skip_flow_ws_and_comments(source, after_key);
+        if pos >= bytes.len() || bytes[pos] != b':' {
+            // Malformed entry; advance past closing brace or comma at depth 0.
+            while pos < bytes.len() && !matches!(bytes[pos], b',' | b'}') {
+                pos += 1;
+            }
+            continue;
+        }
+        pos = skip_flow_ws_and_comments(source, pos + 1);
+        let val_start = pos;
+        let mut depth = 0usize;
+        while pos < bytes.len() {
+            match bytes[pos] {
+                b'"' | b'\'' => {
+                    if let Some((_, consumed)) = parse_flow_quoted_token(&source[pos..], bytes[pos])
+                    {
+                        pos += consumed;
+                    } else {
+                        pos = source.len();
+                        break;
+                    }
+                }
+                b'{' | b'[' => {
+                    depth += 1;
+                    pos += 1;
+                }
+                b'}' | b']' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                    pos += 1;
+                }
+                b',' if depth == 0 => break,
+                b'#' if pos > val_start
+                    && matches!(bytes[pos - 1], b' ' | b'\t' | b'\r' | b'\n') =>
+                {
+                    while pos < bytes.len() && bytes[pos] != b'\n' {
+                        pos += 1;
+                    }
+                }
+                _ => pos += 1,
+            }
+        }
+        let raw_val = &source[val_start..pos];
+        let trimmed_end = val_start + raw_val.trim_end().len();
+        if is_valid_job_id(&key) && seen.insert((key.clone(), key_start)) {
+            if symbols.len() >= MAX_FALLBACK_SYMBOLS {
+                *truncated += 1;
+            } else {
+                let display_name = extract_flow_job_display_name(raw_val);
+                let signature = match display_name {
+                    Some(name) => format!("job {key}: {name}"),
+                    None => format!("job {key}"),
+                };
+                symbols.push(ExtractedSymbol {
+                    name: key.clone(),
+                    qualified_name: format!("{file_path}::{key}"),
+                    kind: SymbolKind::Function,
+                    span: Span {
+                        start_byte: key_start,
+                        end_byte: trimmed_end.max(after_key),
+                    },
+                    is_exported: false,
+                    docstring: None,
+                    signature: Some(signature),
+                    parent_symbol: None,
+                    body_signature: None,
+                    declaration_hash: None,
+                    return_type: None,
+                });
+            }
+        }
+        if pos < bytes.len() && bytes[pos] == b',' {
+            pos += 1;
+        }
+    }
+    source.len()
+}
+
 /// Recover job definitions from a `.github/workflows/*.yml` or `.yaml` file.
 pub fn scan_github_workflow(file_path: &str, source: &str) -> FallbackScan {
     struct ActiveJob {
@@ -470,7 +757,6 @@ pub fn scan_github_workflow(file_path: &str, source: &str) -> FallbackScan {
         end_byte: usize,
         display_name: Option<String>,
         field_indent: Option<usize>,
-        in_steps: bool,
     }
 
     let mut symbols: Vec<ExtractedSymbol> = Vec::new();
@@ -482,6 +768,7 @@ pub fn scan_github_workflow(file_path: &str, source: &str) -> FallbackScan {
     let mut job_indent: Option<usize> = None;
     let mut block_scalar_indent: Option<usize> = None;
     let mut active_job: Option<ActiveJob> = None;
+    let mut skip_until_byte = 0usize;
 
     let flush_job = |active: &mut Option<ActiveJob>,
                      symbols: &mut Vec<ExtractedSymbol>,
@@ -523,6 +810,9 @@ pub fn scan_github_workflow(file_path: &str, source: &str) -> FallbackScan {
     for raw_line in source.split_inclusive('\n') {
         let line_start = offset;
         offset += raw_line.len();
+        if line_start < skip_until_byte {
+            continue;
+        }
         let line = raw_line.trim_end_matches(['\n', '\r']);
         let line_end = line_start + line.len();
 
@@ -559,8 +849,26 @@ pub fn scan_github_workflow(file_path: &str, source: &str) -> FallbackScan {
             }
             flush_job(&mut active_job, &mut symbols, &mut seen, &mut truncated);
             job_indent = None;
-            if let Some((key, _)) = parse_yaml_mapping_entry(trimmed) {
-                in_jobs = key == "jobs";
+            if let Some((key, after_colon)) = parse_yaml_mapping_entry(trimmed) {
+                if key == "jobs" {
+                    let after_ws = after_colon.trim_start_matches([' ', '\t']);
+                    if after_ws.starts_with('{') {
+                        let brace_byte = after_ws.as_ptr() as usize - source.as_ptr() as usize;
+                        skip_until_byte = scan_flow_jobs(
+                            file_path,
+                            source,
+                            brace_byte,
+                            &mut symbols,
+                            &mut seen,
+                            &mut truncated,
+                        );
+                        in_jobs = false;
+                        continue;
+                    }
+                    in_jobs = true;
+                } else {
+                    in_jobs = false;
+                }
             } else {
                 in_jobs = false;
             }
@@ -574,6 +882,20 @@ pub fn scan_github_workflow(file_path: &str, source: &str) -> FallbackScan {
             if opens_block_scalar(trimmed) {
                 block_scalar_indent = Some(indent);
             }
+            continue;
+        }
+
+        if job_indent.is_none() && trimmed.starts_with('{') {
+            let brace_byte = line_start + indent;
+            skip_until_byte = scan_flow_jobs(
+                file_path,
+                source,
+                brace_byte,
+                &mut symbols,
+                &mut seen,
+                &mut truncated,
+            );
+            in_jobs = false;
             continue;
         }
 
@@ -606,7 +928,6 @@ pub fn scan_github_workflow(file_path: &str, source: &str) -> FallbackScan {
                         end_byte: line_end,
                         display_name: None,
                         field_indent: None,
-                        in_steps: false,
                     });
                 }
             }
@@ -629,11 +950,9 @@ pub fn scan_github_workflow(file_path: &str, source: &str) -> FallbackScan {
                             indent
                         }
                     };
-                    if indent == field_indent && !job.in_steps {
+                    if indent == field_indent {
                         if let Some((key, after_colon)) = parse_yaml_mapping_entry(trimmed) {
-                            if key == "steps" {
-                                job.in_steps = true;
-                            } else if key == "name" && job.display_name.is_none() {
+                            if key == "name" && job.display_name.is_none() {
                                 job.display_name = parse_yaml_scalar_value(after_colon);
                             }
                         }
@@ -860,6 +1179,92 @@ jobs:
         assert_eq!(
             scan.symbols[1].signature.as_deref(),
             Some("job deploy-prod: Deploy Prod")
+        );
+    }
+
+    #[test]
+    fn makefile_extracts_custom_dot_prefixed_and_space_indented_targets() {
+        let src = "\
+.PHONY: .venv .stamp
+.DELETE_ON_ERROR:
+
+.venv: requirements.txt
+\tpython3 -m venv .venv
+
+  ifeq ($(CI),1)
+    .stamp indented-build: .venv
+\t@touch .stamp
+  endif
+";
+        let scan = scan_makefile("Makefile", src);
+        let names: Vec<&str> = scan.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec![".venv", ".stamp", "indented-build"]);
+        assert_eq!(
+            &src[scan.symbols[0].span.start_byte..scan.symbols[0].span.end_byte],
+            ".venv: requirements.txt\n\tpython3 -m venv .venv"
+        );
+        assert_eq!(
+            &src[scan.symbols[1].span.start_byte..scan.symbols[1].span.end_byte],
+            "    .stamp indented-build: .venv\n\t@touch .stamp"
+        );
+    }
+
+    #[test]
+    fn workflow_extracts_job_name_after_steps_and_flow_style_jobs() {
+        let after_steps = "\
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+    name: \"Verify After Steps\"
+";
+        let scan_after = scan_github_workflow(".github/workflows/after.yml", after_steps);
+        assert_eq!(scan_after.symbols.len(), 1);
+        assert_eq!(scan_after.symbols[0].name, "verify");
+        assert_eq!(
+            scan_after.symbols[0].signature.as_deref(),
+            Some("job verify: Verify After Steps")
+        );
+
+        let inline_flow = "\
+name: Flow CI
+jobs: { build: { name: \"Build Flow\", runs-on: ubuntu-latest, steps: [{ run: \"echo a:b,c}\" }] }, 'lint-job': { runs-on: ubuntu-latest } }
+";
+        let scan_inline = scan_github_workflow(".github/workflows/flow.yml", inline_flow);
+        let inline_names: Vec<&str> = scan_inline
+            .symbols
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(inline_names, vec!["build", "lint-job"]);
+        assert_eq!(
+            scan_inline.symbols[0].signature.as_deref(),
+            Some("job build: Build Flow")
+        );
+        assert_eq!(
+            scan_inline.symbols[1].signature.as_deref(),
+            Some("job lint-job")
+        );
+
+        let multiline_flow = "\
+jobs:
+  {
+    # comment inside flow jobs
+    alpha: {
+      runs-on: ubuntu-latest,
+      name: 'Alpha Job',
+    },
+    beta: { runs-on: ubuntu-latest }
+  }
+";
+        let scan_multi = scan_github_workflow(".github/workflows/multi.yml", multiline_flow);
+        let multi_names: Vec<&str> = scan_multi.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(multi_names, vec!["alpha", "beta"]);
+        assert_eq!(
+            scan_multi.symbols[0].signature.as_deref(),
+            Some("job alpha: Alpha Job")
         );
     }
 }
