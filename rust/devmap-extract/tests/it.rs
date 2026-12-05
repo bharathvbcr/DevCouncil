@@ -59,6 +59,8 @@ mod budget_pathological_through_retry;
 #[cfg(feature = "parse")]
 mod budget_retry;
 #[cfg(feature = "parse")]
+mod buildfiles_extraction;
+#[cfg(feature = "parse")]
 mod c_family;
 mod cache_tag_security;
 #[cfg(feature = "parse")]

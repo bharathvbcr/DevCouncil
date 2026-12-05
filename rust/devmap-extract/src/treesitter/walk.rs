@@ -81,7 +81,7 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
     // with no linked grammar is a gap in coverage; a `.md` is not, and K5 is
     // the record of what conflating them cost — 294 of 1,310 files reported as
     // parse failures, all prose and data, hiding the 16 real ones.
-    let declarative = crate::fallback::applies_to(lang);
+    let declarative = crate::fallback::applies_to_file(lang, path);
     let scan = if declarative {
         // The language, not just the path: two of the languages this tier serves
         // — `css` and `html` — are read by `crate::markup` rather than by the
@@ -114,7 +114,7 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
     // `k5_prose_formats_are_not_parse_failures_but_broken_files_still_are`
     // caught it. Finding nothing in a file that declares nothing is a completed
     // read, and it must not report what a failed one reports.
-    let recovered = recovered_count > 0 || crate::fallback::has_dedicated_reader(lang);
+    let recovered = recovered_count > 0 || crate::fallback::has_dedicated_reader_for(lang, path);
 
     // The `File` node, which this path used to omit entirely.
     //
