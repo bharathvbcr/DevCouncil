@@ -207,7 +207,7 @@ func Run(opts Options) (*Receipt, error) {
 	}
 
 	report, err := client.Integrate(context.Background(), host, installMode,
-		[]devmap.Server{devcouncilServer(selfBin, root)}, opts.DevmapCommand)
+		[]devmap.Server{devcouncilServer(selfBin)}, opts.DevmapCommand)
 	if err != nil {
 		// Agents that landed stay landed. The receipt names them; the error
 		// is the MCP install that did not. An empty receipt still reads as
@@ -245,15 +245,16 @@ func Run(opts Options) (*Receipt, error) {
 
 // devcouncilServer is DevCouncil's own MCP entry: this binary by absolute
 // path, so a host runs the build that configured it rather than whichever
-// wins on PATH, scoped to the repository it was configured for.
-func devcouncilServer(selfBin, root string) devmap.Server {
+// wins on PATH. Tracked host configs omit DEVCOUNCIL_PROJECT_ROOT and Cwd
+// so entries can be shared across git worktrees without pinning to one
+// checkout; `devcouncil mcp` resolves the repository from the host's working
+// directory when DEVCOUNCIL_PROJECT_ROOT is unset, and all devcouncil_*
+// tools accept an optional per-call repo_path (alias: root).
+func devcouncilServer(selfBin string) devmap.Server {
 	return devmap.Server{
 		Name:    "devcouncil",
 		Command: selfBin,
 		Args:    []string{"mcp"},
-		Env:     map[string]string{"DEVCOUNCIL_PROJECT_ROOT": root},
-		// Written only for hosts that honour it; DevMap's table decides.
-		Cwd: root,
 	}
 }
 
