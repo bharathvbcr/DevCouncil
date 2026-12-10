@@ -696,36 +696,48 @@ impl Store {
     /// that still decodes its document, so the answer never depends on who
     /// wrote the row. The test-harness judgement stays here, where it was.
     pub fn latest_test_entry_symbols(&self) -> Result<std::collections::HashSet<String>> {
-        use crate::payload_codec::{decode_value, entry_wiring_of_document};
-        let conn = lock_conn(&self.conn)?;
-        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
-            return Ok(std::collections::HashSet::new());
+        use crate::payload_codec::{entry_wiring_of_document, StoredDocument};
+        enum RawWiring {
+            WiringJson(String),
+            Document(StoredDocument),
+        }
+        let raw_rows = {
+            let conn = lock_conn(&self.conn)?;
+            let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+                return Ok(std::collections::HashSet::new());
+            };
+            // The CASE reads the document only for a row with no stored entry
+            // wiring; for every other row the column is never loaded.
+            let mut stmt = snapshot.prepare(
+                "SELECT p.entry_wiring_json, pa.path,
+                        CASE WHEN p.entry_wiring_json IS NULL THEN p.extraction_json END
+                 FROM generation_file_rows m
+                 JOIN file_payloads p ON p.payload_id = m.payload_id
+                 JOIN paths pa ON pa.id = m.file_id
+                 WHERE m.generation_id = ?1
+                   AND (p.entry_wiring_json IS NULL OR p.entry_wiring_json <> '[]')",
+            )?;
+            let rows = stmt.query_map(params![gen], |row| {
+                let path: String = row.get(1)?;
+                let raw = match row.get::<_, Option<String>>(0)? {
+                    Some(json) => RawWiring::WiringJson(json),
+                    None => {
+                        RawWiring::Document(StoredDocument::from_value(row.get_ref(2)?, &path)?)
+                    }
+                };
+                Ok((raw, path))
+            })?;
+            rows.collect::<Result<Vec<_>>>()?
         };
-        // The CASE reads the document only for a row with no stored entry
-        // wiring; for every other row the column is never loaded.
-        let mut stmt = snapshot.prepare(
-            "SELECT p.entry_wiring_json, pa.path,
-                    CASE WHEN p.entry_wiring_json IS NULL THEN p.extraction_json END
-             FROM generation_file_rows m
-             JOIN file_payloads p ON p.payload_id = m.payload_id
-             JOIN paths pa ON pa.id = m.file_id
-             WHERE m.generation_id = ?1
-               AND (p.entry_wiring_json IS NULL OR p.entry_wiring_json <> '[]')",
-        )?;
-        let rows = stmt.query_map(params![gen], |row| {
-            let path: String = row.get(1)?;
-            let json = match row.get::<_, Option<String>>(0)? {
-                Some(json) => json,
-                None => {
-                    let document = decode_value(row.get_ref(2)?, &path)?;
+        let mut symbols = std::collections::HashSet::new();
+        for (raw, path) in raw_rows {
+            let json = match raw {
+                RawWiring::WiringJson(json) => json,
+                RawWiring::Document(document) => {
+                    let document = document.into_json(&path)?;
                     entry_wiring_of_document(&document, &path)?
                 }
             };
-            Ok((json, path))
-        })?;
-        let mut symbols = std::collections::HashSet::new();
-        for row in rows {
-            let (json, path) = row?;
             let wiring: Vec<devmap_extract::model::WiringAnnotation> = serde_json::from_str(&json)
                 .map_err(|error| {
                     refusal(format!("stored wiring for {path} is invalid: {error}"))

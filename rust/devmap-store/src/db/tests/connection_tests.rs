@@ -709,3 +709,153 @@ fn latest_extractions_until_drops_connection_guard_before_decode_and_honors_stop
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn seed_compressed_extractions(store: &Store, entries: &[(&str, Vec<u8>)]) {
+    let conn = lock_conn(&store.conn).expect("connection");
+    let engine_json = serde_json::to_string(&devmap_extract::model::ExtractionEngine::TreeSitter {
+        grammar: "python".to_string(),
+        grammar_version: 1,
+    })
+    .expect("engine");
+    conn.execute(
+        "INSERT INTO generations (id, created_at, head_sha, analysis_json)
+         VALUES (1, 1.0, 'seed', '{}')",
+        [],
+    )
+    .expect("generation");
+    for (idx, (path, blob)) in entries.iter().enumerate() {
+        let id = (idx + 1) as i64;
+        conn.execute(
+            "INSERT INTO paths (id, path) VALUES (?1, ?2)",
+            params![id, path],
+        )
+        .expect("path");
+        conn.execute(
+            "INSERT INTO file_payloads
+               (payload_id, file_id, content_hash, language, grammar_version, analyzer_version,
+                parse_outcome_json, engine_json, extraction_json, entry_wiring_json)
+             VALUES (?1, ?1, ?1, 'python', 'g', 'a', '\"Clean\"', ?2, ?3, '[]')",
+            params![id, engine_json, blob],
+        )
+        .expect("payload");
+        conn.execute(
+            "INSERT INTO file_rows (row_id, file_id, payload_id, valid_from, valid_to)
+             VALUES (?1, ?1, ?1, 1, NULL)",
+            params![id],
+        )
+        .expect("file_row");
+    }
+}
+
+fn minimal_compressed_extraction(path: &str, hash: u64) -> Vec<u8> {
+    let json = format!(
+        r#"{{"file_path":"{path}","language":"python","content_hash":{hash},"parse_outcome":"Clean","symbols":[],"imports":[],"calls":[]}}"#
+    );
+    crate::payload_codec::compress_document(&json).expect("compress extraction")
+}
+
+/// `latest_extractions_until` must drop `self.conn` after fetching raw rows so
+/// concurrent readers can acquire the store while zstd decompression and JSON
+/// deserialization run.
+#[test]
+fn latest_extractions_until_releases_store_mutex_before_decode() {
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    let store = Arc::new(Store::open_in_memory().expect("store"));
+    let paths = ["a.py", "b.py", "c.py"];
+    let entries: Vec<(&str, Vec<u8>)> = paths
+        .iter()
+        .enumerate()
+        .map(|(i, path)| (*path, minimal_compressed_extraction(path, (i + 1) as u64)))
+        .collect();
+    seed_compressed_extractions(&store, &entries);
+
+    let mut stop_calls = 0usize;
+    let mut concurrent_reader_completed = false;
+    let store_for_cb = Arc::clone(&store);
+
+    let extractions = store
+        .latest_extractions_until(&mut || {
+            stop_calls += 1;
+            if stop_calls <= paths.len() {
+                assert!(
+                    store_for_cb.conn.try_lock().is_err(),
+                    "connection mutex should be held during SQLite fetch (call {stop_calls})"
+                );
+            } else if stop_calls == paths.len() + 1 {
+                let (tx, rx) = mpsc::channel();
+                let reader_store = Arc::clone(&store_for_cb);
+                let handle = std::thread::spawn(move || {
+                    let gen = reader_store.latest_generation_id().expect("gen");
+                    let file = reader_store.latest_file("a.py").expect("latest_file");
+                    let _ = tx.send((gen, file.map(|f| f.path)));
+                });
+                let (gen, file_path) = rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("concurrent reader must acquire Store while latest_extractions_until is decoding");
+                handle.join().expect("reader thread");
+                assert_eq!(gen, Some(1));
+                assert_eq!(file_path.as_deref(), Some("a.py"));
+                concurrent_reader_completed = true;
+            }
+            false
+        })
+        .expect("latest_extractions_until")
+        .expect("not cancelled");
+
+    assert!(
+        concurrent_reader_completed,
+        "decode-phase stop callback must have run and verified concurrent reader access"
+    );
+    // Decode is chunked (up to 64 rows per rayon chunk), so `stop` is asked
+    // once per row during the fetch and once per chunk before decoding.
+    assert_eq!(stop_calls, paths.len() + 1);
+    let got_paths: Vec<&str> = extractions.iter().map(|e| e.file_path.as_str()).collect();
+    assert_eq!(got_paths, paths);
+}
+
+/// `stop()` cancellation aborts promptly during both the SQLite fetch phase and
+/// the off-lock decode phase without wasting CPU on remaining payloads.
+#[test]
+fn latest_extractions_until_stops_during_fetch_and_during_decode() {
+    let store = Store::open_in_memory().expect("store");
+    let entries = vec![
+        ("a.py", minimal_compressed_extraction("a.py", 1)),
+        ("b.py", minimal_compressed_extraction("b.py", 2)),
+        // Corrupt zstd frame: only fails if decode actually reaches c.py.
+        ("c.py", vec![0x01, 0x02, 0x03]),
+    ];
+    seed_compressed_extractions(&store, &entries);
+
+    // Abort during SQLite fetch (before first row).
+    let mut fetch_calls = 0usize;
+    let res = store
+        .latest_extractions_until(&mut || {
+            fetch_calls += 1;
+            fetch_calls == 1
+        })
+        .expect("fetch stop should not error");
+    assert!(res.is_none());
+    assert_eq!(fetch_calls, 1);
+
+    // Abort at the decode boundary (after 3 fetch checks): the corrupt c.py
+    // frame is never decompressed, so this stops cleanly instead of erroring.
+    let mut decode_first_calls = 0usize;
+    let res = store
+        .latest_extractions_until(&mut || {
+            decode_first_calls += 1;
+            decode_first_calls == 4
+        })
+        .expect("decode stop before first file should not error");
+    assert!(res.is_none());
+    assert_eq!(decode_first_calls, 4);
+
+    // Without cancellation, the corrupt frame is still refused with its exact message.
+    let err = store
+        .latest_extractions_until(&mut || false)
+        .expect_err("corrupt frame must be refused")
+        .to_string();
+    assert!(err.contains("c.py"), "{err}");
+    assert!(err.contains("not a zstd frame"), "{err}");
+}
