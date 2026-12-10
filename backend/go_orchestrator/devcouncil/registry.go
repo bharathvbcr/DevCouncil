@@ -139,6 +139,8 @@ func (r *Registry) CallWithResolver(
 		return target.callGetGaps(ctx, args), nil
 	case "devcouncil_policy_check_write":
 		return target.callPolicyCheck(ctx, args), nil
+	case "devcouncil_policy_check_command":
+		return target.callPolicyCheckCommand(ctx, args), nil
 	default:
 		return nil, fmt.Errorf("unknown tool: %s", name)
 	}
@@ -544,6 +546,55 @@ func (r *Registry) callPolicyCheck(ctx context.Context, args map[string]any) any
 		// neighbourhood, or its scope refusal was demoted by the posture.
 		"would_block_verification": policy.WouldBlockVerificationIn(r.Root, d, task) && !(op == dc.OpCreate && verify.IsAdvisoryNewTestPath(path)),
 		"decision":                 d,
+	}
+}
+
+// callPolicyCheckCommand judges a shell command against the command policy gate,
+// including Windows cmd /C grammar and redirect write evaluation.
+func (r *Registry) callPolicyCheckCommand(ctx context.Context, args map[string]any) any {
+	command, _ := args["command"].(string)
+	if strings.TrimSpace(command) == "" {
+		return ErrorPayload{OK: false, Code: "missing_argument", Error: "command is required"}
+	}
+	taskID, taskGiven := args["task_id"].(string)
+	if taskGiven && taskID == "" {
+		return ErrorPayload{OK: false, Code: "invalid_argument",
+			Error: "devcouncil_policy_check_command: task_id is empty; omit it to ask without a task"}
+	}
+	g, gateErr := r.CurrentGate()
+	if g == nil {
+		if gateErr != nil {
+			return ErrorPayload{OK: false, Code: "not_initialized",
+				Error: "the command gate could not be built from this directory's config, so this command was not judged: " + gateErr.Error()}
+		}
+		return ErrorPayload{OK: false, Code: "not_initialized",
+			Error: "no command gate is configured for this directory, so this command was not judged; " +
+				"see the MCP server's stderr for why the gate could not be built"}
+	}
+	var task *dc.Task
+	if taskGiven {
+		if r.Store == nil {
+			return ErrorPayload{OK: false, Code: "not_initialized",
+				Error: "DevCouncil state is unavailable in this directory, so task " + taskID + " could not be loaded."}
+		}
+		stored, err := r.Store.Task(ctx, taskID)
+		if err != nil {
+			return ErrorPayload{OK: false, Code: "store_error", Error: err.Error()}
+		}
+		if stored == nil {
+			return map[string]any{"ok": false, "error": fmt.Sprintf("Task %s not found.", taskID), "code": "not_found", "task_id": taskID}
+		}
+		task = stored.Domain()
+	}
+	d, err := g.EvaluateCommand(command, task)
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error(), "code": "policy_error"}
+	}
+	return map[string]any{
+		"ok":       true,
+		"command":  command,
+		"allowed":  !d.Blocked(),
+		"decision": d,
 	}
 }
 

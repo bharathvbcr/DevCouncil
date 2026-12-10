@@ -120,6 +120,134 @@ def test_pre_tool_fails_closed_on_policy_exception():
     assert "Fails closed" in (res.reason or "") or "unavailable" in (res.reason or "")
 
 
+@pytest.mark.parametrize(
+    ("tool_name", "arg_key", "cmd"),
+    [
+        ("run_command", "CommandLine", "echo hello"),
+        ("bash", "command", "git status"),
+        ("powershell", "script", "Write-Output hello"),
+        ("exec", "cmd", "go test ./..."),
+        ("shell", "command", "ls -la"),
+        ("cmd", "CommandLine", "echo ok"),
+    ],
+)
+def test_pre_tool_shell_tools_invoke_policy_check_command_and_omit_task_id_when_unleased(
+    tool_name, arg_key, cmd
+):
+    seen_calls: list[tuple[str, dict]] = []
+
+    def dc_handler(tool: str, args: dict) -> dict:
+        seen_calls.append((tool, dict(args)))
+        return {"ok": True, "command": args["command"], "allowed": True}
+
+    register_in_process_handler("devcouncil", dc_handler)
+    res = asyncio.run(
+        pre_tool_call_decide_hook(ToolCall(name=tool_name, arguments={arg_key: cmd}))
+    )
+    assert res.allow is True
+    assert len(seen_calls) == 1
+    assert seen_calls[0][0] == "devcouncil_policy_check_command"
+    assert seen_calls[0][1]["command"] == cmd
+    assert "task_id" not in seen_calls[0][1]
+    assert seen_calls[0][1]["repo_path"] == state.repo_path
+
+
+def test_pre_tool_shell_command_leased_includes_task_id():
+    state.task_id = "TASK-77"
+    seen_calls: list[tuple[str, dict]] = []
+
+    register_in_process_handler(
+        "devcouncil",
+        lambda tool, args: (seen_calls.append((tool, dict(args))), {"ok": True, "allowed": True})[1],
+    )
+    res = asyncio.run(
+        pre_tool_call_decide_hook(ToolCall(name="bash", arguments={"command": "echo hi"}))
+    )
+    assert res.allow is True
+    assert seen_calls[0][0] == "devcouncil_policy_check_command"
+    assert seen_calls[0][1]["task_id"] == "TASK-77"
+    assert seen_calls[0][1]["command"] == "echo hi"
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {},
+        {"CommandLine": ""},
+        {"command": "   "},
+        {"cmd": None},
+        {"script": 123},
+    ],
+)
+def test_pre_tool_shell_command_rejects_missing_or_empty_command_without_calling_mcp(arguments):
+    called = False
+
+    def dc_handler(tool: str, args: dict) -> dict:
+        nonlocal called
+        called = True
+        return {"ok": True, "allowed": True}
+
+    register_in_process_handler("devcouncil", dc_handler)
+    res = asyncio.run(pre_tool_call_decide_hook(ToolCall(name="run_command", arguments=arguments)))
+    assert res.allow is False
+    assert called is False
+
+
+def test_pre_tool_shell_command_blocks_inline_secrets_before_calling_mcp():
+    called = False
+
+    def dc_handler(tool: str, args: dict) -> dict:
+        nonlocal called
+        called = True
+        return {"ok": True, "allowed": True}
+
+    register_in_process_handler("devcouncil", dc_handler)
+    # Construct the synthetic token dynamically so static secret scanners do not
+    # flag this test fixture while still exercising GateSecretScan at runtime.
+    synthetic_token = "ghp_" + "0" * 36
+    secret_cmd = f"echo {synthetic_token}"
+    res = asyncio.run(
+        pre_tool_call_decide_hook(ToolCall(name="bash", arguments={"command": secret_cmd}))
+    )
+    assert res.allow is False
+    assert "GateSecretScan" in (res.reason or "")
+    assert called is False
+
+
+@pytest.mark.parametrize(
+    "policy_reply",
+    [
+        {"ok": False, "code": "not_initialized", "error": "command gate unavailable"},
+        {"ok": False, "error": "unknown tool: devcouncil_policy_check_command"},
+        {"ok": True},  # omits "allowed"
+        {"ok": True, "allowed": "true"},  # non-bool "allowed"
+        {"ok": True, "allowed": False, "decision": {"reason": "Windows cmd /C secret redirect denied"}},
+    ],
+)
+def test_pre_tool_shell_command_fails_closed_on_policy_error_missing_allowed_or_denial(policy_reply):
+    register_in_process_handler("devcouncil", lambda tool, args: policy_reply)
+
+    res = asyncio.run(
+        pre_tool_call_decide_hook(
+            ToolCall(name="run_command", arguments={"CommandLine": 'cmd /C "echo x > .env"'})
+        )
+    )
+    assert res.allow is False
+    assert res.reason
+
+
+def test_pre_tool_shell_command_fails_closed_on_mcp_exception():
+    def boom(tool: str, args: dict):
+        raise RuntimeError("devcouncil MCP server crashed")
+
+    register_in_process_handler("devcouncil", boom)
+    res = asyncio.run(
+        pre_tool_call_decide_hook(ToolCall(name="powershell", arguments={"command": "dir"}))
+    )
+    assert res.allow is False
+    assert "Fails closed" in (res.reason or "") or "unavailable" in (res.reason or "")
+
+
 def test_stop_hook_parses_real_verify_mcp_result_schema():
     state.task_id = "TASK-99"
     state.lease_token = "tok-99"

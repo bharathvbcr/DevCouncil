@@ -173,7 +173,7 @@ func runToolCall(args []string) int {
 // the same reason).
 func callToolInProcess(root, name string, toolArgs map[string]any) devcouncil.ToolAnswer {
 	var g *gate.Gate
-	if name == "devcouncil_policy_check_write" {
+	if name == "devcouncil_policy_check_write" || name == "devcouncil_policy_check_command" {
 		// As in runMCP: a gate that cannot be built leaves g nil and the tool
 		// answers not_initialized rather than a verdict it could not reach.
 		// Weakened flags are announced here too.
