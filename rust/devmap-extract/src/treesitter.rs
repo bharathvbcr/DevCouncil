@@ -47,6 +47,9 @@ pub use self::entry::*;
 mod bindings;
 pub(crate) use self::bindings::*;
 
+mod kind_ids;
+pub(crate) use self::kind_ids::*;
+
 mod walk;
 pub(crate) use self::walk::*;
 

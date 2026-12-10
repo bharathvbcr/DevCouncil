@@ -74,6 +74,7 @@ pub(crate) fn collect(root: Node, source: &str) -> Vec<JsObjectFact> {
 
 /// Pre-order walk over named nodes; `false` when the walk deadline passed.
 fn walk<'tree>(root: Node<'tree>, mut visit: impl FnMut(Node<'tree>)) -> bool {
+    let mut cursor = root.walk();
     let mut worklist = vec![root];
     let mut visited = 0usize;
     while let Some(node) = worklist.pop() {
@@ -83,7 +84,7 @@ fn walk<'tree>(root: Node<'tree>, mut visit: impl FnMut(Node<'tree>)) -> bool {
         }
         visit(node);
         let mark = worklist.len();
-        push_named_children(node, &mut worklist);
+        push_named_children(node, &mut cursor, &mut worklist);
         worklist[mark..].reverse();
     }
     true
@@ -671,6 +672,7 @@ fn factory_body_parts(body: Node, source: &str) -> Option<Vec<JsObjectPart>> {
     // Collect every `return_statement` belonging directly to this factory (do
     // not cross into nested functions, arrows, methods, or classes).
     let mut returns = Vec::new();
+    let mut walk_cursor = unwrapped.walk();
     let mut stack = vec![unwrapped];
     while let Some(node) = stack.pop() {
         if node.id() != unwrapped.id()
@@ -693,7 +695,7 @@ fn factory_body_parts(body: Node, source: &str) -> Option<Vec<JsObjectPart>> {
             returns.push(node);
             continue;
         }
-        push_named_children(node, &mut stack);
+        push_named_children(node, &mut walk_cursor, &mut stack);
     }
     let [ret_stmt] = returns.as_slice() else {
         return None;

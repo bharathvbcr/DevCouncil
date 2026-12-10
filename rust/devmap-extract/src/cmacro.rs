@@ -275,6 +275,7 @@ fn attribute_invocation(
 fn collect_macro_definitions(root: Node, source: &str) -> BTreeMap<String, MacroDefinition> {
     let mut found: BTreeMap<String, MacroDefinition> = BTreeMap::new();
     let mut conflicting: BTreeSet<String> = BTreeSet::new();
+    let mut cursor = root.walk();
     let mut stack = vec![root];
     let mut visited = 0usize;
     while let Some(node) = stack.pop() {
@@ -283,7 +284,7 @@ fn collect_macro_definitions(root: Node, source: &str) -> BTreeMap<String, Macro
             break;
         }
         if node.kind() != "preproc_function_def" {
-            crate::treesitter::push_named_children(node, &mut stack);
+            crate::treesitter::push_named_children(node, &mut cursor, &mut stack);
             continue;
         }
         let Some(name) = node
@@ -694,6 +695,7 @@ fn stamped_functions(
         return Vec::new();
     };
     let mut found = Vec::new();
+    let mut walk_cursor = tree.root_node().walk();
     let mut stack = vec![tree.root_node()];
     let mut visited = 0usize;
     while let Some(node) = stack.pop() {
@@ -744,7 +746,7 @@ fn stamped_functions(
             }
             continue;
         }
-        crate::treesitter::push_named_children(node, &mut stack);
+        crate::treesitter::push_named_children(node, &mut walk_cursor, &mut stack);
     }
     found
 }

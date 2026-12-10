@@ -285,6 +285,7 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
     let mut blankets = BTreeSet::new();
     let mut complete = true;
     let mut stack = vec![root];
+    let mut walk_cursor = root.walk();
     while let Some(node) = stack.pop() {
         if walk_deadline_passed() {
             complete = false;
@@ -542,7 +543,7 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
                 }
             }
         }
-        push_named_children(node, &mut stack);
+        push_named_children(node, &mut walk_cursor, &mut stack);
     }
     for (names, start) in pending_derives {
         if names.iter().any(|name| foreign_derive_names.contains(name)) {

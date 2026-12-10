@@ -349,11 +349,12 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
     }
 }
 
-// The explicit worklist avoids stack overflow on adversarially deep syntax
-// while preserving tree-sitter's deterministic pre-order traversal.
+// Iterative `TreeCursor` traversal avoids stack overflow on adversarially deep
+// syntax while preserving tree-sitter's deterministic pre-order traversal and
+// reusing a single cursor allocation for the entire walk.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn walk_tree(
-    root: Node,
+pub(super) fn walk_tree<'tree>(
+    root: Node<'tree>,
     source: &str,
     lang: &str,
     file_symbol_name: &str,
@@ -363,12 +364,17 @@ pub(super) fn walk_tree(
     exports: &mut Vec<ExtractedExport>,
     references: &mut Vec<ExtractedReference>,
     wiring: &mut Vec<WiringAnnotation>,
+    mut site_nodes: Option<
+        &mut HashMap<(usize, usize), Node<'tree>, crate::parent_index::NodeIdBuildHasher>,
+    >,
     deadline: std::time::Instant,
 ) -> bool {
-    let mut worklist = vec![root];
+    let table = kind_table_for(lang);
+    let mut cursor = root.walk();
     let mut since_check = 0u32;
     let mut visited: usize = 0;
-    while let Some(node) = worklist.pop() {
+    'walk: loop {
+        let node = cursor.node();
         visited += 1;
         if visited > MAX_WALK_NODES {
             WALK_OVERRAN.with(|slot| slot.set(true));
@@ -393,25 +399,115 @@ pub(super) fn walk_tree(
                 return false;
             }
         }
-        extract_node(
-            node,
-            source,
-            lang,
-            file_symbol_name,
-            symbols,
-            imports,
-            calls,
-            exports,
-            references,
-            wiring,
-        );
-        // Beside `extract_node` rather than inside it: heritage is one decision
-        // that fifteen languages spell differently, and putting it in the
-        // per-language match would scatter it across every arm.
-        crate::heritage::push_heritage_references(node, source, lang, file_symbol_name, references);
-        push_children_reversed(node, &mut worklist);
+
+        let flags = table.map_or(flag::WALK_INTERESTING, |t| t.flags(node.kind_id()));
+        if (flags & flag::WALK_INTERESTING) != 0 {
+            let calls_before = calls.len();
+            let refs_before = references.len();
+
+            if (flags & flag::EXTRACT_NODE) != 0 {
+                extract_node(
+                    node,
+                    source,
+                    lang,
+                    file_symbol_name,
+                    symbols,
+                    imports,
+                    calls,
+                    exports,
+                    references,
+                    wiring,
+                );
+            }
+            if (flags & flag::NAME_REF_ANY) != 0 {
+                if let Some(t) = table {
+                    maybe_push_name_reference_with_table(
+                        node,
+                        flags,
+                        t,
+                        source,
+                        lang,
+                        file_symbol_name,
+                        references,
+                    );
+                } else {
+                    maybe_push_name_reference(node, source, lang, file_symbol_name, references);
+                }
+            }
+            // Beside `extract_node` rather than inside it: heritage is one decision
+            // that fifteen languages spell differently, and putting it in the
+            // per-language match would scatter it across every arm.
+            if (flags & flag::HERITAGE) != 0 {
+                crate::heritage::push_heritage_references(
+                    node,
+                    source,
+                    lang,
+                    file_symbol_name,
+                    references,
+                );
+            }
+
+            if let Some(cache) = site_nodes.as_deref_mut() {
+                if calls.len() > calls_before || references.len() > refs_before {
+                    let node_start = node.start_byte();
+                    let node_end = node.end_byte();
+                    let is_leaf = node.child_count() == 0;
+                    for call in &calls[calls_before..] {
+                        record_site_node(cache, node, node_start, node_end, is_leaf, &call.span);
+                    }
+                    for reference in &references[refs_before..] {
+                        if matches!(
+                            reference.kind,
+                            ReferenceKind::Name | ReferenceKind::Call | ReferenceKind::Constructor
+                        ) {
+                            record_site_node(
+                                cache,
+                                node,
+                                node_start,
+                                node_end,
+                                is_leaf,
+                                &reference.span,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                break 'walk;
+            }
+        }
     }
     true
+}
+
+#[inline]
+fn record_site_node<'tree>(
+    cache: &mut HashMap<(usize, usize), Node<'tree>, crate::parent_index::NodeIdBuildHasher>,
+    node: Node<'tree>,
+    node_start: usize,
+    node_end: usize,
+    is_leaf: bool,
+    span: &Span,
+) {
+    let start = span.start_byte;
+    let end = span.end_byte;
+    if start >= end || start < node_start || end > node_end {
+        return;
+    }
+    if is_leaf && start == node_start && end == node_end {
+        cache.insert((start, end), node);
+    } else if let Some(found) = node.descendant_for_byte_range(start, end) {
+        cache.insert((start, end), found);
+    }
 }
 
 /// Nodes walked between deadline checks. See `walk_tree`.

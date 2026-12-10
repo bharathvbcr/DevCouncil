@@ -760,6 +760,7 @@ fn parse_cpp_qualified_path(node: Node, source: &str) -> (bool, Vec<String>) {
 /// definitions (M2), and `namespace` block spans (M3) in one bounded walk.
 pub(super) fn collect_cpp_usings_and_namespaces(root: Node, source: &str) -> CppUsingExtraction {
     let mut out = CppUsingExtraction::default();
+    let mut walk_cursor = root.walk();
     let mut stack = vec![root];
     let mut since_check = 0u32;
 
@@ -872,7 +873,7 @@ pub(super) fn collect_cpp_usings_and_namespaces(root: Node, source: &str) -> Cpp
                 _ => {}
             }
         }
-        push_children_reversed(node, &mut stack);
+        push_children_reversed(node, &mut walk_cursor, &mut stack);
     }
 
     out.usings.sort();
@@ -1479,6 +1480,7 @@ pub(super) fn collect_c_tu_private_statics(
         return Vec::new();
     }
     let mut found = Vec::new();
+    let mut cursor = root.walk();
     let mut stack = vec![root];
     let mut since_check = 0u32;
     while let Some(node) = stack.pop() {
@@ -1496,7 +1498,7 @@ pub(super) fn collect_c_tu_private_statics(
                 }
             }
         }
-        push_children_reversed(node, &mut stack);
+        push_children_reversed(node, &mut cursor, &mut stack);
     }
     found
 }
@@ -1992,6 +1994,7 @@ pub(super) fn collect_c_probe_calls(
     parameters: &BTreeSet<String>,
     found: &mut BTreeSet<(String, Option<String>)>,
 ) {
+    let mut walk_cursor = root.walk();
     let mut stack = vec![root];
     let mut visited = 0usize;
     while let Some(current) = stack.pop() {
@@ -2016,7 +2019,7 @@ pub(super) fn collect_c_probe_calls(
                 }
             }
         }
-        push_named_children(current, &mut stack);
+        push_named_children(current, &mut walk_cursor, &mut stack);
     }
 }
 
@@ -2129,6 +2132,7 @@ pub(super) fn recover_objcpp_cpp_fragments(
         return;
     }
     let mut fragments: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = root.walk();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if walk_deadline_passed() {
@@ -2166,7 +2170,7 @@ pub(super) fn recover_objcpp_cpp_fragments(
             }
         }
         if node.has_error() {
-            push_children_reversed(node, &mut stack);
+            push_children_reversed(node, &mut cursor, &mut stack);
         }
     }
     if fragments.is_empty() {
@@ -2257,6 +2261,7 @@ pub(super) fn recover_objcpp_cpp_fragments(
                 &mut sub_exports,
                 &mut sub_references,
                 &mut sub_wiring,
+                None,
                 deadline,
             );
             if completed {
