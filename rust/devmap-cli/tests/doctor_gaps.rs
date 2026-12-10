@@ -260,7 +260,7 @@ fn an_agent_whose_tool_list_excludes_devmap_is_named() {
     let user = write_agent(
         &home.join(".claude/agents"),
         "code-editor",
-        "tools: Read, Edit, Write, Grep, Glob, Bash\n",
+        "tools: Read, Edit, Write, Grep, Glob\n",
     );
     let project = write_agent(
         &cwd.join(".claude/agents"),
@@ -509,4 +509,160 @@ fn doctor_reports_a_linked_hooks_directory_through_symlink() {
     let _ = fs::remove_file(&link);
     let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn doctor_fail_on_warnings_exits_one_when_warning_active() {
+    let home = scratch("fail-warn-home");
+    let cwd = scratch("fail-warn-cwd");
+    fs::create_dir_all(home.join(".devmap")).unwrap();
+
+    // Default `devmap --json doctor` continues to exit 0 even with warnings.
+    let default_out = Command::new(devmap_bin())
+        .args(["--json", "doctor"])
+        .current_dir(&cwd)
+        .env("HOME", &home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("DEVMAP_HOME")
+        .output()
+        .expect("doctor runs");
+    assert!(
+        default_out.status.success(),
+        "default doctor must exit 0: {}",
+        String::from_utf8_lossy(&default_out.stderr)
+    );
+
+    // Opt-in `--fail-on-warnings` exits 1 while still emitting valid single-line JSON.
+    let gated_out = Command::new(devmap_bin())
+        .args(["--json", "doctor", "--fail-on-warnings"])
+        .current_dir(&cwd)
+        .env("HOME", &home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("DEVMAP_HOME")
+        .output()
+        .expect("doctor --fail-on-warnings runs");
+    assert_eq!(
+        gated_out.status.code(),
+        Some(1),
+        "expected exit 1 with active warnings"
+    );
+    let stdout = String::from_utf8_lossy(&gated_out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "stdout must stay single-line JSON: {stdout}"
+    );
+    let payload: Value = serde_json::from_str(lines[0]).expect("valid doctor json");
+    assert!(
+        !payload["stray_state_warning"].is_null(),
+        "expected stray_state_warning: {payload}"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&cwd);
+}
+
+#[test]
+fn disabled_claude_plugin_produces_no_plugin_warning() {
+    let home = scratch("home-disabled-plugin");
+    let cwd = scratch("cwd-disabled-plugin");
+    let plugin = home.join(".claude/plugins/cache/devmap-local/devmap/0.0.1");
+    fs::create_dir_all(&plugin).unwrap();
+    // Deliberately malformed and version-mismatched bundle, but explicitly disabled.
+    fs::write(plugin.join("README.md"), "disabled").unwrap();
+    record_install(&home, &plugin);
+    fs::write(
+        home.join(".claude/settings.json"),
+        serde_json::json!({
+            "enabledPlugins": {
+                "devmap@devmap-local": false
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let payload = doctor_with_home(&home, &cwd);
+    assert!(
+        payload["plugin_warning"].is_null(),
+        "disabled Claude plugin must produce no plugin_warning: {payload}"
+    );
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&cwd);
+}
+
+#[test]
+fn codex_trust_warning_is_separate_from_plugin_warning() {
+    let home = scratch("home-codex-trust");
+    let cwd = scratch("cwd-codex-trust");
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    let missing_hooks = home.join("missing/hooks.json");
+    fs::write(
+        home.join(".codex/config.toml"),
+        format!(
+            "[hooks.trust]\n\"{}\" = true\n",
+            missing_hooks.display().to_string().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+
+    let payload = doctor_with_home(&home, &cwd);
+    assert!(
+        payload["plugin_warning"].is_null(),
+        "Codex hooks.trust must not pollute plugin_warning: {payload}"
+    );
+    let codex_warning = payload["codex_trust_warning"].as_str().unwrap_or("");
+    assert!(
+        codex_warning.contains("Codex hooks.trust"),
+        "expected codex_trust_warning, got {payload}"
+    );
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&cwd);
+}
+
+#[test]
+fn home_devcouncil_with_non_codeintel_files_is_not_stray() {
+    let home = scratch("home-devcouncil-valid");
+    let cwd = scratch("cwd-devcouncil-valid");
+    fs::create_dir_all(home.join(".devcouncil")).unwrap();
+    fs::write(
+        home.join(".devcouncil/config.yaml"),
+        "gates:\n  verification_mode: off\n",
+    )
+    .unwrap();
+
+    let payload = doctor_with_home(&home, &cwd);
+    assert!(
+        payload["stray_state_warning"].is_null(),
+        "$HOME/.devcouncil with non-codeintel DevCouncil files must not warn: {payload}"
+    );
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&cwd);
+}
+
+#[test]
+fn bash_and_non_code_agents_produce_no_agent_tools_warning() {
+    let home = scratch("home-agents-bash-noncode");
+    let cwd = scratch("cwd-agents-bash-noncode");
+    let agents = home.join(".claude/agents");
+    write_agent(
+        &agents,
+        "cli-worker",
+        "tools: Read, Edit, Write, Grep, Glob, Bash\n",
+    );
+    write_agent(&agents, "web-researcher", "tools: WebFetch, WebSearch\n");
+
+    let payload = doctor_with_home(&home, &cwd);
+    assert!(
+        payload["agent_tools_warning"].is_null(),
+        "Bash and non-code agents must not trigger agent_tools_warning: {payload}"
+    );
+    assert_eq!(
+        payload["agent_tool_gaps"],
+        serde_json::json!([]),
+        "{payload}"
+    );
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&cwd);
 }
