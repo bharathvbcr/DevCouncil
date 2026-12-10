@@ -46,6 +46,16 @@ type Gate struct {
 	// and every revoke to evaporate on restart.
 	OnChange func(grants.Change)
 
+	// audit points to the shared audit sink; nil on a zero-value Gate means
+	// use localAudit. New and ForRoot always populate audit so worktree child
+	// gates record directly into their parent gate's sink under one mutex.
+	audit      *auditLog
+	localAudit auditLog
+}
+
+// auditLog holds the decision ring, exact per-outcome tallies, and applied
+// grant IDs shared by a parent Gate and any child gates created via ForRoot.
+type auditLog struct {
 	mu sync.Mutex
 	// decided is a ring of the most recent maxRecordedDecisions decisions,
 	// oldest at next once it has filled. A long-lived host asks the gate about
@@ -57,6 +67,19 @@ type Gate struct {
 	next       int
 	tally      tally
 	grantsUsed map[string]bool
+}
+
+func (g *Gate) sink() *auditLog {
+	if g.audit != nil {
+		return g.audit
+	}
+	return &g.localAudit
+}
+
+func (a *auditLog) decisionsLocked() []policy.Decision {
+	out := make([]policy.Decision, 0, len(a.decided))
+	out = append(out, a.decided[a.next:]...)
+	return append(out, a.decided[:a.next]...)
 }
 
 // maxRecordedDecisions is how many decisions the gate keeps for Decisions and
@@ -79,6 +102,7 @@ func New(reg *flags.Registry, root string, subsystems policy.SubsystemMap) (*Gat
 		Ledger:     grants.NewLedger(p),
 		Root:       root,
 		Subsystems: subsystems,
+		audit:      &auditLog{},
 	}
 	// The ledger is the one place every mutation passes through, so the gate's
 	// hooks hang off its single change callback rather than off each caller.
@@ -91,6 +115,28 @@ func New(reg *flags.Registry, root string, subsystems policy.SubsystemMap) (*Gat
 		}
 	})
 	return g, nil
+}
+
+// ForRoot returns a child Gate that evaluates paths and commands against root
+// while sharing this gate's flags, grant ledger, hooks, and audit sink.
+// Decisions made by the child gate are recorded directly into the parent gate's
+// audit log under a shared mutex, so Report() and Report().Strict() on the
+// parent reflect child outcomes in real time.
+func (g *Gate) ForRoot(root string) *Gate {
+	if g == nil {
+		return nil
+	}
+	return &Gate{
+		Flags:                 g.Flags,
+		Ledger:                g.Ledger,
+		Root:                  root,
+		Subsystems:            g.Subsystems,
+		GlobalAllowedCommands: append([]string(nil), g.GlobalAllowedCommands...),
+		Matcher:               g.Matcher,
+		OnIssue:               g.OnIssue,
+		OnChange:              g.OnChange,
+		audit:                 g.sink(),
+	}
 }
 
 // ReloadPolicy recomputes the grant policy from the registry and installs it.
@@ -596,15 +642,16 @@ func (g *Gate) settle(decision policy.Decision, mode string, modeOrigin flags.Or
 // Split out so there is a single place appending to g.decided: a second one is
 // how a denial comes to be made and never counted.
 func (g *Gate) record(decision policy.Decision) policy.Decision {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if len(g.decided) < maxRecordedDecisions {
-		g.decided = append(g.decided, decision)
+	a := g.sink()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.decided) < maxRecordedDecisions {
+		a.decided = append(a.decided, decision)
 	} else {
-		g.decided[g.next] = decision
-		g.next = (g.next + 1) % maxRecordedDecisions
+		a.decided[a.next] = decision
+		a.next = (a.next + 1) % maxRecordedDecisions
 	}
-	t := &g.tally
+	t := &a.tally
 	t.total++
 	switch {
 	case decision.Blocked():
@@ -622,10 +669,10 @@ func (g *Gate) record(decision policy.Decision) policy.Decision {
 		t.degraded++
 	}
 	if decision.GrantID != "" {
-		if g.grantsUsed == nil {
-			g.grantsUsed = map[string]bool{}
+		if a.grantsUsed == nil {
+			a.grantsUsed = map[string]bool{}
 		}
-		g.grantsUsed[decision.GrantID] = true
+		a.grantsUsed[decision.GrantID] = true
 	}
 	return decision
 }
@@ -660,15 +707,10 @@ func (g *Gate) AgentCanGrant(rule policy.RuleID) bool {
 // of them until there have been more than maxRecordedDecisions, then the last
 // maxRecordedDecisions. Report's DecisionsDropped says how many fell out.
 func (g *Gate) Decisions() []policy.Decision {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.decisionsLocked()
-}
-
-func (g *Gate) decisionsLocked() []policy.Decision {
-	out := make([]policy.Decision, 0, len(g.decided))
-	out = append(out, g.decided[g.next:]...)
-	return append(out, g.decided[:g.next]...)
+	a := g.sink()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.decisionsLocked()
 }
 
 // Report is the run summary that keeps a green result honest: how many writes
@@ -732,14 +774,15 @@ func (r Report) Strict() bool {
 
 // Report summarises the run.
 func (g *Gate) Report() Report {
-	g.mu.Lock()
-	decisions := g.decisionsLocked()
-	t := g.tally
-	used := make(map[string]bool, len(g.grantsUsed))
-	for id := range g.grantsUsed {
+	a := g.sink()
+	a.mu.Lock()
+	decisions := a.decisionsLocked()
+	t := a.tally
+	used := make(map[string]bool, len(a.grantsUsed))
+	for id := range a.grantsUsed {
 		used[id] = true
 	}
-	g.mu.Unlock()
+	a.mu.Unlock()
 
 	rep := Report{
 		Total: t.total, Clean: t.clean, Granted: t.granted, Demoted: t.demoted,
