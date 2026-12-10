@@ -13,7 +13,10 @@
 use std::io::Read;
 use std::process::ExitCode;
 
-use dc_grep::{IDENTITY, IndexRequest, ListRequest, RankedRequest, Request, SCHEMA_VERSION};
+use dc_grep::{
+    HealthCapabilities, HealthLimits, HealthResponse, IDENTITY, IndexRequest, ListRequest,
+    RankedRequest, Request, SCHEMA_VERSION,
+};
 use dc_proc::cli::{collect_args, is_version_arg, version_object};
 
 fn main() -> ExitCode {
@@ -58,18 +61,33 @@ fn run() -> Result<String, String> {
         // invisible: the caller asks for everything, receives a prefix under a
         // flag it is not obliged to read, and believes it has the whole tree.
         // Reporting them lets that be asserted rather than assumed.
-        Some("health") => Ok(format!(
-            "{{\"ok\":true,\"id\":\"{COMPONENT_ID}\",\"component\":\"{IDENTITY}\",\"version\":\"{}\",\"searcher\":\"{IDENTITY}\",\"schema_version\":{SCHEMA_VERSION},\
-             \"engine\":\"ripgrep\",\"index_engine\":\"tgrep-core\",\
-             \"ranked_engines\":{},\"ranked_vocabularies\":{},\
-             \"limits\":{{\"max_results\":{},\"max_list_results\":{}}},\
-             \"capabilities\":{{\"fixed_strings\":true,\"include_hidden\":true,\"preserve_whitespace\":true,\"include_oversized\":true,\"include_symlinks\":true,\"precompose_unicode\":true,\"include_devcouncil\":true,\"ignore_dot_ignore\":true,\"include_git_tracked\":true}}}}",
-            env!("CARGO_PKG_VERSION"),
-            render(&dc_grep::ranked_engines())?,
-            render(&dc_grep::ranked_vocabularies())?,
-            dc_grep::MAX_MAX_RESULTS,
-            dc_grep::MAX_LIST_RESULTS,
-        )),
+        Some("health") => render(&HealthResponse {
+            ok: true,
+            id: COMPONENT_ID,
+            component: IDENTITY,
+            version: env!("CARGO_PKG_VERSION"),
+            searcher: IDENTITY,
+            schema_version: SCHEMA_VERSION,
+            engine: "ripgrep",
+            index_engine: "tgrep-core",
+            ranked_engines: dc_grep::ranked_engines().to_vec(),
+            ranked_vocabularies: dc_grep::ranked_vocabularies().to_vec(),
+            limits: HealthLimits {
+                max_results: dc_grep::MAX_MAX_RESULTS,
+                max_list_results: dc_grep::MAX_LIST_RESULTS,
+            },
+            capabilities: HealthCapabilities {
+                fixed_strings: true,
+                include_hidden: true,
+                preserve_whitespace: true,
+                include_oversized: true,
+                include_symlinks: true,
+                precompose_unicode: true,
+                include_devcouncil: true,
+                ignore_dot_ignore: true,
+                include_git_tracked: true,
+            },
+        }),
         Some("search") | None => search(),
         Some("files") => list(),
         Some("index") => index(),
