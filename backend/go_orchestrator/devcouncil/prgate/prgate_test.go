@@ -50,12 +50,10 @@ func cleanRange() verify.RangeResult {
 func TestQualifyBlastContractTable(t *testing.T) {
 	depth, reached := 3, 250
 
-	// 1. Notices only (NOT degraded): impact_incomplete, affected_tests_incomplete, owners_unavailable, outside_every_symbol.
+	// 1. Notices only (NOT degraded): owners_unavailable, outside_every_symbol.
 	b := cleanBlast()
 	b.Complete = false
 	b.Unavailable = []devmap.BlastUnavailable{
-		{Kind: "impact_incomplete", Depth: &depth, Reached: &reached},
-		{Kind: "affected_tests_incomplete"},
 		{Kind: "owners_unavailable"},
 		{Kind: "change_unattributed"},
 	}
@@ -63,7 +61,7 @@ func TestQualifyBlastContractTable(t *testing.T) {
 		{Path: "pkg/const.go", Reason: "outside_every_symbol", NearestSymbol: "PRIVATE_CONST_SYMBOL"},
 	}
 	q := QualifyBlast(b, nil, testHead)
-	if q.Error || len(q.Degraded) != 0 || len(q.Notices) != 4 {
+	if q.Error || len(q.Degraded) != 0 || len(q.Notices) != 2 {
 		t.Fatalf("notice-only blast: err=%t degraded=%+v notices=%+v", q.Error, q.Degraded, q.Notices)
 	}
 	// NearestSymbol must never appear in notices.
@@ -71,6 +69,25 @@ func TestQualifyBlastContractTable(t *testing.T) {
 		if strings.Contains(n.Message, "PRIVATE_CONST_SYMBOL") {
 			t.Fatalf("leaked NearestSymbol in notice: %+v", n)
 		}
+	}
+
+	// 1b. Incomplete impact or affected-test walks -> Degraded (fail closed), causing Evaluate -> OutcomeError.
+	bIncomplete := cleanBlast()
+	bIncomplete.Complete = false
+	bIncomplete.Unavailable = []devmap.BlastUnavailable{
+		{Kind: "impact_incomplete", Depth: &depth, Reached: &reached},
+		{Kind: "affected_tests_incomplete"},
+	}
+	qInc := QualifyBlast(bIncomplete, nil, testHead)
+	if qInc.Error || len(qInc.Degraded) != 2 || len(qInc.Notices) != 0 {
+		t.Fatalf("incomplete blast: err=%t degraded=%+v notices=%+v", qInc.Error, qInc.Degraded, qInc.Notices)
+	}
+	repInc := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: cleanRange(), Blast: bIncomplete,
+	})
+	if repInc.Outcome != OutcomeError || repInc.ExitCode != ExitError || repInc.StatusState != "error" {
+		t.Fatalf("incomplete blast Evaluate = %+v, want OutcomeError/ExitError", repInc)
 	}
 
 	// 2. Degraded unattributed reasons: file_not_indexed, basis_mismatch, content_unavailable, beyond_end_of_file, unknown.

@@ -21,9 +21,9 @@ const (
 	BlastDegBeyondEndOfFile    = "blast_beyond_end_of_file"
 	BlastDegUnknownUnavailable = "blast_unknown_unavailable"
 	BlastDegUnknownUnattrib    = "blast_unknown_unattributed"
+	BlastDegImpactIncomplete   = "blast_impact_incomplete"
+	BlastDegTestsIncomplete    = "blast_affected_tests_incomplete"
 
-	BlastNoticeImpactIncomplete   = "blast_impact_incomplete"
-	BlastNoticeTestsIncomplete    = "blast_affected_tests_incomplete"
 	BlastNoticeOwnersUnavailable  = "blast_owners_unavailable"
 	BlastNoticeOutsideEverySymbol = "blast_outside_every_symbol"
 	BlastNoticeNoPostImageLines   = "blast_no_post_image_lines"
@@ -34,10 +34,10 @@ const (
 //
 //   - Decode/invocation failure, Head() != headSHA, invalid repository paths,
 //     or change_unattributed/unattributed list disagreement -> Error.
-//   - impact_incomplete, affected_tests_incomplete, owners_unavailable,
-//     outside_every_symbol, no_post_image_lines -> Notices only.
-//   - file_not_indexed, basis_mismatch, content_unavailable,
-//     beyond_end_of_file, or any unknown unavailable/unattributed kind -> Degraded.
+//   - owners_unavailable, outside_every_symbol, no_post_image_lines -> Notices only.
+//   - impact_incomplete, affected_tests_incomplete, file_not_indexed,
+//     basis_mismatch, content_unavailable, beyond_end_of_file, or any unknown
+//     unavailable/unattributed kind -> Degraded.
 func QualifyBlast(blast *devmap.Blast, blastErr error, headSHA string) BlastQualification {
 	q := BlastQualification{
 		AffectedTests: []string{},
@@ -114,18 +114,18 @@ func QualifyBlast(blast *devmap.Blast, blastErr error, headSHA string) BlastQual
 	for _, u := range blast.Unavailable {
 		switch u.Kind {
 		case "impact_incomplete":
-			msg := "Impact walk stopped at depth limit; impact counts are a lower bound."
+			msg := "Impact walk is incomplete due to caps or graph coverage gaps; impact counts are a lower bound."
 			if u.Depth != nil && u.Reached != nil {
-				msg = fmt.Sprintf("Impact walk stopped at depth %d (%d symbols reached); impact counts are a lower bound.", *u.Depth, *u.Reached)
+				msg = fmt.Sprintf("Impact walk (depth %d, %d symbols reached) is incomplete due to caps or graph coverage gaps; impact counts are a lower bound.", *u.Depth, *u.Reached)
 			}
-			q.Notices = append(q.Notices, NoticeItem{
-				Code:    BlastNoticeImpactIncomplete,
+			q.Degraded = append(q.Degraded, DegradedItem{
+				Code:    BlastDegImpactIncomplete,
 				Message: msg,
 			})
 		case "affected_tests_incomplete":
-			q.Notices = append(q.Notices, NoticeItem{
-				Code:    BlastNoticeTestsIncomplete,
-				Message: "Affected-test walk stopped at limit; test list is a lower bound.",
+			q.Degraded = append(q.Degraded, DegradedItem{
+				Code:    BlastDegTestsIncomplete,
+				Message: "Affected-test walk is incomplete due to caps or graph coverage gaps; test list is a lower bound.",
 			})
 		case "owners_unavailable":
 			q.Notices = append(q.Notices, NoticeItem{

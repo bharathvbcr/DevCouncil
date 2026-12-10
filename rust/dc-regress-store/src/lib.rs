@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 
 use dc_regress::history::HistoryRefusal;
 use dc_regress::{AffectedTestFile, BlobIdentity, BlobReader, CodeGraph, ConeEntry, GraphSymbol};
-use devmap_query::model::Request;
+use devmap_query::model::{Request, ResolutionAvailability};
 use devmap_query::{StackedStore, StoreQueryEngine};
 use devmap_store::Store;
 
@@ -372,9 +372,13 @@ impl CodeGraph for StoreGraph<'_> {
             }
         }
 
-        // A truncated edge set means the walk is a lower bound, and so is every
-        // suspect list built on it.
-        (entries, traced.truncated)
+        // A truncated edge set, incomplete walk, or unavailable resolution
+        // means the walk is a lower bound, and so is every suspect list built
+        // on it.
+        let incomplete = traced.truncated
+            || traced.walk_incomplete.is_some()
+            || !matches!(traced.resolution, ResolutionAvailability::Available);
+        (entries, incomplete)
     }
 
     fn impacted(&self, seeds: &[String], depth: u32) -> (Vec<ConeEntry>, bool) {
@@ -411,7 +415,16 @@ impl CodeGraph for StoreGraph<'_> {
             if !layered.blast_radius.unmatched_targets.is_empty() {
                 incomplete = true;
             }
-            if layered.blast_radius.layers.truncated || layered.edges.truncated {
+            if layered.blast_radius.layers.truncated
+                || layered.edges.truncated
+                || layered.blast_radius.layers.walk_incomplete.is_some()
+                || layered.edges.walk_incomplete.is_some()
+                || !matches!(
+                    layered.blast_radius.layers.resolution,
+                    ResolutionAvailability::Available
+                )
+                || !matches!(layered.edges.resolution, ResolutionAvailability::Available)
+            {
                 incomplete = true;
             }
             for layer in &layered.blast_radius.layers.items {
@@ -464,7 +477,23 @@ impl CodeGraph for StoreGraph<'_> {
                 incomplete = true;
                 continue;
             };
-            if report.tests.truncated || report.blast_radius.layers.truncated {
+            if report.tests.truncated
+                || report.blast_radius.layers.truncated
+                || report.tests.walk_incomplete.is_some()
+                || report.blast_radius.layers.walk_incomplete.is_some()
+                || !report.blast_radius.unmatched_targets.is_empty()
+                || !matches!(report.tests.resolution, ResolutionAvailability::Available)
+                || !matches!(
+                    report.blast_radius.layers.resolution,
+                    ResolutionAvailability::Available
+                )
+                || report
+                    .blast_radius
+                    .layers
+                    .items
+                    .iter()
+                    .any(|layer| layer.nodes_omitted > 0)
+            {
                 incomplete = true;
             }
             for test in &report.tests.items {
@@ -909,6 +938,36 @@ mod tests {
 
             drop(graph);
             drop(stacked);
+            let _ = remove_readonly_tree(&root);
+        }
+
+        #[test]
+        fn store_graph_returns_incomplete_on_unavailable_or_unmatched_targets() {
+            let (root, _anchor, lane, _c1, _c2, base_store) = setup_stacked_fixture("incomplete");
+            let graph = StoreGraph::new(&base_store, &lane).unwrap();
+
+            // Unindexed symbol -> trace returns ResolutionAvailability::Unavailable -> cone incomplete=true.
+            let (_cone, cone_incomplete) = graph.cone("src/missing.rs::nonexistent", 2);
+            assert!(
+                cone_incomplete,
+                "cone must return incomplete=true when resolution is Unavailable"
+            );
+
+            // Unmatched seed -> impacted and affected_tests must return incomplete=true.
+            let missing_seed = vec!["src/missing.rs::nonexistent".to_string()];
+            let (_impacted, impacted_incomplete) = graph.impacted(&missing_seed, 2);
+            assert!(
+                impacted_incomplete,
+                "impacted must return incomplete=true on unmatched target / Unavailable resolution"
+            );
+            let (_tests, tests_incomplete) = graph.affected_tests(&missing_seed, 2);
+            assert!(
+                tests_incomplete,
+                "affected_tests must return incomplete=true on unmatched target / Unavailable resolution"
+            );
+
+            drop(graph);
+            drop(base_store);
             let _ = remove_readonly_tree(&root);
         }
     }

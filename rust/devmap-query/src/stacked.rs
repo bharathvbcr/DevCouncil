@@ -3044,6 +3044,7 @@ impl StackedStore {
         });
         Ok(Some(CallersPage {
             generation,
+            analysis: index.analysis().cloned(),
             callers,
             total_unfiltered,
         }))

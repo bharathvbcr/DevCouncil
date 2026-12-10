@@ -316,12 +316,12 @@ impl Unavailable {
                  seeded the walk (cap {cap}); narrow the revision range to cover the rest"
             ),
             Unavailable::ImpactIncomplete { depth, reached } => format!(
-                "the inbound walk stopped at depth {depth} having reached {reached} symbols; \
-                 the impacted set is a lower bound"
+                "the inbound walk (depth {depth}, {reached} symbols reached) is incomplete due to \
+                 caps or graph coverage gaps; the impacted set is a lower bound"
             ),
             Unavailable::AffectedTestsIncomplete { found } => format!(
-                "the affected-test walk was trimmed at {found} test file(s); the test list is \
-                 a lower bound"
+                "the affected-test walk ({found} test file(s) found) is incomplete due to caps or \
+                 graph coverage gaps; the test list is a lower bound"
             ),
             Unavailable::OwnersUnavailable { reason } => {
                 format!("owners of the changed paths could not be fully read: {reason}")

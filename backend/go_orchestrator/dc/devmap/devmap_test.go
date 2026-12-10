@@ -641,3 +641,64 @@ func TestTheNoStorePayloadIsUnavailableNotEmpty(t *testing.T) {
 		t.Fatalf("the payload decoded to %+v; a null generation must read as none", status)
 	}
 }
+
+func TestNeighborsSurfacesWalkIncompleteAndNote(t *testing.T) {
+	c := fake(t, map[string]string{
+		"status": healthyStatus,
+		"neighbors": `{"neighbors":[{` +
+			`"target":"infra/main.tf::aws_s3_bucket",` +
+			`"callers":{"items":[],"hidden":0,"note":"only inbound checked","walk_incomplete":"infra/main.tf (hcl) has no call extractor"},` +
+			`"callees":{"items":[],"hidden":0,"walk_incomplete":"walk stopped at depth 1"}` +
+			`}]}`,
+	})
+	res, err := c.Neighbors(context.Background(), 1, "infra/main.tf::aws_s3_bucket")
+	if err != nil {
+		t.Fatalf("Neighbors: %v", err)
+	}
+	if res.Clean() {
+		t.Fatalf("expected degraded result when neighbors walk_incomplete is set, got %+v", res)
+	}
+	if res.Note != "only inbound checked" {
+		t.Errorf("Note = %q, want %q", res.Note, "only inbound checked")
+	}
+	joined := strings.Join(res.Degraded, " | ")
+	if !strings.Contains(joined, "no call extractor") || !strings.Contains(joined, "stopped at depth 1") {
+		t.Errorf("Degraded = %v, expected both walk_incomplete reasons", res.Degraded)
+	}
+}
+
+func TestRunQueryFlagsNonZeroCoverageGapsAndIgnoresZeroBuckets(t *testing.T) {
+	zeroGapsStatus := `{"db_path":"x","generation_id":3,"node_count":1200,"edge_count":9000,` +
+		`"pending_count":0,"quarantined_count":0,"is_fresh":true,"degraded_reason":null,` +
+		`"coverage_gaps":{"call_blind":{"total":0,"shown":0,"truncated":false,"paths":[]},"parse_failed":{"total":0,"shown":0,"truncated":false,"paths":[]}}}`
+	cleanClient := fake(t, map[string]string{
+		"status": zeroGapsStatus,
+		"search": `{"items":[{"file_path":"a.go","kind":"Function","score":1.0,"symbol_name":"Foo"}],"hidden":0}`,
+	})
+	cleanRes, err := cleanClient.Search(context.Background(), "Foo")
+	if err != nil {
+		t.Fatalf("Search (zero gaps): %v", err)
+	}
+	if !cleanRes.Clean() {
+		t.Errorf("expected clean result when all coverage_gaps totals are 0, got Degraded=%v", cleanRes.Degraded)
+	}
+
+	gapStatus := `{"db_path":"x","generation_id":3,"node_count":1200,"edge_count":9000,` +
+		`"pending_count":0,"quarantined_count":0,"is_fresh":true,"degraded_reason":null,` +
+		`"coverage_gaps":{"call_blind":{"total":2,"shown":2,"truncated":false,"paths":[]},"parse_failed":{"total":1,"shown":1,"truncated":false,"paths":[]},"over_limit":{"total":0,"shown":0,"truncated":false,"paths":[]}}}`
+	gapClient := fake(t, map[string]string{
+		"status": gapStatus,
+		"search": `{"items":[{"file_path":"a.go","kind":"Function","score":1.0,"symbol_name":"Foo"}],"hidden":0}`,
+	})
+	gapRes, err := gapClient.Search(context.Background(), "Foo")
+	if err != nil {
+		t.Fatalf("Search (with gaps): %v", err)
+	}
+	if gapRes.Clean() {
+		t.Fatalf("expected degraded result when coverage_gaps has non-zero totals")
+	}
+	joined := strings.Join(gapRes.Degraded, " | ")
+	if !strings.Contains(joined, "call_blind=2") || !strings.Contains(joined, "parse_failed=1") || strings.Contains(joined, "over_limit") {
+		t.Errorf("Degraded = %v, want call_blind=2 and parse_failed=1 without over_limit", gapRes.Degraded)
+	}
+}

@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -432,6 +433,30 @@ func (n NeighborEntry) identified() bool { return n.Target != "" }
 
 type neighborsResult struct {
 	Neighbors []NeighborEntry `json:"neighbors"`
+}
+
+func (r neighborsResult) annotations() (string, string) {
+	var notes, incompletes []string
+	seenNote := make(map[string]struct{})
+	seenIncomplete := make(map[string]struct{})
+	add := func(dst *[]string, seen map[string]struct{}, val string) {
+		val = strings.TrimSpace(val)
+		if val == "" {
+			return
+		}
+		if _, dup := seen[val]; dup {
+			return
+		}
+		seen[val] = struct{}{}
+		*dst = append(*dst, val)
+	}
+	for _, entry := range r.Neighbors {
+		add(&notes, seenNote, entry.Callers.Note)
+		add(&notes, seenNote, entry.Callees.Note)
+		add(&incompletes, seenIncomplete, entry.Callers.WalkIncomplete)
+		add(&incompletes, seenIncomplete, entry.Callees.WalkIncomplete)
+	}
+	return strings.Join(notes, "; "), strings.Join(incompletes, "; ")
 }
 
 // Result wraps any answer with what the caller needs to judge it.
@@ -1140,11 +1165,48 @@ func runQuery[T any, W any](ctx context.Context, c *Client,
 		result.Degraded = append(result.Degraded,
 			fmt.Sprintf("%d file(s) are quarantined and are not represented", status.Quarantined))
 	}
+	if gaps := coverageGapSummaries(status.CoverageGaps); len(gaps) > 0 {
+		result.Degraded = append(result.Degraded,
+			"index has coverage gaps: "+strings.Join(gaps, ", "))
+	}
 	if hidden > 0 {
 		result.Degraded = append(result.Degraded,
 			fmt.Sprintf("%d result(s) were suppressed by the budget; this is a sample, not the whole answer", hidden))
 	}
 	return result, nil
+}
+
+// coverageGapSummaries returns deterministic "bucket=N" entries for every
+// coverage_gaps bucket whose total is greater than zero.
+func coverageGapSummaries(gaps map[string]any) []string {
+	if len(gaps) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(gaps))
+	for k := range gaps {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var active []string
+	for _, k := range keys {
+		bucket, ok := gaps[k].(map[string]any)
+		if !ok {
+			continue
+		}
+		total := 0
+		switch v := bucket["total"].(type) {
+		case float64:
+			total = int(v)
+		case int:
+			total = v
+		case int64:
+			total = int(v)
+		}
+		if total > 0 {
+			active = append(active, fmt.Sprintf("%s=%d", k, total))
+		}
+	}
+	return active
 }
 
 // identifiable is implemented by every decoded item so the shape guard can ask
