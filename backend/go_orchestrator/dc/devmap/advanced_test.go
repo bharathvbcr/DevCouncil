@@ -215,3 +215,100 @@ func TestAdvancedResultRefusesNullResolution(t *testing.T) {
 		t.Fatalf("null resolution error = %v", err)
 	}
 }
+
+func TestExtendedQueryArgsBuildsAll9KindsAndRefusesMalformed(t *testing.T) {
+	cases := []struct {
+		name      string
+		query     ExtendedQuery
+		wantFirst string
+		wantHas   string
+	}{
+		{"blast", ExtendedQuery{Kind: QueryBlast, Since: "HEAD~1", Depth: 2}, "blast", "--since"},
+		{"suspects", ExtendedQuery{Kind: QuerySuspects, Query: "Foo", Since: "HEAD~2"}, "suspects", "Foo"},
+		{"skeleton", ExtendedQuery{Kind: QuerySkeleton, File: "a.go", Budget: 1000}, "skeleton", "a.go"},
+		{"literals", ExtendedQuery{Kind: QueryLiterals, Query: "--flag", Exact: true}, "literals", "--exact"},
+		{"doc_drift", ExtendedQuery{Kind: QueryDocDrift, Targets: []string{"README.md"}}, "doc-drift", "README.md"},
+		{"routes", ExtendedQuery{Kind: QueryRoutes, Filter: "/v1"}, "routes", "--filter"},
+		{"api_impact", ExtendedQuery{Kind: QueryAPIImpact, Route: "GET /v1"}, "api-impact", "GET /v1"},
+		{"cypher", ExtendedQuery{Kind: QueryCypher, Query: "MATCH (a)-[:calls]->(b) RETURN a, b", Limit: 5}, "cypher", "--limit"},
+		{"preview", ExtendedQuery{Kind: QueryPreview, File: "a.go", Content: "package a\n", MinConfidence: 0.7}, "preview", "--content"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !IsExtendedQueryKind(tc.query.Kind) {
+				t.Fatalf("IsExtendedQueryKind(%q) = false", tc.query.Kind)
+			}
+			args, stdin, err := ExtendedQueryArgs(tc.query)
+			if err != nil {
+				t.Fatalf("ExtendedQueryArgs(%s): %v", tc.name, err)
+			}
+			if len(args) == 0 || args[0] != tc.wantFirst {
+				t.Fatalf("args[0] = %q, want %q (all=%q)", args, tc.wantFirst, args)
+			}
+			if !strings.Contains(strings.Join(args, " "), tc.wantHas) {
+				t.Fatalf("args %q missing %q", args, tc.wantHas)
+			}
+			if tc.query.Kind == QueryPreview && string(stdin) != tc.query.Content {
+				t.Fatalf("preview stdin = %q, want %q", stdin, tc.query.Content)
+			}
+		})
+	}
+
+	for _, bad := range []ExtendedQuery{
+		{Kind: QueryBlast},
+		{Kind: QueryBlast, Since: "HEAD~1", At: "a.go:1"},
+		{Kind: QueryBlast, Since: "--evil-flag"},
+		{Kind: QuerySuspects, Query: "Foo"},
+		{Kind: QuerySkeleton},
+		{Kind: QueryLiterals},
+		{Kind: QueryAPIImpact},
+		{Kind: QueryCypher},
+		{Kind: QueryPreview, File: "a.go"},
+		{Kind: QueryPreview, Content: "package a\n"},
+		{Kind: QueryExplore, Query: "x"},
+	} {
+		if err := ValidateExtendedQuery(bad); err == nil {
+			t.Errorf("ValidateExtendedQuery accepted malformed query %+v", bad)
+		}
+	}
+}
+
+func TestExtendedQueryChecksCapabilityBeforeSpawningSubcommand(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "spawned")
+	script := `#!/bin/sh
+case "$*" in
+  *status*)
+    echo '{"host_contract_version":1,"schema_version":30,"expected_schema_version":30,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":7,"capabilities":{"blast":false}}'
+    ;;
+  *blast*)
+    touch "` + marker + `"
+    echo '{"complete":true}'
+    ;;
+esac
+`
+	path := filepath.Join(dir, "devmap")
+	writeFakeBinary(t, path, script)
+	c := New(path, dir)
+	_, err := c.BlastQuery(context.Background(), "HEAD~1", "", 2)
+	if err == nil || !strings.Contains(err.Error(), `did not advertise capability "blast"`) {
+		t.Fatalf("missing capability error = %v", err)
+	}
+	if _, statErr := filepath.Glob(marker); statErr == nil {
+		if matches, _ := filepath.Glob(marker); len(matches) > 0 {
+			t.Fatal("devmap blast was spawned even though capability was not advertised")
+		}
+	}
+}
+
+func TestExtendedQueryRefusesErrorEnvelopePayload(t *testing.T) {
+	status := `{"host_contract_version":1,"schema_version":30,"expected_schema_version":30,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":7,"capabilities":{"cypher":true}}`
+	c := fake(t, map[string]string{
+		"status": status,
+		"cypher": `{"error":"unsupported clause"}`,
+	})
+	_, err := c.Cypher(context.Background(), "MATCH (a)-[:calls]->(b) RETURN a, b", 5)
+	if err == nil || !strings.Contains(err.Error(), "error envelope") {
+		t.Fatalf("error envelope error = %v", err)
+	}
+}

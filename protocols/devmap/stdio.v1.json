@@ -18,6 +18,61 @@
       "required": {"generation_id": "number", "files_indexed": "number", "symbols": "number", "edges": "number", "discovery_refused_files": "number", "discovery_refusals": "object", "over_limit_files": "array"},
       "nested": {"discovery_refusals": {"total": "number", "shown": "number", "items": "array"}}
     },
+    "blast_result": {
+      "command": "devmap --json blast --since REV [--depth N]",
+      "required": {"change": "string", "changed_files": "array", "complete": "boolean", "files": "array", "impacted": "array", "modules": "array", "owners": "array", "repository": "object", "seeds": "array", "tests": "array", "unattributed": "array", "unavailable": "array"},
+      "nested": {"repository": {"root": "string", "store": "string"}},
+      "absent": ["error"]
+    },
+    "suspects_result": {
+      "command": "devmap --json suspects --since REV [--depth N] SYMPTOM",
+      "required": {"blamed_symbols": "number", "complete": "boolean", "cone_size": "number", "repository": "object", "suspects": "array", "symptom": "string", "unavailable": "array"},
+      "nested": {"repository": {"root": "string", "store": "string"}},
+      "absent": ["error"]
+    },
+    "skeleton_result": {
+      "command": "devmap --json skeleton [--budget N] FILE",
+      "required": {"file": "string", "items": "array", "presence": "string", "repository": "object", "resolution": "string", "shown": "number", "total": "number", "truncated": "boolean"},
+      "nested": {"repository": {"root": "string", "store": "string"}},
+      "absent": ["error"]
+    },
+    "literals_result": {
+      "command": "devmap --json literals [--exact] [--budget N] -- QUERY",
+      "required": {"exact": "boolean", "hidden": "number", "items": "array", "query": "string", "repository": "object", "shown": "number", "tokens_used": "number", "total": "number", "truncated": "boolean"},
+      "nested": {"repository": {"root": "string", "store": "string"}},
+      "absent": ["error"]
+    },
+    "doc_drift_result": {
+      "command": "devmap --json doc-drift [--budget N] [PATH...]",
+      "required": {"available": "boolean", "checked": "object", "docs_scanned": "number", "docs_total": "number", "findings": "array", "hidden": "number", "references": "number", "repository": "object", "shown": "number", "skipped": "object", "tokens_used": "number", "total": "number", "truncated": "boolean"},
+      "nested": {"repository": {"root": "string", "store": "string"}},
+      "absent": ["error"]
+    },
+    "routes_result": {
+      "command": "devmap --json routes [--filter PATTERN]",
+      "required": {"capabilities": "object", "count": "number", "repository": "object", "routes": "array", "scan": "object"},
+      "nested": {"repository": {"root": "string", "store": "string"}, "scan": {"complete": "boolean", "files_read": "number"}},
+      "absent": ["error"]
+    },
+    "api_impact_result": {
+      "command": "devmap --json api-impact ROUTE",
+      "required": {"consumers": "array", "found": "boolean", "handlers": "array", "matched_routes": "number", "repository": "object", "risk": "string", "risk_reason": "string", "route": "string", "scan": "object", "shape_mismatches": "array"},
+      "nested": {"repository": {"root": "string", "store": "string"}, "scan": {"complete": "boolean", "files_read": "number"}},
+      "absent": ["error"]
+    },
+    "cypher_result": {
+      "command": "devmap --json cypher [--limit N] QUERY",
+      "required": {"limit_applied": "number", "limit_capped": "boolean", "limit_requested": "number", "ok": "boolean", "relationships": "array", "repository": "object", "rows": "array", "shown": "number", "total": "number", "truncated": "boolean"},
+      "nested": {"repository": {"root": "string", "store": "string"}},
+      "absent": ["error"]
+    },
+    "preview_result": {
+      "command": "devmap --json preview --file FILE --content - [--budget N] [--min-confidence F]",
+      "stdin": "candidate file content when --content -",
+      "required": {"ambiguous_callers": "number", "bodies_not_compared": "number", "broken_callers": "object", "compared_against": "string", "delta_available": "boolean", "file_is_indexed": "boolean", "file_path": "string", "parse_status": "string", "repository": "object", "symbols": "array"},
+      "nested": {"repository": {"root": "string", "store": "string"}, "broken_callers": {"items": "array", "shown": "number", "total": "number", "hidden": "number", "truncated": "boolean", "tokens_used": "number"}},
+      "absent": ["error"]
+    },
     "error_envelope": {
       "command": "any devmap --json command that fails before producing a report",
       "required": {"error": "string"},

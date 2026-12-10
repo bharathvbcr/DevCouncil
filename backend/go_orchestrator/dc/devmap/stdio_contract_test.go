@@ -219,6 +219,43 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 		"--remove", "--check", "--only-path", filepath.Join(root, ".mcp.json")))
 	check("build_result", devmapStdout(t, bin, home, nil, "--json", "build", filepath.Join(root)))
 
+	// Replay all 9 extended commands on a committed git fixture repo so
+	// git-backed commands (blast, suspects) and route/literal/doc commands
+	// exercise real payloads against protocols/devmap/stdio.v1.json.
+	extRoot := gitFixtureRepoForStdio(t)
+	check("build_result", devmapStdout(t, bin, home, nil, "--json", "build", extRoot))
+
+	statusDoc := devmapStdout(t, bin, home, nil, "--json", "--root", extRoot, "status")
+	caps, _ := statusDoc["capabilities"].(map[string]any)
+	for _, capName := range []string{
+		"blast", "suspects", "skeleton", "literals",
+		"doc_drift", "routes", "api_impact", "cypher", "preview",
+	} {
+		if v, ok := caps[capName].(bool); !ok || !v {
+			t.Errorf("devmap status capabilities[%q] = %v (present=%v), want true", capName, caps[capName], ok)
+		}
+	}
+
+	check("blast_result", devmapStdout(t, bin, home, nil,
+		"--json", "--root", extRoot, "blast", "--since", "HEAD~1", "--depth", "2"))
+	check("suspects_result", devmapStdout(t, bin, home, nil,
+		"--json", "--root", extRoot, "suspects", "--since", "HEAD~1", "--depth", "2", "Extra"))
+	check("skeleton_result", devmapStdout(t, bin, home, nil,
+		"--json", "--root", extRoot, "skeleton", "--budget", "1000", "app.go"))
+	check("literals_result", devmapStdout(t, bin, home, nil,
+		"--json", "--root", extRoot, "literals", "--budget", "1000", "--", "hello-literal"))
+	check("doc_drift_result", devmapStdout(t, bin, home, nil,
+		"--json", "--root", extRoot, "doc-drift", "--budget", "1000", "README.md"))
+	check("routes_result", devmapStdout(t, bin, home, nil,
+		"--json", "--root", extRoot, "routes"))
+	check("api_impact_result", devmapStdout(t, bin, home, nil,
+		"--json", "--root", extRoot, "api-impact", "GET /health"))
+	check("cypher_result", devmapStdout(t, bin, home, nil,
+		"--json", "--root", extRoot, "cypher", "--limit", "5", "MATCH (a)-[:calls]->(b) RETURN a, b"))
+	check("preview_result", devmapStdout(t, bin, home,
+		[]byte("package app\nfunc Helper() string { return \"changed\" }\n"),
+		"--json", "--root", extRoot, "preview", "--file", "app.go", "--content", "-", "--budget", "1000"))
+
 	// A refusal writes the envelope, and the envelope is not a report.
 	jsonc := filepath.Join(home, ".cursor", "mcp.json")
 	if err := os.MkdirAll(filepath.Dir(jsonc), 0o755); err != nil {
@@ -229,4 +266,54 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 	}
 	refusal := devmapStdout(t, bin, home, nil, "--json", "integrate", "cursor", "--project-root", root, "--check")
 	check("error_envelope", refusal)
+}
+
+func gitFixtureRepoForStdio(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	appV1 := `package app
+
+import "net/http"
+
+func Helper() string {
+	return "hello-literal"
+}
+
+func HandleHealth(w http.ResponseWriter, r *http.Request) {
+	_ = Helper()
+	_, _ = w.Write([]byte("ok"))
+}
+
+func Register(mux *http.ServeMux) {
+	mux.HandleFunc("GET /health", HandleHealth)
+}
+`
+	readme := "# App\nSee `app.go:5` and `Helper`.\n"
+	if err := os.WriteFile(filepath.Join(dir, "app.go"), []byte(appV1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte(readme), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "app.go", "README.md")
+	runGit("commit", "-m", "initial")
+
+	appV2 := appV1 + "\nfunc Extra() string { return Helper() }\n"
+	if err := os.WriteFile(filepath.Join(dir, "app.go"), []byte(appV2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "app.go")
+	runGit("commit", "-m", "add extra")
+	return dir
 }
