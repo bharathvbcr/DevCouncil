@@ -480,10 +480,16 @@ impl Resolver {
                 jsobjects::ObjectMember::Absent => {}
             }
         }
-        if ext
+        let local_binding_blocks = ext
             .local_binding_at(reference.span.start_byte, receiver)
             .is_some()
-        {
+            && !(family == LangFamily::Python
+                && self.python_scoped_import_not_rebound(
+                    &ext.file_path,
+                    reference.enclosing_symbol.as_deref(),
+                    receiver,
+                ));
+        if local_binding_blocks {
             return None;
         }
         // The call ladder's rung-2b rule, for the same reason.
@@ -1126,7 +1132,10 @@ impl Resolver {
                 None
             };
             if let Some((target_f, _, _, target_identity)) = single_target {
-                if self.rust_unique_rung_declines(family, &ext.file_path, name, target_f, site)
+                // Python has no implicit cross-file globals: an unimported
+                // bare reference never reaches a declaration in another file.
+                if (family == LangFamily::Python && target_f != &ext.file_path)
+                    || self.rust_unique_rung_declines(family, &ext.file_path, name, target_f, site)
                     || !self.candidate_is_visible_from(
                         family,
                         &ext.file_path,

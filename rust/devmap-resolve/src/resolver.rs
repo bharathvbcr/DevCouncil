@@ -496,6 +496,27 @@ pub struct Resolver {
     /// does not import: the flat table holds one of them, so a read that no
     /// function's own scope answers has no binding.
     python_ambiguous_scoped_imports: BTreeSet<(String, String)>,
+    /// Files for which uncapped `Extraction::py_facts` (schema v110+) was indexed.
+    py_facts_extracted: BTreeSet<String>,
+    /// `(file, scope, name)` for non-import local bindings inside a Python callable.
+    py_local_rebindings: BTreeSet<(String, String, String)>,
+    /// `(file, scope, name)` for locals with >1 binding site in a Python callable.
+    py_multi_bound_locals: BTreeSet<(String, String, String)>,
+    /// `(file, scope, name)` for parameter names declared on each Python callable.
+    py_callable_params: BTreeSet<(String, String, String)>,
+    /// `(file, scope, target)` -> `[(receiver, attribute)]` for `target = receiver.attribute`.
+    py_attr_assigns: BTreeMap<(String, String, String), Vec<(String, String)>>,
+    /// `(file, scope, target)` -> `[(callee, index, arity)]` for `a, b = callee(...)`.
+    #[allow(clippy::type_complexity)]
+    py_tuple_unpacks: BTreeMap<(String, String, String), Vec<(String, usize, usize)>>,
+    /// `(file, function_qname)` -> direct `return`/`yield` shapes.
+    py_return_shapes: BTreeMap<(String, String), Vec<devmap_extract::model::PyReturnFact>>,
+    /// `(file, fixture_name)` -> `[function_qname]` for `@pytest.fixture` definitions.
+    py_fixtures: BTreeMap<(String, String), Vec<String>>,
+    /// `(file, function_qname)` for callables decorated with `@pytest.fixture`.
+    py_fixture_functions: BTreeSet<(String, String)>,
+    /// `(file, target_qname)` -> `(param_names, opaque)` for `@pytest.mark.parametrize`.
+    py_parametrized_params: BTreeMap<(String, String), (BTreeSet<String>, bool)>,
     /// Reverse of [`Self::supertypes`]: `(family, type name)` → indexed subtypes.
     ///
     /// Built from the same heritage rows. X42's virtual-`self` guard walks this
@@ -1014,6 +1035,16 @@ impl Resolver {
             python_dynamic_all: BTreeSet::new(),
             python_scoped_import_bindings: BTreeMap::new(),
             python_ambiguous_scoped_imports: BTreeSet::new(),
+            py_facts_extracted: BTreeSet::new(),
+            py_local_rebindings: BTreeSet::new(),
+            py_multi_bound_locals: BTreeSet::new(),
+            py_callable_params: BTreeSet::new(),
+            py_attr_assigns: BTreeMap::new(),
+            py_tuple_unpacks: BTreeMap::new(),
+            py_return_shapes: BTreeMap::new(),
+            py_fixtures: BTreeMap::new(),
+            py_fixture_functions: BTreeSet::new(),
+            py_parametrized_params: BTreeMap::new(),
             subtypes: BTreeMap::new(),
             import_bindings: BTreeMap::new(),
             cstyle_included_files: BTreeMap::new(),

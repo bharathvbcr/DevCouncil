@@ -269,6 +269,13 @@ impl Resolver {
                 self.scoped_receiver_types
                     .get(&format!("{file}:{declaring_scope}:{name}"))
                     .cloned()
+                    .or_else(|| {
+                        (self.family_of_file(file) == Some(LangFamily::Python))
+                            .then(|| {
+                                self.python_pyfacts_receiver_type(file, declaring_scope, name, 0)
+                            })
+                            .flatten()
+                    })
             });
             if scoped.is_some() || self.family_of_file(file) != Some(LangFamily::Kotlin) {
                 return scoped;
@@ -306,6 +313,11 @@ impl Resolver {
                 .get(&format!("{file}:{scope}:{name}@type"))
             {
                 return Self::admissible_nominal_type(typed);
+            }
+            if self.family_of_file(file) == Some(LangFamily::Python) {
+                if let Some(typed) = self.python_pyfacts_receiver_type(file, scope, name, 0) {
+                    return Some(typed);
+                }
             }
             if self.scope_declares_local(file, scope, name) {
                 return None;
