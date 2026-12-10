@@ -1777,18 +1777,27 @@ pub const MIGRATION_V29_TO_V30: &str = r#"
 ALTER TABLE generations ADD COLUMN policy_rule_set TEXT;
 "#;
 
-/// v31: index on `unresolved_rows(source_file_id)` so incremental writes scope
-/// their diff queries to changed files instead of scanning the entire table,
-/// and verify global row counts via the covering index.
+/// v31: two indexes on `unresolved_rows`.
+///
+/// `idx_unresolved_rows_live_source` on `source_file_id` so incremental writes
+/// scope their diff queries to changed files instead of scanning the entire
+/// table, and verify global row counts via the covering index.
 ///
 /// Unfiltered (like `idx_edge_rows_source`), not `WHERE valid_to IS NULL`:
 /// with `idx_unresolved_rows_closed` already indexing `valid_to IS NOT NULL`,
 /// a partial index on `valid_to IS NULL` causes SQLite to plan `(valid_to IS
 /// NULL OR valid_to > ?)` in `keyed_ledger_sql` as a `MULTI-INDEX OR` over
 /// both indexes (the same regression documented on `idx_edge_rows_closed`).
+///
+/// `idx_unresolved_rows_source_symbol`, partial on `source_symbol WHERE
+/// valid_to IS NULL`, so `unattributed_sites_within` on the latest generation
+/// searches by `source_symbol` instead of full-scanning the ledger
+/// (`keyed_ledger_sql` filters the latest generation with `u.valid_to IS NULL`).
 pub const MIGRATION_V30_TO_V31: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_unresolved_rows_live_source
     ON unresolved_rows(source_file_id);
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_source_symbol
+    ON unresolved_rows(source_symbol) WHERE valid_to IS NULL;
 "#;
 
 pub const CURRENT_SCHEMA_VERSION: i32 = 31;
@@ -1909,7 +1918,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V28_TO_V29,
     // v30 adds `policy_rule_set` on `generations`.
     MIGRATION_V29_TO_V30,
-    // v31 adds the partial live-source index on `unresolved_rows`.
+    // v31 adds the live-source index and the partial
+    // `idx_unresolved_rows_source_symbol` on `unresolved_rows`.
     MIGRATION_V30_TO_V31,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.

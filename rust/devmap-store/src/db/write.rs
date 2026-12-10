@@ -2596,7 +2596,8 @@ impl Store {
                     tx.prepare_cached(UNRESOLVED_INSERT_SQL)?.discard();
                     tx.execute_batch(
                         "DROP INDEX IF EXISTS idx_unresolved_rows_callee;
-                         DROP INDEX IF EXISTS idx_unresolved_rows_live_source;",
+                         DROP INDEX IF EXISTS idx_unresolved_rows_live_source;
+                         DROP INDEX IF EXISTS idx_unresolved_rows_source_symbol;",
                     )?;
                 }
                 write_unresolved_rows(

@@ -292,8 +292,8 @@ impl Store {
         Ok(())
     }
 
-    /// The v31 rung: add the partial index on live `unresolved_rows(source_file_id)`
-    /// ([`MIGRATION_V30_TO_V31`]).
+    /// The v31 rung: add the live-source index and the partial
+    /// `source_symbol` index on `unresolved_rows` ([`MIGRATION_V30_TO_V31`]).
     fn migrate_to_v31(conn: &Connection) -> Result<()> {
         conn.execute_batch(MIGRATION_V30_TO_V31)
     }

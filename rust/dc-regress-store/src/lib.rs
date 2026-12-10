@@ -441,54 +441,47 @@ impl CodeGraph for StoreGraph<'_> {
         let mut unmatched: BTreeSet<String> = BTreeSet::new();
         let mut omitted_nodes: usize = 0;
 
-        // One request per seed. `impact_layered` takes a single query, and a
-        // seed set of hundreds is the normal case for a change — so the bands
-        // are unioned by shortest distance here rather than asking the kernel
-        // for a multi-seed walk it does not offer.
-        for seed in seeds {
-            let request = Request {
-                query: seed.clone(),
-                token_budget: CONE_BUDGET,
-                min_confidence: 0.0,
-                max_depth: depth as usize,
-            };
-            let layered = match engine.impact_layered(request) {
-                Ok(layered) => layered,
-                Err(err) => {
-                    collector.push_reason(format!("inbound impact query failed: {err}"));
-                    continue;
+        // One multi-seed walk. A seed set of hundreds is the normal case for a
+        // change, so `impact_layered_many` walks every seed at once and bands
+        // each symbol by its shortest distance from any seed, rather than one
+        // request per seed unioned here. Note the budget is shared across the
+        // whole seed set, so a large change reports a truncated walk sooner.
+        match engine.impact_layered_many(seeds, CONE_BUDGET, 0.0, depth as usize) {
+            Err(err) => {
+                collector.push_reason(format!("inbound impact query failed: {err}"));
+            }
+            Ok(layered) => {
+                if let ResolutionAvailability::Unavailable { reason } = &layered.edges.resolution {
+                    collector.push_reason(reason);
                 }
-            };
-            if let ResolutionAvailability::Unavailable { reason } = &layered.edges.resolution {
-                collector.push_reason(reason);
-            }
-            if let ResolutionAvailability::Unavailable { reason } =
-                &layered.blast_radius.layers.resolution
-            {
-                collector.push_reason(reason);
-            }
-            if let Some(reason) = &layered.edges.walk_incomplete {
-                collector.push_reason(reason);
-            }
-            if let Some(reason) = &layered.blast_radius.layers.walk_incomplete {
-                collector.push_reason(reason);
-            }
-            // A target the walk could not resolve contributes nothing, and a
-            // silent nothing is the failure this whole crate is built around.
-            unmatched.extend(layered.blast_radius.unmatched_targets.iter().cloned());
-            if layered.blast_radius.layers.truncated {
-                collector.push_reason("inbound impact layers truncated by token budget");
-            }
-            if layered.edges.truncated {
-                collector.push_reason("inbound impact edges truncated by token budget");
-            }
-            for layer in &layered.blast_radius.layers.items {
-                // A band that was trimmed by the per-layer cap is a band
-                // missing symbols, and nothing downstream could tell. The
-                // count is right there, so read it rather than trusting the
-                // list's length.
-                omitted_nodes = omitted_nodes.saturating_add(layer.nodes_omitted as usize);
-                fold_band(&layer.nodes, layer.depth as u32, &mut nearest);
+                if let ResolutionAvailability::Unavailable { reason } =
+                    &layered.blast_radius.layers.resolution
+                {
+                    collector.push_reason(reason);
+                }
+                if let Some(reason) = &layered.edges.walk_incomplete {
+                    collector.push_reason(reason);
+                }
+                if let Some(reason) = &layered.blast_radius.layers.walk_incomplete {
+                    collector.push_reason(reason);
+                }
+                // A target the walk could not resolve contributes nothing, and a
+                // silent nothing is the failure this whole crate is built around.
+                unmatched.extend(layered.blast_radius.unmatched_targets.iter().cloned());
+                if layered.blast_radius.layers.truncated {
+                    collector.push_reason("inbound impact layers truncated by token budget");
+                }
+                if layered.edges.truncated {
+                    collector.push_reason("inbound impact edges truncated by token budget");
+                }
+                for layer in &layered.blast_radius.layers.items {
+                    // A band that was trimmed by the per-layer cap is a band
+                    // missing symbols, and nothing downstream could tell. The
+                    // count is right there, so read it rather than trusting the
+                    // list's length.
+                    omitted_nodes = omitted_nodes.saturating_add(layer.nodes_omitted as usize);
+                    fold_band(&layer.nodes, layer.depth as u32, &mut nearest);
+                }
             }
         }
         if let Some(note) = format_unmatched_targets("inbound walk", &unmatched) {
@@ -538,8 +531,26 @@ impl CodeGraph for StoreGraph<'_> {
         let mut collector = WalkReasonCollector::default();
         let mut unmatched: BTreeSet<String> = BTreeSet::new();
 
+        let preloaded_test_symbols = match engine.latest_test_entry_symbols() {
+            Ok(symbols) => Some(symbols),
+            Err(err) => {
+                collector.push_reason(format!("test entry symbol lookup failed: {err}"));
+                None
+            }
+        };
+
         for chunk in seeds.chunks(devmap_query::MAX_NEIGHBOR_TARGETS) {
-            let report = match engine.affected_tests(chunk, TESTS_BUDGET, 0.0, depth as usize) {
+            let report = match preloaded_test_symbols.as_ref() {
+                Some(symbols) => engine.affected_tests_with_symbols(
+                    chunk,
+                    TESTS_BUDGET,
+                    0.0,
+                    depth as usize,
+                    symbols,
+                ),
+                None => engine.affected_tests(chunk, TESTS_BUDGET, 0.0, depth as usize),
+            };
+            let report = match report {
                 Ok(report) => report,
                 Err(err) => {
                     collector.push_reason(format!("affected-tests query failed: {err}"));
@@ -1211,6 +1222,94 @@ mod tests {
             drop(graph);
             drop(store);
             let _ = remove_readonly_tree(&root);
+        }
+
+        #[test]
+        fn multi_seed_impacted_and_hoisted_affected_tests_preserve_parity() {
+            let root = temp_dir("multi-seed-parity");
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::create_dir_all(root.join("tests")).unwrap();
+
+            // Create > MAX_NEIGHBOR_TARGETS seeds so affected_tests spans
+            // multiple chunks while reusing one hoisted latest_test_entry_symbols.
+            let seed_count = devmap_query::MAX_NEIGHBOR_TARGETS + 4;
+            let mut lib_src = String::new();
+            let mut caller_src = String::new();
+            let mut test_src = String::new();
+            let mut seeds = Vec::with_capacity(seed_count);
+            for i in 0..seed_count {
+                lib_src.push_str(&format!("pub fn leaf_{i}() -> i32 {{ {i} }}\n"));
+                caller_src.push_str(&format!(
+                    "pub fn caller_{i}() -> i32 {{ crate::leaf_{i}() }}\n"
+                ));
+                test_src.push_str(&format!(
+                    "#[test]\nfn test_leaf_{i}() {{ assert_eq!(caller_{i}(), {i}); }}\n"
+                ));
+                seeds.push(format!("src/lib.rs::leaf_{i}"));
+            }
+            fs::write(root.join("src/lib.rs"), lib_src).unwrap();
+            fs::write(root.join("src/callers.rs"), caller_src).unwrap();
+            fs::write(root.join("tests/all_test.rs"), test_src).unwrap();
+
+            let db_path = root.join("index.sqlite");
+            let store = Store::open(&db_path).unwrap();
+            let extractions = vec![
+                devmap_extract::extract_file(
+                    "src/lib.rs",
+                    &fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+                ),
+                devmap_extract::extract_file(
+                    "src/callers.rs",
+                    &fs::read_to_string(root.join("src/callers.rs")).unwrap(),
+                ),
+                devmap_extract::extract_file(
+                    "tests/all_test.rs",
+                    &fs::read_to_string(root.join("tests/all_test.rs")).unwrap(),
+                ),
+            ];
+            let mut resolver = devmap_resolve::Resolver::new();
+            resolver.index_extractions(&extractions);
+            let resolution = resolver.resolve_all(&extractions).unwrap();
+            let analysis = devmap_analyze::analyze(&extractions, &resolution);
+            store
+                .save_generation(&extractions, &resolution, &analysis)
+                .unwrap();
+
+            let graph = StoreGraph::new(&store, &root).unwrap();
+            let (impacted, impact_completeness) = graph.impacted(&seeds, 2);
+            assert!(
+                !impact_completeness.is_incomplete(),
+                "expected complete multi-seed impacted walk: {impact_completeness:?}"
+            );
+            for i in 0..seed_count {
+                let expected = format!("src/callers.rs::caller_{i}");
+                assert!(
+                    impacted.iter().any(|e| e.qualified_name == expected),
+                    "missing {expected} from multi-seed impacted: {impacted:?}"
+                );
+            }
+
+            // An unmatched seed must still flip incomplete = true.
+            let mut with_missing = seeds.clone();
+            with_missing.push("src/lib.rs::does_not_exist".to_string());
+            let (_, missing_completeness) = graph.impacted(&with_missing, 2);
+            assert!(
+                missing_completeness.is_incomplete(),
+                "unmatched seed must mark impacted as incomplete"
+            );
+
+            // Multi-chunk affected_tests with hoisted test symbols.
+            let (tests, tests_completeness) = graph.affected_tests(&seeds, 2);
+            assert!(
+                !tests_completeness.is_incomplete(),
+                "expected complete affected_tests: {tests_completeness:?}"
+            );
+            assert!(
+                tests.iter().any(|t| t.path == "tests/all_test.rs"),
+                "expected tests/all_test.rs in hoisted affected_tests: {tests:?}"
+            );
+
+            let _ = fs::remove_dir_all(&root);
         }
     }
 }
