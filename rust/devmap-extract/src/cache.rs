@@ -957,7 +957,14 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// them are removed. The grammar identity in the cache key already moves
 /// with the crate; the number moves too because the repair pass a v108 row
 /// went through no longer exists.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "109";
+/// v110 excludes Python `import_statement` and `import_from_statement`
+/// identifiers from `collect_non_symbol_locals` while keeping Python
+/// `delete_statement`, `match` `case_pattern`, and import+`global` rebindings
+/// as locals. Function-scoped Python imports no longer emit `LocalBinding`
+/// entries that mask member calls and attribute reads, while every local
+/// rebinding form still abstains. A v109 row carries `LocalBinding` entries
+/// for unshadowed function-scoped Python imports.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "110";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

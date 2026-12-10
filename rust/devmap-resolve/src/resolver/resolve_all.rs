@@ -44,7 +44,11 @@ use super::*;
 /// held through `Arc`/`Rc`/`Box` no longer binds the operand's method for a
 /// call the wrapper answers itself (`Arc::clone`), and a local bound by a
 /// clone has the type of what it cloned.
-pub const RESOLUTION_REUSE_EPOCH: &str = "9";
+/// 10: function-scoped Python imports resolve member calls and attribute reads
+/// when unshadowed, while `python_scope_lookup` checks local bindings and
+/// nested declarations before `python_scoped_import_bindings` so any local
+/// rebinding in the same scope still abstains.
+pub const RESOLUTION_REUSE_EPOCH: &str = "10";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

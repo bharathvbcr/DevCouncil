@@ -190,8 +190,53 @@ pub(super) fn is_symbol_binding(node: Node, source: &str) -> bool {
     false
 }
 
+fn is_python_tree(node: Node) -> bool {
+    let mut current = node;
+    while let Some(parent) = bounded_parent(current) {
+        current = parent;
+    }
+    current.kind() == "module"
+}
+
+fn collect_python_import_locals(node: Node, source: &str, out: &mut HashMap<String, usize>) {
+    let at = node.start_byte();
+    match node.kind() {
+        "import_statement" => {
+            let mut cursor = node.walk();
+            for target in node.children_by_field_name("name", &mut cursor) {
+                let local = match target.kind() {
+                    "aliased_import" => target.child_by_field_name("alias"),
+                    _ => target.named_child(0),
+                };
+                if let Some(local) = local {
+                    let name = get_node_text(local, source);
+                    if is_user_ident(&name) {
+                        out.entry(name)
+                            .and_modify(|prev| *prev = (*prev).min(at))
+                            .or_insert(at);
+                    }
+                }
+            }
+        }
+        "import_from_statement" => {
+            let (_, locals) = python_import_bindings(node, source);
+            for name in locals {
+                if is_user_ident(&name) {
+                    out.entry(name)
+                        .and_modify(|prev| *prev = (*prev).min(at))
+                        .or_insert(at);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<String> {
     let mut locals = HashSet::new();
+    let is_python = is_python_tree(scope);
+    let mut py_imported: HashMap<String, usize> = HashMap::new();
+    let mut py_globals: HashMap<String, usize> = HashMap::new();
     // Names a module-level `Variable` binds. Filtered out at the end rather
     // than per occurrence: `lines = [...]` binds the symbol and a later
     // `lines += [...]` is not itself a symbol binding, but both name the one
@@ -215,6 +260,71 @@ pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<St
         if is_callable_node(node) || in_charged_region(node) {
             continue;
         }
+        if is_python {
+            match node.kind() {
+                // Function-scoped Python imports are resolved through
+                // `python_scoped_import_bindings`, not shadowed as local
+                // rebindings. Track their bound names only so an import
+                // followed by `global <name>` in the same scope still marks
+                // `<name>` as rebound.
+                "import_statement" | "import_from_statement" => {
+                    collect_python_import_locals(node, source, &mut py_imported);
+                    continue;
+                }
+                "global_statement" => {
+                    let at = node.start_byte();
+                    let mut cursor = node.walk();
+                    for child in node
+                        .named_children(&mut cursor)
+                        .filter(|child| child.kind() == "identifier")
+                    {
+                        let name = get_node_text(child, source);
+                        if is_user_ident(&name) {
+                            py_globals
+                                .entry(name)
+                                .and_modify(|prev| *prev = (*prev).max(at))
+                                .or_insert(at);
+                        }
+                    }
+                    continue;
+                }
+                "delete_statement" => {
+                    if let Some(target) = node.named_child(0) {
+                        for name in python_bound_names(target, source) {
+                            if is_user_ident(&name) {
+                                locals.insert(name);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                "case_clause" => {
+                    let mut names = Vec::new();
+                    let mut cursor = node.walk();
+                    for pattern in node
+                        .named_children(&mut cursor)
+                        .filter(|child| child.kind() == "case_pattern")
+                    {
+                        python_pattern_captures(pattern, source, &mut names);
+                    }
+                    for name in names {
+                        if is_user_ident(&name) {
+                            locals.insert(name);
+                        }
+                    }
+                    // Walk the case clause's guard and consequence body, but
+                    // skip `case_pattern` children already captured above.
+                    let mut body_cursor = node.walk();
+                    let children: Vec<Node> = node
+                        .named_children(&mut body_cursor)
+                        .filter(|child| child.kind() != "case_pattern")
+                        .collect();
+                    worklist.extend(children.into_iter().rev());
+                    continue;
+                }
+                _ => {}
+            }
+        }
         if matches!(
             node.kind(),
             "identifier"
@@ -235,6 +345,16 @@ pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<St
             }
         }
         push_children_reversed(node, &mut worklist);
+    }
+    if is_python {
+        for (name, global_at) in py_globals {
+            if py_imported
+                .get(&name)
+                .is_some_and(|import_at| global_at > *import_at)
+            {
+                locals.insert(name);
+            }
+        }
     }
     locals.retain(|name| !module_bindings.contains(name));
     locals
