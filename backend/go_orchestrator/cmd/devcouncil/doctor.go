@@ -1,10 +1,13 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/console"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gatescfg"
 )
@@ -12,13 +15,13 @@ import (
 const doctorHelp = `devcouncil doctor — which store next_task reads, and what it holds
 
 Usage:
-  devcouncil doctor [--json] [--mcp] [--project-root DIR]
+  devcouncil doctor [--json] [--mcp] [--project-root DIR] [--devmap-bin PATH]
 
 Reports the task store (the workbench.db config key, default
-.devcouncil/state.sqlite), whether it can be opened, the gate mode, and how many
-ready items it holds: all of them, and how many next_task would offer under the
-gate mode in force (a task with a blocking gap is not offered under enforce).
-Exits 1 when the store cannot be read.
+.devcouncil/state.sqlite), whether it can be opened, the gate mode, how many
+ready items it holds, and any duplicate Claude MCP or project skill warnings
+reported by ` + "`devmap doctor --json`" + `. Exits 1 when the store cannot be
+read or when integration warnings are present.
 
 --mcp also starts each MCP server an agent here is given (this host's
 "devcouncil mcp" and "devmap mcp"), runs initialize and tools/list under a
@@ -39,11 +42,13 @@ type doctorReport struct {
 	// ReadyItems is every ready, unheld item of this repository. Offered is how
 	// many of them next_task hands out under GateMode; Blocked is the ones with
 	// a blocking gap, which only advisory and off offer, and last.
-	ReadyItems int      `json:"ready_items"`
-	Offered    int      `json:"offered_by_next_task"`
-	Blocked    int      `json:"blocked_by_gaps"`
-	NextTask   string   `json:"next_task,omitempty"`
-	Problems   []string `json:"problems,omitempty"`
+	ReadyItems                      int      `json:"ready_items"`
+	Offered                         int      `json:"offered_by_next_task"`
+	Blocked                         int      `json:"blocked_by_gaps"`
+	NextTask                        string   `json:"next_task,omitempty"`
+	DuplicateMCPRegistrationWarning string   `json:"duplicate_mcp_registration_warning,omitempty"`
+	DuplicateClaudeSkillsWarning    string   `json:"duplicate_claude_skills_warning,omitempty"`
+	Problems                        []string `json:"problems,omitempty"`
 	// MCP is present only under --mcp.
 	MCP []mcpProbe `json:"mcp,omitempty"`
 }
@@ -52,6 +57,7 @@ func runDoctor(args []string) int {
 	jsonOut := false
 	probeMCP := false
 	root := ""
+	devmapBin := ""
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "-h", "--help":
@@ -68,6 +74,13 @@ func runDoctor(args []string) int {
 				return 2
 			}
 			root = r
+		case "--devmap-bin":
+			i++
+			if i >= len(args) {
+				console.Errorln("--devmap-bin needs a path")
+				return 2
+			}
+			devmapBin = args[i]
 		default:
 			console.Errorf("unknown flag: %s\n", args[i])
 			return 2
@@ -79,6 +92,7 @@ func runDoctor(args []string) int {
 		return 2
 	}
 	report := inspectStore(root)
+	inspectDevmapDoctor(console.Context(), root, devmapBin, &report)
 	if probeMCP {
 		report.MCP = probeMCPServers(console.Context(), root)
 		for _, p := range report.MCP {
@@ -156,6 +170,39 @@ func inspectStore(root string) doctorReport {
 	}
 	report.OK = len(report.Problems) == 0
 	return report
+}
+
+// inspectDevmapDoctor queries `devmap --root <root> doctor --json` when devmap
+// is available and surfaces duplicate MCP registration and duplicate Claude
+// project skill warnings as doctor problems.
+func inspectDevmapDoctor(ctx context.Context, root, devmapBin string, report *doctorReport) {
+	bin, err := devmap.ResolveOutside(devmapBin, root)
+	if err != nil {
+		if devmapBin != "" {
+			report.Problems = append(report.Problems, fmt.Sprintf("devmap doctor: %v", err))
+			report.OK = false
+		}
+		return
+	}
+	client := devmap.New(bin, root)
+	doc, err := client.Doctor(ctx)
+	if err != nil {
+		report.Problems = append(report.Problems, fmt.Sprintf("devmap doctor: %v", err))
+		report.OK = false
+		return
+	}
+	if doc.DuplicateMCPRegistrationWarning != nil && strings.TrimSpace(*doc.DuplicateMCPRegistrationWarning) != "" {
+		msg := strings.TrimSpace(*doc.DuplicateMCPRegistrationWarning)
+		report.DuplicateMCPRegistrationWarning = msg
+		report.Problems = append(report.Problems, msg)
+		report.OK = false
+	}
+	if doc.DuplicateClaudeSkillsWarning != nil && strings.TrimSpace(*doc.DuplicateClaudeSkillsWarning) != "" {
+		msg := strings.TrimSpace(*doc.DuplicateClaudeSkillsWarning)
+		report.DuplicateClaudeSkillsWarning = msg
+		report.Problems = append(report.Problems, msg)
+		report.OK = false
+	}
 }
 
 func printDoctor(r doctorReport) {

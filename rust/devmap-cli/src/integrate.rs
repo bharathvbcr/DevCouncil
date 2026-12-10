@@ -158,6 +158,9 @@ pub struct IntegrateReport {
     pub guides: Vec<devmap_query::guides::GuideOutcome>,
     pub skills_written: Vec<PathBuf>,
     pub skills_differing: Vec<PathBuf>,
+    /// Project skill files from an earlier install that still sit beside an
+    /// enabled Claude plugin's copies and require migration.
+    pub skills_needs_attention: Vec<PathBuf>,
     /// The enabled plugin's skills directory, when its skills stood in for the
     /// project copy and nothing was installed or checked here.
     pub skills_withheld: Option<PathBuf>,
@@ -203,6 +206,7 @@ pub struct McpMergeOutcome {
     pub path: PathBuf,
     pub changed: bool,
     pub removed_stale_db: bool,
+    pub needs_attention: bool,
     pub note: String,
 }
 
@@ -447,7 +451,7 @@ pub fn integrate_user_scope(
         .global_mcp
         .iter()
         .chain(report.servers.iter())
-        .any(|m| m.changed);
+        .any(|m| m.changed || m.needs_attention);
     report.check_ok = !mcp_dirty;
     Ok(report)
 }
@@ -538,7 +542,7 @@ fn integrate_into(
             plugin_skills.display()
         ));
         let project = root.as_path();
-        let earlier: Vec<String> = host
+        let earlier: Vec<PathBuf> = host
             .skill_destinations()
             .iter()
             .flat_map(|destination| {
@@ -547,18 +551,22 @@ fn integrate_into(
                     .map(move |(name, _)| project.join(destination).join(name).join("SKILL.md"))
             })
             .filter(|path| path.is_file())
-            .map(|path| path.display().to_string())
             .collect();
         if !earlier.is_empty() {
             // integrate never removes skills (see `--remove`), so an earlier
-            // install's copies stay loaded beside the plugin's until a person
-            // deletes them.
+            // install's copies stay loaded beside the plugin's until migrated
+            // with `devmap migrate claude-plugin --apply` or deleted by hand.
+            let earlier_display: Vec<String> =
+                earlier.iter().map(|p| p.display().to_string()).collect();
             report.notes.push(format!(
                 "claude: {} project skill file(s) from an earlier install are still listed beside \
-                 the plugin's copies; integrate does not remove skills, so delete them by hand: {}",
+                 the plugin's copies; integrate does not remove skills, so run \
+                 `devmap migrate claude-plugin --apply` or delete them by hand: {}",
                 earlier.len(),
-                earlier.join(", ")
+                earlier_display.join(", ")
             ));
+            report.skills_needs_attention = earlier;
+            skills_check_ok = false;
         }
         report.skills_withheld = Some(plugin_skills);
     } else {
@@ -703,14 +711,15 @@ fn integrate_into(
         .guides
         .iter()
         .any(|g| g.changed() || g.needs_attention());
-    let skills_dirty = !report.skills_differing.is_empty();
+    let skills_dirty =
+        !report.skills_differing.is_empty() || !report.skills_needs_attention.is_empty();
     let mcp_dirty = report
         .global_mcp
         .iter()
         .chain(report.project_mcp.iter())
         .chain(report.hooks.iter())
         .chain(report.servers.iter())
-        .any(|m| m.changed);
+        .any(|m| m.changed || m.needs_attention);
     report.check_ok =
         !(guides_dirty || skills_dirty || mcp_dirty || !skills_check_ok || plugin_kept);
 
@@ -966,6 +975,7 @@ fn merge_json_server(
             path,
             changed: false,
             removed_stale_db: false,
+            needs_attention: false,
             note: format!("{} already current", doc.rel),
         });
     }
@@ -987,6 +997,7 @@ fn merge_json_server(
         path,
         changed: true,
         removed_stale_db,
+        needs_attention: false,
         note: if removed_stale_db {
             format!("{}: replaced a pinned --db entry with --root", doc.rel)
         } else {
@@ -1271,6 +1282,7 @@ fn merge_user_json_server(
             path,
             changed: false,
             removed_stale_db: false,
+            needs_attention: false,
             note: format!("{} already current", doc.rel),
         });
     }
@@ -1286,6 +1298,7 @@ fn merge_user_json_server(
         path,
         changed: true,
         removed_stale_db,
+        needs_attention: false,
         note: if removed_stale_db {
             format!("{}: replaced a pinned --db entry", doc.rel)
         } else {
@@ -1364,6 +1377,7 @@ pub fn register_user_server(
                 path,
                 changed,
                 removed_stale_db: false,
+                needs_attention: false,
                 note: if changed {
                     format!("{}: registered {}", doc.rel, spec.name)
                 } else {
@@ -1458,6 +1472,7 @@ fn merge_toml_server(
         path: path.to_path_buf(),
         changed,
         removed_stale_db: false,
+        needs_attention: false,
         note: if changed {
             format!("{}: registered {name}", doc.rel)
         } else {
@@ -2155,6 +2170,7 @@ pub fn merge_opencode_plugin(
         path: plugin_abs,
         changed: module_changed,
         removed_stale_db: false,
+        needs_attention: false,
         note: if module_changed {
             format!("wrote {plugin_ref}")
         } else {
@@ -2203,6 +2219,7 @@ pub fn merge_opencode_plugin(
         path: config,
         changed: reference_changed,
         removed_stale_db: false,
+        needs_attention: false,
         note: if reference_changed {
             "opencode.json: listed the DevMap plugin".into()
         } else {
@@ -2227,7 +2244,7 @@ fn is_our_plugin_ref(entry: &str, ours: &str) -> bool {
     normalize(entry) == normalize(ours)
 }
 
-fn dirs_home() -> anyhow::Result<PathBuf> {
+pub(crate) fn dirs_home() -> anyhow::Result<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| anyhow!("HOME is unset; cannot register global MCP"))
@@ -2264,6 +2281,7 @@ pub fn merge_global_mcp(
                 path: path.to_path_buf(),
                 changed: false,
                 removed_stale_db: false,
+                needs_attention: false,
                 note: "devmap entry present but not owned by this installer; left unchanged".into(),
             });
         }
@@ -2283,6 +2301,7 @@ pub fn merge_global_mcp(
         path: path.to_path_buf(),
         changed,
         removed_stale_db,
+        needs_attention: false,
         note: if removed_stale_db {
             "registered global devmap mcp without --db (replaced stale --db entry)".into()
         } else if changed {
@@ -2300,7 +2319,7 @@ pub fn merge_global_mcp(
 /// duplicate check agree on which copy is loaded. A plugin that is installed
 /// but whose loaded copy registers no `devmap` server leaves the user-scope
 /// entry as the only registration, and it is still written.
-fn claude_plugin_registration(install: &claude::ClaudePluginInstall) -> Option<PathBuf> {
+pub(crate) fn claude_plugin_registration(install: &claude::ClaudePluginInstall) -> Option<PathBuf> {
     if install.enabled != Some(true) {
         return None;
     }
@@ -2327,7 +2346,7 @@ fn claude_plugin_registration(install: &claude::ClaudePluginInstall) -> Option<P
 /// The same resolution as [`claude_plugin_registration`], so the skills and
 /// the server defer to the same copy. A loaded plugin missing any one skill is
 /// not a substitute: the project copy is installed then.
-fn claude_plugin_skills(install: &claude::ClaudePluginInstall) -> Option<PathBuf> {
+pub(crate) fn claude_plugin_skills(install: &claude::ClaudePluginInstall) -> Option<PathBuf> {
     if install.enabled != Some(true) {
         return None;
     }
@@ -2357,15 +2376,17 @@ pub fn retire_beside_plugin(
     scope: &str,
     read_only: bool,
 ) -> anyhow::Result<McpMergeOutcome> {
-    let outcome = |changed: bool, note: String| McpMergeOutcome {
+    let outcome = |changed: bool, needs_attention: bool, note: String| McpMergeOutcome {
         path: path.to_path_buf(),
         changed,
         removed_stale_db: false,
+        needs_attention,
         note,
     };
     let plugin = plugin_mcp.display();
     let skipped = || {
         outcome(
+            false,
             false,
             format!(
                 "not registered here: the enabled Dev Map plugin registers devmap for Claude \
@@ -2386,18 +2407,22 @@ pub fn retire_beside_plugin(
     if !is_owned_devmap_entry(existing) {
         return Ok(outcome(
             false,
+            true,
             format!(
                 "devmap entry present but not owned by this installer; left unchanged, though \
-                 the enabled Dev Map plugin also registers devmap at {plugin}"
+                 the enabled Dev Map plugin also registers devmap at {plugin}; run \
+                 `devmap migrate claude-plugin --apply` or remove one"
             ),
         ));
     }
     if entry_is_pinned(existing) {
         return Ok(outcome(
             false,
+            true,
             format!(
                 "pinned (--root/--db) devmap entry left unchanged, but Claude Code can load it as a \
-                 second server beside the enabled Dev Map plugin's at {plugin}; remove one"
+                 second server beside the enabled Dev Map plugin's at {plugin}; run \
+                 `devmap migrate claude-plugin --apply` or remove one"
             ),
         ));
     }
@@ -2407,6 +2432,7 @@ pub fn retire_beside_plugin(
     }
     Ok(outcome(
         true,
+        false,
         format!(
             "{} the {scope} devmap entry: the enabled Dev Map plugin registers devmap at \
              {plugin}, and Claude Code would load both",
@@ -2454,6 +2480,7 @@ pub fn clean_project_mcp(
         path: path.to_path_buf(),
         changed: true,
         removed_stale_db,
+        needs_attention: false,
         note: format!(
             "replaced per-project DevMap entry with `--root {}`; `--root` is insufficient for \
 multi-tab Cursor (one shared MCP process) — always pass repo_path",
@@ -2497,6 +2524,7 @@ pub fn offer_project_mcp(
         path: path.to_path_buf(),
         changed: true,
         removed_stale_db: false,
+        needs_attention: false,
         note: format!(
             "wrote per-project `--root {}`; `--root` is insufficient for multi-tab Cursor \
 (one shared MCP process) — always pass repo_path",
@@ -2505,7 +2533,7 @@ pub fn offer_project_mcp(
     }))
 }
 
-fn is_owned_devmap_entry(entry: &Value) -> bool {
+pub(crate) fn is_owned_devmap_entry(entry: &Value) -> bool {
     let Some(args) = entry.get("args").and_then(Value::as_array) else {
         return false;
     };
@@ -2537,7 +2565,7 @@ fn project_root_from_mcp_path(path: &Path) -> anyhow::Result<PathBuf> {
     Ok(root.canonicalize().unwrap_or_else(|_| root.to_path_buf()))
 }
 
-fn entry_has_db_arg(entry: &Value) -> bool {
+pub(crate) fn entry_has_db_arg(entry: &Value) -> bool {
     entry
         .get("args")
         .and_then(Value::as_array)
@@ -2624,7 +2652,7 @@ pub(crate) fn read_host_config(path: &Path) -> io::Result<String> {
     Ok(text)
 }
 
-fn read_json_object(path: &Path) -> anyhow::Result<Value> {
+pub(crate) fn read_json_object(path: &Path) -> anyhow::Result<Value> {
     if !path.exists() {
         return Ok(json!({"mcpServers": {}}));
     }
@@ -2641,7 +2669,7 @@ fn read_json_object(path: &Path) -> anyhow::Result<Value> {
     Ok(value)
 }
 
-fn mcp_servers_mut(document: &mut Value) -> anyhow::Result<&mut Map<String, Value>> {
+pub(crate) fn mcp_servers_mut(document: &mut Value) -> anyhow::Result<&mut Map<String, Value>> {
     if document.get("mcpServers").is_none() {
         document
             .as_object_mut()
@@ -2658,12 +2686,12 @@ fn mcp_servers_mut(document: &mut Value) -> anyhow::Result<&mut Map<String, Valu
 /// before the apply writes to it. `write_atomic` refuses the same paths at
 /// write time; this is the plan pass asking first, so a refusal leaves nothing
 /// half-applied.
-fn preflight_repo_write(path: &Path) -> anyhow::Result<()> {
+pub(crate) fn preflight_repo_write(path: &Path) -> anyhow::Result<()> {
     devmap_extract::safe_fs::preflight_write(path)
         .with_context(|| format!("refusing to write through {}", path.display()))
 }
 
-fn write_json_pretty(path: &Path, value: &Value) -> anyhow::Result<()> {
+pub(crate) fn write_json_pretty(path: &Path, value: &Value) -> anyhow::Result<()> {
     let mut text = serde_json::to_string_pretty(value)?;
     text.push('\n');
     Ok(devmap_query::write_atomic(path, text.as_bytes()).map(|_| ())?)
@@ -2690,6 +2718,7 @@ pub fn merge_cursor_hooks(
                 path: path.to_path_buf(),
                 changed: false,
                 removed_stale_db: false,
+                needs_attention: false,
                 note: "hooks.json present but not owned by DevMap; left unchanged".into(),
             });
         }
@@ -2698,6 +2727,7 @@ pub fn merge_cursor_hooks(
                 path: path.to_path_buf(),
                 changed: false,
                 removed_stale_db: false,
+                needs_attention: false,
                 note: "cursor hooks already current".into(),
             });
         }
@@ -2709,6 +2739,7 @@ pub fn merge_cursor_hooks(
         path: path.to_path_buf(),
         changed: true,
         removed_stale_db: false,
+        needs_attention: false,
         note: "wrote marker-owned .cursor/hooks.json (sessionStart, postToolUse, afterFileEdit, sessionEnd)"
             .into(),
     })
@@ -2755,6 +2786,7 @@ pub fn merge_codex_mcp(
         path: path.to_path_buf(),
         changed,
         removed_stale_db: false,
+        needs_attention: false,
         note: if changed {
             "merged [mcp_servers.devmap] into Codex config.toml".into()
         } else {
@@ -2845,6 +2877,7 @@ pub fn write_codex_plugin_assets(
                             path: path.to_path_buf(),
                             changed: false,
                             removed_stale_db: false,
+                            needs_attention: false,
                             note: format!(
                                 "{} present but not generated by DevMap; left unchanged, so DevMap's \
                                  Codex plugin is not installed (--force saves it beside itself and \
@@ -2898,6 +2931,7 @@ pub fn write_codex_plugin_assets(
             path: path.to_path_buf(),
             changed: true,
             removed_stale_db: false,
+            needs_attention: false,
             note,
         });
     }

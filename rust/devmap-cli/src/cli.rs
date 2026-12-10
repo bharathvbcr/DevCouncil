@@ -217,6 +217,11 @@ impl Cli {
             Commands::Integrate(commands::integrate::Args { project_root, .. }) => {
                 project_root.clone()
             }
+            Commands::Migrate(commands::migrate::Args { action }) => match action {
+                commands::migrate::MigrateAction::ClaudePlugin { project_root, .. } => {
+                    project_root.clone()
+                }
+            },
             Commands::Agents(commands::agents::Args { action }) => match action {
                 commands::agents::AgentsAction::Install { project_root, .. } => {
                     project_root.clone()
@@ -791,6 +796,9 @@ pub(crate) enum Commands {
     /// this installer owns are rewritten. Unrelated MCP servers are preserved.
     Integrate(commands::integrate::Args),
 
+    /// Auditable, reversible migrations for host integrations.
+    Migrate(commands::migrate::Args),
+
     /// Report build and schema versions.
     Version(commands::version::Args),
 }
@@ -1071,6 +1079,7 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
         | Commands::Skills(_)
         | Commands::Agents(_)
         | Commands::Integrate(_)
+        | Commands::Migrate(_)
         | Commands::Version(_)
         | Commands::Logs(_)
         | Commands::Hook(_) => Ok(()),

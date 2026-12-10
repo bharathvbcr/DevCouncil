@@ -74,6 +74,7 @@ var commands = map[string]func(args []string) int{
 	"mcp-server":   runMCP,
 	"integrate":    runIntegrate,
 	"integrations": runIntegrate,
+	"migrate":      runMigrate,
 	"skills":       runSkills,
 	"verify":       runVerify,
 	"pr-gate":      runPRGate,
@@ -164,6 +165,9 @@ Usage:
                                    (.devcouncil-integrate-HOST.json); default --check
   devcouncil integrations …        Alias of integrate
   devcouncil integrate uninstall --target hooks [--dry-run] [--project-root DIR]
+  devcouncil migrate claude-plugin [--project-root DIR] [--dry-run|--apply] [--json] [--devmap-bin PATH]
+                                   snapshot and retire duplicate Claude MCP entries and skills beside an enabled plugin;
+                                   defaults to read-only preview (--dry-run) unless --apply is passed
   devcouncil skills list
   devcouncil skills scaffold [--skill NAME] [--project-root DIR] [--dry-run] [--check]
                                    --check writes nothing and exits 1 if any file is missing or differs

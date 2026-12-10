@@ -19,14 +19,14 @@ use serde_json::{json, Value};
 
 use crate::claude::PLUGIN_SKILLS;
 
-const SKILL_FILE_LIMIT: usize = 256 * 1024;
-const SKILL_RECEIPT_LIMIT: usize = 1024 * 1024;
+pub(crate) const SKILL_FILE_LIMIT: usize = 256 * 1024;
+pub(crate) const SKILL_RECEIPT_LIMIT: usize = 1024 * 1024;
 const MAX_RECEIPT_ENTRIES: usize = 4096;
 const MAX_DESTINATIONS: usize = 16;
 const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
-const RECEIPT_REL: &str = ".devcouncil-skills.json";
-const LOCK_REL: &str = ".devcouncil-skills.lock";
+pub(crate) const RECEIPT_REL: &str = ".devcouncil-skills.json";
+pub(crate) const LOCK_REL: &str = ".devcouncil-skills.lock";
 
 /// Default destinations when the caller names none.
 pub const DEFAULT_DESTINATIONS: &[&str] = &[".claude/skills", ".cursor/skills", ".agents/skills"];
@@ -273,7 +273,7 @@ fn validate_skill_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn validate_relative(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
+pub(crate) fn validate_relative(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
     if relative.is_empty()
         || relative.contains('\\')
         || relative.contains(':')
@@ -307,12 +307,10 @@ fn validate_relative(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
-fn scaffold_plan(
+pub(crate) fn load_receipt_hashes(
     root: &Path,
-    rendered: &BTreeMap<PathBuf, Vec<u8>>,
     receipt: &Path,
-    check_only: bool,
-) -> anyhow::Result<(Vec<SkillInstallPlan>, BTreeMap<String, String>)> {
+) -> anyhow::Result<BTreeMap<String, String>> {
     let _ = validate_relative(root, RECEIPT_REL)?;
     let saved = match read_bounded(receipt, SKILL_RECEIPT_LIMIT)? {
         None => json!({"schema": 1, "files": {}}),
@@ -347,6 +345,16 @@ fn scaffold_plan(
             receipt.display()
         );
     }
+    Ok(hashes)
+}
+
+fn scaffold_plan(
+    root: &Path,
+    rendered: &BTreeMap<PathBuf, Vec<u8>>,
+    receipt: &Path,
+    check_only: bool,
+) -> anyhow::Result<(Vec<SkillInstallPlan>, BTreeMap<String, String>)> {
+    let mut hashes = load_receipt_hashes(root, receipt)?;
 
     let mut plan = Vec::new();
     for (target, content) in rendered {
@@ -404,7 +412,7 @@ fn lock_is_contended(err: &std::io::Error, windows: bool) -> bool {
     }
 }
 
-fn acquire_lock(lock: &Path) -> anyhow::Result<()> {
+pub(crate) fn acquire_lock(lock: &Path) -> anyhow::Result<()> {
     let deadline = Instant::now() + LOCK_TIMEOUT;
     loop {
         match fs::create_dir(lock) {
@@ -425,7 +433,7 @@ fn acquire_lock(lock: &Path) -> anyhow::Result<()> {
     }
 }
 
-fn read_bounded(path: &Path, limit: usize) -> anyhow::Result<Option<Vec<u8>>> {
+pub(crate) fn read_bounded(path: &Path, limit: usize) -> anyhow::Result<Option<Vec<u8>>> {
     let meta = match path.symlink_metadata() {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -452,7 +460,7 @@ fn read_bounded(path: &Path, limit: usize) -> anyhow::Result<Option<Vec<u8>>> {
     Ok(Some(buf))
 }
 
-fn write_atomic_bytes(path: &Path, content: &[u8]) -> anyhow::Result<()> {
+pub(crate) fn write_atomic_bytes(path: &Path, content: &[u8]) -> anyhow::Result<()> {
     let parent = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     let tmp = parent.join(format!(

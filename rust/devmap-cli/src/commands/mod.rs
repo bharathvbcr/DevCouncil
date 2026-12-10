@@ -35,6 +35,7 @@ pub(crate) mod logs;
 pub(crate) mod manifest;
 pub(crate) mod map_html;
 pub(crate) mod mcp;
+pub(crate) mod migrate;
 pub(crate) mod neighbors;
 pub(crate) mod paths;
 pub(crate) mod pdg;
@@ -147,6 +148,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::Skills(args) => skills::run(cli, args),
         Commands::Agents(args) => agents::run(cli, args),
         Commands::Integrate(args) => integrate::run(cli, args),
+        Commands::Migrate(args) => migrate::run(cli, args),
         Commands::Version(args) => version::run(cli, args),
     }
 }

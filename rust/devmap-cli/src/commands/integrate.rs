@@ -286,27 +286,32 @@ fn run_integrate(
                 })).collect::<Vec<_>>(),
                 "skills_written": report.skills_written.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
                 "skills_differing": report.skills_differing.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                "skills_needs_attention": report.skills_needs_attention.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
                 "skills_withheld": report.skills_withheld.as_ref().map(|p| p.display().to_string()),
                 "global_mcp": report.global_mcp.iter().map(|m| serde_json::json!({
                     "path": m.path.display().to_string(),
                     "changed": m.changed,
                     "removed_stale_db": m.removed_stale_db,
+                    "needs_attention": m.needs_attention,
                     "note": m.note,
                 })).collect::<Vec<_>>(),
                 "project_mcp": report.project_mcp.iter().map(|m| serde_json::json!({
                     "path": m.path.display().to_string(),
                     "changed": m.changed,
                     "removed_stale_db": m.removed_stale_db,
+                    "needs_attention": m.needs_attention,
                     "note": m.note,
                 })).collect::<Vec<_>>(),
                 "hooks": report.hooks.iter().map(|m| serde_json::json!({
                     "path": m.path.display().to_string(),
                     "changed": m.changed,
+                    "needs_attention": m.needs_attention,
                     "note": m.note,
                 })).collect::<Vec<_>>(),
                 "servers": report.servers.iter().map(|m| serde_json::json!({
                     "path": m.path.display().to_string(),
                     "changed": m.changed,
+                    "needs_attention": m.needs_attention,
                     "note": m.note,
                 })).collect::<Vec<_>>(),
                 "notes": report.notes,
@@ -363,6 +368,19 @@ fn run_integrate(
     }
     // Printed first, then refused: the report is what says which asset differs.
     if check && !report.check_ok {
+        let has_claude_migration_issue = host == integrate::Host::Claude
+            && (!report.skills_needs_attention.is_empty()
+                || report
+                    .global_mcp
+                    .iter()
+                    .chain(report.project_mcp.iter())
+                    .any(|m| m.needs_attention));
+        if has_claude_migration_issue {
+            anyhow::bail!(
+                "integrate --check: incomplete Claude plugin migration; run \
+                 `devmap migrate claude-plugin --apply`"
+            );
+        }
         anyhow::bail!("integrate --check: assets differ from the expected installation");
     }
     Ok(())

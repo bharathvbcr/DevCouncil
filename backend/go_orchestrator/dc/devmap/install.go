@@ -51,9 +51,10 @@ type Server struct {
 
 // Asset is one host file an install examined.
 type Asset struct {
-	Path    string `json:"path"`
-	Changed bool   `json:"changed"`
-	Note    string `json:"note"`
+	Path           string `json:"path"`
+	Changed        bool   `json:"changed"`
+	NeedsAttention bool   `json:"needs_attention"`
+	Note           string `json:"note"`
 }
 
 // Guide is one agent guide an install examined.
@@ -64,19 +65,69 @@ type Guide struct {
 
 // IntegrateReport is what `devmap --json integrate` reports.
 type IntegrateReport struct {
-	Host            string   `json:"host"`
-	Guides          []Guide  `json:"guides"`
-	SkillsWritten   []string `json:"skills_written"`
-	SkillsDiffering []string `json:"skills_differing"`
-	GlobalMCP       []Asset  `json:"global_mcp"`
-	ProjectMCP      []Asset  `json:"project_mcp"`
-	Hooks           []Asset  `json:"hooks"`
-	Servers         []Asset  `json:"servers"`
-	Notes           []string `json:"notes"`
+	Host                 string   `json:"host"`
+	Guides               []Guide  `json:"guides"`
+	SkillsWritten        []string `json:"skills_written"`
+	SkillsDiffering      []string `json:"skills_differing"`
+	SkillsNeedsAttention []string `json:"skills_needs_attention"`
+	GlobalMCP            []Asset  `json:"global_mcp"`
+	ProjectMCP           []Asset  `json:"project_mcp"`
+	Hooks                []Asset  `json:"hooks"`
+	Servers              []Asset  `json:"servers"`
+	Notes                []string `json:"notes"`
 	// KeptForeign names files devmap left alone because it did not generate
 	// them: its own asset is not installed there, whatever Changed says.
 	KeptForeign []string `json:"kept_foreign"`
 	CheckOK     bool     `json:"check_ok"`
+}
+
+// DoctorReport is the subset of `devmap --root <root> doctor --json`
+// diagnostics that DevCouncil surfaces in `devcouncil doctor`.
+type DoctorReport struct {
+	DuplicateMCPRegistrationWarning *string `json:"duplicate_mcp_registration_warning"`
+	DuplicateClaudeSkillsWarning    *string `json:"duplicate_claude_skills_warning"`
+	SkillsReceiptWarning            *string `json:"skills_receipt_warning"`
+}
+
+// RetiredMCPEntry is one MCP registration planned for or retired by
+// `devmap migrate claude-plugin`.
+type RetiredMCPEntry struct {
+	Path    string `json:"path"`
+	Scope   string `json:"scope"`
+	Reason  string `json:"reason"`
+	Removed bool   `json:"removed"`
+}
+
+// RetiredSkillFile is one `.claude/skills/` file planned for or retired by
+// `devmap migrate claude-plugin`.
+type RetiredSkillFile struct {
+	Path    string `json:"path"`
+	Skill   string `json:"skill"`
+	Removed bool   `json:"removed"`
+}
+
+// ManualFollowup is a pinned MCP entry or locally modified skill left untouched
+// by `devmap migrate claude-plugin`.
+type ManualFollowup struct {
+	Path   string `json:"path"`
+	Kind   string `json:"kind"`
+	Reason string `json:"reason"`
+}
+
+// ClaudePluginMigrationReport is what `devmap --json migrate claude-plugin`
+// reports.
+type ClaudePluginMigrationReport struct {
+	Mode            string             `json:"mode"`
+	ProjectRoot     string             `json:"project_root"`
+	PluginMCP       string             `json:"plugin_mcp"`
+	PluginSkills    *string            `json:"plugin_skills"`
+	BackupDir       *string            `json:"backup_dir"`
+	Backups         map[string]string  `json:"backups"`
+	RetiredMCP      []RetiredMCPEntry  `json:"retired_mcp"`
+	RetiredSkills   []RetiredSkillFile `json:"retired_skills"`
+	ReceiptUpdated  bool               `json:"receipt_updated"`
+	ManualFollowups []ManualFollowup   `json:"manual_followups"`
+	OK              bool               `json:"ok"`
 }
 
 // RemovedDocument is one host document `devmap integrate --remove` examined.
@@ -239,6 +290,71 @@ func (c *Client) InstallAgents(ctx context.Context, agents, rules []AgentFile, m
 	var report AgentsReport
 	if err := c.install(ctx, &report, mode, encoded, args...); err != nil {
 		return nil, err
+	}
+	return &report, nil
+}
+
+// Doctor runs `devmap --root <root> doctor --json` and decodes its
+// integration-health warnings (duplicate MCP registrations and duplicate
+// project `.claude/skills/` copies beside an enabled Claude plugin).
+func (c *Client) Doctor(ctx context.Context) (*DoctorReport, error) {
+	absRoot, err := filepath.Abs(c.Root)
+	if err != nil {
+		return nil, fmt.Errorf("cannot make --root %q absolute: %w", c.Root, err)
+	}
+	out, err := c.invokeIn(ctx, os.TempDir(), 30*time.Second, nil, "--root", absRoot, "doctor")
+	if err != nil {
+		return nil, err
+	}
+	if out.runErr != nil {
+		return nil, out.failure("doctor")
+	}
+	var report DoctorReport
+	if err := json.NewDecoder(bytes.NewReader(out.stdout)).Decode(&report); err != nil {
+		return nil, fmt.Errorf("devmap doctor returned unparseable output: %w", err)
+	}
+	return &report, nil
+}
+
+// MigrateClaudePlugin runs `devmap migrate claude-plugin --project-root <root>`
+// in dry-run (`apply == false`) or apply (`apply == true`) mode and returns
+// its structured migration receipt.
+func (c *Client) MigrateClaudePlugin(ctx context.Context, apply bool) (*ClaudePluginMigrationReport, error) {
+	args := []string{"migrate", "claude-plugin", "--project-root", c.Root}
+	if apply {
+		args = append(args, "--apply")
+	} else {
+		args = append(args, "--dry-run")
+	}
+	args, err := absolutePathArgs(args)
+	if err != nil {
+		return nil, err
+	}
+	out, err := c.invokeIn(ctx, os.TempDir(), installBudget, nil, args...)
+	if err != nil {
+		return nil, err
+	}
+	const command = "migrate claude-plugin"
+	var first map[string]json.RawMessage
+	decodeErr := json.NewDecoder(bytes.NewReader(out.stdout)).Decode(&first)
+	if decodeErr == nil {
+		if raw, hasErr := first["error"]; hasErr {
+			var message string
+			if json.Unmarshal(raw, &message) != nil {
+				message = string(raw)
+			}
+			return nil, &Reported{Command: command, Message: message}
+		}
+	}
+	if out.runErr != nil {
+		return nil, out.failure(command)
+	}
+	if decodeErr != nil {
+		return nil, fmt.Errorf("devmap %s returned unparseable output: %w", command, decodeErr)
+	}
+	var report ClaudePluginMigrationReport
+	if err := json.NewDecoder(bytes.NewReader(out.stdout)).Decode(&report); err != nil {
+		return nil, fmt.Errorf("devmap %s returned unparseable output: %w", command, err)
 	}
 	return &report, nil
 }

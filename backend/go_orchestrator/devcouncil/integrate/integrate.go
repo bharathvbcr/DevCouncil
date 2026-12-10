@@ -317,8 +317,13 @@ func foldReport(receipt *Receipt, root string, mode Mode, report *devmap.Integra
 		for _, asset := range group {
 			key := rel(asset.Path)
 			// One file can carry two entries (DevMap's and ours); a change to
-			// either is a change to the file.
-			if receipt.Files[key] == "" || asset.Changed {
+			// either is a change to the file, and a stranded duplicate that
+			// requires migration must not be hidden as unchanged.
+			if asset.NeedsAttention && !asset.Changed {
+				if receipt.Files[key] == "" || receipt.Files[key] == "unchanged" {
+					receipt.Files[key] = "needs_attention"
+				}
+			} else if receipt.Files[key] == "" || asset.Changed {
 				receipt.Files[key] = action(asset.Changed)
 			}
 		}
@@ -327,6 +332,9 @@ func foldReport(receipt *Receipt, root string, mode Mode, report *devmap.Integra
 	// missing, which an "unchanged" record (Changed is false) would hide.
 	for _, kept := range report.KeptForeign {
 		receipt.Files[rel(kept)] = "needs_attention"
+	}
+	for _, skillPath := range report.SkillsNeedsAttention {
+		receipt.Files[rel(skillPath)] = "needs_attention"
 	}
 	receipt.Notes = append(receipt.Notes, report.Notes...)
 }

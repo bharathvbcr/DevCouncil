@@ -4,13 +4,15 @@ use devmap_query::CODE_GRAPH_SCHEMA_VERSION;
 use devmap_store::Store;
 
 use crate::agents;
+use crate::claude;
 use crate::cli::Cli;
 use crate::installation::{
-    binaries_skew_warning, build_identity_json, duplicate_mcp_registration_warning,
-    host_command_defect_warning, inventory_devmap_binaries, mcp_registration_inventory,
+    binaries_skew_warning, build_identity_json, duplicate_mcp_registration_warning_for_root,
+    host_command_defect_warning, inventory_devmap_binaries, mcp_registration_inventory_for_root,
     missing_binary_warning, plugin_cleanup_note, plugin_warning, post_tool_use_matcher_warning,
     profile_hooks_warning, stale_server_warning, stray_state_warning,
 };
+use crate::integrate;
 use crate::output::emit_json;
 
 pub(crate) fn run(cli: &Cli) -> anyhow::Result<()> {
@@ -43,6 +45,8 @@ fn doctor_report(
     let binaries = inventory_devmap_binaries(&mut digests)?;
     let skew = binaries_skew_warning(&binaries);
     let mismatches = doctor_edge_confidence_mismatches(db, schema_version);
+    let abs_root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+    let duplicate_claude_skills = duplicate_claude_skills_warning(&abs_root);
     let mut report = serde_json::json!({
         // `null` when nothing was measured; the warning then says why.
         "edge_confidence_mismatches": mismatches.as_ref().ok(),
@@ -57,54 +61,89 @@ fn doctor_report(
         "binaries": binaries,
         "binary_skew_warning": skew,
         "missing_binary_warning": missing_binary_warning(&binaries),
-        "host_command_defect_warning": host_command_defect_warning(
-            &std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf()),
-        ),
-        "duplicate_mcp_registration_warning": duplicate_mcp_registration_warning(),
+        "host_command_defect_warning": host_command_defect_warning(&abs_root),
+        "duplicate_mcp_registration_warning": duplicate_mcp_registration_warning_for_root(&abs_root),
+        "duplicate_claude_skills_warning": duplicate_claude_skills,
         "stray_state_warning": stray_state_warning(),
-        "skills_receipt_warning": skills_receipt_warning(root),
+        "skills_receipt_warning": skills_receipt_warning(&abs_root, duplicate_claude_skills.as_deref()),
         "plugin_warning": plugin_warning(),
         "plugin_cleanup_note": plugin_cleanup_note(),
-        "profile_hooks_warning": profile_hooks_warning(&std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf())),
-        "post_tool_use_matcher_warning": post_tool_use_matcher_warning(&std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf())),
+        "profile_hooks_warning": profile_hooks_warning(&abs_root),
+        "post_tool_use_matcher_warning": post_tool_use_matcher_warning(&abs_root),
         "stale_server_warning": stale_server_warning(root),
         "hooks_marker_dir_warning": crate::hook::marker_dir_refusal(
             &crate::hook::canonicalize_existing(root).unwrap_or_else(|_| root.to_path_buf()),
         ),
         "session_log_warning": devmap_serve::session_log::live_log_cap_warning(db),
-        "mcp_registrations": mcp_registration_inventory(),
+        "mcp_registrations": mcp_registration_inventory_for_root(&abs_root),
         "git": git_report(root),
     });
     extend_agent_tools(&mut report, root);
     Ok(report)
 }
 
-/// Whether the skill files `devmap skills install` wrote under `root` still
-/// match the five skills this binary embeds (`skills install --check`, read
-/// only). `None` when the repository has no `.devcouncil-skills.json` receipt,
-/// since nothing was installed to disagree; only layouts whose directory exists
-/// are compared, so a repository that installed one host's layout is not told
-/// the others are missing. A check that could not run is a warning, never
-/// silence: the receipt is per-workspace state and is not version-controlled.
-fn skills_receipt_warning(root: &Path) -> Option<String> {
-    if !root.join(".devcouncil-skills.json").is_file() {
+fn claude_plugin_ships_skills() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let install = claude::claude_plugin_install(&home);
+    integrate::claude_plugin_skills(&install)
+}
+
+/// Whether `.claude/skills/` still holds project copies of the five DevMap
+/// skills while the enabled Dev Map Claude plugin already ships them.
+fn duplicate_claude_skills_warning(root: &Path) -> Option<String> {
+    let plugin_skills = claude_plugin_ships_skills()?;
+    let duplicates: Vec<String> = claude::PLUGIN_SKILLS
+        .iter()
+        .map(|(name, _)| root.join(".claude/skills").join(name).join("SKILL.md"))
+        .filter(|path| path.is_file())
+        .map(|path| path.display().to_string())
+        .collect();
+    if duplicates.is_empty() {
         return None;
     }
+    Some(format!(
+        "{} project skill file(s) under .claude/skills/ duplicate the enabled Dev Map Claude \
+         plugin's skills at {}; run `devmap migrate claude-plugin --apply`: {}",
+        duplicates.len(),
+        plugin_skills.display(),
+        duplicates.join(", ")
+    ))
+}
+
+/// Whether the skill files `devmap skills install` wrote under `root` still
+/// match the five skills this binary embeds (`skills install --check`, read
+/// only), or duplicate an enabled Claude plugin's bundled skills.
+fn skills_receipt_warning(root: &Path, duplicate_claude_skills: Option<&str>) -> Option<String> {
+    if !root.join(".devcouncil-skills.json").is_file() {
+        return duplicate_claude_skills.map(str::to_string);
+    }
+    let withhold_claude_skills = claude_plugin_ships_skills().is_some();
     let destinations: Vec<&str> = crate::skills::DEFAULT_DESTINATIONS
         .iter()
         .copied()
+        .filter(|dest| !(*dest == ".claude/skills" && withhold_claude_skills))
         .filter(|dest| root.join(dest).is_dir())
         .collect();
-    match crate::skills::install_devmap_skills(root, &destinations, false, true) {
-        Ok(report) if report.check_ok => None,
-        Ok(report) => Some(format!(
-            "{} installed skill file(s) are missing or differ from the skills this devmap \
-             embeds; run `devmap skills install` to refresh them",
-            report.differing.len()
-        )),
-        Err(error) => Some(format!(
-            "the skills receipt could not be checked against the installed skills: {error}"
-        )),
+    if destinations.is_empty() {
+        return duplicate_claude_skills.map(str::to_string);
+    }
+    let receipt_warning =
+        match crate::skills::install_devmap_skills(root, &destinations, false, true) {
+            Ok(report) if report.check_ok => None,
+            Ok(report) => Some(format!(
+                "{} installed skill file(s) are missing or differ from the skills this devmap \
+                 embeds; run `devmap skills install` to refresh them",
+                report.differing.len()
+            )),
+            Err(error) => Some(format!(
+                "the skills receipt could not be checked against the installed skills: {error}"
+            )),
+        };
+    match (receipt_warning, duplicate_claude_skills) {
+        (Some(receipt), Some(duplicate)) => Some(format!("{receipt}; {duplicate}")),
+        (Some(receipt), None) => Some(receipt),
+        (None, Some(duplicate)) => Some(duplicate.to_string()),
+        (None, None) => None,
     }
 }
 

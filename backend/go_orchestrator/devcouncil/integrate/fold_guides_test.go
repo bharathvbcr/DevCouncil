@@ -57,3 +57,28 @@ func TestAKeptForeignAssetIsNotCurrent(t *testing.T) {
 		}
 	}
 }
+
+func TestNeedsAttentionMCPAndSkillsAreDrifted(t *testing.T) {
+	for _, mode := range []Mode{ModeCheck, ModeDryRun, ModeApply} {
+		receipt := &Receipt{Files: map[string]string{}}
+		foldReport(receipt, "/repo", mode, &devmap.IntegrateReport{
+			ProjectMCP: []devmap.Asset{
+				{Path: "/repo/.mcp.json", Changed: false, NeedsAttention: true, Note: "run devmap migrate claude-plugin --apply"},
+				{Path: "/repo/.mcp.json", Changed: false, NeedsAttention: false, Note: "devcouncil unchanged"},
+			},
+			SkillsNeedsAttention: []string{
+				"/repo/.claude/skills/devmap-explore/SKILL.md",
+			},
+		})
+		if got := receipt.Files[".mcp.json"]; got != "needs_attention" {
+			t.Errorf("%v: .mcp.json=%q, want needs_attention", mode, got)
+		}
+		if got := receipt.Files[".claude/skills/devmap-explore/SKILL.md"]; got != "needs_attention" {
+			t.Errorf("%v: skill=%q, want needs_attention", mode, got)
+		}
+		drifted := receipt.Drifted()
+		if len(drifted) != 2 {
+			t.Errorf("%v: drifted=%v, want 2 items", mode, drifted)
+		}
+	}
+}
