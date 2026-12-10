@@ -282,7 +282,19 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 		claimed = in.Task.AcceptanceCriterionIDs
 	}
 	commandsPassed := len(commands) > 0 && len(commandGaps) == 0
-	gaps = append(gaps, dispatchCriteria(taskID, claimed, in.Requirements, in.RequirementsErr, commands, commandsPassed, in.Reviews)...)
+	criteriaGaps := dispatchCriteria(taskID, claimed, in.Requirements, in.RequirementsErr, commands, commandsPassed, in.Reviews)
+	gaps = append(gaps, criteriaGaps...)
+	if modeEnforces(in.GateMode) {
+		for _, g := range criteriaGaps {
+			if g.GapType == "coarse_acceptance_proof" {
+				meta.DegradedReasons = append(meta.DegradedReasons, "coarse_acceptance_proof: "+g.Description)
+			}
+		}
+		if len(commands) == 0 && len(claimed) == 0 && hasCodeChanges(in.ChangedFiles) {
+			meta.DegradedReasons = append(meta.DegradedReasons,
+				"code changes verified with empty expected_tests, allowed_commands, and acceptance_criterion_ids")
+		}
+	}
 
 	// Stub detection, secret scanning and diff∩coverage, all of which live in
 	// dcverify. The outcome carries its own account of what ran: never
@@ -1249,6 +1261,26 @@ func allowNoRigor() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv(AllowNoRigorEnv))) {
 	case "1", "true", "yes":
 		return true
+	}
+	return false
+}
+
+// hasCodeChanges reports whether changedFiles contains at least one executable
+// or source code file (excluding documentation and data files like .md, .txt,
+// .json, .yaml, .toml).
+func hasCodeChanges(changedFiles []string) bool {
+	codeExts := []string{
+		".go", ".rs", ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
+		".java", ".kt", ".kts", ".scala", ".swift", ".rb", ".php", ".cs", ".c", ".cc", ".cpp",
+		".h", ".hpp", ".sh", ".bash", ".zsh", ".ps1", ".pl", ".lua",
+	}
+	for _, f := range changedFiles {
+		lower := strings.ToLower(f)
+		for _, ext := range codeExts {
+			if strings.HasSuffix(lower, ext) {
+				return true
+			}
+		}
 	}
 	return false
 }

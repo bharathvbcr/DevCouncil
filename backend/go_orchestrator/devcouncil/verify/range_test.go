@@ -225,7 +225,8 @@ fi
 
 func TestRunRangePassAndAllowStubCounting(t *testing.T) {
 	reply := `{"ok":true,"schema_version":2,"files":1,"in_scope":[],"orphans":["app.go"],"untouched_planned":[],"findings":[{"gate":"stub_allowed","severity":"advisory","strength":"derived","path":"app.go","line":4,"evidence":"// allow-stub: tracked in #1","message":"declared stub"}],"coverage_unmeasured":["app.go"],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"binary_scan_degraded":[],"substance":{"added_lines":2,"substantive_lines":2,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"app.go","added_lines":2,"substantive_lines":2}]}}`
-	res := RunRange(context.Background(), RangeInput{
+	// In enforce mode, an inline allow-stub without a signed out-of-band waiver blocks.
+	enforced := RunRange(context.Background(), RangeInput{
 		GateMode: "enforce",
 		BaseSHA:  strings.Repeat("a", 40),
 		HeadSHA:  strings.Repeat("b", 40),
@@ -235,11 +236,28 @@ func TestRunRangePassAndAllowStubCounting(t *testing.T) {
 		},
 		Rigor: fakeDCVerify(t, reply),
 	})
-	if res.Status != "verified" || !res.Passed {
-		t.Fatalf("status=%q passed=%t degraded=%+v", res.Status, res.Passed, res.Degraded)
+	if enforced.Status != "blocked" || enforced.Passed {
+		t.Fatalf("enforce without signed waiver: status=%q passed=%t, want blocked", enforced.Status, enforced.Passed)
 	}
-	if res.StubAllowedCount != 1 || len(res.StubAllowed) != 1 {
-		t.Fatalf("StubAllowedCount=%d len=%d, want 1", res.StubAllowedCount, len(res.StubAllowed))
+	if enforced.StubAllowedCount != 1 || len(enforced.StubAllowed) != 1 {
+		t.Fatalf("StubAllowedCount=%d len=%d, want 1", enforced.StubAllowedCount, len(enforced.StubAllowed))
+	}
+	// In advisory mode, inline allow-stub remains non-blocking and counted.
+	advisory := RunRange(context.Background(), RangeInput{
+		GateMode: "advisory",
+		BaseSHA:  strings.Repeat("a", 40),
+		HeadSHA:  strings.Repeat("b", 40),
+		State: RangeState{
+			Changed: []string{"app.go"},
+			Diff:    "diff --git a/app.go b/app.go\n--- a/app.go\n+++ b/app.go\n@@ -1 +1 @@\n+// allow-stub: tracked\n",
+		},
+		Rigor: fakeDCVerify(t, reply),
+	})
+	if advisory.Status != "verified" || !advisory.Passed {
+		t.Fatalf("advisory: status=%q passed=%t degraded=%+v", advisory.Status, advisory.Passed, advisory.Degraded)
+	}
+	if advisory.StubAllowedCount != 1 || len(advisory.StubAllowed) != 1 {
+		t.Fatalf("StubAllowedCount=%d len=%d, want 1", advisory.StubAllowedCount, len(advisory.StubAllowed))
 	}
 }
 

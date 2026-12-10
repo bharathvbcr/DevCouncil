@@ -211,8 +211,9 @@ func runDiffRigorGates(ctx context.Context, in Input, taskID string, planned []s
 		}
 	}
 
+	waivers, waiversErr, signers, signersErr := resolveStubWaiverContext(in)
 	out := rigorOutcome{
-		gaps:             gapsFromFindings(taskID, result.Findings),
+		gaps:             gapsFromFindingsWithWaivers(taskID, result.Findings, in.GateMode, waivers, waiversErr, signers, signersErr),
 		applied:          result.GatesRun(),
 		coverageMeasured: result.Coverage().Measured,
 	}
@@ -384,16 +385,47 @@ func gapFromSubstance(taskID string, s dcverify.Substance) (Gap, bool) {
 	}, true
 }
 
+func resolveStubWaiverContext(in Input) (dc.StubWaiverSet, error, dc.ReviewSigners, error) {
+	waivers, waiversErr := in.StubWaivers, in.StubWaiversErr
+	signers, signersErr := in.StubSigners, in.StubSignersErr
+	if signers.Count() == 0 && signersErr == nil && in.Reviews.Signers.Count() > 0 {
+		signers = in.Reviews.Signers
+	}
+	if in.Root != "" {
+		if len(waivers.Waivers) == 0 && waiversErr == nil {
+			waivers, waiversErr = dc.LoadStubWaivers(in.Root)
+		}
+		if signers.Count() == 0 && signersErr == nil {
+			signers, signersErr = dc.LoadReviewSigners(in.Root)
+		}
+	}
+	return waivers, waiversErr, signers, signersErr
+}
+
 // gapsFromFindings translates dcverify's findings into the gap vocabulary.
 //
 // The severity a gate assigned decides whether the gap blocks. That mapping is
 // the verifier's to make — it is the thing that knows a credential is worse
 // than a TODO comment — so it is carried across rather than re-decided here.
 func gapsFromFindings(taskID string, findings []dcverify.Finding) []Gap {
+	return gapsFromFindingsWithWaivers(taskID, findings, "advisory", dc.StubWaiverSet{}, nil, dc.ReviewSigners{}, nil)
+}
+
+func gapsFromFindingsWithWaivers(
+	taskID string,
+	findings []dcverify.Finding,
+	gateMode string,
+	waivers dc.StubWaiverSet,
+	waiversErr error,
+	signers dc.ReviewSigners,
+	signersErr error,
+) []Gap {
+	enforcing := modeEnforces(gateMode)
 	gaps := make([]Gap, 0, len(findings))
 	for _, f := range findings {
 		gapType := dc.GapTypeForRigorGate(f.Gate)
 		severity, fix := "", ""
+		blocking := f.Blocking()
 		switch f.Gate {
 		case dcverify.GateSecretScan:
 			// Critical regardless of anything else in the run: a credential in
@@ -414,10 +446,26 @@ func gapsFromFindings(taskID string, findings []dcverify.Finding) []Gap {
 			}
 		case dcverify.GateStubAllowed:
 			// A stub an `allow-stub: <reason>` marker declared intentional.
-			// Recorded rather than dropped, carrying the reason in the
-			// description, so a reviewer can see what was waved through.
-			severity = "low"
-			fix = "Review the declared stub and its reason; replace it before the work is called done."
+			// In enforce mode, self-authored inline comments cannot waive a
+			// stub without an out-of-band signed waiver from ReviewSigners.
+			if enforcing {
+				authorized := waiversErr == nil && signersErr == nil &&
+					waivers.Authorizes(taskID, f.Path, f.Message, signers)
+				if authorized {
+					severity = "low"
+					blocking = false
+					fix = "Review the declared stub and its signed waiver; replace it before the work is called done."
+				} else {
+					severity = "high"
+					blocking = true
+					fix = "Remove the stub or add an out-of-band signed stub waiver in " +
+						dc.StubWaiversRel + " signed by a trusted key in " + dc.ReviewSignersRel + "."
+				}
+			} else {
+				severity = "low"
+				blocking = false
+				fix = "Review the declared stub and its reason; replace it before the work is called done."
+			}
 		case dcverify.GateAssertFreeTest, dcverify.GateSkippedTest:
 			severity = "medium"
 			fix = dc.RigorActionText(f.Gate, f.Path, f.Line, "")
@@ -459,7 +507,7 @@ func gapsFromFindings(taskID string, findings []dcverify.Finding) []Gap {
 			Description:    f.Message,
 			Evidence:       []string{f.Path + ":" + itoa(line) + ": " + evidence},
 			RecommendedFix: fix,
-			Blocking:       f.Blocking(),
+			Blocking:       blocking,
 			File:           filePtr(f.Path),
 			Line:           &line,
 		})
