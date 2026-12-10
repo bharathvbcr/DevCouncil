@@ -12,6 +12,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
+	"github.com/bharathvbcr/flagreg"
 )
 
 func writeRepoConfigAt(t *testing.T, root, doc string) string {
@@ -62,7 +63,7 @@ func TestMCPGateAnnouncesWeakenedFlagsAndRefusals(t *testing.T) {
 		if err != nil || g == nil {
 			t.Fatalf("an operator env override must still build a gate: %v", err)
 		}
-		for _, want := range []string{"weakened safety flags", flags.PolicyHardRules, "(" + string(flags.OriginEnv) + ")"} {
+		for _, want := range []string{"weakened safety flags", flags.PolicyHardRules, "(" + string(flagreg.OriginEnv) + ")"} {
 			if !strings.Contains(out.String(), want) {
 				t.Errorf("startup notice %q does not contain %q", out.String(), want)
 			}

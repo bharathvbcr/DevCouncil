@@ -7,6 +7,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/grants"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // TestGrantPolicyIsStaleUntilReloaded is the divergence this seam closes.
@@ -24,7 +25,7 @@ func TestGrantPolicyIsStaleUntilReloaded(t *testing.T) {
 		t.Fatal("agent grants should start enabled; the fixture asserts nothing otherwise")
 	}
 
-	if err := g.Flags.Set(flags.Human, flags.GrantsAgentEnabled, "false"); err != nil {
+	if err := g.Flags.Set(flagreg.Human, flags.GrantsAgentEnabled, "false"); err != nil {
 		t.Fatalf("set: %v", err)
 	}
 	// Stated rather than assumed: the staleness is the reason ReloadPolicy
@@ -61,7 +62,7 @@ func TestReloadPolicyKeepsIssuedGrants(t *testing.T) {
 		t.Fatalf("issue: %v", err)
 	}
 
-	if err := g.Flags.Set(flags.Human, flags.GrantsEnabled, "false"); err != nil {
+	if err := g.Flags.Set(flagreg.Human, flags.GrantsEnabled, "false"); err != nil {
 		t.Fatalf("set: %v", err)
 	}
 	if err := g.ReloadPolicy(); err != nil {
@@ -86,7 +87,7 @@ func TestReloadPolicyKeepsIssuedGrants(t *testing.T) {
 func TestReloadPolicyRefusesAnUnreadableRegistry(t *testing.T) {
 	g := newGate(t, nil)
 	// A registry with no definitions at all cannot answer any of the six keys.
-	g.Flags = flags.New()
+	g.Flags = flagreg.New(flagreg.WithEnvPrefix(flags.EnvPrefix))
 	if err := g.ReloadPolicy(); err == nil {
 		t.Fatal("a reload that could not read grants.enabled reported success")
 	}

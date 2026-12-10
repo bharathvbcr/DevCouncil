@@ -12,6 +12,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // enforcingGate is a write gate whose soft rules block, so a scope answer is
@@ -20,7 +21,7 @@ import (
 // against the task from one taken without it.
 func enforcingGate(t *testing.T, root string) *gate.Gate {
 	t.Helper()
-	reg, err := flags.NewHarnessRegistry("")
+	reg, err := flags.NewGateRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +29,7 @@ func enforcingGate(t *testing.T, root string) *gate.Gate {
 		flags.PolicyFileMode:  flags.ModeEnforce,
 		flags.PolicyHardRules: "true",
 	} {
-		if err := reg.Set(flags.Human, key, value); err != nil {
+		if err := reg.Set(flagreg.Human, key, value); err != nil {
 			t.Fatal(err)
 		}
 	}

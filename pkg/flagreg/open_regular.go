@@ -1,11 +1,9 @@
-package flags
+package flagreg
 
 import (
 	"fmt"
 	"os"
 	"runtime"
-
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
 
 // NonRegularConfigError is a config path that is not a regular file.
@@ -77,11 +75,10 @@ func init() {
 // link whose target is a pipe is not opened. A FIFO, directory, socket, or
 // other non-regular file is refused before Open.
 func OpenRegular(path string) (*os.File, error) {
-	// A config some writer replaces with safefile.WriteAtomic is refused on
-	// Windows for the moment the rename takes; that is a wait, not an
-	// unreadable config (gatescfg.Load read it as one and failed closed).
+	// A config replaced atomically via rename can be transiently refused on
+	// Windows for the moment the rename takes; retry briefly before failing.
 	var f *os.File
-	err := safefile.RetryTransient(func() error {
+	err := retryTransient(func() error {
 		var openErr error
 		f, openErr = openRegularOnce(path)
 		return openErr

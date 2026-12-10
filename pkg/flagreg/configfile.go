@@ -1,4 +1,4 @@
-package flags
+package flagreg
 
 import (
 	"bufio"
@@ -9,17 +9,16 @@ import (
 	"strings"
 )
 
-// DefaultConfigFile is the config file's name inside the state directory.
+// DefaultConfigFile is the default config file name inside a state directory.
 const DefaultConfigFile = "config.yaml"
 
 // LoadConfigFile applies path as the config layer, reporting whether a file was
 // there at all.
 //
 // The file is read at repository scope, so it may tighten a Safety flag and may
-// not loosen one. That is the only file any caller hands it — the repository's
-// .devcouncil/config.yaml — and it is the file a clone ships and an agent can
-// write. A host that reads an operator's own file outside the repository parses
-// it with ParseConfigLayer and passes it to LoadLayer labelled ScopeOperator.
+// not loosen one. A host that reads an operator's own file outside the
+// repository parses it with ParseConfigLayer and passes it to LoadLayer
+// labelled ScopeOperator.
 func LoadConfigFile(r *Registry, path string) (bool, error) {
 	if strings.TrimSpace(path) == "" {
 		return false, nil
@@ -89,15 +88,9 @@ func fullKeyOf(stack []indentEntry, leaf string) string {
 
 // reserve claims a key for one line and refuses a second claim on it.
 //
-// It is called at the point a key is *claimed* rather than at the point its
-// value is stored, and that is the whole of the fix it carries. The duplicate
-// check used to sit on the single-line branch only, so a repeated key whose
-// second value opened a quoted multi-line string skipped it entirely and the
-// later value silently won: `harness.posture: strict` followed by
-// `harness.posture: "yolo` resolved to yolo, while the identical file with an
-// unquoted second value was refused. A guard the parser deliberately
-// implements must not be escapable by the shape of the value, least of all in
-// the direction that relaxes a safety flag.
+// It is called at the point a key is claimed rather than at the point its
+// value is stored so repeated keys cannot bypass duplicate detection via
+// multi-line quoted scalars.
 func reserve(seen map[string]int, key string, line int) error {
 	if first, dup := seen[key]; dup {
 		return fmt.Errorf("line %d: %q is already set on line %d", line, key, first)
@@ -108,20 +101,6 @@ func reserve(seen map[string]int, key string, line int) error {
 
 // closeSection pops the innermost open key and records it as a valueless
 // setting when nothing was ever nested under it.
-//
-// `policy.file.mode:` with the value lost to a truncated edit, a templating
-// bug, or a YAML anchor that resolved to nothing used to be read as the opening
-// of a section, pushed, and then dropped when nothing arrived under it. The
-// flag kept its default, the file that named it changed nothing, and no error
-// said so — the package's own rule is that a key which quietly does nothing is
-// the same class of defect as a check that could not run reporting success.
-//
-// It is recorded as an empty value rather than refused here because this parser
-// does not know which keys are the harness's. The registry does: a defined key
-// gets its own validation — an enum or a bool rejects "" by name — and a key in
-// a harness namespace that is not defined is already reported as unknown, while
-// a foreign section in a shared `.devcouncil/config.yaml` stays ignored, which
-// is the whole reason foreign keys are tolerated at all.
 func closeSection(stack []indentEntry, values map[string]string, seen map[string]int) ([]indentEntry, error) {
 	top := stack[len(stack)-1]
 	stack = stack[:len(stack)-1]
@@ -137,9 +116,9 @@ func closeSection(stack []indentEntry, values map[string]string, seen map[string
 }
 
 // ConfigLayer is a parsed config file together with where each key was
-// written. Values is what ParseConfig has always returned; Lines and Lists let
-// the registry refuse a key at the line an operator has to go and fix, and
-// refuse a block list written under a scalar setting, which the flat map cannot
+// written. Values is what ParseConfig returns; Lines and Lists let the
+// registry refuse a key at the line an operator has to go and fix, and refuse
+// a block list written under a scalar setting, which the flat map cannot
 // represent.
 type ConfigLayer struct {
 	Values map[string]string
@@ -155,8 +134,9 @@ type ConfigLayer struct {
 	Scope Scope
 }
 
-// ParseConfig reads YAML configuration files in either flat dotted form (llm.local.model: ...)
-// or hierarchical nested form (llm:\n  local:\n    model: ...), supporting lists, flow collections,
+// ParseConfig reads YAML configuration files in either flat dotted form
+// (service.endpoint.host: ...) or hierarchical nested form
+// (service:\n  endpoint:\n    host: ...), supporting lists, flow collections,
 // multiline quoted values, numbers, booleans, nulls, and comments.
 func ParseConfig(src io.Reader) (map[string]string, error) {
 	layer, err := ParseConfigLayer(src)
@@ -202,10 +182,7 @@ func ParseConfigLayer(src io.Reader) (ConfigLayer, error) {
 			// A continuation of a quoted scalar is indented deeper than the key
 			// that owns it, so a line at or left of the key that reads `key:`
 			// before any quote is the next setting, and the quote that was
-			// meant to end the value is missing. Letting a quote further down
-			// the file close it would silently swallow every setting in
-			// between. (A bare closing quote at the left margin is still a
-			// close, not a setting.)
+			// meant to end the value is missing.
 			if before, _, _ := strings.Cut(raw, string(multilineQuote)); leadingIndent(raw) <= multilineIndent && strings.Contains(before, ":") {
 				return ConfigLayer{}, fmt.Errorf("line %d: the %q quote opened on line %d is never closed; this line is a new setting", line, string(multilineQuote), multilineStartLine)
 			}
@@ -250,11 +227,7 @@ func ParseConfigLayer(src io.Reader) (ConfigLayer, error) {
 
 		// A block list item is content belonging to the key above it, and it is
 		// marked before the stack is unwound because YAML lets it sit at the
-		// same indentation as that key: `roles:` followed by `- a` at column
-		// zero pops `roles` on the line that proves it has something in it.
-		// Lists are not represented here — every flag is a scalar — but a key
-		// that has one must not be mistaken for a key that has nothing, which
-		// is what closeSection would otherwise report it as.
+		// same indentation as that key.
 		if strings.HasPrefix(trimmed, "- ") || trimmed == "-" {
 			if len(stack) > 0 {
 				top := stack[len(stack)-1]
@@ -292,10 +265,8 @@ func ParseConfigLayer(src io.Reader) (ConfigLayer, error) {
 
 		rest = strings.TrimSpace(rest)
 
-		// Nothing after the colon. Which of the two things this is — a section
-		// with keys under it, or a setting whose value went missing — is not
-		// decidable here; it is decided by whether anything is nested under it,
-		// so the key is pushed and closeSection settles it.
+		// Nothing after the colon: push onto the stack and let closeSection
+		// decide whether anything was nested under it.
 		if rest == "" || strings.HasPrefix(rest, "#") {
 			stack = append(stack, indentEntry{indent: indent, key: keyPart, line: line})
 			continue
@@ -330,16 +301,10 @@ func ParseConfigLayer(src io.Reader) (ConfigLayer, error) {
 		return ConfigLayer{}, fmt.Errorf("line %d: the %q quote is never closed", multilineStartLine, string(multilineQuote))
 	}
 
-	// Checked before the open sections are closed: a scan that stopped early —
-	// a line over the buffer cap, an unreadable file — leaves a stack that was
-	// never finished, and reporting a key as valueless because the reader gave
-	// up before reaching its contents would name the wrong fault.
 	if err := scanner.Err(); err != nil {
 		return ConfigLayer{}, err
 	}
 
-	// End of file closes whatever is still open, so a trailing key with nothing
-	// under it is judged by the same rule as one in the middle.
 	for len(stack) > 0 {
 		var err error
 		if stack, err = closeSection(stack, values, seen); err != nil {

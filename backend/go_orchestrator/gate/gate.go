@@ -14,11 +14,12 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/grants"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // Gate decides whether a file operation may proceed.
 type Gate struct {
-	Flags  *flags.Registry
+	Flags  *flagreg.Registry
 	Ledger *grants.Ledger
 	Root   string
 	// Subsystems may be nil; the policy layer reports that as a degradation.
@@ -69,7 +70,7 @@ type tally struct {
 }
 
 // New builds a gate from a flag registry.
-func New(reg *flags.Registry, root string, subsystems policy.SubsystemMap) (*Gate, error) {
+func New(reg *flagreg.Registry, root string, subsystems policy.SubsystemMap) (*Gate, error) {
 	p, err := grantPolicyFrom(reg)
 	if err != nil {
 		return nil, err
@@ -562,7 +563,7 @@ func taskIDOf(task *dc.Task) string {
 
 // settle applies the override ledger and then the gate mode, and records the
 // decision. Shared by both gates so the two cannot drift apart.
-func (g *Gate) settle(decision policy.Decision, mode string, modeOrigin flags.Origin, modeFlag string) policy.Decision {
+func (g *Gate) settle(decision policy.Decision, mode string, modeOrigin flagreg.Origin, modeFlag string) policy.Decision {
 	if decision.Blocked() {
 		if cleared, used := g.Ledger.Apply(decision); used {
 			decision = cleared
@@ -761,7 +762,7 @@ func (g *Gate) Report() Report {
 	return rep
 }
 
-func grantPolicyFrom(reg *flags.Registry) (grants.Policy, error) {
+func grantPolicyFrom(reg *flagreg.Registry) (grants.Policy, error) {
 	p := grants.DefaultPolicy()
 	var err error
 	if p.Enabled, _, err = reg.Bool(flags.GrantsEnabled); err != nil {

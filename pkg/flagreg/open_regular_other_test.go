@@ -1,6 +1,6 @@
 //go:build windows
 
-package flags
+package flagreg
 
 import (
 	"errors"
@@ -22,7 +22,7 @@ const (
 var procCreateNamedPipeW = syscall.NewLazyDLL("kernel32.dll").NewProc("CreateNamedPipeW")
 
 func TestOpenRegularRefusesALiveNamedPipeWithoutBlocking(t *testing.T) {
-	name := `\\.\pipe\devcouncil-open-regular-` + strconv.Itoa(os.Getpid()) + `-` + strconv.FormatInt(time.Now().UnixNano(), 10)
+	name := `\\.\pipe\flagreg-open-regular-` + strconv.Itoa(os.Getpid()) + `-` + strconv.FormatInt(time.Now().UnixNano(), 10)
 	server, err := createNamedPipe(name)
 	if err != nil {
 		t.Fatalf("CreateNamedPipe: %v", err)
@@ -48,13 +48,13 @@ func TestOpenRegularRefusesALiveNamedPipeWithoutBlocking(t *testing.T) {
 
 func TestOpenRegularRefusesPipeSpellingsWithoutOpening(t *testing.T) {
 	for _, path := range []string{
-		`\\.\pipe\devcouncil-missing-` + strconv.Itoa(os.Getpid()),
-		`//./pipe/devcouncil-missing`,
-		`\\?\pipe\devcouncil-missing`,
-		`\\127.0.0.1\pipe\devcouncil-missing`,
-		`\\?\UNC\127.0.0.1\pipe\devcouncil-missing`,
+		`\\.\pipe\flagreg-missing-` + strconv.Itoa(os.Getpid()),
+		`//./pipe/flagreg-missing`,
+		`\\?\pipe\flagreg-missing`,
+		`\\127.0.0.1\pipe\flagreg-missing`,
+		`\\?\UNC\127.0.0.1\pipe\flagreg-missing`,
 		`\\.\pipe\帮助`,
-		`\\.\GLOBALROOT\Device\NamedPipe\devcouncil-missing`,
+		`\\.\GLOBALROOT\Device\NamedPipe\flagreg-missing`,
 	} {
 		t.Run(path, func(t *testing.T) {
 			f, err := openWithin(t, path)

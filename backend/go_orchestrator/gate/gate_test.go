@@ -9,6 +9,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/grants"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // testTask is the scope these tests judge against. Two properties are relied on
@@ -40,8 +41,8 @@ func testTask() *dc.Task {
 // test. The dev posture has its own tests below.
 func newGate(t *testing.T, overrides map[string]string) *Gate {
 	t.Helper()
-	reg := flags.New()
-	if err := flags.DefineHarnessFlags(reg); err != nil {
+	reg := flagreg.New(flagreg.WithEnvPrefix(flags.EnvPrefix))
+	if err := flags.DefineGateFlags(reg); err != nil {
 		t.Fatalf("define: %v", err)
 	}
 	merged := map[string]string{flags.HarnessPosture: flags.PostureStrict}
@@ -314,8 +315,8 @@ func TestForbiddenChangeIsSoftButNotAgentGrantable(t *testing.T) {
 // TestDevPostureReportsInsteadOfBlocking is the shipped default: a soft scope
 // violation must be visible and must not stop the work.
 func TestDevPostureReportsInsteadOfBlocking(t *testing.T) {
-	reg := flags.New()
-	if err := flags.DefineHarnessFlags(reg); err != nil {
+	reg := flagreg.New(flagreg.WithEnvPrefix(flags.EnvPrefix))
+	if err := flags.DefineGateFlags(reg); err != nil {
 		t.Fatal(err)
 	}
 	g, err := New(reg, t.TempDir(), nil)
@@ -356,8 +357,8 @@ func TestDevPostureReportsInsteadOfBlocking(t *testing.T) {
 // Development friction is a scope disagreement; a write to a credential file is
 // not, and no posture turns one into the other.
 func TestDevPostureStillBlocksHardRules(t *testing.T) {
-	reg := flags.New()
-	if err := flags.DefineHarnessFlags(reg); err != nil {
+	reg := flagreg.New(flagreg.WithEnvPrefix(flags.EnvPrefix))
+	if err := flags.DefineGateFlags(reg); err != nil {
 		t.Fatal(err)
 	}
 	g, err := New(reg, t.TempDir(), nil)
@@ -383,8 +384,8 @@ func TestDevPostureStillBlocksHardRules(t *testing.T) {
 
 // TestExplicitModeOverridesThePosture: an operator who typed a value meant it.
 func TestExplicitModeOverridesThePosture(t *testing.T) {
-	reg := flags.New()
-	if err := flags.DefineHarnessFlags(reg); err != nil {
+	reg := flagreg.New(flagreg.WithEnvPrefix(flags.EnvPrefix))
+	if err := flags.DefineGateFlags(reg); err != nil {
 		t.Fatal(err)
 	}
 	if err := reg.LoadConfig(map[string]string{

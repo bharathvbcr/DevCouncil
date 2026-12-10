@@ -1,4 +1,4 @@
-package flags
+package flagreg
 
 import (
 	"errors"

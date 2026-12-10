@@ -9,6 +9,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/grants"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // TestDecisionsUnderALiveSettingsChange.
@@ -39,11 +40,11 @@ func TestDecisionsUnderALiveSettingsChange(t *testing.T) {
 				return
 			default:
 			}
-			if err := g.Flags.Set(flags.Human, flags.PolicyFileMode, modes[i%len(modes)]); err != nil {
+			if err := g.Flags.Set(flagreg.Human, flags.PolicyFileMode, modes[i%len(modes)]); err != nil {
 				t.Errorf("set: %v", err)
 				return
 			}
-			if err := g.Flags.Set(flags.Human, flags.GrantsAgentEnabled, []string{"true", "false"}[i%2]); err != nil {
+			if err := g.Flags.Set(flagreg.Human, flags.GrantsAgentEnabled, []string{"true", "false"}[i%2]); err != nil {
 				t.Errorf("set: %v", err)
 				return
 			}

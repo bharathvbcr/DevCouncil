@@ -428,7 +428,7 @@ func dcstoreClient(root, db string) *store.Client {
 // rung falls back to same-directory, which is narrower than the neighbour
 // relation, never wider.
 func openGate(root string) (*gate.Gate, error) {
-	regFlags, err := flags.NewHarnessRegistry(filepath.Join(root, ".devcouncil", "config.yaml"))
+	regFlags, err := flags.NewGateRegistry(filepath.Join(root, ".devcouncil", "config.yaml"))
 	if err != nil {
 		return nil, err
 	}
