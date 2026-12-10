@@ -2440,8 +2440,8 @@ where
                         )
                     } else {
                         let binary_replaced = crate::binary_identity::should_retire_for_new_binary(
-                            state.identity.started_executable,
-                            crate::binary_identity::executable_identity(),
+                            &state.identity.started_executable,
+                            &crate::binary_identity::executable_identity(),
                         );
                         let build_mismatch = match (
                             client_build_id.as_deref(),

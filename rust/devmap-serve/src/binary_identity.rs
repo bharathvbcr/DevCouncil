@@ -27,7 +27,10 @@ pub(crate) struct PathIdentity {
 
 /// Identity of the executable backing this process: snapshots of both the
 /// symlink-preserving launch path (`argv[0]`) and the resolved `current_exe()`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// The default is the unknown identity (`!is_known()`), which never causes a
+/// retirement.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ExecutableIdentity {
     pub(crate) launch_path: Option<PathBuf>,
     pub(crate) launch: Option<PathIdentity>,

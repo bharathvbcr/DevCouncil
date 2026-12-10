@@ -2230,7 +2230,7 @@ impl Daemon {
             crate::protocol::ServeIdentity {
                 build_id: self.build_id.clone(),
                 store_path: self.store_path.clone(),
-                started_executable: started_as,
+                started_executable: started_as.clone(),
             },
             Arc::clone(&self.shutdown),
         );
