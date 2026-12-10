@@ -693,6 +693,22 @@ impl Resolver {
                 csharp_using::CSharpTypeRefVerdict::PassThrough => {}
             }
         }
+        // Rust type, heritage, and type-qualifier references are answered
+        // directly by the dedicated Rust type route (enforcing Rust namespace,
+        // `SymbolKind::Trait` for `HeritageInterface`, strict qualified path
+        // resolution, and pre-upgrade fail-closed semantics) before the generic
+        // bare-name ladder.
+        if family == LangFamily::Rust
+            && matches!(
+                reference.kind,
+                ReferenceKind::Type
+                    | ReferenceKind::Heritage
+                    | ReferenceKind::HeritageInterface
+                    | ReferenceKind::TypeQualifier
+            )
+        {
+            return self.resolve_rust_type_reference(ext, reference);
+        }
         if matches!(
             reference.kind,
             ReferenceKind::Name | ReferenceKind::Call | ReferenceKind::Constructor

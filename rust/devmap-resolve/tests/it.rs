@@ -229,6 +229,8 @@ mod rust_trait_dispatch;
 #[cfg(feature = "parse")]
 mod rust_type_paths;
 #[cfg(feature = "parse")]
+mod rust_type_route;
+#[cfg(feature = "parse")]
 mod same_file_type_position;
 #[cfg(feature = "parse")]
 mod self_in_a_type_is_that_type;

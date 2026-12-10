@@ -2679,6 +2679,14 @@ impl Resolver {
                     {
                         continue;
                     }
+                    // A Rust `TypeQualifier` reference records the module path
+                    // prefix (`std::sync::mpsc`, `crate::foo`) for provenance
+                    // and qualified-type lookup; it names no type declaration
+                    // of its own and is not a failed attribution.
+                    if family == LangFamily::Rust && reference.kind == ReferenceKind::TypeQualifier
+                    {
+                        continue;
+                    }
                     // A Java declaration-level `assigned_to` `Type` reference (`langfields`)
                     // duplicates the leaf `type_identifier` reference inside its span; let
                     // the leaf own the single unresolved ledger row so one written type is

@@ -132,7 +132,7 @@ flowchart TD
 ## Code graph pipeline
 
 1. `devmap-extract` discovers files and extracts definitions, imports, calls and
-   language-specific evidence (extraction schema 111; a file's `content_hash` is FNV-1a 64
+   language-specific evidence (extraction schema 112; a file's `content_hash` is FNV-1a 64
    with its byte length folded in, `source_identity`), including bounded Lean 4
    declarations (`devmap lean-tcb`), Svelte 5 template/expression parsing,
    syntax repairs for TypeScript/Rust 2024/Shell, JS/TS factory-returned object

@@ -970,7 +970,14 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// entries that mask member calls and attribute reads, while every local
 /// rebinding form still abstains. A v110 row carries `LocalBinding` entries
 /// for unshadowed function-scoped Python imports.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "111";
+///
+/// v112 preserves full Rust path qualifiers on `impl path::Trait for Type`
+/// heritage references (`receiver_expr`) and emits consistent full-path
+/// `TypeQualifier` records across Rust parameter, field, return, and local
+/// type positions, bumping `RUST_MACRO_FACTS_VERSION` to 3. A v111 row
+/// stripped heritage qualifiers (so `impl std::fmt::Display` arrived as bare
+/// `Display`) and omitted field/return/local `TypeQualifier` records.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "112";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

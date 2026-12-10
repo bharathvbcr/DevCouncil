@@ -1452,6 +1452,7 @@ mod cpp_using;
 mod csharp_using;
 
 mod rust_modules;
+mod rust_type_route;
 
 mod rust_site_scope;
 use rust_site_scope::{RustOrigin, Site};

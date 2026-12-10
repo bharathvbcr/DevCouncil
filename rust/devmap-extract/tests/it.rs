@@ -169,6 +169,8 @@ mod retry_phase_deadline_is_a_hard_bound;
 #[cfg(feature = "parse")]
 mod rust_method_impls;
 #[cfg(feature = "parse")]
+mod rust_path_qualifiers;
+#[cfg(feature = "parse")]
 mod rust_prelude_facts;
 #[cfg(feature = "parse")]
 mod rust_thread_local_statics;
