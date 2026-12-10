@@ -2119,7 +2119,9 @@ pub(crate) fn duplicate_registration_message(inventory: &serde_json::Value) -> O
     if !counted_pinned.is_empty() {
         message.push_str(
             ". A pinned (--root/--db) entry beside an enabled plugin or embedded provider is \
-             counted: hosts do not collapse separate server registrations",
+             counted: hosts do not collapse separate server registrations; run `devmap integrate \
+             claude --retire-duplicates` (or `devcouncil integrate claude --apply \
+             --retire-duplicates`) to retire self-owned Claude project duplicates",
         );
     }
     if !other_pinned.is_empty() {

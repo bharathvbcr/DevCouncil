@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/console"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/agents"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/components"
@@ -50,7 +51,9 @@ ready items it holds: all of them, and how many next_task would offer under the
 gate mode in force (a task with a blocking gap is not offered under enforce).
 Also delegates read-only host configuration checks to "devmap --root DIR doctor
 --json" under a timeout and surfaces missing-binary, skew, host command defect,
-and duplicate MCP registration warnings. Also inspects component receipts
+duplicate MCP registration and duplicate Claude project skill warnings; the
+two duplicate warnings also fail doctor (remedy: "devcouncil integrate claude
+--apply --retire-duplicates"). Also inspects component receipts
 (components.json), PATH shadowing across canonical names and aliases,
 DevCouncil domain skills, and .devcouncil-agents.json drift without mutating
 any files or databases. Exits 1 when the store cannot be read or host checks
@@ -73,6 +76,7 @@ type hostConfigReport struct {
 	BinarySkewWarning               string `json:"binary_skew_warning,omitempty"`
 	HostCommandDefectWarning        string `json:"host_command_defect_warning,omitempty"`
 	DuplicateMCPRegistrationWarning string `json:"duplicate_mcp_registration_warning,omitempty"`
+	DuplicateSkillsWarning          string `json:"duplicate_skills_warning,omitempty"`
 }
 
 // componentReceiptsReport summarizes components.json under the install prefix.
@@ -175,6 +179,17 @@ func runDoctor(args []string) int {
 	} else {
 		report.HostConfig = hostCfg
 		report.HostWarnings = hostWarnings
+		// Duplicate Claude MCP registrations and duplicate project skill copies
+		// beside an enabled plugin fail doctor, matching `devmap integrate
+		// claude --check`; `--retire-duplicates` is the remedy devmap names.
+		if hostCfg.DuplicateMCPRegistrationWarning != "" {
+			report.Problems = append(report.Problems, "duplicate mcp: "+hostCfg.DuplicateMCPRegistrationWarning)
+			report.OK = false
+		}
+		if hostCfg.DuplicateSkillsWarning != "" {
+			report.Problems = append(report.Problems, "duplicate skills: "+hostCfg.DuplicateSkillsWarning)
+			report.OK = false
+		}
 	}
 	attachInstallDiagnostics(&report, root, components.DefaultPrefix(), os.Getenv("PATH"))
 	if probeMCP {
@@ -238,6 +253,7 @@ func inspectHostConfig(parent context.Context, root string, budget time.Duration
 		BinarySkewWarning               *string `json:"binary_skew_warning"`
 		HostCommandDefectWarning        *string `json:"host_command_defect_warning"`
 		DuplicateMCPRegistrationWarning *string `json:"duplicate_mcp_registration_warning"`
+		DuplicateSkillsWarning          *string `json:"duplicate_skills_warning"`
 	}
 	if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
 		return nil, nil, fmt.Errorf("devmap doctor returned invalid JSON: %w", err)
@@ -262,6 +278,10 @@ func inspectHostConfig(parent context.Context, root string, budget time.Duration
 	if payload.DuplicateMCPRegistrationWarning != nil && *payload.DuplicateMCPRegistrationWarning != "" {
 		cfg.DuplicateMCPRegistrationWarning = *payload.DuplicateMCPRegistrationWarning
 		warnings = append(warnings, "duplicate MCP registration: "+cfg.DuplicateMCPRegistrationWarning)
+	}
+	if payload.DuplicateSkillsWarning != nil && *payload.DuplicateSkillsWarning != "" {
+		cfg.DuplicateSkillsWarning = *payload.DuplicateSkillsWarning
+		warnings = append(warnings, "duplicate skills: "+cfg.DuplicateSkillsWarning)
 	}
 	return cfg, warnings, nil
 }

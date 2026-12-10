@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use devmap_query::CODE_GRAPH_SCHEMA_VERSION;
 use devmap_store::Store;
@@ -107,6 +107,7 @@ fn doctor_report(
         "missing_binary_warning": missing_binary_warning(&binaries),
         "host_command_defect_warning": host_command_defect_warning(&abs_root),
         "duplicate_mcp_registration_warning": duplicate_mcp,
+        "duplicate_skills_warning": duplicate_skills_warning(&abs_root),
         "stray_state_warning": stray_state_warning(),
         "skills_receipt_warning": skills_receipt_warning(root),
         "plugin_warning": plugin_warning(),
@@ -236,6 +237,36 @@ fn devmap_skills_remedy(devmap_differing: &[String], claude_plugin_enabled: bool
     } else {
         "run `devmap skills install` to refresh them".to_string()
     }
+}
+
+/// Read-only check for `.claude/skills/<name>/SKILL.md` copies that duplicate
+/// an enabled DevMap Claude plugin.
+fn duplicate_skills_warning(root: &Path) -> Option<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let install = crate::claude::claude_plugin_install(&home);
+    let plugin_skills = crate::integrate::claude_plugin_skills(&install)?;
+    let duplicates: Vec<String> = crate::claude::PLUGIN_SKILLS
+        .iter()
+        .map(|(name, _)| {
+            root.join(".claude")
+                .join("skills")
+                .join(name)
+                .join("SKILL.md")
+        })
+        .filter(|path| path.symlink_metadata().is_ok())
+        .map(|path| path.display().to_string())
+        .collect();
+    if duplicates.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} project skill file(s) in .claude/skills/ duplicate the enabled Dev Map Claude \
+         plugin's skills at {}: {}; run `devmap integrate claude --retire-duplicates` (or \
+         `devcouncil integrate claude --apply --retire-duplicates`) to retire unmodified copies",
+        duplicates.len(),
+        plugin_skills.display(),
+        duplicates.join(", ")
+    ))
 }
 
 /// The git the kernels would run against `root`: where it was found, its
