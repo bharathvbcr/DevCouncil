@@ -3,8 +3,8 @@ use super::{
     checked_span, decode_stored_outcome, distinct_kinds, fts_match_query, literal_predicate,
     lock_conn, refusal, sqlite_limit, stored_symbol_from_row, CallersPage, DeadPage, EdgeSide,
     FileEdges, IndexedFiles, KeywordNarrowing, LiteralPage, PathRanks, SearchNarrowing, SearchPage,
-    Store, StoredEdge, StoredFile, StoredLiteral, StoredSymbol, FTS_ORD_SQL, FTS_PAYLOAD_SQL,
-    LITERAL_SITES,
+    Store, StoredEdge, StoredFile, StoredLiteral, StoredSymbol, StoredSymbolDefinition,
+    FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
 };
 use crate::edge_index::{EdgeOrder, GenerationEdges, GenerationEdgesBuilder};
 use devmap_analyze::clones::CloneCandidate;
@@ -759,9 +759,33 @@ impl Store {
         &self,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Vec<Extraction>>> {
+        let mut extractions = Vec::new();
+        let completed = self.visit_latest_extractions_until(stop, |extraction| {
+            extractions.push(extraction);
+        })?;
+        Ok(completed.then_some(extractions))
+    }
+
+    /// Stream every stored [`Extraction`] of the latest generation one row at a
+    /// time via `visit`, stopping early when `stop` returns `true`.
+    ///
+    /// Unlike [`Self::latest_extractions_until`], this never materializes a
+    /// `Vec<Extraction>` in RAM: each decoded [`Extraction`] is handed to
+    /// `visit` and dropped before the next row is decoded. `stop` is checked
+    /// before each row is decoded. Returns `Ok(true)` if the full generation
+    /// (including an empty store with no generation) was visited, or `Ok(false)`
+    /// if `stop` halted iteration early.
+    pub fn visit_latest_extractions_until<F>(
+        &self,
+        stop: &mut dyn FnMut() -> bool,
+        mut visit: F,
+    ) -> Result<bool>
+    where
+        F: FnMut(Extraction),
+    {
         let conn = lock_conn(&self.conn)?;
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
-            return Ok(Some(Vec::new()));
+            return Ok(true);
         };
         let mut stmt = snapshot.prepare(
             "SELECT f.extraction_json, p.path
@@ -770,23 +794,139 @@ impl Store {
              WHERE f.generation_id = ?1
              ORDER BY p.path",
         )?;
-        let rows = stmt.query_map(params![gen], |row| {
-            let path: String = row.get(1)?;
-            let json = crate::payload_codec::decode_value(row.get_ref(0)?, &path)?.into_owned();
-            Ok((json, path))
-        })?;
-        let mut extractions = Vec::new();
-        for row in rows {
+        let mut rows = stmt.query(params![gen])?;
+        loop {
             if stop() {
-                return Ok(None);
+                return Ok(false);
             }
-            let (json, path) = row?;
-            let extraction = serde_json::from_str(&json).map_err(|error| {
+            let Some(row) = rows.next()? else {
+                break;
+            };
+            if stop() {
+                return Ok(false);
+            }
+            let path: String = row.get(1)?;
+            let json = crate::payload_codec::decode_value(row.get_ref(0)?, &path)?;
+            let extraction: Extraction = serde_json::from_str(json.as_ref()).map_err(|error| {
                 refusal(format!("stored extraction for {path} is invalid: {error}"))
             })?;
-            extractions.push(extraction);
+            visit(extraction);
         }
-        Ok(Some(extractions))
+        Ok(true)
+    }
+
+    /// Find symbol definitions in the latest generation whose `name` or
+    /// `qualified_name` matches `full_target` or `bare` directly from
+    /// `payload_nodes` (prefiltered via `nodes_fts`), without decoding
+    /// `file_payloads.extraction_json`.
+    ///
+    /// Falls back to scanning `payload_nodes` directly if `nodes_fts` cannot be
+    /// queried (e.g. damaged FTS index) or `bare` has no FTS5-indexable tokens.
+    pub fn find_symbol_definitions_matching(
+        &self,
+        full_target: &str,
+        bare: &str,
+    ) -> Result<Vec<StoredSymbolDefinition>> {
+        let full_target = full_target.trim();
+        let bare = bare.trim();
+        if full_target.is_empty() || bare.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(Vec::new());
+        };
+
+        let name_matches = |candidate: &str| -> bool {
+            let c = candidate.trim();
+            if c.is_empty() {
+                return false;
+            }
+            if c == full_target || c == bare {
+                return true;
+            }
+            c.strip_suffix(bare).is_some_and(|prefix| {
+                prefix.ends_with("::") || prefix.ends_with('.') || prefix.ends_with('/')
+            })
+        };
+
+        // Try `nodes_fts` prefilter first when `bare` has alphanumeric tokens
+        // that FTS5's unicode61 tokenizer indexes.
+        let candidates: Option<Vec<StoredSymbolDefinition>> = if bare
+            .chars()
+            .any(char::is_alphanumeric)
+        {
+            match fts_match_query(bare) {
+                Ok(match_query) => {
+                    let sql = format!(
+                            "SELECT DISTINCT p.path, f.language, n.name, n.qualified_name,
+                                    n.kind, n.is_exported, n.ord_in_file
+                             FROM nodes_fts
+                             CROSS JOIN payload_nodes n
+                               ON n.payload_id = {FTS_PAYLOAD_SQL} AND n.ord_in_file = {FTS_ORD_SQL}
+                             JOIN file_rows r ON r.payload_id = n.payload_id
+                             JOIN generations g
+                               ON g.id = ?1 AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                             JOIN paths p ON p.id = r.file_id
+                             JOIN file_payloads f ON f.payload_id = r.payload_id
+                             WHERE nodes_fts MATCH ?2
+                             ORDER BY p.path, n.ord_in_file"
+                        );
+                    snapshot
+                        .prepare(&sql)
+                        .and_then(|mut stmt| {
+                            let rows = stmt.query_map(params![gen, match_query], |row| {
+                                Ok(StoredSymbolDefinition {
+                                    file_path: row.get(0)?,
+                                    language: row.get(1)?,
+                                    name: row.get(2)?,
+                                    qualified_name: row.get(3)?,
+                                    kind: row.get(4)?,
+                                    is_exported: row.get::<_, i64>(5)? != 0,
+                                })
+                            })?;
+                            rows.collect::<Result<Vec<_>>>()
+                        })
+                        .ok()
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
+        let raw = match candidates {
+            Some(rows) => rows,
+            None => {
+                let mut stmt = snapshot.prepare(
+                    "SELECT p.path, f.language, n.name, n.qualified_name, n.kind, n.is_exported
+                     FROM generations g
+                     JOIN file_rows r
+                       ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                     JOIN payload_nodes n ON n.payload_id = r.payload_id
+                     JOIN paths p ON p.id = r.file_id
+                     JOIN file_payloads f ON f.payload_id = r.payload_id
+                     WHERE g.id = ?1
+                     ORDER BY p.path, n.ord_in_file",
+                )?;
+                let rows = stmt.query_map(params![gen], |row| {
+                    Ok(StoredSymbolDefinition {
+                        file_path: row.get(0)?,
+                        language: row.get(1)?,
+                        name: row.get(2)?,
+                        qualified_name: row.get(3)?,
+                        kind: row.get(4)?,
+                        is_exported: row.get::<_, i64>(5)? != 0,
+                    })
+                })?;
+                rows.collect::<Result<Vec<_>>>()?
+            }
+        };
+
+        Ok(raw
+            .into_iter()
+            .filter(|def| name_matches(&def.name) || name_matches(&def.qualified_name))
+            .collect())
     }
 
     /// Trimmed non-empty docstrings for the latest generation keyed by symbol

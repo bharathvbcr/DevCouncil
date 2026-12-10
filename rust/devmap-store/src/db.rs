@@ -1564,6 +1564,18 @@ pub struct StoredSymbol {
     pub content_hash: u64,
 }
 
+/// Lightweight symbol definition row read directly from `payload_nodes`
+/// (prefiltered via `nodes_fts`), without decoding `file_payloads.extraction_json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSymbolDefinition {
+    pub file_path: String,
+    pub language: String,
+    pub name: String,
+    pub qualified_name: String,
+    pub kind: String,
+    pub is_exported: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredEdge {
     pub source_file: String,

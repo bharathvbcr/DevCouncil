@@ -29,27 +29,41 @@ pub fn workspace_search(
     // `truncated: false`.
     let mut matched_total = 0u32;
 
-    for entry in &workspace.entries {
+    enum SearchEntryOutcome {
+        Unavailable {
+            stale: Option<RepoUnavailable>,
+            unavailable: RepoUnavailable,
+        },
+        Matched {
+            stale: Option<RepoUnavailable>,
+            total: u32,
+            hits: Vec<FederatedHit>,
+        },
+    }
+
+    let outcomes = workspace.map_entries_parallel(|entry| {
         let name = &entry.spec.name;
         // Opened by the one guarded loader: read-only, symlinks refused, roots
         // confined unless the registry is trusted. What it refused is named.
-        // One store at a time, dropped before the next is opened.
         let opened = match workspace.open_entry(entry) {
             Ok(opened) => opened,
             Err(refused) => {
-                unavailable.push(RepoUnavailable {
-                    repo: name.clone(),
-                    reason: refused.degraded_reason,
-                });
-                continue;
+                return SearchEntryOutcome::Unavailable {
+                    stale: None,
+                    unavailable: RepoUnavailable {
+                        repo: name.clone(),
+                        reason: refused.degraded_reason,
+                    },
+                };
             }
         };
-        if let Some(reason) = &opened.staleness_reason {
-            stale.push(RepoUnavailable {
+        let stale = opened
+            .staleness_reason
+            .as_ref()
+            .map(|reason| RepoUnavailable {
                 repo: name.clone(),
                 reason: reason.clone(),
             });
-        }
         let engine = StoreQueryEngine::new(&opened.store);
         // Each repository is asked for the *whole* budget's worth of hits; the
         // union is trimmed once at the end. Asking each for a slice would rank
@@ -73,30 +87,65 @@ pub fn workspace_search(
         let response = match search_result {
             Ok(response) => response,
             Err(error) => {
-                unavailable.push(RepoUnavailable {
-                    repo: name.clone(),
-                    reason: format!(
-                        "search against {} could not be completed ({error}), so none of its symbols were examined",
-                        opened.db_path.display()
-                    ),
-                });
-                continue;
+                return SearchEntryOutcome::Unavailable {
+                    stale,
+                    unavailable: RepoUnavailable {
+                        repo: name.clone(),
+                        reason: format!(
+                            "search against {} could not be completed ({error}), so none of its symbols were examined",
+                            opened.db_path.display()
+                        ),
+                    },
+                };
             }
         };
         if let ResolutionAvailability::Unavailable { reason } = &response.resolution {
-            unavailable.push(RepoUnavailable {
-                repo: name.clone(),
-                reason: reason.clone(),
-            });
-            continue;
+            return SearchEntryOutcome::Unavailable {
+                stale,
+                unavailable: RepoUnavailable {
+                    repo: name.clone(),
+                    reason: reason.clone(),
+                },
+            };
         }
-        queried += 1;
-        matched_total = matched_total.saturating_add(response.total);
-        for hit in response.items {
-            all.push(FederatedHit {
+        let hits = response
+            .items
+            .into_iter()
+            .map(|hit| FederatedHit {
                 repo: name.clone(),
                 hit,
-            });
+            })
+            .collect();
+        SearchEntryOutcome::Matched {
+            stale,
+            total: response.total,
+            hits,
+        }
+    });
+
+    for outcome in outcomes {
+        match outcome {
+            SearchEntryOutcome::Unavailable {
+                stale: repo_stale,
+                unavailable: repo_unavailable,
+            } => {
+                if let Some(row) = repo_stale {
+                    stale.push(row);
+                }
+                unavailable.push(repo_unavailable);
+            }
+            SearchEntryOutcome::Matched {
+                stale: repo_stale,
+                total,
+                hits,
+            } => {
+                if let Some(row) = repo_stale {
+                    stale.push(row);
+                }
+                queried += 1;
+                matched_total = matched_total.saturating_add(total);
+                all.extend(hits);
+            }
         }
     }
 
@@ -753,11 +802,38 @@ pub fn link_candidates(
 
     // Open the materialized workspace index cache strictly read-only if present
     // and valid; any missing, refused, or stale repo falls back to live reads.
-    let cache_reader =
-        crate::workspace_index::WorkspaceIndexReader::open_read_only(workspace.manifest_path());
+    // The reader holds one SQLite connection, which is `Send` but not `Sync`,
+    // so the parallel workers below share it through a mutex.
+    let cache_lock = std::sync::Mutex::new(
+        crate::workspace_index::WorkspaceIndexReader::open_read_only(workspace.manifest_path()),
+    );
     let mut cached_repos: Vec<String> = Vec::new();
 
-    for entry in &workspace.entries {
+    enum LinkEntryOutcome {
+        Gap {
+            stale: Option<RepoUnavailable>,
+            gap: RepoUnavailable,
+        },
+        Cached {
+            stale: Option<RepoUnavailable>,
+            candidates: Vec<LinkCandidate>,
+            entry_points: Vec<(String, String, String, String)>,
+        },
+        Examined {
+            stale: Option<RepoUnavailable>,
+            candidates: Vec<LinkCandidate>,
+            entry_points: Vec<(String, String, String, String)>,
+            entry_names: Vec<(String, String, String, Option<String>)>,
+        },
+    }
+
+    // Stream each repository's extractions one row at a time across bounded
+    // parallel workers, keeping only matching imports, Metal entry points, and
+    // entry-name references while dropping the rest of each `Extraction`
+    // immediately. A repository whose cached stamp matches is answered from the
+    // workspace index instead. Outcomes are aggregated in deterministic
+    // manifest order.
+    let outcomes = workspace.map_entries_parallel(|entry| {
         let repo_name = entry.spec.name.as_str();
         // A repository whose store is missing, refused or will not open
         // contributes no imports. Recorded, as `workspace_search` records it:
@@ -771,73 +847,84 @@ pub fn link_candidates(
                 } else {
                     "so neither its imports nor the modules it declares were examined"
                 };
-                coverage_gaps.push(RepoUnavailable {
-                    repo: repo_name.to_string(),
-                    reason: format!("{}, {unread}", refused.degraded_reason),
-                });
-                continue;
+                return LinkEntryOutcome::Gap {
+                    stale: None,
+                    gap: RepoUnavailable {
+                        repo: repo_name.to_string(),
+                        reason: format!("{}, {unread}", refused.degraded_reason),
+                    },
+                };
             }
         };
-        if let Some(reason) = &opened.staleness_reason {
-            stale.push(RepoUnavailable {
+        let repo_stale = opened
+            .staleness_reason
+            .as_ref()
+            .map(|reason| RepoUnavailable {
                 repo: repo_name.to_string(),
                 reason: reason.clone(),
             });
-        }
 
         // Cache-hit fast path: verify the cached stamp matches this admitted
         // repository's live (root, db, generation_id, pending_count) and query
         // only matching cross-repo imports + Metal entry points from SQLite
         // without opening or decompressing `file_payloads` in the sibling store.
-        let cache_hit = cache_reader.as_ref().and_then(|reader| {
-            reader
-                .repo_stamp_matches(
-                    repo_name,
-                    &opened.resolved_root,
-                    &opened.db_path,
-                    opened.latest_generation,
-                    opened.pending_count,
-                )
-                .map(|_| reader)
-        });
-        if let Some(reader) = cache_hit {
-            let prefix_filter = providers.prefix_filter_for(repo_name, |_| true);
-            if let (Ok(cached_eps), Ok(cached_imports)) = (
-                reader.metal_entry_points(repo_name),
-                reader.imports_matching_prefixes(repo_name, &prefix_filter),
-            ) {
-                for (file_path, name, qualified_name) in cached_eps {
-                    entry_points.entry(name).or_default().push((
-                        repo_name.to_string(),
-                        file_path,
-                        qualified_name,
-                    ));
-                }
-                for item in cached_imports {
-                    let specifier = item.import.module_specifier.trim();
-                    if specifier.is_empty() || specifier.starts_with('.') {
-                        continue;
+        {
+            let guard = cache_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cache_hit = guard.as_ref().and_then(|reader| {
+                reader
+                    .repo_stamp_matches(
+                        repo_name,
+                        &opened.resolved_root,
+                        &opened.db_path,
+                        opened.latest_generation,
+                        opened.pending_count,
+                    )
+                    .map(|_| reader)
+            });
+            if let Some(reader) = cache_hit {
+                let prefix_filter = providers.prefix_filter_for(repo_name, |_| true);
+                if let (Ok(cached_eps), Ok(cached_imports)) = (
+                    reader.metal_entry_points(repo_name),
+                    reader.imports_matching_prefixes(repo_name, &prefix_filter),
+                ) {
+                    let mut repo_candidates: Vec<LinkCandidate> = Vec::new();
+                    let repo_entry_points: Vec<(String, String, String, String)> = cached_eps
+                        .into_iter()
+                        .map(|(file_path, name, qualified_name)| {
+                            (name, repo_name.to_string(), file_path, qualified_name)
+                        })
+                        .collect();
+                    for item in cached_imports {
+                        let specifier = item.import.module_specifier.trim();
+                        if specifier.is_empty() || specifier.starts_with('.') {
+                            continue;
+                        }
+                        for Provision {
+                            repo: to_repo,
+                            evidence,
+                            ..
+                        } in providers.providers_of(repo_name, &item.file_path, specifier)
+                        {
+                            repo_candidates.push(LinkCandidate {
+                                kind: LinkKind::Import,
+                                from_repo: repo_name.to_string(),
+                                from_file: item.file_path.clone(),
+                                module_specifier: specifier.to_string(),
+                                to_repo: to_repo.to_string(),
+                                evidence: evidence.to_string(),
+                                from_symbol: None,
+                                to_symbol: None,
+                            });
+                        }
                     }
-                    for Provision {
-                        repo: to_repo,
-                        evidence,
-                        ..
-                    } in providers.providers_of(repo_name, &item.file_path, specifier)
-                    {
-                        candidates.push(LinkCandidate {
-                            kind: LinkKind::Import,
-                            from_repo: repo_name.to_string(),
-                            from_file: item.file_path.clone(),
-                            module_specifier: specifier.to_string(),
-                            to_repo: to_repo.to_string(),
-                            evidence: evidence.to_string(),
-                            from_symbol: None,
-                            to_symbol: None,
-                        });
-                    }
+                    return LinkEntryOutcome::Cached {
+                        stale: repo_stale,
+                        candidates: repo_candidates,
+                        entry_points: repo_entry_points,
+                    };
                 }
-                cached_repos.push(repo_name.to_string());
-                continue;
             }
         }
 
@@ -845,28 +932,13 @@ pub fn link_candidates(
         // kind of hole as one that will not open. `?` here failed the whole
         // workspace answer for one damaged repository, discarding the links
         // every healthy repository had.
-        let extractions = match workspace.read_extractions(&opened) {
-            Ok(extractions) => extractions,
-            Err(unread) => {
-                let reason = match unread {
-                    crate::federate::ExtractionsUnread::Failed(error) => format!(
-                        "stored extractions at {} could not be read ({error}), so none of its imports were examined",
-                        opened.db_path.display()
-                    ),
-                    crate::federate::ExtractionsUnread::Stopped(why) => format!(
-                        "not examined: {why} while its extractions were being read, so none of its imports were examined"
-                    ),
-                };
-                coverage_gaps.push(RepoUnavailable {
-                    repo: repo_name.to_string(),
-                    reason,
-                });
-                continue;
-            }
-        };
-        for extraction in &extractions {
+        let mut repo_candidates: Vec<LinkCandidate> = Vec::new();
+        let mut repo_entry_points: Vec<(String, String, String, String)> = Vec::new();
+        let mut repo_entry_names: Vec<(String, String, String, Option<String>)> = Vec::new();
+        let visited = workspace.visit_extractions(&opened, |extraction| {
             for symbol in extraction.metal_entry_points() {
-                entry_points.entry(symbol.name.clone()).or_default().push((
+                repo_entry_points.push((
+                    symbol.name.clone(),
                     repo_name.to_string(),
                     extraction.file_path.clone(),
                     symbol.qualified_name.clone(),
@@ -882,7 +954,7 @@ pub fn link_candidates(
                         .as_ref()
                         .map(|binding| format!("{}::{binding}", extraction.file_path))
                 });
-                entry_names.push((
+                repo_entry_names.push((
                     repo_name.to_string(),
                     extraction.file_path.clone(),
                     reference.name.clone(),
@@ -908,7 +980,7 @@ pub fn link_candidates(
                     ..
                 } in providers.providers_of(repo_name, &extraction.file_path, specifier)
                 {
-                    candidates.push(LinkCandidate {
+                    repo_candidates.push(LinkCandidate {
                         kind: LinkKind::Import,
                         from_repo: repo_name.to_string(),
                         from_file: extraction.file_path.clone(),
@@ -919,6 +991,83 @@ pub fn link_candidates(
                         to_symbol: None,
                     });
                 }
+            }
+        });
+        if let Err(unread) = visited {
+            let reason = match unread {
+                crate::federate::ExtractionsUnread::Failed(error) => format!(
+                    "stored extractions at {} could not be read ({error}), so none of its imports were examined",
+                    opened.db_path.display()
+                ),
+                crate::federate::ExtractionsUnread::Stopped(why) => format!(
+                    "not examined: {why} while its extractions were being read, so none of its imports were examined"
+                ),
+            };
+            return LinkEntryOutcome::Gap {
+                stale: repo_stale,
+                gap: RepoUnavailable {
+                    repo: repo_name.to_string(),
+                    reason,
+                },
+            };
+        }
+        LinkEntryOutcome::Examined {
+            stale: repo_stale,
+            candidates: repo_candidates,
+            entry_points: repo_entry_points,
+            entry_names: repo_entry_names,
+        }
+    });
+
+    let cache_reader = cache_lock
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    for (entry, outcome) in workspace.entries.iter().zip(outcomes) {
+        match outcome {
+            LinkEntryOutcome::Gap {
+                stale: repo_stale,
+                gap,
+            } => {
+                if let Some(row) = repo_stale {
+                    stale.push(row);
+                }
+                coverage_gaps.push(gap);
+            }
+            LinkEntryOutcome::Cached {
+                stale: repo_stale,
+                candidates: repo_candidates,
+                entry_points: repo_entry_points,
+            } => {
+                if let Some(row) = repo_stale {
+                    stale.push(row);
+                }
+                candidates.extend(repo_candidates);
+                for (name, repo, file_path, qualified_name) in repo_entry_points {
+                    entry_points
+                        .entry(name)
+                        .or_default()
+                        .push((repo, file_path, qualified_name));
+                }
+                cached_repos.push(entry.spec.name.clone());
+            }
+            LinkEntryOutcome::Examined {
+                stale: repo_stale,
+                candidates: repo_candidates,
+                entry_points: repo_entry_points,
+                entry_names: repo_entry_names,
+            } => {
+                if let Some(row) = repo_stale {
+                    stale.push(row);
+                }
+                candidates.extend(repo_candidates);
+                for (name, repo, file_path, qualified_name) in repo_entry_points {
+                    entry_points
+                        .entry(name)
+                        .or_default()
+                        .push((repo, file_path, qualified_name));
+                }
+                entry_names.extend(repo_entry_names);
             }
         }
     }
