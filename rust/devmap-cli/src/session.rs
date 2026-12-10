@@ -340,12 +340,17 @@ fn build_report(
     }
     let session_query_count =
         session_id.map(|id| by_session.get(id).and_then(Value::as_u64).unwrap_or(0));
+    let session_queried_before_rotation = match (session_id, session_query_count) {
+        (Some(id), Some(0)) => session_log::session_has_queried(db, id),
+        _ => false,
+    };
     Ok(json!({
         "stamp": stamp,
         "session_id": session_id,
         "store": db.display().to_string(),
         "query_count": queries.len(),
         "session_query_count": session_query_count,
+        "session_queried_before_rotation": session_queried_before_rotation,
         "queries_by_session": by_session,
         "queries_by_origin": by_origin,
         "unattributed_query_count": unattributed,
@@ -495,6 +500,11 @@ fn brief(report: &Value) -> String {
         .get("query_count")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let session_queries = report.get("session_query_count").and_then(Value::as_u64);
+    let queried_before_rotation = report
+        .get("session_queried_before_rotation")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let truncated = report.get("truncated").and_then(Value::as_u64).unwrap_or(0);
     let incomplete = report
         .get("walk_incomplete")
@@ -525,11 +535,29 @@ fn brief(report: &Value) -> String {
 parsed back; it rotates with this report, so the next session starts clean."
             );
         }
+        if queried_before_rotation {
+            return "DevMap session: 0 queries in this log (session_query_count: 0; session \
+queried DevMap before a concurrent log rotation)."
+                .to_string();
+        }
+        if let Some(sq) = session_queries {
+            return format!(
+                "DevMap session: no queries logged (session_query_count: {sq}). Prefer \
+`devmap_*` MCP tools over GitNexus."
+            );
+        }
         return "DevMap session: no queries logged. Prefer `devmap_*` MCP tools over GitNexus."
             .to_string();
     }
+    let session_clause = match session_queries {
+        Some(sq) if queried_before_rotation => {
+            format!(" (session_query_count: {sq}; session queried before log rotation)")
+        }
+        Some(sq) => format!(" (session_query_count: {sq})"),
+        None => String::new(),
+    };
     format!(
-        "DevMap session: {queries} queries, {truncated} truncated, {incomplete} walk_incomplete, \
+        "DevMap session: {queries} queries{session_clause}, {truncated} truncated, {incomplete} walk_incomplete, \
 {empty} empty, {errors} errors, {gaps} open gaps{lost}. Read truncated/walk_incomplete before \
 treating an empty list as 'does not exist'. Do not fall back to GitNexus — record a gap instead."
     )
@@ -545,6 +573,10 @@ fn format_origin_counts(origins: &Map<String, Value>) -> String {
 
 fn render_markdown(report: &Value) -> String {
     let mut out = String::new();
+    let queried_before_rotation = report
+        .get("session_queried_before_rotation")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     out.push_str("# DevMap session insights\n\n");
     out.push_str(&format!("{}\n\n", brief(report)));
     out.push_str(&format!(
@@ -556,6 +588,15 @@ fn render_markdown(report: &Value) -> String {
             .and_then(Value::as_str)
             .unwrap_or("-"),
     ));
+    if let Some(sq) = report.get("session_query_count").and_then(Value::as_u64) {
+        if queried_before_rotation {
+            out.push_str(&format!(
+                "- session_query_count: {sq} (queried before concurrent log rotation)\n"
+            ));
+        } else {
+            out.push_str(&format!("- session_query_count: {sq}\n"));
+        }
+    }
     if let Some(by_origin) = report
         .get("queries_by_origin")
         .and_then(Value::as_object)
@@ -570,7 +611,13 @@ fn render_markdown(report: &Value) -> String {
     out.push_str("## Tools\n\n");
     if let Some(tools) = report.get("tools").and_then(Value::as_object) {
         if tools.is_empty() {
-            out.push_str("No queries this session.\n\n");
+            if queried_before_rotation {
+                out.push_str(
+                    "Queries from this session were rotated by a concurrent session report.\n\n",
+                );
+            } else {
+                out.push_str("No queries this session.\n\n");
+            }
         } else {
             out.push_str(
                 "| tool | count | origins | truncated | walk_incomplete | empty | errors |\n",
@@ -659,6 +706,94 @@ fn render_markdown(report: &Value) -> String {
     }
     out.push('\n');
     out
+}
+
+/// Most directory entries inspected when scanning `sessions/*.json` in doctor.
+const DOCTOR_SESSION_DIR_SCAN_CAP: usize = 4096;
+
+/// Most recent `sessions/*.json` reports parsed by doctor.
+const DOCTOR_SESSION_REPORT_CAP: usize = 20;
+
+/// Read-only check over recent `sessions/*.json` reports for `devmap doctor`.
+///
+/// Opens `sessions/` through [`PinnedDir`] with `create = false` so doctor
+/// never creates directories or files and never follows symlinks. Caps both
+/// directory scanning ([`DOCTOR_SESSION_DIR_SCAN_CAP`]) and report parsing
+/// ([`DOCTOR_SESSION_REPORT_CAP`]).
+pub(crate) fn zero_query_sessions_warning(db: &Path) -> Option<String> {
+    use devmap_extract::safe_fs::{Access, Creation, PinnedDir};
+    let dir = session_log::sessions_dir(db);
+    let directory = PinnedDir::open(&dir, false).ok()?;
+    let entries = fs::read_dir(directory.path()).ok()?;
+    let mut candidates: Vec<(SystemTime, std::ffi::OsString)> = Vec::new();
+    for entry in entries.take(DOCTOR_SESSION_DIR_SCAN_CAP).flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.ends_with(".json") || name_str == "gaps.json" {
+            continue;
+        }
+        let Ok(file) = directory.open_file(&name, Access::Read, Creation::Never) else {
+            continue;
+        };
+        let modified = file
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        candidates.push((modified, name));
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    candidates.truncate(DOCTOR_SESSION_REPORT_CAP);
+
+    let mut inspected = 0usize;
+    let mut zero_query = 0usize;
+    for (_, name) in candidates {
+        let Ok(mut file) = directory.open_file(&name, Access::Read, Creation::Never) else {
+            continue;
+        };
+        let Ok(text) = file.read_text(session_log::MAX_SESSION_BYTES) else {
+            continue;
+        };
+        let Ok(report) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        inspected += 1;
+        if report_is_zero_query(&report) {
+            zero_query += 1;
+        }
+    }
+    (zero_query > 0).then(|| {
+        format!(
+            "{zero_query} of the {inspected} most recent DevMap session report(s) recorded zero \
+             DevMap queries; verify Claude hooks (`profile_hooks_warning`) and ensure agents use \
+             `devmap_*` MCP tools or `devmap` CLI queries"
+        )
+    })
+}
+
+fn report_is_zero_query(report: &Value) -> bool {
+    if report
+        .get("session_queried_before_rotation")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let unreadable = report
+        .get("unreadable_lines")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if unreadable > 0 {
+        return false;
+    }
+    if let Some(session_queries) = report.get("session_query_count").and_then(Value::as_u64) {
+        return session_queries == 0;
+    }
+    report.get("query_count").and_then(Value::as_u64) == Some(0)
 }
 
 #[cfg(test)]
@@ -1162,5 +1297,102 @@ mod tests {
 
         let _ = fs::remove_dir_all(db.parent().unwrap());
         let _ = fs::remove_dir_all(empty_db.parent().unwrap());
+    }
+
+    #[test]
+    fn concurrent_session_report_shows_zero_session_query_count_in_json_brief_and_markdown() {
+        let db = scratch_db("concurrent-zero");
+        fs::write(&db, b"store-present").unwrap();
+        session_log::append_query(&db, Some("sess-a"), "devmap_search", None, None, None, 1);
+        session_log::append_query(&db, Some("sess-a"), "devmap_impact", None, None, None, 1);
+
+        let report = build_report(&db, "live.jsonl", "session-b", Some("sess-b")).unwrap();
+        assert_eq!(report["query_count"], json!(2), "{report}");
+        assert_eq!(report["session_query_count"], json!(0), "{report}");
+        assert_eq!(
+            report["session_queried_before_rotation"],
+            json!(false),
+            "{report}"
+        );
+
+        let text = brief(&report);
+        assert!(text.contains("session_query_count: 0"), "{text}");
+        let markdown = render_markdown(&report);
+        assert!(
+            markdown.contains("- session_query_count: 0\n"),
+            "{markdown}"
+        );
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[test]
+    fn rotated_live_log_recognizes_queried_marker_and_avoids_false_zero() {
+        let db = scratch_db("rotated-marker");
+        fs::write(&db, b"store-present").unwrap();
+        session_log::append_query(&db, Some("sess-a"), "devmap_search", None, None, None, 1);
+
+        // Concurrent SessionEnd rotates live.jsonl before sess-a ends.
+        assert!(session_log::rotate_live(&db, "session-other").unwrap());
+
+        let report = build_report(&db, "live.jsonl", "session-a", Some("sess-a")).unwrap();
+        assert_eq!(report["query_count"], json!(0), "{report}");
+        assert_eq!(report["session_query_count"], json!(0), "{report}");
+        assert_eq!(
+            report["session_queried_before_rotation"],
+            json!(true),
+            "{report}"
+        );
+        assert!(!report_is_zero_query(&report));
+
+        let text = brief(&report);
+        assert!(!text.contains("no queries logged"), "{text}");
+        assert!(text.contains("before a concurrent log rotation"), "{text}");
+        let markdown = render_markdown(&report);
+        assert!(
+            markdown.contains("queried before concurrent log rotation"),
+            "{markdown}"
+        );
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[test]
+    fn zero_query_sessions_warning_is_read_only_and_ignores_post_rotation_sessions() {
+        let db = scratch_db("doctor-telemetry");
+        // Missing sessions/ directory -> None and must not create sessions/.
+        assert!(zero_query_sessions_warning(&db).is_none());
+        assert!(!session_log::sessions_dir(&db).exists());
+
+        let dir = session_log::sessions_dir(&db);
+        fs::create_dir_all(&dir).unwrap();
+        // A session that queried before concurrent rotation is not a zero-query session.
+        fs::write(
+            dir.join("session-1.json"),
+            json!({
+                "query_count": 0,
+                "session_query_count": 0,
+                "session_queried_before_rotation": true,
+                "unreadable_lines": 0
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(zero_query_sessions_warning(&db).is_none());
+
+        // A true zero-query session triggers a warning.
+        fs::write(
+            dir.join("session-2.json"),
+            json!({
+                "query_count": 3,
+                "session_query_count": 0,
+                "session_queried_before_rotation": false,
+                "unreadable_lines": 0
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let warning = zero_query_sessions_warning(&db).expect("expected telemetry warning");
+        assert!(warning.contains("1 of the 2"), "{warning}");
+        assert!(warning.contains("zero DevMap queries"), "{warning}");
+        let _ = fs::remove_dir_all(db.parent().unwrap());
     }
 }

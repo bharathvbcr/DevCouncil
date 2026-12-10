@@ -5,8 +5,11 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -15,6 +18,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gatescfg"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/integrate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 )
 
 // devmapDoctorBudget bounds the read-only `devmap --root <root> doctor --json`
@@ -76,6 +80,7 @@ type doctorReport struct {
 	// delegated to `devmap --root <root> doctor --json`.
 	HostConfig   *hostConfigReport `json:"host_config,omitempty"`
 	HostWarnings []string          `json:"host_warnings,omitempty"`
+	Warnings     []string          `json:"warnings,omitempty"`
 	// MCP is present only under --mcp.
 	MCP []mcpProbe `json:"mcp,omitempty"`
 }
@@ -216,6 +221,9 @@ func inspectStore(root string) doctorReport {
 		Root: root, WorkbenchDB: gatescfg.DefaultWorkbenchDB(root), DBOrigin: gatescfg.OriginDefault,
 		ConfigPath: snap.ConfigPath, GateMode: snap.VerificationMode,
 	}
+	if w := devmapSessionTelemetryWarning(root); w != "" {
+		report.Warnings = append(report.Warnings, w)
+	}
 	if snap.Error != "" {
 		report.Problems = append(report.Problems, "gate config: "+snap.Error)
 	}
@@ -293,6 +301,9 @@ func printDoctor(r doctorReport) {
 	for _, w := range r.HostWarnings {
 		console.Printf("host warning: %s\n", sanitizeTerminalText(w))
 	}
+	for _, w := range r.Warnings {
+		console.Printf("warning:      %s\n", sanitizeTerminalText(w))
+	}
 	for _, p := range r.Problems {
 		console.Printf("problem:      %s\n", sanitizeTerminalText(p))
 	}
@@ -315,4 +326,115 @@ func sanitizeTerminalText(s string) string {
 		}
 	}
 	return b.String()
+}
+
+const (
+	doctorSessionDirScanCap = 4096
+	doctorSessionReportCap  = 20
+	doctorSessionMaxBytes   = 8 * 1024 * 1024
+)
+
+type devmapSessionReportSummary struct {
+	QueryCount                   *int64 `json:"query_count"`
+	SessionQueryCount            *int64 `json:"session_query_count"`
+	SessionQueriedBeforeRotation bool   `json:"session_queried_before_rotation"`
+	UnreadableLines              int64  `json:"unreadable_lines"`
+}
+
+// devmapSessionTelemetryWarning performs a strictly read-only, bounded,
+// symlink-safe scan of recent DevMap session reports (`sessions/*.json`) and
+// returns a non-fatal warning when recent sessions recorded zero DevMap
+// queries. Never creates directories or files.
+func devmapSessionTelemetryWarning(root string) string {
+	stateDir := repomap.StateDir(root)
+	// Refuse symlinked state/codeintel/sessions directories.
+	for _, dir := range []string{
+		stateDir,
+		filepath.Join(stateDir, "codeintel"),
+		filepath.Join(stateDir, "codeintel", "sessions"),
+	} {
+		info, err := os.Lstat(dir)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return ""
+		}
+	}
+	sessionsDir := filepath.Join(stateDir, "codeintel", "sessions")
+	f, err := os.Open(sessionsDir)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+
+	entries, err := f.ReadDir(doctorSessionDirScanCap)
+	if err != nil && err != io.EOF {
+		return ""
+	}
+
+	type candidate struct {
+		name    string
+		modTime time.Time
+	}
+	var candidates []candidate
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".json") || name == "gaps.json" {
+			continue
+		}
+		if entry.Type()&os.ModeSymlink != 0 || !entry.Type().IsRegular() {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			continue
+		}
+		candidates = append(candidates, candidate{name: name, modTime: info.ModTime()})
+	}
+	if len(candidates) == 0 {
+		return ""
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].modTime.After(candidates[j].modTime)
+	})
+	if len(candidates) > doctorSessionReportCap {
+		candidates = candidates[:doctorSessionReportCap]
+	}
+
+	inspected := 0
+	zeroQuery := 0
+	for _, c := range candidates {
+		path := filepath.Join(sessionsDir, c.name)
+		info, err := os.Lstat(path)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() > doctorSessionMaxBytes {
+			continue
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var summary devmapSessionReportSummary
+		if err := json.Unmarshal(raw, &summary); err != nil {
+			continue
+		}
+		inspected++
+		if sessionReportIsZeroQuery(summary) {
+			zeroQuery++
+		}
+	}
+	if zeroQuery == 0 {
+		return ""
+	}
+	return fmt.Sprintf(
+		"%d of the %d most recent DevMap session report(s) recorded zero DevMap queries; run `devmap doctor` to check hooks and attribution",
+		zeroQuery, inspected,
+	)
+}
+
+func sessionReportIsZeroQuery(s devmapSessionReportSummary) bool {
+	if s.SessionQueriedBeforeRotation || s.UnreadableLines > 0 {
+		return false
+	}
+	if s.SessionQueryCount != nil {
+		return *s.SessionQueryCount == 0
+	}
+	return s.QueryCount != nil && *s.QueryCount == 0
 }
