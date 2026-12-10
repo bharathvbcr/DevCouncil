@@ -877,11 +877,29 @@ impl Store {
         // version over a peer's completed upgrade. Failure rolls back the whole
         // migration; no reader can observe a partially upgraded schema.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::migrate_locked(&tx, store)?;
+        Self::migrate_locked(&tx, store, false)?;
         tx.commit()
     }
 
-    fn migrate_locked(conn: &Connection, store: &str) -> Result<()> {
+    pub(super) fn migrate_tolerating_full_text_damage(
+        conn: &mut Connection,
+        store: &str,
+    ) -> Result<Option<String>> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::migrate_locked(&tx, store, true)?;
+        tx.commit()?;
+        // Probe `nodes_fts` after committing the migration transaction: when
+        // `nodes_fts_config` is damaged, instantiating the FTS5 virtual table
+        // inside an open write transaction causes SQLite's `COMMIT` itself to
+        // fail with `SQLITE_CORRUPT` even though no pages were dirtied.
+        Ok(Self::validate_schema_naming_index_damage(conn)?.map(|damage| damage.to_string()))
+    }
+
+    fn migrate_locked(
+        conn: &Connection,
+        store: &str,
+        tolerate_full_text_damage: bool,
+    ) -> Result<Option<String>> {
         let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if !Self::schema_is_migratable(version) {
             return Err(Self::unsupported_schema(store, version));
@@ -950,7 +968,7 @@ impl Store {
                 &format!("PRAGMA user_version = {}", CURRENT_SCHEMA_VERSION),
                 [],
             )?;
-            return Ok(());
+            return Ok(None);
         }
         if version == 3 {
             let tx = conn;
@@ -1395,8 +1413,13 @@ impl Store {
         Self::heal_extraction_encoding(conn)?;
         Self::heal_declared_indexes(conn)?;
         Self::stamp_reader_compat(conn)?;
-        Self::validate_schema(conn)?;
-        Ok(())
+        if tolerate_full_text_damage {
+            Self::validate_schema_without_full_text(conn)?;
+            Ok(None)
+        } else {
+            Self::validate_schema(conn)?;
+            Ok(None)
+        }
     }
 }
 
