@@ -209,7 +209,7 @@ pub(crate) fn emit_truncation(
     }
 }
 
-pub(crate) fn emit_search(resp: &devmap_query::Response<devmap_query::SymbolHit>) {
+pub(crate) fn emit_search(resp: &devmap_query::Response<devmap_query::SymbolHit>, verbose: bool) {
     if let ResolutionAvailability::Unavailable { reason } = &resp.resolution {
         emit_unavailable(reason);
         return;
@@ -232,6 +232,10 @@ pub(crate) fn emit_search(resp: &devmap_query::Response<devmap_query::SymbolHit>
         resp.truncated,
         Some(WIDEN_BUDGET),
     );
+    emit_honesty_summary(&resp.effective_honesty(), verbose);
+    if let Some(note) = &resp.note {
+        outln!("note: {note}");
+    }
 }
 
 /// One line naming what a scoped answer was ranked over, so a short list in
@@ -284,60 +288,89 @@ fn symbol_id(file: &str, symbol: &str) -> String {
     }
 }
 
-/// Characters of a `walk_incomplete` reason kept in the one-line text form.
+/// Characters of a caveat message kept in the compact text form.
 const WALK_INCOMPLETE_TEXT_CHARS: usize = 160;
 
-/// The text-mode form of a `walk_incomplete` reason: its first clause on one
-/// line, with the flags that carry the whole of it. The reason is a paragraph
-/// of several coverage clauses (up to a thousand characters) and every
-/// command repeated it; `--json` and `--verbose` keep it whole.
-fn walk_incomplete_line(reason: &str, verbose: bool) -> String {
-    if verbose {
-        return format!("warning: {reason}");
+/// Render a structured [`devmap_query::HonestySummary`] into text-mode lines.
+///
+/// `note:` is reserved strictly for a standalone depth-only stop (no warnings
+/// and no other caveats). Whenever any warning caveat is present — including a
+/// depth stop paired with a coverage gap — every active caveat is rendered with
+/// `warning:` so no caveat is silently dropped or downgraded to `note:`.
+pub(crate) fn honesty_lines(summary: &devmap_query::HonestySummary, verbose: bool) -> Vec<String> {
+    if summary.is_empty() {
+        return Vec::new();
     }
-    let flat = reason.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut clauses = flat.split(';').map(str::trim).filter(|c| !c.is_empty());
-    let first = clauses.next().unwrap_or("");
-    // A walk whose only stop was the depth the caller asked for went exactly
-    // as deep as asked. Said as "did not complete … a lower bound", agents
-    // read it as an unreliable answer and re-derived it with grep (measured
-    // in benchmarks/agenttokens, PREREG.md). It is not called complete: a
-    // budget cut or an unbound call site is reported on its own line. The
-    // JSON keeps the full reason.
-    if let Some(depth) = first.strip_prefix("the walk did not complete: stopped at depth ") {
-        if depth.chars().all(|c| c.is_ascii_digit()) && !depth.is_empty() {
-            let rest = clauses
-                .filter(|c| *c != "the result is a lower bound, not the full blast radius")
-                .count();
-            let more = if rest > 0 {
-                format!("; +{rest} more caveats (full detail: --verbose or --json)")
+    if let Some(depth) = summary.depth_only() {
+        let line = if verbose {
+            format!("note: {}", summary.caveats[0].message())
+        } else {
+            format!("note: stopped at the requested depth {depth}; raise --depth to walk further")
+        };
+        return vec![line];
+    }
+    summary
+        .caveats
+        .iter()
+        .map(|caveat| {
+            if verbose {
+                return format!("warning: {}", caveat.message());
+            }
+            if let devmap_query::HonestyCaveat::DepthStop { depth, .. } = caveat {
+                return format!(
+                    "warning: stopped at the requested depth {depth}; raise --depth to walk further"
+                );
+            }
+            let raw = caveat.message();
+            let multiline = raw.contains('\n');
+            let flat = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+            let over_len = flat.chars().count() > WALK_INCOMPLETE_TEXT_CHARS;
+            if over_len {
+                let head: String = flat.chars().take(WALK_INCOMPLETE_TEXT_CHARS).collect();
+                format!(
+                    "warning: {}… (full detail: --verbose or --json)",
+                    head.trim_end()
+                )
+            } else if multiline {
+                format!("warning: {flat} (full detail: --verbose or --json)")
             } else {
-                String::new()
-            };
-            return format!(
-                "note: stopped at the requested depth {depth}; raise --depth to walk further{more}"
-            );
-        }
-    }
-    let dropped = clauses.count();
-    let clipped = if first.chars().count() > WALK_INCOMPLETE_TEXT_CHARS {
-        let head: String = first.chars().take(WALK_INCOMPLETE_TEXT_CHARS).collect();
-        format!("{}…", head.trim_end())
-    } else {
-        first.to_string()
-    };
-    let more = if dropped > 0 {
-        format!("+{dropped} more caveats; ")
-    } else {
-        String::new()
-    };
-    format!("warning: {clipped} ({more}full detail: --verbose or --json)")
+                format!("warning: {flat}")
+            }
+        })
+        .collect()
 }
 
-/// Print the text-mode `walk_incomplete` line; `verbose` is the CLI's
-/// `--verbose`, which keeps the whole reason.
+/// Print all lines of a [`devmap_query::HonestySummary`].
+pub(crate) fn emit_honesty_summary(summary: &devmap_query::HonestySummary, verbose: bool) {
+    for line in honesty_lines(summary, verbose) {
+        outln!("{line}");
+    }
+}
+
+/// Print all lines of a [`devmap_query::HonestySummary`] with a sub-section
+/// prefix (for example `"related tests"` in `ask --evidence`).
+pub(crate) fn emit_honesty_summary_prefixed(
+    prefix: &str,
+    summary: &devmap_query::HonestySummary,
+    verbose: bool,
+) {
+    for line in honesty_lines(summary, verbose) {
+        if let Some(rest) = line.strip_prefix("note: ") {
+            outln!("note: {prefix}: {rest}");
+        } else if let Some(rest) = line.strip_prefix("warning: ") {
+            outln!("warning: {prefix}: {rest}");
+        } else {
+            outln!("{prefix}: {line}");
+        }
+    }
+}
+
+/// Print a legacy `walk_incomplete` reason through [`emit_honesty_summary`].
 pub(crate) fn emit_walk_incomplete(reason: &str, verbose: bool) {
-    outln!("{}", walk_incomplete_line(reason, verbose));
+    emit_honesty_summary(
+        &devmap_query::HonestySummary::from_legacy_reason(reason),
+        verbose,
+    );
 }
 
 pub(crate) fn emit_edges(
@@ -379,9 +412,7 @@ pub(crate) fn emit_edges(
     // Distinct from the truncation line, which describes the token budget. This
     // one says the walk that produced `items` stopped before the graph ran out,
     // so `total` is the size of a partial answer.
-    if let Some(reason) = &resp.walk_incomplete {
-        emit_walk_incomplete(reason, verbose);
-    }
+    emit_honesty_summary(&resp.effective_honesty(), verbose);
     // Information about a complete answer, not a defect in it: no `warning:`.
     if let Some(note) = &resp.note {
         outln!("note: {note}");
@@ -426,9 +457,7 @@ pub(crate) fn emit_blast_radius(radius: &devmap_query::BlastRadius, verbose: boo
         radius.layers.truncated,
         Some(WIDEN_BUDGET),
     );
-    if let Some(reason) = &radius.layers.walk_incomplete {
-        emit_walk_incomplete(reason, verbose);
-    }
+    emit_honesty_summary(&radius.layers.effective_honesty(), verbose);
 }
 
 #[cfg(test)]
@@ -530,67 +559,70 @@ mod tests {
         assert_eq!(bare, "shown 20 of 117 (97 hidden)");
     }
 
-    /// A multi-line, multi-clause reason prints as exactly one line in text
-    /// mode and points at the flags that show the rest; `--verbose` keeps all.
+    /// `HonestySummary` renders depth-only stops as `note:` and never
+    /// downgrades multi-caveat depth stops or coverage warnings to `note:`.
     #[test]
-    fn a_walk_incomplete_reason_prints_as_one_line_in_text_mode() {
-        let reason = "the walk did not complete: stopped at depth 3; the result is a lower bound, \
-                      not the full blast radius; the analysis is partial: call extraction did not \
-                      cover the whole corpus:\n1 file(s) failed to parse,\n6 recovered by pattern";
-        let line = walk_incomplete_line(reason, false);
-        assert!(!line.contains('\n'), "{line:?}");
-        // A stop at the requested depth is said as exactly that, not as an
-        // incomplete answer; the lower-bound clause is what that sentence
-        // replaces, and the other clause is still counted rather than hidden.
-        assert!(
-            line.starts_with("note: stopped at the requested depth 3; raise --depth"),
-            "{line}"
+    fn honesty_summary_renders_depth_only_as_note_and_warnings_without_downgrade() {
+        let mut depth_only = devmap_query::HonestySummary::default();
+        depth_only.push(devmap_query::HonestyCaveat::DepthStop {
+            depth: 3,
+            message: "the walk did not complete: stopped at depth 3; the result is a lower bound, \
+                      not the full blast radius"
+                .into(),
+        });
+        let lines = honesty_lines(&depth_only, false);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines[0],
+            "note: stopped at the requested depth 3; raise --depth to walk further"
         );
-        assert!(
-            line.contains("--verbose") && line.contains("--json"),
-            "{line}"
+
+        let mut depth_plus_gap = depth_only.clone();
+        depth_plus_gap.push_coverage_gap(
+            devmap_query::HonestyCategory::ParseFailure,
+            Some(1),
+            "the analysis is partial: call extraction did not cover the whole corpus:\n1 file(s) failed to parse,\n6 recovered by pattern",
         );
-        assert!(line.len() < reason.len(), "{line}");
-        assert!(line.contains("+1 more caveats"), "{line}");
-        // A stop that is not the caller's own depth keeps the warning form.
-        let capped =
-            "the walk did not complete: stopped at 500 nodes; the result is a lower bound, \
-                      not the full blast radius; the analysis is partial";
-        let line = walk_incomplete_line(capped, false);
+        let lines = honesty_lines(&depth_plus_gap, false);
+        assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(
-            line.starts_with("warning: the walk did not complete"),
-            "{line}"
-        );
-        assert!(line.contains("+2 more caveats"), "{line}");
-        // A reason with a single clause drops nothing and claims nothing.
-        let single = walk_incomplete_line("the walk did not complete: stopped at depth 3", false);
-        assert!(!single.contains("more caveat"), "{single}");
-        assert!(
-            single.starts_with("note: stopped at the requested depth 3"),
-            "{single}"
-        );
-        let mixed = walk_incomplete_line(
-            "the walk did not complete: stopped at depth 3, stopped at 500 nodes",
-            false,
+            lines.iter().all(|line| line.starts_with("warning:")),
+            "multi-caveat depth stop must not downgrade to note: {lines:?}"
         );
         assert!(
-            mixed.starts_with("warning:"),
-            "a node cap is not the caller's depth: {mixed}"
+            lines[0].contains("stopped at the requested depth 3"),
+            "{lines:?}"
         );
+        assert!(lines[1].contains("1 file(s) failed to parse"), "{lines:?}");
+        assert!(!lines[1].contains('\n'), "{lines:?}");
+        assert!(
+            lines[1].contains("--verbose") && lines[1].contains("--json"),
+            "{lines:?}"
+        );
+
+        let mut capped = devmap_query::HonestySummary::default();
+        capped.push(devmap_query::HonestyCaveat::WalkCap {
+            category: devmap_query::HonestyCategory::NodeLimit,
+            count: Some(500),
+            message: "the walk did not complete: stopped at 500 nodes".into(),
+        });
+        let lines = honesty_lines(&capped, false);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("warning:"), "{lines:?}");
     }
 
-    /// `--verbose` reaches the renderer as a parameter and keeps the whole
-    /// reason: every clause, in order, with its original line breaks.
+    /// `--verbose` keeps every caveat's full message, including line breaks.
     #[test]
-    fn a_verbose_walk_incomplete_prints_the_whole_reason() {
+    fn a_verbose_honesty_summary_prints_the_whole_message() {
         let reason = "first clause; second clause;\nthird clause";
+        let summary = devmap_query::HonestySummary::from_legacy_reason(reason);
         assert_eq!(
-            walk_incomplete_line(reason, true),
-            format!("warning: {reason}")
+            honesty_lines(&summary, true),
+            vec![format!("warning: {reason}")]
         );
         assert_ne!(
-            walk_incomplete_line(reason, false),
-            walk_incomplete_line(reason, true)
+            honesty_lines(&summary, false),
+            honesty_lines(&summary, true)
         );
     }
 

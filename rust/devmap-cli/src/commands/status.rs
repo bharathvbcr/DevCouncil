@@ -480,7 +480,7 @@ pub(crate) fn store_status_fields(
         // `parser.c` against a 1 MiB ceiling — from a broken one without
         // opening the database. Rendered by `devmap_serve::coverage_gaps_json`,
         // shared with the daemon's own `status`.
-        "coverage_gaps": devmap_serve::coverage_gaps_json(&status),
+        "coverage_gaps": devmap_store::CoverageGapSummary::from_store_status(&status),
         "policy_rule_set": status.policy_rule_set,
         "policy_stamp_current": status.policy_stamp_current,
         // The budget-refused subset of `coverage_gaps.parse_failed`, capped

@@ -276,6 +276,7 @@ mod tests {
                 tokens_used: 0,
                 resolution: devmap_query::ResolutionAvailability::Available,
                 walk_incomplete: None,
+                honesty: devmap_query::HonestySummary::default(),
                 rungs: None,
                 dead_clusters: clusters,
                 dead_clusters_truncated: 0,
