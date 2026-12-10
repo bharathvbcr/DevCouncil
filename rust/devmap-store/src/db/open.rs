@@ -357,6 +357,7 @@ impl Store {
             read_only: true,
             full_text_damage,
             repo_root_override: None,
+            latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -548,6 +549,7 @@ impl Store {
             read_only,
             full_text_damage: None,
             repo_root_override: None,
+            latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1452,6 +1454,7 @@ impl Store {
             read_only: true,
             full_text_damage: None,
             repo_root_override,
+            latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1475,6 +1478,7 @@ impl Store {
             read_only: false,
             full_text_damage: None,
             repo_root_override: None,
+            latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }
