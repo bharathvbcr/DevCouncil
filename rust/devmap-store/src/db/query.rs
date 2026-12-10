@@ -695,36 +695,48 @@ impl Store {
     /// that still decodes its document, so the answer never depends on who
     /// wrote the row. The test-harness judgement stays here, where it was.
     pub fn latest_test_entry_symbols(&self) -> Result<std::collections::HashSet<String>> {
-        use crate::payload_codec::{decode_value, entry_wiring_of_document};
-        let conn = lock_conn(&self.conn)?;
-        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
-            return Ok(std::collections::HashSet::new());
+        use crate::payload_codec::{entry_wiring_of_document, StoredDocument};
+        enum RawWiring {
+            WiringJson(String),
+            Document(StoredDocument),
+        }
+        let raw_rows = {
+            let conn = lock_conn(&self.conn)?;
+            let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+                return Ok(std::collections::HashSet::new());
+            };
+            // The CASE reads the document only for a row with no stored entry
+            // wiring; for every other row the column is never loaded.
+            let mut stmt = snapshot.prepare(
+                "SELECT p.entry_wiring_json, pa.path,
+                        CASE WHEN p.entry_wiring_json IS NULL THEN p.extraction_json END
+                 FROM generation_file_rows m
+                 JOIN file_payloads p ON p.payload_id = m.payload_id
+                 JOIN paths pa ON pa.id = m.file_id
+                 WHERE m.generation_id = ?1
+                   AND (p.entry_wiring_json IS NULL OR p.entry_wiring_json <> '[]')",
+            )?;
+            let rows = stmt.query_map(params![gen], |row| {
+                let path: String = row.get(1)?;
+                let raw = match row.get::<_, Option<String>>(0)? {
+                    Some(json) => RawWiring::WiringJson(json),
+                    None => {
+                        RawWiring::Document(StoredDocument::from_value(row.get_ref(2)?, &path)?)
+                    }
+                };
+                Ok((raw, path))
+            })?;
+            rows.collect::<Result<Vec<_>>>()?
         };
-        // The CASE reads the document only for a row with no stored entry
-        // wiring; for every other row the column is never loaded.
-        let mut stmt = snapshot.prepare(
-            "SELECT p.entry_wiring_json, pa.path,
-                    CASE WHEN p.entry_wiring_json IS NULL THEN p.extraction_json END
-             FROM generation_file_rows m
-             JOIN file_payloads p ON p.payload_id = m.payload_id
-             JOIN paths pa ON pa.id = m.file_id
-             WHERE m.generation_id = ?1
-               AND (p.entry_wiring_json IS NULL OR p.entry_wiring_json <> '[]')",
-        )?;
-        let rows = stmt.query_map(params![gen], |row| {
-            let path: String = row.get(1)?;
-            let json = match row.get::<_, Option<String>>(0)? {
-                Some(json) => json,
-                None => {
-                    let document = decode_value(row.get_ref(2)?, &path)?;
+        let mut symbols = std::collections::HashSet::new();
+        for (raw, path) in raw_rows {
+            let json = match raw {
+                RawWiring::WiringJson(json) => json,
+                RawWiring::Document(document) => {
+                    let document = document.into_json(&path)?;
                     entry_wiring_of_document(&document, &path)?
                 }
             };
-            Ok((json, path))
-        })?;
-        let mut symbols = std::collections::HashSet::new();
-        for row in rows {
-            let (json, path) = row?;
             let wiring: Vec<devmap_extract::model::WiringAnnotation> = serde_json::from_str(&json)
                 .map_err(|error| {
                     refusal(format!("stored wiring for {path} is invalid: {error}"))
@@ -750,37 +762,49 @@ impl Store {
 
     /// [`Self::latest_extractions`], abandoned when `stop` says so.
     ///
-    /// `stop` is asked before each row is decoded. The decode is the cost —
-    /// one JSON payload per file, with the connection held throughout — so a
-    /// caller that has stopped waiting must be able to give the connection
-    /// back between rows rather than after the whole generation. `None` means
-    /// stopped; an empty vector still means "no generation".
+    /// Raw stored payloads are fetched in a short snapshot and the connection
+    /// mutex is dropped before zstd decompression and JSON deserialization so
+    /// concurrent readers do not stall behind CPU-bound decoding. `stop` is
+    /// checked before each row is collected and before each payload is decoded
+    /// so a cancelled caller aborts promptly. `None` means stopped; an empty
+    /// vector still means "no generation".
     pub fn latest_extractions_until(
         &self,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Vec<Extraction>>> {
-        let conn = lock_conn(&self.conn)?;
-        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
-            return Ok(Some(Vec::new()));
+        let raw_rows = {
+            let conn = lock_conn(&self.conn)?;
+            let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+                return Ok(Some(Vec::new()));
+            };
+            let mut stmt = snapshot.prepare(
+                "SELECT f.extraction_json, p.path
+                 FROM generation_files f
+                 JOIN paths p ON p.id = f.file_id
+                 WHERE f.generation_id = ?1
+                 ORDER BY p.path",
+            )?;
+            let rows = stmt.query_map(params![gen], |row| {
+                let path: String = row.get(1)?;
+                let document =
+                    crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, &path)?;
+                Ok((document, path))
+            })?;
+            let mut collected = Vec::new();
+            for row in rows {
+                if stop() {
+                    return Ok(None);
+                }
+                collected.push(row?);
+            }
+            collected
         };
-        let mut stmt = snapshot.prepare(
-            "SELECT f.extraction_json, p.path
-             FROM generation_files f
-             JOIN paths p ON p.id = f.file_id
-             WHERE f.generation_id = ?1
-             ORDER BY p.path",
-        )?;
-        let rows = stmt.query_map(params![gen], |row| {
-            let path: String = row.get(1)?;
-            let json = crate::payload_codec::decode_value(row.get_ref(0)?, &path)?.into_owned();
-            Ok((json, path))
-        })?;
-        let mut extractions = Vec::new();
-        for row in rows {
+        let mut extractions = Vec::with_capacity(raw_rows.len());
+        for (document, path) in raw_rows {
             if stop() {
                 return Ok(None);
             }
-            let (json, path) = row?;
+            let json = document.into_json(&path)?;
             let extraction = serde_json::from_str(&json).map_err(|error| {
                 refusal(format!("stored extraction for {path} is invalid: {error}"))
             })?;
@@ -800,23 +824,26 @@ impl Store {
     /// is an addition, which is true but worth saying out loud rather than
     /// presenting as a diff against known content.
     pub fn latest_extraction_for_path(&self, path: &str) -> Result<Option<Extraction>> {
-        let conn = lock_conn(&self.conn)?;
-        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+        let document = {
+            let conn = lock_conn(&self.conn)?;
+            let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+                return Ok(None);
+            };
+            snapshot
+                .query_row(
+                    "SELECT f.extraction_json
+                     FROM generation_files f
+                     JOIN paths p ON p.id = f.file_id
+                     WHERE f.generation_id = ?1 AND p.path = ?2",
+                    params![gen, path],
+                    |row| crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, path),
+                )
+                .optional()?
+        };
+        let Some(document) = document else {
             return Ok(None);
         };
-        let json: Option<String> = snapshot
-            .query_row(
-                "SELECT f.extraction_json
-                 FROM generation_files f
-                 JOIN paths p ON p.id = f.file_id
-                 WHERE f.generation_id = ?1 AND p.path = ?2",
-                params![gen, path],
-                |row| Ok(crate::payload_codec::decode_value(row.get_ref(0)?, path)?.into_owned()),
-            )
-            .optional()?;
-        let Some(json) = json else {
-            return Ok(None);
-        };
+        let json = document.into_json(path)?;
         let extraction = serde_json::from_str(&json).map_err(|error| {
             refusal(format!("stored extraction for {path} is invalid: {error}"))
         })?;
