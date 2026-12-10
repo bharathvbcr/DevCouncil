@@ -118,7 +118,7 @@ impl Resolver {
                 name,
             ) {
                 if self.file_declares_as(&ext.file_path, &identity, kind_allowed) {
-                    return Some(self.reference_edge(
+                    return self.reference_edge(
                         ext,
                         &ext.file_path,
                         &identity,
@@ -127,7 +127,7 @@ impl Resolver {
                             target_symbol: identity.clone(),
                             target_file: ext.file_path.clone(),
                         },
-                    ));
+                    );
                 }
             }
         }
@@ -166,7 +166,7 @@ impl Resolver {
                     ) {
                         return None;
                     }
-                    return Some(self.reference_edge(
+                    return self.reference_edge(
                         ext,
                         &resolved_file,
                         &resolved_sym,
@@ -176,7 +176,7 @@ impl Resolver {
                             target_file: resolved_file.clone(),
                             imported_from: ext.file_path.clone(),
                         },
-                    ));
+                    );
                 }
                 bound_by_unfollowable_import = true;
             }
@@ -233,7 +233,7 @@ impl Resolver {
             return None;
         }
 
-        Some(self.reference_edge(
+        self.reference_edge(
             ext,
             target_f,
             target_identity,
@@ -243,7 +243,7 @@ impl Resolver {
                 target_file: target_f.clone(),
                 family: LangFamily::Rust,
             },
-        ))
+        )
     }
 
     fn resolve_rust_qualified_type(
@@ -400,13 +400,13 @@ impl Resolver {
                     &decl_symbol,
                     qualifier_label,
                 );
-                return Some(self.reference_edge(
+                return self.reference_edge(
                     ext,
                     module_file,
                     &decl_symbol,
                     reference,
                     resolution,
-                ));
+                );
             }
             if let Some((target_file, target_name)) = self
                 .rust_item_origin(module_file, target_scope_id, name, kind_allowed)
@@ -431,13 +431,13 @@ impl Resolver {
                     &target_symbol,
                     qualifier_label,
                 );
-                return Some(self.reference_edge(
+                return self.reference_edge(
                     ext,
                     &target_file,
                     &target_symbol,
                     reference,
                     resolution,
-                ));
+                );
             }
             return None;
         }
@@ -481,6 +481,6 @@ impl Resolver {
         }
         let resolution =
             Self::rust_module_resolution(caller, &target_file, &target_symbol, qualifier_label);
-        Some(self.reference_edge(ext, &target_file, &target_symbol, reference, resolution))
+        self.reference_edge(ext, &target_file, &target_symbol, reference, resolution)
     }
 }

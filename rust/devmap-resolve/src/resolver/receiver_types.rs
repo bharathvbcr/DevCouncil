@@ -1710,7 +1710,7 @@ impl Resolver {
             return Some(shape.clone());
         }
         if family == LangFamily::JsTs {
-            if let Some(ty) = Self::type_from_initializer_shape(shape) {
+            if let Some(ty) = Self::type_from_initializer_shape_for(Some(family), shape) {
                 return Some(ty);
             }
         }
