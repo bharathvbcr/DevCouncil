@@ -266,9 +266,9 @@ func TestTheLearnedTierWorksEndToEndAcrossTheBoundary(t *testing.T) {
 
 func TestExcludePathsSkipsExactFilesAndSupportsLargeLists(t *testing.T) {
 	files := map[string]string{
-		".env":          "needle secret\n",
-		"cfg/.env":      "needle nested secret\n",
-		"cfg/app.go":    "needle app\n",
+		".env":           "needle secret\n",
+		"cfg/.env":       "needle nested secret\n",
+		"cfg/app.go":     "needle app\n",
 		"src/visible.go": "needle visible\n",
 	}
 	root := scratchRepo(t, files)

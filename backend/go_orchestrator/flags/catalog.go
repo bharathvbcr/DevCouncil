@@ -487,8 +487,8 @@ func DefineHarnessFlags(r *Registry) error {
 		},
 		{
 			Key: LLMLocalToolSurface, Kind: KindEnum, Default: ToolSurfaceDynamic,
-			Values:  []string{ToolSurfaceFull, ToolSurfaceDynamic, ToolSurfaceCoreOnly},
-			Mutable: HumanOnly,
+			Values:      []string{ToolSurfaceFull, ToolSurfaceDynamic, ToolSurfaceCoreOnly},
+			Mutable:     HumanOnly,
 			Description: "Tool surface mode for local models: full (offer every registered tool), dynamic (start with a lean core working set and load extended tools on demand via devcouncil_search_tools / devcouncil_activate_tools), or core_only (offer only core edit-loop tools, omitting discovery and extended tools). Replaces the deprecated llm.local.core_tools_only and llm.local.dynamic_tools booleans.",
 		},
 		{

@@ -640,4 +640,3 @@ func TestOptionalEmptyDefaultEnum(t *testing.T) {
 		}
 	}
 }
-
