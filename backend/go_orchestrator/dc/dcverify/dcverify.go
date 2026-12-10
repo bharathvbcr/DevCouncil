@@ -39,6 +39,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -54,17 +55,6 @@ import (
 // it. It is declared here rather than at the call site so the message that
 // names the remedy and the code that reads it cannot drift apart.
 const BinaryEnv = "MANVI_VERIFY_BINARY"
-
-// SchemaVersion must match dcverify's `health.schema_version`. A mismatch is
-// refused rather than decoded through the wrong shape.
-const SchemaVersion = 1
-
-// identity is how the binary names itself to a health probe. A binary that
-// answers with anything else is some other program that happens to sit at the
-// configured path — dcstore's health names itself under "store" and this one
-// under "verifier", so a probe of the wrong path would otherwise read a
-// healthy reply from the wrong process.
-const identity = "dc-verify"
 
 // The gates a reply may attribute a finding to. Both are spelled by
 // dc-verify/src/rigor.rs and matched exactly: a gate this client does not know
@@ -155,12 +145,63 @@ const (
 	// reportable, not to capture a log.
 	maxStderr = 64 << 10
 
+	// defaultHealthTimeout bounds the health handshake probe.
+	defaultHealthTimeout = 10 * time.Second
+
+	// defaultHealthMaxOutput bounds the health handshake reply, which is a
+	// single small JSON object.
+	defaultHealthMaxOutput = 64 << 10
+
 	// waitDelay matches the other process boundaries. Killing a child does not
 	// unblock Wait while something still holds its stdout pipe.
 	waitDelay = 2 * time.Second
 )
 
-// Client runs the dcverify binary against one diff.
+// ErrTimeout is wrapped by TimeoutError when a dcverify invocation exceeds its
+// deadline. Callers can detect timeouts with errors.Is(err, dcverify.ErrTimeout).
+var ErrTimeout = errors.New("verifier timed out")
+
+// TimeoutError reports that a dcverify subprocess exceeded its configured bound.
+type TimeoutError struct {
+	Timeout time.Duration
+}
+
+func (e *TimeoutError) Error() string {
+	return fmt.Sprintf("verifier timed out after %s", e.Timeout)
+}
+
+func (e *TimeoutError) Unwrap() error { return ErrTimeout }
+
+// ExecRequest describes one bounded dcverify subprocess invocation.
+type ExecRequest struct {
+	Binary      string
+	Args        []string
+	Stdin       string
+	Timeout     time.Duration
+	StdoutLimit int
+	StderrLimit int
+}
+
+// ExecResult is the bounded output of one dcverify subprocess invocation.
+type ExecResult struct {
+	Stdout           []byte
+	Stderr           []byte
+	StdoutOverflowed bool
+	TimedOut         bool
+	Err              error
+}
+
+// Runner executes a dcverify subprocess. Hosts with custom process-group or
+// environment scrubbing policies (such as Manvi's runProc + childenv.Inherit)
+// inject a Runner on Client rather than re-implementing wire decoding.
+type Runner func(ctx context.Context, req ExecRequest) ExecResult
+
+// TimeoutFunc computes the invocation timeout for a given subcommand ("health",
+// "check", "evidence-check") and stdin payload. When nil on Client,
+// Client.effectiveTimeout() is used.
+type TimeoutFunc func(command string, stdin string) time.Duration
+
+// Client runs the dcverify binary against one diff or evidence bundle.
 type Client struct {
 	// Binary is the path to `dcverify`.
 	Binary string
@@ -168,8 +209,20 @@ type Client struct {
 	// absolute paths are reduced against it; without it the binary uses its own
 	// working directory, which a host driving it from elsewhere cannot rely on.
 	Root string
-	// Timeout bounds one invocation. Zero means defaultTimeout.
+	// Timeout bounds one invocation. Zero means defaultTimeout (or Lean-expanded
+	// timeout when DC_VERIFY_LEAN_KERNEL is set).
 	Timeout time.Duration
+	// TimeoutFunc optionally overrides per-request timeout calculation.
+	TimeoutFunc TimeoutFunc
+	// Runner optionally overrides subprocess execution (process groups, env
+	// scrubbing, capture caps). Nil uses the default proc.RunBounded runner.
+	Runner Runner
+	// HealthTimeout optionally overrides the health probe deadline. Zero means
+	// defaultHealthTimeout (10s).
+	HealthTimeout time.Duration
+	// HealthMaxOutput optionally overrides the health reply byte cap. Zero means
+	// defaultHealthMaxOutput (64 KiB).
+	HealthMaxOutput int
 
 	// maxOutput and maxStderr bound what one invocation may hand back, in
 	// bytes. They are fields rather than the constants they shadow so a test
@@ -230,25 +283,6 @@ type Request struct {
 	CoveragePath string
 }
 
-// Finding is one rigor finding: a gate, where it fired, and what it saw.
-type Finding struct {
-	Gate     string `json:"gate"`
-	Severity string `json:"severity"`
-	// Strength is how the gate knows: see the Strength* constants. A verifier
-	// predating the field leaves it empty, which validate refuses — an
-	// unlabelled finding would otherwise be indistinguishable from a proven
-	// one to any caller that reads the field at all.
-	Strength string `json:"strength"`
-	Path     string `json:"path"`
-	Line     int    `json:"line"`
-	// Evidence is what triggered the finding, already truncated by the verifier
-	// and — for a secret finding — already redacted there. It is carried
-	// verbatim rather than re-derived here: re-reading the line to quote it
-	// would put the unredacted secret back into the report.
-	Evidence string `json:"evidence"`
-	Message  string `json:"message"`
-}
-
 // Blocking reports whether this finding is one the verifier meant to block on.
 //
 // It reads the severity the gate assigned rather than inferring one from the
@@ -256,15 +290,6 @@ type Finding struct {
 // strictness by what the gate found, and a client that decided for itself would
 // be a second opinion nobody asked for.
 func (f Finding) Blocking() bool { return f.Severity == SeverityBlocking }
-
-// CoverageGap is one changed file whose added lines were not all executed.
-type CoverageGap struct {
-	Path string `json:"path"`
-	// AddedLines is how many lines the diff added to this file, so a caller can
-	// report the gap as a proportion rather than as a bare count.
-	AddedLines     int   `json:"added_lines"`
-	UncoveredLines []int `json:"uncovered_lines"`
-}
 
 // Coverage is the diff-versus-coverage answer, with the one fact that decides
 // whether any of it means anything attached to it.
@@ -288,53 +313,11 @@ type Coverage struct {
 	SkippedByType []string
 }
 
-// FileSubstance is one file's share of the substance measurement.
-type FileSubstance struct {
-	Path             string `json:"path"`
-	AddedLines       int    `json:"added_lines"`
-	SubstantiveLines int    `json:"substantive_lines"`
-}
-
-// Substance is how much of the diff is new work.
-//
-// Every other answer here is about something being *wrong* with a change. This
-// one is about there being anything in it: a diff of relocated functions, brace
-// lines and a regenerated lockfile trips no gate, produces no coverage gap
-// because moved code carries its moved tests, and arrives as `findings: []` —
-// which a caller reasonably reads as work having been done.
-//
-// It is a measurement and never a finding, and it has no Measured flag beside
-// it because there is no state in which it could not run: it needs only the
-// diff every other gate already read. Judged is the analogous distinction and a
-// weaker one — not "the gate did not run" but "the diff is too small for the
-// ratio to say anything", which is a fact about the input rather than about the
-// verifier.
-//
-// Low is decided by dc-verify, not here. The threshold is calibrated against
-// real history in the crate that owns the classification, and a second copy of
-// it on this side would be a second policy that disagrees the first time either
-// moves.
-type Substance struct {
-	AddedLines       int `json:"added_lines"`
-	SubstantiveLines int `json:"substantive_lines"`
-	Trivial          int `json:"trivial"`
-	Moved            int `json:"moved"`
-	Repeated         int `json:"repeated"`
-	Generated        int `json:"generated"`
-	// Judged reports whether the diff had enough added lines for the ratio to
-	// carry information. False means this measurement has nothing to say, which
-	// is not the same as saying the change is fine.
-	Judged bool `json:"judged"`
-	// Low reports whether a judged diff fell under the verifier's threshold.
-	// Always false when Judged is false.
-	Low   bool            `json:"low"`
-	Files []FileSubstance `json:"files"`
-}
-
 // Result is what the verifier returned.
 type Result struct {
-	OK    bool   `json:"ok"`
-	Error string `json:"error"`
+	OK            bool   `json:"ok"`
+	Error         string `json:"error"`
+	SchemaVersion int    `json:"schema_version"`
 
 	// Files is how many paths the diff touched: a rename counts its source
 	// and its destination, both of which scope classification judges.
@@ -356,12 +339,10 @@ type Result struct {
 	// StubASTParsedFiles is how many changed files the test-rigor checks ran
 	// on: files the stub checks parsed, in a language those checks exist for.
 	// A parsed Java or C# file is not counted, since no test check reads it.
-	// GatesRun names the test-rigor gates only when it is above zero. An older verifier sends
-	// no count, which reads as zero: it parsed nothing.
+	// GatesRun names the test-rigor gates only when it is above zero.
 	StubASTParsedFiles int `json:"stub_ast_parsed_files"`
 	// RunnerHijackChecked reports whether the verifier ran the runner_hijack
-	// gate on this invocation. Older verifiers or synthetic test replies omit
-	// the key, leaving it false so GatesRun never claims a gate that did not run.
+	// gate on this invocation.
 	RunnerHijackChecked bool `json:"runner_hijack_checked"`
 	// LeanTCBChecked reports whether the verifier audited at least one `.lean`
 	// file in this diff with the Lean 4 TCB soundness gate.
@@ -370,14 +351,12 @@ type Result struct {
 	// StubASTDegraded lists changed files, as "path: reason", that the stub
 	// checks could not analyse from the syntax tree (a syntax error, a source
 	// too large, a parse past its time budget) and read with the weaker line
-	// checks instead. A file listed here has not had the examination an
-	// unlisted one has, so the host reports the run degraded. An older
-	// verifier sends none, which reads as no degradation reported.
-	//
-	// The list also carries a binary file the secret scan could not read, as
-	// "path: secret scan skipped (binary file not read: reason)". SplitDegraded
-	// tells the two kinds apart.
+	// checks instead.
 	StubASTDegraded []string `json:"stub_ast_degraded"`
+
+	// BinaryScanDegraded lists binary diff paths whose working-tree bytes could
+	// not be read by the secret scanner, each with its structured path and reason.
+	BinaryScanDegraded []BinaryScanDegradedEntry `json:"binary_scan_degraded"`
 
 	// The coverage arrays as they arrive. Callers read Coverage instead, which
 	// carries the same data with the measured/unmeasured distinction that makes
@@ -386,41 +365,6 @@ type Result struct {
 	coverageUnmeasured    []string
 	coverageSkippedByType []string
 	coverageMeasured      bool
-}
-
-// wireResult is the reply exactly as dcverify prints it.
-//
-// It is separate from Result so the coverage fields cannot be read off the wire
-// by a caller: they reach Result only through Check, which is the one place
-// that knows whether a profile was supplied.
-type wireResult struct {
-	OK                    bool          `json:"ok"`
-	Error                 string        `json:"error"`
-	Files                 int           `json:"files"`
-	InScope               []string      `json:"in_scope"`
-	Orphans               []string      `json:"orphans"`
-	UntouchedPlanned      []string      `json:"untouched_planned"`
-	Findings              []Finding     `json:"findings"`
-	CoverageUnmeasured    []string      `json:"coverage_unmeasured"`
-	CoverageGaps          []CoverageGap `json:"coverage_gaps"`
-	CoverageSkippedByType []string      `json:"coverage_skipped_by_type"`
-	StubASTParsedFiles    int           `json:"stub_ast_parsed_files"`
-	RunnerHijackChecked   bool          `json:"runner_hijack_checked"`
-	LeanTCBChecked        bool          `json:"lean_tcb_checked"`
-	StubASTDegraded       []string      `json:"stub_ast_degraded"`
-	// A pointer so its ABSENCE is detectable. A verifier built before the
-	// substance gate existed emits no `substance` key, which decodes into a
-	// zero value — nought added lines, judged false — and that is
-	// indistinguishable from a real measurement of a diff too small to judge.
-	// A measurement that never ran must not read as one that ran and declined
-	// to conclude, so nil is refused in validate rather than defaulted.
-	//
-	// This is why the schema version does not move. A version bump would
-	// refuse an old binary too, but it would equally refuse a *new* binary
-	// paired with an older host for a field that host never reads, which is a
-	// cost the additive rule exists to avoid. Detecting the absent key is
-	// exact, and it fails in only the direction that is actually unsafe.
-	Substance *Substance `json:"substance"`
 }
 
 // stderrEchoLimit bounds how much of the verifier's stderr an error carries.
@@ -438,30 +382,6 @@ func boundedHead(b []byte, limit int) string {
 		cut--
 	}
 	return string(b[:cut]) + "…"
-}
-
-// BinaryScanSkippedMarker is what dcverify writes between a path and its
-// reason when the secret scan could not read a binary file. The wire's one
-// degradation list, stub_ast_degraded, carries both kinds of entry, and the
-// public JSON contract has no second key for them, so the kind is in the text.
-// It is the exact text of rust/dc-verify/src/bin/dcverify.rs
-// (BINARY_SCAN_SKIPPED); a test in this package pins the two together.
-const BinaryScanSkippedMarker = ": secret scan skipped ("
-
-// SplitDegraded separates StubASTDegraded into the files the stub checks read
-// with the weaker line checks and the binary files the secret scan could not
-// read. Both are degradations; they are different checks, and an operator told
-// "stub detection read N files" about a skipped credential scan cannot tell
-// that a binary file was never looked at.
-func SplitDegraded(entries []string) (stub, binaryScan []string) {
-	for _, entry := range entries {
-		if strings.Contains(entry, BinaryScanSkippedMarker) {
-			binaryScan = append(binaryScan, entry)
-		} else {
-			stub = append(stub, entry)
-		}
-	}
-	return stub, binaryScan
 }
 
 // Coverage returns the coverage answer together with whether it was measured.
@@ -544,12 +464,24 @@ func (c *Client) Check(ctx context.Context, req Request) (*Result, error) {
 	}
 
 	var wire wireResult
-	if err := c.run(ctx, args, req.Diff, &wire); err != nil {
+	if err := c.run(ctx, "check", args, req.Diff, c.outputBound(), &wire); err != nil {
 		return nil, err
+	}
+	if wire.SchemaVersion == nil {
+		return nil, fmt.Errorf(
+			"the verifier at %s returned no schema_version in check reply; expected schema %d. "+
+				"Rebuild it from this tree (`cargo build -p dc-verify --bin dcverify`) or point %s at a v%d binary",
+			c.Binary, SchemaVersion, BinaryEnv, SchemaVersion)
+	}
+	if *wire.SchemaVersion != SchemaVersion {
+		return nil, fmt.Errorf(
+			"%s check reply speaks schema %d, this harness speaks %d",
+			c.Binary, *wire.SchemaVersion, SchemaVersion)
 	}
 	out := &Result{
 		OK:                    wire.OK,
 		Error:                 wire.Error,
+		SchemaVersion:         *wire.SchemaVersion,
 		Files:                 wire.Files,
 		InScope:               wire.InScope,
 		Orphans:               wire.Orphans,
@@ -559,6 +491,7 @@ func (c *Client) Check(ctx context.Context, req Request) (*Result, error) {
 		RunnerHijackChecked:   wire.RunnerHijackChecked,
 		LeanTCBChecked:        wire.LeanTCBChecked,
 		StubASTDegraded:       wire.StubASTDegraded,
+		BinaryScanDegraded:    wire.BinaryScanDegraded,
 		coverageGaps:          wire.CoverageGaps,
 		coverageUnmeasured:    wire.CoverageUnmeasured,
 		coverageSkippedByType: wire.CoverageSkippedByType,
@@ -601,26 +534,97 @@ func encodePlanned(planned []string) (string, error) {
 
 // run is the one place this package execs the verifier.
 //
-// Both operations go through it so the bound, the caps, the group isolation
-// and — most of all — the refusal to read a reply as an answer unless it says
-// ok cannot be present at one call site and missing at the other.
-func (c *Client) run(ctx context.Context, args []string, stdin string, out any) error {
-	timeout := c.effectiveTimeout()
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+// Every command (health, check, evidence-check) goes through it so the bound,
+// the caps, the group isolation, strict unknown-field decoding and — most of
+// all — the refusal to read a reply as an answer unless it says ok cannot be
+// present at one call site and missing at another.
+func (c *Client) run(ctx context.Context, command string, args []string, stdin string, stdoutLimit int, out any) error {
+	timeout := c.timeoutFor(command, stdin)
+	if stdoutLimit <= 0 {
+		stdoutLimit = c.outputBound()
+	}
+
+	execReq := ExecRequest{
+		Binary:      c.Binary,
+		Args:        args,
+		Stdin:       stdin,
+		Timeout:     timeout,
+		StdoutLimit: stdoutLimit,
+		StderrLimit: c.stderrBound(),
+	}
+
+	var res ExecResult
+	if c.Runner != nil {
+		res = c.Runner(ctx, execReq)
+	} else {
+		res = defaultRun(ctx, execReq)
+	}
+
+	if res.TimedOut {
+		return &TimeoutError{Timeout: timeout}
+	}
+	if res.StdoutOverflowed {
+		// Refused rather than decoded from the prefix. A truncated reply can
+		// still be valid JSON — the findings array simply ends early — and
+		// accepting it would report a capped sample of the gates' findings as
+		// everything they found.
+		return fmt.Errorf("verifier produced more than %d bytes", stdoutLimit)
+	}
+
+	if err := decodeStrictJSON(res.Stdout, out); err != nil {
+		// Neither stream is echoed whole. The verifier reads a diff that may
+		// hold a credential, and what it printed instead of JSON is not known
+		// to be free of it; the error reaches the agent and the JSON report.
+		// A bounded head of stderr stays, because that is where the verifier's
+		// own diagnostics (a panic message) go, and the sizes say the rest.
+		if res.Err != nil {
+			return fmt.Errorf("verifier failed: %w (stderr, %d bytes: %s)", res.Err, len(res.Stderr), boundedHead(res.Stderr, stderrEchoLimit))
+		}
+		return fmt.Errorf("verifier returned unparseable output: %w (%d bytes on stdout)", err, len(res.Stdout))
+	}
+	// The OK flag is the only thing separating a real clean answer from a reply
+	// that decoded into a zero value — `{}` unmarshals without error, leaving
+	// every field at zero and the finding list empty.
+	if ok, reason := okOf(out); !ok {
+		if reason == "" {
+			reason = "no reason given"
+		}
+		return errors.New(reason)
+	}
+	return nil
+}
+
+func (c *Client) timeoutFor(command, stdin string) time.Duration {
+	if c.TimeoutFunc != nil {
+		if d := c.TimeoutFunc(command, stdin); d > 0 {
+			return d
+		}
+	}
+	if command == "health" {
+		if c.HealthTimeout > 0 {
+			return c.HealthTimeout
+		}
+		return defaultHealthTimeout
+	}
+	return c.effectiveTimeout()
+}
+
+func defaultRun(ctx context.Context, req ExecRequest) ExecResult {
+	ctx, cancel := context.WithTimeout(ctx, req.Timeout)
 	defer cancel()
 
-	// #nosec G204 -- c.Binary is the verifier this harness configured, and the
+	// #nosec G204 -- req.Binary is the verifier this harness configured, and the
 	// arguments are literals from this file plus paths the caller supplied as
 	// flag *values*. None of them is a command, and none reaches here from a
 	// model.
-	cmd := exec.CommandContext(ctx, c.Binary, args...)
+	cmd := exec.CommandContext(ctx, req.Binary, req.Args...)
 	// See proc.ConfigureGroup. The verifier spawns nothing today, which is
 	// exactly the argument that was made at the boundaries where a grandchild
 	// later appeared and held the pipe open past the deadline.
 	proc.ConfigureGroup(cmd)
-	cmd.Stdin = strings.NewReader(stdin)
-	stdout := &proc.CappedBuffer{Limit: c.outputBound()}
-	stderr := &proc.CappedBuffer{Limit: c.stderrBound()}
+	cmd.Stdin = strings.NewReader(req.Stdin)
+	stdout := &proc.CappedBuffer{Limit: req.StdoutLimit}
+	stderr := &proc.CappedBuffer{Limit: req.StderrLimit}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.WaitDelay = waitDelay
@@ -629,35 +633,34 @@ func (c *Client) run(ctx context.Context, args []string, stdin string, out any) 
 	if timedOut {
 		// RunBounded abandons the goroutine on a deadline, so the buffers may
 		// still be written. Nothing below reads them on this path.
-		return fmt.Errorf("verifier timed out after %s", timeout)
+		return ExecResult{TimedOut: true}
 	}
-	if stdout.Overflowed() {
-		// Refused rather than decoded from the prefix. A truncated reply can
-		// still be valid JSON — the findings array simply ends early — and
-		// accepting it would report a capped sample of the gates' findings as
-		// everything they found.
-		return fmt.Errorf("verifier produced more than %d bytes", c.outputBound())
+	return ExecResult{
+		Stdout:           stdout.Bytes(),
+		Stderr:           stderr.Bytes(),
+		StdoutOverflowed: stdout.Overflowed(),
+		Err:              runErr,
 	}
+}
 
-	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), out); err != nil {
-		// Neither stream is echoed whole. The verifier reads a diff that may
-		// hold a credential, and what it printed instead of JSON is not known
-		// to be free of it; the error reaches the agent and the JSON report.
-		// A bounded head of stderr stays, because that is where the verifier's
-		// own diagnostics (a panic message) go, and the sizes say the rest.
-		if runErr != nil {
-			return fmt.Errorf("verifier failed: %w (stderr, %d bytes: %s)", runErr, stderr.Len(), boundedHead(stderr.Bytes(), stderrEchoLimit))
-		}
-		return fmt.Errorf("verifier returned unparseable output: %w (%d bytes on stdout)", err, stdout.Len())
+// decodeStrictJSON decodes exactly one JSON object into out, rejecting unknown
+// fields, JSON null, and trailing tokens.
+func decodeStrictJSON(raw []byte, out any) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return errors.New("empty stdout")
 	}
-	// The OK flag is the only thing separating a real clean answer from a reply
-	// that decoded into a zero value — `null` and `{}` both unmarshal without
-	// error, leaving every field at zero and the finding list empty.
-	if ok, reason := okOf(out); !ok {
-		if reason == "" {
-			reason = "no reason given"
-		}
-		return errors.New(reason)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return errors.New("JSON null is not a valid verifier object")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(out); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return errors.New("unexpected trailing data after JSON object")
 	}
 	return nil
 }
@@ -807,6 +810,14 @@ func validate(out *Result) error {
 			}
 		}
 	}
+	for _, entry := range out.BinaryScanDegraded {
+		if strings.TrimSpace(entry.Path) == "" {
+			return errors.New("binary_scan_degraded entry has empty path")
+		}
+		if strings.TrimSpace(entry.Reason) == "" {
+			return fmt.Errorf("binary_scan_degraded entry for %s has empty reason", entry.Path)
+		}
+	}
 	return nil
 }
 
@@ -826,73 +837,154 @@ func validPath(path string) error {
 // okOf reads the ok flag and error text off whichever reply shape was decoded.
 //
 // A type switch rather than reflection or an interface on the wire structs:
-// there are two shapes, both defined in this file, and a switch that stops
-// compiling when a third is added is the behaviour wanted. Silently returning
-// true for an unknown shape is the one thing this must not do.
+// every supported reply shape is listed here, and a switch that stops compiling
+// or fails closed when a new one is added is the behaviour wanted.
 func okOf(out any) (bool, string) {
 	switch reply := out.(type) {
 	case *wireResult:
 		return reply.OK, reply.Error
-	case *healthReply:
+	case *HealthReply:
+		return reply.OK, reply.Error
+	case *EvidenceCheckResponse:
 		return reply.OK, reply.Error
 	default:
 		return false, "the client decoded a reply shape it does not know how to check"
 	}
 }
 
-// healthReply is the handshake a caller probes the binary with.
-type healthReply struct {
-	OK    bool   `json:"ok"`
-	Error string `json:"error"`
-	// Verifier names the binary that answered.
-	Verifier string `json:"verifier"`
-	// SchemaVersion is a pointer so an absent key is distinguishable from a
-	// zero. A version that silently decodes to 0 would read as "older than
-	// anything" and send this client down a compatibility path nobody chose.
-	SchemaVersion *int `json:"schema_version"`
+// Health queries `dcverify health` and returns the validated v2 handshake reply.
+func (c *Client) Health(ctx context.Context) (*HealthReply, error) {
+	if c == nil || c.Binary == "" {
+		return nil, ErrNoBinary
+	}
+
+	var health HealthReply
+	if err := c.run(ctx, "health", []string{"health"}, "", c.healthOutputBound(), &health); err != nil {
+		return nil, err
+	}
+	if health.Verifier != identity {
+		return nil, fmt.Errorf("%s identified itself as %q, not %q", c.Binary, health.Verifier, identity)
+	}
+	if health.SchemaVersion == nil {
+		return nil, fmt.Errorf("%s reported no schema_version, so this harness cannot tell whether it "+
+			"speaks schema %d", c.Binary, SchemaVersion)
+	}
+	if *health.SchemaVersion != SchemaVersion {
+		return nil, fmt.Errorf("%s speaks schema %d, this harness speaks %d",
+			c.Binary, *health.SchemaVersion, SchemaVersion)
+	}
+	return &health, nil
 }
 
 // Available reports whether the verifier can be reached, by asking it to
 // identify itself rather than by the absence of an error.
-//
-// It does not check `evidence_schema_versions`. That field advertises the
-// evidence-bundle protocol, which this client does not speak — it drives
-// `check` only — and asserting a version nothing here reads would be a
-// compatibility claim with no code behind it. The binary's own interop test
-// holds that field to protocols/evidence/v1.md.
 func (c *Client) Available(ctx context.Context) error {
-	if c == nil || c.Binary == "" {
-		return ErrNoBinary
-	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
+	_, err := c.Health(ctx)
+	return err
+}
 
-	var health healthReply
-	if err := c.run(ctx, []string{"health"}, "", &health); err != nil {
-		return err
+// EvidenceCheck runs `dcverify evidence-check` over an independent contract,
+// evidence bundle, and artifacts directory and returns the validated report.
+func (c *Client) EvidenceCheck(ctx context.Context, req EvidenceCheckRequest) (*EvidenceCheckResponse, error) {
+	if c == nil || c.Binary == "" {
+		return nil, ErrNoBinary
 	}
-	if health.Verifier != identity {
-		return fmt.Errorf("%s identified itself as %q, not %q", c.Binary, health.Verifier, identity)
+	if err := validateEvidenceCheckRequest(req); err != nil {
+		return nil, err
 	}
-	if health.SchemaVersion == nil {
-		return fmt.Errorf("%s reported no schema_version, so this harness cannot tell whether it "+
-			"speaks schema %d", c.Binary, SchemaVersion)
+	args := []string{
+		"evidence-check",
+		"--contract", req.Contract,
+		"--bundle", req.Bundle,
+		"--artifacts-root", req.ArtifactsRoot,
+		"--expected-contract-sha256", req.ExpectedContractSHA256,
+		"--expected-capability-sha256", req.ExpectedCapabilitySHA256,
+		"--expected-run-id", req.ExpectedRunID,
+		"--expected-session-id", req.ExpectedSessionID,
+		"--expected-epoch", strconv.FormatUint(req.ExpectedEpoch, 10),
 	}
-	if *health.SchemaVersion != SchemaVersion {
-		return fmt.Errorf("%s speaks schema %d, this harness speaks %d",
-			c.Binary, *health.SchemaVersion, SchemaVersion)
+	var reply EvidenceCheckResponse
+	if err := c.run(ctx, "evidence-check", args, "", c.outputBound(), &reply); err != nil {
+		return nil, err
+	}
+	if err := validateEvidenceCheckResponse(c.Binary, &reply); err != nil {
+		return nil, err
+	}
+	return &reply, nil
+}
+
+func validateEvidenceCheckRequest(req EvidenceCheckRequest) error {
+	for _, field := range []struct{ name, val string }{
+		{"contract", req.Contract},
+		{"bundle", req.Bundle},
+		{"artifacts_root", req.ArtifactsRoot},
+		{"expected_contract_sha256", req.ExpectedContractSHA256},
+		{"expected_capability_sha256", req.ExpectedCapabilitySHA256},
+		{"expected_run_id", req.ExpectedRunID},
+		{"expected_session_id", req.ExpectedSessionID},
+	} {
+		if strings.TrimSpace(field.val) == "" {
+			return fmt.Errorf("evidence-check request missing %s", field.name)
+		}
+	}
+	if req.ExpectedEpoch < 1 {
+		return fmt.Errorf("evidence-check request expected_epoch must be >= 1, got %d", req.ExpectedEpoch)
 	}
 	return nil
 }
 
-// outputBound and stderrBound resolve the per-invocation caps, so a zero-valued
-// Client built by a caller that did not go through New is bounded rather than
-// unbounded. A cap that defaults to "none" is the failure the cap exists for.
+func validEvidenceVerdict(v string) bool {
+	switch v {
+	case EvidenceVerdictPassed, EvidenceVerdictFailed, EvidenceVerdictIncomplete:
+		return true
+	default:
+		return false
+	}
+}
+
+func validateEvidenceCheckResponse(binary string, reply *EvidenceCheckResponse) error {
+	if reply.EvidenceSchemaVersion == nil {
+		return fmt.Errorf("%s evidence-check returned no evidence_schema_version", binary)
+	}
+	if *reply.EvidenceSchemaVersion != EvidenceSchemaVersion {
+		return fmt.Errorf("%s evidence-check speaks schema %d, this harness speaks %d",
+			binary, *reply.EvidenceSchemaVersion, EvidenceSchemaVersion)
+	}
+	if !validEvidenceVerdict(reply.Verdict) {
+		return fmt.Errorf("%s evidence-check returned unknown verdict %q", binary, reply.Verdict)
+	}
+	for _, cr := range reply.Criteria {
+		if !validEvidenceVerdict(cr.Verdict) {
+			return fmt.Errorf("%s evidence-check criterion %q returned unknown verdict %q", binary, cr.ID, cr.Verdict)
+		}
+	}
+	for _, iss := range reply.Issues {
+		if !validEvidenceVerdict(iss.Verdict) {
+			return fmt.Errorf("%s evidence-check issue %q returned unknown verdict %q", binary, iss.Code, iss.Verdict)
+		}
+	}
+	return nil
+}
+
+// outputBound, healthOutputBound and stderrBound resolve the per-invocation
+// caps, so a zero-valued Client built by a caller that did not go through New
+// is bounded rather than unbounded. A cap that defaults to "none" is the
+// failure the cap exists for.
 func (c *Client) outputBound() int {
 	if c.maxOutput <= 0 {
 		return maxOutput
 	}
 	return c.maxOutput
+}
+
+func (c *Client) healthOutputBound() int {
+	if c.HealthMaxOutput > 0 {
+		return c.HealthMaxOutput
+	}
+	if c.maxOutput > 0 && c.maxOutput < defaultHealthMaxOutput {
+		return c.maxOutput
+	}
+	return defaultHealthMaxOutput
 }
 
 func (c *Client) stderrBound() int {

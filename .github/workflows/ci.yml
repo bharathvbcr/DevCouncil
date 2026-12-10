@@ -71,6 +71,9 @@ jobs:
       - name: Script tests
         run: npm run test:scripts
 
+      - name: dcverify wire bindings
+        run: npm run check:dcverify-wire
+
       - name: Release identity
         run: |
           set -euo pipefail

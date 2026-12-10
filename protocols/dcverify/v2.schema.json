@@ -1,0 +1,517 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://devcouncil.dev/protocols/dcverify/v2.schema.json",
+  "title": "dcverify Wire Protocol v2",
+  "description": "Canonical request and response schemas for the dcverify JSON-on-stdio boundary (health, check, and evidence-check).",
+  "x-dcverify": {
+    "schema_version": 2,
+    "evidence_schema_version": 1,
+    "component_id": "dcverify",
+    "identity": "dc-verify"
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/health_response" },
+    { "$ref": "#/$defs/check_response" },
+    { "$ref": "#/$defs/evidence_check_response" },
+    { "$ref": "#/$defs/error_response" }
+  ],
+  "$defs": {
+    "error_response": {
+      "type": "object",
+      "description": "Diagnosed failure envelope emitted on stdout with exit code 2 when any command cannot run.",
+      "additionalProperties": false,
+      "required": ["ok", "error"],
+      "properties": {
+        "ok": {
+          "type": "boolean",
+          "const": false
+        },
+        "error": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "health_request": {
+      "type": "object",
+      "description": "CLI invocation parameters for `dcverify health`.",
+      "additionalProperties": false,
+      "required": ["command"],
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "health"
+        }
+      }
+    },
+    "health_response": {
+      "type": "object",
+      "description": "Handshake response from `dcverify health`.",
+      "additionalProperties": false,
+      "required": [
+        "ok",
+        "id",
+        "component",
+        "version",
+        "verifier",
+        "schema_version",
+        "evidence_schema_versions"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean",
+          "const": true
+        },
+        "id": {
+          "type": "string",
+          "const": "dcverify"
+        },
+        "component": {
+          "type": "string",
+          "const": "dc-verify"
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "verifier": {
+          "type": "string",
+          "const": "dc-verify"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 2
+        },
+        "evidence_schema_versions": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    },
+    "check_request": {
+      "type": "object",
+      "description": "Logical input parameters for `dcverify check` (unified diff on stdin plus CLI flags).",
+      "additionalProperties": false,
+      "required": ["diff"],
+      "properties": {
+        "diff": {
+          "type": "string"
+        },
+        "planned": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "coverage_path": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        }
+      }
+    },
+    "finding": {
+      "type": "object",
+      "description": "One rigor gate finding carrying severity and evidence strength.",
+      "additionalProperties": false,
+      "required": [
+        "gate",
+        "severity",
+        "strength",
+        "path",
+        "line",
+        "evidence",
+        "message"
+      ],
+      "properties": {
+        "gate": {
+          "type": "string",
+          "enum": [
+            "stub_detection",
+            "secret_scan",
+            "assert_free_test",
+            "skipped_test",
+            "runner_hijack",
+            "lean_tcb",
+            "stub_allowed"
+          ]
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["blocking", "advisory"]
+        },
+        "strength": {
+          "type": "string",
+          "enum": ["proven", "observed", "derived"]
+        },
+        "path": {
+          "type": "string"
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "evidence": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "coverage_gap": {
+      "type": "object",
+      "description": "Changed file whose added lines were not all executed in the supplied coverage profile.",
+      "additionalProperties": false,
+      "required": ["path", "added_lines", "uncovered_lines"],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "added_lines": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "uncovered_lines": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    },
+    "file_substance": {
+      "type": "object",
+      "description": "Per-file share of the substance measurement.",
+      "additionalProperties": false,
+      "required": ["path", "added_lines", "substantive_lines"],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "added_lines": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "substantive_lines": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "substance": {
+      "type": "object",
+      "description": "Informativeness measurement partitioning added lines into substantive, trivial, moved, repeated, and generated classes.",
+      "additionalProperties": false,
+      "required": [
+        "added_lines",
+        "substantive_lines",
+        "trivial",
+        "moved",
+        "repeated",
+        "generated",
+        "judged",
+        "low",
+        "files"
+      ],
+      "properties": {
+        "added_lines": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "substantive_lines": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "trivial": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "moved": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "repeated": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "generated": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "judged": {
+          "type": "boolean"
+        },
+        "low": {
+          "type": "boolean"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/file_substance"
+          }
+        }
+      }
+    },
+    "binary_scan_degraded_entry": {
+      "type": "object",
+      "description": "Structured degradation record for a binary diff path whose working-tree bytes could not be secret-scanned.",
+      "additionalProperties": false,
+      "required": ["path", "reason"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "check_response": {
+      "type": "object",
+      "description": "Structured verification report returned by `dcverify check`.",
+      "additionalProperties": false,
+      "required": [
+        "ok",
+        "schema_version",
+        "files",
+        "stub_ast_parsed_files",
+        "runner_hijack_checked",
+        "lean_tcb_checked",
+        "in_scope",
+        "orphans",
+        "untouched_planned",
+        "findings",
+        "coverage_unmeasured",
+        "coverage_gaps",
+        "coverage_skipped_by_type",
+        "substance",
+        "stub_ast_degraded",
+        "binary_scan_degraded"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean",
+          "const": true
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 2
+        },
+        "files": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "stub_ast_parsed_files": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "runner_hijack_checked": {
+          "type": "boolean"
+        },
+        "lean_tcb_checked": {
+          "type": "boolean"
+        },
+        "in_scope": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "orphans": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "untouched_planned": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/finding"
+          }
+        },
+        "coverage_unmeasured": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "coverage_gaps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/coverage_gap"
+          }
+        },
+        "coverage_skipped_by_type": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "substance": {
+          "$ref": "#/$defs/substance"
+        },
+        "stub_ast_degraded": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "binary_scan_degraded": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/binary_scan_degraded_entry"
+          }
+        }
+      }
+    },
+    "evidence_check_request": {
+      "type": "object",
+      "description": "Named CLI flags for `dcverify evidence-check`.",
+      "additionalProperties": false,
+      "required": [
+        "contract",
+        "bundle",
+        "artifacts_root",
+        "expected_contract_sha256",
+        "expected_capability_sha256",
+        "expected_run_id",
+        "expected_session_id",
+        "expected_epoch"
+      ],
+      "properties": {
+        "contract": {
+          "type": "string",
+          "minLength": 1
+        },
+        "bundle": {
+          "type": "string",
+          "minLength": 1
+        },
+        "artifacts_root": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expected_contract_sha256": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expected_capability_sha256": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expected_run_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expected_session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expected_epoch": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "evidence_verdict": {
+      "type": "string",
+      "enum": ["passed", "failed", "incomplete"]
+    },
+    "evidence_criterion_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "required", "verdict", "reason"],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "verdict": {
+          "$ref": "#/$defs/evidence_verdict"
+        },
+        "reason": {
+          "type": "string"
+        }
+      }
+    },
+    "evidence_issue": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "verdict"],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "verdict": {
+          "$ref": "#/$defs/evidence_verdict"
+        }
+      }
+    },
+    "evidence_check_response": {
+      "type": "object",
+      "description": "Acceptance evaluation report returned by `dcverify evidence-check`.",
+      "additionalProperties": false,
+      "required": [
+        "ok",
+        "evidence_schema_version",
+        "verdict",
+        "contract_sha256",
+        "bundle_sha256",
+        "run_id",
+        "criteria",
+        "issues"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean",
+          "const": true
+        },
+        "evidence_schema_version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "verdict": {
+          "$ref": "#/$defs/evidence_verdict"
+        },
+        "contract_sha256": {
+          "type": "string"
+        },
+        "bundle_sha256": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "criteria": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/evidence_criterion_result"
+          }
+        },
+        "issues": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/evidence_issue"
+          }
+        }
+      }
+    }
+  }
+}

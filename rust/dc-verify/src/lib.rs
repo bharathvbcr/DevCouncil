@@ -22,6 +22,7 @@ pub mod json_stdout;
 pub mod rigor;
 pub mod stub_ast;
 pub mod substance;
+pub mod wire_gen;
 
 use std::fmt;
 
