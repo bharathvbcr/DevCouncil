@@ -56,6 +56,11 @@ type Client struct {
 	// from false to true, and only after a refusal that provably ran no
 	// command.
 	oneShot atomic.Bool
+
+	// noHandshake records that this binary supports `serve` but predates the
+	// `dcstore-serve/v1` session-start framing handshake, so subsequent
+	// sessions skip the handshake header cleanly.
+	noHandshake atomic.Bool
 }
 
 // New builds a client with a default timeout.
