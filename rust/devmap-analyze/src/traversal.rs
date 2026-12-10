@@ -161,7 +161,7 @@ pub trait GraphIndex {
     fn reverse(&self) -> bool;
     /// Edge ids incident to `node` in this index's direction, in graph order.
     /// Empty for a node the index does not know.
-    fn neighbors(&self, node: &str) -> &[u32];
+    fn neighbors(&self, node: &str) -> std::borrow::Cow<'_, [u32]>;
     /// The edge behind an id from [`Self::neighbors`].
     ///
     /// Called inside the neighbour sort, so it must stay cheap: field borrows,
@@ -262,8 +262,8 @@ impl GraphIndex for AdjacencyIndex<'_> {
         self.reverse
     }
 
-    fn neighbors(&self, node: &str) -> &[u32] {
-        self.adjacency.get(node).unwrap_or(&self.empty)
+    fn neighbors(&self, node: &str) -> std::borrow::Cow<'_, [u32]> {
+        std::borrow::Cow::Borrowed(self.adjacency.get(node).unwrap_or(&self.empty))
     }
 
     fn edge(&self, id: u32) -> EdgeView<'_> {

@@ -42,7 +42,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use devmap_extract::model::EdgeKind;
-use devmap_store::GenerationEdges;
+use devmap_store::EdgeIndex;
 use serde::{Deserialize, Serialize};
 
 use crate::cancel::{Cancel, QueryCancelled};
@@ -134,7 +134,7 @@ pub struct EvidencePack {
 pub fn assemble(
     response: Response<SymbolHit>,
     qualified: &[String],
-    edges: Option<&GenerationEdges>,
+    edges: Option<&EdgeIndex>,
     min_confidence: f32,
     test_symbols: &HashSet<String>,
     related_tests: Response<AffectedTest>,
@@ -245,7 +245,7 @@ pub fn assemble(
 /// reported for the other.
 fn relate(
     units: &mut [EvidenceUnit],
-    edges: &GenerationEdges,
+    edges: &EdgeIndex,
     min_confidence: f32,
     cancel: &Cancel,
 ) -> Result<(), QueryCancelled> {
@@ -261,8 +261,8 @@ fn relate(
         .collect();
     let mut calls: Vec<BTreeSet<String>> = vec![BTreeSet::new(); units.len()];
     let mut called_by: Vec<BTreeSet<String>> = vec![BTreeSet::new(); units.len()];
-    for id in 0..edges.len() as u32 {
-        cancel.check_every(id as usize)?;
+    for (checked, id) in edges.iter_ids().enumerate() {
+        cancel.check_every(checked)?;
         if edges.kind(id) != EdgeKind::Calls || !edges.admits(id, min_confidence) {
             continue;
         }

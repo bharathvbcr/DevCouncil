@@ -142,7 +142,14 @@ fn a_pruned_generation_mid_read_is_not_an_empty_namesake_read() {
     );
     let mut response: Response<()> = unavailable_response(ResolutionAvailability::Available);
     engine
-        .attach_unresolved_namesakes(old, &index, TARGET, 0.0, 0, &mut response)
+        .attach_unresolved_namesakes(
+            old,
+            &devmap_store::EdgeIndex::Base(index.clone()),
+            TARGET,
+            0.0,
+            0,
+            &mut response,
+        )
         .unwrap();
     assert!(
         response.unresolved_namesakes.is_none(),

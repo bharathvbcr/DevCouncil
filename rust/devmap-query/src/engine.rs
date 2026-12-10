@@ -2,7 +2,7 @@ use devmap_analyze::clones::group_clones;
 use devmap_analyze::traversal::{traverse_graph_indexed, TraversalLimits, TraversalStop};
 use devmap_extract::model::*;
 use devmap_resolve::model::*;
-use devmap_store::{GenerationEdges, Store, StoredEdge, StoredSymbol};
+use devmap_store::{EdgeIndex, Store, StoredEdge, StoredSymbol};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -244,13 +244,14 @@ impl<'a> StoreQueryEngine<'a> {
         }
     }
 
-    fn generation_edges_with_id(
-        &self,
-    ) -> anyhow::Result<Option<(u32, std::sync::Arc<GenerationEdges>)>> {
+    fn generation_edges_with_id(&self) -> anyhow::Result<Option<(u32, EdgeIndex)>> {
         if let Some(stacked) = self.stacked {
             stacked.generation_edges_with_id(&self.cancel)
         } else {
-            Ok(self.store.generation_edges_with_id()?)
+            Ok(self
+                .store
+                .generation_edges_with_id()?
+                .map(|(gen, index)| (gen, EdgeIndex::Base(index))))
         }
     }
 
@@ -675,12 +676,12 @@ impl<'a> StoreQueryEngine<'a> {
         let mut ids: Vec<u32> = Vec::new();
         let sources: BTreeSet<&(String, String)> = outbound_starts.iter().collect();
         for (symbol, file) in sources {
-            for id in index.from_source_symbol(symbol) {
-                if index.source_file(*id) == file
-                    && index.admits(*id, min_confidence)
-                    && index.confidence(*id) >= min_confidence
+            for id in index.from_source_symbol(symbol).iter().copied() {
+                if index.source_file(id) == file
+                    && index.admits(id, min_confidence)
+                    && index.confidence(id) >= min_confidence
                 {
-                    ids.push(*id);
+                    ids.push(id);
                 }
             }
         }
@@ -718,17 +719,17 @@ impl<'a> StoreQueryEngine<'a> {
         let mut inbound_ids: BTreeSet<u32> = BTreeSet::new();
         if edges.is_empty() {
             for (symbol, _) in &inbound_nodes {
-                for id in index.into_target_symbol(symbol) {
-                    if index.admits(*id, min_confidence)
-                        && index.confidence(*id) >= min_confidence
+                for id in index.into_target_symbol(symbol).iter().copied() {
+                    if index.admits(id, min_confidence)
+                        && index.confidence(id) >= min_confidence
                         && inbound_target.admits(
-                            index.source_file(*id),
-                            index.source_symbol(*id),
-                            index.target_file(*id),
-                            index.target_symbol(*id),
+                            index.source_file(id),
+                            index.source_symbol(id),
+                            index.target_file(id),
+                            index.target_symbol(id),
                         )
                     {
-                        inbound_ids.insert(*id);
+                        inbound_ids.insert(id);
                     }
                 }
             }
@@ -1322,13 +1323,13 @@ impl<'a> StoreQueryEngine<'a> {
     /// edges it reaches.
     fn resolved_edges(
         &self,
-        index: &GenerationEdges,
+        index: &EdgeIndex,
         min_confidence: f32,
     ) -> anyhow::Result<Vec<ResolvedEdge>> {
         let min_confidence = devmap_store::checked_min_confidence(min_confidence)?;
         let mut edges = Vec::new();
-        for id in 0..index.len() as u32 {
-            self.cancel.check_every(id as usize)?;
+        for (checked, id) in index.iter_ids().enumerate() {
+            self.cancel.check_every(checked)?;
             if !index.admits(id, min_confidence) {
                 continue;
             }
@@ -1348,7 +1349,7 @@ impl<'a> StoreQueryEngine<'a> {
     /// not on every question. The index is a snapshot of one generation: a
     /// build that lands mid-walk cannot mix two generations into one answer,
     /// and the next call after it gets the new one.
-    fn generation_edges(&self) -> anyhow::Result<Option<std::sync::Arc<GenerationEdges>>> {
+    fn generation_edges(&self) -> anyhow::Result<Option<EdgeIndex>> {
         Ok(self.generation_edges_with_id()?.map(|(_, index)| index))
     }
 
@@ -1432,7 +1433,7 @@ impl<'a> StoreQueryEngine<'a> {
     fn attach_unresolved_namesakes<T>(
         &self,
         generation: u32,
-        index: &GenerationEdges,
+        index: &EdgeIndex,
         target: &str,
         min_confidence: f32,
         token_budget: u32,
@@ -1628,8 +1629,8 @@ impl<'a> StoreQueryEngine<'a> {
     /// because there is only one implementation of it.
     fn traverse_over(
         &self,
-        index: &GenerationEdges,
-        direction: &devmap_store::DirectedEdges<'_>,
+        index: &EdgeIndex,
+        direction: &devmap_store::DirectedEdgeIndex<'_>,
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
@@ -1656,8 +1657,8 @@ impl<'a> StoreQueryEngine<'a> {
     /// shape for an answer whose other half is the edge list itself.
     fn traverse_walked(
         &self,
-        index: &GenerationEdges,
-        direction: &devmap_store::DirectedEdges<'_>,
+        index: &EdgeIndex,
+        direction: &devmap_store::DirectedEdgeIndex<'_>,
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
         band_budget: Option<u32>,
@@ -2362,7 +2363,7 @@ impl<'a> StoreQueryEngine<'a> {
     /// walk reached rather than what a budget left of it.
     fn blast_walk(
         &self,
-        index: &GenerationEdges,
+        index: &EdgeIndex,
         targets: &[String],
         max_depth: usize,
         min_confidence: f32,
@@ -3333,7 +3334,7 @@ impl<'a> StoreQueryEngine<'a> {
             } else {
                 (self.generation_edges()?, self.latest_test_entry_symbols()?)
             };
-            let (related_tests, coverage_gap, outside_scope) = match edges.as_deref() {
+            let (related_tests, coverage_gap, outside_scope) = match edges.as_ref() {
                 Some(edges) => self.evidence_related_tests(
                     edges,
                     &response,
@@ -3349,7 +3350,7 @@ impl<'a> StoreQueryEngine<'a> {
             // `called_by` — so its gap does too: the walk above asked about the
             // callers it could not follow, and this asks about the calls inside the
             // hits themselves.
-            let callee_gap = match edges.as_deref() {
+            let callee_gap = match edges.as_ref() {
                 Some(edges) => {
                     let hits: BTreeSet<(String, String)> = response
                         .items
@@ -3369,7 +3370,7 @@ impl<'a> StoreQueryEngine<'a> {
             let mut pack = crate::evidence::assemble(
                 response,
                 &qualified,
-                edges.as_deref(),
+                edges.as_ref(),
                 min_confidence,
                 &test_symbols,
                 related_tests,
@@ -3405,7 +3406,7 @@ impl<'a> StoreQueryEngine<'a> {
     #[allow(clippy::too_many_arguments)]
     fn evidence_related_tests(
         &self,
-        edges: &GenerationEdges,
+        edges: &EdgeIndex,
         response: &Response<SymbolHit>,
         qualified: &[String],
         test_symbols: &std::collections::HashSet<String>,
@@ -3621,8 +3622,8 @@ impl<'a> StoreQueryEngine<'a> {
         // Membership through a set: the linear scan this replaced was
         // O(nodes × edges) — every admitted edge searched the whole list twice.
         let mut known: std::collections::HashSet<String> = nodes.iter().cloned().collect();
-        for id in 0..edges.len() as u32 {
-            self.cancel.check_every(id as usize)?;
+        for (checked, id) in edges.iter_ids().enumerate() {
+            self.cancel.check_every(checked)?;
             if edges.kind(id) != EdgeKind::Calls || !edges.admits(id, min_confidence) {
                 continue;
             }

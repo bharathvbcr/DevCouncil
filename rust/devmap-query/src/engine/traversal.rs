@@ -5,7 +5,7 @@ use crate::cancel::Cancel;
 use crate::model::{BlastLayer, BlastRadius, ResolutionAvailability, UnresolvedNamesakes};
 use devmap_analyze::traversal::TraversalStop;
 use devmap_resolve::model::{LangFamily, ResolutionKind, ResolvedEdge};
-use devmap_store::GenerationEdges;
+use devmap_store::EdgeIndex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -131,7 +131,7 @@ pub(crate) fn node_id_of(file_path: &str, symbol_name: &str) -> String {
 /// answer may contain. An edge can pass the first and fail the second, and it
 /// did before, so it still must.
 pub(super) fn indexed_traversed_edges(
-    index: &GenerationEdges,
+    index: &EdgeIndex,
     traversal: &devmap_analyze::traversal::TraversalResult,
     min_confidence: f32,
     cancel: &Cancel,
@@ -152,16 +152,16 @@ pub(super) fn indexed_traversed_edges(
     let mut ids: Vec<u32> = Vec::new();
     for (checked, source) in sources.iter().enumerate() {
         cancel.check_every(checked)?;
-        for id in index.from_source_symbol(source) {
-            if !index.admits(*id, min_confidence) || index.confidence(*id) < min_confidence {
+        for id in index.from_source_symbol(source).iter().copied() {
+            if !index.admits(id, min_confidence) || index.confidence(id) < min_confidence {
                 continue;
             }
             if traversed.contains(&(
-                index.source_symbol(*id),
-                index.target_symbol(*id),
-                index.kind_label(*id),
+                index.source_symbol(id),
+                index.target_symbol(id),
+                index.kind_label(id),
             )) {
-                ids.push(*id);
+                ids.push(id);
             }
         }
     }
@@ -226,7 +226,7 @@ pub(super) fn family_of_path(path: &str) -> LangFamily {
 }
 
 pub(super) fn indexed_traversal_starts(
-    index: &GenerationEdges,
+    index: &EdgeIndex,
     target: &str,
     reverse: bool,
     min_confidence: f32,
@@ -245,19 +245,19 @@ pub(super) fn indexed_traversal_starts(
                 if !crate::query_match::symbol_matches(candidate, symbol) {
                     continue;
                 }
-                for id in group {
+                for id in group.iter().copied() {
                     let path = if reverse {
-                        index.target_file(*id)
+                        index.target_file(id)
                     } else {
-                        index.source_file(*id)
+                        index.source_file(id)
                     };
                     if crate::query_match::qualified_file_or_module_matches(
                         trimmed, candidate, path,
                     ) {
                         matched_by_file_or_module = true;
-                        ids.push(*id);
+                        ids.push(id);
                     } else if crate::query_match::scoped_symbol_matches(candidate, trimmed) {
-                        ids.push(*id);
+                        ids.push(id);
                     }
                 }
             }
@@ -271,7 +271,7 @@ pub(super) fn indexed_traversal_starts(
             for (checked, (candidate, group)) in index.files(reverse).enumerate() {
                 cancel.check_every(checked)?;
                 if crate::query_match::path_matches(candidate, path) {
-                    ids.extend_from_slice(group);
+                    ids.extend_from_slice(&group);
                 }
             }
             // `Thing.go` ends in a source extension, so it reads as a path — but
@@ -282,7 +282,7 @@ pub(super) fn indexed_traversal_starts(
                 for (checked, (candidate, group)) in index.symbols(reverse).enumerate() {
                     cancel.check_every(checked)?;
                     if crate::query_match::symbol_matches(candidate, path) {
-                        ids.extend_from_slice(group);
+                        ids.extend_from_slice(&group);
                     }
                 }
                 symbol_fallback = true;
@@ -292,7 +292,7 @@ pub(super) fn indexed_traversal_starts(
             for (checked, (candidate, group)) in index.symbols(reverse).enumerate() {
                 cancel.check_every(checked)?;
                 if crate::query_match::symbol_matches(candidate, name) {
-                    ids.extend_from_slice(group);
+                    ids.extend_from_slice(&group);
                 }
             }
             // A name that is no symbol may be a component: `MarkdownBody` is
@@ -303,7 +303,7 @@ pub(super) fn indexed_traversal_starts(
                 for (checked, (candidate, group)) in index.symbols(reverse).enumerate() {
                     cancel.check_every(checked)?;
                     if crate::query_match::component_file_matches(candidate, name) {
-                        ids.extend_from_slice(group);
+                        ids.extend_from_slice(&group);
                     }
                 }
             }
@@ -343,7 +343,7 @@ pub(super) fn indexed_traversal_starts(
 /// nothing matched but a component differs from the name only in case.
 /// `None` for a path, a qualified name or a name that needs neither.
 pub(super) fn component_note(
-    index: &GenerationEdges,
+    index: &EdgeIndex,
     target: &str,
     reverse: bool,
     cancel: &Cancel,

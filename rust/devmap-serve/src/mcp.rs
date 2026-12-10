@@ -62,7 +62,7 @@ use crate::protocol::{
 use crate::repo_scope::{
     canonicalize_path, corrupt_store_message, infer_root_from_store, open_mcp_store_classified,
     store_for_repo_path, CacheLookup, CorruptContext, DamageKind, DamageMemory, DamageStamp,
-    IdleSweeper, OpenFailure, RepositoryRef, StoreFileIdentity, StoreLru, StoreOrigin,
+    IdleSweeper, LaneLru, OpenFailure, RepositoryRef, StoreFileIdentity, StoreLru, StoreOrigin,
     DAMAGE_MEMORY_TTL, STORE_IDLE_SWEEP,
 };
 use crate::root_resolve::{file_uri_to_path, roots_with_stores, RootResolveInput, MAX_ROOTS};
@@ -115,6 +115,7 @@ enum SlotMode {
 pub struct StoreSlot {
     mode: SlotMode,
     opened: Arc<Mutex<StoreLru>>,
+    lanes: Arc<Mutex<LaneLru>>,
     /// Maps `store_path` spellings to the resolved cache key so steady-state
     /// `cache_open` hits skip `resolve_file_alias` and pay one `metadata` stat.
     aliases: Mutex<HashMap<PathBuf, PathBuf>>,
@@ -175,6 +176,7 @@ untracked registry lists, or call through an unpinned server.",
                 db_path: db_path.into(),
             },
             opened: Arc::new(Mutex::new(StoreLru::new())),
+            lanes: Arc::new(Mutex::new(LaneLru::new())),
             aliases: Mutex::new(HashMap::new()),
             sweeper: OnceLock::new(),
             damaged: Mutex::new(DamageMemory::default()),
@@ -213,6 +215,7 @@ untracked registry lists, or call through an unpinned server.",
                 roots_error: Mutex::new(None),
             },
             opened: Arc::new(Mutex::new(StoreLru::new())),
+            lanes: Arc::new(Mutex::new(LaneLru::new())),
             aliases: Mutex::new(HashMap::new()),
             sweeper: OnceLock::new(),
             damaged: Mutex::new(DamageMemory::default()),
@@ -242,6 +245,7 @@ untracked registry lists, or call through an unpinned server.",
                 db_path: db_path.clone(),
             },
             opened: Arc::new(Mutex::new(cache)),
+            lanes: Arc::new(Mutex::new(LaneLru::new())),
             aliases: Mutex::new(aliases),
             sweeper: OnceLock::new(),
             damaged: Mutex::new(DamageMemory::default()),
@@ -719,8 +723,13 @@ with an absolute repository path."
         );
         drop(cache);
         self.remember_alias(store_path, &key);
-        self.sweeper
-            .get_or_init(|| IdleSweeper::start(Arc::downgrade(&self.opened), STORE_IDLE_SWEEP));
+        self.sweeper.get_or_init(|| {
+            IdleSweeper::start_with_lanes(
+                Arc::downgrade(&self.opened),
+                Arc::downgrade(&self.lanes),
+                STORE_IDLE_SWEEP,
+            )
+        });
         Ok(store)
     }
 
@@ -761,6 +770,14 @@ with an absolute repository path."
         // Closed here, after the cache lock is released.
         let dropped = !evicted.is_empty();
         drop(evicted);
+        let lane_root = infer_root_from_store(store_path);
+        let evicted_lanes = {
+            let mut lanes = crate::lock_recover(&self.lanes);
+            let mut out = lanes.evict(&canonicalize_path(&lane_root));
+            out.extend(lanes.evict(&lane_root));
+            out
+        };
+        drop(evicted_lanes);
         if dropped {
             self.forget_alias(store_path);
             Eviction::Dropped
@@ -3599,6 +3616,7 @@ async fn call_tool(
     let attr_root = attribution.root.clone();
     let mut outcome = run_dispatch(
         engine,
+        Arc::clone(&store.lanes),
         attr_root.clone(),
         request,
         &cancel,
@@ -3841,6 +3859,7 @@ async fn recover_from_damage(
     };
     let again = run_dispatch(
         engine,
+        Arc::clone(&slot.lanes),
         attr_root,
         IpcRequest {
             version: PROTOCOL_VERSION,
@@ -3907,6 +3926,7 @@ async fn recover_from_poison(
     };
     run_dispatch(
         engine,
+        Arc::clone(&slot.lanes),
         attr_root,
         IpcRequest {
             version: PROTOCOL_VERSION,
@@ -3986,6 +4006,7 @@ async fn recover_from_full_text_damage(
     };
     let again = run_dispatch(
         Arc::clone(&candidate.store),
+        Arc::clone(&slot.lanes),
         attr_root,
         IpcRequest {
             version: PROTOCOL_VERSION,
@@ -4033,6 +4054,7 @@ type DispatchOutcome =
 /// dropping a blocking task's handle only detaches it.
 async fn run_dispatch(
     engine: Arc<Store>,
+    lanes: Arc<Mutex<LaneLru>>,
     attr_root: PathBuf,
     request: IpcRequest,
     cancel: &devmap_query::Cancel,
@@ -4041,27 +4063,32 @@ async fn run_dispatch(
     let worker_cancel = cancel.clone();
     let unapplied = crate::protocol::UnappliedEdits::default();
     let handle = tokio::task::spawn_blocking(move || {
-        dispatch_with_stacked_overlay(&engine, &attr_root, request, &worker_cancel, &unapplied)
+        dispatch_with_stacked_overlay(
+            &engine,
+            &lanes,
+            &attr_root,
+            request,
+            &worker_cancel,
+            &unapplied,
+        )
     });
     tokio::time::timeout(budget, handle).await
 }
 
 fn dispatch_with_stacked_overlay(
     engine: &Store,
+    lanes: &Arc<Mutex<LaneLru>>,
     attr_root: &Path,
     request: IpcRequest,
     cancel: &devmap_query::Cancel,
     unapplied: &crate::protocol::UnappliedEdits,
 ) -> anyhow::Result<Value> {
-    // The lane opens its own base and delta, never the cached `engine`, and the
-    // open reads both files: damage met there (a corrupt delta fails the open)
-    // is attributed like damage met later, so the open is inside the naming.
     // Answered from the call's own repository, before any lane: a lane's base
     // store belongs to another worktree, and the registry is this one's.
     if crate::workspace_tools::is_workspace_command(&request.command) {
         return crate::workspace_tools::answer(attr_root, &request.command, cancel);
     }
-    let stacked = match crate::repo_scope::open_lane_for_call(attr_root) {
+    let stacked = match crate::repo_scope::get_or_open_lane(lanes, attr_root) {
         Ok(Some(stacked)) => stacked,
         Ok(None) => return dispatch(engine, request, cancel, unapplied),
         Err(error) => return Err(name_lane_damage(attr_root, error)),
@@ -4076,7 +4103,6 @@ fn lane_answer(
     cancel: &devmap_query::Cancel,
     unapplied: &crate::protocol::UnappliedEdits,
 ) -> anyhow::Result<Value> {
-    let st = stacked.status()?;
     let is_status = matches!(request.command, IpcCommand::Status);
     // The engine merges the delta itself (`keyword_page` for search, the merged
     // edge index for every traversal), so no answer is patched afterwards.
@@ -4088,6 +4114,7 @@ fn lane_answer(
         unapplied,
     )?;
     if is_status {
+        let st = stacked.status()?;
         if let Some(obj) = value.as_object_mut() {
             obj.insert("stacked".into(), serde_json::to_value(&st)?);
             let delta_pending = st.dirty_files.saturating_add(st.tombstoned_files);

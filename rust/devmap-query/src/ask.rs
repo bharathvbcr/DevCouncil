@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 
 use devmap_extract::model::{EdgeKind, Extraction};
-use devmap_store::GenerationEdges;
+use devmap_store::EdgeIndex;
 
 use crate::cancel::{Cancel, QueryCancelled};
 use crate::rung::Rung;
@@ -108,7 +108,7 @@ pub fn docstring_by_qualified_name(extractions: &[Extraction]) -> HashMap<String
 /// admitted_call_touched_seed)`. The two booleans let the caller distinguish
 /// "no edges exist" from "edges exist but every one was below the floor".
 pub fn call_adjacency(
-    index: &GenerationEdges,
+    index: &EdgeIndex,
     nodes: &[String],
     seeds: &HashSet<&str>,
     min_confidence: f32,
@@ -121,7 +121,7 @@ pub fn call_adjacency(
     let mut any_call_touched_seed = false;
     let mut admitted_call_touched_seed = false;
 
-    for id in 0..index.len() as u32 {
+    for id in index.iter_ids() {
         if index.kind(id) != EdgeKind::Calls {
             continue;
         }

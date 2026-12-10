@@ -8,6 +8,7 @@ pub mod edge_index;
 #[cfg(feature = "parse")]
 pub mod extract_cache;
 pub(crate) mod payload_codec;
+pub mod roaring;
 pub mod schema;
 pub mod seed;
 
@@ -40,12 +41,14 @@ pub use db::{
 };
 pub use edge_index::{
     edge_kind_from_stored, edge_resolution, resolution_kind_from_stored, resolution_kind_label,
-    DirectedEdges, EdgeResolution, GenerationEdges, ResolutionSource, StoredResolutionKind,
-    UnknownEdgeKind, UnknownResolutionKind,
+    DirectedEdgeIndex, DirectedEdges, DirectedLayeredEdges, EdgeIdIter, EdgeIndex, EdgeResolution,
+    GenerationEdges, LayeredEdges, ResolutionSource, StoredResolutionKind, UnknownEdgeKind,
+    UnknownResolutionKind,
 };
 #[cfg(feature = "parse")]
 pub use extract_cache::{
     extract_scanned_cached, extract_scanned_cached_with_progress, extract_scanned_for_generation,
     extract_tree_cached, extract_tree_cached_with_report,
 };
+pub use roaring::RoaringBitmap;
 pub use schema::*;

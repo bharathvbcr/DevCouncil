@@ -54,8 +54,8 @@ use devmap_store::seed::{
     set_file_writable, sidecar, stage_seed_healing_wal, DonorCsr, SQLITE_SIDECARS, STORE_SIDECARS,
 };
 use devmap_store::{
-    CallersPage, DeadPage, FileEdges, GenerationEdges, SearchNarrowing, SearchPage, Store,
-    StoredEdge, StoredFile, StoredSymbol,
+    CallersPage, DeadPage, EdgeIndex, FileEdges, GenerationEdges, LayeredEdges, SearchNarrowing,
+    SearchPage, Store, StoredEdge, StoredFile, StoredSymbol,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1743,24 +1743,109 @@ pub enum SyncTarget {
     NoLease,
 }
 
+/// Freshness TTL for stat-gated [`StackedStore::unsynced_paths_cached`].
+///
+/// Within this window, if `.git/index`, `.git/HEAD`, and `delta.sqlite`
+/// (including any `-wal` sidecar) metadata are unchanged, warm MCP calls avoid
+/// spawning `git status` / `git diff` subprocesses.
+const UNSYNCED_PATHS_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileMetaStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileMetaStamp {
+    fn of_path(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        Some(Self::of_metadata(&meta))
+    }
+
+    fn of_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UnsyncedStamp {
+    git_index: Option<FileMetaStamp>,
+    git_head: Option<FileMetaStamp>,
+    delta: Option<FileMetaStamp>,
+    delta_wal: Option<FileMetaStamp>,
+}
+
+struct UnsyncedPathsCache {
+    stamp: UnsyncedStamp,
+    checked_at: Instant,
+    paths: BTreeSet<String>,
+}
+
+fn resolve_worktree_git_dir(worktree_root: &Path) -> Option<PathBuf> {
+    let dot_git = worktree_root.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    if dot_git.is_file() {
+        let text = fs::read_to_string(&dot_git).ok()?;
+        let line = text.lines().next()?.trim();
+        let raw = line.strip_prefix("gitdir:")?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(raw);
+        return Some(if path.is_absolute() {
+            path
+        } else {
+            worktree_root.join(path)
+        });
+    }
+    None
+}
+
 pub struct StackedStore {
     worktree_root: PathBuf,
     lease: StackLease,
     /// The lane's own `base.sqlite`, held open: the connection, a materialize
     /// and any re-check all go through this descriptor, never a name. `None`
     /// only after [`Self::release_stack_handles`], once the lane is a store.
-    base_file: Option<File>,
-    csr_file: Option<File>,
-    base: Store,
+    base_file: Option<Arc<File>>,
+    csr_file: Option<Arc<File>>,
+    base: Arc<Store>,
     /// `None` until `delta.sqlite` exists. A read path (hook, MCP, status) never
     /// creates or migrates it: a missing delta reads as an empty one.
     delta: Option<DeltaStore>,
     delta_writable: bool,
     delta_extraction_schema_version: Option<String>,
     overlay: WorktreeOverlay,
-    /// The base edge index merged with the delta's edges, built on first use and
+    /// The layered edge index combining the immutable base `GenerationEdges`
+    /// with the delta mask and small delta layer, built on first use and
     /// dropped whenever the overlay is rebuilt. Unused while the delta is empty.
-    merged_edges: Mutex<Option<(u32, Arc<GenerationEdges>)>>,
+    merged_edges: Mutex<Option<(u32, EdgeIndex)>>,
+    /// Stat-gated and TTL-bounded cache for `unsynced_paths_cached`.
+    unsynced_cache: Mutex<Option<UnsyncedPathsCache>>,
+    /// Stat-gated content hash cache for `delta_covers`.
+    delta_hash_cache: Mutex<HashMap<PathBuf, (FileMetaStamp, String)>>,
 }
 
 impl std::fmt::Debug for StackedStore {
@@ -1838,14 +1923,55 @@ impl StackedStore {
         Ok(Self {
             worktree_root: wt_canon,
             lease,
-            base_file: Some(base_file),
-            csr_file,
-            base,
+            base_file: Some(Arc::new(base_file)),
+            csr_file: csr_file.map(Arc::new),
+            base: Arc::new(base),
             delta,
             delta_writable: false,
             delta_extraction_schema_version,
             overlay,
             merged_edges: Mutex::new(None),
+            unsynced_cache: Mutex::new(None),
+            delta_hash_cache: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Reopen only `delta.sqlite` and rebuild the small `WorktreeOverlay`,
+    /// sharing this lane's already-open immutable `base` `Store` (and its warm
+    /// in-memory base `GenerationEdges` cache).
+    ///
+    /// Used by the MCP `LaneLru` when `delta.sqlite` changes while
+    /// `stack_lease.json` and `base.sqlite` are unchanged so the first query
+    /// after `devmap seed --sync-delta` avoids reloading the base snapshot.
+    pub fn reopen_delta_sharing_base(&self, wait: Duration) -> Result<Self> {
+        let deadline = Instant::now() + wait;
+        let wt_root_str = self.worktree_root.to_string_lossy().into_owned();
+        let delta = DeltaStore::open_read_only_within(
+            stack_delta_path(&self.worktree_root),
+            deadline.saturating_duration_since(Instant::now()),
+        )?;
+        if let Some(delta) = &delta {
+            delta.limit_wait(deadline.saturating_duration_since(Instant::now()))?;
+        }
+        let (overlay, delta_extraction_schema_version) = build_overlay_from_delta(
+            &wt_root_str,
+            self.lease.generation_id,
+            &self.base,
+            delta.as_ref(),
+        )?;
+        Ok(Self {
+            worktree_root: self.worktree_root.clone(),
+            lease: self.lease.clone(),
+            base_file: self.base_file.clone(),
+            csr_file: self.csr_file.clone(),
+            base: Arc::clone(&self.base),
+            delta,
+            delta_writable: false,
+            delta_extraction_schema_version,
+            overlay,
+            merged_edges: Mutex::new(None),
+            unsynced_cache: Mutex::new(None),
+            delta_hash_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -2036,7 +2162,7 @@ impl StackedStore {
                     .to_string(),
             );
         }
-        match self.unsynced_paths() {
+        match self.unsynced_paths_cached() {
             Ok(paths) if !paths.is_empty() => {
                 let shown: Vec<&str> = paths.iter().take(5).map(String::as_str).collect();
                 reasons.push(format!(
@@ -2280,10 +2406,49 @@ impl StackedStore {
         })
     }
 
+    fn current_unsynced_stamp(&self) -> UnsyncedStamp {
+        let (git_index, git_head) = match resolve_worktree_git_dir(&self.worktree_root) {
+            Some(git_dir) => (
+                FileMetaStamp::of_path(&git_dir.join("index")),
+                FileMetaStamp::of_path(&git_dir.join("HEAD")),
+            ),
+            None => (None, None),
+        };
+        let delta_path = stack_delta_path(&self.worktree_root);
+        let delta = FileMetaStamp::of_path(&delta_path);
+        let delta_wal = FileMetaStamp::of_path(&sidecar(&delta_path, "-wal"));
+        UnsyncedStamp {
+            git_index,
+            git_head,
+            delta,
+            delta_wal,
+        }
+    }
+
+    /// Stat-gated and TTL-bounded version of [`Self::unsynced_paths`].
+    ///
+    /// Returns the cached path set when `.git/index`, `.git/HEAD`, and
+    /// `delta.sqlite` metadata are unchanged and the entry is younger than
+    /// [`UNSYNCED_PATHS_TTL`]; otherwise runs live git freshness checks.
+    pub fn unsynced_paths_cached(&self) -> Result<BTreeSet<String>> {
+        let stamp = self.current_unsynced_stamp();
+        if let Ok(guard) = self.unsynced_cache.lock() {
+            if let Some(entry) = guard.as_ref() {
+                if entry.stamp == stamp && entry.checked_at.elapsed() < UNSYNCED_PATHS_TTL {
+                    return Ok(entry.paths.clone());
+                }
+            }
+        }
+        self.unsynced_paths_within(GIT_BOUNDS.deadline)
+    }
+
     /// Indexable paths git says differ from the base that the delta does not
     /// yet cover. The delta is synced by a detached hook, so it lags by design;
     /// a reader that answers from the base needs to know by how much. Every git
     /// failure is an `Err`: "could not ask" is not "nothing is pending".
+    ///
+    /// Always runs live git checks (bypassing the freshness TTL) and refreshes
+    /// the cache on success.
     pub fn unsynced_paths(&self) -> Result<BTreeSet<String>> {
         self.unsynced_paths_within(GIT_BOUNDS.deadline)
     }
@@ -2291,6 +2456,7 @@ impl StackedStore {
     /// [`Self::unsynced_paths`] with each of its two git calls bounded by
     /// `deadline` (never more than the 10 s default), for callers with a budget.
     pub fn unsynced_paths_within(&self, deadline: std::time::Duration) -> Result<BTreeSet<String>> {
+        let stamp = self.current_unsynced_stamp();
         let changed = git_changed_paths_within(&self.worktree_root, &self.base, deadline)?;
         let policy = devmap_extract::PathPolicy::for_root(&self.worktree_root);
         let mut pending: BTreeSet<String> = changed
@@ -2311,6 +2477,13 @@ impl StackedStore {
             if let Some(p) = path.to_str().filter(|p| !changed.contains(*p)) {
                 pending.insert(p.to_string());
             }
+        }
+        if let Ok(mut guard) = self.unsynced_cache.lock() {
+            *guard = Some(UnsyncedPathsCache {
+                stamp,
+                checked_at: Instant::now(),
+                paths: pending.clone(),
+            });
         }
         Ok(pending)
     }
@@ -2336,12 +2509,32 @@ impl StackedStore {
         if !is_in_repo_file {
             return false;
         }
-        match self.overlay.modified_files.get(path) {
-            Some(recorded) => fs::read(&full)
-                .map(|bytes| blake3_hash(&bytes) == *recorded)
-                .unwrap_or(false),
-            None => false,
+        let Some(recorded) = self.overlay.modified_files.get(path) else {
+            return false;
+        };
+        if let Some(stamp) = FileMetaStamp::of_path(&full) {
+            if let Ok(guard) = self.delta_hash_cache.lock() {
+                if let Some((cached_stamp, cached_hash)) = guard.get(&full) {
+                    if *cached_stamp == stamp {
+                        return cached_hash == recorded;
+                    }
+                }
+            }
+            return match fs::read(&full) {
+                Ok(bytes) => {
+                    let hash = blake3_hash(&bytes);
+                    let matches = hash == *recorded;
+                    if let Ok(mut guard) = self.delta_hash_cache.lock() {
+                        guard.insert(full, (stamp, hash));
+                    }
+                    matches
+                }
+                Err(_) => false,
+            };
         }
+        fs::read(&full)
+            .map(|bytes| blake3_hash(&bytes) == *recorded)
+            .unwrap_or(false)
     }
 
     pub fn needs_rebase(&self) -> Result<bool> {
@@ -2407,8 +2600,10 @@ impl StackedStore {
             .merged_edges
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        self.base = Store::open_in_memory()
-            .context("cannot release the lane's base connection after materializing")?;
+        self.base = Arc::new(
+            Store::open_in_memory()
+                .context("cannot release the lane's base connection after materializing")?,
+        );
         Ok(())
     }
 
@@ -2646,28 +2841,31 @@ impl StackedStore {
     pub fn generation_edges_with_id(
         &self,
         cancel: &crate::cancel::Cancel,
-    ) -> Result<Option<(u32, Arc<GenerationEdges>)>> {
+    ) -> Result<Option<(u32, EdgeIndex)>> {
         if !self.has_delta_changes() {
-            return Ok(self.base.generation_edges_with_id()?);
+            return Ok(self
+                .base
+                .generation_edges_with_id()?
+                .map(|(gen, idx)| (gen, EdgeIndex::Base(idx))));
         }
         let mut guard = self
             .merged_edges
             .lock()
             .map_err(|_| anyhow::anyhow!("StackedStore merged_edges mutex poisoned"))?;
         if let Some((generation, cached)) = guard.as_ref() {
-            return Ok(Some((*generation, Arc::clone(cached))));
+            return Ok(Some((*generation, cached.clone())));
         }
         let Some((generation, base_index)) = self.base.generation_edges_with_id()? else {
             return Ok(None);
         };
-        let built = Arc::new(merge_generation_edges(
-            &base_index,
+        let built = EdgeIndex::Layered(Arc::new(merge_generation_edges(
+            base_index,
             &self.overlay,
             &self.base,
             generation,
             cancel,
-        )?);
-        *guard = Some((generation, Arc::clone(&built)));
+        )?));
+        *guard = Some((generation, built.clone()));
         Ok(Some((generation, built)))
     }
 
@@ -2688,14 +2886,14 @@ impl StackedStore {
             return Ok(None);
         };
         let mut edges = Vec::new();
-        let mut inbound_edges = 0usize;
-        for id in 0..index.len() as u32 {
-            if !index.admits(id, min_confidence) {
-                continue;
-            }
-            if index.source_file(id) == file.path {
+        for id in index.from_source_file(&file.path).iter().copied() {
+            if index.admits(id, min_confidence) {
                 edges.push(index.stored_edge(id));
-            } else if index.target_file(id) == file.path {
+            }
+        }
+        let mut inbound_edges = 0usize;
+        for id in index.into_target_file(&file.path).iter().copied() {
+            if index.admits(id, min_confidence) && index.source_file(id) != file.path {
                 inbound_edges += 1;
             }
         }
@@ -2979,15 +3177,13 @@ impl StackedStore {
                 return false;
             }
             if let Some(ref idx) = edges_opt {
-                let has_inbound_call = idx
-                    .into_target_symbol(&qn)
-                    .iter()
-                    .chain(idx.into_target_symbol(&row.symbol_name).iter())
-                    .any(|id| {
-                        idx.kind(*id) != devmap_extract::model::EdgeKind::Contains
-                            && idx.source_symbol(*id) != qn
-                            && idx.source_symbol(*id) != row.symbol_name
-                    });
+                let qn_edges = idx.into_target_symbol(&qn);
+                let sym_edges = idx.into_target_symbol(&row.symbol_name);
+                let has_inbound_call = qn_edges.iter().chain(sym_edges.iter()).any(|id| {
+                    idx.kind(*id) != devmap_extract::model::EdgeKind::Contains
+                        && idx.source_symbol(*id) != qn
+                        && idx.source_symbol(*id) != row.symbol_name
+                });
                 if has_inbound_call {
                     return false;
                 }
@@ -3022,15 +3218,15 @@ impl StackedStore {
         let mut total_unfiltered = 0usize;
         let target_set: BTreeSet<&str> = targets.iter().map(String::as_str).collect();
         for target in target_set {
-            for id in index.into_target_symbol(target) {
-                if index.kind(*id) != devmap_extract::model::EdgeKind::Calls
-                    || index.source_file(*id) == exclude_file
+            for id in index.into_target_symbol(target).iter().copied() {
+                if index.kind(id) != devmap_extract::model::EdgeKind::Calls
+                    || index.source_file(id) == exclude_file
                 {
                     continue;
                 }
                 total_unfiltered += 1;
-                if index.admits(*id, min_confidence) {
-                    callers.push(index.stored_edge(*id));
+                if index.admits(id, min_confidence) {
+                    callers.push(index.stored_edge(id));
                 }
             }
         }
@@ -3219,11 +3415,17 @@ impl StackedStore {
         )?;
         self.overlay = overlay;
         self.delta_extraction_schema_version = delta_extraction_schema_version;
-        // The merged edge index was built from the overlay just replaced.
+        // The merged edge index and freshness caches were built from the overlay just replaced.
         *self
             .merged_edges
             .get_mut()
             .map_err(|_| anyhow::anyhow!("StackedStore merged_edges mutex poisoned"))? = None;
+        if let Ok(cache) = self.unsynced_cache.get_mut() {
+            *cache = None;
+        }
+        if let Ok(hashes) = self.delta_hash_cache.get_mut() {
+            hashes.clear();
+        }
         Ok(())
     }
 }
@@ -4335,22 +4537,244 @@ fn resolve_delta_stored_edges(
     Ok(out)
 }
 
-/// The base edge index with the delta applied: base edges whose file or symbol
-/// the delta masked are dropped, and each dirty file's own edges are added.
-/// Edges are de-duplicated on `(source file, target file, source symbol, target
-/// symbol, kind)`.
-///
-/// This walks every base edge and materialises the survivors, so its cost grows
-/// with the base. `StackedStore::generation_edges_with_id` caches the result.
+/// Build a zero-clone [`LayeredEdges`] view over `base_index` with the delta
+/// applied: affected base edges are masked in a [`RoaringBitmap`] using the
+/// base adjacency indexes (never scanning or cloning all base edges), and only
+/// each dirty file's deduplicated edges are indexed in the small delta layer.
 fn merge_generation_edges(
-    base_index: &GenerationEdges,
+    base_index: Arc<GenerationEdges>,
     overlay: &WorktreeOverlay,
     base: &Store,
     generation: u32,
     cancel: &crate::cancel::Cancel,
-) -> Result<GenerationEdges> {
-    let mut merged: Vec<StoredEdge> = Vec::with_capacity(base_index.len() + 64);
-    let mut seen: HashSet<(String, String, String, String, String)> = HashSet::new();
+) -> Result<LayeredEdges> {
+    let mut masked_base = RoaringBitmap::new();
+
+    // 1. Mask base edges touching tombstoned files, modified source files, or
+    //    tombstoned symbols in O(affected_base_edges).
+    for path in &overlay.tombstoned_files {
+        cancel.check()?;
+        if let Some(p) = path.to_str() {
+            for &id in base_index.from_source_file(p) {
+                masked_base.insert(id);
+            }
+            for &id in base_index.into_target_file(p) {
+                masked_base.insert(id);
+            }
+        }
+    }
+    for path in overlay.modified_files.keys() {
+        cancel.check()?;
+        if let Some(p) = path.to_str() {
+            for &id in base_index.from_source_file(p) {
+                masked_base.insert(id);
+            }
+        }
+    }
+    for sym in &overlay.tombstoned_symbols {
+        cancel.check()?;
+        for &id in base_index.from_source_symbol(sym) {
+            masked_base.insert(id);
+        }
+        for &id in base_index.into_target_symbol(sym) {
+            masked_base.insert(id);
+        }
+    }
+
+    // 2. Precompute delta declaration tables once in O(delta_symbols) and mask
+    //    shadowed base edges for `UniqueGlobal`, Go `ReceiverType`, and Go
+    //    `SamePackage` collisions without scanning all base edges.
+    //
+    //    Track whether a colliding declaration comes from a single delta file or
+    //    multiple files so a modified file that still defines `foo` does not
+    //    self-shadow surviving incoming `UniqueGlobal`/Go edges targeting that
+    //    same file.
+    #[derive(Clone, Copy)]
+    enum DeclFiles<'a> {
+        One(&'a str),
+        Many,
+    }
+    impl<'a> DeclFiles<'a> {
+        fn insert(slot: &mut Option<Self>, file: &'a str) {
+            *slot = Some(match *slot {
+                None => Self::One(file),
+                Some(Self::One(prev)) if prev == file => Self::One(prev),
+                Some(_) => Self::Many,
+            });
+        }
+        fn has_other_than(self, file: &str) -> bool {
+            match self {
+                Self::One(only) => only != file,
+                Self::Many => true,
+            }
+        }
+    }
+
+    let mut delta_bare_names_by_family: HashMap<LangFamily, HashMap<&str, Option<DeclFiles<'_>>>> =
+        HashMap::new();
+    let mut all_delta_bare_names: HashSet<&str> = HashSet::new();
+    let mut delta_go_dirs: HashSet<&str> = HashSet::new();
+    let mut delta_go_dir_any_methods: HashMap<(&str, &str), Option<DeclFiles<'_>>> = HashMap::new();
+    let mut delta_go_dir_non_test_methods: HashMap<(&str, &str), Option<DeclFiles<'_>>> =
+        HashMap::new();
+    let mut delta_go_dir_any_pkg_syms: HashMap<(&str, &str), Option<DeclFiles<'_>>> =
+        HashMap::new();
+    let mut delta_go_dir_non_test_pkg_syms: HashMap<(&str, &str), Option<DeclFiles<'_>>> =
+        HashMap::new();
+    for (delta_path, ext) in &overlay.added_extractions {
+        let dp = delta_path.as_str();
+        let fam = LangFamily::from_lang(devmap_extract::languages::detect_language(Path::new(dp)));
+        if fam.admits(fam) {
+            let names = delta_bare_names_by_family.entry(fam).or_default();
+            for s in &ext.symbols {
+                DeclFiles::insert(names.entry(s.name.as_str()).or_insert(None), dp);
+                all_delta_bare_names.insert(s.name.as_str());
+                if let Some(tail) = bare_tail(&s.qualified_name) {
+                    DeclFiles::insert(names.entry(tail).or_insert(None), dp);
+                    all_delta_bare_names.insert(tail);
+                }
+            }
+        }
+        if fam == LangFamily::Go {
+            let dir = parent_dir_str(dp);
+            let is_test = dp.ends_with("_test.go");
+            for s in &ext.symbols {
+                let qtail = qual_tail(&s.qualified_name);
+                if qtail.contains('.') {
+                    delta_go_dirs.insert(dir);
+                    DeclFiles::insert(
+                        delta_go_dir_any_methods.entry((dir, qtail)).or_insert(None),
+                        dp,
+                    );
+                    if !is_test {
+                        DeclFiles::insert(
+                            delta_go_dir_non_test_methods
+                                .entry((dir, qtail))
+                                .or_insert(None),
+                            dp,
+                        );
+                    }
+                } else if !qtail.is_empty() {
+                    delta_go_dirs.insert(dir);
+                    DeclFiles::insert(
+                        delta_go_dir_any_pkg_syms
+                            .entry((dir, qtail))
+                            .or_insert(None),
+                        dp,
+                    );
+                    if !is_test {
+                        DeclFiles::insert(
+                            delta_go_dir_non_test_pkg_syms
+                                .entry((dir, qtail))
+                                .or_insert(None),
+                            dp,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if !all_delta_bare_names.is_empty() {
+        for (checked, (target_sym, ids)) in base_index.symbols(true).enumerate() {
+            cancel.check_every(checked)?;
+            let Some(bare) = bare_tail(target_sym) else {
+                continue;
+            };
+            if !all_delta_bare_names.contains(bare) {
+                continue;
+            }
+            for &id in ids {
+                if masked_base.contains(id) {
+                    continue;
+                }
+                if base_index.resolution_label(id) == Some("UniqueGlobal") {
+                    let dst_file = base_index.target_file(id);
+                    let dst_fam = LangFamily::from_lang(
+                        devmap_extract::languages::detect_language(Path::new(dst_file)),
+                    );
+                    if delta_bare_names_by_family
+                        .get(&dst_fam)
+                        .and_then(|names| names.get(bare))
+                        .and_then(|&slot| slot)
+                        .is_some_and(|files| files.has_other_than(dst_file))
+                    {
+                        masked_base.insert(id);
+                    }
+                }
+            }
+        }
+    }
+
+    if !delta_go_dirs.is_empty() {
+        for (checked, (dst_file, ids)) in base_index.files(true).enumerate() {
+            cancel.check_every(checked)?;
+            if !dst_file.ends_with(".go") {
+                continue;
+            }
+            let dir = parent_dir_str(dst_file);
+            if !delta_go_dirs.contains(dir) {
+                continue;
+            }
+            for &id in ids {
+                if masked_base.contains(id) {
+                    continue;
+                }
+                let src_file = base_index.source_file(id);
+                if !src_file.ends_with(".go") || parent_dir_str(src_file) != dir {
+                    continue;
+                }
+                match base_index.resolution_label(id) {
+                    Some("ReceiverType") if !delta_go_dir_any_methods.is_empty() => {
+                        let target_qtail = qual_tail(base_index.target_symbol(id));
+                        let table = if src_file.ends_with("_test.go") {
+                            &delta_go_dir_any_methods
+                        } else {
+                            &delta_go_dir_non_test_methods
+                        };
+                        if table
+                            .get(&(dir, target_qtail))
+                            .and_then(|&slot| slot)
+                            .is_some_and(|files| files.has_other_than(dst_file))
+                        {
+                            masked_base.insert(id);
+                        }
+                    }
+                    Some("SamePackage") if !delta_go_dir_any_pkg_syms.is_empty() => {
+                        if let Some(target_bare) = bare_tail(base_index.target_symbol(id)) {
+                            let table = if src_file.ends_with("_test.go") {
+                                &delta_go_dir_any_pkg_syms
+                            } else {
+                                &delta_go_dir_non_test_pkg_syms
+                            };
+                            if table
+                                .get(&(dir, target_bare))
+                                .and_then(|&slot| slot)
+                                .is_some_and(|files| files.has_other_than(dst_file))
+                            {
+                                masked_base.insert(id);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // 3. Build only the small delta edge layer, deduplicating against
+    //    surviving base edges via `from_source_symbol` and against earlier
+    //    delta edges.
+    let base_scope_paths: Vec<String> = base
+        .latest_scope_inputs()?
+        .map(|(_, _, base_files)| base_files.into_iter().map(|(bp, _)| bp).collect())
+        .unwrap_or_default();
+    let mut lookups = BTreeMap::new();
+    let mut dirty_paths: Vec<&String> = overlay.added_extractions.keys().collect();
+    dirty_paths.sort();
+
+    let mut delta_edges: Vec<StoredEdge> = Vec::new();
+    let mut delta_seen: HashSet<(String, String, String, String, String)> = HashSet::new();
     let key_of = |edge: &StoredEdge| {
         (
             edge.source_file.clone(),
@@ -4361,126 +4785,6 @@ fn merge_generation_edges(
         )
     };
 
-    // Precompute delta declaration tables once in O(delta_symbols) so the base
-    // edge pass below can suppress base edges shadowed by delta collisions in
-    // O(1) per edge (zero allocations on the common `SameFile`/`Contains` path).
-    let mut delta_bare_names_by_family: HashMap<LangFamily, HashSet<&str>> = HashMap::new();
-    let mut delta_go_dir_any_methods: HashSet<(&str, &str)> = HashSet::new();
-    let mut delta_go_dir_non_test_methods: HashSet<(&str, &str)> = HashSet::new();
-    let mut delta_go_dir_any_pkg_syms: HashSet<(&str, &str)> = HashSet::new();
-    let mut delta_go_dir_non_test_pkg_syms: HashSet<(&str, &str)> = HashSet::new();
-    for (delta_path, ext) in &overlay.added_extractions {
-        let fam = LangFamily::from_lang(devmap_extract::languages::detect_language(Path::new(
-            delta_path,
-        )));
-        if fam.admits(fam) {
-            let names = delta_bare_names_by_family.entry(fam).or_default();
-            for s in &ext.symbols {
-                names.insert(s.name.as_str());
-                if let Some(tail) = bare_tail(&s.qualified_name) {
-                    names.insert(tail);
-                }
-            }
-        }
-        if fam == LangFamily::Go {
-            let dir = parent_dir_str(delta_path);
-            let is_test = delta_path.ends_with("_test.go");
-            for s in &ext.symbols {
-                let qtail = qual_tail(&s.qualified_name);
-                if qtail.contains('.') {
-                    delta_go_dir_any_methods.insert((dir, qtail));
-                    if !is_test {
-                        delta_go_dir_non_test_methods.insert((dir, qtail));
-                    }
-                } else if !qtail.is_empty() {
-                    delta_go_dir_any_pkg_syms.insert((dir, qtail));
-                    if !is_test {
-                        delta_go_dir_non_test_pkg_syms.insert((dir, qtail));
-                    }
-                }
-            }
-        }
-    }
-
-    for id in 0..base_index.len() as u32 {
-        cancel.check_every(id as usize)?;
-        let src_file = base_index.source_file(id);
-        let dst_file = base_index.target_file(id);
-        let src_p = Path::new(src_file);
-        let dst_p = Path::new(dst_file);
-        if overlay.is_file_tombstoned(src_p)
-            || overlay.modified_files.contains_key(src_p)
-            || overlay.is_file_tombstoned(dst_p)
-            || overlay.is_symbol_tombstoned(base_index.source_symbol(id))
-            || overlay.is_symbol_tombstoned(base_index.target_symbol(id))
-        {
-            continue;
-        }
-        // Every surviving base edge has `dst_file` outside `overlay.modified_files`,
-        // so every file in `overlay.added_extractions` is strictly another file.
-        match base_index.resolution_label(id) {
-            Some("UniqueGlobal") if !delta_bare_names_by_family.is_empty() => {
-                let dst_fam =
-                    LangFamily::from_lang(devmap_extract::languages::detect_language(dst_p));
-                if let Some(names) = delta_bare_names_by_family.get(&dst_fam) {
-                    if bare_tail(base_index.target_symbol(id))
-                        .is_some_and(|bare| names.contains(bare))
-                    {
-                        continue;
-                    }
-                }
-            }
-            Some("ReceiverType")
-                if !delta_go_dir_any_methods.is_empty()
-                    && src_file.ends_with(".go")
-                    && dst_file.ends_with(".go") =>
-            {
-                let dir = parent_dir_str(dst_file);
-                if parent_dir_str(src_file) == dir {
-                    let target_qtail = qual_tail(base_index.target_symbol(id));
-                    let shadowed = if src_file.ends_with("_test.go") {
-                        delta_go_dir_any_methods.contains(&(dir, target_qtail))
-                    } else {
-                        delta_go_dir_non_test_methods.contains(&(dir, target_qtail))
-                    };
-                    if shadowed {
-                        continue;
-                    }
-                }
-            }
-            Some("SamePackage")
-                if !delta_go_dir_any_pkg_syms.is_empty()
-                    && src_file.ends_with(".go")
-                    && dst_file.ends_with(".go") =>
-            {
-                let dir = parent_dir_str(dst_file);
-                if parent_dir_str(src_file) == dir {
-                    if let Some(target_bare) = bare_tail(base_index.target_symbol(id)) {
-                        let shadowed = if src_file.ends_with("_test.go") {
-                            delta_go_dir_any_pkg_syms.contains(&(dir, target_bare))
-                        } else {
-                            delta_go_dir_non_test_pkg_syms.contains(&(dir, target_bare))
-                        };
-                        if shadowed {
-                            continue;
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        let edge = base_index.stored_edge(id);
-        seen.insert(key_of(&edge));
-        merged.push(edge);
-    }
-
-    let base_scope_paths: Vec<String> = base
-        .latest_scope_inputs()?
-        .map(|(_, _, base_files)| base_files.into_iter().map(|(bp, _)| bp).collect())
-        .unwrap_or_default();
-    let mut lookups = BTreeMap::new();
-    let mut dirty_paths: Vec<&String> = overlay.added_extractions.keys().collect();
-    dirty_paths.sort();
     for rel_path in dirty_paths {
         cancel.check()?;
         let Some(ext) = overlay.added_extractions.get(rel_path) else {
@@ -4495,16 +4799,33 @@ fn merge_generation_edges(
             &mut lookups,
             cancel,
         )? {
-            if seen.insert(key_of(&edge)) {
-                merged.push(edge);
+            let in_surviving_base = base_index
+                .from_source_symbol(&edge.source_symbol)
+                .iter()
+                .any(|&base_id| {
+                    !masked_base.contains(base_id)
+                        && base_index.source_file(base_id) == edge.source_file
+                        && base_index.target_file(base_id) == edge.target_file
+                        && base_index.target_symbol(base_id) == edge.target_symbol
+                        && base_index.kind_label(base_id) == edge.edge_kind
+                });
+            if in_surviving_base {
+                continue;
+            }
+            if delta_seen.insert(key_of(&edge)) {
+                delta_edges.push(edge);
             }
         }
     }
 
-    Ok(
-        GenerationEdges::build(Arc::new(merged), base_index.analysis().cloned())?
-            .with_generation(generation),
-    )
+    let delta_index =
+        GenerationEdges::build(Arc::new(delta_edges), None)?.with_generation(generation);
+    Ok(LayeredEdges::new(
+        base_index,
+        masked_base,
+        delta_index,
+        Some(generation),
+    ))
 }
 
 fn build_overlay_from_delta(
@@ -9715,7 +10036,7 @@ mod tests {
         for _ in 0..RUNS {
             let started = std::time::Instant::now();
             let merged = merge_generation_edges(
-                &base_index,
+                Arc::clone(&base_index),
                 &overlay,
                 &base,
                 1,
@@ -10857,6 +11178,359 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "ENOTDIR-removed base file must be tombstoned"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn layered_edges_matches_standalone_rebuild_across_edits_deletions_and_shadowing() {
+        let root = temp_repo_dir("layered-diff");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        fs::create_dir_all(anchor.join("pkg")).unwrap();
+
+        fs::write(
+            anchor.join("src/caller.rs"),
+            "pub fn entry() { unique_helper(); kept_fn(); gone_fn(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            anchor.join("src/unique.rs"),
+            "pub fn unique_helper() { leaf_fn(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            anchor.join("src/kept.rs"),
+            "pub fn kept_fn() { leaf_fn(); }\npub fn leaf_fn() {}\n",
+        )
+        .unwrap();
+        fs::write(anchor.join("src/gone.rs"), "pub fn gone_fn() {}\n").unwrap();
+        fs::write(
+            anchor.join("src/caller_test.rs"),
+            "#[test]\nfn test_entry() { entry(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            anchor.join("pkg/go_a.go"),
+            "package pkg\ntype Svc struct{}\nfunc (s *Svc) Handle() { pkgHelper() }\nfunc pkgHelper() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            anchor.join("pkg/go_b.go"),
+            "package pkg\nfunc RunGo(s *Svc) { s.Handle() }\n",
+        )
+        .unwrap();
+
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(
+            &anchor,
+            &[
+                "src/caller.rs",
+                "src/unique.rs",
+                "src/kept.rs",
+                "src/gone.rs",
+                "src/caller_test.rs",
+                "pkg/go_a.go",
+                "pkg/go_b.go",
+            ],
+        );
+
+        let lane = add_lane(&anchor, &root, "lane");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        // 1. Modify caller.rs (remove gone_fn call, add added_fn call).
+        fs::write(
+            lane.join("src/caller.rs"),
+            "pub fn entry() { unique_helper(); kept_fn(); added_fn(); }\n",
+        )
+        .unwrap();
+        // 2. Delete src/gone.rs.
+        fs::remove_file(lane.join("src/gone.rs")).unwrap();
+        // 3. Add a new file defining added_fn and a namesake `unique_helper` that shadows UniqueGlobal.
+        fs::write(
+            lane.join("src/added.rs"),
+            "pub fn added_fn() { leaf_fn(); }\npub fn unique_helper() {}\n",
+        )
+        .unwrap();
+        // 4. Add a Go file in `pkg` introducing a colliding `pkgHelper` to exercise SamePackage shadowing.
+        fs::write(
+            lane.join("pkg/go_c.go"),
+            "package pkg\nfunc pkgHelper() {}\n",
+        )
+        .unwrap();
+
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        // Build a standalone Store on the exact same lane tree for differential comparison.
+        let standalone_db = root.join("standalone.sqlite");
+        let standalone = Store::open(&standalone_db).unwrap();
+        let lane_rels = [
+            "src/caller.rs",
+            "src/unique.rs",
+            "src/kept.rs",
+            "src/caller_test.rs",
+            "src/added.rs",
+            "pkg/go_a.go",
+            "pkg/go_b.go",
+            "pkg/go_c.go",
+        ];
+        let exts: Vec<_> = lane_rels
+            .iter()
+            .map(|rel| {
+                devmap_extract::extract_file(rel, &fs::read_to_string(lane.join(rel)).unwrap())
+            })
+            .collect();
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).unwrap();
+        let analysis = devmap_analyze::analyze(&exts, &res);
+        standalone.save_generation(&exts, &res, &analysis).unwrap();
+
+        let layered_eng =
+            crate::StoreQueryEngine::new(stacked.base_store()).with_stacked(Some(&stacked));
+        let standalone_eng = crate::StoreQueryEngine::new(&standalone);
+        let req = |query: &str, depth: usize| crate::Request {
+            query: query.to_string(),
+            token_budget: 8000,
+            min_confidence: 0.0,
+            max_depth: depth,
+        };
+        let norm_edges = |items: &[devmap_resolve::model::ResolvedEdge]| {
+            items
+                .iter()
+                .map(|e| {
+                    (
+                        e.source_symbol.clone(),
+                        e.target_symbol.clone(),
+                        format!("{:?}", e.edge_kind),
+                    )
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+
+        // Compare impact on leaf_fn, kept_fn, added_fn, unique_helper, and Go receiver method.
+        for target in [
+            "src/kept.rs::leaf_fn",
+            "src/kept.rs::kept_fn",
+            "src/added.rs::added_fn",
+            "src/unique.rs::unique_helper",
+            "pkg/go_a.go::Svc.Handle",
+        ] {
+            let l_imp = layered_eng.impact(req(target, 6)).unwrap();
+            let s_imp = standalone_eng.impact(req(target, 6)).unwrap();
+            assert_eq!(
+                norm_edges(&l_imp.items),
+                norm_edges(&s_imp.items),
+                "impact mismatch for {target}"
+            );
+        }
+
+        // Compare dependencies from entry and RunGo.
+        for target in ["src/caller.rs::entry", "pkg/go_b.go::RunGo"] {
+            let l_dep = layered_eng.dependencies(req(target, 6)).unwrap();
+            let s_dep = standalone_eng.dependencies(req(target, 6)).unwrap();
+            assert_eq!(
+                norm_edges(&l_dep.items),
+                norm_edges(&s_dep.items),
+                "dependencies mismatch for {target}"
+            );
+        }
+
+        // Compare trace_between from entry to leaf_fn.
+        let trace_req = crate::Request {
+            query: (
+                "src/caller.rs::entry".to_string(),
+                "src/kept.rs::leaf_fn".to_string(),
+            ),
+            token_budget: 8000,
+            min_confidence: 0.0,
+            max_depth: 6,
+        };
+        let l_trace = layered_eng.trace_between(trace_req.clone()).unwrap();
+        let s_trace = standalone_eng.trace_between(trace_req).unwrap();
+        assert_eq!(
+            norm_edges(&l_trace.items),
+            norm_edges(&s_trace.items),
+            "trace_between mismatch"
+        );
+
+        // Compare neighbors for entry.
+        let l_nbr = layered_eng
+            .neighbors(&["src/caller.rs::entry".to_string()], 8000, 0.0, 1)
+            .unwrap();
+        let s_nbr = standalone_eng
+            .neighbors(&["src/caller.rs::entry".to_string()], 8000, 0.0, 1)
+            .unwrap();
+        assert_eq!(l_nbr.len(), s_nbr.len());
+        assert_eq!(
+            norm_edges(&l_nbr[0].callers.items),
+            norm_edges(&s_nbr[0].callers.items),
+            "neighbors callers mismatch"
+        );
+        assert_eq!(
+            norm_edges(&l_nbr[0].callees.items),
+            norm_edges(&s_nbr[0].callees.items),
+            "neighbors callees mismatch"
+        );
+
+        // Compare file_edges for modified, untouched, and deleted files.
+        let cancel = crate::cancel::Cancel::new();
+        for file in [
+            "src/caller.rs",
+            "src/kept.rs",
+            "src/gone.rs",
+            "src/added.rs",
+        ] {
+            let l_fe = stacked.file_edges(file, 0.0, &cancel).unwrap();
+            let s_fe = standalone.file_edges(file, 0.0).unwrap();
+            let norm =
+                |fe: &Option<devmap_store::FileEdges>| -> (std::collections::BTreeSet<_>, usize) {
+                    match fe {
+                        Some(f) => (
+                            f.edges
+                                .iter()
+                                .map(|e| {
+                                    (
+                                        e.source_symbol.clone(),
+                                        e.target_symbol.clone(),
+                                        e.edge_kind.clone(),
+                                    )
+                                })
+                                .collect(),
+                            f.inbound_edges,
+                        ),
+                        None => (std::collections::BTreeSet::new(), 0),
+                    }
+                };
+            assert_eq!(norm(&l_fe), norm(&s_fe), "file_edges mismatch for {file}");
+        }
+
+        // Compare affected_tests for src/kept.rs.
+        let l_tests = layered_eng
+            .affected_tests(&["src/kept.rs".to_string()], 8000, 0.0, 6)
+            .unwrap();
+        let s_tests = standalone_eng
+            .affected_tests(&["src/kept.rs".to_string()], 8000, 0.0, 6)
+            .unwrap();
+        let l_test_files: std::collections::BTreeSet<_> =
+            l_tests.tests.items.iter().map(|t| t.path.clone()).collect();
+        let s_test_files: std::collections::BTreeSet<_> =
+            s_tests.tests.items.iter().map(|t| t.path.clone()).collect();
+        assert_eq!(l_test_files, s_test_files, "affected_tests mismatch");
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn reopen_delta_sharing_base_reuses_base_generation_edges_arc() {
+        let root = temp_repo_dir("reopen-delta-share");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        fs::write(anchor.join("src/a.rs"), "pub fn alpha() { beta(); }\n").unwrap();
+        fs::write(anchor.join("src/b.rs"), "pub fn beta() {}\n").unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["src/a.rs", "src/b.rs"]);
+
+        let lane = add_lane(&anchor, &root, "lane");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        let cancel = crate::cancel::Cancel::new();
+        let stacked = StackedStore::open(&lane).unwrap();
+        let base_edges_before = stacked
+            .base
+            .generation_edges()
+            .unwrap()
+            .expect("base generation edges");
+        // Warm merged_edges on the initial handle.
+        let _ = stacked.generation_edges_with_id(&cancel).unwrap();
+
+        // Sync a delta edit via a separate handle (simulating CLI `devmap seed --sync-delta`).
+        fs::write(
+            lane.join("src/a.rs"),
+            "pub fn alpha() { beta(); gamma(); }\npub fn gamma() {}\n",
+        )
+        .unwrap();
+        let mut writer = StackedStore::open(&lane).unwrap();
+        writer.sync_worktree().unwrap();
+        drop(writer);
+
+        // Reopen only the delta while sharing the warm base Store.
+        let refreshed = stacked
+            .reopen_delta_sharing_base(Duration::from_secs(2))
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&stacked.base, &refreshed.base),
+            "reopen_delta_sharing_base must share the base Arc<Store>"
+        );
+        let base_edges_after = refreshed
+            .base
+            .generation_edges()
+            .unwrap()
+            .expect("base generation edges");
+        assert!(
+            Arc::ptr_eq(&base_edges_before, &base_edges_after),
+            "base Arc<GenerationEdges> must be reused without reloading"
+        );
+        assert!(
+            refreshed
+                .symbols_for_file("src/a.rs")
+                .unwrap()
+                .iter()
+                .any(|s| s.name == "gamma"),
+            "refreshed handle must observe newly synced delta symbols"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn unsynced_paths_cached_invalidates_on_git_and_delta_changes() {
+        let root = temp_repo_dir("unsynced-cache");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        fs::write(anchor.join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["src/a.rs"]);
+
+        let lane = add_lane(&anchor, &root, "lane");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        assert!(stacked.unsynced_paths_cached().unwrap().is_empty());
+
+        // Edit and stage a file -> .git/index changes -> cache invalidates immediately.
+        fs::write(lane.join("src/a.rs"), "pub fn alpha_v2() {}\n").unwrap();
+        run_git_ok(&lane, &["add", "src/a.rs"]);
+        let unsynced = stacked.unsynced_paths_cached().unwrap();
+        assert!(
+            unsynced.iter().any(|p| p == "src/a.rs"),
+            "staging must invalidate unsynced_paths_cached: {unsynced:?}"
+        );
+
+        // Sync delta -> delta.sqlite changes -> cache invalidates immediately.
+        stacked.sync_worktree().unwrap();
+        assert!(
+            stacked.unsynced_paths_cached().unwrap().is_empty(),
+            "syncing delta must invalidate unsynced_paths_cached"
+        );
+
+        // An unstaged edit is still immediately visible to live unsynced_paths() (used by devmap_status).
+        fs::write(lane.join("src/a.rs"), "pub fn alpha_v3() {}\n").unwrap();
+        let live = stacked.unsynced_paths().unwrap();
+        assert!(
+            live.iter().any(|p| p == "src/a.rs"),
+            "live unsynced_paths must bypass TTL and see unstaged edits: {live:?}"
         );
 
         let _ = remove_readonly_tree(&root);

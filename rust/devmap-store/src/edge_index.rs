@@ -30,6 +30,7 @@
 //! build that commits a new generation invalidates it by existing; there is no
 //! separate invalidation path for a long-lived `devmap mcp` to forget to call.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -38,6 +39,7 @@ use devmap_analyze::traversal::{EdgeView, GraphIndex};
 use devmap_extract::model::{confidence_millis, EdgeKind};
 
 use crate::db::StoredEdge;
+use crate::roaring::RoaringBitmap;
 
 /// The stored spelling of an edge kind, as `EdgeKind`.
 ///
@@ -257,6 +259,17 @@ struct EdgeText {
     /// existed stays distinguishable from one that stored a tier, and it sorts
     /// where `Option::None` sorts.
     resolution_labels: Vec<Arc<str>>,
+}
+
+impl EdgeText {
+    /// Look up the rank of `file` in `files` (which is sorted in ascending byte
+    /// order) without maintaining a separate hash map.
+    fn file_rank(&self, file: &str) -> Option<u32> {
+        self.files
+            .binary_search_by(|entry| entry.as_ref().cmp(file))
+            .ok()
+            .map(|idx| idx as u32)
+    }
 }
 
 /// The sentinel for `generation_edges.resolution` being SQL NULL.
@@ -1088,6 +1101,22 @@ impl GenerationEdges {
         }
     }
 
+    /// Ids of the edges leaving `file`, ascending.
+    pub fn from_source_file(&self, file: &str) -> &[u32] {
+        match self.text.file_rank(file) {
+            Some(rank) => self.by_source_file.run(rank),
+            None => &self.empty,
+        }
+    }
+
+    /// Ids of the edges entering `file`, ascending.
+    pub fn into_target_file(&self, file: &str) -> &[u32] {
+        match self.text.file_rank(file) {
+            Some(rank) => self.by_target_file.run(rank),
+            None => &self.empty,
+        }
+    }
+
     /// Number of distinct ranked symbols in this generation's edge index.
     pub fn symbol_count(&self) -> usize {
         self.text.symbols.len()
@@ -1175,7 +1204,467 @@ impl GraphIndex for DirectedEdges<'_> {
         self.reverse
     }
 
-    fn neighbors(&self, node: &str) -> &[u32] {
+    fn neighbors(&self, node: &str) -> Cow<'_, [u32]> {
+        if self.reverse {
+            Cow::Borrowed(self.index.into_target_symbol(node))
+        } else {
+            Cow::Borrowed(self.index.from_source_symbol(node))
+        }
+    }
+
+    fn edge(&self, id: u32) -> EdgeView<'_> {
+        EdgeView {
+            source_symbol: self.index.source_symbol(id),
+            target_symbol: self.index.target_symbol(id),
+            source_file: self.index.source_file(id),
+            target_file: self.index.target_file(id),
+            kind: self.index.kind(id),
+        }
+    }
+
+    fn kind_label(&self, id: u32) -> &str {
+        self.index.kind_label(id)
+    }
+
+    fn admits(&self, id: u32) -> bool {
+        self.index.admits(id, self.min_confidence)
+    }
+}
+
+/// Zero-clone dual-layer edge index combining an immutable base
+/// [`GenerationEdges`], a [`RoaringBitmap`] of masked base edge IDs, and a
+/// small delta [`GenerationEdges`].
+///
+/// Base edge IDs stay `0..base.len()` and delta edge IDs are shifted to
+/// `base.len() + delta_id`, preserving the exact ascending order of surviving
+/// base edges followed by delta edges.
+pub struct LayeredEdges {
+    base: Arc<GenerationEdges>,
+    masked_base: RoaringBitmap,
+    delta: GenerationEdges,
+    generation: Option<u32>,
+    masked_base_source_symbols: RoaringBitmap,
+    masked_base_target_symbols: RoaringBitmap,
+    masked_base_source_files: RoaringBitmap,
+    masked_base_target_files: RoaringBitmap,
+}
+
+impl std::fmt::Debug for LayeredEdges {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LayeredEdges")
+            .field("base_edges", &self.base.len())
+            .field("masked_base", &self.masked_base.len())
+            .field("delta_edges", &self.delta.len())
+            .finish()
+    }
+}
+
+impl LayeredEdges {
+    /// Construct a layered edge view over `base` with `masked_base` suppressed
+    /// and `delta` overlaid on top.
+    ///
+    /// Populating the per-symbol and per-file affected-rank bitmaps is
+    /// O(`masked_base.len()`), never O(`base.len()`).
+    pub fn new(
+        base: Arc<GenerationEdges>,
+        masked_base: RoaringBitmap,
+        delta: GenerationEdges,
+        generation: Option<u32>,
+    ) -> Self {
+        let mut masked_base_source_symbols = RoaringBitmap::new();
+        let mut masked_base_target_symbols = RoaringBitmap::new();
+        let mut masked_base_source_files = RoaringBitmap::new();
+        let mut masked_base_target_files = RoaringBitmap::new();
+        let base_len = base.len() as u32;
+        masked_base.for_each(|id| {
+            if id < base_len {
+                let idx = id as usize;
+                masked_base_source_symbols.insert(base.source_symbol[idx]);
+                masked_base_target_symbols.insert(base.target_symbol[idx]);
+                masked_base_source_files.insert(base.source_file[idx]);
+                masked_base_target_files.insert(base.target_file[idx]);
+            }
+        });
+        Self {
+            base,
+            masked_base,
+            delta,
+            generation,
+            masked_base_source_symbols,
+            masked_base_target_symbols,
+            masked_base_source_files,
+            masked_base_target_files,
+        }
+    }
+
+    pub fn base(&self) -> &Arc<GenerationEdges> {
+        &self.base
+    }
+
+    pub fn masked_base(&self) -> &RoaringBitmap {
+        &self.masked_base
+    }
+
+    pub fn delta(&self) -> &GenerationEdges {
+        &self.delta
+    }
+
+    #[inline]
+    fn base_len_u32(&self) -> u32 {
+        self.base.len() as u32
+    }
+
+    pub fn analysis(&self) -> Option<&AnalysisDisclosure> {
+        self.base.analysis()
+    }
+
+    pub fn generation(&self) -> Option<u32> {
+        self.generation.or_else(|| self.base.generation())
+    }
+
+    /// Number of surviving base edges plus delta edges.
+    pub fn len(&self) -> usize {
+        self.base
+            .len()
+            .saturating_sub(self.masked_base.len())
+            .saturating_add(self.delta.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn stored_edge(&self, id: u32) -> StoredEdge {
+        let base_len = self.base_len_u32();
+        if id < base_len {
+            self.base.stored_edge(id)
+        } else {
+            self.delta.stored_edge(id - base_len)
+        }
+    }
+
+    pub fn source_symbol(&self, id: u32) -> &str {
+        let base_len = self.base_len_u32();
+        if id < base_len {
+            self.base.source_symbol(id)
+        } else {
+            self.delta.source_symbol(id - base_len)
+        }
+    }
+
+    pub fn target_symbol(&self, id: u32) -> &str {
+        let base_len = self.base_len_u32();
+        if id < base_len {
+            self.base.target_symbol(id)
+        } else {
+            self.delta.target_symbol(id - base_len)
+        }
+    }
+
+    pub fn source_file(&self, id: u32) -> &str {
+        let base_len = self.base_len_u32();
+        if id < base_len {
+            self.base.source_file(id)
+        } else {
+            self.delta.source_file(id - base_len)
+        }
+    }
+
+    pub fn target_file(&self, id: u32) -> &str {
+        let base_len = self.base_len_u32();
+        if id < base_len {
+            self.base.target_file(id)
+        } else {
+            self.delta.target_file(id - base_len)
+        }
+    }
+
+    pub fn confidence(&self, id: u32) -> f32 {
+        let base_len = self.base_len_u32();
+        if id < base_len {
+            self.base.confidence(id)
+        } else {
+            self.delta.confidence(id - base_len)
+        }
+    }
+
+    pub fn kind(&self, id: u32) -> EdgeKind {
+        let base_len = self.base_len_u32();
+        if id < base_len {
+            self.base.kind(id)
+        } else {
+            self.delta.kind(id - base_len)
+        }
+    }
+
+    pub fn kind_label(&self, id: u32) -> &str {
+        let base_len = self.base_len_u32();
+        if id < base_len {
+            self.base.kind_label(id)
+        } else {
+            self.delta.kind_label(id - base_len)
+        }
+    }
+
+    pub fn resolution_label(&self, id: u32) -> Option<&str> {
+        let base_len = self.base_len_u32();
+        if id < base_len {
+            self.base.resolution_label(id)
+        } else {
+            self.delta.resolution_label(id - base_len)
+        }
+    }
+
+    pub fn resolution(&self, id: u32) -> EdgeResolution {
+        let base_len = self.base_len_u32();
+        if id < base_len {
+            self.base.resolution(id)
+        } else {
+            self.delta.resolution(id - base_len)
+        }
+    }
+
+    pub fn admits(&self, id: u32, min_confidence: f32) -> bool {
+        let base_len = self.base_len_u32();
+        if id < base_len {
+            self.base.admits(id, min_confidence)
+        } else {
+            self.delta.admits(id - base_len, min_confidence)
+        }
+    }
+
+    fn merge_runs<'a>(
+        &'a self,
+        base_rank: Option<u32>,
+        base_ids: &'a [u32],
+        masked_ranks: &RoaringBitmap,
+        delta_ids: &[u32],
+    ) -> Cow<'a, [u32]> {
+        let has_masked = base_rank.is_some_and(|r| masked_ranks.contains(r));
+        if !has_masked && delta_ids.is_empty() {
+            return Cow::Borrowed(base_ids);
+        }
+        let base_len = self.base_len_u32();
+        let mut out = Vec::with_capacity(base_ids.len() + delta_ids.len());
+        if has_masked {
+            for &id in base_ids {
+                if !self.masked_base.contains(id) {
+                    out.push(id);
+                }
+            }
+        } else {
+            out.extend_from_slice(base_ids);
+        }
+        for &id in delta_ids {
+            out.push(base_len + id);
+        }
+        Cow::Owned(out)
+    }
+
+    /// Ids of surviving base edges plus delta edges leaving `symbol`, ascending.
+    pub fn from_source_symbol(&self, symbol: &str) -> Cow<'_, [u32]> {
+        let base_rank = self.base.text.symbol_rank.get(symbol).copied();
+        let base_ids = match base_rank {
+            Some(r) => self.base.by_source_symbol.run(r),
+            None => &self.base.empty,
+        };
+        let delta_ids = self.delta.from_source_symbol(symbol);
+        self.merge_runs(
+            base_rank,
+            base_ids,
+            &self.masked_base_source_symbols,
+            delta_ids,
+        )
+    }
+
+    /// Ids of surviving base edges plus delta edges entering `symbol`, ascending.
+    pub fn into_target_symbol(&self, symbol: &str) -> Cow<'_, [u32]> {
+        let base_rank = self.base.text.symbol_rank.get(symbol).copied();
+        let base_ids = match base_rank {
+            Some(r) => self.base.by_target_symbol.run(r),
+            None => &self.base.empty,
+        };
+        let delta_ids = self.delta.into_target_symbol(symbol);
+        self.merge_runs(
+            base_rank,
+            base_ids,
+            &self.masked_base_target_symbols,
+            delta_ids,
+        )
+    }
+
+    /// Ids of surviving base edges plus delta edges leaving `file`, ascending.
+    pub fn from_source_file(&self, file: &str) -> Cow<'_, [u32]> {
+        let base_rank = self.base.text.file_rank(file);
+        let base_ids = match base_rank {
+            Some(r) => self.base.by_source_file.run(r),
+            None => &self.base.empty,
+        };
+        let delta_ids = self.delta.from_source_file(file);
+        self.merge_runs(
+            base_rank,
+            base_ids,
+            &self.masked_base_source_files,
+            delta_ids,
+        )
+    }
+
+    /// Ids of surviving base edges plus delta edges entering `file`, ascending.
+    pub fn into_target_file(&self, file: &str) -> Cow<'_, [u32]> {
+        let base_rank = self.base.text.file_rank(file);
+        let base_ids = match base_rank {
+            Some(r) => self.base.by_target_file.run(r),
+            None => &self.base.empty,
+        };
+        let delta_ids = self.delta.into_target_file(file);
+        self.merge_runs(
+            base_rank,
+            base_ids,
+            &self.masked_base_target_files,
+            delta_ids,
+        )
+    }
+
+    /// Distinct symbols on one side, each with its surviving base + delta edge IDs.
+    pub fn symbols(&self, reverse: bool) -> impl Iterator<Item = (&str, Cow<'_, [u32]>)> {
+        let (base_adj, masked_ranks, delta_adj) = if reverse {
+            (
+                &self.base.by_target_symbol,
+                &self.masked_base_target_symbols,
+                &self.delta.by_target_symbol,
+            )
+        } else {
+            (
+                &self.base.by_source_symbol,
+                &self.masked_base_source_symbols,
+                &self.delta.by_source_symbol,
+            )
+        };
+        let base_len = self.base_len_u32();
+        let base_iter = (0..base_adj.ranks() as u32).filter_map(move |rank| {
+            let base_ids = base_adj.run(rank);
+            if base_ids.is_empty() {
+                return None;
+            }
+            let sym = &*self.base.text.symbols[rank as usize];
+            let delta_ids = if reverse {
+                self.delta.into_target_symbol(sym)
+            } else {
+                self.delta.from_source_symbol(sym)
+            };
+            let merged = self.merge_runs(Some(rank), base_ids, masked_ranks, delta_ids);
+            if merged.is_empty() {
+                None
+            } else {
+                Some((sym, merged))
+            }
+        });
+        let delta_only_iter = (0..delta_adj.ranks() as u32).filter_map(move |rank| {
+            let delta_ids = delta_adj.run(rank);
+            if delta_ids.is_empty() {
+                return None;
+            }
+            let sym = &*self.delta.text.symbols[rank as usize];
+            if let Some(&base_rank) = self.base.text.symbol_rank.get(sym) {
+                if !base_adj.run(base_rank).is_empty() {
+                    return None;
+                }
+            }
+            let shifted: Vec<u32> = delta_ids.iter().map(|&id| base_len + id).collect();
+            Some((sym, Cow::Owned(shifted)))
+        });
+        base_iter.chain(delta_only_iter)
+    }
+
+    /// Distinct files on one side, each with its surviving base + delta edge IDs.
+    pub fn files(&self, reverse: bool) -> impl Iterator<Item = (&str, Cow<'_, [u32]>)> {
+        let (base_adj, masked_ranks, delta_adj) = if reverse {
+            (
+                &self.base.by_target_file,
+                &self.masked_base_target_files,
+                &self.delta.by_target_file,
+            )
+        } else {
+            (
+                &self.base.by_source_file,
+                &self.masked_base_source_files,
+                &self.delta.by_source_file,
+            )
+        };
+        let base_len = self.base_len_u32();
+        let base_iter = (0..base_adj.ranks() as u32).filter_map(move |rank| {
+            let base_ids = base_adj.run(rank);
+            if base_ids.is_empty() {
+                return None;
+            }
+            let file = &*self.base.text.files[rank as usize];
+            let delta_ids = if reverse {
+                self.delta.into_target_file(file)
+            } else {
+                self.delta.from_source_file(file)
+            };
+            let merged = self.merge_runs(Some(rank), base_ids, masked_ranks, delta_ids);
+            if merged.is_empty() {
+                None
+            } else {
+                Some((file, merged))
+            }
+        });
+        let delta_only_iter = (0..delta_adj.ranks() as u32).filter_map(move |rank| {
+            let delta_ids = delta_adj.run(rank);
+            if delta_ids.is_empty() {
+                return None;
+            }
+            let file = &*self.delta.text.files[rank as usize];
+            if let Some(base_rank) = self.base.text.file_rank(file) {
+                if !base_adj.run(base_rank).is_empty() {
+                    return None;
+                }
+            }
+            let shifted: Vec<u32> = delta_ids.iter().map(|&id| base_len + id).collect();
+            Some((file, Cow::Owned(shifted)))
+        });
+        base_iter.chain(delta_only_iter)
+    }
+
+    /// Iterate all surviving base edge IDs followed by all delta edge IDs, ascending.
+    pub fn iter_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        let base_len = self.base_len_u32();
+        let delta_len = self.delta.len() as u32;
+        (0..base_len)
+            .filter(|id| !self.masked_base.contains(*id))
+            .chain(base_len..base_len + delta_len)
+    }
+
+    pub fn directed(&self, reverse: bool, min_confidence: f32) -> DirectedLayeredEdges<'_> {
+        DirectedLayeredEdges {
+            index: self,
+            reverse,
+            min_confidence,
+        }
+    }
+}
+
+/// One direction of a [`LayeredEdges`], under one confidence floor.
+pub struct DirectedLayeredEdges<'a> {
+    index: &'a LayeredEdges,
+    reverse: bool,
+    min_confidence: f32,
+}
+
+impl DirectedLayeredEdges<'_> {
+    pub fn min_confidence(&self) -> f32 {
+        self.min_confidence
+    }
+}
+
+impl GraphIndex for DirectedLayeredEdges<'_> {
+    fn reverse(&self) -> bool {
+        self.reverse
+    }
+
+    fn neighbors(&self, node: &str) -> Cow<'_, [u32]> {
         if self.reverse {
             self.index.into_target_symbol(node)
         } else {
@@ -1199,6 +1688,314 @@ impl GraphIndex for DirectedEdges<'_> {
 
     fn admits(&self, id: u32) -> bool {
         self.index.admits(id, self.min_confidence)
+    }
+}
+
+/// Unified edge-index view consumed by query traversals and file-edge lookups.
+///
+/// Uses enum dispatch so standard non-stacked checkouts stay on the zero-cost
+/// [`EdgeIndex::Base`] fast path while stacked worktrees with delta changes use
+/// the zero-clone [`EdgeIndex::Layered`] view.
+#[derive(Debug, Clone)]
+pub enum EdgeIndex {
+    Base(Arc<GenerationEdges>),
+    Layered(Arc<LayeredEdges>),
+}
+
+impl From<Arc<GenerationEdges>> for EdgeIndex {
+    fn from(base: Arc<GenerationEdges>) -> Self {
+        Self::Base(base)
+    }
+}
+
+impl From<Arc<LayeredEdges>> for EdgeIndex {
+    fn from(layered: Arc<LayeredEdges>) -> Self {
+        Self::Layered(layered)
+    }
+}
+
+impl EdgeIndex {
+    pub fn analysis(&self) -> Option<&AnalysisDisclosure> {
+        match self {
+            Self::Base(b) => b.analysis(),
+            Self::Layered(l) => l.analysis(),
+        }
+    }
+
+    pub fn generation(&self) -> Option<u32> {
+        match self {
+            Self::Base(b) => b.generation(),
+            Self::Layered(l) => l.generation(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Base(b) => b.len(),
+            Self::Layered(l) => l.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Base(b) => b.is_empty(),
+            Self::Layered(l) => l.is_empty(),
+        }
+    }
+
+    pub fn stored_edge(&self, id: u32) -> StoredEdge {
+        match self {
+            Self::Base(b) => b.stored_edge(id),
+            Self::Layered(l) => l.stored_edge(id),
+        }
+    }
+
+    pub fn source_symbol(&self, id: u32) -> &str {
+        match self {
+            Self::Base(b) => b.source_symbol(id),
+            Self::Layered(l) => l.source_symbol(id),
+        }
+    }
+
+    pub fn target_symbol(&self, id: u32) -> &str {
+        match self {
+            Self::Base(b) => b.target_symbol(id),
+            Self::Layered(l) => l.target_symbol(id),
+        }
+    }
+
+    pub fn source_file(&self, id: u32) -> &str {
+        match self {
+            Self::Base(b) => b.source_file(id),
+            Self::Layered(l) => l.source_file(id),
+        }
+    }
+
+    pub fn target_file(&self, id: u32) -> &str {
+        match self {
+            Self::Base(b) => b.target_file(id),
+            Self::Layered(l) => l.target_file(id),
+        }
+    }
+
+    pub fn confidence(&self, id: u32) -> f32 {
+        match self {
+            Self::Base(b) => b.confidence(id),
+            Self::Layered(l) => l.confidence(id),
+        }
+    }
+
+    pub fn kind(&self, id: u32) -> EdgeKind {
+        match self {
+            Self::Base(b) => b.kind(id),
+            Self::Layered(l) => l.kind(id),
+        }
+    }
+
+    pub fn kind_label(&self, id: u32) -> &str {
+        match self {
+            Self::Base(b) => b.kind_label(id),
+            Self::Layered(l) => l.kind_label(id),
+        }
+    }
+
+    pub fn resolution_label(&self, id: u32) -> Option<&str> {
+        match self {
+            Self::Base(b) => b.resolution_label(id),
+            Self::Layered(l) => l.resolution_label(id),
+        }
+    }
+
+    pub fn resolution(&self, id: u32) -> EdgeResolution {
+        match self {
+            Self::Base(b) => b.resolution(id),
+            Self::Layered(l) => l.resolution(id),
+        }
+    }
+
+    pub fn admits(&self, id: u32, min_confidence: f32) -> bool {
+        match self {
+            Self::Base(b) => b.admits(id, min_confidence),
+            Self::Layered(l) => l.admits(id, min_confidence),
+        }
+    }
+
+    pub fn from_source_symbol(&self, symbol: &str) -> Cow<'_, [u32]> {
+        match self {
+            Self::Base(b) => Cow::Borrowed(b.from_source_symbol(symbol)),
+            Self::Layered(l) => l.from_source_symbol(symbol),
+        }
+    }
+
+    pub fn into_target_symbol(&self, symbol: &str) -> Cow<'_, [u32]> {
+        match self {
+            Self::Base(b) => Cow::Borrowed(b.into_target_symbol(symbol)),
+            Self::Layered(l) => l.into_target_symbol(symbol),
+        }
+    }
+
+    pub fn from_source_file(&self, file: &str) -> Cow<'_, [u32]> {
+        match self {
+            Self::Base(b) => Cow::Borrowed(b.from_source_file(file)),
+            Self::Layered(l) => l.from_source_file(file),
+        }
+    }
+
+    pub fn into_target_file(&self, file: &str) -> Cow<'_, [u32]> {
+        match self {
+            Self::Base(b) => Cow::Borrowed(b.into_target_file(file)),
+            Self::Layered(l) => l.into_target_file(file),
+        }
+    }
+
+    pub fn symbols(&self, reverse: bool) -> Box<dyn Iterator<Item = (&str, Cow<'_, [u32]>)> + '_> {
+        match self {
+            Self::Base(b) => Box::new(
+                b.symbols(reverse)
+                    .map(|(sym, ids)| (sym, Cow::Borrowed(ids))),
+            ),
+            Self::Layered(l) => Box::new(l.symbols(reverse)),
+        }
+    }
+
+    pub fn files(&self, reverse: bool) -> Box<dyn Iterator<Item = (&str, Cow<'_, [u32]>)> + '_> {
+        match self {
+            Self::Base(b) => Box::new(b.files(reverse).map(|(f, ids)| (f, Cow::Borrowed(ids)))),
+            Self::Layered(l) => Box::new(l.files(reverse)),
+        }
+    }
+
+    pub fn iter_ids(&self) -> EdgeIdIter<'_> {
+        match self {
+            Self::Base(b) => EdgeIdIter::Base {
+                next: 0,
+                end: b.len() as u32,
+            },
+            Self::Layered(l) => EdgeIdIter::Layered {
+                layered: l,
+                next: 0,
+                base_len: l.base_len_u32(),
+                end: l.base_len_u32() + l.delta.len() as u32,
+            },
+        }
+    }
+
+    pub fn directed(&self, reverse: bool, min_confidence: f32) -> DirectedEdgeIndex<'_> {
+        match self {
+            Self::Base(b) => DirectedEdgeIndex::Base(b.directed(reverse, min_confidence)),
+            Self::Layered(l) => DirectedEdgeIndex::Layered(l.directed(reverse, min_confidence)),
+        }
+    }
+}
+
+/// Ascending iterator over all live edge IDs in an [`EdgeIndex`].
+pub enum EdgeIdIter<'a> {
+    Base {
+        next: u32,
+        end: u32,
+    },
+    Layered {
+        layered: &'a LayeredEdges,
+        next: u32,
+        base_len: u32,
+        end: u32,
+    },
+}
+
+impl Iterator for EdgeIdIter<'_> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        match self {
+            Self::Base { next, end } => {
+                if *next < *end {
+                    let id = *next;
+                    *next += 1;
+                    Some(id)
+                } else {
+                    None
+                }
+            }
+            Self::Layered {
+                layered,
+                next,
+                base_len,
+                end,
+            } => {
+                while *next < *base_len {
+                    let id = *next;
+                    *next += 1;
+                    if !layered.masked_base.contains(id) {
+                        return Some(id);
+                    }
+                }
+                if *next < *end {
+                    let id = *next;
+                    *next += 1;
+                    Some(id)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// One direction of an [`EdgeIndex`], under one confidence floor.
+pub enum DirectedEdgeIndex<'a> {
+    Base(DirectedEdges<'a>),
+    Layered(DirectedLayeredEdges<'a>),
+}
+
+impl DirectedEdgeIndex<'_> {
+    pub fn min_confidence(&self) -> f32 {
+        match self {
+            Self::Base(d) => d.min_confidence(),
+            Self::Layered(d) => d.min_confidence(),
+        }
+    }
+}
+
+impl GraphIndex for DirectedEdgeIndex<'_> {
+    #[inline]
+    fn reverse(&self) -> bool {
+        match self {
+            Self::Base(d) => d.reverse(),
+            Self::Layered(d) => d.reverse(),
+        }
+    }
+
+    #[inline]
+    fn neighbors(&self, node: &str) -> Cow<'_, [u32]> {
+        match self {
+            Self::Base(d) => d.neighbors(node),
+            Self::Layered(d) => d.neighbors(node),
+        }
+    }
+
+    #[inline]
+    fn edge(&self, id: u32) -> EdgeView<'_> {
+        match self {
+            Self::Base(d) => d.edge(id),
+            Self::Layered(d) => d.edge(id),
+        }
+    }
+
+    #[inline]
+    fn kind_label(&self, id: u32) -> &str {
+        match self {
+            Self::Base(d) => d.kind_label(id),
+            Self::Layered(d) => d.kind_label(id),
+        }
+    }
+
+    #[inline]
+    fn admits(&self, id: u32) -> bool {
+        match self {
+            Self::Base(d) => d.admits(id),
+            Self::Layered(d) => d.admits(id),
+        }
     }
 }
 
@@ -1314,5 +2111,100 @@ mod tests {
         assert!(out.contains(&gamma_rank));
         let reach = reader.bfs_reachability(alpha_rank, 2);
         assert!(reach.contains(&delta_rank));
+    }
+
+    fn edge_with_files(
+        source: &str,
+        source_file: &str,
+        target: &str,
+        target_file: &str,
+        kind: &str,
+        confidence: f32,
+    ) -> StoredEdge {
+        StoredEdge {
+            source_file: source_file.into(),
+            target_file: target_file.into(),
+            source_symbol: source.into(),
+            target_symbol: target.into(),
+            edge_kind: kind.into(),
+            confidence,
+            resolution: Some("ImportScoped".into()),
+        }
+    }
+
+    #[test]
+    fn layered_edges_masks_base_shifts_delta_and_borrows_untouched_symbols() {
+        let base_rows = vec![
+            edge_with_files("a::f", "a.rs", "b::g", "b.rs", "Calls", 1.0), // id 0 (masked)
+            edge_with_files("a::f", "a.rs", "c::h", "c.rs", "Calls", 0.9), // id 1 (survives)
+            edge_with_files("u::x", "u.rs", "v::y", "v.rs", "Calls", 0.8), // id 2 (untouched)
+        ];
+        let delta_rows = vec![
+            edge_with_files("a::f", "a.rs", "d::k", "d.rs", "Calls", 0.95), // delta id 0 -> layered id 3
+            edge_with_files("n::m", "n.rs", "c::h", "c.rs", "Calls", 0.7), // delta id 1 -> layered id 4
+        ];
+
+        let base = Arc::new(GenerationEdges::build(Arc::new(base_rows), None).expect("base"));
+        let delta = GenerationEdges::build(Arc::new(delta_rows), None).expect("delta");
+
+        let mut masked = RoaringBitmap::new();
+        masked.insert(0);
+
+        let layered = Arc::new(LayeredEdges::new(Arc::clone(&base), masked, delta, Some(1)));
+        assert_eq!(layered.len(), 4);
+        assert!(!layered.is_empty());
+
+        // Untouched base symbol returns Cow::Borrowed (zero allocation).
+        let untouched = layered.from_source_symbol("u::x");
+        assert!(
+            matches!(untouched, Cow::Borrowed(_)),
+            "untouched base symbol must borrow directly from base"
+        );
+        assert_eq!(&*untouched, &[2]);
+
+        let untouched_file = layered.from_source_file("u.rs");
+        assert!(
+            matches!(untouched_file, Cow::Borrowed(_)),
+            "untouched base file must borrow directly from base"
+        );
+        assert_eq!(&*untouched_file, &[2]);
+
+        // Masked + delta symbol merges ascending surviving base + shifted delta IDs.
+        let modified = layered.from_source_symbol("a::f");
+        assert!(matches!(modified, Cow::Owned(_)));
+        assert_eq!(&*modified, &[1, 3]);
+
+        // Masked base target symbol now has no surviving edges.
+        assert!(layered.into_target_symbol("b::g").is_empty());
+
+        // Base target symbol with delta addition merges cleanly.
+        assert_eq!(&*layered.into_target_symbol("c::h"), &[1, 4]);
+
+        // Delta-only symbol has shifted ID.
+        assert_eq!(&*layered.from_source_symbol("n::m"), &[4]);
+        assert_eq!(&*layered.from_source_file("n.rs"), &[4]);
+        assert_eq!(&*layered.into_target_file("d.rs"), &[3]);
+
+        // iter_ids yields surviving base IDs followed by shifted delta IDs in ascending order.
+        let all_ids: Vec<u32> = layered.iter_ids().collect();
+        assert_eq!(all_ids, vec![1, 2, 3, 4]);
+
+        // EdgeIndex::Layered forwards GraphIndex and confidence checks identically.
+        let edge_index = EdgeIndex::Layered(Arc::clone(&layered));
+        assert_eq!(edge_index.len(), 4);
+        assert_eq!(edge_index.iter_ids().collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+        assert_eq!(edge_index.target_symbol(3), "d::k");
+        assert_eq!(edge_index.source_symbol(4), "n::m");
+        assert!(edge_index.admits(3, 0.9));
+        assert!(!edge_index.admits(4, 0.8));
+
+        let directed = edge_index.directed(false, 0.0);
+        let dir_untouched = devmap_analyze::traversal::GraphIndex::neighbors(&directed, "u::x");
+        assert!(matches!(dir_untouched, Cow::Borrowed(_)));
+        assert_eq!(&*dir_untouched, &[2]);
+        assert_eq!(
+            &*devmap_analyze::traversal::GraphIndex::neighbors(&directed, "a::f"),
+            &[1, 3]
+        );
     }
 }
