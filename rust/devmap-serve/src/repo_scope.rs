@@ -492,6 +492,7 @@ pub fn open_lane_for_call(
     stacked
         .base_store()
         .apply_reader_memory(MCP_READER_MEMORY)?;
+    stacked.base_store().enable_lazy_source_verification();
     Ok(Some(stacked))
 }
 

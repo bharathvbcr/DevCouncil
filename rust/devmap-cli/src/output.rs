@@ -76,6 +76,13 @@ pub(crate) fn open_for_read(cli: &Cli) -> anyhow::Result<ReadStore> {
     if !db.is_file() {
         if cli.db.is_none() {
             if let Some(stacked) = devmap_query::StackedStore::open_if_leased(&cli.root_hint())? {
+                if !cli.freshness_walk_disabled() {
+                    stacked
+                        .base_store()
+                        .enable_lazy_source_verification_with_budget(
+                            cli.cli_freshness_walk_budget(),
+                        );
+                }
                 return Ok(ReadStore::Stacked(Box::new(stacked)));
             }
         }
