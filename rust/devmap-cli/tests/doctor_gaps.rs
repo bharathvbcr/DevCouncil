@@ -677,17 +677,18 @@ fn doctor_handles_empty_skill_destinations_cleanly() {
     )
     .unwrap();
 
+    // The receipt records no files, so there is nothing installed to disagree:
+    // doctor verifies the receipt's own entries (no default-destination probe)
+    // and must neither warn nor fail with the destination-count error.
     let report = doctor_with_home(&home, &repo);
-    let warning = report["skills_receipt_warning"]
-        .as_str()
-        .expect("expected clean warning when skill directories are absent");
+    let warning = report["skills_receipt_warning"].as_str().unwrap_or("");
     assert!(
         !warning.contains("Skill install limit"),
         "should not fail with destination-count error: {warning}"
     );
     assert!(
-        warning.contains(".devcouncil-skills.json") && warning.contains("devmap skills install"),
-        "unexpected warning: {warning}"
+        report["skills_receipt_warning"].is_null(),
+        "an empty receipt with no skill directories must pass cleanly: {report}"
     );
 
     let _ = fs::remove_dir_all(&home);
@@ -748,4 +749,310 @@ fn doctor_detects_same_version_plugin_content_digest_drift() {
 
     let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(&repo);
+}
+
+fn enable_claude_plugin_with_skills(home: &Path) {
+    let plugin_dir = home
+        .join(".claude/plugins/cache/devmap-local/devmap")
+        .join(env!("CARGO_PKG_VERSION"));
+    write_healthy_bundle(&plugin_dir);
+    for skill in [
+        "devmap",
+        "devmap-exploring",
+        "devmap-debugging",
+        "devmap-impact",
+        "devmap-refactoring",
+    ] {
+        let skill_dir = plugin_dir.join("skills").join(skill);
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(skill_dir.join("SKILL.md"), format!("# {skill}\n")).unwrap();
+    }
+    record_install(home, &plugin_dir);
+    fs::write(
+        home.join(".claude/settings.json"),
+        serde_json::json!({"enabledPlugins": {"devmap@devmap-local": true}}).to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn doctor_verifies_devcouncil_only_receipt_and_recommends_scaffold_on_drift() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let home = scratch("devcouncil-only-home");
+    let cwd = scratch("devcouncil-only-cwd");
+
+    let mut child = Command::new(devmap_bin())
+        .args([
+            "skills",
+            "install",
+            "--library-stdin",
+            "--destination",
+            ".claude/skills",
+            "--project-root",
+        ])
+        .arg(&cwd)
+        .env("HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn skills install --library-stdin");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"{"skills":[{"name":"architecture","content":"---\nname: architecture\ndescription: Domain\n---\nbody\n"}]}"#,
+        )
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let clean = doctor_with_home(&home, &cwd);
+    assert!(
+        clean["skills_receipt_warning"].is_null(),
+        "DevCouncil-only receipt must not trigger false DevMap warnings: {clean}"
+    );
+
+    fs::write(
+        cwd.join(".claude/skills/architecture/SKILL.md"),
+        "corrupted domain skill\n",
+    )
+    .unwrap();
+    let drifted = doctor_with_home(&home, &cwd);
+    let warning = drifted["skills_receipt_warning"].as_str().unwrap_or("");
+    assert!(
+        warning.contains("missing or differ"),
+        "corrupted domain skill must be reported: {drifted}"
+    );
+    assert!(
+        warning.contains("devcouncil skills scaffold"),
+        "drifted DevCouncil skill must recommend scaffold: {drifted}"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&cwd);
+}
+
+#[test]
+fn doctor_verifies_custom_destination_without_destination_limit_error() {
+    let home = scratch("custom-dest-home");
+    let cwd = scratch("custom-dest-cwd");
+
+    let install = Command::new(devmap_bin())
+        .args(["skills", "install", "--destination", "custom/skills"])
+        .arg("--project-root")
+        .arg(&cwd)
+        .env("HOME", &home)
+        .output()
+        .expect("skills install custom destination");
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let clean = doctor_with_home(&home, &cwd);
+    assert!(
+        clean["skills_receipt_warning"].is_null(),
+        "custom destination must pass cleanly without 1-16 limit error: {clean}"
+    );
+
+    fs::write(
+        cwd.join("custom/skills/devmap/SKILL.md"),
+        "edited custom skill\n",
+    )
+    .unwrap();
+    let drifted = doctor_with_home(&home, &cwd);
+    let warning = drifted["skills_receipt_warning"].as_str().unwrap_or("");
+    assert!(
+        warning.contains("missing or differ"),
+        "drifted custom destination skill must be reported: {drifted}"
+    );
+    assert!(
+        warning.contains("--destination custom/skills"),
+        "custom destination remedy should preserve custom destination: {drifted}"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&cwd);
+}
+
+#[test]
+fn doctor_detects_upgraded_devmap_skill_matching_old_receipt_digest() {
+    let home = scratch("upgraded-devmap-home");
+    let cwd = scratch("upgraded-devmap-cwd");
+
+    let rel = ".cursor/skills/devmap/SKILL.md";
+    let target = cwd.join(rel);
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    // Known SHA-256 of b"abc": ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+    fs::write(&target, b"abc").unwrap();
+    fs::write(
+        cwd.join(".devcouncil-skills.json"),
+        serde_json::json!({
+            "schema": 1,
+            "files": {
+                rel: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let drifted = doctor_with_home(&home, &cwd);
+    let warning = drifted["skills_receipt_warning"].as_str().unwrap_or("");
+    assert!(
+        warning.contains("missing or differ"),
+        "upgraded DevMap skill must be detected even when receipt hash matches disk: {drifted}"
+    );
+    assert!(
+        warning.contains("devmap skills install"),
+        "default-destination DevMap drift without plugin should recommend devmap skills install: {drifted}"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&cwd);
+}
+
+#[test]
+fn doctor_recommends_safe_remedy_when_claude_plugin_is_enabled() {
+    let home = scratch("plugin-remedy-home");
+    let cwd = scratch("plugin-remedy-cwd");
+    enable_claude_plugin_with_skills(&home);
+
+    let install = Command::new(devmap_bin())
+        .args([
+            "skills",
+            "install",
+            "--destination",
+            ".claude/skills",
+            "--destination",
+            ".cursor/skills",
+        ])
+        .arg("--project-root")
+        .arg(&cwd)
+        .env("HOME", &home)
+        .output()
+        .expect("skills install");
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    // Drift in a non-Claude destination while Claude plugin is enabled.
+    fs::write(cwd.join(".cursor/skills/devmap/SKILL.md"), "edited\n").unwrap();
+    let non_claude_drift = doctor_with_home(&home, &cwd);
+    let warning = non_claude_drift["skills_receipt_warning"]
+        .as_str()
+        .unwrap_or("");
+    assert!(warning.contains("missing or differ"), "{non_claude_drift}");
+    assert!(
+        warning.contains("devmap integrate"),
+        "enabled Claude plugin remedy should mention devmap integrate: {non_claude_drift}"
+    );
+    assert!(
+        warning.contains("--destination .cursor/skills"),
+        "enabled Claude plugin remedy should name explicit non-Claude destination: {non_claude_drift}"
+    );
+    assert!(
+        !warning.contains("run `devmap skills install`"),
+        "must not recommend bare `devmap skills install` beside enabled Claude plugin: {non_claude_drift}"
+    );
+
+    // Restore .cursor/skills and drift only .claude/skills while Claude plugin is enabled.
+    let restore = Command::new(devmap_bin())
+        .args(["skills", "install", "--destination", ".cursor/skills"])
+        .arg("--project-root")
+        .arg(&cwd)
+        .env("HOME", &home)
+        .output()
+        .expect("restore cursor skills");
+    // Unowned edit refuses overwrite; remove the edited file first so install restores it.
+    if !restore.status.success() {
+        fs::remove_file(cwd.join(".cursor/skills/devmap/SKILL.md")).unwrap();
+        let restore2 = Command::new(devmap_bin())
+            .args(["skills", "install", "--destination", ".cursor/skills"])
+            .arg("--project-root")
+            .arg(&cwd)
+            .env("HOME", &home)
+            .output()
+            .expect("restore cursor skills");
+        assert!(restore2.status.success());
+    }
+    fs::write(cwd.join(".claude/skills/devmap/SKILL.md"), "edited\n").unwrap();
+    let claude_only_drift = doctor_with_home(&home, &cwd);
+    let warning2 = claude_only_drift["skills_receipt_warning"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        warning2.contains("missing or differ"),
+        "{claude_only_drift}"
+    );
+    assert!(
+        warning2.contains("devmap integrate"),
+        "enabled Claude plugin remedy should mention devmap integrate: {claude_only_drift}"
+    );
+    assert!(
+        !warning2.contains("run `devmap skills install`"),
+        "must not recommend bare `devmap skills install` beside enabled Claude plugin: {claude_only_drift}"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&cwd);
+}
+
+#[test]
+fn doctor_handles_empty_and_corrupt_receipts_without_silent_failure() {
+    let home = scratch("receipt-edge-home");
+    let cwd = scratch("receipt-edge-cwd");
+
+    fs::write(
+        cwd.join(".devcouncil-skills.json"),
+        r#"{"schema":1,"files":{}}"#,
+    )
+    .unwrap();
+    let empty = doctor_with_home(&home, &cwd);
+    assert!(
+        empty["skills_receipt_warning"].is_null(),
+        "empty files map should pass cleanly: {empty}"
+    );
+
+    fs::write(cwd.join(".devcouncil-skills.json"), "{broken").unwrap();
+    let corrupt = doctor_with_home(&home, &cwd);
+    let warning = corrupt["skills_receipt_warning"].as_str().unwrap_or("");
+    assert!(
+        warning.contains("could not be checked"),
+        "corrupt receipt must return a warning: {corrupt}"
+    );
+
+    fs::write(
+        cwd.join(".devcouncil-skills.json"),
+        serde_json::json!({
+            "schema": 1,
+            "files": {
+                "../escape/SKILL.md": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let invalid_path = doctor_with_home(&home, &cwd);
+    let warning2 = invalid_path["skills_receipt_warning"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        warning2.contains("could not be checked"),
+        "invalid relative path in receipt must return a warning: {invalid_path}"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&cwd);
 }

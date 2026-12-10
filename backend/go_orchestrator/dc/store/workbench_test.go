@@ -240,3 +240,33 @@ func TestWorkbenchUpgradeAndScanGuardAreTypedAndTravelThroughTheHostClient(t *te
 		t.Fatalf("a stale scan was not a typed board_changed refusal: %v", err)
 	}
 }
+
+func TestWorkbenchCapsAreTypedAndTravelThroughTheHostClient(t *testing.T) {
+	c := client(t)
+	t.Cleanup(c.Close)
+	call := func(method, input string) json.RawMessage {
+		t.Helper()
+		result, err := c.Workbench(t.Context(), method, json.RawMessage(input))
+		if err != nil {
+			t.Fatalf("%s: %v", method, err)
+		}
+		return result
+	}
+	call("repositories.put", `{"request_id":"r","id":"r1","expected_revision":0,"name":"Manvi","identity_key":"local:r1"}`)
+	put := func(id string) error {
+		req := fmt.Sprintf(`{"request_id":"req-%s","id":"%s","expected_revision":0,"title":"%s","status":"backlog","labels":["agent-proposed"],"repository_ids":["r1"],"primary_repository_id":"r1","caps":{"label":"agent-proposed","open_proposed_per_repository":1,"created_per_repository_per_hour":5}}`, id, id, id)
+		_, err := c.Workbench(t.Context(), "items.put", json.RawMessage(req))
+		return err
+	}
+	if err := put("p1"); err != nil {
+		t.Fatalf("first proposal failed: %v", err)
+	}
+	err := put("p2")
+	var refusal *WorkbenchError
+	if !errors.As(err, &refusal) || refusal.Code != "cap_exceeded" {
+		t.Fatalf("expected typed cap_exceeded refusal, got: %v", err)
+	}
+	if refusal.Cap != "open_proposed_per_repository" || refusal.Limit == nil || *refusal.Limit != 1 || refusal.Current == nil || *refusal.Current != 1 {
+		t.Fatalf("unexpected cap_exceeded metadata: %+v", refusal)
+	}
+}

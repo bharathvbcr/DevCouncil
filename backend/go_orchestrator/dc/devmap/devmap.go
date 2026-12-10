@@ -843,13 +843,15 @@ func (c *Client) Available(ctx context.Context) (*Status, error) {
 
 // Status reads the index's self-report.
 //
-// Inside a call scope (WithCall) the first read is remembered for the rest of
-// that call, so Available and the freshness check a query makes after it are
-// one process instead of two or three. Outside a scope every call is a process.
+// Inside a call scope (WithCall) the first complete CLI read is remembered for
+// the rest of that call, so Available, Advanced, and the freshness check a
+// query makes after it are one process instead of two or three. Outside a scope
+// every call is a process.
 func (c *Client) Status(ctx context.Context) (*Status, error) {
 	m, ok := ctx.Value(callKey{}).(*callMemo)
 	if !ok {
-		return c.readStatus(ctx)
+		status, _, err := c.readStatus(ctx)
+		return status, err
 	}
 	select {
 	case m.slot <- struct{}{}:
@@ -857,26 +859,30 @@ func (c *Client) Status(ctx context.Context) (*Status, error) {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	if m.client == c && m.status != nil {
+	if m.client == c && m.status != nil && m.statusIsCLI {
 		cached := *m.status
 		return &cached, nil
 	}
-	status, err := c.readStatus(ctx)
+	status, fromCLI, err := c.readStatus(ctx)
 	if err != nil {
 		return nil, err
 	}
-	m.client, m.status = c, status
+	if fromCLI {
+		m.client, m.status, m.statusIsCLI = c, status, true
+	}
 	cached := *status
 	return &cached, nil
 }
 
-// readStatus is one `devmap status` process.
-func (c *Client) readStatus(ctx context.Context) (*Status, error) {
+// readStatus is one `devmap status` read, returning whether it was served by
+// the CLI (complete host-contract payload) rather than warm MCP.
+func (c *Client) readStatus(ctx context.Context) (*Status, bool, error) {
 	var status Status
-	if _, err := c.decode(ctx, &status, c.Timeout, "status"); err != nil {
-		return nil, err
+	_, fromWarm, err := c.decodeWithSource(ctx, &status, c.Timeout, nil, "status")
+	if err != nil {
+		return nil, false, err
 	}
-	return &status, nil
+	return &status, !fromWarm, nil
 }
 
 // Search finds symbols by name or path.
@@ -1189,20 +1195,27 @@ func (c *Client) decode(ctx context.Context, into any, timeout time.Duration, ar
 }
 
 func (c *Client) decodeWithStdin(ctx context.Context, into any, timeout time.Duration, stdin []byte, args ...string) (said, error) {
+	stderr, _, err := c.decodeWithSource(ctx, into, timeout, stdin, args...)
+	return stderr, err
+}
+
+// decodeWithSource is decodeWithStdin that also reports whether warm MCP
+// served the answer (true) rather than the CLI.
+func (c *Client) decodeWithSource(ctx context.Context, into any, timeout time.Duration, stdin []byte, args ...string) (said, bool, error) {
 	if handled, err := c.decodeWarmMCPWithStdin(ctx, into, timeout, stdin, args...); handled {
-		return said{}, err
+		return said{}, true, err
 	}
 	out, err := c.invoke(ctx, timeout, stdin, args...)
 	if err != nil {
-		return said{}, err
+		return said{}, false, err
 	}
 	if out.runErr != nil {
-		return said{}, out.failure(args[0])
+		return said{}, false, out.failure(args[0])
 	}
 	if err := json.Unmarshal(bytes.TrimSpace(out.stdout), into); err != nil {
-		return said{}, fmt.Errorf("devmap %s returned unparseable output: %w", args[0], err)
+		return said{}, false, fmt.Errorf("devmap %s returned unparseable output: %w", args[0], err)
 	}
-	return out.stderr, nil
+	return out.stderr, false, nil
 }
 
 // invocation is one finished run: its bounded stdout, its notices, and how it

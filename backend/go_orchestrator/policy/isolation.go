@@ -5,6 +5,7 @@ import (
 	"fmt"
 	pathpkg "path"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -16,6 +17,10 @@ const (
 	PostureNative    IsolationPosture = "native"
 	PostureContained IsolationPosture = "contained"
 	PostureContainer IsolationPosture = "container"
+
+	// DefaultIsolationPosture is the global default containment tier matching
+	// protocols/isolation/v1.schema.json.
+	DefaultIsolationPosture = PostureContained
 )
 
 // Valid reports whether p is a recognized IsolationPosture.
@@ -164,6 +169,19 @@ type IsolationPolicy struct {
 	WritableRoots          []string             `json:"writable_roots,omitempty"`
 	AllowDevcontainer      bool                 `json:"allow_devcontainer,omitempty"`
 	BreakGlassDevcontainer bool                 `json:"break_glass_devcontainer,omitempty"`
+}
+
+// DefaultIsolationPolicy returns the canonical default IsolationPolicy matching
+// protocols/isolation/v1.schema.json (`posture: "contained"`).
+func DefaultIsolationPolicy() IsolationPolicy {
+	return IsolationPolicy{
+		Posture: DefaultIsolationPosture,
+		Runtime: RuntimeAuto,
+		Egress: EgressPolicy{
+			Mode:       EgressOpen,
+			DenyRawIPs: true,
+		},
+	}
 }
 
 // EffectiveIsolation records the runtime isolation actually enforced.
@@ -371,7 +389,7 @@ func conflictsWithDenyRead(writableRoot string, denyList []string) bool {
 		if dn == "" {
 			continue
 		}
-		if wr == dn || strings.HasPrefix(wr, dn+"/") || strings.HasPrefix(dn, wr+"/") {
+		if wr == "/" || dn == "/" || wr == dn || strings.HasPrefix(wr, dn+"/") || strings.HasPrefix(dn, wr+"/") {
 			return true
 		}
 	}
@@ -384,7 +402,10 @@ func cleanRelOrAbs(p string) string {
 		return ""
 	}
 	p = pathpkg.Clean(p)
-	return strings.TrimSuffix(p, "/")
+	if len(p) > 1 {
+		p = strings.TrimSuffix(p, "/")
+	}
+	return p
 }
 
 func normalizeDomain(d string) string {
@@ -876,10 +897,19 @@ func auditContainerFlags(field string, args []string, strict bool, addBlock, add
 			return "", false
 		}
 
-		if lower == "--privileged" || lower == "--privileged=true" || lower == "--privileged=1" {
+		if lower == "--privileged" {
 			addBlock("devcontainer.privileged", field,
 				fmt.Sprintf("%s %q enables privileged mode and is hard-blocked", field, arg))
 			continue
+		}
+		if strings.HasPrefix(lower, "--privileged=") {
+			val := strings.TrimSpace(arg[len("--privileged="):])
+			enabled, err := strconv.ParseBool(val)
+			if err != nil || enabled {
+				addBlock("devcontainer.privileged", field,
+					fmt.Sprintf("%s %q enables privileged mode and is hard-blocked", field, arg))
+				continue
+			}
 		}
 
 		if netVal, ok := flagVal("--net", "--network"); ok {
@@ -892,19 +922,39 @@ func auditContainerFlags(field string, args []string, strict bool, addBlock, add
 		}
 
 		if pidVal, ok := flagVal("--pid"); ok {
-			if strings.EqualFold(strings.TrimSpace(pidVal), "host") {
+			pv := strings.ToLower(strings.TrimSpace(pidVal))
+			if pv == "host" || strings.HasPrefix(pv, "container:") {
 				addBlock("devcontainer.host_pid", field,
-					fmt.Sprintf("%s --pid=%s exposes host PID namespace and is hard-blocked", field, pidVal))
+					fmt.Sprintf("%s --pid=%s exposes host or sibling container PID namespace and is hard-blocked", field, pidVal))
 				continue
 			}
 		}
 
-		if nsVal, ok := flagVal("--ipc", "--uts", "--userns"); ok {
-			if strings.EqualFold(strings.TrimSpace(nsVal), "host") {
+		if nsVal, ok := flagVal("--ipc", "--uts", "--userns", "--cgroupns"); ok {
+			nv := strings.ToLower(strings.TrimSpace(nsVal))
+			if nv == "host" || (strings.HasPrefix(lower, "--ipc") && strings.HasPrefix(nv, "container:")) {
 				addBlock("devcontainer.host_namespace", field,
-					fmt.Sprintf("%s %q exposes host namespace and is hard-blocked", field, arg+"="+nsVal))
+					fmt.Sprintf("%s %q exposes host or sibling container namespace and is hard-blocked", field, arg+"="+nsVal))
 				continue
 			}
+		}
+
+		if devVal, ok := flagVal("--device"); ok {
+			addBlock("devcontainer.host_device", field,
+				fmt.Sprintf("%s --device=%s exposes host device and is hard-blocked", field, devVal))
+			continue
+		}
+
+		if ruleVal, ok := flagVal("--device-cgroup-rule"); ok {
+			addBlock("devcontainer.device_cgroup_rule", field,
+				fmt.Sprintf("%s --device-cgroup-rule=%s grants host device cgroup access and is hard-blocked", field, ruleVal))
+			continue
+		}
+
+		if volFrom, ok := flagVal("--volumes-from"); ok {
+			addBlock("devcontainer.volumes_from", field,
+				fmt.Sprintf("%s --volumes-from=%s mounts volumes from another container and is hard-blocked", field, volFrom))
+			continue
 		}
 
 		if capVal, ok := flagVal("--cap-add"); ok {
@@ -935,6 +985,11 @@ func auditContainerFlags(field string, args []string, strict bool, addBlock, add
 			auditMount(field, m, strict, addBlock, addStrictBlock)
 			continue
 		}
+		if strings.HasPrefix(arg, "-v") && len(arg) > 2 {
+			m := parseVolumeFlag(arg[2:])
+			auditMount(field, m, strict, addBlock, addStrictBlock)
+			continue
+		}
 
 		if mountVal, ok := flagVal("--mount"); ok {
 			m := parseMountSpecString(mountVal)
@@ -961,14 +1016,34 @@ func isUnconfinedSecurityOpt(opt string) bool {
 		strings.Contains(norm, "no-new-privileges:false")
 }
 
+func hasWindowsDrivePrefix(s string) bool {
+	return len(s) >= 2 &&
+		((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) &&
+		s[1] == ':'
+}
+
+func splitVolumeComponent(s string) (string, string, bool) {
+	searchFrom := 0
+	if hasWindowsDrivePrefix(s) {
+		searchFrom = 2
+	}
+	idx := strings.IndexByte(s[searchFrom:], ':')
+	if idx < 0 {
+		return s, "", false
+	}
+	sep := searchFrom + idx
+	return s[:sep], s[sep+1:], true
+}
+
 func parseVolumeFlag(vol string) DevcontainerMount {
 	vol = strings.TrimSpace(vol)
-	parts := strings.Split(vol, ":")
-	if len(parts) == 1 {
-		return DevcontainerMount{Raw: vol, Type: "volume", Target: parts[0]}
+	srcRaw, rest, ok := splitVolumeComponent(vol)
+	if !ok {
+		return DevcontainerMount{Raw: vol, Type: "volume", Target: vol}
 	}
-	src := strings.TrimSpace(parts[0])
-	tgt := strings.TrimSpace(parts[1])
+	tgtRaw, _, _ := splitVolumeComponent(rest)
+	src := strings.TrimSpace(srcRaw)
+	tgt := strings.TrimSpace(tgtRaw)
 	mountType := "volume"
 	if looksLikeHostPath(src) {
 		mountType = "bind"
@@ -1015,6 +1090,7 @@ func looksLikeHostPath(src string) bool {
 		strings.HasPrefix(src, "~") ||
 		strings.HasPrefix(src, "$") ||
 		strings.HasPrefix(src, ".") ||
+		hasWindowsDrivePrefix(src) ||
 		strings.Contains(src, "/") ||
 		strings.Contains(src, "\\")
 }

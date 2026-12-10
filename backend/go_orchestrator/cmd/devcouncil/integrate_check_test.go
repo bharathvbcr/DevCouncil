@@ -269,3 +269,83 @@ func TestDoctorReportsCodexIntegrationDriftParseErrorAndRefusal(t *testing.T) {
 		t.Fatalf("doctor modified refused %s", codexConfig)
 	}
 }
+
+func TestIntegrateClaudeStrictDriftRetireDuplicatesAndDoctor(t *testing.T) {
+	home, repo := integrateEnv(t)
+
+	// 1. Pre-plugin apply installs `.mcp.json` (`--root <repo>`) and 5 `.claude/skills/` files.
+	if code, stdout, stderr := runDispatch(t, "integrate", "claude", "--apply", "--project-root", repo,
+		"--devmap-command", testDevmapCommand); code != 0 {
+		t.Fatalf("pre-plugin apply: exit %d\nstdout=%s\nstderr=%s", code, stdout, stderr)
+	}
+
+	// 2. Enable the DevMap Claude plugin with its 5 skills under the isolated $HOME.
+	pluginDir := filepath.Join(home, ".claude", "plugins", "cache", "devmap-local", "devmap", "0.2.5")
+	if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, ".mcp.json"),
+		[]byte(`{"mcpServers":{"devmap":{"type":"stdio","command":"devmap","args":["mcp"]}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, skill := range []string{"devmap", "devmap-exploring", "devmap-debugging", "devmap-impact", "devmap-refactoring"} {
+		dir := filepath.Join(pluginDir, "skills", skill)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("# "+skill+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".claude", "plugins"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	installedJSON := `{"version":2,"plugins":{"devmap@devmap-local":[{"scope":"user","installPath":"` + filepath.ToSlash(pluginDir) + `","version":"0.2.5"}]}}`
+	if err := os.WriteFile(filepath.Join(home, ".claude", "plugins", "installed_plugins.json"), []byte(installedJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".claude", "settings.json"),
+		[]byte(`{"enabledPlugins":{"devmap@devmap-local":true}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. `devcouncil integrate claude --check` exits 1 and marks `.mcp.json` and `.claude/skills/` as needs_attention.
+	code, stdout, stderr := runDispatch(t, "integrate", "claude", "--check", "--project-root", repo,
+		"--devmap-command", testDevmapCommand)
+	if code != 1 {
+		t.Fatalf("check beside plugin: exit %d, want 1\nstdout=%s\nstderr=%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, `"needs_attention"`) || !strings.Contains(stdout, `.mcp.json`) || !strings.Contains(stdout, `.claude/skills/devmap/SKILL.md`) {
+		t.Fatalf("check output must mark .mcp.json and .claude/skills as needs_attention:\n%s", stdout)
+	}
+
+	// 4. `devcouncil doctor --json` surfaces both duplicate MCP and duplicate skills warnings.
+	docCode, docOut, docErr := runDispatch(t, "doctor", "--json", "--project-root", repo)
+	if docCode != 1 {
+		t.Fatalf("doctor before retirement: exit %d, want 1\nstdout=%s\nstderr=%s", docCode, docOut, docErr)
+	}
+	if !strings.Contains(docOut, "duplicate mcp:") || !strings.Contains(docOut, "duplicate skills:") || !strings.Contains(docOut, "--retire-duplicates") {
+		t.Fatalf("doctor before retirement must report duplicate mcp and duplicate skills with --retire-duplicates:\n%s", docOut)
+	}
+
+	// 5. `--remove --retire-duplicates` is rejected with exit 2.
+	if badCode, _, badErr := runDispatch(t, "integrate", "claude", "--remove", "--retire-duplicates", "--project-root", repo); badCode != 2 {
+		t.Fatalf("--remove --retire-duplicates: exit %d, want 2 (stderr=%s)", badCode, badErr)
+	}
+
+	// 6. `devcouncil integrate claude --apply --retire-duplicates` retires self-owned duplicates.
+	if code, stdout, stderr = runDispatch(t, "integrate", "claude", "--apply", "--retire-duplicates", "--project-root", repo,
+		"--devmap-command", testDevmapCommand); code != 0 {
+		t.Fatalf("apply --retire-duplicates: exit %d\nstdout=%s\nstderr=%s", code, stdout, stderr)
+	}
+
+	// 7. After retirement, `--check` exits 0 and `devcouncil doctor --json` has neither duplicate warning.
+	if code, stdout, stderr = runDispatch(t, "integrate", "claude", "--check", "--project-root", repo,
+		"--devmap-command", testDevmapCommand); code != 0 {
+		t.Fatalf("check after retirement: exit %d, want 0\nstdout=%s\nstderr=%s", code, stdout, stderr)
+	}
+	_, docAfterOut, _ := runDispatch(t, "doctor", "--json", "--project-root", repo)
+	if strings.Contains(docAfterOut, "duplicate mcp:") || strings.Contains(docAfterOut, "duplicate skills:") {
+		t.Fatalf("doctor after retirement must not report duplicate mcp or duplicate skills:\n%s", docAfterOut)
+	}
+}

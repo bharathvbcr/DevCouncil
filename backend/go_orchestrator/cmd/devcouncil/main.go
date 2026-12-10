@@ -155,7 +155,7 @@ Usage:
                                    the fallback when an MCP call errors or times out
   devcouncil hook <event>     Retired lifecycle compatibility (silent no-op)
   devcouncil hook status|disable [--project-root DIR] [--client HOST]
-  devcouncil integrate HOST [--apply|--check|--dry-run] [--project-root DIR] [--devmap-bin PATH]
+  devcouncil integrate HOST [--apply|--check|--dry-run] [--retire-duplicates] [--project-root DIR] [--devmap-bin PATH]
                          [--devmap-command PATH]
                                    default --check: exits 1 if a file differs or is missing, 3 if devmap refused;
                                    --devmap-command is the absolute devmap path written into host entries
@@ -711,6 +711,8 @@ func runIntegrate(args []string) int {
 			if !setMode(integrate.ModeDryRun) {
 				return 2
 			}
+		case "--retire-duplicates":
+			opts.RetireDuplicates = true
 		case "--write-gate":
 			// Retired, not merely unsupported. Answered by name rather than
 			// left to "unknown flag" because it appears in existing scripts
@@ -766,6 +768,10 @@ func runIntegrate(args []string) int {
 			// --remove only cuts entries by name; it writes none, so the
 			// command would be ignored, and an ignored flag reads as obeyed.
 			console.Errorln("--devmap-command names the command an apply writes; --remove writes no entry")
+			return 2
+		}
+		if opts.RetireDuplicates {
+			console.Errorln("--retire-duplicates cannot be combined with --remove")
 			return 2
 		}
 		return runIntegrateRemove(opts)
