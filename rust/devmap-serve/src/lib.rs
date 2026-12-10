@@ -2,6 +2,7 @@ pub mod admission;
 mod binary_identity;
 #[cfg(test)]
 mod blast_cancel_tests;
+pub mod cache_sync;
 pub mod daemon;
 pub mod diag;
 pub mod mcp;
