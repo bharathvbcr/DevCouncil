@@ -18,6 +18,8 @@ var (
 	hardResetProtectedRe   = regexp.MustCompile(`\bgit\s+reset\s+--hard\s+(origin/)?(main|master)\b`)
 	forcePushFlagRe        = regexp.MustCompile(`\bgit\s+push\b.*(\s--force(-with-lease)?\b|\s-f\b)`)
 	forcePushPlusRefspecRe = regexp.MustCompile(`\bgit\s+push\s+\S+\s+\+\S`)
+	remotePushRe           = regexp.MustCompile(`\bgit\s+push\b`)
+	pushDryRunFlagRe       = regexp.MustCompile(`(?:^|\s)(?:--dry-run|-n)(?:\s|$)`)
 	protectedBranchPushRe  = regexp.MustCompile(`\bgit\s+push\s+\S+\s+((head:)?(main|master)|(main|master):\S+)\b`)
 
 	uvRunDirFlagRe = regexp.MustCompile(`^(uv\s+run)((?:\s+(?:--project|--directory|-p)\s+\S+)+)(\s+.+)$`)
@@ -294,9 +296,18 @@ func (g CommandGate) evaluateSingleCommand(command string, task *dc.Task, depth 
 	// read (see evaluate).
 	var unreadableOperand Decision
 	hasUnreadableOperand := false
+	var softGitSafety *Decision
 	if g.HardRules {
 		if d, fired := gitSafety(normalized, taskID); fired && d.Action == Deny {
-			return d
+			if d.Severity == Hard {
+				return d
+			}
+			// Soft git-safety refusals (e.g. command.remote_push) must not hide
+			// a hard or unreadable refusal evaluated below (such as
+			// `git -C ../sibling push` or `cmd /C '@git push'`), so hold them
+			// until after those rungs and return them ahead of the allowlists.
+			softCopy := d
+			softGitSafety = &softCopy
 		}
 		// What a read-only command is told to do, which the allowlist entry
 		// that admits it never read. Hard and ahead of the allowlists for the
@@ -343,6 +354,9 @@ func (g CommandGate) evaluateSingleCommand(command string, task *dc.Task, depth 
 	g.noteUnverifiableOperands(&f, command, normalized, taskID)
 	if d, found := f.verdict(); found {
 		return d
+	}
+	if softGitSafety != nil {
+		return *softGitSafety
 	}
 
 	return g.matchAllowlists(command, raw, normalized, task, taskID)
@@ -1036,6 +1050,11 @@ func gitSafetyVariant(lowered, taskID string) (Decision, bool) {
 	// non-fast-forward update without carrying --force.
 	if forcePushFlagRe.MatchString(lowered) || forcePushPlusRefspecRe.MatchString(lowered) {
 		return deny(RuleCommandForcePush, "Force pushes are not allowed.", lowered, taskID), true
+	}
+	// Non-dry-run remote pushes are soft-denied so autonomous agents cannot
+	// push without an explicit human grant.
+	if remotePushRe.MatchString(lowered) && !pushDryRunFlagRe.MatchString(lowered) {
+		return deny(RuleCommandRemotePush, "Remote git pushes require explicit authorization.", lowered, taskID), true
 	}
 	if protectedBranchPushRe.MatchString(lowered) {
 		return warn(RuleCommandProtectedPush,
