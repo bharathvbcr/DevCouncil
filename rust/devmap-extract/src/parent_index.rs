@@ -13,11 +13,32 @@ use tree_sitter::{ffi, Node};
 
 const MAX_LINKS: usize = 131_072;
 const MAX_ACTIVE_TREES: usize = 8;
+/// Misses against a lazy frame before materializing the full `ParentIndex` map.
+///
+/// Ordinary files answer almost all ancestor queries from the active cursor
+/// walk stack and never allocate the map. Files with long sibling runs (e.g.
+/// thousands of consecutive comments) or heavy post-walk parent climbs
+/// materialize the bounded map once and stay linear.
+const LAZY_MATERIALIZE_THRESHOLD: usize = 64;
 
 struct Frame {
     owner: Rc<()>,
     tree: *const ffi::TSTree,
-    links: HashMap<usize, Links>,
+    root: Option<ffi::TSNode>,
+    deadline: Instant,
+    misses: usize,
+    links: Option<HashMap<usize, Links>>,
+}
+
+/// Active cursor walk state: the current node, its previous sibling, and the
+/// explicit ancestor and previous-sibling stacks from the tree root.
+struct ActiveWalkFrame {
+    owner: Rc<()>,
+    tree: *const ffi::TSTree,
+    current: ffi::TSNode,
+    current_prev_sibling: Option<ffi::TSNode>,
+    ancestors: Vec<ffi::TSNode>,
+    prev_siblings: Vec<Option<ffi::TSNode>>,
 }
 
 /// One node's parent and previous sibling, as the cursor walk saw them.
@@ -35,6 +56,57 @@ struct Links {
 
 thread_local! {
     static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE_WALKS: RefCell<Vec<ActiveWalkFrame>> = const { RefCell::new(Vec::new()) };
+    #[cfg(test)]
+    static LAZY_MATERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_lazy_materializations() {
+    LAZY_MATERIALIZATIONS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn lazy_materializations() -> usize {
+    LAZY_MATERIALIZATIONS.with(std::cell::Cell::get)
+}
+
+fn build_links(root: Node<'_>, deadline: Instant) -> HashMap<usize, Links> {
+    let mut links = HashMap::with_capacity(root.descendant_count().min(MAX_LINKS));
+    let mut ancestors = Vec::new();
+    // The sibling the cursor left to reach the node it is on now.
+    let mut prev_sibling = None;
+    let mut cursor = root.walk();
+    'walk: loop {
+        if links.len() >= MAX_LINKS || (links.len() % 256 == 0 && Instant::now() >= deadline) {
+            break;
+        }
+        let node = cursor.node();
+        links.insert(
+            node.id(),
+            Links {
+                parent: ancestors.last().copied(),
+                prev_sibling,
+            },
+        );
+        if cursor.goto_first_child() {
+            ancestors.push(node.into_raw());
+            prev_sibling = None;
+            continue;
+        }
+        loop {
+            let left = cursor.node();
+            if cursor.goto_next_sibling() {
+                prev_sibling = Some(left.into_raw());
+                break;
+            }
+            if !cursor.goto_parent() {
+                break 'walk;
+            }
+            ancestors.pop();
+        }
+    }
+    links
 }
 
 /// The borrow pins the tree until its links are removed; Rc also prevents
@@ -53,45 +125,36 @@ impl<'tree> ParentIndex<'tree> {
         if FRAMES.with(|frames| frames.borrow().len() >= MAX_ACTIVE_TREES) {
             return guard;
         }
-        let mut links = HashMap::with_capacity(root.descendant_count().min(MAX_LINKS));
-        let mut ancestors = Vec::new();
-        // The sibling the cursor left to reach the node it is on now.
-        let mut prev_sibling = None;
-        let mut cursor = root.walk();
-        'walk: loop {
-            if links.len() >= MAX_LINKS || (links.len() % 256 == 0 && Instant::now() >= deadline) {
-                break;
-            }
-            let node = cursor.node();
-            links.insert(
-                node.id(),
-                Links {
-                    parent: ancestors.last().copied(),
-                    prev_sibling,
-                },
-            );
-            if cursor.goto_first_child() {
-                ancestors.push(node.into_raw());
-                prev_sibling = None;
-                continue;
-            }
-            loop {
-                let left = cursor.node();
-                if cursor.goto_next_sibling() {
-                    prev_sibling = Some(left.into_raw());
-                    break;
-                }
-                if !cursor.goto_parent() {
-                    break 'walk;
-                }
-                ancestors.pop();
-            }
+        let links = build_links(root, deadline);
+        FRAMES.with(|frames| {
+            frames.borrow_mut().push(Frame {
+                owner: guard.owner.clone(),
+                tree: root.into_raw().tree,
+                root: Some(root.into_raw()),
+                deadline,
+                misses: 0,
+                links: Some(links),
+            })
+        });
+        guard
+    }
+
+    fn new_lazy(root: Node<'tree>, deadline: Instant) -> Self {
+        let guard = Self {
+            _root: root,
+            owner: Rc::new(()),
+        };
+        if FRAMES.with(|frames| frames.borrow().len() >= MAX_ACTIVE_TREES) {
+            return guard;
         }
         FRAMES.with(|frames| {
             frames.borrow_mut().push(Frame {
                 owner: guard.owner.clone(),
                 tree: root.into_raw().tree,
-                links,
+                root: Some(root.into_raw()),
+                deadline,
+                misses: 0,
+                links: None,
             })
         });
         guard
@@ -110,6 +173,140 @@ impl Drop for ParentIndex<'_> {
     }
 }
 
+/// Scoped guard publishing an iterative `TreeCursor` walk's explicit ancestor
+/// and previous-sibling stacks so `parent()`, `prev_sibling()`, and hot
+/// ancestor checks read directly from the walk frame without hashing.
+pub(crate) struct ActiveWalkGuard<'tree> {
+    _root: Node<'tree>,
+    owner: Rc<()>,
+}
+
+impl<'tree> ActiveWalkGuard<'tree> {
+    pub(crate) fn new(root: Node<'tree>) -> Self {
+        let owner = Rc::new(());
+        let raw = root.into_raw();
+        ACTIVE_WALKS.with(|walks| {
+            walks.borrow_mut().push(ActiveWalkFrame {
+                owner: owner.clone(),
+                tree: raw.tree,
+                current: raw,
+                current_prev_sibling: None,
+                ancestors: Vec::with_capacity(64),
+                prev_siblings: Vec::with_capacity(64),
+            });
+        });
+        Self { _root: root, owner }
+    }
+
+    /// Start a sub-walk rooted at `subroot`, inheriting the ancestor chain of
+    /// `subroot` from an enclosing active walk (if any) so ancestor climbs
+    /// past `subroot` still hit the walk stack without probing `ParentIndex`.
+    pub(crate) fn new_seeded(subroot: Node<'tree>) -> Self {
+        let owner = Rc::new(());
+        let raw = subroot.into_raw();
+        ACTIVE_WALKS.with(|walks| {
+            let mut walks = walks.borrow_mut();
+            let (ancestors, prev_siblings, current_prev_sibling) = walks
+                .iter()
+                .rev()
+                .find(|frame| frame.tree == raw.tree)
+                .and_then(|frame| {
+                    if frame.current.id == raw.id {
+                        Some((
+                            frame.ancestors.clone(),
+                            frame.prev_siblings.clone(),
+                            frame.current_prev_sibling,
+                        ))
+                    } else {
+                        frame
+                            .ancestors
+                            .iter()
+                            .rposition(|a| a.id == raw.id)
+                            .map(|idx| {
+                                (
+                                    frame.ancestors[..idx].to_vec(),
+                                    frame.prev_siblings[..idx].to_vec(),
+                                    frame.prev_siblings[idx],
+                                )
+                            })
+                    }
+                })
+                .unwrap_or_else(|| (Vec::with_capacity(32), Vec::with_capacity(32), None));
+            walks.push(ActiveWalkFrame {
+                owner: owner.clone(),
+                tree: raw.tree,
+                current: raw,
+                current_prev_sibling,
+                ancestors,
+                prev_siblings,
+            });
+        });
+        Self {
+            _root: subroot,
+            owner,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_current(&self, node: Node<'tree>, prev_sibling: Option<Node<'tree>>) {
+        let raw = node.into_raw();
+        let prev = prev_sibling.map(Node::into_raw);
+        ACTIVE_WALKS.with(|walks| {
+            if let Some(frame) = walks
+                .borrow_mut()
+                .iter_mut()
+                .rev()
+                .find(|frame| Rc::ptr_eq(&frame.owner, &self.owner))
+            {
+                frame.current = raw;
+                frame.current_prev_sibling = prev;
+            }
+        });
+    }
+
+    #[inline]
+    pub(crate) fn push_ancestor(&self, node: Node<'tree>, prev_sibling: Option<Node<'tree>>) {
+        let raw = node.into_raw();
+        let prev = prev_sibling.map(Node::into_raw);
+        ACTIVE_WALKS.with(|walks| {
+            if let Some(frame) = walks
+                .borrow_mut()
+                .iter_mut()
+                .rev()
+                .find(|frame| Rc::ptr_eq(&frame.owner, &self.owner))
+            {
+                frame.ancestors.push(raw);
+                frame.prev_siblings.push(prev);
+            }
+        });
+    }
+
+    #[inline]
+    pub(crate) fn pop_ancestor(&self) {
+        ACTIVE_WALKS.with(|walks| {
+            if let Some(frame) = walks
+                .borrow_mut()
+                .iter_mut()
+                .rev()
+                .find(|frame| Rc::ptr_eq(&frame.owner, &self.owner))
+            {
+                frame.ancestors.pop();
+                frame.prev_siblings.pop();
+            }
+        });
+    }
+}
+
+impl Drop for ActiveWalkGuard<'_> {
+    fn drop(&mut self) {
+        ACTIVE_WALKS.with(|walks| {
+            walks
+                .borrow_mut()
+                .retain(|frame| !Rc::ptr_eq(&frame.owner, &self.owner));
+        });
+    }
+}
+
 /// The guard cannot escape this function (including through `mem::forget`).
 /// This scoped API is what makes the borrowed raw-node cache safe to expose.
 pub(crate) fn with_index<R>(
@@ -121,15 +318,62 @@ pub(crate) fn with_index<R>(
     work()
 }
 
+/// Like [`with_index`], but skips building the full `ParentIndex` hash map up
+/// front. Queries hit the active cursor walk's ancestor stack first, and the
+/// bounded hash map is materialized lazily only if enough uncached queries miss
+/// the walk stack.
+pub(crate) fn with_lazy_index<R>(
+    tree: &tree_sitter::Tree,
+    deadline: Instant,
+    work: impl FnOnce() -> R,
+) -> R {
+    let _guard = ParentIndex::new_lazy(tree.root_node(), deadline);
+    work()
+}
+
+/// Run `f` with the slice of ancestors for `node` (from root to immediate
+/// parent) directly from the active walk stack when `node` is the current node
+/// or one of its ancestors. Returns `None` if `node` is not on an active walk.
+pub(crate) fn with_active_ancestors<'tree, R>(
+    node: Node<'tree>,
+    f: impl FnOnce(&[ffi::TSNode]) -> R,
+) -> Option<R> {
+    let raw = node.into_raw();
+    ACTIVE_WALKS.with(|walks| {
+        let walks = walks.borrow();
+        let frame = walks.iter().rev().find(|frame| frame.tree == raw.tree)?;
+        if frame.current.id == raw.id {
+            return Some(f(&frame.ancestors));
+        }
+        let idx = frame.ancestors.iter().rposition(|anc| anc.id == raw.id)?;
+        Some(f(&frame.ancestors[..idx]))
+    })
+}
+
+/// Convert a raw `TSNode` borrowed from the same tree as `witness` into a
+/// `Node` sharing `witness`'s lifetime.
+///
+/// SAFETY: callers must only pass `raw` values produced from live cursor nodes
+/// of the same immutable `TSTree` as `witness`.
+#[inline]
+pub(crate) unsafe fn node_from_same_tree<'tree>(
+    witness: Node<'tree>,
+    raw: ffi::TSNode,
+) -> Node<'tree> {
+    debug_assert_eq!(raw.tree, witness.into_raw().tree);
+    debug_assert!(!raw.id.is_null());
+    unsafe { Node::from_raw(raw) }
+}
+
 /// Outer None means uncached; inner None is the cached root's real parent.
 pub(crate) fn parent(node: Node<'_>) -> Option<Option<Node<'_>>> {
-    cached_link(node, |links| links.parent)
+    cached_link(node, |links| links.parent, |parent, _| parent)
 }
 
 /// Outer None means uncached; inner None means the node is its parent's first
 /// child (or the root).
 pub(crate) fn prev_sibling(node: Node<'_>) -> Option<Option<Node<'_>>> {
-    cached_link(node, |links| links.prev_sibling)
+    cached_link(node, |links| links.prev_sibling, |_, prev| prev)
 }
 
 /// `node.prev_sibling()`, answered from the index when the node is in it and
@@ -154,25 +398,57 @@ pub(crate) fn prev_named_sibling_of(node: Node<'_>) -> Option<Node<'_>> {
 fn cached_link(
     node: Node<'_>,
     pick: impl Fn(&Links) -> Option<ffi::TSNode>,
+    pick_active: impl Fn(Option<ffi::TSNode>, Option<ffi::TSNode>) -> Option<ffi::TSNode>,
 ) -> Option<Option<Node<'_>>> {
-    let tree = node.into_raw().tree;
+    let raw = node.into_raw();
+    let tree = raw.tree;
+    let active_hit = ACTIVE_WALKS.with(|walks| {
+        let walks = walks.borrow();
+        let frame = walks.iter().rev().find(|frame| frame.tree == tree)?;
+        if frame.current.id == raw.id {
+            let parent = frame.ancestors.last().copied();
+            return Some(pick_active(parent, frame.current_prev_sibling));
+        }
+        let idx = frame.ancestors.iter().rposition(|anc| anc.id == raw.id)?;
+        let parent = (idx > 0).then(|| frame.ancestors[idx - 1]);
+        let prev = frame.prev_siblings[idx];
+        Some(pick_active(parent, prev))
+    });
+    if let Some(hit) = active_hit {
+        return Some(hit.map(|found| {
+            // SAFETY: entries come only from live cursor Nodes of the same
+            // immutable Tree whose guard is still live on this thread.
+            unsafe { node_from_same_tree(node, found) }
+        }));
+    }
     FRAMES.with(|frames| {
-        frames
-            .borrow()
-            .iter()
-            .rev()
-            .find(|frame| frame.tree == tree)
-            .and_then(|frame| frame.links.get(&node.id()))
+        let mut frames = frames.borrow_mut();
+        let frame = frames.iter_mut().rev().find(|frame| frame.tree == tree)?;
+        if frame.links.is_none() {
+            frame.misses += 1;
+            if frame.misses < LAZY_MATERIALIZE_THRESHOLD {
+                return None;
+            }
+            let root_raw = frame.root?;
+            // SAFETY: `root_raw` belongs to `tree`, which is still borrowed by
+            // the live `ParentIndex` guard on this thread.
+            let root = unsafe { node_from_same_tree(node, root_raw) };
+            #[cfg(test)]
+            LAZY_MATERIALIZATIONS.with(|count| count.set(count.get() + 1));
+            frame.links = Some(build_links(root, frame.deadline));
+        }
+        frame
+            .links
+            .as_ref()
+            .and_then(|links| links.get(&node.id()))
             .map(|links| {
-                pick(links).map(|raw| {
+                pick(links).map(|found| {
                     // SAFETY: entries come only from live cursor Nodes. A guard
                     // borrows their immutable Tree and removes them before that
                     // borrow ends. The checked tree identity matches the input
                     // Node, so the returned Node may use the input's lifetime.
                     // No pointer cast, transmute, or fabricated TSNode is used.
-                    debug_assert_eq!(raw.tree, tree);
-                    debug_assert!(!raw.id.is_null());
-                    unsafe { Node::from_raw(raw) }
+                    unsafe { node_from_same_tree(node, found) }
                 })
             })
     })
@@ -323,7 +599,19 @@ mod tests {
         let tree = tree(&";".repeat(MAX_LINKS + 128));
         let root = tree.root_node();
         let guard = ParentIndex::new(root, Instant::now() + Duration::from_secs(5));
-        FRAMES.with(|frames| assert_eq!(frames.borrow().last().unwrap().links.len(), MAX_LINKS));
+        FRAMES.with(|frames| {
+            assert_eq!(
+                frames
+                    .borrow()
+                    .last()
+                    .unwrap()
+                    .links
+                    .as_ref()
+                    .unwrap()
+                    .len(),
+                MAX_LINKS
+            )
+        });
         let last = root.child(root.child_count() - 1).unwrap();
         assert!(
             parent(last).is_none(),
@@ -360,5 +648,95 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn fused_extraction_skips_eager_parent_index_materialization() {
+        let rust_src = r#"
+const TOPIC: &str = "events.created";
+const ALIAS: &str = TOPIC;
+
+pub struct Service {
+    name: String,
+}
+
+impl Service {
+    pub fn run(&self, input: &str) -> String {
+        let label = format!("{}:{}:{}", self.name, ALIAS, input);
+        helper(&label)
+    }
+}
+
+fn helper(s: &str) -> String {
+    s.to_string()
+}
+"#;
+        let ts_src = r#"
+export class Greeter {
+    greet(name: string): string {
+        const msg = `hello ${name}`;
+        return formatMessage(msg);
+    }
+}
+function formatMessage(s: string): string {
+    return s.trim();
+}
+"#;
+        let py_src = r#"
+DEFAULT_ROUTE = "/api/v1/health"
+
+class Handler:
+    def handle(self, req):
+        url = DEFAULT_ROUTE
+        return dispatch(url, req)
+
+def dispatch(url, req):
+    return (url, req)
+"#;
+        for (path, src) in [
+            ("src/service.rs", rust_src),
+            ("src/greeter.ts", ts_src),
+            ("src/handler.py", py_src),
+        ] {
+            reset_lazy_materializations();
+            let extraction = crate::extract_file(path, src);
+            assert!(
+                !extraction.symbols.is_empty(),
+                "expected symbols for {path}"
+            );
+            assert_eq!(
+                lazy_materializations(),
+                0,
+                "fused extraction of {path} should not eagerly materialize ParentIndex"
+            );
+        }
+    }
+
+    #[test]
+    fn fused_raw_literals_matches_standalone_index_literals() {
+        let source = r#"
+const ENDPOINT: &str = "/v1/items";
+const ALIAS: &str = ENDPOINT;
+
+#[cfg(unix)]
+pub fn platform() -> &'static str {
+    ALIAS
+}
+
+#[cfg(windows)]
+pub fn platform() -> &'static str {
+    "windows-only-endpoint"
+}
+"#;
+        let extraction = crate::extract_file("src/lit.rs", source);
+        let tree = tree(source);
+        let (standalone, _) = crate::literals::index_literals(
+            tree.root_node(),
+            source,
+            "rust",
+            &extraction.symbols,
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert_eq!(extraction.literals, standalone);
     }
 }

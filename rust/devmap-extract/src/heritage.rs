@@ -422,6 +422,41 @@ fn declared_type_name<'a>(node: Node, source: &'a str) -> Option<&'a str> {
 ///
 /// Returns `None` when this node is not a type declaration in this language,
 /// which is the overwhelmingly common case — this runs on every node of every
+/// Node kinds that [`push_heritage_references`] inspects for `lang`.
+///
+/// Used by the unified cursor driver to precompute `kind_id()` dispatch flags
+/// so heritage extraction is skipped on the ~99.5% of AST nodes that cannot
+/// carry a supertype clause.
+pub(crate) fn relevant_node_kinds(lang: &str) -> &'static [&'static str] {
+    match lang {
+        "typescript" | "tsx" | "javascript" => &["class_declaration", "class"],
+        "python" => &["class_definition"],
+        "java" => &[
+            "class_declaration",
+            "interface_declaration",
+            "record_declaration",
+            "enum_declaration",
+        ],
+        "csharp" => &[
+            "class_declaration",
+            "struct_declaration",
+            "interface_declaration",
+        ],
+        "cpp" | "cuda" => &["class_specifier", "struct_specifier"],
+        "ruby" => &["class", "module"],
+        "php" => &["class_declaration", "interface_declaration"],
+        "swift" => &["class_declaration", "protocol_declaration"],
+        "kotlin" => &["class_declaration", "object_declaration"],
+        "scala" => &["class_definition", "object_definition", "trait_definition"],
+        "dart" => &["class_declaration"],
+        "rust" => &["impl_item"],
+        "objc" => &["class_interface", "class_implementation"],
+        "solidity" => &["contract_declaration", "interface_declaration"],
+        "go" => &["type_spec"],
+        _ => &[],
+    }
+}
+
 /// walk, so the miss has to be one `match` on a `&str`.
 fn heritage_clauses<'a>(
     node: Node<'a>,
@@ -429,38 +464,7 @@ fn heritage_clauses<'a>(
     lang: &str,
 ) -> Option<Vec<(Relation, Node<'a>)>> {
     let container = node.kind();
-    let interesting = matches!(
-        (lang, container),
-        (
-            "typescript" | "tsx" | "javascript",
-            "class_declaration" | "class"
-        ) | ("python", "class_definition")
-            | (
-                "java",
-                "class_declaration"
-                    | "interface_declaration"
-                    | "record_declaration"
-                    | "enum_declaration"
-            )
-            | (
-                "csharp",
-                "class_declaration" | "struct_declaration" | "interface_declaration"
-            )
-            | ("cpp" | "cuda", "class_specifier" | "struct_specifier")
-            | ("ruby", "class" | "module")
-            | ("php", "class_declaration" | "interface_declaration")
-            | ("swift", "class_declaration" | "protocol_declaration")
-            | ("kotlin", "class_declaration" | "object_declaration")
-            | (
-                "scala",
-                "class_definition" | "object_definition" | "trait_definition"
-            )
-            | ("dart", "class_declaration")
-            | ("rust", "impl_item")
-            | ("objc", "class_interface" | "class_implementation")
-            | ("solidity", "contract_declaration" | "interface_declaration")
-            | ("go", "type_spec")
-    );
+    let interesting = relevant_node_kinds(lang).contains(&container);
     if !interesting {
         return None;
     }

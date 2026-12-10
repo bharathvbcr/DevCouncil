@@ -2354,7 +2354,7 @@ pub(super) fn python_injected_decorator(node: Node, source: &str) -> Option<(Str
                         .unwrap_or_else(|| "<anonymous>".to_string());
                     return Some((base.to_string(), owner));
                 }
-                if with_scope_locals(scope, source, |locals| locals.contains(root)) {
+                if with_scope_locals(scope, source, "python", |locals| locals.contains(root)) {
                     break;
                 }
             }

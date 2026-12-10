@@ -190,7 +190,7 @@ pub(super) fn is_symbol_binding(node: Node, source: &str) -> bool {
     false
 }
 
-pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<String> {
+pub(super) fn collect_non_symbol_locals(scope: Node, source: &str, lang: &str) -> HashSet<String> {
     let mut locals = HashSet::new();
     // Names a module-level `Variable` binds. Filtered out at the end rather
     // than per occurrence: `lines = [...]` binds the symbol and a later
@@ -198,10 +198,15 @@ pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<St
     // module attribute, so neither may make `lines` a local that shadows the
     // module-level reads of it. Only module scope can contain these.
     let mut module_bindings = HashSet::new();
-    let mut worklist = Vec::new();
-    push_children(scope, &mut worklist);
+    let walk_guard = crate::parent_index::ActiveWalkGuard::new_seeded(scope);
+    let mut cursor = scope.walk();
+    if !cursor.goto_first_child() {
+        return locals;
+    }
+    walk_guard.push_ancestor(scope, None);
+    let mut prev_sibling: Option<Node> = None;
     let mut since_check = 0u32;
-    while let Some(node) = worklist.pop() {
+    'walk: loop {
         // Same stride idiom as `walk_tree`: this loop is per-scope and a
         // pathological tree makes it the dominant cost of the whole
         // extraction, so it has to be interruptible on its own.
@@ -212,32 +217,64 @@ pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<St
                 break;
             }
         }
-        if is_callable_node(node) || in_charged_region(node) {
-            continue;
-        }
-        if matches!(
-            node.kind(),
-            "identifier"
-                | "simple_identifier"
-                | "shorthand_property_identifier"
-                | "shorthand_property_identifier_pattern"
-        ) && is_defining_name(node)
-            && !js_names_a_loaded_module(node, source)
-            && !is_js_export_specifier_name(node)
-        {
-            let name = get_node_text(node, source);
-            if is_user_ident(&name) {
-                if module_binding_is_symbol(node, source) {
-                    module_bindings.insert(name);
-                } else if !is_symbol_binding(node, source) {
-                    locals.insert(name);
+        let node = cursor.node();
+        let skip_subtree = is_callable_node(node) || in_charged_region(node);
+        if !skip_subtree {
+            if matches!(
+                node.kind(),
+                "identifier"
+                    | "simple_identifier"
+                    | "shorthand_property_identifier"
+                    | "shorthand_property_identifier_pattern"
+            ) {
+                walk_guard.set_current(node, prev_sibling);
+                if is_defining_name(node, lang)
+                    && !js_names_a_loaded_module(node, source)
+                    && !is_js_export_specifier_name(node)
+                {
+                    let name = get_node_text(node, source);
+                    if is_user_ident(&name) {
+                        if module_binding_is_symbol(node, source) {
+                            module_bindings.insert(name);
+                        } else if !is_symbol_binding(node, source) {
+                            locals.insert(name);
+                        }
+                    }
                 }
             }
+            if cursor.goto_first_child() {
+                walk_guard.push_ancestor(node, prev_sibling);
+                prev_sibling = None;
+                continue;
+            }
         }
-        push_children_reversed(node, &mut worklist);
+        loop {
+            let left = cursor.node();
+            if cursor.goto_next_sibling() {
+                prev_sibling = Some(left);
+                break;
+            }
+            if !cursor.goto_parent() {
+                break 'walk;
+            }
+            walk_guard.pop_ancestor();
+            if cursor.node().id() == scope.id() {
+                break 'walk;
+            }
+        }
     }
     locals.retain(|name| !module_bindings.contains(name));
     locals
+}
+
+pub(super) fn scope_locals_cached(scope_id: usize) -> bool {
+    SCOPE_LOCALS.with(|cache| cache.borrow().contains_key(&scope_id))
+}
+
+pub(super) fn seed_scope_locals_if_absent(scope_id: usize, locals: HashSet<String>) {
+    SCOPE_LOCALS.with(|cache| {
+        cache.borrow_mut().entry(scope_id).or_insert(locals);
+    });
 }
 
 /// Whether a module-level declarator's value is an object literal with a
@@ -282,7 +319,7 @@ pub(super) fn js_owns_member_symbols(declarator: Node) -> bool {
 /// that imports `f` and also re-exports it filed `f` as a file-scope local,
 /// and its module-level reads (`export const svc = { f }`) were dropped as
 /// reads of that local.
-fn is_js_export_specifier_name(name: Node) -> bool {
+pub(super) fn is_js_export_specifier_name(name: Node) -> bool {
     bounded_parent(name).is_some_and(|parent| parent.kind() == "export_specifier")
 }
 
@@ -350,12 +387,13 @@ pub(super) fn js_names_a_loaded_module(name: Node, source: &str) -> bool {
 pub(super) fn with_scope_locals<R>(
     scope: Node,
     source: &str,
+    lang: &str,
     visit: impl FnOnce(&HashSet<String>) -> R,
 ) -> R {
     let id = scope.id();
     let known = SCOPE_LOCALS.with(|cache| cache.borrow().contains_key(&id));
     if !known {
-        let locals = collect_non_symbol_locals(scope, source);
+        let locals = collect_non_symbol_locals(scope, source, lang);
         if walk_overran() {
             // A set the deadline cut short is not this scope's local-name set.
             // The file is refused either way, but caching it would serve the
@@ -393,7 +431,11 @@ pub(super) fn with_scope_locals<R>(
 /// binds it any other way — a parameter, a `let` or `var`, a default value, a
 /// rest element, a second destructuring — answers `None`: its value is then
 /// not only the member's.
-pub(super) fn js_destructured_call_member(node: Node, source: &str) -> Option<(String, String)> {
+pub(super) fn js_destructured_call_member(
+    node: Node,
+    source: &str,
+    lang: &str,
+) -> Option<(String, String)> {
     let name = get_node_text(node, source);
     let mut scope = enclosing_scope_node(node);
     loop {
@@ -402,7 +444,7 @@ pub(super) fn js_destructured_call_member(node: Node, source: &str) -> Option<(S
         if let Some(entry) = found {
             return entry;
         }
-        if with_scope_locals(scope, source, |locals| locals.contains(&name))
+        if with_scope_locals(scope, source, lang, |locals| locals.contains(&name))
             || callable_binds_parameter(scope, source, &name)
         {
             return None;
@@ -470,10 +512,12 @@ fn collect_destructured_call_members(
             .and_modify(|seen| *seen = None)
             .or_insert(entry);
     };
-    let mut worklist = Vec::new();
-    push_children(scope, &mut worklist);
+    let mut cursor = scope.walk();
+    if !cursor.goto_first_child() {
+        return members;
+    }
     let mut since_check = 0u32;
-    while let Some(node) = worklist.pop() {
+    'walk: loop {
         since_check += 1;
         if since_check >= DEADLINE_CHECK_STRIDE {
             since_check = 0;
@@ -481,60 +525,74 @@ fn collect_destructured_call_members(
                 break;
             }
         }
-        if is_callable_node(node) || in_charged_region(node) {
-            continue;
-        }
-        if node.kind() == "variable_declarator" {
-            if let Some(pattern) = node
-                .child_by_field_name("name")
-                .filter(|pattern| pattern.kind() == "object_pattern")
-            {
-                let receiver = js_destructured_call_receiver(node, source);
-                let mut cursor = pattern.walk();
-                for property in pattern.named_children(&mut cursor) {
-                    match property.kind() {
-                        "shorthand_property_identifier_pattern" => {
-                            let local = get_node_text(property, source);
-                            bind(
-                                local.clone(),
-                                receiver.clone().map(|receiver| (local, receiver)),
-                            );
-                        }
-                        "pair_pattern" => {
-                            let (Some(key), Some(value)) = (
-                                property.child_by_field_name("key"),
-                                property.child_by_field_name("value"),
-                            ) else {
-                                continue;
-                            };
-                            if value.kind() != "identifier" {
-                                continue;
+        let node = cursor.node();
+        let skip_subtree = is_callable_node(node) || in_charged_region(node);
+        if !skip_subtree {
+            if node.kind() == "variable_declarator" {
+                if let Some(pattern) = node
+                    .child_by_field_name("name")
+                    .filter(|pattern| pattern.kind() == "object_pattern")
+                {
+                    let receiver = js_destructured_call_receiver(node, source);
+                    let mut pcursor = pattern.walk();
+                    for property in pattern.named_children(&mut pcursor) {
+                        match property.kind() {
+                            "shorthand_property_identifier_pattern" => {
+                                let local = get_node_text(property, source);
+                                bind(
+                                    local.clone(),
+                                    receiver.clone().map(|receiver| (local, receiver)),
+                                );
                             }
-                            let local = get_node_text(value, source);
-                            let entry = (key.kind() == "property_identifier")
-                                .then(|| receiver.clone())
-                                .flatten()
-                                .map(|receiver| (get_node_text(key, source), receiver));
-                            bind(local, entry);
-                        }
-                        // `{ a = fallback }` and `{ ...rest }`: the value is not
-                        // only the member's.
-                        "object_assignment_pattern" => {
-                            if let Some(left) = property.child_by_field_name("left") {
-                                bind(get_node_text(left, source), None);
+                            "pair_pattern" => {
+                                let (Some(key), Some(value)) = (
+                                    property.child_by_field_name("key"),
+                                    property.child_by_field_name("value"),
+                                ) else {
+                                    continue;
+                                };
+                                if value.kind() != "identifier" {
+                                    continue;
+                                }
+                                let local = get_node_text(value, source);
+                                let entry = (key.kind() == "property_identifier")
+                                    .then(|| receiver.clone())
+                                    .flatten()
+                                    .map(|receiver| (get_node_text(key, source), receiver));
+                                bind(local, entry);
                             }
-                        }
-                        "rest_pattern" => {
-                            if let Some(inner) = property.named_child(0) {
-                                bind(get_node_text(inner, source), None);
+                            // `{ a = fallback }` and `{ ...rest }`: the value is not
+                            // only the member's.
+                            "object_assignment_pattern" => {
+                                if let Some(left) = property.child_by_field_name("left") {
+                                    bind(get_node_text(left, source), None);
+                                }
                             }
+                            "rest_pattern" => {
+                                if let Some(inner) = property.named_child(0) {
+                                    bind(get_node_text(inner, source), None);
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
             }
+            if cursor.goto_first_child() {
+                continue;
+            }
         }
-        push_children_reversed(node, &mut worklist);
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                break 'walk;
+            }
+            if cursor.node().id() == scope.id() {
+                break 'walk;
+            }
+        }
     }
     members
 }
@@ -651,16 +709,34 @@ pub(super) fn python_fixture_names(
     fixtures
 }
 
+/// One lexical scope frame in the interned scope chain recorded during the
+/// unified cursor walk.
+pub(super) struct ScopeChainNode<'tree> {
+    pub(super) scope: Node<'tree>,
+    pub(super) parent: Option<u32>,
+}
+
+/// Site-level lexical scope contexts recorded during the unified pre-order walk
+/// so [`collect_site_bindings`] binds call and reference sites without calling
+/// `root.descendant_for_byte_range` or climbing `bounded_parent` per site.
+#[derive(Default)]
+pub(super) struct SiteContextMap<'tree> {
+    pub(super) scope_chains: Vec<ScopeChainNode<'tree>>,
+    pub(super) site_nodes: HashMap<(usize, usize), (Node<'tree>, Option<u32>)>,
+}
+
 /// Establish binding facts while the syntax tree still exists. A named graph
 /// caller may own many anonymous scopes; it cannot stand in for lexical scope.
-pub(super) fn collect_site_bindings(
-    root: Node,
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collect_site_bindings<'tree>(
+    root: Node<'tree>,
     source: &str,
     lang: &str,
     file_symbol_name: &str,
     calls: &[ExtractedCall],
     references: &[ExtractedReference],
     imports: &[ExtractedImport],
+    site_contexts: Option<&SiteContextMap<'tree>>,
 ) -> Vec<LocalBinding> {
     let fixtures = python_fixture_names(root, source, imports);
     let mut declared_types = binding_declared_types(references);
@@ -671,6 +747,7 @@ pub(super) fn collect_site_bindings(
     collapse_initializers_to_statements(root, &mut initializers);
     let mut sites = BTreeSet::new();
     let mut parameters: HashMap<usize, BTreeSet<String>> = HashMap::new();
+    let mut scope_names: HashMap<usize, Option<String>> = HashMap::new();
     // Rust only; built lazily per block, so it costs nothing elsewhere.
     let mut binders = crate::rustlocal::Binders::new(source);
     let inputs = calls
@@ -699,180 +776,206 @@ pub(super) fn collect_site_bindings(
                     )
                 }),
         );
+    let mut since_check = 0u32;
     for (span, name, is_name_reference) in inputs {
-        if walk_deadline_passed() {
-            break;
+        since_check += 1;
+        if since_check >= DEADLINE_CHECK_STRIDE {
+            since_check = 0;
+            if walk_deadline_passed() {
+                break;
+            }
         }
-        let Some(node) = root.descendant_for_byte_range(span.start_byte, span.end_byte) else {
-            continue;
+        // Resolve `(node, scope_chain)` directly from the unified walk's
+        // recorded site map when available, avoiding `descendant_for_byte_range`
+        // and per-node ancestor climbs.
+        let recorded = site_contexts.and_then(|ctx| {
+            ctx.site_nodes
+                .get(&(span.start_byte, span.end_byte))
+                .copied()
+        });
+        let (node, mut chain_cursor, mut fallback_ancestor) = match recorded {
+            Some((node, Some(chain_idx))) => (node, Some(chain_idx), None),
+            Some((_, None)) => continue,
+            None => {
+                let Some(node) = root.descendant_for_byte_range(span.start_byte, span.end_byte)
+                else {
+                    continue;
+                };
+                (node, None, bounded_parent(node))
+            }
         };
-        let mut ancestor = bounded_parent(node);
-        while let Some(scope) = ancestor {
+        loop {
+            let scope = if let Some(idx) = chain_cursor {
+                let entry = &site_contexts
+                    .expect("chain_cursor requires site_contexts")
+                    .scope_chains[idx as usize];
+                chain_cursor = entry.parent;
+                entry.scope
+            } else if let Some(anc) = fallback_ancestor {
+                fallback_ancestor = bounded_parent(anc);
+                let swift_scope = lang == "swift" && crate::swiftscope::is_scope(anc);
+                if !(is_callable_node(anc) || swift_scope || java_constructor(lang, anc)) {
+                    continue;
+                }
+                anc
+            } else {
+                break;
+            };
             let swift_scope = lang == "swift" && crate::swiftscope::is_scope(scope);
-            if is_callable_node(scope) || swift_scope || java_constructor(lang, scope) {
-                // Python defaults run in the enclosing scope. The parameter's
-                // own declaration is still a binding site, but its value is not.
-                let in_default = scope.kind() == "function_definition"
-                    && field_contains(scope, "parameters", node)
-                    && (node.kind() == "call" || {
-                        let mut cursor = bounded_parent(node);
-                        let mut value = false;
-                        while let Some(parent) = cursor {
-                            if parent.id() == scope.id() {
-                                break;
-                            }
-                            if field_contains(parent, "value", node)
-                                || field_contains(parent, "type", node)
-                            {
-                                value = true;
-                                break;
-                            }
-                            cursor = bounded_parent(parent);
+            // Python defaults run in the enclosing scope. The parameter's
+            // own declaration is still a binding site, but its value is not.
+            let in_default = scope.kind() == "function_definition"
+                && field_contains(scope, "parameters", node)
+                && (node.kind() == "call" || {
+                    let mut cursor = bounded_parent(node);
+                    let mut value = false;
+                    while let Some(parent) = cursor {
+                        if parent.id() == scope.id() {
+                            break;
                         }
-                        value
-                    });
-                if swift_scope {
-                    // Swift's names and written types come from its own scope
-                    // reader; the shared passes read `identifier` and a
-                    // `parameters` list, neither of which the grammar has.
-                    let bound = crate::swiftscope::bindings(scope, source);
-                    // `if let task = task(from: x)`: the binding is not in scope in
-                    // its own initializer, so the use names the outer `task`.
-                    if bound.contains_key(name)
-                        && crate::swiftscope::use_is_in_own_initializer(node, source, name)
-                    {
-                        ancestor = bounded_parent(scope);
-                        continue;
+                        if field_contains(parent, "value", node)
+                            || field_contains(parent, "type", node)
+                        {
+                            value = true;
+                            break;
+                        }
+                        cursor = bounded_parent(parent);
                     }
-                    if let Some(written) = bound.get(name) {
-                        let initializer = written.init.clone();
-                        let written = written.ty.clone();
-                        let scope_name = scope.child(0).and_then(|child| {
-                            enclosing_callable_qualified(child, source, file_symbol_name)
+                    value
+                });
+            if swift_scope {
+                // Swift's names and written types come from its own scope
+                // reader; the shared passes read `identifier` and a
+                // `parameters` list, neither of which the grammar has.
+                let bound = crate::swiftscope::bindings(scope, source);
+                // `if let task = task(from: x)`: the binding is not in scope in
+                // its own initializer, so the use names the outer `task`.
+                if bound.contains_key(name)
+                    && crate::swiftscope::use_is_in_own_initializer(node, source, name)
+                {
+                    continue;
+                }
+                if let Some(written) = bound.get(name) {
+                    let initializer = written.init.clone();
+                    let written = written.ty.clone();
+                    let scope_name = scope_names
+                        .entry(scope.id())
+                        .or_insert_with(|| {
+                            scope.child(0).and_then(|child| {
+                                enclosing_callable_qualified(child, source, file_symbol_name)
+                            })
+                        })
+                        .clone();
+                    sites.insert(LocalBinding {
+                        start_byte: span.start_byte,
+                        name: name.to_string(),
+                        declared_type: written.or_else(|| {
+                            binding_declared_type_for(&declared_types, &scope_name, name)
+                        }),
+                        initializer,
+                        scope: scope_name,
+                        held_by: None,
+                    });
+                    break;
+                }
+            } else if !in_default {
+                let names = parameters.entry(scope.id()).or_insert_with(|| {
+                    let mut names = BTreeSet::new();
+                    collect_parameter_names(scope, source, &mut names);
+                    // A JavaScript arrow can have a single unparenthesized parameter.
+                    if let Some(parameter) = scope.child_by_field_name("parameter") {
+                        if parameter.kind() == "identifier" {
+                            names.insert(get_node_text(parameter, source));
+                        }
+                    }
+                    names
+                });
+                if names.contains(name)
+                    || with_scope_locals(scope, source, lang, |locals| locals.contains(name))
+                {
+                    // A pytest signature requests a declared fixture. Preserve
+                    // that dependency at the signature only; uses in its body
+                    // refer to the injected value and are still local bindings.
+                    let fixture_request = is_name_reference
+                        && fixtures.contains(name)
+                        && scope.kind() == "function_definition"
+                        && field_contains(scope, "parameters", node)
+                        && scope.child_by_field_name("name").is_some_and(|n| {
+                            let consumer = get_node_text(n, source);
+                            consumer.starts_with("test_") || fixtures.contains(&consumer)
                         });
+                    if !fixture_request {
+                        // Rust `let x = x()` / `if let Some(x) = x()`: the
+                        // binding is not in scope in its own initializer, so
+                        // the use names the outer item. Skipping this only
+                        // when the name is *not* also a parameter keeps
+                        // `fn f(x: T) { let x = x(); }` as a local.
+                        if rust_use_is_in_same_name_initializer(node, source, name)
+                            && !names.contains(name)
+                        {
+                            break;
+                        }
+                        // Kotlin's `val habit = habit(..)` is the same
+                        // shape: the local is not in scope in its own
+                        // initializer, so the call names the function.
+                        if lang == "kotlin"
+                            && kotlin_use_is_in_same_name_initializer(node, source, name)
+                            && !names.contains(name)
+                        {
+                            break;
+                        }
+                        let scope_name = scope_names
+                            .entry(scope.id())
+                            .or_insert_with(|| {
+                                let named_scope = callable_binding_name(scope, source).is_some()
+                                    || is_c_family_callable(scope)
+                                    || lang == "java";
+                                named_scope
+                                    .then(|| {
+                                        scope.child(0).and_then(|child| {
+                                            if matches!(lang, "kotlin" | "java") {
+                                                crate::langcalls::scope::enclosing_emitted_symbol(
+                                                    child,
+                                                    source,
+                                                    lang,
+                                                    file_symbol_name,
+                                                )
+                                            } else {
+                                                enclosing_callable_qualified(
+                                                    child,
+                                                    source,
+                                                    file_symbol_name,
+                                                )
+                                            }
+                                        })
+                                    })
+                                    .flatten()
+                            })
+                            .clone();
+                        let mut declared_type =
+                            binding_declared_type_for(&declared_types, &scope_name, name);
+                        let mut initializer = initializer_at(&initializers, name, node, scope);
+                        let mut held_by = None;
+                        if lang == "rust" {
+                            if let Some(stated) = binders.binder_type(node, name, scope) {
+                                declared_type = Some(stated);
+                            } else if let Some(hint) = binders.binder_hint(node, name, scope) {
+                                initializer = Some(hint);
+                            }
+                            held_by = binders.binder_wrapper(node, name, scope);
+                        }
                         sites.insert(LocalBinding {
                             start_byte: span.start_byte,
                             name: name.to_string(),
-                            declared_type: written.or_else(|| {
-                                binding_declared_type_for(&declared_types, &scope_name, name)
-                            }),
-                            initializer,
                             scope: scope_name,
-                            held_by: None,
+                            declared_type,
+                            initializer,
+                            held_by,
                         });
-                        break;
                     }
-                } else if !in_default {
-                    let names = parameters.entry(scope.id()).or_insert_with(|| {
-                        let mut names = BTreeSet::new();
-                        collect_parameter_names(scope, source, &mut names);
-                        // A JavaScript arrow can have a single unparenthesized parameter.
-                        if let Some(parameter) = scope.child_by_field_name("parameter") {
-                            if parameter.kind() == "identifier" {
-                                names.insert(get_node_text(parameter, source));
-                            }
-                        }
-                        names
-                    });
-                    if names.contains(name)
-                        || with_scope_locals(scope, source, |locals| locals.contains(name))
-                    {
-                        // A pytest signature requests a declared fixture. Preserve
-                        // that dependency at the signature only; uses in its body
-                        // refer to the injected value and are still local bindings.
-                        let fixture_request = is_name_reference
-                            && fixtures.contains(name)
-                            && scope.kind() == "function_definition"
-                            && field_contains(scope, "parameters", node)
-                            && scope.child_by_field_name("name").is_some_and(|n| {
-                                let consumer = get_node_text(n, source);
-                                consumer.starts_with("test_") || fixtures.contains(&consumer)
-                            });
-                        if !fixture_request {
-                            // Rust `let x = x()` / `if let Some(x) = x()`: the
-                            // binding is not in scope in its own initializer, so
-                            // the use names the outer item. Skipping this only
-                            // when the name is *not* also a parameter keeps
-                            // `fn f(x: T) { let x = x(); }` as a local.
-                            if rust_use_is_in_same_name_initializer(node, source, name)
-                                && !names.contains(name)
-                            {
-                                break;
-                            }
-                            // Kotlin's `val habit = habit(..)` is the same
-                            // shape: the local is not in scope in its own
-                            // initializer, so the call names the function.
-                            if lang == "kotlin"
-                                && kotlin_use_is_in_same_name_initializer(node, source, name)
-                                && !names.contains(name)
-                            {
-                                break;
-                            }
-                            let named_scope = callable_binding_name(scope, source).is_some()
-                                || is_c_family_callable(scope)
-                                || lang == "java";
-                            let scope_name = named_scope
-                                .then(|| {
-                                    scope.child(0).and_then(|child| {
-                                        // Kotlin names a member `Type.m` and an
-                                        // extension `Receiver.m`, which only the
-                                        // declaration emitter spells; the generic
-                                        // walk would answer `F::m`, so the binding
-                                        // would never meet the type facts keyed by
-                                        // the emitted identity.
-                                        if matches!(lang, "kotlin" | "java") {
-                                            crate::langcalls::scope::enclosing_emitted_symbol(
-                                                child,
-                                                source,
-                                                lang,
-                                                file_symbol_name,
-                                            )
-                                        } else {
-                                            enclosing_callable_qualified(
-                                                child,
-                                                source,
-                                                file_symbol_name,
-                                            )
-                                        }
-                                    })
-                                })
-                                .flatten();
-                            let mut declared_type =
-                                binding_declared_type_for(&declared_types, &scope_name, name);
-                            let mut initializer = initializer_at(&initializers, name, node, scope);
-                            // The binder above this very use, where the
-                            // function's text states its type — a `MutexGuard`
-                            // from `Ok(guard)`, a loop variable over a `Vec<T>`.
-                            // More specific than the `(scope, name)` facts,
-                            // which one shadowing `let` can make about a
-                            // different value, so it wins when it answers.
-                            // What it cannot type alone — the value of
-                            // `T::f(..)?`, a closure's parameter — it hands the
-                            // resolver as an initializer shape, in place of the
-                            // facts' guess at the same binding.
-                            let mut held_by = None;
-                            if lang == "rust" {
-                                if let Some(stated) = binders.binder_type(node, name, scope) {
-                                    declared_type = Some(stated);
-                                } else if let Some(hint) = binders.binder_hint(node, name, scope) {
-                                    initializer = Some(hint);
-                                }
-                                held_by = binders.binder_wrapper(node, name, scope);
-                            }
-                            sites.insert(LocalBinding {
-                                start_byte: span.start_byte,
-                                name: name.to_string(),
-                                scope: scope_name,
-                                declared_type,
-                                initializer,
-                                held_by,
-                            });
-                        }
-                        break;
-                    }
+                    break;
                 }
             }
-            ancestor = bounded_parent(scope);
         }
     }
     if matches!(lang, "javascript" | "typescript" | "tsx") {
@@ -884,8 +987,15 @@ pub(super) fn collect_site_bindings(
             if !on_this {
                 continue;
             }
-            let Some(node) =
-                root.descendant_for_byte_range(call.span.start_byte, call.span.end_byte)
+            let Some(node) = site_contexts
+                .and_then(|ctx| {
+                    ctx.site_nodes
+                        .get(&(call.span.start_byte, call.span.end_byte))
+                        .map(|(node, _)| *node)
+                })
+                .or_else(|| {
+                    root.descendant_for_byte_range(call.span.start_byte, call.span.end_byte)
+                })
             else {
                 continue;
             };
@@ -1305,9 +1415,9 @@ pub(super) fn binding_declared_type_for(
     })
 }
 
-pub(super) fn name_is_shadowed_by_local(node: Node, source: &str, name: &str) -> bool {
+pub(super) fn name_is_shadowed_by_local(node: Node, source: &str, lang: &str, name: &str) -> bool {
     let scope = enclosing_scope_node(node);
-    with_scope_locals(scope, source, |locals| locals.contains(name))
+    with_scope_locals(scope, source, lang, |locals| locals.contains(name))
 }
 
 /// Every value a callable binds itself, keyed by the identity a call made inside
@@ -1618,16 +1728,23 @@ pub(super) fn js_module_scope_names(root: Node, source: &str) -> Vec<String> {
     names
 }
 
-pub(super) fn collect_scope_locals(
+pub(super) fn collect_scope_locals_from_walk(
     root: Node,
     source: &str,
     file_symbol_name: &str,
     lang: &str,
+    callable_nodes: &[Node<'_>],
+    java_has_type_parameters: bool,
 ) -> Vec<(String, String)> {
     let mut by_scope: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut worklist = vec![root];
+    if java_has_type_parameters {
+        by_scope
+            .entry(file_symbol_name.to_string())
+            .or_default()
+            .insert(crate::model::FILE_DECLARES_TYPE_PARAMETERS.to_string());
+    }
     let mut since_check = 0u32;
-    while let Some(node) = worklist.pop() {
+    for &node in callable_nodes {
         since_check += 1;
         if since_check >= DEADLINE_CHECK_STRIDE {
             since_check = 0;
@@ -1638,69 +1755,40 @@ pub(super) fn collect_scope_locals(
         if walk_overran() {
             break;
         }
-        // A charged statement declares no scope of its own: its locals and its
-        // lambdas' belong to nothing the file declares.
-        if in_charged_region(node) {
-            continue;
-        }
-        // A Java type-parameter list, on a class or on a callable. The names are
-        // not kept (a method's are already in its own scope); the file records
-        // that it has one, which is what a `java.lang` claim has to rule out.
-        if lang == "java" && node.kind() == "type_parameters" {
-            by_scope
-                .entry(file_symbol_name.to_string())
-                .or_default()
-                .insert(crate::model::FILE_DECLARES_TYPE_PARAMETERS.to_string());
-        }
-        if is_callable_node(node) {
-            // Unnamed *and* `let`-bound closures must not dump their parameters
-            // into the enclosing function's `scope_locals`. That set is what
-            // `classify_unresolved` reads for `LocalBinding`, and merging
-            // `|marker|` or `|name|` into `run` made a later `marker("x")` /
-            // `name.len()` look like a callback of `run`. The `let` binding
-            // itself (`handler`) is still a local of `run` via the body walk;
-            // only the closure's *parameters* stay out.
-            //
-            // Previously `let`-bound closures were merged so their parameters
-            // shared the caller's scope key. That contradicted
-            // `a_rust_closure_parameter_does_not_hide_an_outer_function` and
-            // `scope_locals_are_keyed_by_the_identity_calls_report_as_their_caller`.
-            let skip_merge = node.kind() == "closure_expression";
-            if !skip_merge {
-                if let Some(scope) = node
-                    .child(0)
-                    .and_then(|child| enclosing_callable_qualified(child, source, file_symbol_name))
-                {
-                    let entry = by_scope.entry(scope).or_default();
-                    with_scope_locals(node, source, |locals| {
-                        entry.extend(locals.iter().cloned());
-                    });
-                    // `collect_non_symbol_locals` recognises a parameter only when
-                    // the grammar wraps it in a node carrying `name` or `pattern`,
-                    // so `def f(a)`, `def f(a: T)`, `function f(a)` and `|handler|`
-                    // all fell through. The same declaration counted as a binding or
-                    // not depending on whether the author wrote a default or a type,
-                    // which is why `next_gap_id: Callable[…]` and `cls` were the two
-                    // largest remaining unattributed callees on this repository.
-                    collect_parameter_names(node, source, entry);
-                    // X40. A type parameter is bound by this signature exactly as a
-                    // value parameter is, and the resolver reads both from the same
-                    // per-scope set.
-                    collect_type_parameter_names(node, source, entry);
-                    if lang == "swift" {
-                        // A dotted key (`open.transform`) types a member path, not a name.
-                        entry.extend(
-                            crate::swiftscope::bindings(node, source)
-                                .keys()
-                                .filter(|name| !name.contains('.') && !name.starts_with('\u{1}'))
-                                .cloned(),
-                        );
-                    }
-                }
+        if let Some(scope) = node
+            .child(0)
+            .and_then(|child| enclosing_callable_qualified(child, source, file_symbol_name))
+        {
+            let entry = by_scope.entry(scope).or_default();
+            with_scope_locals(node, source, lang, |locals| {
+                entry.extend(locals.iter().cloned());
+            });
+            collect_parameter_names(node, source, entry);
+            collect_type_parameter_names(node, source, entry);
+            if lang == "swift" {
+                entry.extend(
+                    crate::swiftscope::bindings(node, source)
+                        .keys()
+                        .filter(|name| !name.contains('.') && !name.starts_with('\u{1}'))
+                        .cloned(),
+                );
             }
         }
-        push_children(node, &mut worklist);
     }
+    collect_scope_locals_tail(root, source, file_symbol_name, lang, &mut by_scope);
+    by_scope
+        .into_iter()
+        .flat_map(|(scope, locals)| locals.into_iter().map(move |local| (scope.clone(), local)))
+        .collect()
+}
+
+fn collect_scope_locals_tail(
+    root: Node,
+    source: &str,
+    file_symbol_name: &str,
+    lang: &str,
+    by_scope: &mut BTreeMap<String, BTreeSet<String>>,
+) {
     // A JS/TS module-scope `const x = …` is a binding of the file itself, keyed
     // by the file's own name — the caller a module-level call reports. Only the
     // exported ones become symbols, so without this a private
@@ -1754,10 +1842,6 @@ pub(super) fn collect_scope_locals(
                 .extend(all);
         }
     }
-    by_scope
-        .into_iter()
-        .flat_map(|(scope, locals)| locals.into_iter().map(move |local| (scope.clone(), local)))
-        .collect()
 }
 
 pub(super) fn is_inside_import_or_export(node: Node) -> bool {

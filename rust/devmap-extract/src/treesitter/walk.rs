@@ -336,8 +336,585 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
     }
 }
 
-// The explicit worklist avoids stack overflow on adversarially deep syntax
-// while preserving tree-sitter's deterministic pre-order traversal.
+/// Bitflags precomputed per tree-sitter `kind_id()` so the unified pre-order
+/// walk dispatches to fused visitors via a single table lookup instead of
+/// repeated string comparisons.
+const FLAG_HERITAGE: u32 = 1 << 0;
+const FLAG_ENTRY_LITERAL: u32 = 1 << 1;
+const FLAG_ENTRY_CALLABLE: u32 = 1 << 2;
+const FLAG_ENTRY_BINDING: u32 = 1 << 3;
+const FLAG_CALLABLE: u32 = 1 << 4;
+const FLAG_CLOSURE_EXPR: u32 = 1 << 5;
+const FLAG_SITE_SCOPE: u32 = 1 << 6;
+const FLAG_LOCAL_IDENT: u32 = 1 << 7;
+const FLAG_LITERAL_STRING: u32 = 1 << 8;
+const FLAG_RUST_CONST_OR_STATIC: u32 = 1 << 9;
+const FLAG_RUST_IDENT: u32 = 1 << 10;
+const FLAG_RUST_ITEM_FACT: u32 = 1 << 11;
+const FLAG_RUST_IMPLICIT_CALL: u32 = 1 << 12;
+const FLAG_RUST_FUNCTION_ITEM: u32 = 1 << 13;
+const FLAG_JS_OBJECT_DECL: u32 = 1 << 14;
+const FLAG_JAVA_TYPE_PARAMS: u32 = 1 << 15;
+
+const CALLABLE_NODE_KINDS: &[&str] = &[
+    "function_definition",
+    "function_declaration",
+    "method_definition",
+    "function_item",
+    "function_signature_item",
+    "method_declaration",
+    "generator_function_declaration",
+    "generator_function",
+    "arrow_function",
+    "function_expression",
+    "lambda",
+    "closure_expression",
+    "lambda_literal",
+];
+
+const LOCAL_IDENT_KINDS: &[&str] = &[
+    "identifier",
+    "simple_identifier",
+    "shorthand_property_identifier",
+    "shorthand_property_identifier_pattern",
+];
+
+const RUST_ITEM_FACT_KINDS: &[&str] = &[
+    "mod_item",
+    "block",
+    "call_expression",
+    "macro_invocation",
+    "attribute_item",
+    "inner_attribute_item",
+    "use_declaration",
+    "extern_crate_declaration",
+    "macro_definition",
+    "impl_item",
+    "trait_item",
+    "function_item",
+    "struct_item",
+    "enum_item",
+    "union_item",
+    "const_item",
+    "static_item",
+    "type_item",
+    "function_signature_item",
+];
+
+const RUST_IMPLICIT_CALL_KINDS: &[&str] = &[
+    "binary_expression",
+    "compound_assignment_expr",
+    "index_expression",
+    "let_declaration",
+];
+
+const JS_OBJECT_DECL_KINDS: &[&str] = &[
+    "variable_declarator",
+    "function_declaration",
+    "generator_function_declaration",
+];
+
+struct KindTable {
+    flags: Vec<u32>,
+}
+
+impl KindTable {
+    fn build(ts_lang: &tree_sitter::Language, lang: &str) -> Self {
+        let mut flags = vec![0u32; ts_lang.node_kind_count()];
+        let mut mark = |kinds: &[&str], bit: u32| {
+            for kind in kinds {
+                let id = ts_lang.id_for_node_kind(kind, true) as usize;
+                if id != 0 && id < flags.len() {
+                    flags[id] |= bit;
+                }
+            }
+        };
+
+        mark(crate::heritage::relevant_node_kinds(lang), FLAG_HERITAGE);
+
+        let (entry_lits, entry_callables, entry_bindings) =
+            crate::entry_names::relevant_node_kinds(lang);
+        mark(entry_lits, FLAG_ENTRY_LITERAL);
+        mark(entry_callables, FLAG_ENTRY_CALLABLE);
+        mark(entry_bindings, FLAG_ENTRY_BINDING);
+
+        mark(CALLABLE_NODE_KINDS, FLAG_CALLABLE | FLAG_SITE_SCOPE);
+        mark(&["closure_expression"], FLAG_CLOSURE_EXPR);
+        if lang == "swift" {
+            mark(&["init_declaration", "deinit_declaration"], FLAG_SITE_SCOPE);
+        }
+        if lang == "java" {
+            mark(&["constructor_declaration"], FLAG_SITE_SCOPE);
+            mark(&["type_parameters"], FLAG_JAVA_TYPE_PARAMS);
+        }
+
+        mark(LOCAL_IDENT_KINDS, FLAG_LOCAL_IDENT);
+        mark(
+            crate::literals::string_node_kinds(lang),
+            FLAG_LITERAL_STRING,
+        );
+
+        if lang == "rust" {
+            mark(&["const_item", "static_item"], FLAG_RUST_CONST_OR_STATIC);
+            mark(&["identifier"], FLAG_RUST_IDENT);
+            mark(RUST_ITEM_FACT_KINDS, FLAG_RUST_ITEM_FACT);
+            mark(RUST_IMPLICIT_CALL_KINDS, FLAG_RUST_IMPLICIT_CALL);
+            mark(&["function_item"], FLAG_RUST_FUNCTION_ITEM);
+        }
+        if matches!(lang, "javascript" | "typescript" | "tsx") {
+            mark(JS_OBJECT_DECL_KINDS, FLAG_JS_OBJECT_DECL);
+        }
+
+        Self { flags }
+    }
+
+    #[inline]
+    fn get(&self, kind_id: u16) -> u32 {
+        self.flags.get(kind_id as usize).copied().unwrap_or(0)
+    }
+}
+
+thread_local! {
+    static KIND_TABLES: std::cell::RefCell<HashMap<String, std::sync::Arc<KindTable>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn kind_table_for(ts_lang: &tree_sitter::Language, lang: &str) -> std::sync::Arc<KindTable> {
+    KIND_TABLES.with(|cache| {
+        if let Some(table) = cache.borrow().get(lang) {
+            return std::sync::Arc::clone(table);
+        }
+        let table = std::sync::Arc::new(KindTable::build(ts_lang, lang));
+        cache
+            .borrow_mut()
+            .insert(lang.to_string(), std::sync::Arc::clone(&table));
+        table
+    })
+}
+
+/// Auxiliary facts collected during [`walk_tree_fused`] in the same single
+/// pre-order `TreeCursor` traversal as `extract_node`.
+pub(super) struct FusedWalkOutput<'tree> {
+    pub(super) completed: bool,
+    pub(super) entry_name_refs: Vec<ExtractedReference>,
+    pub(super) site_contexts: SiteContextMap<'tree>,
+    pub(super) callable_nodes: Vec<Node<'tree>>,
+    pub(super) java_has_type_parameters: bool,
+    pub(super) raw_literals: crate::literals::RawLiteralsCollector,
+    pub(super) rust_item_facts: RustItemFacts,
+    pub(super) rust_implicit_calls: Vec<ExtractedCall>,
+    pub(super) rust_try_conversions: Vec<ExtractedCall>,
+    pub(super) js_objects: crate::jsobjects::JsObjectsCollector,
+}
+
+struct ScopeLocalFrame {
+    depth: usize,
+    scope_id: usize,
+    already_cached: bool,
+    locals: HashSet<String>,
+    module_bindings: HashSet<String>,
+}
+
+impl ScopeLocalFrame {
+    fn new(depth: usize, scope_id: usize) -> Self {
+        Self {
+            depth,
+            scope_id,
+            already_cached: scope_locals_cached(scope_id),
+            locals: HashSet::new(),
+            module_bindings: HashSet::new(),
+        }
+    }
+
+    fn finish_and_seed(mut self) {
+        if self.already_cached || walk_overran() || scope_locals_cached(self.scope_id) {
+            return;
+        }
+        if !self.module_bindings.is_empty() {
+            self.locals
+                .retain(|name| !self.module_bindings.contains(name));
+        }
+        seed_scope_locals_if_absent(self.scope_id, self.locals);
+    }
+}
+
+/// Single iterative pre-order `TreeCursor` pass over `root` that fuses
+/// `extract_node`, heritage references, `entry_names`, lexical site context
+/// recording, per-scope local pre-warming, raw literal collection, and
+/// language-specific fact collectors into one traversal with an inline
+/// ancestor/previous-sibling stack.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn walk_tree_fused<'tree>(
+    root: Node<'tree>,
+    ts_lang: &tree_sitter::Language,
+    source: &str,
+    lang: &str,
+    file_symbol_name: &str,
+    symbols: &mut Vec<ExtractedSymbol>,
+    imports: &mut Vec<ExtractedImport>,
+    calls: &mut Vec<ExtractedCall>,
+    exports: &mut Vec<ExtractedExport>,
+    references: &mut Vec<ExtractedReference>,
+    wiring: &mut Vec<WiringAnnotation>,
+    deadline: std::time::Instant,
+) -> FusedWalkOutput<'tree> {
+    let table = kind_table_for(ts_lang, lang);
+    let is_rust = lang == "rust";
+    let is_js = matches!(lang, "javascript" | "typescript" | "tsx");
+    let is_kotlin = lang == "kotlin";
+
+    let mut entry_names = crate::entry_names::EntryNamesCollector::new(lang);
+    let mut raw_literals = crate::literals::RawLiteralsCollector::new(lang);
+    let mut rust_item_facts = RustItemFactsCollector::new();
+    let mut rust_implicit_calls = RustImplicitCallsCollector::new();
+    let mut rust_try_conversions = RustTryConversionsCollector::new();
+    let mut js_objects = crate::jsobjects::JsObjectsCollector::new();
+
+    let mut site_contexts = SiteContextMap::default();
+    let mut current_scope_chain: Option<u32> = None;
+    let mut scope_chain_stack: Vec<(usize, Option<u32>)> = Vec::new();
+    let mut wanted_spans: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut wanted_pop_stack: Vec<(usize, (usize, usize))> = Vec::new();
+
+    let mut callable_nodes: Vec<Node<'tree>> = Vec::new();
+    let mut java_has_type_parameters = false;
+    let mut local_frames: Vec<ScopeLocalFrame> = vec![ScopeLocalFrame::new(0, root.id())];
+    let mut charged_depth: Option<usize> = None;
+
+    let walk_guard = crate::parent_index::ActiveWalkGuard::new(root);
+    let mut cursor = root.walk();
+    let mut depth: usize = 0;
+    let mut prev_sibling: Option<Node<'tree>> = None;
+    let mut since_check = 0u32;
+    let mut visited: usize = 0;
+    let mut completed = true;
+
+    'walk: loop {
+        visited += 1;
+        if visited > MAX_WALK_NODES {
+            WALK_OVERRAN.with(|slot| slot.set(true));
+            completed = false;
+            break;
+        }
+        if symbols.len().saturating_sub(1) > MAX_FILE_SYMBOLS {
+            WALK_OVERRAN.with(|slot| slot.set(true));
+            completed = false;
+            break;
+        }
+        if walk_overran() {
+            completed = false;
+            break;
+        }
+        since_check += 1;
+        if since_check >= DEADLINE_CHECK_STRIDE {
+            since_check = 0;
+            if std::time::Instant::now() >= deadline {
+                completed = false;
+                break;
+            }
+        }
+
+        let node = cursor.node();
+
+        let node_span_key = (node.start_byte(), node.end_byte());
+        if !wanted_spans.is_empty() && wanted_spans.contains_key(&node_span_key) {
+            site_contexts
+                .site_nodes
+                .insert(node_span_key, (node, current_scope_chain));
+        }
+
+        let mut pushed_site_scope = false;
+        let mut pushed_local_frame = false;
+
+        if node.is_named() {
+            walk_guard.set_current(node, prev_sibling);
+            let flags = table.get(node.kind_id());
+
+            if is_kotlin && charged_depth.is_none() && in_charged_region(node) {
+                charged_depth = Some(depth);
+            }
+            let in_charged = charged_depth.is_some();
+
+            // 1. Primary symbol / call / import / export / reference extraction.
+            let calls_before = calls.len();
+            let refs_before = references.len();
+            extract_node(
+                node,
+                source,
+                lang,
+                file_symbol_name,
+                symbols,
+                imports,
+                calls,
+                exports,
+                references,
+                wiring,
+            );
+            // 2. Heritage references (gated by KindTable).
+            if flags & FLAG_HERITAGE != 0 {
+                crate::heritage::push_heritage_references(
+                    node,
+                    source,
+                    lang,
+                    file_symbol_name,
+                    references,
+                );
+            }
+            // 3. Rust implicit calls (operator / index / let-desugar).
+            if is_rust
+                && flags & FLAG_RUST_IMPLICIT_CALL != 0
+                && rust_implicit_calls.on_node(node, source, file_symbol_name)
+            {
+                site_contexts
+                    .site_nodes
+                    .insert(node_span_key, (node, current_scope_chain));
+                *wanted_spans.entry(node_span_key).or_insert(0) += 1;
+                wanted_pop_stack.push((depth, node_span_key));
+            }
+
+            // Record lexical site contexts for any call or site-bound reference
+            // emitted at `node`.
+            let register_span =
+                |span_key: (usize, usize),
+                 site_contexts: &mut SiteContextMap<'tree>,
+                 wanted_spans: &mut HashMap<(usize, usize), u32>,
+                 wanted_pop_stack: &mut Vec<(usize, (usize, usize))>| {
+                    if span_key == node_span_key {
+                        site_contexts
+                            .site_nodes
+                            .insert(span_key, (node, current_scope_chain));
+                        *wanted_spans.entry(span_key).or_insert(0) += 1;
+                        wanted_pop_stack.push((depth, span_key));
+                    } else if span_key.0 >= node_span_key.0 && span_key.1 <= node_span_key.1 {
+                        *wanted_spans.entry(span_key).or_insert(0) += 1;
+                        wanted_pop_stack.push((depth, span_key));
+                    }
+                };
+            if calls.len() > calls_before {
+                for call in &calls[calls_before..] {
+                    register_span(
+                        (call.span.start_byte, call.span.end_byte),
+                        &mut site_contexts,
+                        &mut wanted_spans,
+                        &mut wanted_pop_stack,
+                    );
+                }
+            }
+            if references.len() > refs_before {
+                for reference in &references[refs_before..] {
+                    if matches!(
+                        reference.kind,
+                        ReferenceKind::Name | ReferenceKind::Call | ReferenceKind::Constructor
+                    ) {
+                        register_span(
+                            (reference.span.start_byte, reference.span.end_byte),
+                            &mut site_contexts,
+                            &mut wanted_spans,
+                            &mut wanted_pop_stack,
+                        );
+                    }
+                }
+            }
+
+            // 4. Entry-name string literal references.
+            if entry_names.is_active() {
+                if flags & FLAG_ENTRY_LITERAL != 0 {
+                    entry_names.on_literal(node, depth, source);
+                } else if flags & FLAG_ENTRY_CALLABLE != 0 {
+                    entry_names.on_callable(node, depth, source, file_symbol_name);
+                } else if flags & FLAG_ENTRY_BINDING != 0 {
+                    entry_names.on_binding(node, depth, source, lang);
+                }
+            }
+
+            // 5. Raw literals candidate collection (settled after merge/cfg split).
+            if raw_literals.is_active() {
+                if flags & FLAG_LITERAL_STRING != 0 {
+                    raw_literals.on_string_node(node, source);
+                }
+                if is_rust {
+                    if flags & FLAG_RUST_CONST_OR_STATIC != 0 {
+                        crate::parent_index::with_active_ancestors(node, |ancestors| {
+                            raw_literals.on_rust_const_or_static(node, ancestors, source);
+                        });
+                    } else if flags & FLAG_RUST_IDENT != 0 {
+                        raw_literals.on_rust_identifier(node);
+                    }
+                }
+            }
+
+            // 6. Language-specific fact collectors.
+            if is_rust {
+                if flags & FLAG_RUST_ITEM_FACT != 0 {
+                    rust_item_facts.on_node(node, source);
+                }
+                if flags & FLAG_RUST_FUNCTION_ITEM != 0 {
+                    rust_try_conversions.on_function_item(node, source, file_symbol_name);
+                }
+            }
+            if is_js && flags & FLAG_JS_OBJECT_DECL != 0 {
+                js_objects.on_node(node, source);
+            }
+
+            // 7. Scope-locals pre-warming and callable inventory.
+            if !in_charged {
+                if flags & FLAG_JAVA_TYPE_PARAMS != 0 {
+                    java_has_type_parameters = true;
+                }
+                if flags & FLAG_LOCAL_IDENT != 0 {
+                    if let Some(frame) = local_frames.last_mut() {
+                        if !frame.already_cached && scope_locals_cached(frame.scope_id) {
+                            frame.already_cached = true;
+                        }
+                        if !frame.already_cached
+                            && is_defining_name(node, lang)
+                            && !js_names_a_loaded_module(node, source)
+                            && !is_js_export_specifier_name(node)
+                        {
+                            let name = get_node_text(node, source);
+                            if is_user_ident(&name) {
+                                if module_binding_is_symbol(node, source) {
+                                    frame.module_bindings.insert(name);
+                                } else if !is_symbol_binding(node, source) {
+                                    frame.locals.insert(name);
+                                }
+                            }
+                        }
+                    }
+                }
+                if flags & FLAG_CALLABLE != 0 {
+                    if flags & FLAG_CLOSURE_EXPR == 0 {
+                        callable_nodes.push(node);
+                    }
+                    if depth > 0 {
+                        local_frames.push(ScopeLocalFrame::new(depth, node.id()));
+                        pushed_local_frame = true;
+                    }
+                }
+            }
+
+            if flags & FLAG_SITE_SCOPE != 0 {
+                let idx = site_contexts.scope_chains.len() as u32;
+                site_contexts.scope_chains.push(ScopeChainNode {
+                    scope: node,
+                    parent: current_scope_chain,
+                });
+                scope_chain_stack.push((depth, current_scope_chain));
+                current_scope_chain = Some(idx);
+                pushed_site_scope = true;
+            }
+        }
+
+        if cursor.goto_first_child() {
+            walk_guard.push_ancestor(node, prev_sibling);
+            depth += 1;
+            prev_sibling = None;
+            continue;
+        }
+
+        // Leaf node: undo any frame pushed for `node` itself before moving on.
+        if pushed_site_scope {
+            if let Some((_, prev_chain)) = scope_chain_stack.pop() {
+                current_scope_chain = prev_chain;
+            }
+        }
+        if pushed_local_frame {
+            if let Some(frame) = local_frames.pop() {
+                frame.finish_and_seed();
+            }
+        }
+        if charged_depth == Some(depth) {
+            charged_depth = None;
+        }
+        while wanted_pop_stack.last().is_some_and(|&(d, _)| d >= depth) {
+            let (_, key) = wanted_pop_stack.pop().unwrap();
+            if let Some(count) = wanted_spans.get_mut(&key) {
+                if *count <= 1 {
+                    wanted_spans.remove(&key);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+        if entry_names.is_active() {
+            entry_names.leave_to_depth(depth);
+        }
+
+        loop {
+            let left = cursor.node();
+            if cursor.goto_next_sibling() {
+                prev_sibling = Some(left);
+                break;
+            }
+            if !cursor.goto_parent() {
+                break 'walk;
+            }
+            walk_guard.pop_ancestor();
+            depth -= 1;
+            while scope_chain_stack.last().is_some_and(|&(d, _)| d >= depth) {
+                let (_, prev_chain) = scope_chain_stack.pop().unwrap();
+                current_scope_chain = prev_chain;
+            }
+            while local_frames
+                .last()
+                .is_some_and(|frame| frame.depth >= depth && frame.depth > 0)
+            {
+                let frame = local_frames.pop().unwrap();
+                frame.finish_and_seed();
+            }
+            if charged_depth.is_some_and(|cd| cd >= depth) {
+                charged_depth = None;
+            }
+            while wanted_pop_stack.last().is_some_and(|&(d, _)| d >= depth) {
+                let (_, key) = wanted_pop_stack.pop().unwrap();
+                if let Some(count) = wanted_spans.get_mut(&key) {
+                    if *count <= 1 {
+                        wanted_spans.remove(&key);
+                    } else {
+                        *count -= 1;
+                    }
+                }
+            }
+            if entry_names.is_active() {
+                entry_names.leave_to_depth(depth);
+            }
+        }
+    }
+
+    if completed && !walk_overran() {
+        while let Some(frame) = local_frames.pop() {
+            frame.finish_and_seed();
+        }
+    }
+
+    FusedWalkOutput {
+        completed,
+        entry_name_refs: entry_names.finish(),
+        site_contexts,
+        callable_nodes,
+        java_has_type_parameters,
+        raw_literals,
+        rust_item_facts: if is_rust && completed {
+            rust_item_facts.finish(true)
+        } else {
+            RustItemFacts::default()
+        },
+        rust_implicit_calls: if is_rust && completed {
+            rust_implicit_calls.finish()
+        } else {
+            Vec::new()
+        },
+        rust_try_conversions: if is_rust && completed {
+            rust_try_conversions.finish(source)
+        } else {
+            Vec::new()
+        },
+        js_objects,
+    }
+}
+
+// Iterative pre-order cursor walk avoiding stack overflow on adversarially
+// deep syntax while keeping `ActiveWalkGuard` populated for ancestor lookups.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn walk_tree(
     root: Node,
@@ -352,10 +929,12 @@ pub(super) fn walk_tree(
     wiring: &mut Vec<WiringAnnotation>,
     deadline: std::time::Instant,
 ) -> bool {
-    let mut worklist = vec![root];
+    let walk_guard = crate::parent_index::ActiveWalkGuard::new(root);
+    let mut cursor = root.walk();
+    let mut prev_sibling: Option<Node> = None;
     let mut since_check = 0u32;
     let mut visited: usize = 0;
-    while let Some(node) = worklist.pop() {
+    'walk: loop {
         visited += 1;
         if visited > MAX_WALK_NODES {
             WALK_OVERRAN.with(|slot| slot.set(true));
@@ -380,23 +959,48 @@ pub(super) fn walk_tree(
                 return false;
             }
         }
-        extract_node(
-            node,
-            source,
-            lang,
-            file_symbol_name,
-            symbols,
-            imports,
-            calls,
-            exports,
-            references,
-            wiring,
-        );
-        // Beside `extract_node` rather than inside it: heritage is one decision
-        // that fifteen languages spell differently, and putting it in the
-        // per-language match would scatter it across every arm.
-        crate::heritage::push_heritage_references(node, source, lang, file_symbol_name, references);
-        push_children_reversed(node, &mut worklist);
+        let node = cursor.node();
+        if node.is_named() {
+            walk_guard.set_current(node, prev_sibling);
+            extract_node(
+                node,
+                source,
+                lang,
+                file_symbol_name,
+                symbols,
+                imports,
+                calls,
+                exports,
+                references,
+                wiring,
+            );
+            // Beside `extract_node` rather than inside it: heritage is one decision
+            // that fifteen languages spell differently, and putting it in the
+            // per-language match would scatter it across every arm.
+            crate::heritage::push_heritage_references(
+                node,
+                source,
+                lang,
+                file_symbol_name,
+                references,
+            );
+        }
+        if cursor.goto_first_child() {
+            walk_guard.push_ancestor(node, prev_sibling);
+            prev_sibling = None;
+            continue;
+        }
+        loop {
+            let left = cursor.node();
+            if cursor.goto_next_sibling() {
+                prev_sibling = Some(left);
+                break;
+            }
+            if !cursor.goto_parent() {
+                break 'walk;
+            }
+            walk_guard.pop_ancestor();
+        }
     }
     true
 }

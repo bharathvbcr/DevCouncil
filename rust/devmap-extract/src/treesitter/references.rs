@@ -61,7 +61,7 @@ pub(super) fn maybe_push_name_reference(
     }
     if is_argument_label(node)
         || name_field_holds_a_use(node)
-        || is_defining_name(node)
+        || is_defining_name(node, lang)
         || is_inside_import_or_export(node)
         || is_call_callee(node)
         || rust_macro_member_name(node, lang)
@@ -115,7 +115,7 @@ pub(super) fn maybe_push_name_reference(
         && matches!(node.kind(), "identifier" | "shorthand_property_identifier")
         && member_access_receiver(node, source).is_none()
     {
-        if let Some((member, receiver)) = js_destructured_call_member(node, source) {
+        if let Some((member, receiver)) = js_destructured_call_member(node, source, lang) {
             references.push(ExtractedReference {
                 name: member,
                 kind: ref_kind,
@@ -132,7 +132,7 @@ pub(super) fn maybe_push_name_reference(
             return;
         }
     }
-    if ref_kind == ReferenceKind::Name && name_is_shadowed_by_local(node, source, &name) {
+    if ref_kind == ReferenceKind::Name && name_is_shadowed_by_local(node, source, lang, &name) {
         return;
     }
     // A Go struct literal's key names a field of that struct, not a symbol.
@@ -683,7 +683,220 @@ pub(super) fn name_field_holds_a_use(node: Node) -> bool {
     })
 }
 
-pub(super) fn is_defining_name(node: Node) -> bool {
+pub(super) fn is_defining_name(node: Node, lang: &str) -> bool {
+    if let Some(result) = crate::parent_index::with_active_ancestors(node, |ancestors| {
+        is_defining_name_with_ancestors(node, lang, ancestors)
+    }) {
+        return result;
+    }
+    is_defining_name_fallback(node, lang)
+}
+
+fn is_defining_name_with_ancestors(
+    node: Node,
+    lang: &str,
+    ancestors: &[tree_sitter::ffi::TSNode],
+) -> bool {
+    let Some(&parent_raw) = ancestors.last() else {
+        return false;
+    };
+    // SAFETY: `ancestors` come from the active walk over the same immutable tree as `node`.
+    let parent = unsafe { crate::parent_index::node_from_same_tree(node, parent_raw) };
+    let parent_kind = parent.kind();
+    if is_argument_label_with_parent(node, parent, parent_kind)
+        || name_field_holds_a_use_with_parent(node, parent, parent_kind)
+    {
+        return false;
+    }
+    // C++ `using ext::trimx;` and `namespace a = b::c;` inside a function block
+    // are not local variable declarations; treating their `qualified_identifier`
+    // `name` child as a local binding causes `scope_locals` / `local_bindings`
+    // to shadow the `using` as `LocalBinding`.
+    if matches!(lang, "cpp" | "cuda" | "objc") {
+        for &anc_raw in ancestors.iter().rev() {
+            // SAFETY: same immutable tree as `node`.
+            let anc = unsafe { crate::parent_index::node_from_same_tree(node, anc_raw) };
+            match anc.kind() {
+                "using_declaration" | "namespace_alias_definition" => return false,
+                "compound_statement"
+                | "function_definition"
+                | "declaration_list"
+                | "field_declaration_list"
+                | "translation_unit" => break,
+                _ => {}
+            }
+        }
+    }
+    // A grammar's `name` field is not necessarily a declaration. Java/Lua
+    // invocation nodes use it for the callee; recording that use as a local
+    // binding suppresses the very call it names (RA1).
+    if matches!(
+        parent_kind,
+        "method_invocation"
+            | "function_call"
+            | "call"
+            | "call_expression"
+            | "invocation_expression"
+    ) {
+        return false;
+    }
+    if c_declarator_declaration_with_ancestors(node, ancestors).is_some()
+        || (lang == "objc" && is_objc_declaring_identifier(node))
+    {
+        return true;
+    }
+    if is_c_family_grammar(lang) && is_bodyless_type_specifier_name(node) {
+        return false;
+    }
+    if parent_kind == "enum_entry" {
+        return true;
+    }
+    if matches!(parent_kind, "variable_declaration" | "parameter")
+        && parent
+            .named_child(0)
+            .is_some_and(|first| first.id() == node.id())
+    {
+        return true;
+    }
+    if lang == "r" && is_r_binding_target(node) {
+        return true;
+    }
+    if parent_kind == "constructor_signature" {
+        return true;
+    }
+    let mut current = node;
+    for &anc_raw in ancestors.iter().rev() {
+        // SAFETY: same immutable tree as `node`.
+        let p = unsafe { crate::parent_index::node_from_same_tree(node, anc_raw) };
+        let p_kind = p.kind();
+        if matches!(
+            p_kind,
+            "scoped_identifier" | "scoped_type_identifier" | "qualified_identifier"
+        ) {
+            return false;
+        }
+        if p_kind == "generic_type" {
+            return false;
+        }
+        if p_kind == "struct_expression" && field_contains(p, "name", current) {
+            return false;
+        }
+        if is_template_wrapper_name(p, current) {
+            current = p;
+            continue;
+        }
+        if matches!(p_kind, "assignment_pattern" | "object_assignment_pattern")
+            && p.child_by_field_name("right")
+                .is_some_and(|right| right.id() == current.id())
+        {
+            return false;
+        }
+        if field_contains(p, "name", node)
+            || field_contains(p, "alias", node)
+            || field_contains(p, "parameter", node)
+            || field_contains(p, "pattern", node)
+        {
+            return true;
+        }
+        if matches!(
+            p_kind,
+            "assignment"
+                | "assignment_expression"
+                | "assignment_statement"
+                | "augmented_assignment"
+                | "augmented_assignment_expression"
+                | "short_var_declaration"
+                | "range_clause"
+                | "for_statement"
+                | "for_in_statement"
+                | "for_of_statement"
+                | "for_in_clause"
+                | "for_of_clause"
+                | "var_spec"
+                | "const_spec"
+        ) && field_contains(p, "left", node)
+        {
+            return true;
+        }
+        if p_kind == "closure_parameters" {
+            return true;
+        }
+        if p_kind == "pair" {
+            if let Some(key) = p.child_by_field_name("key") {
+                if key.id() == node.id() {
+                    return true;
+                }
+            }
+        }
+        if is_binding_wrapper(p_kind) {
+            current = p;
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+fn c_declarator_declaration_with_ancestors<'tree>(
+    node: Node<'tree>,
+    ancestors: &[tree_sitter::ffi::TSNode],
+) -> Option<Node<'tree>> {
+    let mut current = node;
+    let mut climbed = false;
+    for &anc_raw in ancestors.iter().rev() {
+        // SAFETY: same immutable tree as `node`.
+        let parent = unsafe { crate::parent_index::node_from_same_tree(node, anc_raw) };
+        if is_template_wrapper_name(parent, current) {
+            current = parent;
+            continue;
+        }
+        if parent
+            .child_by_field_name("declarator")
+            .is_none_or(|declarator| declarator.id() != current.id())
+        {
+            break;
+        }
+        climbed = true;
+        current = parent;
+    }
+    climbed.then_some(current)
+}
+
+#[inline]
+fn is_argument_label_with_parent(node: Node, parent: Node, parent_kind: &str) -> bool {
+    parent_kind == "value_argument_label"
+        || (matches!(
+            parent_kind,
+            "keyword_argument"
+                | "argument"
+                | "attribute_argument"
+                | "call_struct_argument"
+                | "named_type_argument"
+        ) && parent
+            .child_by_field_name("name")
+            .is_some_and(|label| label.id() == node.id()))
+}
+
+#[inline]
+fn name_field_holds_a_use_with_parent(node: Node, parent: Node, parent_kind: &str) -> bool {
+    matches!(
+        parent_kind,
+        "jsx_opening_element"
+            | "jsx_closing_element"
+            | "jsx_self_closing_element"
+            | "member_access_expression"
+            | "member_binding_expression"
+            | "annotation"
+            | "marker_annotation"
+            | "attribute"
+            | "macro_type_specifier"
+            | "preproc_ifdef"
+            | "preproc_elifdef"
+            | "preproc_undef"
+    ) && field_contains(parent, "name", node)
+}
+
+fn is_defining_name_fallback(node: Node, lang: &str) -> bool {
     if is_argument_label(node) || name_field_holds_a_use(node) {
         return false;
     }
@@ -691,7 +904,7 @@ pub(super) fn is_defining_name(node: Node) -> bool {
     // are not local variable declarations; treating their `qualified_identifier`
     // `name` child as a local binding causes `scope_locals` / `local_bindings`
     // to shadow the `using` as `LocalBinding`.
-    {
+    if matches!(lang, "cpp" | "cuda" | "objc") {
         let mut anc = bounded_parent(node);
         while let Some(parent) = anc {
             match parent.kind() {

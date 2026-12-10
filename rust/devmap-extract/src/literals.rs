@@ -29,12 +29,214 @@ const MAX_CONST_HOPS: usize = 8;
 /// adding uses and says so.
 const MAX_IDENTIFIERS: usize = 8192;
 
+/// Node kinds that [`RawLiteralsCollector`] decodes as string literals for `lang`.
+pub(crate) fn string_node_kinds(lang: &str) -> &'static [&'static str] {
+    match lang {
+        "rust" => &["string_literal", "raw_string_literal"],
+        "go" => &["raw_string_literal", "interpreted_string_literal"],
+        "python" | "javascript" | "typescript" | "tsx" => &["string"],
+        _ => &[],
+    }
+}
+
+/// Raw literal facts gathered during the unified pre-order `TreeCursor` walk,
+/// settled against final symbol IDs after `merge_embedded_scripts` and
+/// `cfg_copies::split_cfg_copies`.
+pub(crate) struct RawLiteralsCollector {
+    lang: &'static str,
+    active: bool,
+    capped: bool,
+    raw_sites: Vec<(usize, String)>,
+    rust_bindings: BTreeMap<String, ConstBinding>,
+    rust_idents: Vec<(usize, usize)>,
+    rust_seen_idents: usize,
+    rust_idents_capped: bool,
+}
+
+impl RawLiteralsCollector {
+    pub(crate) fn new(lang: &str) -> Self {
+        let (canonical, active) = match lang {
+            "rust" => ("rust", true),
+            "go" => ("go", true),
+            "python" => ("python", true),
+            "javascript" => ("javascript", true),
+            "typescript" => ("typescript", true),
+            "tsx" => ("tsx", true),
+            _ => ("", false),
+        };
+        Self {
+            lang: canonical,
+            active,
+            capped: false,
+            raw_sites: Vec::new(),
+            rust_bindings: BTreeMap::new(),
+            rust_idents: Vec::new(),
+            rust_seen_idents: 0,
+            rust_idents_capped: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
+    #[inline]
+    pub(crate) fn on_string_node(&mut self, node: Node, source: &str) {
+        if !self.active || self.capped {
+            return;
+        }
+        if let Some(value) = decode_string(self.lang, node, source) {
+            if accept_value(&value) {
+                if self.raw_sites.len() >= MAX_LITERALS_PER_FILE {
+                    self.capped = true;
+                    return;
+                }
+                self.raw_sites.push((node.start_byte(), value));
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn on_rust_const_or_static(
+        &mut self,
+        node: Node,
+        ancestors: &[tree_sitter::ffi::TSNode],
+        source: &str,
+    ) {
+        if self.capped || !module_level_from_ancestors(node, ancestors) {
+            return;
+        }
+        if let Some(name_node) = node.child_by_field_name("name") {
+            let name = name_node
+                .utf8_text(source.as_bytes())
+                .unwrap_or("")
+                .to_string();
+            if !name.is_empty() {
+                let mut direct = Vec::new();
+                let mut aliases = Vec::new();
+                if let Some(value) = node.child_by_field_name("value") {
+                    collect_value(value, source, &mut direct, &mut aliases);
+                }
+                self.rust_bindings.insert(
+                    name,
+                    ConstBinding {
+                        direct,
+                        aliases,
+                        name_start: name_node.start_byte(),
+                    },
+                );
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn on_rust_identifier(&mut self, node: Node) {
+        if self.capped || self.rust_idents_capped {
+            return;
+        }
+        self.rust_seen_idents += 1;
+        if self.rust_seen_idents > MAX_IDENTIFIERS {
+            self.rust_idents_capped = true;
+            return;
+        }
+        self.rust_idents.push((node.start_byte(), node.end_byte()));
+    }
+}
+
+fn module_level_from_ancestors(node: Node, ancestors: &[tree_sitter::ffi::TSNode]) -> bool {
+    for &raw in ancestors.iter().rev() {
+        // SAFETY: `raw` is a live ancestor from the same immutable tree as `node`.
+        let ancestor = unsafe { crate::parent_index::node_from_same_tree(node, raw) };
+        if matches!(
+            ancestor.kind(),
+            "function_item"
+                | "impl_item"
+                | "closure_expression"
+                | "trait_item"
+                | "function_signature_item"
+                | "macro_invocation"
+                | "block"
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Settle raw literals collected during the unified walk against the file's
+/// final symbol table.
+pub(crate) fn settle_literals(
+    raw: RawLiteralsCollector,
+    source: &str,
+    symbols: &[ExtractedSymbol],
+    deadline: Instant,
+) -> (Vec<ExtractedLiteral>, Vec<String>) {
+    if Instant::now() >= deadline {
+        return exhausted();
+    }
+    if !raw.active {
+        return (Vec::new(), Vec::new());
+    }
+    let lines = LineStarts::new(source);
+    let mut notes = Vec::new();
+    let mut sites: Vec<ExtractedLiteral> = raw
+        .raw_sites
+        .into_iter()
+        .map(|(start, value)| site_at(&lines, symbols, start, value))
+        .collect();
+    if raw.lang == "rust" && !raw.capped && !raw.rust_bindings.is_empty() {
+        let mut hit_cap = false;
+        for (idx, &(start, end)) in raw.rust_idents.iter().enumerate() {
+            if idx % 256 == 0 && Instant::now() >= deadline {
+                return exhausted();
+            }
+            if let Some(name) = source.get(start..end) {
+                let defined_here = raw
+                    .rust_bindings
+                    .get(name)
+                    .is_some_and(|binding| binding.name_start == start);
+                if raw.rust_bindings.contains_key(name) && !defined_here {
+                    let values = resolve_const(name, &raw.rust_bindings, 0, &mut BTreeSet::new());
+                    for value in values {
+                        if !accept_value(&value) {
+                            continue;
+                        }
+                        if sites.len() >= MAX_LITERALS_PER_FILE {
+                            hit_cap = true;
+                            break;
+                        }
+                        sites.push(site_at(&lines, symbols, start, value));
+                    }
+                    if hit_cap {
+                        break;
+                    }
+                }
+            }
+        }
+        if !hit_cap && raw.rust_idents_capped {
+            notes.push(format!(
+                "const-use indexing stopped after {MAX_IDENTIFIERS} identifiers"
+            ));
+        }
+    }
+    if raw.capped || sites.len() > MAX_LITERALS_PER_FILE {
+        sites.truncate(MAX_LITERALS_PER_FILE);
+        notes.push(format!(
+            "string literals truncated at {MAX_LITERALS_PER_FILE} for this file"
+        ));
+    }
+    dedup_sort(&mut sites);
+    (sites, notes)
+}
+
 /// Index the string literals of one parsed file.
 ///
 /// When the deadline has already passed, the returned list is empty and the
 /// diagnostic says the literals were not indexed. A partial list is not
 /// published as a complete one. The cap, by contrast, keeps the literals it
 /// did see and names the cut.
+#[cfg(test)]
 pub fn index_literals(
     root: Node,
     source: &str,
@@ -209,6 +411,7 @@ struct ConstBinding {
     name_start: usize,
 }
 
+#[cfg(test)]
 fn propagate_rust_consts(
     root: Node,
     source: &str,
@@ -299,6 +502,7 @@ fn propagate_rust_consts(
     Ok(())
 }
 
+#[cfg(test)]
 fn module_level(node: Node) -> bool {
     let mut current = node.parent();
     while let Some(ancestor) = current {

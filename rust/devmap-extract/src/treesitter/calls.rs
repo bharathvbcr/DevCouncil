@@ -462,16 +462,19 @@ pub(super) const MAX_IMPLICIT_CALLS: usize = 20_000;
 /// states: a constructor expression (`V(1)`, `V { .. }`, `T::new()`), a unit
 /// struct value, or a plain local (the resolver types it from its binding).
 /// Literals and casts are numbers and never qualify.
-pub(super) fn rust_collect_implicit_calls(
-    root: Node,
-    source: &str,
-    file_symbol_name: &str,
-) -> Vec<ExtractedCall> {
-    let mut calls = Vec::new();
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if walk_deadline_passed() || calls.len() >= MAX_IMPLICIT_CALLS {
-            break;
+pub(super) struct RustImplicitCallsCollector {
+    calls: Vec<ExtractedCall>,
+}
+
+impl RustImplicitCallsCollector {
+    pub(super) fn new() -> Self {
+        Self { calls: Vec::new() }
+    }
+
+    #[inline]
+    pub(super) fn on_node(&mut self, node: Node, source: &str, file_symbol_name: &str) -> bool {
+        if self.calls.len() >= MAX_IMPLICIT_CALLS || !node.is_named() {
+            return false;
         }
         let candidate: Option<(&str, Option<String>)> = match node.kind() {
             "binary_expression" | "compound_assignment_expr" => {
@@ -513,21 +516,25 @@ pub(super) fn rust_collect_implicit_calls(
             _ => None,
         };
         if let Some((callee, Some(receiver))) = candidate {
-            calls.push(ExtractedCall {
+            self.calls.push(ExtractedCall {
                 caller_symbol: enclosing_callable_qualified(node, source, file_symbol_name),
                 callee_name: callee.to_string(),
                 receiver_expr: Some(receiver),
                 span: node_span(node),
             });
+            return true;
         }
-        push_named_children(node, &mut stack);
+        false
     }
-    calls.sort_by_key(|call| call.span.start_byte);
-    calls
+
+    pub(super) fn finish(mut self) -> Vec<ExtractedCall> {
+        self.calls.sort_by_key(|call| call.span.start_byte);
+        self.calls
+    }
 }
 
 /// The receiver text for an operand whose type is stated: see
-/// [`rust_collect_implicit_calls`].
+/// [`RustImplicitCallsCollector`].
 ///
 /// Parentheses and borrows are unwrapped in a loop, at most
 /// [`TYPE_NESTING_MAX_DEPTH`] of them: this runs on the left operand of every
@@ -601,83 +608,108 @@ pub(super) fn rust_let_implicit_call(
     Some(("drop", receiver))
 }
 
-/// The `From::from` candidates a file's `?` operators make: see
-/// `Extraction::rust_try_conversions`.
-pub(super) fn rust_collect_try_conversions(
-    root: Node,
-    source: &str,
-    file_symbol_name: &str,
-) -> Vec<ExtractedCall> {
-    // Each function of this file by name, with its declared error type; a name
-    // declared twice with different error types (cfg twins, methods of two
-    // types) is not one function and identifies nothing.
-    let mut error_types: HashMap<String, Option<String>> = HashMap::new();
-    let mut functions = Vec::new();
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if walk_deadline_passed() {
-            return Vec::new();
+pub(super) struct RustTryConversionsCollector<'tree> {
+    error_types: HashMap<String, Option<String>>,
+    result_functions: Vec<(Node<'tree>, String, Option<String>)>,
+}
+
+impl<'tree> RustTryConversionsCollector<'tree> {
+    pub(super) fn new() -> Self {
+        Self {
+            error_types: HashMap::new(),
+            result_functions: Vec::new(),
         }
-        if node.kind() == "function_item" {
-            if let Some(name) = get_child_text(node, "name", source) {
-                let error = rust_result_error_type(node, source);
-                error_types
-                    .entry(name)
-                    .and_modify(|known| {
-                        if *known != error {
-                            *known = None;
-                        }
-                    })
-                    .or_insert(error);
-            }
-            functions.push(node);
-        }
-        push_named_children(node, &mut stack);
     }
 
-    let mut calls = Vec::new();
-    for function in functions {
-        let Some(error) = rust_result_error_type(function, source) else {
-            continue;
-        };
-        let Some(body) = function.child_by_field_name("body") else {
-            continue;
-        };
-        let mut stack = vec![body];
-        while let Some(node) = stack.pop() {
-            if walk_deadline_passed() || calls.len() >= MAX_IMPLICIT_CALLS {
-                return calls;
-            }
-            match node.kind() {
-                // These return their own type, so a `?` inside converts into
-                // theirs; a nested function is visited as its own.
-                "closure_expression" | "async_block" | "function_item" => continue,
-                "try_expression" => {
-                    let identity = node
-                        .named_child(0)
-                        .and_then(|operand| rust_called_function_name(operand, source))
-                        .and_then(|name| error_types.get(&name))
-                        .is_some_and(|known| known.as_deref() == Some(error.as_str()));
-                    if !identity {
-                        calls.push(ExtractedCall {
-                            caller_symbol: enclosing_callable_qualified(
-                                node,
-                                source,
-                                file_symbol_name,
-                            ),
-                            callee_name: "from".to_string(),
-                            receiver_expr: Some(error.clone()),
-                            span: node_span(node),
-                        });
+    #[inline]
+    pub(super) fn on_function_item(
+        &mut self,
+        node: Node<'tree>,
+        source: &str,
+        file_symbol_name: &str,
+    ) {
+        let error = rust_result_error_type(node, source);
+        if let Some(name) = get_child_text(node, "name", source) {
+            self.error_types
+                .entry(name)
+                .and_modify(|known| {
+                    if *known != error {
+                        *known = None;
                     }
-                }
-                _ => {}
+                })
+                .or_insert_with(|| error.clone());
+        }
+        if let Some(err) = error {
+            if let Some(body) = node.child_by_field_name("body") {
+                let caller = enclosing_callable_qualified(body, source, file_symbol_name);
+                self.result_functions.push((body, err, caller));
             }
-            push_named_children(node, &mut stack);
         }
     }
-    calls.sort_by_key(|call| call.span.start_byte);
-    calls
+
+    pub(super) fn finish(self, source: &str) -> Vec<ExtractedCall> {
+        let mut calls = Vec::new();
+        let mut visited = 0u32;
+        for (body, error, caller_symbol) in self.result_functions {
+            let mut cursor = body.walk();
+            'walk: loop {
+                let node = cursor.node();
+                if node.is_named() {
+                    visited += 1;
+                    if visited >= DEADLINE_CHECK_STRIDE {
+                        visited = 0;
+                        if walk_deadline_passed() {
+                            return calls;
+                        }
+                    }
+                    if calls.len() >= MAX_IMPLICIT_CALLS {
+                        return calls;
+                    }
+                    match node.kind() {
+                        "closure_expression" | "async_block" | "function_item" => {
+                            // Skip nested scopes returning their own type.
+                        }
+                        "try_expression" => {
+                            let identity = node
+                                .named_child(0)
+                                .and_then(|operand| rust_called_function_name(operand, source))
+                                .and_then(|name| self.error_types.get(&name))
+                                .is_some_and(|known| known.as_deref() == Some(error.as_str()));
+                            if !identity {
+                                calls.push(ExtractedCall {
+                                    caller_symbol: caller_symbol.clone(),
+                                    callee_name: "from".to_string(),
+                                    receiver_expr: Some(error.clone()),
+                                    span: node_span(node),
+                                });
+                            }
+                            if cursor.goto_first_child() {
+                                continue;
+                            }
+                        }
+                        _ => {
+                            if cursor.goto_first_child() {
+                                continue;
+                            }
+                        }
+                    }
+                }
+                loop {
+                    if cursor.node().id() == body.id() {
+                        break 'walk;
+                    }
+                    if cursor.goto_next_sibling() {
+                        break;
+                    }
+                    if !cursor.goto_parent() {
+                        break 'walk;
+                    }
+                }
+            }
+        }
+        calls.sort_by_key(|call| call.span.start_byte);
+        calls
+    }
 }
 
 /// `E` for a function declared `-> Result<T, E>` (any path ending `Result`

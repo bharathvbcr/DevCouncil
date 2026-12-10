@@ -31,9 +31,6 @@ use crate::model::{ExtractedReference, ReferenceKind};
 /// near it; past it the text is data.
 const MAX_ENTRY_NAME_BYTES: usize = 128;
 
-/// Most syntax-tree nodes one file's pass visits before it stops.
-const MAX_NODES: usize = 2_000_000;
-
 /// How each host grammar spells a plain string literal: the literal's node
 /// kinds, and the one content node a literal with no escape or interpolation
 /// holds. A grammar absent here is not a host language this pass reads.
@@ -53,30 +50,6 @@ fn literal_shape(lang: &str) -> Option<(&'static [&'static str], &'static [&'sta
     })
 }
 
-/// Node kinds that open a new owner for the literals inside them: a function,
-/// a method, a closure or a lambda in any host grammar. The owner's identity is
-/// [`crate::treesitter::enclosing_callable_qualified`]'s answer for the node's
-/// body, so it is the same name every call edge from that body carries.
-fn opens_callable(kind: &str) -> bool {
-    matches!(
-        kind,
-        "function_item"
-            | "closure_expression"
-            | "function_definition"
-            | "function_declaration"
-            | "method_definition"
-            | "method_declaration"
-            | "lambda"
-            | "lambda_expression"
-            | "lambda_literal"
-            | "init_declaration"
-            | "deinit_declaration"
-            | "computed_property"
-            | "subscript_declaration"
-            | "block_literal"
-    )
-}
-
 /// Python's delimiters are named nodes; they carry no text of the literal.
 fn is_delimiter(kind: &str) -> bool {
     matches!(kind, "string_start" | "string_end")
@@ -91,82 +64,180 @@ struct Context {
     binding: Option<Arc<str>>,
 }
 
-/// Every identifier-shaped string literal in `root`, as an `EntryName`
-/// reference owned by its enclosing callable — or, at the top level, carrying
-/// the constant it initializes as `assigned_to` so the resolver can hand the
-/// edge to whatever reads that constant.
-///
-/// Returns `false` when the walk ran out of its node budget or the extraction
-/// deadline, so the caller can refuse the file rather than publish a partial
-/// read as a complete one.
-pub(crate) fn collect(
-    root: Node,
-    source: &str,
+/// Node kinds that [`EntryNamesCollector`] reacts to for `lang`:
+/// `(literal_kinds, callable_kinds, binding_kinds)`.
+pub(crate) fn relevant_node_kinds(
     lang: &str,
-    file_symbol_name: &str,
-    references: &mut Vec<ExtractedReference>,
-    deadline: std::time::Instant,
-) -> bool {
-    let Some((literals, contents)) = literal_shape(lang) else {
-        return true;
+) -> (
+    &'static [&'static str],
+    &'static [&'static str],
+    &'static [&'static str],
+) {
+    let Some((literals, _)) = literal_shape(lang) else {
+        return (&[], &[], &[]);
     };
-    let mut stack = vec![(
-        root,
-        Context {
-            owner: None,
-            binding: None,
-        },
-    )];
-    let mut visited = 0usize;
-    while let Some((node, context)) = stack.pop() {
-        visited += 1;
-        if visited > MAX_NODES
-            || (visited.is_multiple_of(4_096) && crate::treesitter::extraction_overran(deadline))
-        {
-            return false;
+    const CALLABLES: &[&str] = &[
+        "function_item",
+        "closure_expression",
+        "function_definition",
+        "function_declaration",
+        "method_definition",
+        "method_declaration",
+        "lambda",
+        "lambda_expression",
+        "lambda_literal",
+        "init_declaration",
+        "deinit_declaration",
+        "computed_property",
+        "subscript_declaration",
+        "block_literal",
+    ];
+    let bindings: &'static [&'static str] = match lang {
+        "rust" => &["const_item", "static_item"],
+        "python" => &["assignment"],
+        "swift" => &["property_declaration"],
+        "c" | "cpp" | "objc" | "cuda" => &["init_declarator"],
+        _ => &[],
+    };
+    (literals, CALLABLES, bindings)
+}
+
+/// Incremental visitor driven by the unified pre-order `TreeCursor` pass.
+///
+/// Mirrors [`collect`] exactly while avoiding a second full-tree traversal.
+pub(crate) struct EntryNamesCollector {
+    contents: &'static [&'static str],
+    active: bool,
+    /// `(depth, context)` frames pushed when entering a callable or top-level
+    /// constant binding; popped when the cursor ascends past `depth`.
+    contexts: Vec<(usize, Context)>,
+    /// Depth of a matched string literal whose descendants are skipped, matching
+    /// `continue;` in [`collect`].
+    skip_below_depth: Option<usize>,
+    references: Vec<ExtractedReference>,
+}
+
+impl EntryNamesCollector {
+    pub(crate) fn new(lang: &str) -> Self {
+        match literal_shape(lang) {
+            Some((_, contents)) => Self {
+                contents,
+                active: true,
+                contexts: Vec::new(),
+                skip_below_depth: None,
+                references: Vec::new(),
+            },
+            None => Self {
+                contents: &[],
+                active: false,
+                contexts: Vec::new(),
+                skip_below_depth: None,
+                references: Vec::new(),
+            },
         }
-        if literals.contains(&node.kind()) {
-            if let Some(name) = identifier_text(node, source, contents) {
-                references.push(ExtractedReference {
-                    name,
-                    kind: ReferenceKind::EntryName,
-                    span: crate::treesitter::node_span(node),
-                    enclosing_symbol: context.owner.as_deref().map(str::to_string),
-                    assigned_to: context.binding.as_deref().map(str::to_string),
-                    receiver_expr: None,
-                });
+    }
+
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
+    #[inline]
+    pub(crate) fn leave_to_depth(&mut self, depth: usize) {
+        if !self.active {
+            return;
+        }
+        if let Some(skip) = self.skip_below_depth {
+            if depth <= skip {
+                self.skip_below_depth = None;
             }
-            continue;
         }
-        let inner = if opens_callable(node.kind()) {
-            let probe = node.child_by_field_name("body").unwrap_or(node);
-            Context {
-                owner: crate::treesitter::enclosing_callable_qualified(
-                    probe,
-                    source,
-                    file_symbol_name,
-                )
+        while let Some(&(frame_depth, _)) = self.contexts.last() {
+            if frame_depth >= depth {
+                self.contexts.pop();
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn on_literal(&mut self, node: Node, depth: usize, source: &str) {
+        if !self.active || self.skip_below_depth.is_some() || !node.is_named() {
+            return;
+        }
+        if let Some(name) = identifier_text(node, source, self.contents) {
+            let (owner, binding) = match self.contexts.last() {
+                Some((_, ctx)) => (
+                    ctx.owner.as_deref().map(str::to_string),
+                    ctx.binding.as_deref().map(str::to_string),
+                ),
+                None => (None, None),
+            };
+            self.references.push(ExtractedReference {
+                name,
+                kind: ReferenceKind::EntryName,
+                span: crate::treesitter::node_span(node),
+                enclosing_symbol: owner,
+                assigned_to: binding,
+                receiver_expr: None,
+            });
+        }
+        self.skip_below_depth = Some(depth);
+    }
+
+    #[inline]
+    pub(crate) fn on_callable(
+        &mut self,
+        node: Node,
+        depth: usize,
+        source: &str,
+        file_symbol_name: &str,
+    ) {
+        if !self.active || self.skip_below_depth.is_some() || !node.is_named() {
+            return;
+        }
+        let probe = node.child_by_field_name("body").unwrap_or(node);
+        let prev_owner = self.contexts.last().and_then(|(_, ctx)| ctx.owner.clone());
+        let owner =
+            crate::treesitter::enclosing_callable_qualified(probe, source, file_symbol_name)
                 .map(Arc::from)
-                .or_else(|| context.owner.clone()),
+                .or(prev_owner);
+        self.contexts.push((
+            depth,
+            Context {
+                owner,
                 binding: None,
-            }
-        } else if context.owner.is_none() {
-            match bound_name(node, source, lang) {
-                Some(name) => Context {
+            },
+        ));
+    }
+
+    #[inline]
+    pub(crate) fn on_binding(&mut self, node: Node, depth: usize, source: &str, lang: &str) {
+        if !self.active || self.skip_below_depth.is_some() || !node.is_named() {
+            return;
+        }
+        let has_owner = self
+            .contexts
+            .last()
+            .is_some_and(|(_, ctx)| ctx.owner.is_some());
+        if has_owner {
+            return;
+        }
+        if let Some(name) = bound_name(node, source, lang) {
+            self.contexts.push((
+                depth,
+                Context {
                     owner: None,
                     binding: Some(Arc::from(name)),
                 },
-                None => context,
-            }
-        } else {
-            context
-        };
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            stack.push((child, inner.clone()));
+            ));
         }
     }
-    true
+
+    pub(crate) fn finish(self) -> Vec<ExtractedReference> {
+        self.references
+    }
 }
 
 /// The literal's text when it is exactly one content node that is an

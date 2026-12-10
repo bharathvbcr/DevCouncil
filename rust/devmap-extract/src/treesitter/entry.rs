@@ -872,7 +872,7 @@ pub(super) fn extract_treesitter_before_deadline(
         // merging embedded scripts (which may re-enter extraction on this thread).
         drop(parser_lease);
         if let ParseAttempt::Parsed(tree) = attempt {
-            return crate::parent_index::with_index(&tree, deadline, || {
+            return crate::parent_index::with_lazy_index(&tree, deadline, || {
                 // The budget covers parse *and* walk *and* everything after it.
                 // Measured: a 4,000-byte C++ file of 2,000 nested braces parses
                 // in 3 ms and then spends 199 s in the walk, so bounding the
@@ -947,8 +947,9 @@ pub(super) fn extract_treesitter_before_deadline(
                         source.len()
                     ))
                 };
-                let walk_completed = walk_tree(
+                let fused = walk_tree_fused(
                     root,
+                    &effective_ts_l,
                     source,
                     effective_lang,
                     &file_symbol_name,
@@ -960,7 +961,7 @@ pub(super) fn extract_treesitter_before_deadline(
                     &mut wiring,
                     deadline,
                 );
-                if !walk_completed {
+                if !fused.completed {
                     if symbols.len().saturating_sub(1) > MAX_FILE_SYMBOLS {
                         return refused_extraction(
                             path,
@@ -1081,21 +1082,7 @@ pub(super) fn extract_treesitter_before_deadline(
                         )),
                     );
                 }
-                if !crate::entry_names::collect(
-                    root,
-                    source,
-                    effective_lang,
-                    &file_symbol_name,
-                    &mut references,
-                    deadline,
-                ) {
-                    return refused_extraction(
-                        path,
-                        lang,
-                        source,
-                        over_budget("reading name strings"),
-                    );
-                }
+                references.extend(fused.entry_name_refs);
 
                 let (go_interface_methods, go_method_params, go_member_names) = if lang == "go" {
                     let (interface_methods, method_params, mut member_names) =
@@ -1332,11 +1319,7 @@ pub(super) fn extract_treesitter_before_deadline(
                 crate::clonesig::stamp_declaration_hashes(&mut symbols, root, source);
                 crate::returns::stamp_return_types(&mut symbols, root, source);
 
-                let rust_implicit_calls = if lang == "rust" {
-                    rust_collect_implicit_calls(root, source, &file_symbol_name)
-                } else {
-                    Vec::new()
-                };
+                let rust_implicit_calls = fused.rust_implicit_calls;
                 // The implicit calls name receivers the resolver types from the
                 // same site bindings an explicit call's receiver does.
                 let binding_calls: std::borrow::Cow<[ExtractedCall]> =
@@ -1355,6 +1338,7 @@ pub(super) fn extract_treesitter_before_deadline(
                     &binding_calls,
                     &references,
                     &imports,
+                    Some(&fused.site_contexts),
                 );
                 // Python modules loaded by file path (`spec_from_file_location`
                 // and friends) — see `pyload`. Before the gate below, so the
@@ -1380,11 +1364,7 @@ pub(super) fn extract_treesitter_before_deadline(
                     );
                 }
 
-                let rust_item_facts = if lang == "rust" {
-                    collect_rust_item_facts(root, source)
-                } else {
-                    RustItemFacts::default()
-                };
+                let rust_item_facts = fused.rust_item_facts;
                 let RustItemFacts {
                     inline_modules: rust_inline_modules,
                     scope_facts: rust_scope_facts,
@@ -1444,30 +1424,28 @@ pub(super) fn extract_treesitter_before_deadline(
                     go_member_names,
                     go_facts: (lang == "go")
                         .then(|| crate::gofacts::extract(root, source, &file_symbol_name)),
-                    // After `walk_tree`, so the per-scope cache it warmed is
-                    // reused rather than every callable's subtree being walked
-                    // a second time.
-                    scope_locals: collect_scope_locals(
+                    // After `walk_tree_fused`, reusing both the pre-collected
+                    // callable list and the per-scope local cache warmed during
+                    // the unified traversal.
+                    scope_locals: collect_scope_locals_from_walk(
                         root,
                         source,
                         &file_symbol_name,
                         effective_lang,
+                        &fused.callable_nodes,
+                        fused.java_has_type_parameters,
                     ),
                     rust_inline_modules,
                     rust_scope_facts,
                     rust_deref_targets,
                     rust_blanket_impl_params,
                     rust_implicit_calls,
-                    rust_try_conversions: if lang == "rust" {
-                        rust_collect_try_conversions(root, source, &file_symbol_name)
-                    } else {
-                        Vec::new()
-                    },
+                    rust_try_conversions: fused.rust_try_conversions,
                     local_bindings,
                     source_code: Some(source.to_string()),
                     literals: Vec::new(),
                     js_objects: if matches!(lang, "javascript" | "typescript" | "tsx") {
-                        crate::jsobjects::collect(root, source)
+                        fused.js_objects.finish(root, source)
                     } else {
                         Vec::new()
                     },
@@ -1593,10 +1571,9 @@ pub(super) fn extract_treesitter_before_deadline(
                     statics.dedup();
                     extraction.tu_private_statics = statics;
                 }
-                let (literals, mut notes) = crate::literals::index_literals(
-                    root,
+                let (literals, mut notes) = crate::literals::settle_literals(
+                    fused.raw_literals,
                     source,
-                    effective_lang,
                     &extraction.symbols,
                     deadline,
                 );

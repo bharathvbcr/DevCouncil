@@ -262,45 +262,71 @@ fn rust_absorb_inline_super_with_spent(
 /// A `mod name;` declaration has no body and names a file, so it is not an
 /// inline module. The walk is an explicit worklist, bounded by the same
 /// deadline every other whole-tree pass here honours.
-pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts {
-    let mut modules = BTreeSet::new();
-    let mut scopes: Vec<RustScopeSpan> = Vec::new();
-    let mut macros = BTreeSet::new();
-    let mut macro_calls: Vec<RustMacroCall> = Vec::new();
-    let mut macros_defined = BTreeSet::new();
-    let mut attr_macros: Vec<RustAttrMacro> = Vec::new();
-    let mut macro_use = false;
-    let mut no_std = false;
-    let mut no_implicit_prelude = false;
-    let mut extern_crates: Vec<RustExternCrate> = Vec::new();
-    let mut macro_use_mods: BTreeSet<String> = BTreeSet::new();
-    let mut pending_derives: Vec<(Vec<String>, usize)> = Vec::new();
-    let mut foreign_derive_names: BTreeSet<String> = BTreeSet::new();
-    let mut restricted: Vec<(usize, String)> = Vec::new();
-    let mut cfg_spans: Vec<(usize, usize)> = Vec::new();
-    let mut cfg_attr_spans: Vec<(usize, usize)> = Vec::new();
-    let mut method_impls: Vec<RustMethodImpl> = Vec::new();
-    let mut absorbed_super_sites: Vec<(usize, usize)> = Vec::new();
-    let mut derefs = BTreeSet::new();
-    let mut blankets = BTreeSet::new();
-    let mut complete = true;
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if walk_deadline_passed() {
-            complete = false;
-            break;
+pub(super) struct RustItemFactsCollector {
+    modules: BTreeSet<String>,
+    scopes: Vec<RustScopeSpan>,
+    macros: BTreeSet<String>,
+    macro_calls: Vec<RustMacroCall>,
+    macros_defined: BTreeSet<String>,
+    attr_macros: Vec<RustAttrMacro>,
+    macro_use: bool,
+    no_std: bool,
+    no_implicit_prelude: bool,
+    extern_crates: Vec<RustExternCrate>,
+    macro_use_mods: BTreeSet<String>,
+    pending_derives: Vec<(Vec<String>, usize)>,
+    foreign_derive_names: BTreeSet<String>,
+    restricted: Vec<(usize, String)>,
+    cfg_spans: Vec<(usize, usize)>,
+    cfg_attr_spans: Vec<(usize, usize)>,
+    method_impls: Vec<RustMethodImpl>,
+    absorbed_super_sites: Vec<(usize, usize)>,
+    derefs: BTreeSet<(String, String)>,
+    blankets: BTreeSet<String>,
+}
+
+impl RustItemFactsCollector {
+    pub(super) fn new() -> Self {
+        Self {
+            modules: BTreeSet::new(),
+            scopes: Vec::new(),
+            macros: BTreeSet::new(),
+            macro_calls: Vec::new(),
+            macros_defined: BTreeSet::new(),
+            attr_macros: Vec::new(),
+            macro_use: false,
+            no_std: false,
+            no_implicit_prelude: false,
+            extern_crates: Vec::new(),
+            macro_use_mods: BTreeSet::new(),
+            pending_derives: Vec::new(),
+            foreign_derive_names: BTreeSet::new(),
+            restricted: Vec::new(),
+            cfg_spans: Vec::new(),
+            cfg_attr_spans: Vec::new(),
+            method_impls: Vec::new(),
+            absorbed_super_sites: Vec::new(),
+            derefs: BTreeSet::new(),
+            blankets: BTreeSet::new(),
         }
-        match node.kind() {
+    }
+
+    pub(super) fn on_node(&mut self, node: Node, source: &str) {
+        if !node.is_named() {
+            return;
+        }
+        let kind = node.kind();
+        match kind {
             "mod_item" => {
                 if let Some(body) = node.child_by_field_name("body") {
                     if let Some(name) = get_child_text(node, "name", source) {
-                        scopes.push(RustScopeSpan {
+                        self.scopes.push(RustScopeSpan {
                             kind: RustScopeKind::Module,
                             name: name.clone(),
                             start: body.start_byte(),
                             end: body.end_byte(),
                         });
-                        modules.insert(name);
+                        self.modules.insert(name);
                     }
                 }
             }
@@ -310,7 +336,7 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
                     rust_node_declares_names(child.kind()) || rust_statement_macro(child)
                 });
                 if holds_names {
-                    scopes.push(RustScopeSpan {
+                    self.scopes.push(RustScopeSpan {
                         kind: RustScopeKind::Block,
                         name: String::new(),
                         start: node.start_byte(),
@@ -325,24 +351,19 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
                     {
                         let (_, spent) = rust_absorb_inline_super_with_spent(node, receiver_expr);
                         if spent > 0 {
-                            absorbed_super_sites.push((node.start_byte(), spent));
+                            self.absorbed_super_sites.push((node.start_byte(), spent));
                             if func.start_byte() != node.start_byte() {
-                                absorbed_super_sites.push((func.start_byte(), spent));
+                                self.absorbed_super_sites.push((func.start_byte(), spent));
                             }
                         }
                     }
                 }
             }
-            // An invocation that stands where an item would: its parent is an
-            // item list, or the `;`-terminated statement the grammar wraps it
-            // in at that position. One that stands as a statement of a block
-            // can declare items and `use`s for that block as well. One inside
-            // an expression cannot.
             "macro_invocation" => {
                 for (_, receiver_expr) in super::calls::rust_macro_calls(node, source, "") {
                     let (_, spent) = rust_absorb_inline_super_with_spent(node, receiver_expr);
                     if spent > 0 {
-                        absorbed_super_sites.push((node.start_byte(), spent));
+                        self.absorbed_super_sites.push((node.start_byte(), spent));
                         break;
                     }
                 }
@@ -351,14 +372,14 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
                     if let Some(path) = node.child_by_field_name("macro") {
                         let name = get_node_text(path, source);
                         if as_item {
-                            macros.insert(name.clone());
+                            self.macros.insert(name.clone());
                         }
                         let declares = if name.rsplit("::").next() == Some("thread_local") {
                             rust_thread_local_statics(node, source)
                         } else {
                             Vec::new()
                         };
-                        macro_calls.push(RustMacroCall {
+                        self.macro_calls.push(RustMacroCall {
                             name,
                             start: node.start_byte(),
                             declares,
@@ -370,11 +391,9 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
                 let text = get_node_text(node, source);
                 let inner = rust_attribute_body(&text);
                 let leaves = rust_attribute_leaves(inner);
-                // The prelude facts: `#![no_std]` (possibly through a `cfg_attr`)
-                // and `#![no_implicit_prelude]` change which macros every module
-                // of the crate sees before any import.
-                no_std |= leaves.iter().any(|leaf| leaf.name == "no_std");
-                no_implicit_prelude |= leaves.iter().any(|leaf| leaf.name == "no_implicit_prelude");
+                self.no_std |= leaves.iter().any(|leaf| leaf.name == "no_std");
+                self.no_implicit_prelude |=
+                    leaves.iter().any(|leaf| leaf.name == "no_implicit_prelude");
                 let mut next = node.next_sibling();
                 while let Some(n) = next {
                     if matches!(
@@ -386,16 +405,8 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
                         break;
                     }
                 }
-                // `#[macro_use]` on a module publishes that module's own
-                // `macro_rules!`, which the crate's `defined` names once the
-                // module's file is read: an inline module is read here, an
-                // out-of-line one only when its file is indexed, so its name is
-                // recorded for the resolver to check (a `#[path]` module is not
-                // followed at all). On an `extern crate` it is recorded with the
-                // item. Anywhere else (or with no item after it) it is not
-                // understood.
                 if leaves.iter().any(|leaf| leaf.name == "macro_use") {
-                    let item = next.filter(|_| node.kind() == "attribute_item");
+                    let item = next.filter(|_| kind == "attribute_item");
                     match item.map(|item| item.kind()) {
                         Some("extern_crate_declaration") => {}
                         Some("mod_item") => {
@@ -410,21 +421,18 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
                                 ) {
                                     (Some(name), Some(mut chain)) if !path_attr => {
                                         chain.push(name);
-                                        macro_use_mods.insert(chain.join("/"));
+                                        self.macro_use_mods.insert(chain.join("/"));
                                     }
-                                    _ => macro_use = true,
+                                    _ => self.macro_use = true,
                                 }
                             }
                         }
-                        _ => macro_use = true,
+                        _ => self.macro_use = true,
                     }
                 }
-                // An inner attribute (`#![..]`) belongs to the module or crate that
-                // holds it, and stable Rust has no inner attribute macro, so it is
-                // never a macro on the item that follows it.
                 let eligible = || {
-                    let in_block = node.parent().is_some_and(|p| p.kind() == "block");
-                    node.kind() == "attribute_item"
+                    let in_block = bounded_parent(node).is_some_and(|p| p.kind() == "block");
+                    kind == "attribute_item"
                         && next
                             .filter(|n| rust_node_declares_names(n.kind()))
                             .is_some_and(|item| {
@@ -440,34 +448,31 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
                     .find(|leaf| !rust_attribute_is_inert(&leaf.name, &leaf.whole))
                 {
                     if eligible() {
-                        attr_macros.push(RustAttrMacro {
+                        self.attr_macros.push(RustAttrMacro {
                             name: leaf.name.clone(),
                             start: node.start_byte(),
                         });
                     }
                 } else {
-                    // Every derive here names a bare std trait. It is the std one
-                    // unless a `use` of another crate rebinds the name, which is
-                    // known once the walk has seen every `use`.
                     let bare: Vec<String> = leaves
                         .iter()
                         .filter(|leaf| leaf.name == "derive")
                         .flat_map(|leaf| rust_bare_derive_names(&leaf.whole))
                         .collect();
                     if !bare.is_empty() && eligible() {
-                        pending_derives.push((bare, node.start_byte()));
+                        self.pending_derives.push((bare, node.start_byte()));
                     }
                 }
             }
             "use_declaration" => {
                 let text = get_node_text(node, source);
                 for name in rust_foreign_derive_imports(&text) {
-                    foreign_derive_names.insert(name);
+                    self.foreign_derive_names.insert(name);
                 }
             }
             "extern_crate_declaration" => {
                 if let Some(name) = get_child_text(node, "name", source) {
-                    extern_crates.push(RustExternCrate {
+                    self.extern_crates.push(RustExternCrate {
                         name,
                         alias: get_child_text(node, "alias", source),
                         macro_use: rust_item_attribute_leaves(node, source)
@@ -478,25 +483,25 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
             }
             "macro_definition" => {
                 if let Some(name) = get_child_text(node, "name", source) {
-                    macros_defined.insert(name);
+                    self.macros_defined.insert(name);
                 }
             }
             "impl_item" => {
                 if let Some(pair) = rust_deref_impl(node, source) {
-                    derefs.insert(pair);
+                    self.derefs.insert(pair);
                 }
                 if let Some(param) = rust_blanket_impl_param(node, source) {
-                    blankets.insert(param);
+                    self.blankets.insert(param);
                 }
-                rust_collect_block_methods(node, source, &mut method_impls);
+                rust_collect_block_methods(node, source, &mut self.method_impls);
             }
             "trait_item" => {
-                rust_collect_block_methods(node, source, &mut method_impls);
+                rust_collect_block_methods(node, source, &mut self.method_impls);
             }
             _ => {}
         }
         if matches!(
-            node.kind(),
+            kind,
             "function_item"
                 | "struct_item"
                 | "enum_item"
@@ -515,7 +520,7 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
             if let Some(modifier) = modifier {
                 let text = get_node_text(modifier, source);
                 if text.contains('(') {
-                    restricted.push((
+                    self.restricted.push((
                         node.start_byte(),
                         text.split_whitespace().collect::<String>(),
                     ));
@@ -523,7 +528,7 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
             }
         }
         if matches!(
-            node.kind(),
+            kind,
             "function_item"
                 | "impl_item"
                 | "mod_item"
@@ -533,63 +538,69 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
                 | "trait_item"
                 | "type_item"
         ) {
-            if let Some(kind) = rust_item_cfg_kind(node, source) {
-                match kind {
-                    RustCfgKind::Cfg => cfg_spans.push((node.start_byte(), node.end_byte())),
+            if let Some(cfg_kind) = rust_item_cfg_kind(node, source) {
+                match cfg_kind {
+                    RustCfgKind::Cfg => self.cfg_spans.push((node.start_byte(), node.end_byte())),
                     RustCfgKind::CfgAttr => {
-                        cfg_attr_spans.push((node.start_byte(), node.end_byte()))
+                        self.cfg_attr_spans
+                            .push((node.start_byte(), node.end_byte()));
                     }
                 }
             }
         }
-        push_named_children(node, &mut stack);
     }
-    for (names, start) in pending_derives {
-        if names.iter().any(|name| foreign_derive_names.contains(name)) {
-            attr_macros.push(RustAttrMacro {
-                name: "derive".to_string(),
-                start,
-            });
+
+    pub(super) fn finish(mut self, complete: bool) -> RustItemFacts {
+        for (names, start) in self.pending_derives {
+            if names
+                .iter()
+                .any(|name| self.foreign_derive_names.contains(name))
+            {
+                self.attr_macros.push(RustAttrMacro {
+                    name: "derive".to_string(),
+                    start,
+                });
+            }
         }
-    }
-    sort_rust_scope_spans(&mut scopes);
-    scopes.dedup();
-    restricted.sort();
-    restricted.dedup();
-    cfg_spans.sort();
-    cfg_spans.dedup();
-    cfg_attr_spans.sort();
-    cfg_attr_spans.dedup();
-    macro_calls.sort_by_key(|call| call.start);
-    macro_calls.dedup();
-    method_impls.sort();
-    method_impls.dedup();
-    absorbed_super_sites.sort_unstable();
-    absorbed_super_sites.dedup();
-    RustItemFacts {
-        inline_modules: modules.into_iter().collect(),
-        scope_facts: complete.then(|| RustScopeFacts {
-            scopes,
-            item_macros: macros.into_iter().collect(),
-            restricted_visibility: restricted,
-            cfg_spans,
-            cfg_attr_spans,
-            macros: Some(RustMacroFacts {
-                facts_version: RUST_MACRO_FACTS_VERSION,
-                no_std,
-                no_implicit_prelude,
-                calls: macro_calls,
-                defined: macros_defined.into_iter().collect(),
-                attrs: attr_macros,
-                macro_use,
-                extern_crates,
-                macro_use_mods: macro_use_mods.into_iter().collect(),
+        sort_rust_scope_spans(&mut self.scopes);
+        self.scopes.dedup();
+        self.restricted.sort();
+        self.restricted.dedup();
+        self.cfg_spans.sort();
+        self.cfg_spans.dedup();
+        self.cfg_attr_spans.sort();
+        self.cfg_attr_spans.dedup();
+        self.macro_calls.sort_by_key(|call| call.start);
+        self.macro_calls.dedup();
+        self.method_impls.sort();
+        self.method_impls.dedup();
+        self.absorbed_super_sites.sort_unstable();
+        self.absorbed_super_sites.dedup();
+        RustItemFacts {
+            inline_modules: self.modules.into_iter().collect(),
+            scope_facts: complete.then(|| RustScopeFacts {
+                scopes: self.scopes,
+                item_macros: self.macros.into_iter().collect(),
+                restricted_visibility: self.restricted,
+                cfg_spans: self.cfg_spans,
+                cfg_attr_spans: self.cfg_attr_spans,
+                macros: Some(RustMacroFacts {
+                    facts_version: RUST_MACRO_FACTS_VERSION,
+                    no_std: self.no_std,
+                    no_implicit_prelude: self.no_implicit_prelude,
+                    calls: self.macro_calls,
+                    defined: self.macros_defined.into_iter().collect(),
+                    attrs: self.attr_macros,
+                    macro_use: self.macro_use,
+                    extern_crates: self.extern_crates,
+                    macro_use_mods: self.macro_use_mods.into_iter().collect(),
+                }),
+                method_impls: self.method_impls,
+                absorbed_super_sites: self.absorbed_super_sites,
             }),
-            method_impls,
-            absorbed_super_sites,
-        }),
-        deref_targets: derefs.into_iter().collect(),
-        blanket_impl_params: blankets.into_iter().collect(),
+            deref_targets: self.derefs.into_iter().collect(),
+            blanket_impl_params: self.blankets.into_iter().collect(),
+        }
     }
 }
 

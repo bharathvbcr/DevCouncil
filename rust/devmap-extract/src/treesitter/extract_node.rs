@@ -864,7 +864,7 @@ pub(super) fn extract_node(
                             // result, which the receiver rungs bind.
                             let (callee_name, receiver_expr) = match receiver_expr {
                                 None if f.kind() == "identifier" => {
-                                    match js_destructured_call_member(f, source) {
+                                    match js_destructured_call_member(f, source, lang) {
                                         Some((member, receiver)) => (member, Some(receiver)),
                                         None => (callee_name, None),
                                     }

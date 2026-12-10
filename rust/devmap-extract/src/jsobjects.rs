@@ -21,7 +21,7 @@
 //! skipped, so a reader cannot take its absence for "nothing else was written".
 
 use crate::model::{JsObjectFact, JsObjectPart};
-use crate::treesitter::{is_module_level, push_named_children, walk_deadline_passed};
+use crate::treesitter::{is_module_level, walk_deadline_passed};
 use std::collections::HashSet;
 use tree_sitter::Node;
 
@@ -31,60 +31,89 @@ const MAX_NESTING: usize = 8;
 /// Nodes between deadline checks.
 const DEADLINE_STRIDE: usize = 4096;
 
-/// Two passes: the declarations first, because only a name some declaration
-/// introduced can be written through; then every occurrence of those names,
-/// each classified as a write, an escape, or a harmless read.
-pub(crate) fn collect(root: Node, source: &str) -> Vec<JsObjectFact> {
-    let mut facts = Vec::new();
-    let mut tracked: HashSet<String> = HashSet::new();
-    if !walk(root, |node| match node.kind() {
-        "variable_declarator" => {
-            if let Some(fact) = declaration_fact(node, source) {
-                tracked.insert(fact.name.clone());
-                facts.push(fact);
-            } else if let Some(fact) = const_factory_fact(node, source) {
-                facts.push(fact);
-            }
-        }
-        "function_declaration" | "generator_function_declaration" => {
-            if let Some(fact) = function_factory_fact(node, source) {
-                facts.push(fact);
-            }
-        }
-        _ => {}
-    }) {
-        return Vec::new();
-    }
-    if !tracked.is_empty()
-        && !walk(root, |node| {
-            if matches!(node.kind(), "identifier" | "shorthand_property_identifier")
-                && tracked.contains(text(node, source))
-            {
-                if let Some(fact) = occurrence_fact(node, source) {
-                    facts.push(fact);
-                }
-            }
-        })
-    {
-        return Vec::new();
-    }
-    facts.sort_by_key(|fact| (fact.start_byte, !fact.declaration));
-    facts
+/// Incremental pass-1 collector for JS/TS/TSX module-scope object and factory
+/// declarations, driven by the unified pre-order `TreeCursor` walk.
+pub(crate) struct JsObjectsCollector {
+    facts: Vec<JsObjectFact>,
+    tracked: HashSet<String>,
 }
 
-/// Pre-order walk over named nodes; `false` when the walk deadline passed.
-fn walk<'tree>(root: Node<'tree>, mut visit: impl FnMut(Node<'tree>)) -> bool {
-    let mut worklist = vec![root];
-    let mut visited = 0usize;
-    while let Some(node) = worklist.pop() {
-        visited += 1;
-        if visited.is_multiple_of(DEADLINE_STRIDE) && walk_deadline_passed() {
-            return false;
+impl JsObjectsCollector {
+    pub(crate) fn new() -> Self {
+        Self {
+            facts: Vec::new(),
+            tracked: HashSet::new(),
         }
-        visit(node);
-        let mark = worklist.len();
-        push_named_children(node, &mut worklist);
-        worklist[mark..].reverse();
+    }
+
+    #[inline]
+    pub(crate) fn on_node(&mut self, node: Node, source: &str) {
+        if !node.is_named() {
+            return;
+        }
+        match node.kind() {
+            "variable_declarator" => {
+                if let Some(fact) = declaration_fact(node, source) {
+                    self.tracked.insert(fact.name.clone());
+                    self.facts.push(fact);
+                } else if let Some(fact) = const_factory_fact(node, source) {
+                    self.facts.push(fact);
+                }
+            }
+            "function_declaration" | "generator_function_declaration" => {
+                if let Some(fact) = function_factory_fact(node, source) {
+                    self.facts.push(fact);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn finish(mut self, root: Node, source: &str) -> Vec<JsObjectFact> {
+        if !self.tracked.is_empty()
+            && !walk_cursor(root, |node| {
+                if matches!(node.kind(), "identifier" | "shorthand_property_identifier")
+                    && self.tracked.contains(text(node, source))
+                {
+                    if let Some(fact) = occurrence_fact(node, source) {
+                        self.facts.push(fact);
+                    }
+                }
+            })
+        {
+            return Vec::new();
+        }
+        self.facts
+            .sort_by_key(|fact| (fact.start_byte, !fact.declaration));
+        self.facts
+    }
+}
+
+/// Pre-order walk over named nodes using a single `TreeCursor`; `false` when
+/// the walk deadline passed.
+fn walk_cursor<'tree>(root: Node<'tree>, mut visit: impl FnMut(Node<'tree>)) -> bool {
+    let mut cursor = root.walk();
+    let mut visited = 0usize;
+    'walk: loop {
+        let node = cursor.node();
+        if node.is_named() {
+            visited += 1;
+            if visited.is_multiple_of(DEADLINE_STRIDE) && walk_deadline_passed() {
+                return false;
+            }
+            visit(node);
+            if cursor.goto_first_child() {
+                continue;
+            }
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                break 'walk;
+            }
+        }
     }
     true
 }
@@ -691,7 +720,10 @@ fn factory_body_parts(body: Node, source: &str) -> Option<Vec<JsObjectPart>> {
             returns.push(node);
             continue;
         }
-        push_named_children(node, &mut stack);
+        let mut child_cursor = node.walk();
+        for child in node.named_children(&mut child_cursor) {
+            stack.push(child);
+        }
     }
     let [ret_stmt] = returns.as_slice() else {
         return None;
@@ -747,7 +779,7 @@ fn factory_body_parts(body: Node, source: &str) -> Option<Vec<JsObjectPart>> {
     // `Object.assign(store, ...)`) or escapes (`patch(store)`) are applied or
     // conservatively turn uncertain keys opaque/unknown.
     let mut writes: Vec<JsObjectFact> = Vec::new();
-    if !walk(unwrapped, |node| {
+    if !walk_cursor(unwrapped, |node| {
         if matches!(node.kind(), "identifier" | "shorthand_property_identifier")
             && node.id() != decl_name_id
             && node.id() != ret_expr_id
@@ -885,7 +917,7 @@ fn rewrite_local_factory_spreads(
         };
         // Reject if `local_ref` is mutated or escapes anywhere in `block`.
         let mut tainted = false;
-        if !walk(block, |node| {
+        if !walk_cursor(block, |node| {
             if tainted {
                 return;
             }
