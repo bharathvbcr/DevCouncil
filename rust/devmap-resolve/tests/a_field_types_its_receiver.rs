@@ -195,3 +195,43 @@ fn two_declarations_of_one_name_abstain_rather_than_guess() {
         "a local with a written type outranks any file-wide disagreement, got {targets:?}"
     );
 }
+
+#[test]
+fn php_typed_parameters_promoted_properties_and_namespaced_types_resolve_calls() {
+    let billing =
+        "<?php\nnamespace App\\Services;\nclass Billing {\n    public function zzcharge() {}\n}\n";
+    let mailer =
+        "<?php\nnamespace App\\Services;\nclass Mailer {\n    public function zzsend() {}\n}\n";
+    let controller = "<?php\n\
+        namespace App\\Http;\n\
+        class Controller {\n\
+            public function __construct(\n\
+                private \\App\\Services\\Billing $billing,\n\
+            ) {}\n\
+            public function checkout(\\App\\Services\\Mailer $mailer) {\n\
+                $this->billing->zzcharge();\n\
+                $mailer->zzsend();\n\
+            }\n\
+        }\n";
+
+    let targets = calls_from(
+        &[
+            ("src/Services/Billing.php", billing),
+            ("src/Services/Mailer.php", mailer),
+            ("src/Http/Controller.php", controller),
+        ],
+        "src/Http/Controller.php::Controller.checkout",
+    );
+    assert!(
+        targets
+            .iter()
+            .any(|target| target.ends_with("Billing.zzcharge")),
+        "promoted constructor property `$this->billing->zzcharge()` must resolve, got {targets:?}"
+    );
+    assert!(
+        targets
+            .iter()
+            .any(|target| target.ends_with("Mailer.zzsend")),
+        "typed namespaced parameter `$mailer->zzsend()` must resolve, got {targets:?}"
+    );
+}

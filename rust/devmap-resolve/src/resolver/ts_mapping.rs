@@ -31,6 +31,15 @@ impl Resolver {
             .collect();
         self.gradle_module_dirs.sort();
         self.gradle_module_dirs.dedup();
+        let mut composer_manifests = manifests.composer_manifests.clone();
+        // Deepest first: the nearest composer.json governs.
+        composer_manifests.sort_by(|left, right| {
+            Self::dir_depth(&right.dir)
+                .cmp(&Self::dir_depth(&left.dir))
+                .then_with(|| right.dir.len().cmp(&left.dir.len()))
+                .then_with(|| left.dir.cmp(&right.dir))
+        });
+        self.composer_manifests = composer_manifests;
         let mut projects = manifests.ts_projects.clone();
         // Deepest first, whatever order arrived: the nearest config governs.
         projects.sort_by(|left, right| {

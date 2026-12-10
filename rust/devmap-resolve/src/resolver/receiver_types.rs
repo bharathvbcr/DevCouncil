@@ -926,11 +926,26 @@ impl Resolver {
         if receiver.contains("::") {
             return None;
         }
-        let (root, field) = receiver.split_once('.')?;
-        if root.is_empty()
+        let (root, field, allow_dollar_root) = if let Some((root, field)) = receiver.split_once('.')
+        {
+            (root, field, false)
+        } else if let Some((root, field)) = receiver.split_once("?->") {
+            (root, field, true)
+        } else if let Some((root, field)) = receiver.split_once("->") {
+            (root, field, true)
+        } else {
+            return None;
+        };
+        let root_ident = if allow_dollar_root {
+            root.strip_prefix('$').unwrap_or(root)
+        } else {
+            root
+        };
+        if root_ident.is_empty()
             || field.is_empty()
             || field.contains('.')
-            || !Self::is_plain_ident(root)
+            || field.contains("->")
+            || !Self::is_plain_ident(root_ident)
             || !Self::is_plain_ident(field)
         {
             return None;
@@ -1456,6 +1471,19 @@ impl Resolver {
 
     /// Type of `field` on `owner`, from the field Type ref indexed at build.
     pub(super) fn field_type_on(&self, file: &str, owner: &str, field: &str) -> Option<String> {
+        let found = self.field_type_on_exact(file, owner, field);
+        if found.is_some()
+            || field.starts_with('$')
+            || self.family_of_file(file) != Some(LangFamily::Php)
+        {
+            return found;
+        }
+        // PHP declares properties with a `$` sigil (`private Billing $billing`)
+        // and accesses them without it (`$this->billing->charge()`).
+        self.field_type_on_exact(file, owner, &format!("${field}"))
+    }
+
+    fn field_type_on_exact(&self, file: &str, owner: &str, field: &str) -> Option<String> {
         let owner = Self::admissible_nominal_type(owner)?;
         let keys = [
             format!("{file}:{file}::{owner}:{field}@type"),
@@ -1489,6 +1517,15 @@ impl Resolver {
 
     /// Whether `owner` declares `field` as a typed or initialized member.
     fn has_type_field(&self, file: &str, owner: &str, field: &str) -> bool {
+        if self.has_type_field_exact(file, owner, field) {
+            return true;
+        }
+        !field.starts_with('$')
+            && self.family_of_file(file) == Some(LangFamily::Php)
+            && self.has_type_field_exact(file, owner, &format!("${field}"))
+    }
+
+    fn has_type_field_exact(&self, file: &str, owner: &str, field: &str) -> bool {
         [
             format!("{file}:{file}::{owner}:{field}"),
             format!("{file}:{owner}:{field}"),

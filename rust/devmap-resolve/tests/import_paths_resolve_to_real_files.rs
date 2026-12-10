@@ -466,3 +466,181 @@ fn a_nested_rust_mod_resolves_one_directory_deeper() {
         &[("src/lib.rs", "src/outer/inner.rs")],
     );
 }
+
+#[test]
+fn php_dir_and_dirname_file_requires_resolve_relative_to_importing_dir() {
+    assert_imports(
+        &[
+            (
+                "src/sub/main.php",
+                "<?php\nrequire __DIR__ . '/util.php';\nrequire_once dirname(__FILE__) . '/helper.php';\n",
+            ),
+            ("src/sub/util.php", "<?php\nfunction util() {}\n"),
+            ("src/sub/helper.php", "<?php\nfunction helper() {}\n"),
+            ("util.php", "<?php\nfunction root_util() {}\n"),
+        ],
+        &[
+            ("src/sub/main.php", "src/sub/helper.php"),
+            ("src/sub/main.php", "src/sub/util.php"),
+        ],
+    );
+}
+
+#[test]
+fn composer_psr4_multi_dir_and_grouped_use_resolve_to_real_files() {
+    use devmap_extract::{
+        ComposerAutoloadEntry, ComposerAutoloadStandard, ComposerManifest, ProjectManifests,
+    };
+
+    let files = [
+        (
+            "src/App.php",
+            "<?php\nnamespace App;\n\nuse App\\Foo\\Bar;\nuse App\\Legacy\\OldSvc as Old;\nuse App\\Services\\{Billing, Notifier as Notify};\n",
+        ),
+        ("src/Foo/Bar.php", "<?php\nnamespace App\\Foo;\nclass Bar {}\n"),
+        (
+            "legacy/Legacy/OldSvc.php",
+            "<?php\nnamespace App\\Legacy;\nclass OldSvc {}\n",
+        ),
+        (
+            "src/Services/Billing.php",
+            "<?php\nnamespace App\\Services;\nclass Billing {}\n",
+        ),
+        (
+            "legacy/Services/Billing.php",
+            "<?php\nnamespace App\\Services;\nclass Billing {}\n",
+        ),
+        (
+            "src/Services/Notifier.php",
+            "<?php\nnamespace App\\Services;\nclass Notifier {}\n",
+        ),
+    ];
+
+    let manifests = ProjectManifests {
+        composer_manifests: vec![ComposerManifest {
+            dir: String::new(),
+            entries: vec![ComposerAutoloadEntry {
+                prefix: "App\\".to_string(),
+                paths: vec!["src".to_string(), "legacy".to_string()],
+                standard: ComposerAutoloadStandard::Psr4,
+            }],
+        }],
+        ..ProjectManifests::default()
+    };
+
+    let extractions: Vec<_> = files
+        .iter()
+        .map(|(path, source)| devmap_extract::extract_file(path, source))
+        .collect();
+    let mut resolver = Resolver::new();
+    resolver.index_project_manifests(&manifests);
+    resolver.index_extractions(&extractions);
+    let result = resolver.resolve_all(&extractions).unwrap();
+
+    let mut edges: Vec<(String, String)> = result
+        .edges
+        .into_iter()
+        .filter(|edge| edge.edge_kind == EdgeKind::Imports)
+        .map(|edge| (edge.source_file, edge.target_file))
+        .collect();
+    edges.sort();
+    edges.dedup();
+
+    assert_eq!(
+        edges,
+        vec![
+            (
+                "src/App.php".to_string(),
+                "legacy/Legacy/OldSvc.php".to_string()
+            ),
+            ("src/App.php".to_string(), "src/Foo/Bar.php".to_string()),
+            (
+                "src/App.php".to_string(),
+                "src/Services/Billing.php".to_string()
+            ),
+            (
+                "src/App.php".to_string(),
+                "src/Services/Notifier.php".to_string()
+            ),
+        ],
+        "PSR-4 multi-dir array must probe src/ before legacy/ and resolve grouped/aliased imports"
+    );
+}
+
+#[test]
+fn composer_manifest_discovery_records_psr4_psr0_and_malformed_refusals() {
+    let root = std::env::temp_dir().join(format!("devmap-composer-collect-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("packages/broken")).unwrap();
+    std::fs::create_dir_all(root.join("src/Services")).unwrap();
+    std::fs::create_dir_all(root.join("old/Legacy")).unwrap();
+
+    std::fs::write(
+        root.join("composer.json"),
+        r#"{
+            "autoload": {
+                "psr-4": { "App\\": "src/" },
+                "psr-0": { "Legacy_": "old/" }
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("packages/broken/composer.json"), "{ invalid json").unwrap();
+
+    let manifests = devmap_extract::collect_project_manifests(&root).unwrap();
+    assert!(manifests.examined.contains("composer.json"));
+    assert!(manifests.examined.contains("packages/broken/composer.json"));
+    assert_eq!(manifests.composer_manifests.len(), 1);
+    assert!(
+        manifests
+            .refusals
+            .iter()
+            .any(|(path, _)| path == "packages/broken/composer.json"),
+        "malformed composer.json must be recorded in refusals: {:?}",
+        manifests.refusals
+    );
+
+    let files = [
+        (
+            "src/Index.php",
+            "<?php\nuse App\\Services\\Billing;\nuse Legacy_Helper;\n",
+        ),
+        (
+            "src/Services/Billing.php",
+            "<?php\nnamespace App\\Services;\nclass Billing {}\n",
+        ),
+        ("old/Legacy/Helper.php", "<?php\nclass Legacy_Helper {}\n"),
+    ];
+    let extractions: Vec<_> = files
+        .iter()
+        .map(|(path, source)| devmap_extract::extract_file(path, source))
+        .collect();
+    let mut resolver = Resolver::new();
+    resolver.index_project_manifests(&manifests);
+    resolver.index_extractions(&extractions);
+    let result = resolver.resolve_all(&extractions).unwrap();
+
+    let mut edges: Vec<(String, String)> = result
+        .edges
+        .into_iter()
+        .filter(|edge| edge.edge_kind == EdgeKind::Imports)
+        .map(|edge| (edge.source_file, edge.target_file))
+        .collect();
+    edges.sort();
+    edges.dedup();
+    assert_eq!(
+        edges,
+        vec![
+            (
+                "src/Index.php".to_string(),
+                "old/Legacy/Helper.php".to_string()
+            ),
+            (
+                "src/Index.php".to_string(),
+                "src/Services/Billing.php".to_string()
+            ),
+        ]
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

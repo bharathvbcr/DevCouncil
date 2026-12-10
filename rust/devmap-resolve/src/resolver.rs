@@ -788,6 +788,9 @@ pub struct Resolver {
     /// Gradle module directories named by `settings.gradle(.kts)` `include`
     /// statements, repo-relative: each holds `src/<set>/{java,kotlin}` roots.
     gradle_module_dirs: Vec<String>,
+    /// Composer manifests (`composer.json`), deepest directory first, carrying
+    /// PSR-4 and PSR-0 namespace-prefix-to-directory mappings.
+    composer_manifests: Vec<devmap_extract::composer::ComposerManifest>,
     /// module name → every indexed file that constitutes it.
     swift_module_files: BTreeMap<String, BTreeSet<String>>,
     /// `(module, bare name)` → the **file-level** declarations of that name.
@@ -1073,6 +1076,7 @@ impl Resolver {
             jvm_members: Default::default(),
             field_initializers: BTreeMap::new(),
             gradle_module_dirs: Vec::new(),
+            composer_manifests: Vec::new(),
             swift_module_files: BTreeMap::new(),
             swift_module_symbols: BTreeMap::new(),
             scope_locals: BTreeSet::new(),
