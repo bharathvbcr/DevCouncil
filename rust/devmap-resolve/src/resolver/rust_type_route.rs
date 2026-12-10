@@ -400,13 +400,7 @@ impl Resolver {
                     &decl_symbol,
                     qualifier_label,
                 );
-                return self.reference_edge(
-                    ext,
-                    module_file,
-                    &decl_symbol,
-                    reference,
-                    resolution,
-                );
+                return self.reference_edge(ext, module_file, &decl_symbol, reference, resolution);
             }
             if let Some((target_file, target_name)) = self
                 .rust_item_origin(module_file, target_scope_id, name, kind_allowed)
