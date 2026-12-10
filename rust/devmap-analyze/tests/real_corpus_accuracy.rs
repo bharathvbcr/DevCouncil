@@ -3199,13 +3199,12 @@ fn the_ts_oracle_labels_name_the_fixture_build_and_score_it() {
     assert!(wrong.is_empty(), "{wrong:#?}");
     assert_eq!(precision["correct"], precision["total"], "{ts}");
     assert!(ts["recall"]["total"].as_u64().unwrap() > 90, "{ts}");
-    // DevMap misses two labelled sites, each a row the fixture states. (Four
+    // DevMap misses one labelled site, a row the fixture states. (Four
     // more were pinned here until DevMap bound `const { reload } =
     // usePapers('q')` to the hook's `usePapers.reload` and kept the
-    // module-level value use `{ spreadClear }` of an import.)
-    // * `FlHolderB.go`: `engine;` has no annotation, and the checker types it
-    //   from the constructor's `new FlOther()`. DevMap abstains (`ts.FL1.not`
-    //   forbids the namesake `FlEngine.run`), so the true edge is missing.
+    // module-level value use `{ spreadClear }` of an import, and
+    // `FlHolderB.go -> FlOther.run` resolved once JS/TS constructor
+    // `this.<field>` initializers populated `field_initializers`.)
     // * `useUnknown`: `{ ...spreadCore, ...spreadMake() }` where `spreadMake()`
     //   returns `object`. The checker trusts the type and binds `info` to
     //   `spreadCore.info`; the fixture (`ts.SP8`) has DevMap abstain, because
@@ -3214,7 +3213,6 @@ fn the_ts_oracle_labels_name_the_fixture_build_and_score_it() {
     assert_eq!(
         missed,
         BTreeSet::from([
-            "typed_receiver apps/web/src/v/fieldleak.ts::FlHolderB.go -> apps/web/src/v/fieldleak.ts::FlOther.run".to_string(),
             "typed_receiver apps/web/src/v/spreaduser.ts::useUnknown -> apps/web/src/v/spreadcore.ts::spreadCore.info".to_string(),
         ]),
         "{ts}"

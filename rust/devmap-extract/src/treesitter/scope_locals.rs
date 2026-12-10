@@ -1062,7 +1062,64 @@ pub(super) fn collapse_initializers_to_statements(
             current = statement;
             !repeats
         });
+        for (start, shape) in assignments.iter_mut() {
+            if !shape.starts_with("await ") && initializer_is_awaited(root, *start) {
+                *shape = format!("await {shape}");
+            }
+        }
     }
+}
+
+/// Whether the initializer reference starting at `start` is the directly
+/// awaited expression of a `variable_declarator` or `assignment_expression`
+/// (`const s = await loadSvc()`, `this.s = await loadSvc()`).
+fn initializer_is_awaited(root: Node, start: usize) -> bool {
+    let Some(mut node) = root.descendant_for_byte_range(start, start) else {
+        return false;
+    };
+    for _ in 0..12 {
+        let Some(parent) = bounded_parent(node) else {
+            return false;
+        };
+        match parent.kind() {
+            "await_expression" => {
+                // Ensure the await expression itself is the value being assigned,
+                // not an argument or sub-receiver of a larger expression.
+                let mut cur = parent;
+                for _ in 0..4 {
+                    let Some(up) = bounded_parent(cur) else {
+                        return false;
+                    };
+                    match up.kind() {
+                        "parenthesized_expression" | "non_null_expression" | "as_expression" => {
+                            cur = up;
+                        }
+                        "variable_declarator" => {
+                            return up
+                                .child_by_field_name("value")
+                                .is_some_and(|v| v.id() == cur.id());
+                        }
+                        "assignment_expression" => {
+                            return up
+                                .child_by_field_name("right")
+                                .is_some_and(|r| r.id() == cur.id());
+                        }
+                        _ => return false,
+                    }
+                }
+                return false;
+            }
+            "identifier"
+            | "property_identifier"
+            | "member_expression"
+            | "call_expression"
+            | "new_expression"
+            | "parenthesized_expression"
+            | "non_null_expression" => node = parent,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Start byte of the statement holding the byte at `start`: the highest
@@ -2155,6 +2212,11 @@ pub(super) fn assignment_binding(mut node: Node, source: &str) -> Option<String>
                 return Some(field);
             }
         }
+        if node.kind() == "assignment_expression" {
+            if let Some(field) = js_this_field_binding(node, origin, source) {
+                return Some(field);
+            }
+        }
         let binding = match node.kind() {
             "assignment"
             | "assignment_expression"
@@ -2378,6 +2440,131 @@ pub(super) fn rust_let_bound_from_type_annotation(node: Node, source: &str) -> O
             return None;
         }
         current = parent;
+    }
+    None
+}
+
+/// The field a JavaScript/TypeScript `this.name = new Foo()` or
+/// `this.name = makeFoo()` assigns, spelled `this.name`, when `origin` is the
+/// constructor/call that is the assignment's direct right-hand side.
+///
+/// Mirrors [`python_self_field_binding`]: spelled with the `this.` prefix so it
+/// can never collide with a local variable's bare name. The resolver reads the
+/// prefix and routes the initializer to the owning class's `field_initializers`
+/// table with conflict and shadowing poisoning.
+pub(super) fn js_this_field_binding(
+    assignment: Node,
+    origin: Node,
+    source: &str,
+) -> Option<String> {
+    let left = assignment.child_by_field_name("left")?;
+    if left.kind() != "member_expression" {
+        return None;
+    }
+    let object = left.child_by_field_name("object")?;
+    let property = left.child_by_field_name("property")?;
+    if object.kind() != "this" || property.kind() != "property_identifier" {
+        return None;
+    }
+    let mut right = assignment.child_by_field_name("right")?;
+    for _ in 0..4 {
+        match right.kind() {
+            "parenthesized_expression" | "await_expression" | "non_null_expression" => {
+                right = right.named_child(0)?;
+            }
+            _ => break,
+        }
+    }
+    let target = match right.kind() {
+        "new_expression" => right.child_by_field_name("constructor")?,
+        "call_expression" => right.child_by_field_name("function")?,
+        _ => return None,
+    };
+    if !js_is_dotted_name(target) {
+        return None;
+    }
+    let field_name = get_node_text(property, source);
+    if !is_user_ident(&field_name) {
+        return None;
+    }
+    (origin.id() == right.id()
+        || (origin.start_byte() >= right.start_byte() && origin.end_byte() <= target.end_byte()))
+    .then(|| format!("this.{field_name}"))
+}
+
+fn js_is_dotted_name(node: Node) -> bool {
+    match node.kind() {
+        "identifier" => true,
+        "member_expression" => {
+            node.child_by_field_name("property")
+                .is_some_and(|p| p.kind() == "property_identifier")
+                && node
+                    .child_by_field_name("object")
+                    .is_some_and(js_is_dotted_name)
+        }
+        _ => false,
+    }
+}
+
+/// The local variable a TypeScript `variable_declarator` type annotation types:
+/// `const x: Service = ...`, `let x: Service | null = null`, `const x: Readonly<Service> = ...`.
+///
+/// Only binds when `node` is the single admissible nominal type of the
+/// annotation: refuses container generics (`Array<T>`, `Map<K, V>`),
+/// multi-type unions (`A | B`), arrays, tuples, function types, and types
+/// appearing on the `value` side of the declarator.
+pub(super) fn ts_var_bound_from_type(node: Node, source: &str) -> Option<String> {
+    let mut current = node;
+    for _ in 0..10 {
+        let parent = bounded_parent(current)?;
+        match parent.kind() {
+            "parenthesized_type" | "type_annotation" => current = parent,
+            "union_type" => {
+                // Only single-nominal nullable unions (`T | null`, `T | undefined`)
+                // are admissible; multi-type unions (`A | B`) must not bind.
+                let mut cursor = parent.walk();
+                let mut non_nullish = 0usize;
+                for child in parent.named_children(&mut cursor) {
+                    let text = get_node_text(child, source);
+                    let trimmed = text.trim();
+                    if trimmed == "null" || trimmed == "undefined" {
+                        continue;
+                    }
+                    non_nullish += 1;
+                    if non_nullish > 1 {
+                        return None;
+                    }
+                }
+                if non_nullish != 1 {
+                    return None;
+                }
+                current = parent;
+            }
+            "type_arguments" => {
+                let generic = bounded_parent(parent).filter(|p| p.kind() == "generic_type")?;
+                let head = generic
+                    .child_by_field_name("name")
+                    .or_else(|| generic.named_child(0))?;
+                if get_node_text(head, source) != "Readonly" || parent.named_child_count() != 1 {
+                    return None;
+                }
+                current = generic;
+            }
+            "variable_declarator" => {
+                if !parent
+                    .child_by_field_name("type")
+                    .is_some_and(|ty| ty.id() == current.id())
+                {
+                    return None;
+                }
+                let name_node = parent
+                    .child_by_field_name("name")
+                    .filter(|n| n.kind() == "identifier")?;
+                let name = get_node_text(name_node, source);
+                return is_user_ident(&name).then_some(name);
+            }
+            _ => return None,
+        }
     }
     None
 }

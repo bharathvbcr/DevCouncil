@@ -155,6 +155,7 @@ pub(super) fn maybe_push_name_reference(
                     .then(|| {
                         swift_parameter_bound_from_type(node, source)
                             .or_else(|| ts_parameter_bound_from_type(node, source))
+                            .or_else(|| ts_var_bound_from_type(node, source))
                             .or_else(|| go_var_bound_from_type(node, source))
                             .or_else(|| python_parameter_bound_from_type(node, source))
                     })

@@ -6,9 +6,10 @@
 # language	rows	false_positive
 go	2	0
 java	1	0
+javascript	1	0
 kotlin	15	5
 python	104	2
 rust	5	0
 swift	9	0
 tsx	8	2
-typescript	46	3
+typescript	45	3

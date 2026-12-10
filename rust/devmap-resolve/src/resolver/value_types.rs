@@ -437,6 +437,10 @@ impl Resolver {
         scope: Option<&str>,
         shape: &str,
     ) -> Option<String> {
+        let (awaited, shape) = match shape.strip_prefix("await ") {
+            Some(rest) => (true, rest),
+            None => (false, shape),
+        };
         let (callee_file, callee) = self.resolve_factory_callee(family, file, scope, shape)?;
         // A Python callable a decorator may wrap returns whatever the decorator
         // makes of it, not what its own annotation says.
@@ -450,7 +454,11 @@ impl Resolver {
         let written = self
             .return_types
             .get(&(callee_file.clone(), callee.clone()))?;
-        let mut nominal = Self::admissible_nominal_type(written)?;
+        let mut nominal = if awaited {
+            Self::admissible_awaited_nominal_type(written)?
+        } else {
+            Self::admissible_nominal_type(written)?
+        };
         if nominal == "Self" {
             nominal = self.declaring_type_of(&callee_file, &callee)?.to_string();
         }
@@ -531,11 +539,15 @@ impl Resolver {
             return false;
         }
         self.symbol_index.get(nominal).is_some_and(|candidates| {
-            candidates.iter().any(|(path, kind, _, identity)| {
-                *path == here.0
-                    && **identity == *here.1
-                    && matches!(kind, SymbolKind::Class | SymbolKind::Struct)
-            })
+            candidates
+                .iter()
+                .any(|(path, kind, candidate_family, identity)| {
+                    *path == here.0
+                        && **identity == *here.1
+                        && (matches!(kind, SymbolKind::Class | SymbolKind::Struct)
+                            || (*kind == SymbolKind::Interface
+                                && LangFamily::JsTs.admits(*candidate_family)))
+                })
         })
     }
 
