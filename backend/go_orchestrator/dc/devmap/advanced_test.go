@@ -215,3 +215,72 @@ func TestAdvancedResultRefusesNullResolution(t *testing.T) {
 		t.Fatalf("null resolution error = %v", err)
 	}
 }
+
+func TestAdvancedExtendedKindsValidateAndExecuteOverCLI(t *testing.T) {
+	status := `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":7,"node_count":10,"edge_count":20,"is_fresh":true,"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`
+	c := fake(t, map[string]string{
+		"status":     status,
+		"blast":      `{"complete":true,"symbols":[]}`,
+		"suspects":   `{"complete":true,"suspects":[]}`,
+		"skeleton":   `{"presence":"indexed","items":[]}`,
+		"literals":   `{"query":"--sky-time","items":[],"shown":0,"hidden":0,"total":0,"truncated":false,"tokens_used":0}`,
+		"doc-drift":  `{"available":true,"findings":[]}`,
+		"routes":     `{"count":0,"items":[]}`,
+		"api-impact": `{"found":true,"consumers":[]}`,
+		"cypher":     `{"rows":[],"shown":0,"total":0}`,
+		"preview":    `{"file":"src/app.go","callers":[]}`,
+	})
+
+	queries := []AdvancedQuery{
+		{Kind: QueryBlast, Since: "HEAD~1", Depth: 2},
+		{Kind: QueryBlast, At: "src/app.go:10-20"},
+		{Kind: QuerySuspects, Query: "Router", Since: "HEAD~3", Depth: 2},
+		{Kind: QuerySkeleton, File: "src/app.go", Budget: 1500},
+		{Kind: QueryLiterals, Query: "--sky-time", Exact: true, Budget: 1500},
+		{Kind: QueryDocDrift, Targets: []string{"docs/"}, Budget: 2000},
+		{Kind: QueryRoutes, Filter: "/api/v1", Budget: 1500},
+		{Kind: QueryAPIImpact, Route: "GET /health"},
+		{Kind: QueryCypher, Query: "MATCH (a)-[:calls]->(b) RETURN a, b", Limit: 10},
+		{Kind: QueryPreview, File: "src/app.go", Content: "package app\n", MinConfidence: 0.7, Budget: 1500},
+	}
+	for _, q := range queries {
+		t.Run(string(q.Kind), func(t *testing.T) {
+			res, err := c.Advanced(context.Background(), q)
+			if err != nil {
+				t.Fatalf("Advanced(%s) failed: %v", q.Kind, err)
+			}
+			if err := ValidateAdvancedResult(q.Kind, res); err != nil {
+				t.Fatalf("ValidateAdvancedResult(%s): %v", q.Kind, err)
+			}
+		})
+	}
+
+	// Malformed extended queries are rejected before spawning a subprocess.
+	for _, bad := range []AdvancedQuery{
+		{Kind: QueryBlast},
+		{Kind: QueryBlast, Since: "HEAD~1", At: "a.go:1"},
+		{Kind: QueryBlast, Since: "--evil-flag"},
+		{Kind: QuerySuspects, Query: "Router"},
+		{Kind: QuerySuspects, Since: "HEAD~1"},
+		{Kind: QuerySkeleton},
+		{Kind: QueryLiterals},
+		{Kind: QueryAPIImpact},
+		{Kind: QueryCypher},
+		{Kind: QueryCypher, Query: "MATCH (a) RETURN a", Limit: 501},
+		{Kind: QueryPreview, File: "a.go"},
+		{Kind: QueryPreview, Content: "package a\n"},
+		{Kind: QueryPreview, File: "a.go", Content: "bad\x00nul"},
+		{Kind: QueryPreview, File: "a.go", Content: strings.Repeat("a", maxPreviewContentBytes+1)},
+	} {
+		if err := ValidateAdvancedQuery(bad); err == nil {
+			t.Errorf("accepted malformed extended query %+v", bad)
+		}
+	}
+
+	// Explicitly disabled extended capability is still refused.
+	disabledStatus := `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":7,"capabilities":{"blast":false}}`
+	disabledClient := fake(t, map[string]string{"status": disabledStatus, "blast": `{}`})
+	if _, err := disabledClient.Advanced(context.Background(), AdvancedQuery{Kind: QueryBlast, Since: "HEAD~1"}); err == nil {
+		t.Fatalf("expected explicit blast=false capability to be refused")
+	}
+}
