@@ -306,35 +306,71 @@ fn parse_query(query: &str, default_limit: usize) -> Result<Pattern, Value> {
     // Looking for substrings parsed RETURN inside a literal as syntax and
     // accepted arbitrary input preceding the first MATCH.
     if !normalized.to_ascii_uppercase().starts_with("MATCH ") {
-        return Err(unsupported(&normalized));
+        return Err(unsupported_clause(
+            &normalized,
+            "Query must start with a MATCH clause. Expected: MATCH (a)-[r:calls|imports|…]->(b) WHERE … RETURN a, b LIMIT n",
+        ));
     }
     let returns = split_on_keyword(&normalized["MATCH ".len()..], "RETURN");
     let [pattern_and_where, tail] = returns.as_slice() else {
-        return Err(unsupported(&normalized));
+        let message = if returns.len() < 2 {
+            "Missing RETURN clause. Expected: MATCH (a)-[r:calls|imports|…]->(b) WHERE … RETURN a, b LIMIT n"
+        } else {
+            "Multiple RETURN clauses are not supported. Expected a single RETURN clause: MATCH … RETURN a, b LIMIT n"
+        };
+        return Err(unsupported_clause(&normalized, message));
     };
     if tail.trim().is_empty() {
-        return Err(unsupported(&normalized));
+        return Err(unsupported_clause(
+            &normalized,
+            "Empty RETURN clause: expected at least one bound variable or field (for example, RETURN a, b or RETURN a.name).",
+        ));
     }
     let limits = split_on_keyword(tail, "LIMIT");
     let (projection, limit_requested) = match limits.as_slice() {
         [projection] => (*projection, default_limit),
         [projection, limit] => (
             *projection,
-            limit
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| unsupported(&normalized))?,
+            limit.trim().parse::<usize>().map_err(|_| {
+                unsupported_clause(
+                    &normalized,
+                    format!(
+                        "Invalid LIMIT clause value {:?}: expected a non-negative integer (for example, LIMIT 50).",
+                        limit.trim()
+                    ),
+                )
+            })?,
         ),
-        _ => return Err(unsupported(&normalized)),
+        _ => {
+            return Err(unsupported_clause(
+                &normalized,
+                "Multiple LIMIT clauses are not supported. Expected at most one LIMIT clause (for example, LIMIT 50).",
+            ));
+        }
     };
     let wheres = split_on_keyword(pattern_and_where, "WHERE");
     let (pattern, where_text) = match wheres.as_slice() {
         [pattern] => (*pattern, ""),
         [pattern, clause] if !clause.trim().is_empty() => (*pattern, *clause),
-        _ => return Err(unsupported(&normalized)),
+        _ => {
+            let message = if wheres.len() == 2 {
+                "Empty WHERE clause. Expected a predicate such as WHERE contains(a.name, '…') or WHERE starts with(b.path, '…')."
+            } else {
+                "Multiple WHERE clauses are not supported. Combine predicates in one WHERE clause with AND (for example, WHERE contains(a.name, '…') AND starts with(b.path, '…'))."
+            };
+            return Err(unsupported_clause(&normalized, message));
+        }
     };
 
-    let bound = parse_pattern(pattern).ok_or_else(|| unsupported(&normalized))?;
+    let bound = parse_pattern(pattern).ok_or_else(|| {
+        unsupported_clause(
+            &normalized,
+            format!(
+                "Unsupported MATCH pattern {:?}. Expected (a) or (a)-[r:calls|imports|…]->(b) using fixed variables a and b without node labels.",
+                pattern.trim()
+            ),
+        )
+    })?;
     if let Err(item) = validate_return(projection, &bound.variables) {
         return Err(unsupported_return(&normalized, &item, &bound.variables));
     }
@@ -482,12 +518,11 @@ fn unsupported_return(query: &str, item: &str, bound: &[&str]) -> Value {
     })
 }
 
-fn unsupported(query: &str) -> Value {
+fn unsupported_clause(query: &str, error: impl Into<String>) -> Value {
     json!({
         "ok": false,
         "code": "unsupported_query",
-        "error": "Unsupported Cypher. Supported: \
-    MATCH (a)-[r:calls|imports|…]->(b) WHERE … RETURN a, b LIMIT n",
+        "error": error.into(),
         "query": query,
     })
 }
@@ -988,6 +1023,54 @@ starts with(b.path, 'nowhere/') RETURN a, b",
                     assert!(result["shown"].as_u64().unwrap() <= MAX_ROW_LIMIT as u64);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn all_seven_parse_failure_sites_return_clause_specific_errors() {
+        let cases = [
+            // 1. Missing leading MATCH
+            ("SHOW DATABASES", "start with a MATCH clause"),
+            // 2a. Missing RETURN
+            ("MATCH (a)", "Missing RETURN clause"),
+            // 2b. Multiple RETURN
+            ("MATCH (a) RETURN a RETURN a", "Multiple RETURN clauses"),
+            // 3. Empty RETURN
+            ("MATCH (a) RETURN", "Empty RETURN clause"),
+            // 4. Invalid LIMIT value
+            ("MATCH (a) RETURN a LIMIT abc", "Invalid LIMIT clause value"),
+            // 5. Multiple LIMIT clauses
+            (
+                "MATCH (a) RETURN a LIMIT 5 LIMIT 10",
+                "Multiple LIMIT clauses",
+            ),
+            // 6a. Empty WHERE clause
+            ("MATCH (a) WHERE RETURN a", "Empty WHERE clause"),
+            // 6b. Multiple WHERE clauses
+            (
+                "MATCH (a) WHERE contains(a.name, 'x') WHERE contains(a.name, 'y') RETURN a",
+                "Multiple WHERE clauses",
+            ),
+            // 7. Unsupported MATCH pattern
+            ("MATCH (a:Function) RETURN a", "Unsupported MATCH pattern"),
+        ];
+        for (query, expected_snippet) in cases {
+            let result = run(&graph(), query, 50);
+            assert_eq!(result["ok"], json!(false), "{query}: {result}");
+            assert_eq!(
+                result["code"],
+                json!("unsupported_query"),
+                "{query}: {result}"
+            );
+            let error = result["error"].as_str().expect("error string");
+            assert!(
+                error.contains(expected_snippet),
+                "query {query:?} expected {expected_snippet:?} in error, got {error:?}"
+            );
+            assert!(
+                !error.starts_with("Unsupported Cypher."),
+                "query {query:?} still returned generic unsupported prose: {error:?}"
+            );
         }
     }
 }
