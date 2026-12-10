@@ -371,19 +371,21 @@ fn a_hit_covering_the_question_is_not_labelled_weak() {
 
 #[test]
 fn call_adjacency_excludes_edges_below_the_floor() {
-    let index = devmap_store::GenerationEdges::build(
-        Arc::new(vec![devmap_store::StoredEdge {
-            source_file: "spec.py".into(),
-            target_file: "spec.py".into(),
-            source_symbol: "spec.py::cache_alpha".into(),
-            target_symbol: "spec.py::cache_beta".into(),
-            edge_kind: "Calls".into(),
-            confidence: Confidence::SPECULATIVE.0,
-            resolution: Some("AmbiguousGlobal".into()),
-        }]),
-        None,
-    )
-    .unwrap();
+    let index = devmap_store::EdgeIndex::Base(Arc::new(
+        devmap_store::GenerationEdges::build(
+            Arc::new(vec![devmap_store::StoredEdge {
+                source_file: "spec.py".into(),
+                target_file: "spec.py".into(),
+                source_symbol: "spec.py::cache_alpha".into(),
+                target_symbol: "spec.py::cache_beta".into(),
+                edge_kind: "Calls".into(),
+                confidence: Confidence::SPECULATIVE.0,
+                resolution: Some("AmbiguousGlobal".into()),
+            }]),
+            None,
+        )
+        .unwrap(),
+    ));
     let nodes = vec!["spec.py::cache_alpha".into(), "spec.py::cache_beta".into()];
     let seeds: HashSet<&str> = ["spec.py::cache_alpha", "spec.py::cache_beta"]
         .into_iter()

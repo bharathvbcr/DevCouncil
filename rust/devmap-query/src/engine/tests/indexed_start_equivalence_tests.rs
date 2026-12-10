@@ -1,7 +1,13 @@
 use super::*;
 use devmap_analyze::traversal::TraversalOptions;
 use devmap_extract::model::EdgeKind;
-use devmap_store::{GenerationEdges, StoredEdge};
+use devmap_store::{EdgeIndex, GenerationEdges, StoredEdge};
+
+fn build_edge_index(rows: Vec<StoredEdge>) -> EdgeIndex {
+    EdgeIndex::Base(std::sync::Arc::new(
+        GenerationEdges::build(std::sync::Arc::new(rows), None).expect("index"),
+    ))
+}
 
 fn stored(
     source_symbol: &str,
@@ -115,7 +121,7 @@ fn resolved(rows: &[StoredEdge], min_confidence: f32) -> Vec<ResolvedEdge> {
 #[test]
 fn the_indexed_starts_are_the_scan_s_starts() {
     let rows = rows();
-    let index = GenerationEdges::build(std::sync::Arc::new(rows.clone()), None).expect("index");
+    let index = build_edge_index(rows.clone());
     let cancel = Cancel::new();
     let queries = [
         "hub",
@@ -179,7 +185,7 @@ fn the_indexed_starts_are_the_scan_s_starts() {
 #[test]
 fn the_indexed_traversed_edges_are_the_scan_s_traversed_edges() {
     let rows = rows();
-    let index = GenerationEdges::build(std::sync::Arc::new(rows.clone()), None).expect("index");
+    let index = build_edge_index(rows.clone());
     let cancel = Cancel::new();
     for query in ["hub", "Run", "a/b/c.go", "only"] {
         for reverse in [false, true] {
@@ -244,7 +250,7 @@ fn the_indexed_traversed_edges_are_the_scan_s_traversed_edges() {
 #[test]
 fn an_edge_on_the_rounding_boundary_is_crossed_but_not_reported() {
     let rows = rows();
-    let index = GenerationEdges::build(std::sync::Arc::new(rows.clone()), None).expect("index");
+    let index = build_edge_index(rows.clone());
     let boundary = (0..index.len() as u32)
         .find(|id| index.confidence(*id) == 0.7495)
         .expect("fixture holds the boundary edge");
@@ -268,7 +274,7 @@ fn cycles_self_edges_and_duplicates_terminate() {
         stored("a", "a.py", "a", "a.py", EdgeKind::Calls, 1.0),
         stored("a", "a.py", "b", "b.py", EdgeKind::Calls, 1.0),
     ];
-    let index = GenerationEdges::build(std::sync::Arc::new(rows), None).expect("index");
+    let index = build_edge_index(rows);
     for reverse in [false, true] {
         let walk = traverse_graph_indexed(
             &["a".to_string()],
@@ -298,7 +304,7 @@ fn a_walk_at_the_node_cap_reports_the_cap_rather_than_a_small_graph() {
             )
         })
         .collect();
-    let index = GenerationEdges::build(std::sync::Arc::new(rows), None).expect("index");
+    let index = build_edge_index(rows);
     let walk = traverse_graph_indexed(
         &["n0".to_string()],
         &index.directed(false, 0.0),
@@ -332,7 +338,7 @@ fn affected_seed_expansion_obeys_the_same_node_bound_as_its_frontier() {
             )
         })
         .collect();
-    let index = GenerationEdges::build(std::sync::Arc::new(rows), None).unwrap();
+    let index = build_edge_index(rows);
     let store = Store::open_in_memory().unwrap();
     let walk = StoreQueryEngine::new(&store)
         .blast_walk(&index, &["wide.py".into()], 0, 0.0)
@@ -359,7 +365,7 @@ fn affected_cancellation_is_checked_inside_a_single_large_band() {
             )
         })
         .collect();
-    let index = GenerationEdges::build(std::sync::Arc::new(rows), None).unwrap();
+    let index = build_edge_index(rows);
     let store = Store::open_in_memory().unwrap();
     let cancel = Cancel::new();
     let flipper = cancel.clone();
@@ -393,7 +399,7 @@ fn a_cancelled_start_lookup_stops_instead_of_scanning_every_symbol() {
             )
         })
         .collect();
-    let index = GenerationEdges::build(std::sync::Arc::new(rows), None).expect("index");
+    let index = build_edge_index(rows);
     let cancel = Cancel::new();
     cancel.cancel();
     assert!(
@@ -466,7 +472,7 @@ fn a_component_is_found_by_its_file_stem() {
             1.0,
         ),
     ];
-    let index = GenerationEdges::build(std::sync::Arc::new(rows), None).expect("index");
+    let index = build_edge_index(rows);
     let cancel = Cancel::new();
 
     let starts = indexed_traversal_starts(&index, "MarkdownBody", true, 0.0, &cancel)
@@ -529,7 +535,7 @@ fn a_component_passed_over_or_missed_by_case_is_named() {
             1.0,
         ),
     ];
-    let index = GenerationEdges::build(std::sync::Arc::new(rows), None).expect("index");
+    let index = build_edge_index(rows);
     let cancel = Cancel::new();
     let note = |query: &str| component_note(&index, query, true, &cancel).expect("note");
 
