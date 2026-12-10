@@ -42,14 +42,17 @@ impl Resolver {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(known) = cache.sets.get(&key) {
+            deps::record_buckets(&known.deps);
             return Ok(Arc::clone(known));
         }
+        let candidate_deps = deps::DepRecordGuard::push();
         // A budget that is exceeded either refuses the resolution (the strict
         // pass) or degrades this one set (the degrade pass, which runs the
         // files in order so that *which* sets degrade is deterministic).
         let skipped = |cache: &mut GlobalCandidateCache,
                        key: CandidateKey,
-                       error: ResolutionLimitError|
+                       error: ResolutionLimitError,
+                       deps: Vec<u64>|
          -> Result<Arc<GlobalCandidates>, ResolutionLimitError> {
             if !cache.degrade {
                 return Err(error);
@@ -62,6 +65,7 @@ impl Resolver {
                     looked_up: false,
                     distinct_total: 0,
                 }),
+                deps,
             });
             cache.sets.insert(key, Arc::clone(&set));
             Ok(set)
@@ -72,7 +76,8 @@ impl Resolver {
             limits.candidate_visits,
             "candidate visits",
         ) {
-            return skipped(&mut cache, key, error);
+            let deps = candidate_deps.finish_sorted();
+            return skipped(&mut cache, key, error, deps);
         }
         let mut raw_candidates = Vec::new();
         let mut retained = 0u64;
@@ -100,7 +105,8 @@ impl Resolver {
             limits.retained_candidate_bytes,
             "retained candidate bytes",
         ) {
-            return skipped(&mut cache, key, error);
+            let deps = candidate_deps.finish_sorted();
+            return skipped(&mut cache, key, error, deps);
         }
         if family == LangFamily::CStyle && raw_candidates.len() > 1 {
             if let Some(unique_impl) = Self::collapse_cstyle_header_and_unique_impl(&raw_candidates)
@@ -157,6 +163,7 @@ impl Resolver {
             rows: candidates.into(),
             declarations,
             cap,
+            deps: candidate_deps.finish_sorted(),
         });
         cache.sets.insert(key, Arc::clone(&candidates));
         Ok(candidates)
@@ -635,6 +642,10 @@ impl Resolver {
     /// Call it **after** [`Self::index_extractions`], which resets the set.
     pub fn mark_go_dirs_incomplete(&mut self, dirs: impl IntoIterator<Item = String>) {
         self.go_package_dirs_unvouched.extend(dirs);
+        if self.fingerprints_built {
+            self.go_package_dirs_unvouched
+                .write_fingerprints(&mut self.bucket_fingerprints);
+        }
     }
 
     /// `Some` when the last [`Self::index_extractions`] stopped expanding glob
@@ -642,7 +653,7 @@ impl Resolver {
     /// answer derived from it — and every edge resolved through one — rests on
     /// a partial map. `None` means the expansion ran to its fixpoint.
     pub fn reexport_glob_cutoff(&self) -> Option<ReexportGlobCutoff> {
-        self.reexport_glob_cutoff
+        *self.reexport_glob_cutoff.get()
     }
 
     pub(super) fn go_name_is_unexported(name: &str) -> bool {

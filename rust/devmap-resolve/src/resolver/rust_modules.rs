@@ -83,7 +83,7 @@ impl Resolver {
 
     pub(super) fn rust_path_within_index(&self, path: &str) -> bool {
         let segments = path.split("::").count();
-        segments > 0 && segments <= self.max_indexed_path_depth.saturating_add(2)
+        segments > 0 && segments <= self.max_indexed_path_depth.get().saturating_add(2)
     }
 
     pub(super) fn rust_child_shapes(&self, file: &str, name: &str) -> usize {

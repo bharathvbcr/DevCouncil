@@ -672,8 +672,8 @@ impl Resolver {
     /// than a missing one: the loser of the race still got resolved, at
     /// DETERMINISTIC confidence, to the wrong type.
     pub(super) fn bind_receiver(
-        map: &mut BTreeMap<String, String>,
-        poisoned: &mut BTreeSet<String>,
+        map: &mut deps::TrackedMap<String, String>,
+        poisoned: &mut deps::TrackedSet<String>,
         key: String,
         type_name: &str,
     ) {

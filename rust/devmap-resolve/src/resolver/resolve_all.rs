@@ -63,7 +63,11 @@ pub const RESOLUTION_REUSE_EPOCH: &str = "9";
 /// zstd frame (`<sha256 of the path>.json.zst`). Before it, the blobs were
 /// plain JSON in `resolution-reuse-<epoch>`, 168 MB for this repository's
 /// 1,297 files.
-pub const RESOLUTION_REUSE_FORMAT: &str = "zst";
+/// `zst2`: adds `index_deps` (`Vec<(u64, u64)>` of recorded resolver index
+/// bucket IDs and their fingerprints) to [`ReusedFileResolution`] so cached
+/// files are validated against cross-file index changes instead of a manual
+/// affected-file closure.
+pub const RESOLUTION_REUSE_FORMAT: &str = "zst2";
 
 /// The reuse cache's directory name under the repository state directory.
 pub fn resolution_reuse_dir_name() -> String {
@@ -83,6 +87,9 @@ pub struct ReusedFileResolution {
     pub edges: Vec<ResolvedEdge>,
     pub unresolved: Vec<UnresolvedReference>,
     pub package_groups: BTreeMap<String, BTreeSet<String>>,
+    /// Sorted `(bucket_id, fingerprint)` pairs for every cross-file resolver
+    /// index bucket queried while resolving this file (including misses).
+    pub index_deps: Vec<(u64, u64)>,
 }
 
 /// What the global candidate cache charged during one pass.
@@ -215,19 +222,24 @@ impl Resolver {
             Vec<ResolvedEdge>,
             Vec<UnresolvedReference>,
             BTreeMap<String, BTreeSet<String>>,
+            Option<Vec<(u64, u64)>>,
         );
         let per_file: Vec<FileResolution> = extractions
             .par_iter()
             .map(|ext| -> Result<FileResolution, ResolutionLimitError> {
                 if let Some(cached) = reused.get(&ext.file_path) {
-                    if cached.content_hash == ext.content_hash {
+                    if cached.content_hash == ext.content_hash
+                        && self.dependencies_match(&cached.index_deps)
+                    {
                         return Ok((
                             cached.edges.clone(),
                             cached.unresolved.clone(),
                             cached.package_groups.clone(),
+                            None,
                         ));
                     }
                 }
+                let dep_guard = deps::DepRecordGuard::push();
                 let mut local_candidates: BTreeMap<(&str, bool), Arc<GlobalCandidates>> = BTreeMap::new();
                 let mut rust_cache = super::rust_site_scope::RustPathCache::default();
                 let mut edges: Vec<ResolvedEdge> = Vec::new();
@@ -3019,7 +3031,20 @@ impl Resolver {
                         Some(route.framework.clone()),
                     ));
                 }
-                Ok((edges, unresolved, package_groups))
+                // Record inert-value post-pass dependencies for every `Calls`
+                // edge so a target flipping inert <-> callable invalidates this
+                // file's cached resolution.
+                for edge in &edges {
+                    if edge.edge_kind == EdgeKind::Calls {
+                        let _ = self.inert_values.contains(edge.target_symbol.as_str());
+                    }
+                }
+                let index_deps: Vec<(u64, u64)> = dep_guard
+                    .finish_sorted()
+                    .into_iter()
+                    .map(|bucket_id| (bucket_id, self.bucket_fingerprint(bucket_id)))
+                    .collect();
+                Ok((edges, unresolved, package_groups, Some(index_deps)))
             })
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -3041,12 +3066,10 @@ impl Resolver {
         let mut edges: Vec<ResolvedEdge> = Vec::new();
         let mut unresolved: Vec<UnresolvedReference> = Vec::new();
         let mut package_groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (ext, (file_edges, file_unresolved, file_packages)) in extractions.iter().zip(per_file)
+        for (ext, (file_edges, file_unresolved, file_packages, index_deps)) in
+            extractions.iter().zip(per_file)
         {
-            let hit = reused
-                .get(&ext.file_path)
-                .is_some_and(|cached| cached.content_hash == ext.content_hash);
-            if !hit {
+            if let Some(index_deps) = index_deps {
                 produced.insert(
                     ext.file_path.clone(),
                     ReusedFileResolution {
@@ -3054,6 +3077,7 @@ impl Resolver {
                         edges: file_edges.clone(),
                         unresolved: file_unresolved.clone(),
                         package_groups: file_packages.clone(),
+                        index_deps,
                     },
                 );
             }
@@ -3126,8 +3150,8 @@ impl Resolver {
         Ok(ResolveReuse {
             result: ResolutionResult {
                 edges,
-                receiver_types: self.receiver_types.clone(),
-                reexport_chains: self.reexport_chains.clone(),
+                receiver_types: self.receiver_types.as_untracked().clone(),
+                reexport_chains: self.reexport_chains.as_untracked().clone(),
                 unresolved,
             },
             produced,

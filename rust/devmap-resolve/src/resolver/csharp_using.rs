@@ -30,22 +30,33 @@ type CSharpTarget = (String, String, SymbolKind);
 
 /// Corpus-wide C# namespace, type, and member index built during
 /// [`Resolver::index_extractions`].
-#[derive(Default)]
 pub(super) struct CSharpIndex {
     /// Every dotted namespace path declared in any indexed C# file (plus all
     /// dotted prefixes: `"A.B"` inserts `"A"` and `"A.B"`).
-    known_namespaces: BTreeSet<String>,
+    known_namespaces: TrackedSet<String>,
     /// `(namespace_path, bare_type_name)` -> `(file, qualified_name, kind)`.
     /// `namespace_path` is `""` for global-namespace types.
-    ns_types: BTreeMap<(String, String), Vec<CSharpTarget>>,
+    ns_types: TrackedMap<(String, String), Vec<CSharpTarget>>,
     /// Full dotted type FQN (`"MyNs.Util"`, `"MyNs.Outer.Inner"`, `"GlobalType"`)
     /// -> `(file, qualified_name, kind)`.
-    type_by_fqn: BTreeMap<String, Vec<CSharpTarget>>,
+    type_by_fqn: TrackedMap<String, Vec<CSharpTarget>>,
     /// `(type_fqn, member_name)` -> `(file, qualified_name, kind)` for methods,
     /// functions, fields, and constants declared directly inside that type.
-    type_members: BTreeMap<(String, String), Vec<CSharpTarget>>,
+    type_members: TrackedMap<(String, String), Vec<CSharpTarget>>,
     /// True when any indexed C# file contains a `global using ...;` directive.
-    corpus_has_global_using: bool,
+    corpus_has_global_using: TrackedValue<bool>,
+}
+
+impl Default for CSharpIndex {
+    fn default() -> Self {
+        Self {
+            known_namespaces: TrackedSet::new(TableId::CSharpKnownNamespaces),
+            ns_types: TrackedMap::new(TableId::CSharpNsTypes),
+            type_by_fqn: TrackedMap::new(TableId::CSharpTypeByFqn),
+            type_members: TrackedMap::new(TableId::CSharpTypeMembers),
+            corpus_has_global_using: TrackedValue::new(TableId::CSharpHasGlobalUsing, false),
+        }
+    }
 }
 
 impl CSharpIndex {
@@ -54,7 +65,15 @@ impl CSharpIndex {
         self.ns_types.clear();
         self.type_by_fqn.clear();
         self.type_members.clear();
-        self.corpus_has_global_using = false;
+        self.corpus_has_global_using.set(false);
+    }
+
+    pub(super) fn write_fingerprints(&self, out: &mut deps::BucketMap) {
+        self.known_namespaces.write_fingerprints(out);
+        self.ns_types.write_fingerprints(out);
+        self.type_by_fqn.write_fingerprints(out);
+        self.type_members.write_fingerprints(out);
+        self.corpus_has_global_using.write_debug_fingerprint(out);
     }
 }
 
@@ -172,7 +191,7 @@ impl Resolver {
                 continue;
             }
             if ext.csharp_usings.iter().any(|u| u.is_global) {
-                self.csharp_index.corpus_has_global_using = true;
+                self.csharp_index.corpus_has_global_using.set(true);
             }
             for scope in &ext.csharp_namespace_scopes {
                 let mut cur = scope.path.as_str();
@@ -285,7 +304,8 @@ impl Resolver {
     }
 
     fn csharp_has_global_using(&self, ext: &Extraction) -> bool {
-        self.csharp_index.corpus_has_global_using || ext.csharp_usings.iter().any(|u| u.is_global)
+        *self.csharp_index.corpus_has_global_using.get()
+            || ext.csharp_usings.iter().any(|u| u.is_global)
     }
 
     fn resolve_csharp_type_fqn(&self, target: &str, ns_chain: &[String]) -> Option<String> {
