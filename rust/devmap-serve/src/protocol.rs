@@ -1330,85 +1330,13 @@ pub fn coverage_gaps_json(status: &StoreStatus) -> serde_json::Value {
 
 /// Like [`coverage_gaps_json`], but when `summary` is true omits per-file
 /// `paths` lists while preserving `total`, `shown: 0`, and `truncated`.
+///
+/// Serialized from the typed [`devmap_store::CoverageGapSummary`], the one
+/// owner of the ten-category shape.
 pub fn coverage_gaps_json_with_summary(status: &StoreStatus, summary: bool) -> serde_json::Value {
-    let sample = |gap: &devmap_store::CoverageGapSample| {
-        if summary {
-            json!({
-                "total": gap.total,
-                "shown": 0,
-                "truncated": gap.total > 0,
-                "paths": [],
-            })
-        } else {
-            json!({
-                "total": gap.total,
-                "shown": gap.shown.len(),
-                "truncated": gap.truncated(),
-                "paths": gap.shown.iter().map(|row| json!({
-                    "path": row.path,
-                    "reason": row.reason,
-                })).collect::<Vec<_>>(),
-            })
-        }
-    };
-    let over_limit = {
-        let gap = &status.coverage_gaps.over_limit;
-        if summary {
-            json!({
-                "total": gap.total,
-                "shown": 0,
-                "truncated": gap.total > 0,
-                "paths": [],
-            })
-        } else {
-            json!({
-                "total": gap.total,
-                "shown": gap.shown.len(),
-                "truncated": gap.truncated(),
-                "paths": gap.shown.iter().map(|row| {
-                    let sizes = devmap_extract::DiscoverySkipReason::parse_over_limit(&row.reason);
-                    json!({
-                        "path": row.path,
-                        "reason": row.reason,
-                        "bytes": sizes.map(|(bytes, _)| bytes),
-                        "limit": sizes.map(|(_, limit)| limit),
-                    })
-                }).collect::<Vec<_>>(),
-            })
-        }
-    };
-    json!({
-        "discovery_refused": sample(&status.coverage_gaps.discovery_refused),
-        "parse_failed": sample(&status.coverage_gaps.parse_failed),
-        "pattern_recovered": sample(&status.coverage_gaps.pattern_recovered),
-        // Not failures: the grammar succeeded and this build has no extractor
-        // for the language. Reported alongside the three failure kinds because
-        // a reader deciding whether to act on a finding needs to know which
-        // kind of blindness produced it — a transient hole a re-index may fill,
-        // or a permanent one no re-run will.
-        "call_blind": sample(&status.coverage_gaps.call_blind),
-        "import_blind": sample(&status.coverage_gaps.import_blind),
-        // Also not a failure, and the only kind here the extractor chose. A
-        // minified bundle contributes no edges because nobody asked it to; the
-        // path is listed so that absence is a stated decision rather than an
-        // empty answer indistinguishable from a file with no dependencies.
-        "not_parsed": sample(&status.coverage_gaps.not_parsed),
-        // Read by a grammar, with ERROR/MISSING nodes: the reason names the
-        // byte ranges lost, because error recovery can swallow everything
-        // after the fault and "parsed" alone hid that.
-        "partial_parse": sample(&status.coverage_gaps.partial_parse),
-        // Not a file: a resolution budget that was exceeded and degraded some
-        // candidate lists instead of refusing the build. One row per budget,
-        // the reason says what was capped and by how much.
-        "resolution_budget": sample(&status.coverage_gaps.resolution_budget),
-        // Skipped for size: never retried, never a refusal, and listed with
-        // the two numbers that explain it. A row whose stored wording does
-        // not parse carries `null` for both rather than an invented zero.
-        "over_limit": over_limit,
-        // Excluded by `PathPolicy` (built-in untracked directory exclusions or
-        // `DEVMAP_INDEX_EXCLUDES`): visible in status rather than silently skipped.
-        "excluded_by_policy": sample(&status.coverage_gaps.excluded_by_policy),
-    })
+    let gaps = devmap_store::CoverageGapSummary::from_store_status(status);
+    let gaps = if summary { gaps.counts_only() } else { gaps };
+    serde_json::to_value(gaps).expect("CoverageGapSummary serialization is infallible")
 }
 
 /// A source delta as both `status` surfaces render it.

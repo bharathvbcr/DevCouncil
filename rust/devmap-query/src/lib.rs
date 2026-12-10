@@ -24,6 +24,7 @@ pub mod export;
 pub mod federate;
 pub mod freshness;
 pub mod guides;
+pub mod honesty;
 pub mod host;
 pub mod hygiene;
 pub mod inventory;
@@ -90,6 +91,7 @@ pub use federate::{
     Freshness, OpenedWorkspace, RootConfinement, WorkspaceBound, DEFAULT_FEDERATE_LIMIT,
     MAX_FEDERATE_LIMIT,
 };
+pub use honesty::{HonestyCategory, HonestyCaveat, HonestySeverity, HonestySummary};
 pub use lean_tcb::{
     analyze_lean_tcb, audit_lean_tcb_tree, audit_lean_tcb_tree_with_mode, LeanKernelMode,
     LeanTcbDeclaration, LeanTcbFileAudit, LeanTcbFileDeclaration, LeanTcbFileHole, LeanTcbHole,

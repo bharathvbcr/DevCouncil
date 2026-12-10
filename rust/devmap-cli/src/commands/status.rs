@@ -756,6 +756,8 @@ pub(crate) fn store_status_fields_with_summary(
         // `parser.c` against a 1 MiB ceiling — from a broken one without
         // opening the database. Rendered by `devmap_serve::coverage_gaps_json`,
         // shared with the daemon's own `status`.
+        // Built from the typed `devmap_store::CoverageGapSummary` (through
+        // `coverage_gaps_json_with_summary`), with budget refusals deduplicated.
         "coverage_gaps": coverage_gaps,
         "policy_rule_set": status.policy_rule_set,
         "policy_stamp_current": status.policy_stamp_current,

@@ -94,6 +94,7 @@ mod failure_class_gates;
 mod file_liveness_reaches_every_artifact;
 mod guide_blocks_through_the_binary;
 mod head_stamp_skip;
+mod honesty_summary_contract;
 mod hook_conformance;
 mod hotspots_are_churn_times_coupling;
 mod impact_no_tests_flag;
