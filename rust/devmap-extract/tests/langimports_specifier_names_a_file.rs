@@ -393,17 +393,46 @@ fn a_computed_r_source_is_refused() {
     assert_specifiers("R/main.R", "source(file.path(d, \"helpers.R\"))\n", &[]);
 }
 
-/// PHP's concatenation stays transparent on purpose: `__DIR__ . '/util.php'`
-/// is the idiomatic form and the string in it really is the path. A call in the
-/// same position is not.
+/// PHP's `__DIR__` and `dirname(__FILE__)` concatenations normalize into
+/// explicit `./`-prefixed relative specifiers so the resolver resolves them
+/// against the importing directory without relaxing leading-slash rejection.
+/// Dynamic calls and runtime variable paths are refused.
 #[test]
 fn php_sees_through_concatenation_but_not_through_a_call() {
     assert_specifiers(
         "src/a.php",
         "<?php\nrequire __DIR__ . '/util.php';\n",
-        &["/util.php"],
+        &["./util.php"],
+    );
+    assert_specifiers(
+        "src/a2.php",
+        "<?php\nrequire_once dirname(__FILE__) . '/helper.php';\n",
+        &["./helper.php"],
     );
     assert_specifiers("src/b.php", "<?php\nrequire resolve('util.php');\n", &[]);
+    assert_specifiers("src/c.php", "<?php\nrequire $dir . '/util.php';\n", &[]);
+}
+
+#[test]
+fn php_grouped_and_aliased_use_records_full_specifiers_and_aliases() {
+    let source = "<?php\nuse A\\B\\{C, D as AliasD};\nuse App\\Services\\Billing as BillingSvc;\n";
+    let ext = extract_file("src/App.php", source);
+    assert_eq!(ext.imports.len(), 3, "got {:?}", ext.imports);
+
+    assert_eq!(ext.imports[0].module_specifier, "A\\B\\C");
+    assert_eq!(ext.imports[0].imported_names, vec!["C"]);
+    assert_eq!(ext.imports[0].local_names, vec!["C"]);
+    assert_eq!(ext.imports[0].alias, None);
+
+    assert_eq!(ext.imports[1].module_specifier, "A\\B\\D");
+    assert_eq!(ext.imports[1].imported_names, vec!["D"]);
+    assert_eq!(ext.imports[1].local_names, vec!["AliasD"]);
+    assert_eq!(ext.imports[1].alias.as_deref(), Some("AliasD"));
+
+    assert_eq!(ext.imports[2].module_specifier, "App\\Services\\Billing");
+    assert_eq!(ext.imports[2].imported_names, vec!["Billing"]);
+    assert_eq!(ext.imports[2].local_names, vec!["BillingSvc"]);
+    assert_eq!(ext.imports[2].alias.as_deref(), Some("BillingSvc"));
 }
 
 // ---------------------------------------------------------------------------

@@ -618,3 +618,53 @@ fn a_swift_wrapped_type_nested_in_the_wrapper_or_the_user_is_not_the_fields_type
         "a Client nested in the using type is R.Client, not the wrapper's"
     );
 }
+
+#[test]
+fn php_parameters_promoted_properties_and_namespaced_types_are_extracted() {
+    let source = "<?php\n\
+        class Controller {\n\
+            private \\App\\Foo\\Bar $prop;\n\
+            public function __construct(\n\
+                private \\App\\Services\\Billing $billing,\n\
+                ?Logger $logger,\n\
+            ) {}\n\
+            public function handle(\\App\\Http\\Request $req, int $count) {}\n\
+        }\n\
+        function standalone(\\App\\Foo\\Bar $bar) {}\n";
+    let fields = field_types("a.php", source);
+
+    assert!(
+        fields.iter().any(|(ty, name, owner)| ty == "Bar"
+            && name == "$prop"
+            && owner == "a.php::Controller"),
+        "namespaced property must bind to class: {fields:?}"
+    );
+    assert!(
+        fields.iter().any(|(ty, name, owner)| ty == "Billing"
+            && name == "$billing"
+            && owner == "a.php::Controller"),
+        "promoted constructor parameter must bind to enclosing class: {fields:?}"
+    );
+    assert!(
+        fields.iter().any(|(ty, name, owner)| ty == "Logger"
+            && name == "$logger"
+            && owner == "a.php::Controller.__construct"),
+        "ordinary constructor parameter must bind to __construct: {fields:?}"
+    );
+    assert!(
+        fields.iter().any(|(ty, name, owner)| ty == "Request"
+            && name == "$req"
+            && owner == "a.php::Controller.handle"),
+        "method parameter with namespaced type must bind to method: {fields:?}"
+    );
+    assert!(
+        fields
+            .iter()
+            .any(|(ty, name, owner)| ty == "Bar" && name == "$bar" && owner == "a.php::standalone"),
+        "free function parameter must bind to function: {fields:?}"
+    );
+    assert!(
+        !fields.iter().any(|(_, name, _)| name == "$count"),
+        "primitive int parameter must not emit a nominal Type ref: {fields:?}"
+    );
+}
