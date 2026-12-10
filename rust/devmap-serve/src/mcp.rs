@@ -6080,4 +6080,108 @@ mod cache_open_stat_and_poison_tests {
         assert!(!Arc::ptr_eq(&before_mid, &after_mid));
         assert!(!after_mid.is_poisoned());
     }
+
+    #[tokio::test]
+    async fn non_structure_fts_block_damage_records_full_text_only_and_does_not_lock_out_other_tools(
+    ) {
+        let scratch_dir = scratch("fts-block-no-lockout");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = devmap_extract::paths::store_path(&root);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let source: String = (0..400)
+            .map(|n| format!("def zblock_{n:04}():\n    return {n}\n\n"))
+            .collect();
+        std::fs::write(root.join("blocks.py"), &source).unwrap();
+        let extractions = vec![devmap_extract::extract_file("blocks.py", &source)];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+        {
+            let store = devmap_store::Store::open(&db).expect("open store");
+            store
+                .save_generation(&extractions, &resolution, &analysis)
+                .expect("save generation");
+        }
+        // Corrupt a non-structure block (`id > 10`) in `nodes_fts_data`.
+        {
+            let conn = rusqlite::Connection::open(&db).expect("open raw sqlite");
+            let target_id: i64 = conn
+                .query_row(
+                    "SELECT MAX(id) FROM nodes_fts_data WHERE id > 10",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("non-structure FTS block exists");
+            let changed = conn
+                .execute(
+                    "UPDATE nodes_fts_data SET block = X'FFFFFFFFFFFFFFFF' WHERE id = ?1",
+                    [target_id],
+                )
+                .expect("corrupt non-structure block");
+            assert_eq!(changed, 1);
+        }
+
+        let slot = Arc::new(StoreSlot::new(&db));
+        let key = StoreSlot::damage_key(&db);
+
+        // 1. Trigger `devmap_search` through full MCP tool dispatch.
+        let search_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_search",
+                "arguments": { "query": "zblock" }
+            }
+        })
+        .to_string();
+        let search_reply = handle_line(&slot, &search_frame)
+            .await
+            .expect("search reply");
+        assert_eq!(
+            search_reply["result"]["isError"],
+            json!(true),
+            "search over corrupt non-structure block must error: {search_reply}"
+        );
+        let search_text = search_reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            search_text.contains("devmap repair --fts"),
+            "search error must route to FullText repair guidance: {search_text}"
+        );
+
+        // 2. Only `DamageKind::FullText` is recorded — never `DamageKind::File`.
+        assert!(
+            slot.known_damage(&key, crate::repo_scope::DamageKind::FullText)
+                .is_some(),
+            "DamageKind::FullText must be recorded"
+        );
+        assert!(
+            slot.known_damage(&key, crate::repo_scope::DamageKind::File)
+                .is_none(),
+            "DamageKind::File must NOT be recorded (no 30s lockout)"
+        );
+
+        // 3. Immediate subsequent non-search MCP call (`devmap_skeleton`) succeeds.
+        let skeleton_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_skeleton",
+                "arguments": { "file": "blocks.py" }
+            }
+        })
+        .to_string();
+        let skeleton_reply = handle_line(&slot, &skeleton_frame)
+            .await
+            .expect("skeleton reply");
+        assert_eq!(
+            skeleton_reply["result"]["isError"],
+            json!(false),
+            "non-search tool must succeed immediately without 30s lockout: {skeleton_reply}"
+        );
+    }
 }

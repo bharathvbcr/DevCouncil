@@ -169,3 +169,171 @@ fn a_partially_lost_index_is_named_by_status_and_repaired() {
     assert_repair_restores(&db, found);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_corrupted_non_structure_block_in_nodes_fts_data_is_detected_and_repaired() {
+    let dir = tmp_dir("non-structure-block");
+    let db = dir.join("devmap.sqlite");
+    // Build enough symbols to span multiple segment leaf blocks (`id > 10`) in
+    // `nodes_fts_data` so corrupting the last non-structure block leaves
+    // `id = 10` (the structure record) and earlier blocks intact.
+    let source: String = (0..400)
+        .map(|n| format!("def zwidget_{n:04}():\n    return {n}\n\n"))
+        .collect();
+    let extractions = vec![devmap_extract::extract_file("src/widgets.py", &source)];
+    let mut resolver = devmap_resolve::Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    let store = Store::open(&db).unwrap();
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .unwrap();
+    let found = store.search_page("zwidget", 1000).unwrap().unwrap().total as usize;
+    assert!(found >= 400, "expected >= 400 matches, got {found}");
+    drop(store);
+
+    {
+        let conn = Connection::open(&db).unwrap();
+        let target_id: i64 = conn
+            .query_row(
+                "SELECT MAX(id) FROM nodes_fts_data WHERE id > 10",
+                [],
+                |row| row.get(0),
+            )
+            .expect("a non-structure FTS5 block (id > 10) must exist");
+        let changed = conn
+            .execute(
+                "UPDATE nodes_fts_data SET block = X'FFFFFFFFFFFFFFFF' WHERE id = ?1",
+                [target_id],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    let reader = Store::open_read_only(&db).unwrap();
+    // Both `search_index_damage` (status) and `search_index_unreadable` (build)
+    // must detect non-structure block corruption.
+    let status_damage = reader
+        .search_index_damage()
+        .unwrap()
+        .expect("search_index_damage must detect non-structure block corruption");
+    assert_names_the_index("search_index_damage", &status_damage);
+    let build_damage = reader
+        .search_index_unreadable()
+        .unwrap()
+        .expect("search_index_unreadable must detect non-structure block corruption");
+    assert_names_the_index("search_index_unreadable", &build_damage);
+
+    // Searching a term in the corrupted leaf block must be classified as typed
+    // `FtsDamage` by `fts_verdict` rather than raw whole-file `SQLITE_CORRUPT`.
+    let err = reader
+        .search_page("zwidget", 1000)
+        .expect_err("search over corrupted non-structure block must fail");
+    assert!(
+        Store::sqlite_error_is_full_text_damage(&err),
+        "fts_verdict must classify non-structure block damage as typed FtsDamage, got: {err}"
+    );
+    assert_names_the_index("search_page", &err.to_string());
+    drop(reader);
+
+    Store::open(&db).unwrap().repair_fts().unwrap();
+    let repaired = Store::open_read_only(&db).unwrap();
+    assert!(repaired.search_index_damage().unwrap().is_none());
+    assert!(repaired.search_index_unreadable().unwrap().is_none());
+    assert_eq!(
+        repaired
+            .search_page("zwidget", 1000)
+            .unwrap()
+            .unwrap()
+            .total as usize,
+        found
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_corrupted_overflow_page_in_nodes_fts_data_is_detected_and_repaired() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let dir = tmp_dir("overflow-page");
+    let db = dir.join("devmap.sqlite");
+    let source: String = (0..600)
+        .map(|n| format!("def overflow_symbol_long_identifier_{n:04}():\n    return {n}\n\n"))
+        .collect();
+    let extractions = vec![devmap_extract::extract_file("src/overflow.py", &source)];
+    let mut resolver = devmap_resolve::Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    let store = Store::open(&db).unwrap();
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .unwrap();
+    let found = store
+        .search_page("overflow_symbol_long_identifier", 1000)
+        .unwrap()
+        .unwrap()
+        .total as usize;
+    assert!(found >= 600);
+    drop(store);
+
+    // Checkpoint WAL and smash a page of `nodes_fts_data`.
+    let (target_page, page_size) = {
+        let conn = Connection::open(&db).unwrap();
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+        let root_page: i64 = conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_master WHERE name = 'nodes_fts_data'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let page_size: i64 = conn
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap();
+        (root_page, page_size)
+    };
+    {
+        let mut file = fs::OpenOptions::new().write(true).open(&db).unwrap();
+        file.seek(SeekFrom::Start(((target_page - 1) * page_size) as u64))
+            .unwrap();
+        file.write_all(&vec![0xA5u8; page_size as usize]).unwrap();
+        file.sync_all().unwrap();
+    }
+    for ext in ["-wal", "-shm"] {
+        let mut side = db.as_os_str().to_os_string();
+        side.push(ext);
+        let _ = fs::remove_file(PathBuf::from(side));
+    }
+
+    let reader = Store::open_read_only(&db).unwrap();
+    let err = reader
+        .search_page("overflow_symbol_long_identifier", 1000)
+        .expect_err("search over smashed nodes_fts_data page must fail");
+    assert!(
+        Store::sqlite_error_is_full_text_damage(&err),
+        "smashed nodes_fts_data must be classified as typed FtsDamage, got: {err}"
+    );
+    assert!(reader.search_index_damage().unwrap().is_some());
+    assert!(reader.search_index_unreadable().unwrap().is_some());
+    drop(reader);
+
+    // Clean-clone fallback must recover the smashed shadow B-tree root page.
+    Store::open_tolerating_full_text_damage(&db)
+        .unwrap()
+        .repair_fts()
+        .expect("clean-clone repair_fts must recover smashed nodes_fts_data page");
+    let repaired = Store::open_read_only(&db).unwrap();
+    assert!(repaired.search_index_damage().unwrap().is_none());
+    assert_eq!(
+        repaired
+            .search_page("overflow_symbol_long_identifier", 1000)
+            .unwrap()
+            .unwrap()
+            .total as usize,
+        found
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

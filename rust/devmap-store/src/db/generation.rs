@@ -1190,20 +1190,15 @@ impl Store {
         // index, which on a large store is the bulk of a no-change build's work,
         // so a caller on a hot path (`build`) opts out of it and leaves the
         // partial-loss count to `status`.
-        // The MATCH above reads the term index and the postings, and nothing
-        // else. The rest of the index is its content and docsize tables, which
-        // a damaged page can break without the probe's one symbol ever touching
-        // them; a page-by-page scan of each is a fraction of the whole check's
-        // per-symbol lookups. Both depths run it, so `status` and `build` can
-        // never disagree about a page one of them can read.
-        for shadow in ["nodes_fts_content", "nodes_fts_docsize"] {
-            if let Err(error) =
-                snapshot.query_row(&format!("SELECT COUNT(*) FROM {shadow}"), [], |row| {
-                    row.get::<_, i64>(0)
-                })
-            {
-                return unreadable(error);
-            }
+        // The MATCH above reads only one symbol's postings. Run the deeper
+        // targeted FTS5 integrity check across all five shadow tables (B-tree,
+        // cell payloads, overflow pages) and every `nodes_fts_data` segment
+        // block so `status`, `build`, and `fts_verdict` never disagree about
+        // shadow page or non-structure block damage.
+        if let Some(detail) = Self::check_full_text_index_integrity(snapshot)? {
+            return Ok(Some(fts_damage_reason(&format!(
+                "the full-text index (`nodes_fts`) failed integrity verification: {detail}"
+            ))));
         }
         if !whole {
             return match (&probe, probe_hits) {

@@ -85,7 +85,18 @@ pub(crate) fn open_for_read(cli: &Cli) -> anyhow::Result<ReadStore> {
         );
     }
     // Navigation must never perform a compatibility upgrade under live clients.
-    let store = Store::open_read_only(&db)?;
+    // Match MCP (`repo_scope.rs`) and `devmap status`: when only the full-text
+    // index is damaged (for example `nodes_fts_config`), open degraded so every
+    // non-search command still answers while `devmap search` returns the typed
+    // FTS5 repair error.
+    let store = match Store::open_read_only(&db) {
+        Ok(store) => store,
+        Err(err) if Store::sqlite_error_is_full_text_damage(&err) => Store::open_read_only_with(
+            &db,
+            devmap_store::ReaderMemory::CURRENT.tolerating_full_text_damage(),
+        )?,
+        Err(err) => return Err(err.into()),
+    };
     if cli.db.is_none() {
         store.validate_repo_root(&cli.root_hint())?;
     }

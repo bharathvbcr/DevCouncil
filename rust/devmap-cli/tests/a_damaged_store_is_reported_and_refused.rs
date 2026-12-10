@@ -479,3 +479,234 @@ fn status_answers_over_every_combination_of_full_text_index_damage() {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+const FTS_SHADOW_TABLES: [&str; 5] = [
+    "nodes_fts_data",
+    "nodes_fts_idx",
+    "nodes_fts_content",
+    "nodes_fts_docsize",
+    "nodes_fts_config",
+];
+
+#[test]
+fn doctor_reports_fts5_corruption_separately_from_edge_confidence_and_creates_no_sidecars() {
+    // 1. Healthy checkpointed store: doctor reports healthy FTS5 and leaves no
+    //    `-wal` or `-shm` sidecars behind.
+    let clean_root = fixture("doctor-clean");
+    let clean_db = clean_root.join("devmap.sqlite");
+    assert!(devmap_at(&clean_root, &clean_db, &["build", "."]).ok);
+    {
+        let conn = rusqlite::Connection::open(&clean_db).unwrap();
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+    }
+    drop_sidecars(&clean_db);
+    let clean_doc = devmap_at(&clean_root, &clean_db, &["doctor"]);
+    assert!(clean_doc.ok, "doctor failed: {}", clean_doc.stderr);
+    assert_eq!(
+        clean_doc.json["search_index_damaged"], false,
+        "{}",
+        clean_doc.json
+    );
+    assert!(
+        clean_doc.json["search_index_warning"].is_null(),
+        "{}",
+        clean_doc.json
+    );
+    assert_eq!(
+        clean_doc.json["edge_confidence_mismatches"], 0,
+        "{}",
+        clean_doc.json
+    );
+    assert!(
+        clean_doc.json["edge_confidence_warning"].is_null(),
+        "{}",
+        clean_doc.json
+    );
+    for ext in ["-wal", "-shm"] {
+        let mut side = clean_db.as_os_str().to_os_string();
+        side.push(ext);
+        assert!(
+            !PathBuf::from(&side).exists(),
+            "read-only doctor must not create {ext} sidecar"
+        );
+    }
+    let _ = fs::remove_dir_all(&clean_root);
+
+    // 2. Every shadow table smashed individually: doctor reports FTS5 damage in
+    //    `search_index_damaged` / `search_index_warning` and does NOT bury it
+    //    in `edge_confidence_warning`.
+    for table in FTS_SHADOW_TABLES {
+        let root = fixture(&format!("doctor-{table}"));
+        let db = root.join("devmap.sqlite");
+        assert!(devmap_at(&root, &db, &["build", "."]).ok);
+        smash_page_of(&db, table);
+        drop_sidecars(&db);
+
+        let doc = devmap_at(&root, &db, &["doctor"]);
+        assert!(doc.ok, "{table}: doctor failed: {}", doc.stderr);
+        assert_eq!(
+            doc.json["search_index_damaged"], true,
+            "{table}: expected search_index_damaged=true: {}",
+            doc.json
+        );
+        let warning = doc.json["search_index_warning"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            warning.contains("devmap repair --fts"),
+            "{table}: search_index_warning must give repair guidance: {}",
+            doc.json
+        );
+        assert_eq!(
+            doc.json["edge_confidence_mismatches"], 0,
+            "{table}: edge confidence must still be measured: {}",
+            doc.json
+        );
+        assert!(
+            doc.json["edge_confidence_warning"].is_null(),
+            "{table}: FTS damage must not be buried in edge_confidence_warning: {}",
+            doc.json
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn cli_non_search_reads_succeed_on_nodes_fts_config_damage_while_search_errors() {
+    let root = fixture("cli-tolerant-reads");
+    let db = root.join("devmap.sqlite");
+    assert!(devmap_at(&root, &db, &["build", "."]).ok);
+    smash_page_of(&db, "nodes_fts_config");
+    drop_sidecars(&db);
+
+    let skeleton = devmap_at(&root, &db, &["skeleton", "src/widgets.py"]);
+    assert!(
+        skeleton.ok,
+        "devmap skeleton must succeed when nodes_fts_config is damaged: {}",
+        skeleton.stderr
+    );
+
+    let deps = devmap_at(&root, &db, &["deps", "go"]);
+    assert!(
+        deps.ok,
+        "devmap deps must succeed when nodes_fts_config is damaged: {}",
+        deps.stderr
+    );
+
+    let search = devmap_at(&root, &db, &["search", "widget"]);
+    assert!(
+        !search.ok,
+        "devmap search must fail when nodes_fts_config is damaged"
+    );
+    assert!(
+        search.stderr.contains("devmap repair --fts"),
+        "devmap search must return typed FTS5 repair error: {}",
+        search.stderr
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn repair_fts_recovers_config_and_shadow_root_page_damage_via_clean_clone() {
+    for table in FTS_SHADOW_TABLES {
+        let root = fixture(&format!("repair-clone-{table}"));
+        let db = root.join("devmap.sqlite");
+        assert!(devmap_at(&root, &db, &["build", "."]).ok);
+        smash_page_of(&db, table);
+        drop_sidecars(&db);
+
+        let repair = devmap_at(&root, &db, &["repair", "--fts"]);
+        assert!(
+            repair.ok,
+            "{table}: devmap repair --fts failed: {}",
+            repair.stderr
+        );
+        assert_eq!(
+            repair.json["fts_repaired"], true,
+            "{table}: {}",
+            repair.json
+        );
+
+        // No temporary files left behind.
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".fts-repair-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "{table}: leftover temp files: {leftovers:?}"
+        );
+
+        // Repaired store passes doctor, status, and answers search.
+        let doc = devmap_at(&root, &db, &["doctor"]);
+        assert!(
+            doc.ok,
+            "{table}: doctor after repair failed: {}",
+            doc.stderr
+        );
+        assert_eq!(
+            doc.json["search_index_damaged"], false,
+            "{table}: {}",
+            doc.json
+        );
+        assert!(
+            doc.json["search_index_warning"].is_null(),
+            "{table}: {}",
+            doc.json
+        );
+
+        let search = devmap_at(&root, &db, &["search", "widget_1"]);
+        assert!(
+            search.ok,
+            "{table}: search after repair failed: {}",
+            search.stderr
+        );
+        assert!(
+            search.json["total"].as_u64().unwrap_or(0) >= 1,
+            "{table}: search after repair returned no hits: {}",
+            search.json
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn repair_fts_leaves_store_untouched_when_payload_nodes_is_also_damaged() {
+    for fts_table in ["nodes_fts_config", "nodes_fts_data"] {
+        let root = fixture(&format!("repair-abort-{fts_table}"));
+        let db = root.join("devmap.sqlite");
+        assert!(devmap_at(&root, &db, &["build", "."]).ok);
+        smash_page_of(&db, fts_table);
+        smash_page_of(&db, "payload_nodes");
+        drop_sidecars(&db);
+        let before = identity(&db);
+
+        let repair = devmap_at(&root, &db, &["repair", "--fts"]);
+        assert!(
+            !repair.ok,
+            "{fts_table}+payload_nodes: repair --fts must fail when canonical tables are damaged"
+        );
+        assert!(
+            repair.stderr.contains("devmap build"),
+            "{fts_table}+payload_nodes: failure must instruct devmap build: {}",
+            repair.stderr
+        );
+        assert_untouched(
+            &format!("repair --fts on {fts_table}+payload_nodes"),
+            &db,
+            &before,
+        );
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".fts-repair-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
