@@ -1907,3 +1907,110 @@ fn skip_checkout_occupancy_validates_input_and_preserves_run_invariants() {
         "expired"
     );
 }
+
+#[test]
+fn mavi_run_prepares_with_worktree_fields_and_binds_thread_key() {
+    assert!(dc_store::workbench::RUN_KINDS.contains(&"mavi"));
+    let (store, _) = fixture();
+    let input = PREPARE.replace(
+        "\"provider\":",
+        "\"kind\":\"mavi\",\"start_point\":\"release/2.4\",\"branch_name\":\"mavi/custom-fix\",\"worktree_path\":\"/checkout-wt\",\"provider\":",
+    );
+    let prepared = call(&store, "runs.prepare", &input);
+    assert_eq!(text(&store, &prepared, "$.item.kind"), "mavi");
+    assert_eq!(text(&store, &prepared, "$.item.state"), "prepared");
+    assert_eq!(text(&store, &prepared, "$.item.start_point"), "release/2.4");
+    assert_eq!(
+        text(&store, &prepared, "$.item.branch_name"),
+        "mavi/custom-fix"
+    );
+    assert!(text(&store, &prepared, "$.item.worktree_path").ends_with("/checkout-wt"));
+
+    // Reject empty thread key
+    assert_eq!(
+        request(
+            &store,
+            "runs.bind_thread",
+            r#"{"id":"run","request_id":"bind-empty","expected_revision":1,"mavi_thread_key":"   "}"#
+        )
+        .unwrap_err()
+        .code,
+        "invalid_input"
+    );
+
+    // Bind thread key transitions prepared -> running
+    let bind_input = r#"{"id":"run","request_id":"bind-1","expected_revision":1,"mavi_thread_key":"local:thread-abc"}"#;
+    let bound = call(&store, "runs.bind_thread", bind_input);
+    assert_eq!(text(&store, &bound, "$.item.state"), "running");
+    assert_eq!(
+        text(&store, &bound, "$.item.mavi_thread_key"),
+        "local:thread-abc"
+    );
+    assert_eq!(number(&store, &bound, "$.item.revision"), 2);
+
+    // Idempotent replay with same request_id
+    assert_eq!(call(&store, "runs.bind_thread", bind_input), bound);
+
+    // Rebinding to a different key is rejected
+    assert_eq!(
+        request(
+            &store,
+            "runs.bind_thread",
+            r#"{"id":"run","request_id":"bind-2","expected_revision":2,"mavi_thread_key":"local:thread-other"}"#
+        )
+        .unwrap_err()
+        .code,
+        "revision_conflict"
+    );
+
+    // Listed summary preserves mavi fields and thread key
+    let listed = call(&store, "runs.list", r#"{"task_id":"t","limit":5}"#);
+    assert_eq!(text(&store, &listed, "$.items[0].kind"), "mavi");
+    assert_eq!(
+        text(&store, &listed, "$.items[0].mavi_thread_key"),
+        "local:thread-abc"
+    );
+    assert_eq!(
+        text(&store, &listed, "$.items[0].branch_name"),
+        "mavi/custom-fix"
+    );
+}
+
+#[test]
+fn mavi_run_shares_checkout_occupancy_and_preserves_backward_compat() {
+    let (store, _) = fixture();
+    let mavi_prepare = PREPARE.replace("\"provider\":", "\"kind\":\"mavi\",\"provider\":");
+    call(&store, "runs.prepare", &mavi_prepare);
+
+    // Concurrent external_terminal on the same checkout is blocked
+    let second = PREPARE
+        .replace("\"id\":\"run\"", "\"id\":\"run-2\"")
+        .replace("\"request_id\":\"prepare\"", "\"request_id\":\"prepare-2\"");
+    assert_eq!(
+        request(&store, "runs.prepare", &second).unwrap_err().code,
+        "checkout_busy"
+    );
+
+    // Cancelling the mavi run frees the checkout for external_terminal
+    call(
+        &store,
+        "runs.cancel",
+        r#"{"id":"run","request_id":"cancel-mavi","expected_revision":1}"#,
+    );
+    let term = call(&store, "runs.prepare", &second);
+    assert_eq!(text(&store, &term, "$.item.kind"), "external_terminal");
+    assert!(!term.contains("mavi_thread_key"));
+    assert!(!term.contains("start_point"));
+
+    // runs.bind_thread rejects mavi_thread_key on a prepared external_terminal run
+    assert_eq!(
+        request(
+            &store,
+            "runs.bind_thread",
+            r#"{"id":"run-2","request_id":"bind-term","expected_revision":1,"mavi_thread_key":"local:thread-1"}"#
+        )
+        .unwrap_err()
+        .code,
+        "invalid_state"
+    );
+}
