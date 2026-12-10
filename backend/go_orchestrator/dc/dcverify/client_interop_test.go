@@ -14,7 +14,9 @@ package dcverify
 // stays confidently true after the thing it describes has changed.
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -294,5 +296,57 @@ rename to src/new.go
 	}
 	if len(result.Orphans) != 1 || result.Orphans[0] != "legacy/old.go" {
 		t.Errorf("orphans = %v, want [legacy/old.go]", result.Orphans)
+	}
+}
+
+// TestWireParityWithRealBinaryDisallowUnknownFields fails if dcverify.rs adds
+// any top-level, finding, coverage, substance, or health field missing from
+// Go's wireResult / healthReply structs.
+func TestWireParityWithRealBinaryDisallowUnknownFields(t *testing.T) {
+	bin := testsupport.DCVerify(t)
+
+	// 1. Health parity.
+	healthOut, exit, err := testsupport.RunChild(t, bin, []string{"health"}, "")
+	if err != nil || exit != 0 {
+		t.Fatalf("dcverify health failed (exit=%d, err=%v): %s", exit, err, healthOut)
+	}
+	var health healthReply
+	hdec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(healthOut)))
+	hdec.DisallowUnknownFields()
+	if err := hdec.Decode(&health); err != nil {
+		t.Fatalf("healthReply missed a wire field from dcverify health: %v\nraw: %s", err, healthOut)
+	}
+	if len(health.Capabilities) == 0 {
+		t.Fatalf("dcverify health advertised no capabilities: %s", healthOut)
+	}
+
+	// 2. Check parity with findings, coverage gaps, skipped_by_type, and substance.
+	root := t.TempDir()
+	profile := filepath.Join(t.TempDir(), "lcov.info")
+	if err := os.WriteFile(profile, []byte("SF:src/handler.rs\nDA:1,1\nDA:2,0\nend_of_record\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	diff := plantedDiff + `diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -1,0 +1,1 @@
++docs note
+`
+	args := []string{"check", "--planned", "src/handler.rs", "--coverage", profile, "--root", root}
+	checkOut, exit, err := testsupport.RunChild(t, bin, args, diff)
+	if err != nil || exit != 0 {
+		t.Fatalf("dcverify check failed (exit=%d, err=%v): %s", exit, err, checkOut)
+	}
+	var wire wireResult
+	cdec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(checkOut)))
+	cdec.DisallowUnknownFields()
+	if err := cdec.Decode(&wire); err != nil {
+		t.Fatalf("wireResult missed a wire field from dcverify check: %v\nraw: %s", err, checkOut)
+	}
+	if wire.SchemaVersion == nil || *wire.SchemaVersion != SchemaVersion {
+		t.Fatalf("check schema_version = %v, want %d", wire.SchemaVersion, SchemaVersion)
+	}
+	if wire.Substance == nil || len(wire.Findings) == 0 || len(wire.CoverageGaps) == 0 || len(wire.CoverageSkippedByType) == 0 {
+		t.Fatalf("parity fixture did not exercise all nested wire structs: %+v", wire)
 	}
 }

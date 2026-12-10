@@ -185,6 +185,16 @@ func TestAReplyThatSaysOKButCannotBeBelievedIsRefused(t *testing.T) {
 			want: "strength",
 		},
 		{
+			name: "a finding from a pre-strength v1 verifier omitting strength",
+			json: `{"ok":true,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+				`"findings":[{"gate":"secret_scan","severity":"blocking",` +
+				`"path":"src/a.go","line":1,"evidence":"x","message":"y"}],` +
+				`"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":[],` +
+				`"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,` +
+				`"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
+			want: `missing v1 capability "strength"`,
+		},
+		{
 			// The shape an older verifier produces: every field this client
 			// used to read, and no substance key. Decoding it as a zero value
 			// would report "nought added lines, not judged", which is what a
@@ -599,6 +609,11 @@ func TestTheHealthProbeRefusesTheWrongProcess(t *testing.T) {
 			json: `{"ok":true,"verifier":"dc-verify"}`,
 			want: "no schema_version",
 		},
+		{
+			name: "a v1 verifier advertising capabilities without substance or strength",
+			json: `{"ok":true,"verifier":"dc-verify","schema_version":1,"capabilities":["stub_ast_degraded"]}`,
+			want: "missing required v1 capabilities",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := New(reply(t, tc.json), t.TempDir())
@@ -611,6 +626,14 @@ func TestTheHealthProbeRefusesTheWrongProcess(t *testing.T) {
 				t.Errorf("refused for the wrong reason: got %q, wanted %q", err, tc.want)
 			}
 		})
+	}
+
+	// Legacy v1 binaries that predate the capabilities field still pass health
+	// probes (check-time validation enforces substance and strength).
+	legacy := New(reply(t, `{"ok":true,"verifier":"dc-verify","schema_version":1}`), t.TempDir())
+	legacy.Timeout = 5 * time.Second
+	if err := legacy.Available(context.Background()); err != nil {
+		t.Fatalf("legacy v1 health without capabilities must stay backward compatible: %v", err)
 	}
 }
 

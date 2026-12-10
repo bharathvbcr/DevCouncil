@@ -41,6 +41,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -396,6 +397,7 @@ type Result struct {
 type wireResult struct {
 	OK                    bool          `json:"ok"`
 	Error                 string        `json:"error"`
+	SchemaVersion         *int          `json:"schema_version,omitempty"`
 	Files                 int           `json:"files"`
 	InScope               []string      `json:"in_scope"`
 	Orphans               []string      `json:"orphans"`
@@ -564,13 +566,17 @@ func (c *Client) Check(ctx context.Context, req Request) (*Result, error) {
 		coverageSkippedByType: wire.CoverageSkippedByType,
 		coverageMeasured:      req.CoveragePath != "",
 	}
+	if wire.SchemaVersion != nil && *wire.SchemaVersion != SchemaVersion {
+		return nil, fmt.Errorf("%s check reply speaks schema %d, this harness speaks %d",
+			c.Binary, *wire.SchemaVersion, SchemaVersion)
+	}
 	if wire.Substance == nil {
 		return nil, fmt.Errorf(
-			"the verifier at %s returned no substance measurement; it predates the "+
-				"substance gate. Rebuild it from this tree (`cargo build -p dc-verify "+
+			"the verifier at %s returned no substance measurement (missing v1 capability %q); "+
+				"it predates the substance gate. Rebuild it from this tree (`cargo build -p dc-verify "+
 				"--bin dcverify`) or point %s at one that has it — an absent "+
 				"measurement must not be read as a diff too small to measure",
-			c.Binary, BinaryEnv)
+			c.Binary, "substance", BinaryEnv)
 	}
 	out.Substance = *wire.Substance
 	if err := validate(out); err != nil {
@@ -703,6 +709,13 @@ func validate(out *Result) error {
 		switch finding.Strength {
 		case StrengthProven, StrengthObserved, StrengthDerived:
 		default:
+			if finding.Strength == "" {
+				return fmt.Errorf(
+					"finding from %s carries no strength (missing v1 capability %q); "+
+						"the verifier predates finding strength — rebuild it from this tree "+
+						"(`cargo build -p dc-verify --bin dcverify`) or point %s at a newer binary",
+					finding.Gate, "strength", BinaryEnv)
+			}
 			return fmt.Errorf(
 				"finding from %s carries strength %q, which is none of %q, %q, %q; "+
 					"an unlabelled finding reads as a measurement to any caller that "+
@@ -840,16 +853,25 @@ func okOf(out any) (bool, string) {
 	}
 }
 
+// requiredV1Capabilities are the additive v1 capabilities this client requires
+// when a binary advertises its capability list in `dcverify health`.
+var requiredV1Capabilities = []string{"strength", "substance"}
+
 // healthReply is the handshake a caller probes the binary with.
 type healthReply struct {
-	OK    bool   `json:"ok"`
-	Error string `json:"error"`
+	OK        bool   `json:"ok"`
+	Error     string `json:"error,omitempty"`
+	ID        string `json:"id,omitempty"`
+	Component string `json:"component,omitempty"`
+	Version   string `json:"version,omitempty"`
 	// Verifier names the binary that answered.
 	Verifier string `json:"verifier"`
 	// SchemaVersion is a pointer so an absent key is distinguishable from a
 	// zero. A version that silently decodes to 0 would read as "older than
 	// anything" and send this client down a compatibility path nobody chose.
-	SchemaVersion *int `json:"schema_version"`
+	SchemaVersion          *int     `json:"schema_version"`
+	EvidenceSchemaVersions []int    `json:"evidence_schema_versions,omitempty"`
+	Capabilities           []string `json:"capabilities,omitempty"`
 }
 
 // Available reports whether the verifier can be reached, by asking it to
@@ -881,6 +903,20 @@ func (c *Client) Available(ctx context.Context) error {
 	if *health.SchemaVersion != SchemaVersion {
 		return fmt.Errorf("%s speaks schema %d, this harness speaks %d",
 			c.Binary, *health.SchemaVersion, SchemaVersion)
+	}
+	if health.Capabilities != nil {
+		var missing []string
+		for _, req := range requiredV1Capabilities {
+			if !slices.Contains(health.Capabilities, req) {
+				missing = append(missing, req)
+			}
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf(
+				"%s speaks schema %d but is missing required v1 capabilities %v; "+
+					"rebuild it (`cargo build -p dc-verify --bin dcverify`) or point %s at a newer binary",
+				c.Binary, SchemaVersion, missing, BinaryEnv)
+		}
 	}
 	return nil
 }

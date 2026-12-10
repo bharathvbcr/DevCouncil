@@ -74,11 +74,22 @@ fn evidence_capability_is_additive_to_legacy_health() {
         .unwrap();
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains("\"schema_version\":1"), "{stdout}");
-    assert!(
-        stdout.contains("\"evidence_schema_versions\":[1]"),
-        "{stdout}"
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        parsed["schema_version"],
+        u64::from(dc_verify::SCHEMA_VERSION)
     );
+    assert_eq!(
+        parsed["evidence_schema_versions"],
+        serde_json::json!([dc_evidence::SCHEMA_VERSION])
+    );
+    let caps: Vec<&str> = parsed["capabilities"]
+        .as_array()
+        .expect("health reply must advertise capabilities array")
+        .iter()
+        .map(|v| v.as_str().expect("capability must be a string"))
+        .collect();
+    assert_eq!(caps.as_slice(), dc_verify::CAPABILITIES);
 }
 
 #[test]

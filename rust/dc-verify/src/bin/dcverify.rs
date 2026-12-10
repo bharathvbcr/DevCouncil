@@ -79,7 +79,7 @@ fn main() -> ExitCode {
 const KNOWN_FLAGS: &[&str] = &["planned", "coverage", "root"];
 const IDENTITY: &str = "dc-verify";
 const COMPONENT_ID: &str = "dcverify";
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = dc_verify::SCHEMA_VERSION;
 
 fn run(args: &[String]) -> Result<String, String> {
     if wants_version(args) {
@@ -137,12 +137,14 @@ fn run(args: &[String]) -> Result<String, String> {
 
     match positional.first().copied() {
         Some("health") => Ok(format!(
-            "{{\"ok\":true,\"id\":{},\"component\":{},\"version\":{},\"verifier\":{},\"schema_version\":{},\"evidence_schema_versions\":[1]}}",
+            "{{\"ok\":true,\"id\":{},\"component\":{},\"version\":{},\"verifier\":{},\"schema_version\":{},\"evidence_schema_versions\":[{}],\"capabilities\":{}}}",
             quote(COMPONENT_ID),
             quote(IDENTITY),
             quote(env!("CARGO_PKG_VERSION")),
             quote(IDENTITY),
-            SCHEMA_VERSION
+            SCHEMA_VERSION,
+            dc_evidence::SCHEMA_VERSION,
+            str_slice_array(dc_verify::CAPABILITIES),
         )),
         Some("check") | None => check(
             &planned,
@@ -275,9 +277,10 @@ fn check(
     let substance = dc_verify::substance::measure(&files);
 
     Ok(format!(
-        "{{\"ok\":true,\"files\":{},\"stub_ast_parsed_files\":{},\"runner_hijack_checked\":true,\"lean_tcb_checked\":{},\"in_scope\":{},\"orphans\":{},\
+        "{{\"ok\":true,\"schema_version\":{},\"files\":{},\"stub_ast_parsed_files\":{},\"runner_hijack_checked\":true,\"lean_tcb_checked\":{},\"in_scope\":{},\"orphans\":{},\
          \"untouched_planned\":{},\"findings\":{},\"coverage_unmeasured\":{},\"coverage_gaps\":{},\
          \"coverage_skipped_by_type\":{},\"substance\":{},\"stub_ast_degraded\":{}}}",
+        SCHEMA_VERSION,
         // Changed paths, not diff entries: a rename is two, and scope
         // classification judged both.
         dc_verify::changed_paths(&files).count(),
@@ -789,6 +792,11 @@ fn coverage_gaps(report: &dc_verify::rigor::CoverageReport) -> String {
 }
 
 fn string_array(values: &[String]) -> String {
+    let items: Vec<String> = values.iter().map(|v| quote(v)).collect();
+    format!("[{}]", items.join(","))
+}
+
+fn str_slice_array(values: &[&str]) -> String {
     let items: Vec<String> = values.iter().map(|v| quote(v)).collect();
     format!("[{}]", items.join(","))
 }

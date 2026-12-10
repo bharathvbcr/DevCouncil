@@ -23,6 +23,29 @@ pub mod rigor;
 pub mod stub_ast;
 pub mod substance;
 
+/// Wire schema version spoken by the `dcverify` CLI.
+///
+/// Additive fields and gates remain under schema version 1 and are advertised
+/// via [`CAPABILITIES`] in `dcverify health` so existing v1 hosts and tooling
+/// keep working without a breaking rollout.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Active additive v1 capabilities advertised by `dcverify health`.
+///
+/// Hosts that require a specific v1 capability check this list (when present)
+/// and fail with an explicit upgrade error instead of silently dropping fields
+/// or misinterpreting zero values.
+pub const CAPABILITIES: &[&str] = &[
+    "strength",
+    "substance",
+    "stub_ast_degraded",
+    "binary_scan_skipped",
+    "runner_hijack",
+    "lean_tcb",
+    "coverage_skipped_by_type",
+    "evidence_check",
+];
+
 use std::fmt;
 
 /// How a file was changed.
