@@ -146,7 +146,9 @@ pub(crate) fn grammar_for(lang: &str) -> Option<(&'static str, Language)> {
         "rust" => Some(("rust", tree_sitter_rust::LANGUAGE.into())),
         "go" => Some(("go", tree_sitter_go::LANGUAGE.into())),
         "hcl" => Some(("hcl", tree_sitter_hcl::LANGUAGE.into())),
+        #[cfg(devmap_has_vendored_grammars)]
         "vue" => Some(("vue", vendored::vue())),
+        #[cfg(devmap_has_vendored_grammars)]
         "liquid" => Some(("liquid", vendored::liquid())),
         "astro" => Some(("astro", tree_sitter_astro_next::LANGUAGE.into())),
         "kotlin" => Some(("kotlin", tree_sitter_kotlin_ng::LANGUAGE.into())),

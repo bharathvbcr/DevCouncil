@@ -1261,6 +1261,7 @@ pub(crate) fn base_grammar_identity(language: &str) -> String {
                 "svelte",
                 tree_sitter_svelte_ng::LANGUAGE.into(),
             ),
+            #[cfg(devmap_has_vendored_grammars)]
             "vue" => (
                 "vendored/tree-sitter-vue",
                 "ce8011a",
@@ -1276,6 +1277,7 @@ pub(crate) fn base_grammar_identity(language: &str) -> String {
             // Deliberately unlinked (UNSAFE_GRAMMARS / MSVC VLAs). Fingerprint
             // must not call into a grammar that is not in the binary.
             "cobol" => return "unavailable:cobol".to_string(),
+            #[cfg(devmap_has_vendored_grammars)]
             "liquid" => (
                 "vendored/tree-sitter-liquid",
                 "depth1",
