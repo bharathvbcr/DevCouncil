@@ -234,6 +234,137 @@ func TestInspectAgentsDriftIsReadOnlyAndDetectsDrift(t *testing.T) {
 	}
 }
 
+// A receipt the installer itself refuses (schema other than 1, or no files
+// object) must read as corrupt, never as "ok" or as drift whose remedy is to
+// run that installer. Every managed file is in place and current in each case,
+// so the receipt is the only thing wrong.
+func TestInspectAssetDriftRefusesReceiptsTheInstallerRefuses(t *testing.T) {
+	embedded, err := skills.Embedded.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lib, err := agents.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(embedded) == 0 || len(lib.Agents)+len(lib.Rules) == 0 {
+		t.Fatal("expected non-empty embedded skills and agents")
+	}
+
+	root := t.TempDir()
+	place := func(rel string, content []byte) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	skillFiles := map[string]string{}
+	for _, sk := range embedded {
+		rel := ".claude/skills/" + sk.Name + "/SKILL.md"
+		place(rel, sk.Content)
+		skillFiles[rel] = "sha256-placeholder"
+	}
+	agentFiles := map[string]string{}
+	for _, a := range lib.Agents {
+		rel := ".agents/agents/" + a.Name + "/agent.md"
+		place(rel, a.Content)
+		agentFiles[rel] = "sha256-placeholder"
+	}
+	for _, r := range lib.Rules {
+		rel := ".agents/rules/" + r.Name + ".md"
+		place(rel, r.Content)
+		agentFiles[rel] = "sha256-placeholder"
+	}
+
+	kinds := []struct {
+		name    string
+		receipt string
+		files   map[string]string
+		inspect func(string) *assetDriftReport
+		warning string
+	}{
+		{"skills", ".devcouncil-skills.json", skillFiles, inspectDomainSkillsDrift, "domain skills receipt corrupt: "},
+		{"agents", ".devcouncil-agents.json", agentFiles, inspectAgentsDrift, "agents receipt corrupt: "},
+	}
+	cases := []struct {
+		name    string
+		receipt func(files map[string]string) map[string]any
+		want    string
+	}{
+		{"newer schema", func(f map[string]string) map[string]any { return map[string]any{"schema": 2, "files": f} }, "unsupported receipt schema 2 (want 1)"},
+		{"zero schema", func(f map[string]string) map[string]any { return map[string]any{"schema": 0, "files": f} }, "unsupported receipt schema 0 (want 1)"},
+		{"no schema", func(f map[string]string) map[string]any { return map[string]any{"files": f} }, "receipt has no schema (want 1)"},
+		{"no files", func(map[string]string) map[string]any { return map[string]any{"schema": 1} }, `receipt has no "files" object`},
+		{"null files", func(map[string]string) map[string]any { return map[string]any{"schema": 1, "files": nil} }, `receipt has no "files" object`},
+	}
+	for _, kind := range kinds {
+		receiptPath := filepath.Join(root, kind.receipt)
+		write := func(doc map[string]any) {
+			t.Helper()
+			raw, err := json.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(receiptPath, raw, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// The fixture is clean under a receipt the installer accepts.
+		write(map[string]any{"schema": 1, "files": kind.files})
+		if got := kind.inspect(root); got.Status != "ok" {
+			t.Fatalf("%s: valid receipt = %+v, want ok", kind.name, got)
+		}
+
+		for _, tc := range cases {
+			write(tc.receipt(kind.files))
+			got := kind.inspect(root)
+			if got.Status != "corrupt" || got.Error != tc.want {
+				t.Errorf("%s/%s: status = %q, error = %q; want corrupt, %q", kind.name, tc.name, got.Status, got.Error, tc.want)
+			}
+			if len(got.Missing) != 0 || len(got.Drifted) != 0 {
+				t.Errorf("%s/%s: a refused receipt still listed drift: %+v", kind.name, tc.name, got)
+			}
+		}
+
+		// Doctor says so, by name, instead of reporting the assets as fine.
+		write(map[string]any{"schema": 2, "files": kind.files})
+		var report doctorReport
+		attachInstallDiagnostics(&report, root, t.TempDir(), "")
+		want := kind.warning + "unsupported receipt schema 2 (want 1)"
+		found := false
+		for _, w := range report.Warnings {
+			if w == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s: doctor warnings %q do not include %q", kind.name, report.Warnings, want)
+		}
+
+		// Leave a valid receipt behind so the other kind is judged alone.
+		write(map[string]any{"schema": 1, "files": kind.files})
+	}
+
+	// An empty files object is still a receipt the installer accepts.
+	if err := os.WriteFile(filepath.Join(root, ".devcouncil-skills.json"), []byte(`{"schema":1,"files":{}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := inspectDomainSkillsDrift(root); got.Status != "ok" {
+		t.Fatalf("empty skills receipt = %+v, want ok", got)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".devcouncil-agents.json"), []byte(`{"schema":1,"files":{}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := inspectAgentsDrift(root); got.Status != "ok" {
+		t.Fatalf("empty agents receipt with current files = %+v, want ok", got)
+	}
+}
+
 func TestDoctorReadsReadOnlyStoreWithoutMutatingDatabase(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("0444 read-only file test is POSIX-specific")

@@ -450,29 +450,65 @@ func sameExecutable(a, b string) bool {
 	return filepath.Clean(a) == filepath.Clean(b)
 }
 
-func inspectDomainSkillsDrift(root string) *assetDriftReport {
-	receiptPath := filepath.Join(root, ".devcouncil-skills.json")
-	out := &assetDriftReport{Status: "not_installed", Receipt: receiptPath}
-	raw, err := os.ReadFile(receiptPath)
+// assetReceiptSchema is the one receipt layout `devmap skills install` and
+// `devmap agents install` write, and the only one they accept back.
+const assetReceiptSchema = 1
+
+// readAssetReceipt reads an installer receipt the way its writer does and
+// returns the files it records. ok is false when there is nothing to compare:
+// the receipt is absent (out stays "not_installed") or it is one the installer
+// itself refuses (out becomes "corrupt").
+//
+// The schema and the files object are checked rather than assumed because the
+// remedy doctor names for drift is to run the installer again, and the
+// installer refuses a receipt whose schema is not 1 or that has no files
+// object. Reporting such a receipt as "ok" or as plain drift would send the
+// user to a command that cannot succeed.
+func readAssetReceipt(out *assetDriftReport) (files map[string]string, ok bool) {
+	raw, err := os.ReadFile(out.Receipt)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return out
+			return nil, false
 		}
 		out.Status = "corrupt"
 		out.Error = err.Error()
-		return out
+		return nil, false
 	}
 	var parsed struct {
-		Schema int               `json:"schema"`
+		Schema *int              `json:"schema"`
 		Files  map[string]string `json:"files"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		out.Status = "corrupt"
 		out.Error = fmt.Sprintf("invalid JSON: %v", err)
+		return nil, false
+	}
+	switch {
+	case parsed.Schema == nil:
+		out.Status = "corrupt"
+		out.Error = fmt.Sprintf("receipt has no schema (want %d)", assetReceiptSchema)
+		return nil, false
+	case *parsed.Schema != assetReceiptSchema:
+		out.Status = "corrupt"
+		out.Error = fmt.Sprintf("unsupported receipt schema %d (want %d)", *parsed.Schema, assetReceiptSchema)
+		return nil, false
+	case parsed.Files == nil:
+		out.Status = "corrupt"
+		out.Error = `receipt has no "files" object`
+		return nil, false
+	}
+	return parsed.Files, true
+}
+
+func inspectDomainSkillsDrift(root string) *assetDriftReport {
+	receiptPath := filepath.Join(root, ".devcouncil-skills.json")
+	out := &assetDriftReport{Status: "not_installed", Receipt: receiptPath}
+	files, ok := readAssetReceipt(out)
+	if !ok {
 		return out
 	}
 	destSet := map[string]bool{}
-	for rel := range parsed.Files {
+	for rel := range files {
 		parts := strings.Split(filepath.ToSlash(rel), "/")
 		if len(parts) >= 3 && parts[len(parts)-1] == "SKILL.md" {
 			destSet[strings.Join(parts[:len(parts)-2], "/")] = true
@@ -522,22 +558,10 @@ func inspectDomainSkillsDrift(root string) *assetDriftReport {
 func inspectAgentsDrift(root string) *assetDriftReport {
 	receiptPath := filepath.Join(root, ".devcouncil-agents.json")
 	out := &assetDriftReport{Status: "not_installed", Receipt: receiptPath}
-	raw, err := os.ReadFile(receiptPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return out
-		}
-		out.Status = "corrupt"
-		out.Error = err.Error()
-		return out
-	}
-	var parsed struct {
-		Schema int               `json:"schema"`
-		Files  map[string]string `json:"files"`
-	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		out.Status = "corrupt"
-		out.Error = fmt.Sprintf("invalid JSON: %v", err)
+	// The receipt only has to be one the installer accepts: agents and rules
+	// have a fixed layout, so every embedded file is compared whether or not
+	// the receipt lists it (a file added by an upgrade is drift too).
+	if _, ok := readAssetReceipt(out); !ok {
 		return out
 	}
 	lib, err := agents.Load()
