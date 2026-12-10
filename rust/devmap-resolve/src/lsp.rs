@@ -1873,9 +1873,9 @@ mod uris_and_positions {
             source_symbol: "main".into(),
             callee_name: callee.into(),
             kind: UnresolvedKind::Call,
-            resolution: Resolution::Unresolved {
+            resolution: std::sync::Arc::new(Resolution::Unresolved {
                 reason: String::new(),
-            },
+            }),
             class: crate::model::UnresolvedClass::Unresolved,
             receiver: receiver.map(str::to_string),
             site: Some(crate::model::SiteBytes { start, end }),

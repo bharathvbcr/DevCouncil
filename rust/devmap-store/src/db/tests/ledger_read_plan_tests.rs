@@ -54,9 +54,9 @@ fn ledger(skip: usize) -> Vec<UnresolvedReference> {
                     source_symbol: format!("{file}::sym_{sym}"),
                     callee_name: callee.into(),
                     kind: UnresolvedKind::Call,
-                    resolution: Resolution::Unresolved {
+                    resolution: std::sync::Arc::new(Resolution::Unresolved {
                         reason: format!("reason_{n}"),
-                    },
+                    }),
                     class: classes[n % classes.len()].clone(),
                     receiver: if n.is_multiple_of(2) {
                         None

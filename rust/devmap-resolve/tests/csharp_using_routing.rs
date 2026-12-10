@@ -120,7 +120,7 @@ fn external_using_static_blocks_unique_global_to_in_repo_namesake() {
             module: "Ext.Util".to_string()
         }
     );
-    match &rows[0].resolution {
+    match rows[0].resolution.as_ref() {
         Resolution::Unresolved { reason } => {
             assert!(
                 reason.contains("Ext.Util") && reason.contains("using static"),
@@ -200,7 +200,7 @@ fn in_repo_using_static_resolves_bare_calls_and_abstains_on_ambiguity() {
     let ambig_rows = unresolved_from(&res, "App/AmbigCaller.cs", "Shared");
     assert_eq!(ambig_rows.len(), 1);
     assert_eq!(ambig_rows[0].class, UnresolvedClass::Unresolved);
-    match &ambig_rows[0].resolution {
+    match ambig_rows[0].resolution.as_ref() {
         Resolution::Unresolved { reason } => {
             assert!(
                 reason.contains("ambiguous") && reason.contains("using static"),
@@ -432,7 +432,7 @@ fn global_using_and_pre_extraction_payloads_fail_closed_to_unmodelled() {
     );
     let g_rows = unresolved_from(&global_res, "App/Runner.cs", "UniqueHelper");
     assert_eq!(g_rows.len(), 1);
-    match &g_rows[0].resolution {
+    match g_rows[0].resolution.as_ref() {
         Resolution::Unresolved { reason } => {
             assert!(
                 reason.contains("global using") && reason.contains("unmodelled"),
@@ -456,7 +456,7 @@ fn global_using_and_pre_extraction_payloads_fail_closed_to_unmodelled() {
     );
     let pre_rows = unresolved_from(&pre_res, "App/Runner.cs", "UniqueHelper");
     assert_eq!(pre_rows.len(), 1);
-    match &pre_rows[0].resolution {
+    match pre_rows[0].resolution.as_ref() {
         Resolution::Unresolved { reason } => {
             assert!(
                 reason.contains("pre-extraction"),

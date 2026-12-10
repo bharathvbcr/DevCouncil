@@ -45,7 +45,7 @@ fn abstentions(result: &ResolutionResult, callee: &str) -> Vec<String> {
         .unresolved
         .iter()
         .filter(|row| row.callee_name == callee)
-        .filter_map(|row| match &row.resolution {
+        .filter_map(|row| match row.resolution.as_ref() {
             Resolution::Unresolved { reason } => Some(reason.clone()),
             _ => None,
         })

@@ -2169,7 +2169,7 @@ fn is_namesake_veto_row(row: &UnresolvedReference) -> bool {
             | UnresolvedClass::UnresolvedMember
             | UnresolvedClass::Unresolved
             | UnresolvedClass::LocalBinding
-    ) && match &row.resolution {
+    ) && match row.resolution.as_ref() {
         Resolution::Unresolved { reason } => {
             reason != "implicit receiver method is overridden by an indexed subtype"
                 && !(row.class == UnresolvedClass::LocalBinding
@@ -3194,7 +3194,7 @@ fn ambiguous_ledger_rows(
         if row.kind != UnresolvedKind::Call {
             return None;
         }
-        match &row.resolution {
+        match row.resolution.as_ref() {
             Resolution::AmbiguousGlobal { candidates, .. }
             | Resolution::CappedGlobal { candidates, .. } => Some((row, &candidates[..])),
             _ => None,
@@ -3251,7 +3251,7 @@ fn called_and_ambiguous_symbols(resolution: &ResolutionResult) -> CallIndex {
         if u.kind != UnresolvedKind::Call {
             continue;
         }
-        if let Resolution::Unresolved { ref reason } = u.resolution {
+        if let Resolution::Unresolved { ref reason } = *u.resolution {
             if reason == "implicit receiver method is overridden by an indexed subtype" {
                 if let Some(short_caller) = u.source_symbol.rsplit("::").next() {
                     if let Some((type_name, _)) = short_caller.rsplit_once('.') {
@@ -4527,7 +4527,7 @@ mod tests {
             source_symbol: "g.py::caller".to_string(),
             callee_name: "helper".to_string(),
             kind: UnresolvedKind::Call,
-            resolution,
+            resolution: std::sync::Arc::new(resolution),
             class: devmap_resolve::model::UnresolvedClass::Unresolved,
             receiver: None,
             site: None,

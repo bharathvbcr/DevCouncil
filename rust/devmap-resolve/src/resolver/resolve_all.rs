@@ -148,7 +148,7 @@ impl Resolver {
         extractions: &[Extraction],
         limits: ResolutionLimits,
     ) -> Result<ResolutionResult, ResolutionLimitError> {
-        self.resolve_all_with_limits_reusing(extractions, limits, &BTreeMap::new())
+        self.resolve_all_with_limits_reusing(extractions, limits, BTreeMap::new())
             .map(|reuse| reuse.result)
     }
 
@@ -157,16 +157,20 @@ impl Resolver {
     ///
     /// An empty `reused` is [`Self::resolve_all_with_limits`]. A hash mismatch
     /// is a miss and the file is resolved. The post-pass still runs over every
-    /// file, reused or not, so analysis receives the full edge set. The serial
-    /// retry after a budget refusal sees the same `reused` map: which files
-    /// were cached must not depend on the thread count.
+    /// file, reused or not, so analysis receives the full edge set.
+    ///
+    /// `reused` is taken by ownership so cached `edges`, `unresolved`, and
+    /// `package_groups` are moved directly into the merged result without
+    /// cloning. Entries are only moved out during the final merge after the
+    /// per-file pass succeeds, so a serial retry under [`LimitPolicy::Degrade`]
+    /// sees the exact same `reused` map.
     pub fn resolve_all_with_limits_reusing(
         &self,
         extractions: &[Extraction],
         limits: ResolutionLimits,
-        reused: &BTreeMap<String, ReusedFileResolution>,
+        mut reused: BTreeMap<String, ReusedFileResolution>,
     ) -> Result<ResolveReuse, ResolutionLimitError> {
-        match self.resolve_pass(extractions, limits, false, reused) {
+        match self.resolve_pass(extractions, limits, false, &mut reused) {
             Err(refusal) if limits.on_exceed == LimitPolicy::Degrade => {
                 // A pool that cannot be built cannot give the deterministic
                 // order, so the budget's own refusal stands rather than a
@@ -174,7 +178,7 @@ impl Resolver {
                 let Ok(serial) = rayon::ThreadPoolBuilder::new().num_threads(1).build() else {
                     return Err(refusal);
                 };
-                serial.install(|| self.resolve_pass(extractions, limits, true, reused))
+                serial.install(|| self.resolve_pass(extractions, limits, true, &mut reused))
             }
             outcome => outcome,
         }
@@ -185,7 +189,7 @@ impl Resolver {
         extractions: &[Extraction],
         limits: ResolutionLimits,
         degrade: bool,
-        reused: &BTreeMap<String, ReusedFileResolution>,
+        reused: &mut BTreeMap<String, ReusedFileResolution>,
     ) -> Result<ResolveReuse, ResolutionLimitError> {
         let global_candidates = Mutex::new(GlobalCandidateCache {
             degrade,
@@ -216,16 +220,17 @@ impl Resolver {
             Vec<UnresolvedReference>,
             BTreeMap<String, BTreeSet<String>>,
         );
-        let per_file: Vec<FileResolution> = extractions
+        // Reborrow immutably for the parallel pass: reuse hits return `None`
+        // without cloning, leaving `reused` intact in case this pass returns
+        // `Err` and `resolve_all_with_limits_reusing` retries serially under
+        // `LimitPolicy::Degrade`.
+        let reused_ref: &BTreeMap<String, ReusedFileResolution> = reused;
+        let per_file: Vec<Option<FileResolution>> = extractions
             .par_iter()
-            .map(|ext| -> Result<FileResolution, ResolutionLimitError> {
-                if let Some(cached) = reused.get(&ext.file_path) {
+            .map(|ext| -> Result<Option<FileResolution>, ResolutionLimitError> {
+                if let Some(cached) = reused_ref.get(&ext.file_path) {
                     if cached.content_hash == ext.content_hash {
-                        return Ok((
-                            cached.edges.clone(),
-                            cached.unresolved.clone(),
-                            cached.package_groups.clone(),
-                        ));
+                        return Ok(None);
                     }
                 }
                 let mut local_candidates: BTreeMap<(&str, bool), Arc<GlobalCandidates>> = BTreeMap::new();
@@ -357,12 +362,12 @@ impl Resolver {
                             source_symbol: ext.file_path.clone(),
                             callee_name: imp.module_specifier.clone(),
                             kind: UnresolvedKind::Import,
-                            resolution: Resolution::Unresolved {
+                            resolution: Arc::new(Resolution::Unresolved {
                                 reason: format!(
                                     "relative import {:?} in {} resolved to no indexed file",
                                     imp.module_specifier, ext.file_path
                                 ),
-                            },
+                            }),
                             class: UnresolvedClass::Unresolved,
                             receiver: None,
                             site: None,
@@ -450,9 +455,9 @@ impl Resolver {
                                     .unwrap_or_else(|| ext.file_path.clone()),
                                 callee_name: call.callee_name.clone(),
                                 kind: UnresolvedKind::Call,
-                                resolution: Resolution::Unresolved {
+                                resolution: Arc::new(Resolution::Unresolved {
                                     reason: format!("`{}` extracts no calls", ext.language),
-                                },
+                                }),
                                 class: UnresolvedClass::Unresolved,
                                 receiver: call.receiver_expr.clone(),
                                 site: Some(SiteBytes::of(&call.span)),
@@ -2361,7 +2366,7 @@ impl Resolver {
                                     source_symbol: caller_sym.clone(),
                                     callee_name: call.callee_name.clone(),
                                     kind: UnresolvedKind::Call,
-                                    resolution: (**resolution).clone(),
+                                    resolution: Arc::clone(resolution),
                                     class: UnresolvedClass::Unresolved,
                                     receiver: call.receiver_expr.clone(),
                                     site: Some(SiteBytes::of(&call.span)),
@@ -2385,7 +2390,7 @@ impl Resolver {
                                         source_symbol: caller_sym.clone(),
                                         callee_name: call.callee_name.clone(),
                                         kind: UnresolvedKind::Call,
-                                        resolution: (**resolution).clone(),
+                                        resolution: Arc::clone(resolution),
                                         class: UnresolvedClass::Unresolved,
                                         receiver: call.receiver_expr.clone(),
                                         site: Some(SiteBytes::of(&call.span)),
@@ -2465,8 +2470,8 @@ impl Resolver {
                             callee_name: call.callee_name.clone(),
                             kind: UnresolvedKind::Call,
                             resolution: match resolution {
-                                Some(r) => (*r).clone(),
-                                None => Resolution::Unresolved {
+                                Some(r) => r,
+                                None => Arc::new(Resolution::Unresolved {
                                     // A JS/TS import that names something the module
                                     // withholds says so, instead of the bare ladder text.
                                     reason: self
@@ -2493,7 +2498,7 @@ impl Resolver {
                                                 call.callee_name, ext.file_path, family
                                             )
                                         }),
-                                },
+                                }),
                             },
                             class,
                             receiver: call.receiver_expr.clone(),
@@ -2604,9 +2609,9 @@ impl Resolver {
                                     .unwrap_or_else(|| ext.file_path.clone()),
                                 callee_name: reference.name.clone(),
                                 kind: UnresolvedKind::Call,
-                                resolution: Resolution::Unresolved {
+                                resolution: Arc::new(Resolution::Unresolved {
                                     reason: format!("`{}` extracts no calls", ext.language),
-                                },
+                                }),
                                 class: UnresolvedClass::Unresolved,
                                 receiver: reference.receiver_expr.clone(),
                                 site: Some(SiteBytes::of(&reference.span)),
@@ -2810,7 +2815,7 @@ impl Resolver {
                         source_symbol,
                         callee_name: name.to_string(),
                         kind: UnresolvedKind::Reference,
-                        resolution: Resolution::Unresolved {
+                        resolution: Arc::new(Resolution::Unresolved {
                             reason: java_reason.or(csharp_ref_reason).unwrap_or_else(|| {
                                 format!(
                                     "no resolution rung matched {:?} reference {:?} in {} family {:?}{}",
@@ -2825,7 +2830,7 @@ impl Resolver {
                                     }
                                 )
                             }),
-                        },
+                        }),
                         class: csharp_ref_class.unwrap_or(class),
                         receiver: reference.receiver_expr.clone(),
                         site: Some(SiteBytes::of(&reference.span)),
@@ -2872,13 +2877,13 @@ impl Resolver {
                                 source_symbol: route_source.clone(),
                                 callee_name: entry.name.clone(),
                                 kind: UnresolvedKind::Route,
-                                resolution: Resolution::Unresolved {
+                                resolution: Arc::new(Resolution::Unresolved {
                                     reason: format!(
                                         "route middleware {:?} in {} comes from external \
                                          module {module:?}",
                                         entry.expression, ext.file_path
                                     ),
-                                },
+                                }),
                                 class: UnresolvedClass::External {
                                     module: module.clone(),
                                 },
@@ -2910,13 +2915,13 @@ impl Resolver {
                                 source_symbol: route_source.clone(),
                                 callee_name: entry.name.clone(),
                                 kind: UnresolvedKind::Route,
-                                resolution: Resolution::Unresolved {
+                                resolution: Arc::new(Resolution::Unresolved {
                                     reason: format!(
                                         "route middleware {:?} in {} bound to none of {} \
                                          same-family candidates",
                                         entry.expression, ext.file_path, candidate_count
                                     ),
-                                },
+                                }),
                                 class: UnresolvedClass::Unresolved,
                                 receiver: entry.qualifier.clone(),
                                 site: None,
@@ -2985,13 +2990,13 @@ impl Resolver {
                             source_symbol: route_source,
                             callee_name: route.handler_name.clone(),
                             kind: UnresolvedKind::Route,
-                            resolution: Resolution::Unresolved {
+                            resolution: Arc::new(Resolution::Unresolved {
                                 reason: format!(
                                     "route handler {:?} in {} bound to none of {} \
                                      same-family candidates",
                                     route.handler_name, ext.file_path, candidate_count
                                 ),
-                            },
+                            }),
                             class: UnresolvedClass::Unresolved,
                             receiver: None,
                             site: None,
@@ -3019,7 +3024,7 @@ impl Resolver {
                         Some(route.framework.clone()),
                     ));
                 }
-                Ok((edges, unresolved, package_groups))
+                Ok(Some((edges, unresolved, package_groups)))
             })
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -3034,33 +3039,60 @@ impl Resolver {
             }
         };
 
+        // Pre-size merged vectors once so merging reused and freshly resolved
+        // files does not trigger repeated doubling reallocations.
+        let mut total_edges = 0usize;
+        let mut total_unresolved = 0usize;
+        for (ext, per) in extractions.iter().zip(&per_file) {
+            match per {
+                None => {
+                    if let Some(cached) = reused.get(&ext.file_path) {
+                        total_edges += cached.edges.len();
+                        total_unresolved += cached.unresolved.len();
+                    }
+                }
+                Some((file_edges, file_unresolved, _)) => {
+                    total_edges += file_edges.len();
+                    total_unresolved += file_unresolved.len();
+                }
+            }
+        }
+
         // Snapshot freshly resolved files before the post-pass mutates the
         // merged edge list. `Arc` payloads are shared; the owned strings are
-        // copied. Reused files are not copied into `produced`.
+        // copied. Reused files are moved directly out of `reused` without
+        // cloning and are not copied into `produced`.
         let mut produced: BTreeMap<String, ReusedFileResolution> = BTreeMap::new();
-        let mut edges: Vec<ResolvedEdge> = Vec::new();
-        let mut unresolved: Vec<UnresolvedReference> = Vec::new();
+        let mut edges: Vec<ResolvedEdge> = Vec::with_capacity(total_edges);
+        let mut unresolved: Vec<UnresolvedReference> = Vec::with_capacity(total_unresolved);
         let mut package_groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (ext, (file_edges, file_unresolved, file_packages)) in extractions.iter().zip(per_file)
-        {
-            let hit = reused
-                .get(&ext.file_path)
-                .is_some_and(|cached| cached.content_hash == ext.content_hash);
-            if !hit {
-                produced.insert(
-                    ext.file_path.clone(),
-                    ReusedFileResolution {
-                        content_hash: ext.content_hash,
-                        edges: file_edges.clone(),
-                        unresolved: file_unresolved.clone(),
-                        package_groups: file_packages.clone(),
-                    },
-                );
-            }
-            edges.extend(file_edges);
-            unresolved.extend(file_unresolved);
-            for (package, files) in file_packages {
-                package_groups.entry(package).or_default().extend(files);
+        for (ext, per) in extractions.iter().zip(per_file) {
+            match per {
+                None => {
+                    if let Some(cached) = reused.remove(&ext.file_path) {
+                        edges.extend(cached.edges);
+                        unresolved.extend(cached.unresolved);
+                        for (package, files) in cached.package_groups {
+                            package_groups.entry(package).or_default().extend(files);
+                        }
+                    }
+                }
+                Some((file_edges, file_unresolved, file_packages)) => {
+                    produced.insert(
+                        ext.file_path.clone(),
+                        ReusedFileResolution {
+                            content_hash: ext.content_hash,
+                            edges: file_edges.clone(),
+                            unresolved: file_unresolved.clone(),
+                            package_groups: file_packages.clone(),
+                        },
+                    );
+                    edges.extend(file_edges);
+                    unresolved.extend(file_unresolved);
+                    for (package, files) in file_packages {
+                        package_groups.entry(package).or_default().extend(files);
+                    }
+                }
             }
         }
 

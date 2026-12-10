@@ -206,8 +206,7 @@ fn call_confidence_reflects_how_the_callee_was_found() {
         .iter()
         .find(|row| row.callee_name == "shared")
         .expect("the ambiguous site is recorded in the ledger");
-    assert!(matches!(
-        &row.resolution,
+    assert!(matches!(row.resolution.as_ref(),
         Resolution::AmbiguousGlobal { candidates, .. } if candidates.len() == 2
     ));
     assert_eq!(row.class, UnresolvedClass::Unresolved);
