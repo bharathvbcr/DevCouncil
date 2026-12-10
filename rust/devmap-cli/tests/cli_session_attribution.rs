@@ -409,6 +409,49 @@ fn status_and_doctor_report_session_log_warning_at_cap_and_null_below() {
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
 
+#[test]
+fn doctor_warns_on_zero_query_session_reports_and_stays_read_only() {
+    let (repo, home) = scratch("doctor-zero-query");
+    let db = build_fixture_repo(&repo, &home);
+
+    // Before any session reports exist, doctor returns null and does not create sessions/.
+    assert!(!sessions_dir(&db).exists());
+    let before = parse_one_json(
+        &run_devmap(&repo, &home, None, &["--json", "doctor"]),
+        "doctor before reports",
+    );
+    assert!(before["session_telemetry_warning"].is_null(), "{before}");
+    assert!(
+        !sessions_dir(&db).exists(),
+        "doctor must stay read-only and never create sessions/"
+    );
+
+    // Generate a zero-query session report.
+    let report_out = run_devmap(
+        &repo,
+        &home,
+        None,
+        &["--json", "session-report", "--session-id", "quiet-sess"],
+    );
+    assert!(
+        report_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report_out.stderr)
+    );
+
+    let after = parse_one_json(
+        &run_devmap(&repo, &home, None, &["--json", "doctor"]),
+        "doctor after zero-query report",
+    );
+    let warning = after["session_telemetry_warning"]
+        .as_str()
+        .expect("expected session_telemetry_warning after zero-query session report");
+    assert!(warning.contains("1 of the 1"), "{warning}");
+    assert!(warning.contains("zero DevMap queries"), "{warning}");
+
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
 /// The live log's file name under its sessions directory, as the platform
 /// spells a path: the warning names the file with the native separator.
 fn live_log_suffix() -> String {
