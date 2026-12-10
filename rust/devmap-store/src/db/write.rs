@@ -1592,20 +1592,41 @@ impl Store {
         // nothing outside a test does that: the only `UPDATE` either ranged
         // table takes in this crate sets `valid_to`, twice, in this function.
         // A row's content is written by its `INSERT` and never again.
-        let mut live_edge_rows: std::collections::HashMap<u32, u64> = fresh_edge_digests
-            .keys()
-            .map(|file_id| (*file_id, 0))
-            .collect();
+        let mut edge_global_count_matches = false;
+        let mut live_edge_rows: std::collections::HashMap<u32, u64> =
+            std::collections::HashMap::new();
         if scope_by_digest {
-            let mut stmt =
-                tx.prepare("SELECT source_file_id FROM edge_rows WHERE valid_to IS NULL")?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                // A file this build resolved nothing for is not a candidate to
-                // skip, so its live rows need no count — the scan below
-                // compares and closes them either way.
-                if let Some(count) = live_edge_rows.get_mut(&row.get::<_, u32>(0)?) {
-                    *count += 1;
+            let expected_live_edges: u64 = stored_edge_digests
+                .values()
+                .map(|digest| digest.rows)
+                .fold(0u64, u64::saturating_add);
+            // Compute live edge count via covering indexes (`idx_edge_rows_source`
+            // and `idx_edge_rows_closed`) to avoid a full table scan of `edge_rows`.
+            let total_edges: i64 =
+                tx.query_row("SELECT COUNT(*) FROM edge_rows", [], |row| row.get(0))?;
+            let closed_edges: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM edge_rows WHERE valid_to IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )?;
+            let actual_live_edges = total_edges.saturating_sub(closed_edges).max(0) as u64;
+            if actual_live_edges == expected_live_edges {
+                edge_global_count_matches = true;
+            } else {
+                live_edge_rows = fresh_edge_digests
+                    .keys()
+                    .map(|file_id| (*file_id, 0))
+                    .collect();
+                let mut stmt =
+                    tx.prepare("SELECT source_file_id FROM edge_rows WHERE valid_to IS NULL")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    // A file this build resolved nothing for is not a candidate to
+                    // skip, so its live rows need no count — the scan below
+                    // compares and closes them either way.
+                    if let Some(count) = live_edge_rows.get_mut(&row.get::<_, u32>(0)?) {
+                        *count += 1;
+                    }
                 }
             }
         }
@@ -1620,7 +1641,8 @@ impl Store {
                 .iter()
                 .filter(|(file_id, fresh)| {
                     stored_edge_digests.get(file_id) == Some(*fresh)
-                        && live_edge_rows.get(file_id) == Some(&fresh.rows)
+                        && (edge_global_count_matches
+                            || live_edge_rows.get(file_id) == Some(&fresh.rows))
                 })
                 .map(|(file_id, _)| *file_id)
                 .collect()
@@ -1674,21 +1696,10 @@ impl Store {
         // ids that need closing, not a second copy of the generation.
         let mut close_edges: Vec<i64> = Vec::new();
         {
-            let mut stmt = tx.prepare(
-                "SELECT edge_id, source_file_id, target_file_id, source_symbol,
-                        target_symbol, edge_kind, confidence, resolution, candidate_total
-                 FROM edge_rows WHERE valid_to IS NULL",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                // The partition column first, and on its own. A row belonging
-                // to an unchanged file costs one integer decode here instead of
-                // the four string allocations, the hash and the field-by-field
-                // comparison below — measured at 51 ms of the 68 ms this loop
-                // spent on 107,257 rows.
+            let mut process_edge_row = |row: &rusqlite::Row<'_>| -> Result<()> {
                 let source_file_id: u32 = row.get(1)?;
                 if unchanged_edge_files.contains(&source_file_id) {
-                    continue;
+                    return Ok(());
                 }
                 let edge_id: i64 = row.get(0)?;
                 let live = EdgeTuple {
@@ -1718,6 +1729,49 @@ impl Store {
                 );
                 if !still_valid {
                     close_edges.push(edge_id);
+                }
+                Ok(())
+            };
+            if scope_by_digest && edge_global_count_matches {
+                let (changed_live_files, total_stored_live_files) =
+                    select_changed_live_files(&stored_edge_digests, &unchanged_edge_files);
+                if changed_live_files.is_empty() {
+                    // Every previously-live edge file is unchanged.
+                } else if should_use_full_scan(changed_live_files.len(), total_stored_live_files) {
+                    let mut stmt = tx.prepare(
+                        "SELECT edge_id, source_file_id, target_file_id, source_symbol,
+                                target_symbol, edge_kind, confidence, resolution, candidate_total
+                         FROM edge_rows WHERE valid_to IS NULL",
+                    )?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(row) = rows.next()? {
+                        process_edge_row(row)?;
+                    }
+                } else {
+                    for chunk in changed_live_files.chunks(SCOPED_IN_CHUNK_SIZE) {
+                        let sql = format!(
+                            "SELECT edge_id, source_file_id, target_file_id, source_symbol,
+                                    target_symbol, edge_kind, confidence, resolution, candidate_total
+                             FROM edge_rows
+                             WHERE source_file_id IN ({}) AND valid_to IS NULL",
+                            placeholders(chunk.len()),
+                        );
+                        let mut stmt = tx.prepare(&sql)?;
+                        let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
+                        while let Some(row) = rows.next()? {
+                            process_edge_row(row)?;
+                        }
+                    }
+                }
+            } else {
+                let mut stmt = tx.prepare(
+                    "SELECT edge_id, source_file_id, target_file_id, source_symbol,
+                            target_symbol, edge_kind, confidence, resolution, candidate_total
+                     FROM edge_rows WHERE valid_to IS NULL",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    process_edge_row(row)?;
                 }
             }
         }
@@ -2117,12 +2171,101 @@ impl Store {
             // texts over 605,844 rows on the GitPulse corpus), so the map does
             // not rehash its way up from empty; a corpus with more distinct
             // texts than that still grows normally.
-            let mut slot_of_text: std::collections::HashMap<std::rc::Rc<str>, u32> =
-                std::collections::HashMap::with_capacity(resolution.unresolved.len() / 4);
-            let mut slot_text: Vec<std::rc::Rc<str>> = Vec::new();
-            let mut reason_slots: Vec<u32> = Vec::with_capacity(resolution.unresolved.len());
-            let mut class_slots: Vec<u32> = Vec::with_capacity(resolution.unresolved.len());
+            // Resolve `source_file_id` for every unresolved entry first so that
+            // incremental writes can fold per-file digests directly from
+            // in-memory strings and skip touching `unresolved_texts` for
+            // unchanged files.
             let mut source_ids: Vec<u32> = Vec::with_capacity(resolution.unresolved.len());
+            {
+                // Consecutive rows overwhelmingly share a source file — the
+                // resolver emits per file — so one remembered path answers
+                // almost every lookup without hashing forty bytes again.
+                let mut last_path: Option<(&str, u32)> = None;
+                for unresolved in &resolution.unresolved {
+                    let path = unresolved.source_file.as_str();
+                    let file_id = match last_path {
+                        Some((seen, id)) if seen == path => id,
+                        _ => {
+                            let id = Self::ensure_path_id_cached(&tx, &mut path_ids, path)?;
+                            last_path = Some((path, id));
+                            id
+                        }
+                    };
+                    source_ids.push(file_id);
+                }
+            }
+
+            // On incremental writes, fold per-file digests directly from
+            // in-memory `resolution.unresolved` entries before interning any
+            // texts into `unresolved_texts`.
+            if scope_by_digest {
+                fresh_unresolved_digests = fold_unresolved_digests(&source_ids, resolution);
+            }
+
+            // Global live-row count check via covering indexes (`idx_unresolved_rows_callee`
+            // via SQLite's fast `Count` opcode minus `idx_unresolved_rows_closed`),
+            // falling back to a per-file live-row count scan only on mismatch.
+            let mut unresolved_global_count_matches = false;
+            let mut live_unresolved_rows: std::collections::HashMap<u32, u64> =
+                std::collections::HashMap::new();
+            if scope_by_digest {
+                let expected_live_unresolved: u64 = stored_unresolved_digests
+                    .values()
+                    .map(|digest| digest.rows)
+                    .fold(0u64, u64::saturating_add);
+                let total_unresolved: i64 =
+                    tx.query_row("SELECT COUNT(*) FROM unresolved_rows", [], |row| row.get(0))?;
+                let closed_unresolved: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM unresolved_rows WHERE valid_to IS NOT NULL",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let actual_live_unresolved =
+                    total_unresolved.saturating_sub(closed_unresolved).max(0) as u64;
+                if actual_live_unresolved == expected_live_unresolved {
+                    unresolved_global_count_matches = true;
+                } else {
+                    live_unresolved_rows = fresh_unresolved_digests
+                        .keys()
+                        .map(|file_id| (*file_id, 0))
+                        .collect();
+                    let mut stmt = tx.prepare(
+                        "SELECT source_file_id FROM unresolved_rows WHERE valid_to IS NULL",
+                    )?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(row) = rows.next()? {
+                        if let Some(count) = live_unresolved_rows.get_mut(&row.get::<_, u32>(0)?) {
+                            *count += 1;
+                        }
+                    }
+                }
+            }
+            let unchanged_unresolved_files: std::collections::HashSet<u32> = if scope_by_digest {
+                fresh_unresolved_digests
+                    .iter()
+                    .filter(|(file_id, fresh)| {
+                        stored_unresolved_digests.get(*file_id) == Some(*fresh)
+                            && (unresolved_global_count_matches
+                                || live_unresolved_rows.get(*file_id) == Some(&fresh.rows))
+                    })
+                    .map(|(file_id, _)| *file_id)
+                    .collect()
+            } else {
+                std::collections::HashSet::new()
+            };
+
+            const UNASSIGNED: i64 = i64::MIN;
+            const UNASSIGNED_SLOT: u32 = u32::MAX;
+            let slot_hint = if scope_by_digest {
+                0
+            } else {
+                resolution.unresolved.len() / 4
+            };
+            let mut slot_of_text: std::collections::HashMap<std::rc::Rc<str>, u32> =
+                std::collections::HashMap::with_capacity(slot_hint);
+            let mut slot_text: Vec<std::rc::Rc<str>> = Vec::new();
+            let mut reason_slots: Vec<u32> = vec![UNASSIGNED_SLOT; resolution.unresolved.len()];
+            let mut class_slots: Vec<u32> = vec![UNASSIGNED_SLOT; resolution.unresolved.len()];
             {
                 let mut scratch = String::new();
                 let slot_for =
@@ -2136,50 +2279,24 @@ impl Store {
                         let slot = u32::try_from(slot_text.len()).map_err(|_| {
                             refusal("unresolved ledger text count exceeds u32 slot capacity")
                         })?;
+                        if slot == UNASSIGNED_SLOT {
+                            return Err(refusal(
+                                "unresolved ledger text count exceeds u32 slot capacity",
+                            ));
+                        }
                         let owned: std::rc::Rc<str> = std::rc::Rc::from(text);
                         slot_text.push(std::rc::Rc::clone(&owned));
                         slot_of_text.insert(owned, slot);
                         Ok(slot)
                     };
-                // `class.label()` is a `&'static str` over a handful of
-                // variants, so its slot is memoised on the identity of the
-                // static the enum hands back rather than re-hashed 181,163
-                // times. A linear scan of at most a dozen keys beats hashing
-                // even a short string.
-                //
-                // The key is (pointer, length) and not the pointer alone. A
-                // pointer alone is only a unique key for these labels while no
-                // label is a prefix of another: `&'static str` carries no
-                // terminator, so nothing stops a toolchain from placing
-                // `"external"` at the same address as the start of a longer
-                // `"external_module"`, and then two classes would share a
-                // memo entry and every row of one would be stored with the
-                // other's text. That is not a bug today — the eight labels are
-                // pairwise non-prefix, and no rustc release is known to merge
-                // string literals this way — but it is an assumption about a
-                // toolchain, held by a `match` arm in another crate, that
-                // nothing would restate if a ninth label were added.
-                // Comparing the length too costs one `usize` compare and owes
-                // the assumption nothing.
-                //
-                // Both halves were classified by mutation rather than argued.
-                // Reverting this key to the pointer alone leaves the suite
-                // green, so the length is defensive and not load-bearing today.
-                // Making the memo return one slot for every class -- what a
-                // pointer collision would actually do -- fails exactly one test
-                // in the crate, `every_unresolved_class_keeps_its_own_label` in
-                // `tests/ledger_write.rs`, and the other six in that file pass
-                // with all eight classes stored as `builtin`. That test is the
-                // behavioural half of this comment, and it is load-bearing.
                 let mut class_memo: Vec<((*const u8, usize), u32)> = Vec::new();
                 let mut by_reason: std::collections::HashMap<std::rc::Rc<str>, u32> =
-                    std::collections::HashMap::with_capacity(resolution.unresolved.len() / 4);
-                // Consecutive rows overwhelmingly share a source file — the
-                // resolver emits per file — so one remembered path answers
-                // almost every lookup without hashing forty bytes again.
-                let mut last_path: Option<(&str, u32)> = None;
+                    std::collections::HashMap::with_capacity(slot_hint);
 
-                for unresolved in &resolution.unresolved {
+                for (index, unresolved) in resolution.unresolved.iter().enumerate() {
+                    if unchanged_unresolved_files.contains(&source_ids[index]) {
+                        continue;
+                    }
                     use std::fmt::Write as _;
                     let reason_slot = match &unresolved.resolution {
                         devmap_resolve::model::Resolution::Unresolved { reason } => {
@@ -2199,7 +2316,7 @@ impl Store {
                             slot_for(&scratch, &mut slot_of_text, &mut slot_text)?
                         }
                     };
-                    reason_slots.push(reason_slot);
+                    reason_slots[index] = reason_slot;
 
                     let label = unresolved.class.label();
                     let key = (label.as_ptr(), label.len());
@@ -2211,38 +2328,37 @@ impl Store {
                             slot
                         }
                     };
-                    class_slots.push(class_slot);
-
-                    let path = unresolved.source_file.as_str();
-                    let file_id = match last_path {
-                        Some((seen, id)) if seen == path => id,
-                        _ => {
-                            let id = Self::ensure_path_id_cached(&tx, &mut path_ids, path)?;
-                            last_path = Some((path, id));
-                            id
-                        }
-                    };
-                    source_ids.push(file_id);
+                    class_slots[index] = class_slot;
                 }
             }
 
-            // The persisted pool answers for every slot it already holds; the
-            // rest are inserted in sorted order. No `unresolved_texts` row is
-            // written between the slotting above and this point, so reading the
-            // pool here sees what it saw when it was read first.
-            const UNASSIGNED: i64 = i64::MIN;
+            // Look up or insert only the texts belonging to changed files.
+            // On incremental writes with a bounded number of distinct texts,
+            // point-lookup via the `UNIQUE(text)` autoindex avoids scanning
+            // the entire `unresolved_texts` table.
             let mut slot_ids: Vec<i64> = vec![UNASSIGNED; slot_text.len()];
-            {
-                let mut stmt = tx.prepare("SELECT id, text FROM unresolved_texts")?;
-                let mut rows = stmt.query([])?;
-                while let Some(row) = rows.next()? {
-                    let text = row.get_ref(1)?.as_str()?;
-                    if let Some(slot) = slot_of_text.get(text) {
-                        slot_ids[*slot as usize] = row.get(0)?;
+            if !slot_text.is_empty() {
+                if scope_by_digest && slot_text.len() <= INCREMENTAL_TEXT_LOOKUP_LIMIT {
+                    let mut lookup =
+                        tx.prepare_cached("SELECT id FROM unresolved_texts WHERE text = ?1")?;
+                    for (slot, text) in slot_text.iter().enumerate() {
+                        if let Some(id) = lookup
+                            .query_row(params![text.as_ref()], |row| row.get::<_, i64>(0))
+                            .optional()?
+                        {
+                            slot_ids[slot] = id;
+                        }
+                    }
+                } else {
+                    let mut stmt = tx.prepare("SELECT id, text FROM unresolved_texts")?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(row) = rows.next()? {
+                        let text = row.get_ref(1)?.as_str()?;
+                        if let Some(slot) = slot_of_text.get(text) {
+                            slot_ids[*slot as usize] = row.get(0)?;
+                        }
                     }
                 }
-            }
-            {
                 let mut fresh: Vec<u32> = (0..slot_text.len() as u32)
                     .filter(|slot| slot_ids[*slot as usize] == UNASSIGNED)
                     .collect();
@@ -2250,76 +2366,35 @@ impl Store {
                     slot_text[*left as usize].cmp(&slot_text[*right as usize])
                 });
                 insert_fresh_texts(&tx, &slot_text, &fresh, &mut slot_ids)?;
-            }
-            if slot_ids.contains(&UNASSIGNED) {
-                return Err(refusal(
-                    "an interned ledger text has no id after its own insert",
-                ));
+                if slot_ids.contains(&UNASSIGNED) {
+                    return Err(refusal(
+                        "an interned ledger text has no id after its own insert",
+                    ));
+                }
             }
             let reason_ids: Vec<i64> = reason_slots
                 .iter()
-                .map(|slot| slot_ids[*slot as usize])
+                .map(|&slot| {
+                    if slot == UNASSIGNED_SLOT {
+                        UNASSIGNED
+                    } else {
+                        slot_ids[slot as usize]
+                    }
+                })
                 .collect();
             let class_ids: Vec<i64> = class_slots
                 .iter()
-                .map(|slot| slot_ids[*slot as usize])
+                .map(|&slot| {
+                    if slot == UNASSIGNED_SLOT {
+                        UNASSIGNED
+                    } else {
+                        slot_ids[slot as usize]
+                    }
+                })
                 .collect();
 
             let unresolved_tuple = |index: usize| -> UnresolvedTuple<'_> {
                 unresolved_tuple_at(index, &source_ids, &reason_ids, &class_ids, resolution)
-            };
-            // The same per-file digest the edges get, and keyed the same way
-            // since v22. Before it, this relation stored its path as text and
-            // keyed by that, so the two halves of one digest row were reached
-            // by two different keys.
-            //
-            // A cold write (`scope_by_digest` false) does not compare the fold
-            // until after this charge, when the digest row is stored for the
-            // next build. Folding it on this thread first is about 31 ms that
-            // the insert does not depend on. That path folds on a second
-            // thread during the insert, still inside this charge. A thread
-            // the OS will not give is not an error: the fold then runs on
-            // this thread after the insert, still inside this charge. The
-            // compare path folds here, because the unchanged-file set is the
-            // fold.
-            if scope_by_digest {
-                fresh_unresolved_digests =
-                    fold_unresolved_digests(&source_ids, &reason_ids, &class_ids, resolution);
-            }
-            // The ledger's half of the check the edge pass documents: the rows
-            // are asked how many of them there are, so a row deleted behind the
-            // write path is never mistaken for a row still stored.
-            //
-            // The map is seeded from the fresh file ids and only ever
-            // incremented through `get_mut`, so the `u32` off the row answers it
-            // and nothing allocates. Since v22 the row carries the id, so this
-            // no longer reads a path out of every live row to look it up.
-            let mut live_unresolved_rows: std::collections::HashMap<u32, u64> =
-                fresh_unresolved_digests
-                    .keys()
-                    .map(|file_id| (*file_id, 0))
-                    .collect();
-            if scope_by_digest {
-                let mut stmt = tx
-                    .prepare("SELECT source_file_id FROM unresolved_rows WHERE valid_to IS NULL")?;
-                let mut rows = stmt.query([])?;
-                while let Some(row) = rows.next()? {
-                    if let Some(count) = live_unresolved_rows.get_mut(&row.get::<_, u32>(0)?) {
-                        *count += 1;
-                    }
-                }
-            }
-            let unchanged_unresolved_files: std::collections::HashSet<u32> = if scope_by_digest {
-                fresh_unresolved_digests
-                    .iter()
-                    .filter(|(file_id, fresh)| {
-                        stored_unresolved_digests.get(*file_id) == Some(*fresh)
-                            && live_unresolved_rows.get(*file_id) == Some(&fresh.rows)
-                    })
-                    .map(|(file_id, _)| *file_id)
-                    .collect()
-            } else {
-                std::collections::HashSet::new()
             };
 
             // One closure for the bucketing and the search, for the reason the
@@ -2333,19 +2408,6 @@ impl Store {
             };
             // Built on the first live row that reaches the comparison, not
             // ahead of it.
-            //
-            // The index exists only to answer "is this stored row still one of
-            // ours", so a write with no live row to ask about never needs it —
-            // and that is exactly the cold build, where the table is empty and
-            // every one of this repository's 180,679 identities was formatted,
-            // hashed and chained into a structure nothing then queried. Measured
-            // at 93 ms of a 505 ms ledger write, on the path that is already the
-            // slowest one.
-            //
-            // Lazy rather than a `SELECT EXISTS` guard: the emptiness that
-            // matters is not "are there live rows" but "does any live row
-            // survive the `unchanged_unresolved_files` filter below", which a
-            // count cannot answer without doing the scan twice.
             let mut ledger_index: Option<(std::collections::HashMap<u64, u32>, Vec<u32>)> = None;
             let mut ledger_matched: Vec<bool> = source_ids
                 .iter()
@@ -2354,27 +2416,12 @@ impl Store {
 
             let mut close_rows: Vec<i64> = Vec::new();
             {
-                let mut stmt = tx.prepare(
-                    "SELECT unresolved_id, source_file_id, source_symbol, callee_name, reason_id,
-                            classification_id, receiver
-                     FROM unresolved_rows WHERE valid_to IS NULL",
-                )?;
-                let mut rows = stmt.query([])?;
-                while let Some(row) = rows.next()? {
-                    // The partition column is an integer since v22, so the
-                    // membership test is a `u32` compare. It used to read the
-                    // path text out of every live row and hash it — 181,163
-                    // string reads to decide which rows were even in scope —
-                    // and needed `get_ref` to avoid owning a `String` for each.
+                let mut process_unresolved_row = |row: &rusqlite::Row<'_>| -> Result<()> {
                     let source_file_id: u32 = row.get(1)?;
                     if unchanged_unresolved_files.contains(&source_file_id) {
-                        continue;
+                        return Ok(());
                     }
                     let unresolved_id: i64 = row.get(0)?;
-                    // Two of the three remaining owned `String`s went with the
-                    // same change: `reason` averaged 130 bytes a row and is now
-                    // an id. What is left is the symbol and callee, which are
-                    // this row's own text and belong in it.
                     let live = UnresolvedTuple {
                         source_file_id,
                         source_symbol: std::borrow::Cow::Owned(row.get(2)?),
@@ -2397,6 +2444,54 @@ impl Store {
                     );
                     if !still_valid {
                         close_rows.push(unresolved_id);
+                    }
+                    Ok(())
+                };
+                if scope_by_digest && unresolved_global_count_matches {
+                    let (changed_live_files, total_stored_live_files) = select_changed_live_files(
+                        &stored_unresolved_digests,
+                        &unchanged_unresolved_files,
+                    );
+                    if changed_live_files.is_empty() {
+                        // Every previously-live unresolved file is unchanged.
+                    } else if should_use_full_scan(
+                        changed_live_files.len(),
+                        total_stored_live_files,
+                    ) {
+                        let mut stmt = tx.prepare(
+                            "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
+                                    reason_id, classification_id, receiver
+                             FROM unresolved_rows WHERE valid_to IS NULL",
+                        )?;
+                        let mut rows = stmt.query([])?;
+                        while let Some(row) = rows.next()? {
+                            process_unresolved_row(row)?;
+                        }
+                    } else {
+                        for chunk in changed_live_files.chunks(SCOPED_IN_CHUNK_SIZE) {
+                            let sql = format!(
+                                "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
+                                        reason_id, classification_id, receiver
+                                 FROM unresolved_rows
+                                 WHERE source_file_id IN ({}) AND valid_to IS NULL",
+                                placeholders(chunk.len()),
+                            );
+                            let mut stmt = tx.prepare(&sql)?;
+                            let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
+                            while let Some(row) = rows.next()? {
+                                process_unresolved_row(row)?;
+                            }
+                        }
+                    }
+                } else {
+                    let mut stmt = tx.prepare(
+                        "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
+                                reason_id, classification_id, receiver
+                         FROM unresolved_rows WHERE valid_to IS NULL",
+                    )?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(row) = rows.next()? {
+                        process_unresolved_row(row)?;
                     }
                 }
             }
@@ -2492,14 +2587,17 @@ impl Store {
                 [],
                 |row| row.get(0),
             )?;
-            let rebuild_callee_index = inserting && ledger_table_empty;
+            let rebuild_ledger_indexes = inserting && ledger_table_empty;
             let insert_rows = |tx: &rusqlite::Transaction<'_>| -> Result<()> {
                 if !inserting {
                     return Ok(());
                 }
-                if rebuild_callee_index {
+                if rebuild_ledger_indexes {
                     tx.prepare_cached(UNRESOLVED_INSERT_SQL)?.discard();
-                    tx.execute_batch("DROP INDEX IF EXISTS idx_unresolved_rows_callee")?;
+                    tx.execute_batch(
+                        "DROP INDEX IF EXISTS idx_unresolved_rows_callee;
+                         DROP INDEX IF EXISTS idx_unresolved_rows_live_source;",
+                    )?;
                 }
                 write_unresolved_rows(
                     tx,
@@ -2510,8 +2608,9 @@ impl Store {
                     resolution,
                     gen_id,
                 )?;
-                if rebuild_callee_index {
+                if rebuild_ledger_indexes {
                     tx.execute_batch(crate::schema::MIGRATION_V23_TO_V24)?;
+                    tx.execute_batch(crate::schema::MIGRATION_V30_TO_V31)?;
                 }
                 Ok(())
             };
@@ -2522,14 +2621,7 @@ impl Store {
                     // contract as the payload workers above: keep the write.
                     let worker = std::thread::Builder::new()
                         .name("devmap-ledger-digest".to_string())
-                        .spawn_scoped(scope, || {
-                            fold_unresolved_digests(
-                                &source_ids,
-                                &reason_ids,
-                                &class_ids,
-                                resolution,
-                            )
-                        });
+                        .spawn_scoped(scope, || fold_unresolved_digests(&source_ids, resolution));
                     match worker {
                         Ok(handle) => {
                             let inserted = insert_rows(&tx);
@@ -2540,12 +2632,8 @@ impl Store {
                         }
                         Err(_) => {
                             let inserted = insert_rows(&tx);
-                            fresh_unresolved_digests = fold_unresolved_digests(
-                                &source_ids,
-                                &reason_ids,
-                                &class_ids,
-                                resolution,
-                            );
+                            fresh_unresolved_digests =
+                                fold_unresolved_digests(&source_ids, resolution);
                             inserted
                         }
                     }
@@ -2818,6 +2906,53 @@ impl Store {
 }
 
 #[cfg(feature = "parse")]
+const SCOPED_IN_CHUNK_SIZE: usize = 500;
+
+#[cfg(feature = "parse")]
+const SCOPED_FULL_SCAN_MIN_CHANGED: usize = 50;
+
+#[cfg(feature = "parse")]
+const INCREMENTAL_TEXT_LOOKUP_LIMIT: usize = 20_000;
+
+#[cfg(feature = "parse")]
+fn placeholders(count: usize) -> String {
+    debug_assert!(count > 0);
+    let mut sql = String::with_capacity(count * 2 - 1);
+    for idx in 0..count {
+        if idx > 0 {
+            sql.push(',');
+        }
+        sql.push('?');
+    }
+    sql
+}
+
+#[cfg(feature = "parse")]
+fn select_changed_live_files(
+    stored_digests: &std::collections::HashMap<u32, RowSetDigest>,
+    unchanged_files: &std::collections::HashSet<u32>,
+) -> (Vec<u32>, usize) {
+    let mut changed = Vec::new();
+    let mut total_live = 0usize;
+    for (&file_id, digest) in stored_digests {
+        if digest.rows == 0 {
+            continue;
+        }
+        total_live += 1;
+        if !unchanged_files.contains(&file_id) {
+            changed.push(file_id);
+        }
+    }
+    changed.sort_unstable();
+    (changed, total_live)
+}
+
+#[cfg(feature = "parse")]
+fn should_use_full_scan(changed_len: usize, total_stored_live_files: usize) -> bool {
+    changed_len > SCOPED_FULL_SCAN_MIN_CHANGED && changed_len * 2 > total_stored_live_files
+}
+
+#[cfg(feature = "parse")]
 const UNRESOLVED_INSERT_SQL: &str = "INSERT INTO unresolved_rows
                  (source_file_id, source_symbol, callee_name, reason_id, classification_id,
                   receiver, valid_from, valid_to)
@@ -2832,6 +2967,8 @@ fn unresolved_tuple_at<'a>(
     resolution: &'a devmap_resolve::model::ResolutionResult,
 ) -> UnresolvedTuple<'a> {
     let unresolved = &resolution.unresolved[index];
+    debug_assert_ne!(reason_ids[index], i64::MIN);
+    debug_assert_ne!(class_ids[index], i64::MIN);
     UnresolvedTuple {
         source_file_id: source_ids[index],
         source_symbol: std::borrow::Cow::Borrowed(unresolved.source_symbol.as_str()),
@@ -2846,21 +2983,52 @@ fn unresolved_tuple_at<'a>(
 }
 
 #[cfg(feature = "parse")]
+#[derive(Hash)]
+enum UnresolvedReasonDigest<'a> {
+    Unresolved(&'a str),
+    Other(&'a str),
+}
+
+#[cfg(feature = "parse")]
+#[derive(Hash)]
+struct UnresolvedDigestTuple<'a> {
+    source_file_id: u32,
+    source_symbol: &'a str,
+    callee_name: &'a str,
+    reason: UnresolvedReasonDigest<'a>,
+    classification: &'a str,
+    receiver: Option<&'a str>,
+}
+
+#[cfg(feature = "parse")]
 fn fold_unresolved_digests(
     source_ids: &[u32],
-    reason_ids: &[i64],
-    class_ids: &[i64],
     resolution: &devmap_resolve::model::ResolutionResult,
 ) -> std::collections::HashMap<u32, RowSetDigest> {
+    use std::fmt::Write as _;
     let mut digests: std::collections::HashMap<u32, RowSetDigest> =
         std::collections::HashMap::new();
-    for index in 0..source_ids.len() {
-        digests
-            .entry(source_ids[index])
-            .or_default()
-            .absorb(&unresolved_tuple_at(
-                index, source_ids, reason_ids, class_ids, resolution,
-            ));
+    let mut scratch = String::new();
+    for (index, unresolved) in resolution.unresolved.iter().enumerate() {
+        let reason = match &unresolved.resolution {
+            devmap_resolve::model::Resolution::Unresolved { reason } => {
+                UnresolvedReasonDigest::Unresolved(reason.as_str())
+            }
+            other => {
+                scratch.clear();
+                let _ = write!(scratch, "{other:?}");
+                UnresolvedReasonDigest::Other(scratch.as_str())
+            }
+        };
+        let tuple = UnresolvedDigestTuple {
+            source_file_id: source_ids[index],
+            source_symbol: unresolved.source_symbol.as_str(),
+            callee_name: unresolved.callee_name.as_str(),
+            reason,
+            classification: unresolved.class.label(),
+            receiver: unresolved.receiver.as_deref(),
+        };
+        digests.entry(source_ids[index]).or_default().absorb(&tuple);
     }
     digests
 }

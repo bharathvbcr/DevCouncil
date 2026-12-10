@@ -426,8 +426,9 @@ fn the_ledger_carries_only_the_indexes_its_readers_use() {
         vec![
             "idx_unresolved_rows_callee".to_string(),
             "idx_unresolved_rows_closed".to_string(),
+            "idx_unresolved_rows_live_source".to_string(),
         ],
-        "the ledger should carry exactly the prune's partial index and impact's callee index"
+        "the ledger should carry exactly impact's callee index, the prune's partial index, and the incremental live-source partial index"
     );
     let _ = fs::remove_dir_all(&dir);
 }
@@ -904,8 +905,9 @@ fn expect_ledger_indexes(db: &Path) {
         vec![
             "idx_unresolved_rows_callee".to_string(),
             "idx_unresolved_rows_closed".to_string(),
+            "idx_unresolved_rows_live_source".to_string(),
         ],
-        "the finished store must still carry impact's callee index and the prune's partial index"
+        "the finished store must still carry impact's callee index, the prune's partial index, and the incremental live-source partial index"
     );
 }
 
