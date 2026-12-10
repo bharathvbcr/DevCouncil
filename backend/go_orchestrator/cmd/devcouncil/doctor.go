@@ -1,13 +1,28 @@
 package main
 
 import (
+	"context"
+	json "encoding/json/v2"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"strings"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/console"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gatescfg"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
+
+// devmapDoctorBudget bounds the read-only `devmap --root <root> doctor --json`
+// subprocess that supplies host configuration diagnostics.
+const devmapDoctorBudget = 20 * time.Second
+
+// devmapDoctorMaxStdout caps the JSON output buffered from `devmap doctor --json`
+// so a misbehaving subprocess cannot exhaust memory before the timeout fires.
+const devmapDoctorMaxStdout = 1 << 20 // 1 MiB
 
 const doctorHelp = `devcouncil doctor — which store next_task reads, and what it holds
 
@@ -18,7 +33,10 @@ Reports the task store (the workbench.db config key, default
 .devcouncil/state.sqlite), whether it can be opened, the gate mode, and how many
 ready items it holds: all of them, and how many next_task would offer under the
 gate mode in force (a task with a blocking gap is not offered under enforce).
-Exits 1 when the store cannot be read.
+Also delegates read-only host configuration checks to "devmap --root DIR doctor
+--json" under a timeout and surfaces missing-binary, skew, host command defect,
+and duplicate MCP registration warnings. Exits 1 when the store cannot be read
+or host checks cannot run.
 
 --mcp also starts each MCP server an agent here is given (this host's
 "devcouncil mcp" and "devmap mcp"), runs initialize and tools/list under a
@@ -27,6 +45,15 @@ advertises exactly the tools this binary serves. A server that could not be
 started is reported not_run, never ok, and either one exits 1. When MCP calls
 fail, "devcouncil tool call" answers the devcouncil_* tools from the shell.
 `
+
+// hostConfigReport holds the host-configuration warnings returned by
+// `devmap --root <root> doctor --json`.
+type hostConfigReport struct {
+	MissingBinaryWarning            string `json:"missing_binary_warning,omitempty"`
+	BinarySkewWarning               string `json:"binary_skew_warning,omitempty"`
+	HostCommandDefectWarning        string `json:"host_command_defect_warning,omitempty"`
+	DuplicateMCPRegistrationWarning string `json:"duplicate_mcp_registration_warning,omitempty"`
+}
 
 // doctorReport is what `devcouncil doctor` says.
 type doctorReport struct {
@@ -44,6 +71,10 @@ type doctorReport struct {
 	Blocked    int      `json:"blocked_by_gaps"`
 	NextTask   string   `json:"next_task,omitempty"`
 	Problems   []string `json:"problems,omitempty"`
+	// HostConfig and HostWarnings carry host-configuration diagnostics
+	// delegated to `devmap --root <root> doctor --json`.
+	HostConfig   *hostConfigReport `json:"host_config,omitempty"`
+	HostWarnings []string          `json:"host_warnings,omitempty"`
 	// MCP is present only under --mcp.
 	MCP []mcpProbe `json:"mcp,omitempty"`
 }
@@ -79,6 +110,14 @@ func runDoctor(args []string) int {
 		return 2
 	}
 	report := inspectStore(root)
+	hostCfg, hostWarnings, hostErr := inspectHostConfig(console.Context(), root, devmapDoctorBudget)
+	if hostErr != nil {
+		report.Problems = append(report.Problems, "host config: "+hostErr.Error())
+		report.OK = false
+	} else {
+		report.HostConfig = hostCfg
+		report.HostWarnings = hostWarnings
+	}
 	if probeMCP {
 		report.MCP = probeMCPServers(console.Context(), root)
 		for _, p := range report.MCP {
@@ -99,6 +138,73 @@ func runDoctor(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// inspectHostConfig runs the resolved `devmap` binary in read-only mode
+// (`devmap --root <root> doctor --json`) under a bounded timeout and extracts
+// host configuration warnings without duplicating config parsers in Go.
+func inspectHostConfig(parent context.Context, root string, budget time.Duration) (*hostConfigReport, []string, error) {
+	bin, err := resolveDevmap(root)
+	if err != nil {
+		return nil, nil, err
+	}
+	ctx, cancel := context.WithTimeout(parent, budget)
+	defer cancel()
+	// bin is resolved by resolveDevmap (proc.ResolveComponent), which refuses
+	// repository-local binaries and invokes devmap directly without a shell.
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command
+	cmd := exec.CommandContext(ctx, bin, "--root", root, "doctor", "--json")
+	proc.ConfigureGroup(cmd)
+	cmd.WaitDelay = 2 * time.Second
+	stdout := &proc.CappedBuffer{Limit: devmapDoctorMaxStdout}
+	stderr := &tailBuffer{max: 2048}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	runErr, timedOut := proc.RunBoundedWithCleanup(ctx, cmd.Run)
+	if timedOut || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return nil, nil, fmt.Errorf("devmap doctor timed out after %s", budget)
+	}
+	if runErr != nil {
+		tail := strings.TrimSpace(stderr.String())
+		if tail != "" {
+			return nil, nil, fmt.Errorf("devmap doctor failed: %v (%s)", runErr, tail)
+		}
+		return nil, nil, fmt.Errorf("devmap doctor failed: %v", runErr)
+	}
+	if stdout.Overflowed() {
+		return nil, nil, fmt.Errorf("devmap doctor output exceeded %d bytes", devmapDoctorMaxStdout)
+	}
+	var payload *struct {
+		MissingBinaryWarning            *string `json:"missing_binary_warning"`
+		BinarySkewWarning               *string `json:"binary_skew_warning"`
+		HostCommandDefectWarning        *string `json:"host_command_defect_warning"`
+		DuplicateMCPRegistrationWarning *string `json:"duplicate_mcp_registration_warning"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
+		return nil, nil, fmt.Errorf("devmap doctor returned invalid JSON: %w", err)
+	}
+	if payload == nil {
+		return nil, nil, fmt.Errorf("devmap doctor returned invalid JSON: expected object, got null")
+	}
+	cfg := &hostConfigReport{}
+	var warnings []string
+	if payload.MissingBinaryWarning != nil && *payload.MissingBinaryWarning != "" {
+		cfg.MissingBinaryWarning = *payload.MissingBinaryWarning
+		warnings = append(warnings, "missing binary: "+cfg.MissingBinaryWarning)
+	}
+	if payload.BinarySkewWarning != nil && *payload.BinarySkewWarning != "" {
+		cfg.BinarySkewWarning = *payload.BinarySkewWarning
+		warnings = append(warnings, "binary skew: "+cfg.BinarySkewWarning)
+	}
+	if payload.HostCommandDefectWarning != nil && *payload.HostCommandDefectWarning != "" {
+		cfg.HostCommandDefectWarning = *payload.HostCommandDefectWarning
+		warnings = append(warnings, "host command defect: "+cfg.HostCommandDefectWarning)
+	}
+	if payload.DuplicateMCPRegistrationWarning != nil && *payload.DuplicateMCPRegistrationWarning != "" {
+		cfg.DuplicateMCPRegistrationWarning = *payload.DuplicateMCPRegistrationWarning
+		warnings = append(warnings, "duplicate MCP registration: "+cfg.DuplicateMCPRegistrationWarning)
+	}
+	return cfg, warnings, nil
 }
 
 // inspectStore asks the store the questions next_task depends on. Every
@@ -179,7 +285,29 @@ func printDoctor(r doctorReport) {
 			}
 		}
 	}
-	for _, p := range r.Problems {
-		console.Printf("problem:      %s\n", p)
+	for _, w := range r.HostWarnings {
+		console.Printf("host warning: %s\n", sanitizeTerminalText(w))
 	}
+	for _, p := range r.Problems {
+		console.Printf("problem:      %s\n", sanitizeTerminalText(p))
+	}
+}
+
+// sanitizeTerminalText replaces ASCII/C1 control characters (including ESC and
+// line breaks) so untrusted paths echoed in diagnostics cannot inject terminal
+// escape sequences or spoof output lines in text mode.
+func sanitizeTerminalText(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t':
+			b.WriteByte(' ')
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+			fmt.Fprintf(&b, "\\x%02x", r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
