@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // WorkbenchDBKey is the config key naming the database the host reads its tasks
@@ -53,7 +53,7 @@ func ResolveWorkbenchDB(root string) (WorkbenchDB, error) {
 		return out, fmt.Errorf("%s: %w", configPath, err)
 	}
 	defer func() { _ = f.Close() }()
-	values, err := flags.ParseConfig(f)
+	values, err := flagreg.ParseConfig(f)
 	if err != nil {
 		return out, fmt.Errorf("%s: %w", configPath, err)
 	}

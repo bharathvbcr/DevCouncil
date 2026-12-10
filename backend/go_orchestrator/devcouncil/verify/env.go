@@ -8,8 +8,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // envAllowKey is the config.yaml key that extends the base allowlist.
@@ -90,7 +90,7 @@ func LoadEnvPolicy(root string) EnvPolicy {
 		}
 		return EnvPolicy{Err: fmt.Sprintf("%s: %v", path, err)}
 	}
-	values, err := flags.ParseConfig(strings.NewReader(string(data)))
+	values, err := flagreg.ParseConfig(strings.NewReader(string(data)))
 	if err != nil {
 		return EnvPolicy{Err: fmt.Sprintf("%s: %v", path, err)}
 	}

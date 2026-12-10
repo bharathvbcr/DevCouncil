@@ -1,5 +1,4 @@
-// Package flags is the harness's master settings registry: every feature
-// toggle and tunable in one typed, self-describing place.
+// Package flagreg is a typed, layered configuration flag registry.
 //
 // Three rules shape the design, and each one exists because the alternative
 // fails silently:
@@ -11,17 +10,17 @@
 //   - A value carries its Origin. "Why is enforcement off?" must be answerable
 //     without guessing which of four layers won.
 //
-//   - Turning a safety feature off is visible in the output it affects. A
-//     Decision produced under a demoted gate says so, and names the flag. A
-//     disabled check must never be indistinguishable from a passing check.
+//   - Turning a safety feature off is visible to callers. Weakened() lists
+//     every safety flag not at its strictest value, together with its Origin.
 //
-// Mutability is an authority question, not a convenience one: an agent that can
-// switch off its own write gate has no write gate. Flags marked Safety can only
-// ever be moved by a human, and only outside a running turn. The same reasoning
-// governs where a value may come from: a repository's own config.yaml ships
-// with a clone and can be written by the agent it gates, so from that scope a
-// Safety flag may only be tightened (see Def.Ladder and ScopeRepository).
-package flags
+// Mutability is an authority question, not a convenience one: an untrusted
+// caller that can switch off its own gate has no gate. Flags marked Safety can
+// only ever be moved by a human, and only outside restricted scopes. The same
+// reasoning governs where a value may come from: a repository's own config
+// ships with a clone and can be written by an agent it gates, so from that
+// scope a Safety flag may only be tightened (see Def.Ladder and
+// ScopeRepository).
+package flagreg
 
 import (
 	"fmt"
@@ -49,7 +48,7 @@ const (
 type Mutability string
 
 const (
-	// Startup values are fixed once Boot completes.
+	// Startup values are fixed once Seal completes.
 	Startup Mutability = "startup"
 	// HumanOnly values may change at runtime, but only on human authority.
 	HumanOnly Mutability = "human"
@@ -68,18 +67,14 @@ const (
 )
 
 // Def declares one flag. Definitions are registered at boot so the full set is
-// discoverable — `manvi flags` is generated from these, never hand-kept.
+// discoverable and self-describing.
 type Def struct {
 	// Safest is the value of this flag that represents the strictest posture,
 	// when that is not the same as Default.
 	//
 	// Weakened compares against this rather than against Default, because the
-	// two came apart the moment a safety flag shipped with a deliberately
-	// relaxed default. harness.posture defaults to dev so the harness is
-	// usable while it is being built; strict is still the safe value, and a
-	// report that called dev "unchanged, therefore fine" would hide the single
-	// most important fact about the run. Empty means Default is the safe value,
-	// which is true of every other flag in the catalogue.
+	// two come apart whenever a safety flag ships with a deliberately relaxed
+	// default. Empty means Default is the safe value.
 	Safest string
 
 	Key         string
@@ -91,22 +86,14 @@ type Def struct {
 	// Min and Max bound a KindInt value, inclusive, and are checked wherever a
 	// value enters — the config file, the environment, and Set — so an
 	// out-of-range setting is refused by the layer that supplied it instead of
-	// being accepted here and clamped later by whichever consumer thought of
-	// it. A consumer that clamps silently turns "the operator asked for 100000
-	// concurrent children" into a number nobody chose and nothing reports.
+	// being accepted here and clamped later.
 	//
-	// A Max of zero means unbounded, which is how every flag that has never
-	// needed a ceiling keeps its current contract: the range check runs only
-	// for a flag that declares one. A setting whose real ceiling is zero is a
-	// constant, not a setting, so nothing in the catalogue needs that spelling.
+	// A Max of zero means unbounded: the range check runs only for a flag that
+	// declares a ceiling.
 	Min, Max int
 	// MinDuration is the inclusive floor on a KindDuration value, checked
 	// wherever a value enters, exactly as Min and Max are for an int. Zero means
-	// no floor. A flag that is a ceiling on a lifetime declares one, because
-	// ParseDuration accepts "0" and "-15m", and a ceiling of zero or less admits
-	// no lifetime at all: the consumer would mint something already expired.
-	// From repository scope such a value would also pass as "tightening", since
-	// the only-tighten rule orders durations by length.
+	// no floor.
 	MinDuration time.Duration
 	// Mutable says who may change this flag after boot.
 	Mutable Mutability
@@ -121,12 +108,11 @@ type Def struct {
 	// it would replace, and refused when it stands after it.
 	//
 	// A Safety enum must declare one, because enum values have no order of
-	// their own and a guess would be a guess about a gate. A Safety bool may
-	// leave it empty, and then its safest value (Safest, or Default) is the
-	// strict end. A Safety duration declares none: every one in the catalogue is
-	// a ceiling, so shorter is stricter. A Safety flag of any other kind has no
-	// order, and repository scope may only restate the value already in force.
-	// A non-Safety flag may not declare one — it would be a rule nothing reads.
+	// their own. A Safety bool may leave it empty, and then its safest value
+	// (Safest, or Default) is the strict end. A Safety duration declares none:
+	// shorter is stricter. A Safety flag of any other kind has no order, and
+	// repository scope may only restate the value already in force. A
+	// non-Safety flag may not declare one — it would be a rule nothing reads.
 	Ladder []string
 }
 
@@ -135,6 +121,28 @@ type Value struct {
 	Key    string
 	Raw    string
 	Origin Origin
+}
+
+// Option configures a Registry constructed by New.
+type Option func(*Registry)
+
+// WithEnvPrefix sets the environment variable prefix used by EnvKey and LoadEnv
+// (for example, "APP_"). When empty, flag keys map directly to uppercased
+// underscore-separated variable names.
+func WithEnvPrefix(prefix string) Option {
+	return func(r *Registry) {
+		r.envPrefix = prefix
+	}
+}
+
+// WithEnvLookup injects an environment lookup function so callers and tests
+// can read environment variables without mutating the process environment.
+func WithEnvLookup(fn func(string) (string, bool)) Option {
+	return func(r *Registry) {
+		if fn != nil {
+			r.envLookup = fn
+		}
+	}
 }
 
 // Registry holds definitions and layered values.
@@ -146,58 +154,70 @@ type Registry struct {
 	env       map[string]string
 	overrides map[string]string
 	sealed    bool
+	envPrefix string
 	// envLookup is injected so tests do not mutate the process environment.
 	envLookup func(string) (string, bool)
 }
 
 // New returns an empty registry reading environment variables from the process.
-func New() *Registry {
-	return &Registry{
+func New(opts ...Option) *Registry {
+	r := &Registry{
 		defs:      map[string]Def{},
 		config:    map[string]string{},
 		env:       map[string]string{},
 		overrides: map[string]string{},
 		envLookup: os.LookupEnv,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(r)
+		}
+	}
+	return r
 }
 
-// envPrefix namespaces every variable this harness reads. legacyEnvPrefix is
-// what it was before the harness was named manvi.
-const (
-	envPrefix       = "MANVI_"
-	legacyEnvPrefix = "DEVHARNESS_"
-)
+// EnvPrefix returns the configured environment variable prefix.
+func (r *Registry) EnvPrefix() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.envPrefix
+}
 
-// EnvKey is the environment variable that sets a flag: policy.file.mode is
-// read from MANVI_POLICY_FILE_MODE.
-func EnvKey(key string) string {
-	return envPrefix + strings.ToUpper(strings.NewReplacer(".", "_", "-", "_").Replace(key))
+// EnvKey returns the environment variable name for key under this registry's
+// configured prefix.
+func (r *Registry) EnvKey(key string) string {
+	r.mu.RLock()
+	prefix := r.envPrefix
+	r.mu.RUnlock()
+	return EnvKeyWithPrefix(prefix, key)
+}
+
+// EnvKeyWithPrefix maps a dotted or hyphenated flag key to its environment
+// variable name under prefix: e.g. EnvKeyWithPrefix("APP_", "gate.file.mode")
+// returns "APP_GATE_FILE_MODE".
+func EnvKeyWithPrefix(prefix, key string) string {
+	return prefix + strings.ToUpper(strings.NewReplacer(".", "_", "-", "_").Replace(key))
 }
 
 // Rename pairs a variable's retired name with the one that replaced it.
 type Rename struct{ Old, New string }
 
-// StaleEnv reports variables in environ that still carry the retired prefix.
-//
-// The rename would otherwise be silent: an operator who set
-// DEVHARNESS_POLICY_FILE_MODE would get the default instead, with the registry
-// reporting the value's origin as "default" and nothing anywhere reporting that
-// an instruction had been dropped. Safety flags are set this way, so the failure
-// mode is a run that is weaker than the environment asked for and describes
-// itself as strict. The caller turns this into an error at startup rather than
-// a warning, because a warning about a setting that is already not applying is
-// a warning about a decision already made.
+// StaleEnvWithPrefix reports variables in environ that still carry
+// legacyPrefix, mapping each to its replacement under newPrefix.
 //
 // It takes the environment rather than reading it so a test does not have to
 // mutate the process.
-func StaleEnv(environ []string) []Rename {
+func StaleEnvWithPrefix(environ []string, legacyPrefix, newPrefix string) []Rename {
+	if legacyPrefix == "" {
+		return nil
+	}
 	var out []Rename
 	for _, kv := range environ {
 		key, _, ok := strings.Cut(kv, "=")
-		if !ok || !strings.HasPrefix(key, legacyEnvPrefix) {
+		if !ok || !strings.HasPrefix(key, legacyPrefix) {
 			continue
 		}
-		out = append(out, Rename{Old: key, New: envPrefix + strings.TrimPrefix(key, legacyEnvPrefix)})
+		out = append(out, Rename{Old: key, New: newPrefix + strings.TrimPrefix(key, legacyPrefix)})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Old < out[j].Old })
 	return out
@@ -222,10 +242,7 @@ func (r *Registry) Define(defs ...Def) error {
 			return fmt.Errorf("flags: %q is a safety flag and cannot be agent-settable", d.Key)
 		}
 		// Mutability is a string, so omitting it is not a compile error — it is
-		// the zero value, and the authority switch in Set matched none of the
-		// three cases and fell through to the assignment. "I forgot to say who
-		// may change this" therefore meant "anyone may, including the agent",
-		// which is the one default this package cannot have.
+		// the zero value. Require an explicit authority on every definition.
 		switch d.Mutable {
 		case Startup, HumanOnly, AgentSettable:
 		case "":
@@ -236,9 +253,6 @@ func (r *Registry) Define(defs ...Def) error {
 		if d.Kind == KindEnum && len(d.Values) == 0 {
 			return fmt.Errorf("flags: enum %q declares no values", d.Key)
 		}
-		// Bounds on anything but an int would be declared, reported by nothing,
-		// and enforced nowhere — a limit an operator can read in the catalogue
-		// and that does not hold.
 		if d.Kind != KindInt && (d.Min != 0 || d.Max != 0) {
 			return fmt.Errorf("flags: %q declares bounds %d..%d but is a %s, not an int", d.Key, d.Min, d.Max, d.Kind)
 		}
@@ -264,14 +278,12 @@ func (r *Registry) Define(defs ...Def) error {
 	return nil
 }
 
-// isHarnessNamespace reports whether key belongs to a namespace defined by the harness.
-// Unknown keys in harness namespaces are typos that must fail; keys in foreign or shared
-// namespaces (e.g. DevCouncil core settings in .devcouncil/config.yaml) are preserved.
-// The bare namespace name (`harness`, `grants`, `policy`) belongs to it too: a
-// scalar or flow mapping written there (`harness: {posture: yolo}`) holds
-// settings the flat key model cannot see, and treating it as foreign dropped
-// them without a word.
-func (r *Registry) isHarnessNamespace(key string) bool {
+// isOwnedNamespace reports whether key belongs to a namespace defined in this
+// registry. Unknown keys in owned namespaces are typos that must fail; keys in
+// foreign or shared namespaces are preserved. The bare namespace name belongs
+// to it too: a scalar or flow mapping written there holds settings the flat
+// key model cannot see, and treating it as foreign would drop them silently.
+func (r *Registry) isOwnedNamespace(key string) bool {
 	for definedKey := range r.defs {
 		if idx := strings.IndexByte(definedKey, '.'); idx >= 0 {
 			prefix := definedKey[:idx+1]
@@ -286,13 +298,13 @@ func (r *Registry) isHarnessNamespace(key string) bool {
 }
 
 // LoadConfig applies an operator-scope config layer: values handed over in code
-// by the program hosting the registry, on an operator's authority. Every harness
-// key must be defined and every value must be legal — a typo in harness
-// settings is reported, never ignored. Shared repository settings outside
-// harness namespaces are passed over safely.
+// by the program hosting the registry, on an operator's authority. Every key in
+// an owned namespace must be defined and every value must be legal — a typo is
+// reported, never ignored. Shared settings outside owned namespaces are passed
+// over safely.
 //
 // It is operator scope because no caller reads a repository file into it; a
-// repository's config.yaml goes through LoadConfigFile, which labels its layer
+// repository's config file goes through LoadConfigFile, which labels its layer
 // ScopeRepository.
 func (r *Registry) LoadConfig(values map[string]string) error {
 	return r.LoadLayer(ConfigLayer{Values: values, Scope: ScopeOperator})
@@ -327,7 +339,7 @@ func (r *Registry) LoadLayer(layer ConfigLayer) error {
 			// A bare namespace name carrying nothing is a section header that
 			// had no children (or `{}`); with a value it is a flow mapping or
 			// scalar standing where nested keys belong.
-			if r.isHarnessNamespace(k) && (strings.Contains(k, ".") || v != "") {
+			if r.isOwnedNamespace(k) && (strings.Contains(k, ".") || v != "") {
 				unknown = append(unknown, at(k))
 			}
 			continue
@@ -347,7 +359,7 @@ func (r *Registry) LoadLayer(layer ConfigLayer) error {
 			}
 			if !atLeastAsStrict(d, raw, current) {
 				loosened = append(loosened, fmt.Sprintf("%s: %q is looser than %q (set it with %s instead)",
-					at(k), raw, current, EnvKey(k)))
+					at(k), raw, current, EnvKeyWithPrefix(r.envPrefix, k)))
 			}
 		}
 		toSet[k] = raw
@@ -356,7 +368,7 @@ func (r *Registry) LoadLayer(layer ConfigLayer) error {
 		if _, ok := r.defs[k]; ok {
 			return fmt.Errorf("flags: config %q (line %d): %q is a single setting; a block list is not a legal value", k, line, k)
 		}
-		if r.isHarnessNamespace(k) {
+		if r.isOwnedNamespace(k) {
 			unknown = append(unknown, fmt.Sprintf("%s (line %d, a block list)", k, line))
 		}
 	}
@@ -385,13 +397,14 @@ func (r *Registry) LoadEnv() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for key, d := range r.defs {
-		raw, ok := r.envLookup(EnvKey(key))
+		envName := EnvKeyWithPrefix(r.envPrefix, key)
+		raw, ok := r.envLookup(envName)
 		if !ok {
 			continue
 		}
 		raw = normalize(raw)
 		if err := validate(d, raw); err != nil {
-			return fmt.Errorf("flags: %s: %w", EnvKey(key), err)
+			return fmt.Errorf("flags: %s: %w", envName, err)
 		}
 		r.env[key] = raw
 	}
@@ -471,7 +484,6 @@ func (r *Registry) Lookup(key string) (Value, error) {
 	return Value{Key: key, Raw: d.Default, Origin: OriginDefault}, nil
 }
 
-// Bool resolves a bool flag. An undefined key returns false and an error; call
 func parseBool(s string) (bool, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "1", "t", "true", "yes", "on", "y":
@@ -483,6 +495,7 @@ func parseBool(s string) (bool, error) {
 	}
 }
 
+// Bool resolves a bool flag. An undefined key returns false and an error; call
 // sites that ignore the error get the safe value, not a permissive one.
 func (r *Registry) Bool(key string) (bool, Origin, error) {
 	v, err := r.Lookup(key)
@@ -547,12 +560,10 @@ func (r *Registry) Keys() []string {
 }
 
 // Weakened lists every safety flag that is not at its safest value, with the
-// origin responsible. This is what a run report prints so a green result
-// produced under a relaxed configuration cannot be mistaken for a strict one.
+// origin responsible.
 //
 // Note that it reports the value, not the change: a safety flag sitting on a
-// relaxed *default* is still listed. Nothing having been touched is not the
-// same as nothing having been relaxed.
+// relaxed default is still listed.
 func (r *Registry) Weakened() []Value {
 	r.mu.RLock()
 	keys := append([]string(nil), r.order...)
@@ -581,20 +592,8 @@ func (r *Registry) Weakened() []Value {
 	return out
 }
 
-// normalize is what a value looks like once it is in the registry.
-//
-// Surrounding whitespace is never meaningful in this catalogue — every value is
-// a model id, an address, an enum, or a number — and leaving it in produced an
-// asymmetry that read as a bug from either side: MANVI_LLM_LOCAL_TEMPERATURE=" 0.7"
-// was accepted because its consumer trimmed before parsing, while
-// MANVI_LLM_LOCAL_CORE_TOOLS_ONLY=" true" was a hard startup error because
-// KindBool parsed the raw string. A trailing space picked up from a shell
-// heredoc or a YAML value should not decide which of those an operator gets.
-//
-// Trimming here rather than in each accessor means Raw is the canonical value:
-// what validate checked, what Lookup reports, and what every consumer reads are
-// the same string. A whitespace-only value therefore becomes empty, which is
-// what the optional sampling flags already document as "unset, omit the field".
+// normalize trims surrounding whitespace so Raw is the canonical value checked
+// by validate and returned by Lookup.
 func normalize(raw string) string { return strings.TrimSpace(raw) }
 
 // validateLadder holds a Def's Ladder to the contract documented on the field.
@@ -683,11 +682,6 @@ func validate(d Def, raw string) error {
 		if err != nil {
 			return fmt.Errorf("expected an int, got %q", raw)
 		}
-		// The range is checked only for a flag that declares a ceiling; see
-		// Def.Max. A value outside it is refused rather than clamped, because
-		// the two are not the same answer: a refusal names the setting and the
-		// limit, and a clamp runs the harness on a number the operator did not
-		// choose and cannot see in the flag table.
 		if d.Max != 0 && (n < d.Min || n > d.Max) {
 			return fmt.Errorf("expected an int in %d..%d, got %d", d.Min, d.Max, n)
 		}

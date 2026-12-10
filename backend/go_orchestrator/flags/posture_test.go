@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/flagreg"
 )
 
 // TestYoloPostureTurnsBothGatesOff pins what the option actually does. yolo is
@@ -12,7 +14,7 @@ import (
 // off, the approval cards it exists to stop would still be raised.
 func TestYoloPostureTurnsBothGatesOff(t *testing.T) {
 	r := testRegistry(t)
-	if err := r.Set(Human, HarnessPosture, PostureYolo); err != nil {
+	if err := r.Set(flagreg.Human, HarnessPosture, PostureYolo); err != nil {
 		t.Fatal(err)
 	}
 
@@ -24,24 +26,19 @@ func TestYoloPostureTurnsBothGatesOff(t *testing.T) {
 		if mode != ModeOff {
 			t.Fatalf("%s = %q, want off under the yolo posture", gate, mode)
 		}
-		// The origin has to name the posture rather than the gate flag: an
-		// operator reading "off" needs to know which setting to change, and
-		// policy.file.mode is not the one that decided.
 		if !strings.Contains(string(origin), HarnessPosture) || !strings.Contains(string(origin), PostureYolo) {
 			t.Fatalf("%s origin = %q, want it to name harness.posture=yolo", gate, origin)
 		}
 	}
 }
 
-// TestExplicitModeWinsOverYolo: --yolo is a default-setter, not an override. An
-// operator who pinned a gate to enforce typed that on purpose, and a posture
-// that silently unpinned it would make the stricter setting unreachable.
+// TestExplicitModeWinsOverYolo: --yolo is a default-setter, not an override.
 func TestExplicitModeWinsOverYolo(t *testing.T) {
 	r := testRegistry(t)
-	if err := r.Set(Human, HarnessPosture, PostureYolo); err != nil {
+	if err := r.Set(flagreg.Human, HarnessPosture, PostureYolo); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.Set(Human, PolicyFileMode, ModeEnforce); err != nil {
+	if err := r.Set(flagreg.Human, PolicyFileMode, ModeEnforce); err != nil {
 		t.Fatal(err)
 	}
 
@@ -49,36 +46,33 @@ func TestExplicitModeWinsOverYolo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mode != ModeEnforce || origin != OriginOverride {
+	if mode != ModeEnforce || origin != flagreg.OriginOverride {
 		t.Fatalf("mode/origin = %q/%q, want the explicit enforce to survive yolo", mode, origin)
 	}
-	// The other gate, untouched, still follows the posture.
 	if mode, _, _ := EffectiveGateMode(r, PolicyCommandMode); mode != ModeOff {
 		t.Fatalf("command gate = %q, want off — only the pinned gate is exempt", mode)
 	}
 }
 
-// TestYoloIsReportedAsWeakened is the honesty half of the feature. A run with
-// the gates off must not be able to describe itself as strict.
+// TestYoloIsReportedAsWeakened is the honesty half of the feature.
 func TestYoloIsReportedAsWeakened(t *testing.T) {
 	r := testRegistry(t)
-	if err := r.Set(Human, HarnessPosture, PostureYolo); err != nil {
+	if err := r.Set(flagreg.Human, HarnessPosture, PostureYolo); err != nil {
 		t.Fatal(err)
 	}
 	weak := r.Weakened()
 	if len(weak) != 1 || weak[0].Key != HarnessPosture || weak[0].Raw != PostureYolo {
 		t.Fatalf("Weakened = %+v, want the yolo posture reported", weak)
 	}
-	if weak[0].Origin != OriginOverride {
+	if weak[0].Origin != flagreg.OriginOverride {
 		t.Fatalf("origin = %q, want the layer that set it", weak[0].Origin)
 	}
 }
 
-// TestAgentCannotEnterYolo: the posture is the switch that decides whether the
-// gate asks before a write lands. An agent able to move it has no gate.
+// TestAgentCannotEnterYolo: an agent able to move the posture has no gate.
 func TestAgentCannotEnterYolo(t *testing.T) {
 	r := testRegistry(t)
-	if err := r.Set(Agent, HarnessPosture, PostureYolo); err == nil {
+	if err := r.Set(flagreg.Agent, HarnessPosture, PostureYolo); err == nil {
 		t.Fatal("an agent must not be able to put its own harness in yolo posture")
 	}
 	if v, _ := r.Lookup(HarnessPosture); v.Raw != PostureDev {
@@ -86,17 +80,7 @@ func TestAgentCannotEnterYolo(t *testing.T) {
 	}
 }
 
-// TestYoloIsALegalValueAndTyposAreNot keeps the enum doing its job: the new
-// posture is accepted through every operator-scope layer, and a near-miss still
-// fails loudly rather than falling back to a default nobody asked for.
-//
-// Revised by decision D-1 (audit 2026-10-13). This used to assert that "the
-// config layer" accepts yolo, which was true of the repository's own
-// config.yaml — a file a clone ships and an agent can write. yolo is still a
-// legal value; what changed is who may choose it. Operator scope (an operator
-// config layer, the environment) still can, and the repository file is now
-// refused by name, which TestRepositoryConfigCannotWeakenASafetyFlag covers
-// key by key.
+// TestYoloIsALegalValueAndTyposAreNot keeps the enum doing its job.
 func TestYoloIsALegalValueAndTyposAreNot(t *testing.T) {
 	r := testRegistry(t)
 	if err := r.LoadConfig(map[string]string{HarnessPosture: PostureYolo}); err != nil {
@@ -112,28 +96,20 @@ func TestYoloIsALegalValueAndTyposAreNot(t *testing.T) {
 	if err := os.WriteFile(path, []byte("harness.posture: yolo\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, err := LoadConfigFile(repo, path)
+	_, err := flagreg.LoadConfigFile(repo, path)
 	if err == nil || !strings.Contains(err.Error(), HarnessPosture+" (line 1)") {
 		t.Fatalf("the repository config must refuse yolo by name and line, got %v", err)
 	}
-	if v, _ := repo.Lookup(HarnessPosture); v.Raw != PostureDev || v.Origin != OriginDefault {
+	if v, _ := repo.Lookup(HarnessPosture); v.Raw != PostureDev || v.Origin != flagreg.OriginDefault {
 		t.Fatalf("posture = %+v after the refusal, want the default untouched", v)
 	}
 }
 
-// TestDescribePostureSaysWhatStillBlocks. The notice is the only thing standing
-// between "I turned off the prompts" and "I turned off the harness", so it has
-// to state the limit as well as the relaxation — and a posture that relaxes
-// nothing must produce no notice at all, or every strict run prints a warning
-// about nothing.
 func TestDescribePostureSaysWhatStillBlocks(t *testing.T) {
 	yolo := DescribePosture(PostureYolo)
 	if !yolo.Relaxed || yolo.Short == "" || yolo.Notice == "" {
 		t.Fatalf("yolo effect = %+v, want it described as relaxed with both lengths filled", yolo)
 	}
-	// The notice has to name what stopped enforcing. An operator who reads
-	// "gates off" and assumes credential paths — or the repository boundary —
-	// survived is exactly the reader this sentence exists for.
 	for _, want := range []string{"hard rules included", "credential paths", "git safety", "repository boundary", "land anywhere"} {
 		if !strings.Contains(strings.ToLower(yolo.Notice), want) {
 			t.Fatalf("yolo notice %q does not mention %q", yolo.Notice, want)
@@ -145,24 +121,19 @@ func TestDescribePostureSaysWhatStillBlocks(t *testing.T) {
 	if strict := DescribePosture(PostureStrict); strict.Relaxed || strict.Notice != "" {
 		t.Fatalf("strict effect = %+v, want nothing reported as relaxed", strict)
 	}
-	// An unrecognised value is not evidence of a relaxation, and must not be
-	// described as one.
 	if unknown := DescribePosture("something-else"); unknown.Relaxed {
 		t.Fatal("an unknown posture must not be described as relaxed")
 	}
 }
 
-// TestUnknownPostureEnforces: DescribePosture stays quiet about a value it does
-// not know, but the gate mode it resolves to must be the strictest one. Silence
-// and permission are different answers.
 func TestUnknownPostureEnforces(t *testing.T) {
-	r := New()
-	if err := r.Define(Def{
-		Key: HarnessPosture, Kind: KindString, Default: "posture-from-the-future",
-		Mutable: HumanOnly,
-	}, Def{
-		Key: PolicyFileMode, Kind: KindEnum, Values: []string{ModeEnforce, ModeAdvisory, ModeOff},
-		Default: ModeEnforce, Mutable: HumanOnly,
+	r := flagreg.New()
+	if err := r.Define(flagreg.Def{
+		Key: HarnessPosture, Kind: flagreg.KindString, Default: "posture-from-the-future",
+		Mutable: flagreg.HumanOnly,
+	}, flagreg.Def{
+		Key: PolicyFileMode, Kind: flagreg.KindEnum, Values: []string{ModeEnforce, ModeAdvisory, ModeOff},
+		Default: ModeEnforce, Mutable: flagreg.HumanOnly,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -175,9 +146,6 @@ func TestUnknownPostureEnforces(t *testing.T) {
 	}
 }
 
-// TestYoloTurnsOffTheHardRules pins the resolution the gate and doctor share.
-// The flag itself is startup-only and stays where the operator left it; the
-// posture is what changes the answer.
 func TestYoloTurnsOffTheHardRules(t *testing.T) {
 	r := testRegistry(t)
 	on, _, err := EffectiveHardRules(r)
@@ -188,7 +156,7 @@ func TestYoloTurnsOffTheHardRules(t *testing.T) {
 		t.Fatal("hard rules must run under the shipped dev posture")
 	}
 
-	if err := r.Set(Human, HarnessPosture, PostureYolo); err != nil {
+	if err := r.Set(flagreg.Human, HarnessPosture, PostureYolo); err != nil {
 		t.Fatal(err)
 	}
 	on, origin, err := EffectiveHardRules(r)
@@ -202,15 +170,11 @@ func TestYoloTurnsOffTheHardRules(t *testing.T) {
 		t.Fatalf("origin = %q, want it to name harness.posture=yolo", origin)
 	}
 
-	// The flag is untouched: yolo resolves the value, it does not write to a
-	// startup-only setting behind the operator's back.
-	if v, _ := r.Lookup(PolicyHardRules); v.Raw != "true" || v.Origin != OriginDefault {
+	if v, _ := r.Lookup(PolicyHardRules); v.Raw != "true" || v.Origin != flagreg.OriginDefault {
 		t.Fatalf("policy.hard_rules.enabled = %+v, want it left where it was", v)
 	}
 }
 
-// TestExplicitHardRulesBeatThePosture in both directions: yolo does not
-// overrule a value someone typed, and neither does any other posture.
 func TestExplicitHardRulesBeatThePosture(t *testing.T) {
 	r := testRegistry(t)
 	if err := r.LoadConfig(map[string]string{
@@ -226,11 +190,10 @@ func TestExplicitHardRulesBeatThePosture(t *testing.T) {
 	if !on {
 		t.Fatal("an explicit policy.hard_rules.enabled=true must survive the yolo posture")
 	}
-	if origin != OriginConfig {
+	if origin != flagreg.OriginConfig {
 		t.Fatalf("origin = %q, want the layer that set the flag", origin)
 	}
 
-	// And the flag can still be turned off without yolo, as it always could.
 	r2 := testRegistry(t)
 	if err := r2.LoadConfig(map[string]string{PolicyHardRules: "false"}); err != nil {
 		t.Fatal(err)
@@ -240,15 +203,12 @@ func TestExplicitHardRulesBeatThePosture(t *testing.T) {
 	}
 }
 
-// TestUnknownPostureLeavesHardRulesOn: an unmappable posture is a reason to
-// keep enforcing, and the hard rules are the last thing that should follow a
-// value this code cannot interpret.
 func TestUnknownPostureLeavesHardRulesOn(t *testing.T) {
-	r := New()
-	if err := r.Define(Def{
-		Key: HarnessPosture, Kind: KindString, Default: "posture-from-the-future", Mutable: HumanOnly,
-	}, Def{
-		Key: PolicyHardRules, Kind: KindBool, Default: "true", Mutable: Startup, Safety: true,
+	r := flagreg.New()
+	if err := r.Define(flagreg.Def{
+		Key: HarnessPosture, Kind: flagreg.KindString, Default: "posture-from-the-future", Mutable: flagreg.HumanOnly,
+	}, flagreg.Def{
+		Key: PolicyHardRules, Kind: flagreg.KindBool, Default: "true", Mutable: flagreg.Startup, Safety: true,
 	}); err != nil {
 		t.Fatal(err)
 	}

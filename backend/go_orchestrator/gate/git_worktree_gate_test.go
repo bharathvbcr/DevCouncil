@@ -10,6 +10,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/flagreg"
 )
 
 func setupGateWorktreeEnv(t *testing.T) (mainRoot, wtB, outsideDir string) {
@@ -59,8 +60,8 @@ func shellPath(p string) string { return filepath.ToSlash(p) }
 
 func newGateAtRoot(t *testing.T, root string, overrides map[string]string) *Gate {
 	t.Helper()
-	reg := flags.New()
-	if err := flags.DefineHarnessFlags(reg); err != nil {
+	reg := flagreg.New(flagreg.WithEnvPrefix(flags.EnvPrefix))
+	if err := flags.DefineGateFlags(reg); err != nil {
 		t.Fatalf("define: %v", err)
 	}
 	merged := map[string]string{flags.HarnessPosture: flags.PostureStrict}
