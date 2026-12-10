@@ -265,6 +265,8 @@ mod tests {
             incomplete: Option<&str>,
         ) -> devmap_query::Response<devmap_analyze::DeadSymbolReport> {
             devmap_query::Response {
+                index_state: devmap_query::IndexState::Ready,
+                recovery_action: None,
                 source_freshness: devmap_query::SourceFreshness::unverified(
                     "whole-tree source freshness was not checked for this answer",
                 ),

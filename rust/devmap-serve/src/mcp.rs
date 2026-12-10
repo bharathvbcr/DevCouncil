@@ -892,7 +892,7 @@ and select with repo_path.",
                     ));
                 }
             }
-            let attr = store_for_repo_path(raw)?;
+            let attr = store_for_repo_path(raw).map_err(|err| err.to_string())?;
             let store = self.cache_open(&attr.store)?;
             return Ok((store, attr));
         }
@@ -2115,6 +2115,12 @@ fn budgeted_envelope(items: &str) -> Value {
     json!({
         "type": "object",
         "properties": {
+            "index_state": {"type": "string",
+                "description": "Machine-readable index health state: `ready`, `missing_store`, \
+    `unbuilt`, `stale`, `schema_mismatch`, or `degraded`."},
+            "recovery_action": {"type": "object",
+                "description": "Structured recovery command (`command`, `summary`) when \
+    `index_state` is not `ready`; omitted on healthy `ready` answers."},
             "items": {"type": "array", "description": items},
             "shown": {"type": "integer", "description": "Entries present in `items`."},
             "hidden": {"type": "integer",
@@ -2139,7 +2145,8 @@ fn budgeted_envelope(items: &str) -> Value {
     `deps`, an empty list over a target that has callers, or edges hidden by `min_rung`. It is \
     information, not a warning: it never means the answer is partial."}
         },
-        "required": ["items", "shown", "hidden", "total", "truncated", "tokens_used", "resolution"],
+        "required": ["index_state", "items", "shown", "hidden", "total", "truncated",
+            "tokens_used", "resolution"],
         "additionalProperties": true
     })
 }
@@ -2308,6 +2315,12 @@ Candidate list to verify, not a delete list.",
         "skeleton" => json!({
             "type": "object",
             "properties": {
+                "index_state": {"type": "string",
+                    "description": "Machine-readable index health state: `ready`, `missing_store`, \
+        `unbuilt`, `stale`, `schema_mismatch`, or `degraded`."},
+                "recovery_action": {"type": "object",
+                    "description": "Structured recovery command (`command`, `summary`) when \
+        `index_state` is not `ready`; omitted on healthy `ready` answers."},
                 "file": {"type": "string"},
                 "presence": {"type": "string",
                     "description": "`indexed`, `empty`, or `not_in_index` — empty and not-in-index are different facts."},
@@ -2317,7 +2330,7 @@ Candidate list to verify, not a delete list.",
                 "total": {"type": "integer"},
                 "truncated": {"type": "boolean"}
             },
-            "required": ["file", "presence", "items", "shown", "total", "truncated"],
+            "required": ["index_state", "file", "presence", "items", "shown", "total", "truncated"],
             "additionalProperties": true
         }),
         "neighbors" => json!({
@@ -2682,6 +2695,12 @@ Candidate list to verify, not a delete list.",
         "literals" => json!({
             "type": "object",
             "properties": {
+                "index_state": {"type": "string",
+                    "description": "Machine-readable index health state: `ready`, `missing_store`, \
+        `unbuilt`, `stale`, `schema_mismatch`, or `degraded`."},
+                "recovery_action": {"type": "object",
+                    "description": "Structured recovery command (`command`, `summary`) when \
+        `index_state` is not `ready`; omitted on healthy `ready` answers."},
                 "query": {"type": "string"},
                 "exact": {"type": "boolean",
                     "description": "True when the match was equality rather than a substring."},
@@ -2698,8 +2717,8 @@ Candidate list to verify, not a delete list.",
                     "description": "Set when the page cap cut the read, so hidden includes sites \
         this page never loaded, or when no generation was available."}
             },
-            "required": ["query", "exact", "items", "shown", "hidden", "total", "truncated",
-                "tokens_used"],
+            "required": ["index_state", "query", "exact", "items", "shown", "hidden", "total",
+                "truncated", "tokens_used"],
             "additionalProperties": true
         }),
         "doc_drift" => json!({
@@ -4156,15 +4175,53 @@ argument — the call itself was well-formed."
     let text = serde_json::to_string(&value).unwrap_or_else(|err| {
         format!("{{\"error\":\"{name} result was not serializable: {err}\"}}")
     });
+    let is_error = value_has_error_index_state(&value);
     let result = json!({
         "content": [{"type": "text", "text": text}],
         "structuredContent": value,
-        "isError": false
+        "isError": is_error
     });
     if let Some(refusal) = oversized_result_refusal(name, &result) {
         return tool_error(refusal);
     }
     result
+}
+
+/// Whether `value` (or one of its primary nested query envelopes) carries an
+/// `index_state` that requires MCP `isError: true` (`missing_store`, `unbuilt`,
+/// or `schema_mismatch`).
+fn value_has_error_index_state(value: &Value) -> bool {
+    let is_err_state = |v: &Value| {
+        v.get("index_state")
+            .and_then(Value::as_str)
+            .is_some_and(|s| matches!(s, "missing_store" | "unbuilt" | "schema_mismatch"))
+    };
+    if is_err_state(value) {
+        return true;
+    }
+    for key in [
+        "definitions",
+        "tests",
+        "groups",
+        "broken_callers",
+        "related_tests",
+        "edges",
+    ] {
+        if let Some(nested) = value.get(key) {
+            if is_err_state(nested) {
+                return true;
+            }
+        }
+    }
+    if let Some(neighbors) = value.get("neighbors").and_then(Value::as_array) {
+        if neighbors.iter().any(|entry| {
+            entry.get("callers").is_some_and(is_err_state)
+                || entry.get("callees").is_some_and(is_err_state)
+        }) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Why this result is too large to send, if it is.
@@ -6079,5 +6136,78 @@ mod cache_open_stat_and_poison_tests {
         let after_mid = slot.get().expect("fresh store after recover_from_poison");
         assert!(!Arc::ptr_eq(&before_mid, &after_mid));
         assert!(!after_mid.is_poisoned());
+    }
+
+    #[test]
+    fn tool_success_sets_is_error_for_unbuilt_missing_or_schema_mismatch() {
+        for (state, expect_error) in [
+            (devmap_store::IndexState::Ready, false),
+            (devmap_store::IndexState::Stale, false),
+            (devmap_store::IndexState::Degraded, false),
+            (devmap_store::IndexState::Unbuilt, true),
+            (devmap_store::IndexState::MissingStore, true),
+            (devmap_store::IndexState::SchemaMismatch, true),
+        ] {
+            let mut payload = json!({
+                "items": [],
+                "total": 0,
+                "shown": 0,
+                "hidden": 0,
+                "truncated": false,
+                "tokens_used": 0,
+                "resolution": "available",
+                "source_freshness": { "fresh": true },
+                "index_state": state.as_str(),
+            });
+            if !state.is_ready() {
+                payload["recovery_action"] =
+                    serde_json::to_value(devmap_store::RecoveryAction::build_index()).unwrap();
+            }
+            let attribution = super::RepositoryRef {
+                root: std::path::PathBuf::from("/tmp/repo"),
+                store: std::path::PathBuf::from("/tmp/repo/.devmap/devmap.sqlite"),
+                resolved_from: "test",
+            };
+            let reply =
+                super::tool_success("devmap_dependencies", payload, &attribution, &[], false);
+            assert_eq!(
+                reply["isError"],
+                json!(expect_error),
+                "unexpected isError for index_state={state}: {reply}"
+            );
+            assert_eq!(
+                reply["structuredContent"]["index_state"],
+                json!(state.as_str())
+            );
+            if state.is_ready() {
+                assert!(
+                    reply["structuredContent"].get("recovery_action").is_none(),
+                    "ready response must omit recovery_action"
+                );
+            } else {
+                assert!(
+                    reply["structuredContent"]["recovery_action"]["command"].is_string(),
+                    "non-ready response must include recovery_action"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn output_schemas_publish_index_state_and_recovery_action() {
+        for tool in ["deps", "skeleton", "literals"] {
+            let schema = super::describe_output(tool);
+            let props = schema["properties"]
+                .as_object()
+                .expect("output schema must have properties object");
+            assert!(
+                props.contains_key("index_state"),
+                "{tool} outputSchema must include index_state"
+            );
+            assert!(
+                props.contains_key("recovery_action"),
+                "{tool} outputSchema must include recovery_action"
+            );
+        }
     }
 }
