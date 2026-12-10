@@ -440,37 +440,191 @@ fn compute_affected_closure(
         return Ok(Some(BTreeSet::new()));
     }
 
-    let previous_symbols = store
-        .latest_symbol_names_by_file()
-        .map_err(|e| format!("latest_symbol_names_by_file: {e}"))?;
+    let mut affected = changed.clone();
+    let by_path: BTreeMap<&str, &Extraction> = extractions
+        .iter()
+        .map(|ext| (ext.file_path.as_str(), ext))
+        .collect();
     let mut changed_names = BTreeSet::new();
-    let mut current_symbols: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for ext in extractions {
-        current_symbols.insert(
-            ext.file_path.as_str(),
-            ext.symbols.iter().map(|s| s.name.as_str()).collect(),
-        );
-    }
-    let empty_before = BTreeSet::new();
+    let mut reverse_queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut expanded_reverse: BTreeSet<String> = BTreeSet::new();
+    let mut extra_target_files: Vec<String> = Vec::new();
+    let mut extra_target_symbols: Vec<String> = Vec::new();
+    let mut invalidated_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut invalidated_jvm_pkgs: BTreeSet<String> = BTreeSet::new();
+    let mut invalidated_pkg_scopes: BTreeSet<String> = BTreeSet::new();
+    let mut invalidated_cpp_ns: BTreeSet<String> = BTreeSet::new();
+    let mut invalidated_csharp_ns: BTreeSet<String> = BTreeSet::new();
+
     for file in &changed {
-        let before = previous_symbols.get(file).unwrap_or(&empty_before);
-        let after = current_symbols
-            .get(file.as_str())
-            .cloned()
-            .unwrap_or_default();
-        for name in before {
-            if !after.contains(name.as_str()) {
-                changed_names.insert(name.clone());
-            }
+        let Some(curr_ext) = by_path.get(file.as_str()).copied() else {
+            return Ok(None);
+        };
+        let Some(prev_ext) = store
+            .latest_extraction_for_path(file)
+            .map_err(|e| format!("latest_extraction_for_path({file}): {e}"))?
+        else {
+            return Ok(None);
+        };
+        let before_surface =
+            devmap_extract::semantic_surface::SemanticSurface::from_extraction(&prev_ext);
+        let after_surface =
+            devmap_extract::semantic_surface::SemanticSurface::from_extraction(curr_ext);
+        if before_surface.global_facet_differs(&after_surface) {
+            return Ok(None);
         }
-        for name in after {
-            if !before.contains(name) {
-                changed_names.insert(name.to_string());
+        if before_surface == after_surface {
+            continue;
+        }
+        changed_names.extend(before_surface.changed_bare_names(&after_surface));
+        if expanded_reverse.insert(file.clone()) {
+            reverse_queue.push_back(file.clone());
+        }
+        for sym in &prev_ext.symbols {
+            extra_target_symbols.push(sym.qualified_name.clone());
+        }
+        for sym in &curr_ext.symbols {
+            extra_target_symbols.push(sym.qualified_name.clone());
+        }
+        if let Some(pkg_node) =
+            devmap_extract::semantic_surface::go_package_node(file, prev_ext.go_package.as_deref())
+        {
+            extra_target_files.push(pkg_node.clone());
+            extra_target_symbols.push(pkg_node);
+        }
+        if let Some(pkg_node) =
+            devmap_extract::semantic_surface::go_package_node(file, curr_ext.go_package.as_deref())
+        {
+            extra_target_files.push(pkg_node.clone());
+            extra_target_symbols.push(pkg_node);
+        }
+        if before_surface.package_scope_changed(&after_surface, &curr_ext.language) {
+            invalidated_dirs.insert(devmap_extract::semantic_surface::normalized_parent_dir(
+                file,
+            ));
+            for pkg in prev_ext
+                .jvm_package
+                .iter()
+                .chain(curr_ext.jvm_package.iter())
+            {
+                invalidated_jvm_pkgs.insert(pkg.clone());
+            }
+            for scope in before_surface
+                .package_scopes
+                .union(&after_surface.package_scopes)
+            {
+                invalidated_pkg_scopes.insert(scope.clone());
+            }
+            for ns in before_surface
+                .cpp_namespace_scopes
+                .union(&after_surface.cpp_namespace_scopes)
+            {
+                invalidated_cpp_ns.insert(ns.clone());
+            }
+            for ns in before_surface
+                .csharp_namespace_scopes
+                .union(&after_surface.csharp_namespace_scopes)
+            {
+                invalidated_csharp_ns.insert(ns.clone());
             }
         }
     }
 
-    let mut affected = changed;
+    if !invalidated_dirs.is_empty()
+        || !invalidated_jvm_pkgs.is_empty()
+        || !invalidated_pkg_scopes.is_empty()
+        || !invalidated_cpp_ns.is_empty()
+        || !invalidated_csharp_ns.is_empty()
+    {
+        for ext in extractions {
+            let same_dir = invalidated_dirs.contains(
+                &devmap_extract::semantic_surface::normalized_parent_dir(&ext.file_path),
+            );
+            let same_jvm = ext
+                .jvm_package
+                .as_ref()
+                .is_some_and(|p| invalidated_jvm_pkgs.contains(p));
+            let same_pkg_scope = ext
+                .package_scopes
+                .iter()
+                .any(|s| invalidated_pkg_scopes.contains(&s.name));
+            let same_cpp_ns = ext
+                .cpp_namespace_scopes
+                .iter()
+                .any(|s| invalidated_cpp_ns.contains(&s.path.join("::")));
+            let same_csharp_ns = ext
+                .csharp_namespace_scopes
+                .iter()
+                .any(|s| invalidated_csharp_ns.contains(&s.path));
+            if same_dir || same_jvm || same_pkg_scope || same_cpp_ns || same_csharp_ns {
+                affected.insert(ext.file_path.clone());
+                if expanded_reverse.insert(ext.file_path.clone()) {
+                    reverse_queue.push_back(ext.file_path.clone());
+                    if let Some(pkg_node) = devmap_extract::semantic_surface::go_package_node(
+                        &ext.file_path,
+                        ext.go_package.as_deref(),
+                    ) {
+                        extra_target_files.push(pkg_node.clone());
+                        extra_target_symbols.push(pkg_node);
+                    }
+                }
+            }
+        }
+    }
+
+    let drain_reverse_bfs = |reverse_queue: &mut std::collections::VecDeque<String>,
+                             extra_target_files: &mut Vec<String>,
+                             extra_target_symbols: &mut Vec<String>,
+                             affected: &mut BTreeSet<String>,
+                             expanded_reverse: &mut BTreeSet<String>|
+     -> Result<(), String> {
+        while !reverse_queue.is_empty()
+            || !extra_target_files.is_empty()
+            || !extra_target_symbols.is_empty()
+        {
+            let mut batch_files = std::mem::take(extra_target_files);
+            let mut batch_symbols = std::mem::take(extra_target_symbols);
+            while let Some(path) = reverse_queue.pop_front() {
+                batch_files.push(path.clone());
+                if let Some(ext) = by_path.get(path.as_str()) {
+                    for sym in &ext.symbols {
+                        batch_symbols.push(sym.qualified_name.clone());
+                    }
+                    if let Some(pkg_node) = devmap_extract::semantic_surface::go_package_node(
+                        &ext.file_path,
+                        ext.go_package.as_deref(),
+                    ) {
+                        batch_files.push(pkg_node.clone());
+                        batch_symbols.push(pkg_node);
+                    }
+                }
+            }
+            let dependents = store
+                .reverse_dependent_files(&batch_files, &batch_symbols)
+                .map_err(|e| format!("reverse_dependent_files: {e}"))?;
+            for dep in dependents {
+                let Some(dep_ext) = by_path.get(dep.as_str()).copied() else {
+                    continue;
+                };
+                affected.insert(dep.clone());
+                if devmap_extract::semantic_surface::should_propagate_transitively(dep_ext)
+                    && expanded_reverse.insert(dep.clone())
+                {
+                    reverse_queue.push_back(dep);
+                }
+            }
+        }
+        Ok(())
+    };
+
+    drain_reverse_bfs(
+        &mut reverse_queue,
+        &mut extra_target_files,
+        &mut extra_target_symbols,
+        &mut affected,
+        &mut expanded_reverse,
+    )?;
+
     if !changed_names.is_empty() {
         for ext in extractions {
             if affected.contains(&ext.file_path) {
@@ -490,8 +644,20 @@ fn compute_affected_closure(
                     .any(|imp| imp.imported_names.iter().any(|n| changed_names.contains(n)));
             if mentions {
                 affected.insert(ext.file_path.clone());
+                if devmap_extract::semantic_surface::should_propagate_transitively(ext)
+                    && expanded_reverse.insert(ext.file_path.clone())
+                {
+                    reverse_queue.push_back(ext.file_path.clone());
+                }
             }
         }
+        drain_reverse_bfs(
+            &mut reverse_queue,
+            &mut extra_target_files,
+            &mut extra_target_symbols,
+            &mut affected,
+            &mut expanded_reverse,
+        )?;
     }
     Ok(Some(affected))
 }

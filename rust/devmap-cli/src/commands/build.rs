@@ -2242,79 +2242,232 @@ fn affected_closure(
         return Ok(None);
     }
 
-    // Names the changed files define now, against the names they defined
-    // before. The symmetric difference is every name whose definition moved.
-    let previous_symbols = store.latest_symbol_names_by_file()?;
-    let mut changed_names: BTreeSet<String> = BTreeSet::new();
-    let mut current_symbols: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for extraction in extractions {
-        current_symbols.insert(
-            extraction.file_path.as_str(),
-            extraction
-                .symbols
-                .iter()
-                .map(|symbol| symbol.name.as_str())
-                .collect(),
-        );
-    }
-    for file in &changed {
-        let empty = BTreeSet::new();
-        let before = previous_symbols.get(file).unwrap_or(&empty);
-        let after = current_symbols
-            .get(file.as_str())
-            .cloned()
-            .unwrap_or_default();
-        for name in before {
-            if !after.contains(name.as_str()) {
-                changed_names.insert(name.clone());
-            }
-        }
-        for name in after {
-            if !before.contains(name) {
-                changed_names.insert(name.to_string());
-            }
-        }
-    }
-
     let mut affected = changed.clone();
-    // Adding, removing, or retargeting a `mod foo;` / `#[path = "..."] mod foo;`
-    // changes the crate membership and `pub(super)`/`pub(crate)` visibility of
-    // the target module without changing any symbol names in the declaring file.
     let by_path: BTreeMap<&str, &devmap_extract::model::Extraction> = extractions
         .iter()
         .map(|ext| (ext.file_path.as_str(), ext))
         .collect();
+
+    let mut changed_names: BTreeSet<String> = BTreeSet::new();
+    let mut reverse_queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut expanded_reverse: BTreeSet<String> = BTreeSet::new();
+    let mut extra_target_files: Vec<String> = Vec::new();
+    let mut extra_target_symbols: Vec<String> = Vec::new();
+    let mut invalidated_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut invalidated_jvm_pkgs: BTreeSet<String> = BTreeSet::new();
+    let mut invalidated_pkg_scopes: BTreeSet<String> = BTreeSet::new();
+    let mut invalidated_cpp_ns: BTreeSet<String> = BTreeSet::new();
+    let mut invalidated_csharp_ns: BTreeSet<String> = BTreeSet::new();
     let mut mod_targets: Vec<String> = Vec::new();
-    for file in changed.iter().filter(|path| path.ends_with(".rs")) {
-        let current_mods = by_path
-            .get(file.as_str())
-            .map(|ext| rust_mod_decls_of(ext))
-            .unwrap_or_default();
-        let previous_mods = store
-            .latest_extraction_for_path(file)?
-            .map(|ext| rust_mod_decls_of(&ext))
-            .unwrap_or_default();
-        if current_mods == previous_mods {
+
+    for file in &changed {
+        let Some(curr_ext) = by_path.get(file.as_str()).copied() else {
+            return Ok(None);
+        };
+        let Some(prev_ext) = store.latest_extraction_for_path(file)? else {
+            return Ok(None);
+        };
+
+        // Adding, removing, or retargeting a `mod foo;` / `#[path = "..."] mod foo;`
+        // changes the crate membership and `pub(super)`/`pub(crate)` visibility of
+        // the target module without changing any symbol names in the declaring file.
+        if file.ends_with(".rs") {
+            let current_mods = rust_mod_decls_of(curr_ext);
+            let previous_mods = rust_mod_decls_of(&prev_ext);
+            if current_mods != previous_mods {
+                for (mod_name, spec) in current_mods
+                    .symmetric_difference(&previous_mods)
+                    .chain(current_mods.iter())
+                {
+                    for candidate in rust_mod_target_candidates(file, mod_name, spec) {
+                        if by_path.contains_key(candidate.as_str()) {
+                            mod_targets.push(candidate);
+                        }
+                    }
+                }
+            }
+        }
+
+        let before_surface =
+            devmap_extract::semantic_surface::SemanticSurface::from_extraction(&prev_ext);
+        let after_surface =
+            devmap_extract::semantic_surface::SemanticSurface::from_extraction(curr_ext);
+
+        // Global semantic facets (Rust `Deref` targets, blanket `impl` type
+        // parameters, Swift `typealias` names) cannot be bounded locally; fall
+        // back to full resolution without re-parsing unchanged files.
+        if before_surface.global_facet_differs(&after_surface) {
+            return Ok(None);
+        }
+
+        if before_surface == after_surface {
             continue;
         }
-        for (mod_name, spec) in current_mods
-            .symmetric_difference(&previous_mods)
-            .chain(current_mods.iter())
+
+        changed_names.extend(before_surface.changed_bare_names(&after_surface));
+        if expanded_reverse.insert(file.clone()) {
+            reverse_queue.push_back(file.clone());
+        }
+        for sym in &prev_ext.symbols {
+            extra_target_symbols.push(sym.qualified_name.clone());
+        }
+        for sym in &curr_ext.symbols {
+            extra_target_symbols.push(sym.qualified_name.clone());
+        }
+        if let Some(pkg_node) =
+            devmap_extract::semantic_surface::go_package_node(file, prev_ext.go_package.as_deref())
         {
-            for candidate in rust_mod_target_candidates(file, mod_name, spec) {
-                if by_path.contains_key(candidate.as_str()) {
-                    mod_targets.push(candidate);
+            extra_target_files.push(pkg_node.clone());
+            extra_target_symbols.push(pkg_node);
+        }
+        if let Some(pkg_node) =
+            devmap_extract::semantic_surface::go_package_node(file, curr_ext.go_package.as_deref())
+        {
+            extra_target_files.push(pkg_node.clone());
+            extra_target_symbols.push(pkg_node);
+        }
+
+        if before_surface.package_scope_changed(&after_surface, &curr_ext.language) {
+            invalidated_dirs.insert(devmap_extract::semantic_surface::normalized_parent_dir(
+                file,
+            ));
+            for pkg in prev_ext
+                .jvm_package
+                .iter()
+                .chain(curr_ext.jvm_package.iter())
+            {
+                invalidated_jvm_pkgs.insert(pkg.clone());
+            }
+            for scope in before_surface
+                .package_scopes
+                .union(&after_surface.package_scopes)
+            {
+                invalidated_pkg_scopes.insert(scope.clone());
+            }
+            for ns in before_surface
+                .cpp_namespace_scopes
+                .union(&after_surface.cpp_namespace_scopes)
+            {
+                invalidated_cpp_ns.insert(ns.clone());
+            }
+            for ns in before_surface
+                .csharp_namespace_scopes
+                .union(&after_surface.csharp_namespace_scopes)
+            {
+                invalidated_csharp_ns.insert(ns.clone());
+            }
+        }
+    }
+
+    for target in mod_targets {
+        if affected.insert(target.clone()) {
+            if let Some(ext) = by_path.get(target.as_str()) {
+                changed_names.extend(ext.symbols.iter().map(|s| s.name.clone()));
+            }
+            if expanded_reverse.insert(target.clone()) {
+                reverse_queue.push_back(target);
+            }
+        }
+    }
+
+    if !invalidated_dirs.is_empty()
+        || !invalidated_jvm_pkgs.is_empty()
+        || !invalidated_pkg_scopes.is_empty()
+        || !invalidated_cpp_ns.is_empty()
+        || !invalidated_csharp_ns.is_empty()
+    {
+        for ext in extractions {
+            let same_dir = invalidated_dirs.contains(
+                &devmap_extract::semantic_surface::normalized_parent_dir(&ext.file_path),
+            );
+            let same_jvm = ext
+                .jvm_package
+                .as_ref()
+                .is_some_and(|p| invalidated_jvm_pkgs.contains(p));
+            let same_pkg_scope = ext
+                .package_scopes
+                .iter()
+                .any(|s| invalidated_pkg_scopes.contains(&s.name));
+            let same_cpp_ns = ext
+                .cpp_namespace_scopes
+                .iter()
+                .any(|s| invalidated_cpp_ns.contains(&s.path.join("::")));
+            let same_csharp_ns = ext
+                .csharp_namespace_scopes
+                .iter()
+                .any(|s| invalidated_csharp_ns.contains(&s.path));
+            if same_dir || same_jvm || same_pkg_scope || same_cpp_ns || same_csharp_ns {
+                affected.insert(ext.file_path.clone());
+                if expanded_reverse.insert(ext.file_path.clone()) {
+                    reverse_queue.push_back(ext.file_path.clone());
+                    if let Some(pkg_node) = devmap_extract::semantic_surface::go_package_node(
+                        &ext.file_path,
+                        ext.go_package.as_deref(),
+                    ) {
+                        extra_target_files.push(pkg_node.clone());
+                        extra_target_symbols.push(pkg_node);
+                    }
                 }
             }
         }
     }
-    for target in mod_targets {
-        if affected.insert(target.clone()) {
-            if let Some(names) = current_symbols.get(target.as_str()) {
-                changed_names.extend(names.iter().map(|s| (*s).to_string()));
+
+    let drain_reverse_bfs = |reverse_queue: &mut std::collections::VecDeque<String>,
+                             extra_target_files: &mut Vec<String>,
+                             extra_target_symbols: &mut Vec<String>,
+                             affected: &mut BTreeSet<String>,
+                             expanded_reverse: &mut BTreeSet<String>|
+     -> anyhow::Result<bool> {
+        while !reverse_queue.is_empty()
+            || !extra_target_files.is_empty()
+            || !extra_target_symbols.is_empty()
+        {
+            if affected.len() * 2 >= extractions.len() {
+                return Ok(true);
+            }
+            let mut batch_files = std::mem::take(extra_target_files);
+            let mut batch_symbols = std::mem::take(extra_target_symbols);
+            while let Some(path) = reverse_queue.pop_front() {
+                batch_files.push(path.clone());
+                if let Some(ext) = by_path.get(path.as_str()) {
+                    for sym in &ext.symbols {
+                        batch_symbols.push(sym.qualified_name.clone());
+                    }
+                    if let Some(pkg_node) = devmap_extract::semantic_surface::go_package_node(
+                        &ext.file_path,
+                        ext.go_package.as_deref(),
+                    ) {
+                        batch_files.push(pkg_node.clone());
+                        batch_symbols.push(pkg_node);
+                    }
+                }
+            }
+            let dependents = store.reverse_dependent_files(&batch_files, &batch_symbols)?;
+            for dep in dependents {
+                let Some(dep_ext) = by_path.get(dep.as_str()).copied() else {
+                    continue;
+                };
+                affected.insert(dep.clone());
+                if devmap_extract::semantic_surface::should_propagate_transitively(dep_ext)
+                    && expanded_reverse.insert(dep.clone())
+                {
+                    reverse_queue.push_back(dep);
+                }
             }
         }
+        Ok(false)
+    };
+
+    if drain_reverse_bfs(
+        &mut reverse_queue,
+        &mut extra_target_files,
+        &mut extra_target_symbols,
+        &mut affected,
+        &mut expanded_reverse,
+    )? {
+        return Ok(None);
     }
+
     if !changed_names.is_empty() {
         for extraction in extractions {
             if affected.contains(&extraction.file_path) {
@@ -2336,7 +2489,21 @@ fn affected_closure(
                 });
             if mentions {
                 affected.insert(extraction.file_path.clone());
+                if devmap_extract::semantic_surface::should_propagate_transitively(extraction)
+                    && expanded_reverse.insert(extraction.file_path.clone())
+                {
+                    reverse_queue.push_back(extraction.file_path.clone());
+                }
             }
+        }
+        if drain_reverse_bfs(
+            &mut reverse_queue,
+            &mut extra_target_files,
+            &mut extra_target_symbols,
+            &mut affected,
+            &mut expanded_reverse,
+        )? {
+            return Ok(None);
         }
     }
 
@@ -2947,5 +3114,125 @@ mod tests {
             affected.contains("src/alt.rs"),
             "new #[path] mod target must be invalidated: {affected:?}"
         );
+    }
+
+    #[test]
+    fn affected_closure_keeps_body_only_edit_local_and_propagates_reexports_and_global_facets() {
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-surface-closure-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("devmap.sqlite");
+        let store = Store::open(&db).unwrap();
+
+        let ext_a_v1 = devmap_extract::extract_file(
+            "src/a.ts",
+            "export class SvcA { run() {} }\nexport class SvcB { run() {} }\nexport function make(): SvcA { return new SvcA(); }\n",
+        );
+        let ext_barrel1 =
+            devmap_extract::extract_file("src/barrel1.ts", "export { make } from './a';\n");
+        let ext_barrel2 =
+            devmap_extract::extract_file("src/barrel2.ts", "export { make } from './barrel1';\n");
+        let ext_consumer = devmap_extract::extract_file(
+            "src/consumer.ts",
+            "import { make } from './barrel2';\nexport function go() { const s = make(); s.run(); }\n",
+        );
+        let ext_deref_v1 = devmap_extract::extract_file(
+            "src/deref.rs",
+            "pub struct Inner;\npub struct Guard(Inner);\n",
+        );
+        let mut exts_v1 = vec![
+            ext_a_v1.clone(),
+            ext_barrel1.clone(),
+            ext_barrel2.clone(),
+            ext_consumer.clone(),
+            ext_deref_v1.clone(),
+        ];
+        let mut fillers = Vec::new();
+        for i in 0..12 {
+            let filler = devmap_extract::extract_file(
+                &format!("src/filler_{i}.ts"),
+                &format!("export function filler_{i}() {{ return {i}; }}\n"),
+            );
+            exts_v1.push(filler.clone());
+            fillers.push(filler);
+        }
+
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts_v1);
+        let resolution = resolver.resolve_all(&exts_v1).unwrap();
+        let analysis =
+            devmap_analyze::analyze_with_discovery(&exts_v1, &resolution, Default::default());
+        store
+            .save_generation(&exts_v1, &resolution, &analysis)
+            .unwrap();
+
+        // 1. Body-only edit in src/a.ts keeps affected limited to src/a.ts.
+        let ext_a_body = devmap_extract::extract_file(
+            "src/a.ts",
+            "export class SvcA { run() {} }\nexport class SvcB { run() {} }\nexport function make(): SvcA {\n  const x = 123;\n  return new SvcA();\n}\n",
+        );
+        let mut exts_body = vec![
+            ext_a_body,
+            ext_barrel1.clone(),
+            ext_barrel2.clone(),
+            ext_consumer.clone(),
+            ext_deref_v1.clone(),
+        ];
+        exts_body.extend(fillers.clone());
+        let body_affected = affected_closure(&store, &exts_body)
+            .unwrap()
+            .expect("body-only edit should narrow");
+        assert_eq!(
+            body_affected,
+            std::collections::BTreeSet::from(["src/a.ts".to_string()]),
+            "body-only edit must not invalidate dependents"
+        );
+
+        // 2. Return-type edit in src/a.ts propagates transitively through barrel1 -> barrel2 -> consumer.
+        let ext_a_ret = devmap_extract::extract_file(
+            "src/a.ts",
+            "export class SvcA { run() {} }\nexport class SvcB { run() {} }\nexport function make(): SvcB { return new SvcB(); }\n",
+        );
+        let mut exts_ret = vec![
+            ext_a_ret,
+            ext_barrel1.clone(),
+            ext_barrel2.clone(),
+            ext_consumer.clone(),
+            ext_deref_v1,
+        ];
+        exts_ret.extend(fillers.clone());
+        let ret_affected = affected_closure(&store, &exts_ret)
+            .unwrap()
+            .expect("transitive re-export closure should still narrow below 50%");
+        assert!(ret_affected.contains("src/a.ts"), "{ret_affected:?}");
+        assert!(ret_affected.contains("src/barrel1.ts"), "{ret_affected:?}");
+        assert!(ret_affected.contains("src/barrel2.ts"), "{ret_affected:?}");
+        assert!(ret_affected.contains("src/consumer.ts"), "{ret_affected:?}");
+
+        // 3. Global semantic facet edit (Rust Deref target) falls back to None (full resolution).
+        let ext_deref_v2 = devmap_extract::extract_file(
+            "src/deref.rs",
+            "pub struct Inner;\npub struct Guard(Inner);\nimpl Deref for Guard { type Target = Inner; fn deref(&self) -> &Self::Target { &self.0 } }\n",
+        );
+        let mut exts_deref = vec![
+            ext_a_v1,
+            ext_barrel1,
+            ext_barrel2,
+            ext_consumer,
+            ext_deref_v2,
+        ];
+        exts_deref.extend(fillers);
+        let deref_affected = affected_closure(&store, &exts_deref).unwrap();
+        assert!(
+            deref_affected.is_none(),
+            "Rust Deref target edit must fall back to full resolution: {deref_affected:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

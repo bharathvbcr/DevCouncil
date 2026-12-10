@@ -58,6 +58,7 @@ pub mod process;
 pub mod progress;
 pub mod safe_fs;
 pub mod secret;
+pub mod semantic_surface;
 /// The bounded subprocess runner, re-exported at the path its callers have
 /// always used by the kernel crates. The implementation lives in `dc-proc`
 /// because nothing in this crate uses it, and `dc-verify` and `dc-regress`

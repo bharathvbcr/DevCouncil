@@ -823,6 +823,82 @@ impl Store {
         Ok(Some(extraction))
     }
 
+    /// Source file paths in the latest generation that have an inbound
+    /// cross-file dependency edge (`Imports`, `Calls`, `References`, `Extends`,
+    /// `Implements`, `Instantiates`, or `MemberOf`) targeting any file path in
+    /// `target_files` (including virtual `package:...` nodes) or any qualified
+    /// symbol in `target_symbols`.
+    pub fn reverse_dependent_files(
+        &self,
+        target_files: &[String],
+        target_symbols: &[String],
+    ) -> Result<BTreeSet<String>> {
+        if target_files.is_empty() && target_symbols.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(BTreeSet::new());
+        };
+        let mut out = BTreeSet::new();
+        let unique_files: Vec<&String> = {
+            let mut seen = BTreeSet::new();
+            target_files.iter().filter(|p| seen.insert(*p)).collect()
+        };
+        for chunk in unique_files.chunks(Self::MAX_CALLER_BATCH) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT DISTINCT sp.path
+                 FROM generation_edges e
+                 JOIN paths sp ON sp.id = e.source_file_id
+                 JOIN paths tp ON tp.id = e.target_file_id
+                 WHERE e.generation_id = ?1
+                   AND e.edge_kind IN ('Imports', 'Calls', 'References', 'Extends', 'Implements', 'Instantiates', 'MemberOf')
+                   AND tp.path IN ({placeholders})"
+            );
+            let mut stmt = snapshot.prepare(&sql)?;
+            let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+            bound.push(&gen);
+            for path in chunk {
+                bound.push(*path);
+            }
+            let rows = stmt.query_map(bound.as_slice(), |row| row.get::<_, String>(0))?;
+            for row in rows {
+                out.insert(row?);
+            }
+        }
+        let unique_symbols: Vec<&String> = {
+            let mut seen = BTreeSet::new();
+            target_symbols.iter().filter(|s| seen.insert(*s)).collect()
+        };
+        for chunk in unique_symbols.chunks(Self::MAX_CALLER_BATCH) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT DISTINCT sp.path
+                 FROM generation_edges e
+                 JOIN paths sp ON sp.id = e.source_file_id
+                 WHERE e.generation_id = ?1
+                   AND e.edge_kind IN ('Imports', 'Calls', 'References', 'Extends', 'Implements', 'Instantiates', 'MemberOf')
+                   AND e.target_symbol IN ({placeholders})"
+            );
+            let mut stmt = snapshot.prepare(&sql)?;
+            let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+            bound.push(&gen);
+            for sym in chunk {
+                bound.push(*sym);
+            }
+            let rows = stmt.query_map(bound.as_slice(), |row| row.get::<_, String>(0))?;
+            for row in rows {
+                out.insert(row?);
+            }
+        }
+        Ok(out)
+    }
+
     /// Call edges whose *target* is one of `names`, excluding those originating
     /// in `exclude_file`.
     ///

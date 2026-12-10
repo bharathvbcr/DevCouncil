@@ -1767,3 +1767,358 @@ fn a_legacy_binding_with_only_created_at_resolves_every_file() {
     assert_matches_cold(&root);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+fn write_ts_fillers(src: &std::path::Path, count: usize) {
+    for i in 0..count {
+        std::fs::write(
+            src.join(format!("filler_{i}.ts")),
+            format!("export function filler_{i}(): number {{ return {i}; }}\n"),
+        )
+        .unwrap();
+    }
+}
+
+fn write_rs_fillers(src: &std::path::Path, count: usize) {
+    for i in 0..count {
+        std::fs::write(
+            src.join(format!("filler_{i}.rs")),
+            format!("pub fn filler_{i}() -> usize {{ {i} }}\n"),
+        )
+        .unwrap();
+    }
+}
+
+fn write_go_fillers(root: &std::path::Path, count: usize) {
+    for i in 0..count {
+        let dir = root.join(format!("extra_{i}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("f.go"),
+            format!("package extra_{i}\nfunc F_{i}() int {{ return {i} }}\n"),
+        )
+        .unwrap();
+    }
+}
+
+fn impact_json(root: &std::path::Path, target: &str) -> serde_json::Value {
+    let out = Command::new(devmap())
+        .args(["impact", target, "--json"])
+        .current_dir(root)
+        .output()
+        .expect("devmap impact");
+    assert!(
+        out.status.success(),
+        "impact failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("valid impact json")
+}
+
+#[test]
+fn ts_barrel_reexport_retarget_matches_full_and_survives_second_incremental_build() {
+    let root = scratch("ts-barrel-retarget");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("a.ts"),
+        "export function greet(): number { return 1; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("b.ts"),
+        "export function greet(): number { return 2; }\n",
+    )
+    .unwrap();
+    std::fs::write(src.join("barrel.ts"), "export { greet } from './a';\n").unwrap();
+    std::fs::write(
+        src.join("consumer.ts"),
+        "import { greet } from './barrel';\nexport function run(): number { return greet(); }\n",
+    )
+    .unwrap();
+    write_ts_fillers(&src, 12);
+
+    build(&root);
+
+    // Retarget the barrel from ./a to ./b.
+    std::fs::write(src.join("barrel.ts"), "export { greet } from './b';\n").unwrap();
+    build(&root);
+
+    let edges_after_first = graph(&root);
+    assert!(
+        !edges_after_first
+            .iter()
+            .any(|e| e.contains("src/barrel.ts") && e.contains("src/a.ts")),
+        "ghost import edge from barrel to a.ts must be removed: {edges_after_first:#?}"
+    );
+    assert!(
+        !edges_after_first
+            .iter()
+            .any(|e| e.contains("src/consumer.ts") && e.contains("src/a.ts")),
+        "ghost call edge from consumer to a.ts must be removed: {edges_after_first:#?}"
+    );
+    assert!(
+        edges_after_first
+            .iter()
+            .any(|e| e.contains("src/barrel.ts") && e.contains("src/b.ts")),
+        "new import edge from barrel to b.ts must be present: {edges_after_first:#?}"
+    );
+    let impact_incremental = impact_json(&root, "src/b.ts::greet");
+
+    // Second incremental build (unrelated edit) must preserve the corrected graph.
+    std::fs::write(
+        src.join("filler_0.ts"),
+        "export function filler_0(): number { return 999; }\n",
+    )
+    .unwrap();
+    build(&root);
+    let edges_after_second = graph(&root);
+    assert_eq!(
+        edges_after_first, edges_after_second,
+        "second incremental build must preserve corrected graph"
+    );
+
+    assert_matches_cold(&root);
+    // Compare impact on b.ts::greet after full rebuild.
+    let out = Command::new(devmap())
+        .args(["build", ".", "--full"])
+        .current_dir(&root)
+        .output()
+        .expect("devmap build --full");
+    assert!(out.status.success());
+    let impact_full = impact_json(&root, "src/b.ts::greet");
+    assert_eq!(
+        impact_incremental["affected"], impact_full["affected"],
+        "incremental impact on b.ts::greet must match devmap build --full"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn rust_impl_method_move_matches_full_and_survives_second_incremental_build() {
+    let root = scratch("rust-impl-move");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "pub mod types;\npub mod ops;\npub mod caller;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("types.rs"),
+        "pub struct Alpha;\npub struct Beta;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("ops.rs"),
+        "use crate::types::{Alpha, Beta};\nimpl Alpha {\n    pub fn work(&self) -> usize { 1 }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("caller.rs"),
+        "use crate::types::{Alpha, Beta};\npub fn run(a: &Alpha, b: &Beta) -> usize {\n    a.work() + b.work()\n}\n",
+    )
+    .unwrap();
+    write_rs_fillers(&src, 12);
+
+    build(&root);
+
+    // Move `work` from `impl Alpha` to `impl Beta`.
+    std::fs::write(
+        src.join("ops.rs"),
+        "use crate::types::{Alpha, Beta};\nimpl Beta {\n    pub fn work(&self) -> usize { 2 }\n}\n",
+    )
+    .unwrap();
+    build(&root);
+
+    let edges_after_first = graph(&root);
+    assert!(
+        !edges_after_first
+            .iter()
+            .any(|e| e.contains("src/caller.rs") && e.contains("Alpha.work")),
+        "ghost edge to Alpha.work must be removed: {edges_after_first:#?}"
+    );
+    assert!(
+        edges_after_first
+            .iter()
+            .any(|e| e.contains("src/caller.rs") && e.contains("Beta.work")),
+        "new edge to Beta.work must be recorded: {edges_after_first:#?}"
+    );
+
+    // Second incremental build (unrelated body edit) must preserve the corrected graph.
+    std::fs::write(
+        src.join("filler_0.rs"),
+        "pub fn filler_0() -> usize { 42 }\n",
+    )
+    .unwrap();
+    build(&root);
+    let edges_after_second = graph(&root);
+    assert_eq!(
+        edges_after_first, edges_after_second,
+        "second incremental build must preserve corrected Rust impl graph"
+    );
+
+    assert_matches_cold(&root);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ts_return_type_change_updates_downstream_caller_and_survives_second_incremental_build() {
+    let root = scratch("ts-return-type");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("services.ts"),
+        "export class ServiceA {\n  run(): number { return 1; }\n}\nexport class ServiceB {\n  run(): number { return 2; }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("factory.ts"),
+        "import { ServiceA, ServiceB } from './services';\nexport function make(): ServiceA {\n  return new ServiceA();\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("caller.ts"),
+        "import { make } from './factory';\nexport function go(): number {\n  const s = make();\n  return s.run();\n}\n",
+    )
+    .unwrap();
+    write_ts_fillers(&src, 12);
+
+    build(&root);
+
+    // Change return type of `make` from ServiceA to ServiceB.
+    std::fs::write(
+        src.join("factory.ts"),
+        "import { ServiceA, ServiceB } from './services';\nexport function make(): ServiceB {\n  return new ServiceB();\n}\n",
+    )
+    .unwrap();
+    build(&root);
+
+    let edges_after_first = graph(&root);
+    assert!(
+        !edges_after_first
+            .iter()
+            .any(|e| e.contains("src/caller.ts") && e.contains("ServiceA.run")),
+        "stale edge to ServiceA.run must be removed: {edges_after_first:#?}"
+    );
+    assert!(
+        edges_after_first
+            .iter()
+            .any(|e| e.contains("src/caller.ts") && e.contains("ServiceB.run")),
+        "updated edge to ServiceB.run must be present: {edges_after_first:#?}"
+    );
+
+    // Second incremental build preserves the corrected graph.
+    std::fs::write(
+        src.join("filler_0.ts"),
+        "export function filler_0(): number { return 123; }\n",
+    )
+    .unwrap();
+    build(&root);
+    assert_eq!(edges_after_first, graph(&root));
+
+    assert_matches_cold(&root);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn go_package_rename_updates_membership_and_importers_and_survives_second_incremental_build() {
+    let root = scratch("go-pkg-rename");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("go.mod"), "module example.com/demo\n\ngo 1.22\n").unwrap();
+    let pkg = root.join("internal/svc");
+    let cmd = root.join("cmd");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::create_dir_all(&cmd).unwrap();
+    std::fs::write(
+        pkg.join("a.go"),
+        "package alpha\nfunc Do() int { return 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("b.go"),
+        "package alpha\nfunc Other() int { return Do() }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cmd.join("main.go"),
+        "package main\nimport \"example.com/demo/internal/svc\"\nfunc main() { _ = alpha.Do() }\n",
+    )
+    .unwrap();
+    write_go_fillers(&root, 12);
+
+    build(&root);
+
+    // Rename package alpha -> beta in internal/svc.
+    std::fs::write(
+        pkg.join("a.go"),
+        "package beta\nfunc Do() int { return 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("b.go"),
+        "package beta\nfunc Other() int { return Do() }\n",
+    )
+    .unwrap();
+    build(&root);
+
+    let edges_after_first = graph(&root);
+    assert!(
+        !edges_after_first
+            .iter()
+            .any(|e| e.contains("package:internal/svc/alpha")),
+        "old package:internal/svc/alpha node and edges must be removed: {edges_after_first:#?}"
+    );
+    assert!(
+        edges_after_first
+            .iter()
+            .any(|e| e.contains("package:internal/svc/beta")),
+        "new package:internal/svc/beta node and edges must be present: {edges_after_first:#?}"
+    );
+
+    // Second incremental build preserves the corrected graph.
+    std::fs::write(
+        root.join("extra_0/f.go"),
+        "package extra_0\nfunc F_0() int { return 77 }\n",
+    )
+    .unwrap();
+    build(&root);
+    assert_eq!(edges_after_first, graph(&root));
+
+    assert_matches_cold(&root);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn body_only_edit_keeps_affected_limited_to_edited_file() {
+    let root = scratch("body-only-edit-reuse");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("lib.ts"),
+        "export function helper(x: number): number {\n  return x + 1;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("caller.ts"),
+        "import { helper } from './lib';\nexport function run(): number { return helper(5); }\n",
+    )
+    .unwrap();
+    write_ts_fillers(&src, 12);
+
+    build_text(&root);
+
+    // Edit only the function body inside src/lib.ts (no semantic surface change).
+    std::fs::write(
+        src.join("lib.ts"),
+        "export function helper(x: number): number {\n  const doubled = x * 2;\n  return doubled + 42;\n}\n",
+    )
+    .unwrap();
+    let edited = build_text(&root);
+    assert!(
+        edited.contains("Resolved 1 of 14 files"),
+        "body-only edit must resolve only the edited file and reuse cached blobs; output was:\n{edited}"
+    );
+    assert_matches_cold(&root);
+    let _ = std::fs::remove_dir_all(&root);
+}
