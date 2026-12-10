@@ -661,7 +661,7 @@ pub static LANGUAGE_SPECS: &[LanguageSpec] = &[
         extractor_id: ExtractorId::Terraform,
         lsp_id: "terraform-ls",
         viz_color: "#5C4EE5",
-        capabilities: Capabilities::new(IMPORTS | REFERENCES),
+        capabilities: Capabilities::new(CALLS | IMPORTS | REFERENCES),
         // A Terraform *directory* is the module. `terraform apply` reads every
         // `.tf` in one folder as one body, and there is no statement an author
         // could write that names a single file in it — so "nothing imports
@@ -844,11 +844,18 @@ pub const NON_REGISTRY_CAPABILITIES: &[(&str, Capabilities, LivenessUnit)] = &[
         Capabilities::new(CALLS | REFERENCES),
         LivenessUnit::Module,
     ),
-    // No linked grammar. Both reach `crate::fallback`, which recovers
-    // declarations by line pattern and by construction extracts nothing else —
-    // already charged to coverage as `PatternRecovered`.
-    ("protobuf", Capabilities::NONE, LivenessUnit::Module),
-    ("powershell", Capabilities::NONE, LivenessUnit::Module),
+    // Linked tree-sitter grammars (`tree-sitter-proto`, `tree-sitter-powershell`)
+    // reached through `detect_language`'s fallback table rather than `LANGUAGE_SPECS`.
+    (
+        "protobuf",
+        Capabilities::new(CALLS | IMPORTS | REFERENCES),
+        LivenessUnit::Module,
+    ),
+    (
+        "powershell",
+        Capabilities::new(CALLS | IMPORTS | REFERENCES),
+        LivenessUnit::Module,
+    ),
     // Dedicated reader (`crate::lean`), no linked tree-sitter grammar. Recovers
     // declarations, `extends` supertypes (`HERITAGE`), and type/identifier/call
     // uses on `Extraction::references` (`REFERENCES`).
@@ -1613,6 +1620,8 @@ pub const PAYLOAD_GRAMMAR_IDENTITIES: &[(&str, &str)] = &[
     ("objc", "tree-sitter-objc@3.0.2:objc:abi14+embedded[tree-sitter-cpp@0.23.4:cpp:abi14]"),
     ("pascal", "tree-sitter-pascal@0.10.2:pascal:abi14"),
     ("php", "tree-sitter-php@0.24.2:php:abi15"),
+    ("powershell", "tree-sitter-powershell@0.26.6:powershell:abi15"),
+    ("protobuf", "tree-sitter-proto@0.6.1:protobuf:abi15"),
     ("python", "tree-sitter-python@0.23.6:python:abi14"),
     ("r", "tree-sitter-r@1.3.0:r:abi14"),
     ("ruby", "tree-sitter-ruby@0.23.1:ruby:abi14"),

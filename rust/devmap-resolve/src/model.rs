@@ -48,6 +48,9 @@ pub enum LangFamily {
     Shell,
     Solidity,
     Sql,
+    Hcl,
+    Protobuf,
+    Powershell,
     /// Languages that extract **no calls**.
     ///
     /// Sharing one bucket was justified on the grounds that a language with no
@@ -105,6 +108,9 @@ impl LangFamily {
             "shell" => LangFamily::Shell,
             "solidity" => LangFamily::Solidity,
             "sql" => LangFamily::Sql,
+            "hcl" => LangFamily::Hcl,
+            "protobuf" => LangFamily::Protobuf,
+            "powershell" => LangFamily::Powershell,
             "swift" => LangFamily::Swift,
             "kotlin" => LangFamily::Kotlin,
             "ruby" => LangFamily::Ruby,

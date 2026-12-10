@@ -174,6 +174,8 @@ pub(crate) fn grammar_for(lang: &str) -> Option<(&'static str, Language)> {
         // `detect_language` already produces these keys from its fallback table.
         "shell" => Some(("shell", tree_sitter_bash::LANGUAGE.into())),
         "sql" => Some(("sql", tree_sitter_sequel::LANGUAGE.into())),
+        "protobuf" => Some(("protobuf", tree_sitter_proto::LANGUAGE.into())),
+        "powershell" => Some(("powershell", tree_sitter_powershell::LANGUAGE.into())),
         _ => None,
     }
 }
@@ -218,6 +220,8 @@ pub(super) const GRAMMAR_LANGUAGE_KEYS: &[&str] = &[
     "nix",
     "shell",
     "sql",
+    "protobuf",
+    "powershell",
 ];
 
 /// Distinct tree-sitter grammar keys this binary can load.
@@ -1313,14 +1317,6 @@ pub(super) fn extract_treesitter_before_deadline(
                 }
                 if let Some(start) = unread_from {
                     parse_outcome = with_unread_tail(parse_outcome, start, source.len());
-                }
-                if lang == "hcl" && calls.len() > crate::model::MAX_CALL_BLIND_SITES {
-                    let dropped = calls.len() - crate::model::MAX_CALL_BLIND_SITES;
-                    calls.truncate(crate::model::MAX_CALL_BLIND_SITES);
-                    diagnostics.push(format!(
-                        "{}{dropped} HCL function call(s) were dropped, so the call list is a prefix",
-                        crate::model::CALLS_DROPPED_PREFIX
-                    ));
                 }
 
                 // Body signatures are stamped here, after every language arm

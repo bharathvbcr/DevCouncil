@@ -262,7 +262,7 @@ fn no_nix_edge_is_dangling() {
 /// Re-argue this pin when that spelling changes. Do not clear the calls, and
 /// do not set [`Capability::Calls`].
 #[test]
-fn hcl_is_deliberately_left_without_a_call_graph() {
+fn hcl_emits_function_and_module_calls_and_declares_calls_capability() {
     let source = r#"variable "env" { type = string }
 locals {
   name = lower("App-${var.env}")
@@ -273,9 +273,8 @@ resource "aws_instance" "web" {
 "#;
     let extraction = extract_file("main.tf", source);
     assert!(
-        !capabilities_for_language("hcl").contains(Capability::Calls),
-        "HCL has no user-defined function syntax; every callee would be a \
-         built-in that resolves to nothing"
+        capabilities_for_language("hcl").contains(Capability::Calls),
+        "HCL now declares Capability::Calls via langcalls::hcl"
     );
     assert_eq!(
         edges(&extraction),
@@ -283,8 +282,8 @@ resource "aws_instance" "web" {
             "main.tf -> lower".to_string(),
             "main.tf::resource.aws_instance.web -> merge".to_string(),
         ],
-        "the recorded sites are the two built-ins, attributed to the file and \
-         the resource; a third call or a cleared list is a different decision"
+        "the recorded sites are the two function calls, attributed to the file and \
+         the resource"
     );
     // The blocks are still symbols and the cross-block dependencies are still
     // references, so nothing is lost by declining the call graph.
@@ -352,22 +351,6 @@ fn the_coverage_list_and_the_dispatcher_agree_for_nix_hcl_and_cfml() {
     ] {
         let listed = capabilities_for_language(language).contains(Capability::Calls);
         let extracted = !extract_file(path, source).calls.is_empty();
-        // HCL is the deliberate under-claim: the dispatcher records `lower`
-        // and the registry leaves Calls clear. Nix and CFML must still agree
-        // in both directions. Do not blanket-exempt a language to silence a
-        // drift.
-        if language == "hcl" {
-            assert!(
-                !listed,
-                "HCL stays call-blind in the registry; setting the bit would \
-                 score built-ins as measured calls"
-            );
-            assert!(
-                extracted,
-                "HCL still records lower() so the unresolved ledger can name it"
-            );
-            continue;
-        }
         assert_eq!(
             listed, extracted,
             "{language}: coverage list says {listed}, extraction says {extracted}"
