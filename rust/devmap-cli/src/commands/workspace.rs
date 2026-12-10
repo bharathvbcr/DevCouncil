@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::Subcommand;
 
-use crate::cli::Cli;
+use crate::cli::{root_parser, Cli};
 use crate::output::emit_json;
 
 #[derive(clap::Args)]
@@ -90,18 +90,19 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         }
         WorkspaceAction::List {
             allow_external_roots,
+            check_freshness,
         } => {
             // Through the one guarded loader, as `search`, `links` and
             // `federate` are: read-only, symlinks refused, roots confined unless
-            // the registry is trusted. This opened each store with the writer
-            // path and no guard, beside three commands that refused the same
-            // entries.
-            // `list` reports health, so it walks each tree as `status` does.
-            let workspace = open_own_registry(
-                &root,
-                *allow_external_roots,
-                devmap_query::Freshness::WalkTree,
-            )?;
+            // the registry is trusted. Defaults to `GenerationOnly` so large
+            // workspaces answer quickly; pass `--check-freshness` to walk each
+            // working tree.
+            let freshness = if *check_freshness {
+                devmap_query::Freshness::WalkTree
+            } else {
+                devmap_query::Freshness::GenerationOnly
+            };
+            let workspace = open_own_registry(&root, *allow_external_roots, freshness)?;
             let rows = workspace.status_rows();
             if cli.json {
                 let repos: Vec<serde_json::Value> = rows
@@ -144,12 +145,15 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 // disk is the same error as a check that could not run
                 // reporting as one that passed.
                 let state = match row.generation {
-                    Some(gen) => format!(
-                        "gen {gen}, {} symbols, {} edges{}",
-                        row.symbols.unwrap_or_default(),
-                        row.edges.unwrap_or_default(),
-                        if row.healthy { "" } else { " (stale)" }
-                    ),
+                    Some(gen) => {
+                        let stale_suffix = if row.healthy { "" } else { " (stale)" };
+                        match (row.symbols, row.edges) {
+                            (Some(symbols), Some(edges)) => {
+                                format!("gen {gen}, {symbols} symbols, {edges} edges{stale_suffix}")
+                            }
+                            _ => format!("gen {gen}{stale_suffix}"),
+                        }
+                    }
                     None => format!(
                         "unavailable: {}",
                         row.degraded_reason.as_deref().unwrap_or("unknown")
@@ -159,6 +163,45 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             }
             if workspace.root_confinement.confined {
                 outln!("roots confined: {}", workspace.root_confinement.reason);
+            }
+        }
+        WorkspaceAction::Sync {
+            workspace,
+            allow_external_roots,
+        } => {
+            let opened = match workspace {
+                Some(explicit) => devmap_query::OpenedWorkspace::from_manifest(
+                    explicit,
+                    &devmap_query::FederateOptions {
+                        allow_external_roots: *allow_external_roots,
+                        registry_owner: None,
+                    },
+                    devmap_query::Freshness::GenerationOnly,
+                )?,
+                None => open_own_registry(
+                    &root,
+                    *allow_external_roots,
+                    devmap_query::Freshness::GenerationOnly,
+                )?,
+            };
+            let report = devmap_query::sync_workspace_index(&opened)?;
+            if cli.json {
+                emit_json(cli, &serde_json::to_value(&report)?)?;
+            } else {
+                outln!(
+                    "synced {}/{} repo(s) ({} unchanged, {} degraded) -> {}",
+                    report.repos_synced,
+                    report.repos_total,
+                    report.repos_unchanged,
+                    report.repos_degraded.len(),
+                    report.cache_path
+                );
+                for deg in &report.repos_degraded {
+                    outln!("  degraded [{}] {}", deg.repo, deg.degraded_reason);
+                }
+                if report.root_confinement.confined {
+                    outln!("roots confined: {}", report.root_confinement.reason);
+                }
             }
         }
         WorkspaceAction::Search {
@@ -308,6 +351,21 @@ pub(crate) enum WorkspaceAction {
     Remove { name: String },
     /// List registered repositories and whether each has a readable store.
     List {
+        /// Allow repository roots outside the registry's directory even when
+        /// the registry is not trusted (tracked by Git, or Git could not say).
+        #[arg(long, default_value_t = false)]
+        allow_external_roots: bool,
+        /// Walk each repository's working tree to verify freshness and counts.
+        #[arg(long, default_value_t = false)]
+        check_freshness: bool,
+    },
+    /// Build or incrementally refresh `.devmap/workspace_index.sqlite` beside
+    /// the workspace registry for fast multi-repo `links` and `federate impact`
+    /// queries.
+    Sync {
+        /// Path to multi-repo workspace.json (defaults to this repository's workspace.json).
+        #[arg(long, value_parser = root_parser())]
+        workspace: Option<PathBuf>,
         /// Allow repository roots outside the registry's directory even when
         /// the registry is not trusted (tracked by Git, or Git could not say).
         #[arg(long, default_value_t = false)]

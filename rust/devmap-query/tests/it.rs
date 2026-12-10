@@ -178,6 +178,8 @@ mod unwired_is_not_import_blind;
 #[cfg(feature = "parse")]
 mod unwired_never_names_a_non_code_file;
 mod viz_projection;
+#[cfg(feature = "parse")]
+mod workspace_index_cache;
 mod workspace_registry_concurrency;
 #[cfg(feature = "parse")]
 mod workspace_search_totals;

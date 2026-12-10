@@ -45,6 +45,7 @@ pub mod semantic;
 pub mod viz;
 pub mod workspace;
 pub mod workspace_answer;
+pub mod workspace_index;
 
 // Embedder facade: a host that depends on `devmap-query` should not need a
 // second path dependency merely to name the Store accepted by
@@ -81,10 +82,11 @@ pub use escape::{html_escape, render_symbol_label};
 pub use evidence::{EvidenceFile, EvidencePack, EvidenceRole, EvidenceUnit};
 pub use federate::{
     federate_impact, federate_impact_in, federate_impact_with_opts, federate_status,
-    federate_status_with_opts, FederateOptions, FederatedDefinition, FederatedDegradedRepo,
-    FederatedHitKind, FederatedImpactHit, FederatedImpactReport, FederatedRepoSpec,
-    FederatedRepoStatus, FederatedStatusReport, FederatedWorkspaceManifest, Freshness,
-    OpenedWorkspace, RootConfinement, WorkspaceBound, DEFAULT_FEDERATE_LIMIT, MAX_FEDERATE_LIMIT,
+    federate_status_in, federate_status_with_opts, FederateOptions, FederatedDefinition,
+    FederatedDegradedRepo, FederatedHitKind, FederatedImpactHit, FederatedImpactReport,
+    FederatedRepoSpec, FederatedRepoStatus, FederatedStatusReport, FederatedWorkspaceManifest,
+    Freshness, OpenedWorkspace, RootConfinement, WorkspaceBound, DEFAULT_FEDERATE_LIMIT,
+    MAX_FEDERATE_LIMIT,
 };
 pub use lean_tcb::{
     analyze_lean_tcb, audit_lean_tcb_tree, audit_lean_tcb_tree_with_mode, LeanKernelMode,
@@ -109,6 +111,10 @@ pub use stacked::{
     refuse_legacy_base_store_ref, seed_derived_artifacts_and_reuse_caches, BaseKey, BaseManifest,
     FileRecord, GcBasesReport, StackLease, StackedStatus, StackedStore, StackedSyncReport,
     SyncTarget, DEFAULT_REBASE_DELTA_BYTES, DEFAULT_REBASE_DIRTY_FILES, STACK_FORMAT_VERSION,
+};
+pub use workspace_index::{
+    sync_workspace_index, workspace_index_path, WorkspaceSyncReport, WORKSPACE_INDEX_FILENAME,
+    WORKSPACE_INDEX_SCHEMA_VERSION,
 };
 
 pub use cas::{blake3_hash, CasAstStore, CAS_TOMBSTONE};
