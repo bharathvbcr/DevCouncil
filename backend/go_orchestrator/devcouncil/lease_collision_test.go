@@ -3,6 +3,7 @@ package devcouncil_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"testing"
 
@@ -120,8 +121,10 @@ func TestCheckoutBlocksSharedSymbolCollisionInEnforceModeUnlessForced(t *testing
 	if forced["ok"] != true {
 		t.Fatalf("expected force=true to override remote_symbol_collision, got %v", forced)
 	}
-	if _, has := forced["remote_collisions"]; !has {
-		t.Fatalf("forced checkout should still surface remote_collisions: %v", forced)
+	collisions, ok := forced["remote_collisions"].([]devcouncil.RemoteCollision)
+	if !ok || len(collisions) != 1 || collisions[0].Path != "src/auth.rs" ||
+		len(collisions[0].MatchedSymbols) != 1 || collisions[0].MatchedSymbols[0] != "handle_login" {
+		t.Fatalf("forced checkout should preserve remote_collisions details, got %#v", forced["remote_collisions"])
 	}
 }
 
@@ -149,5 +152,155 @@ func TestCheckoutAllowsDisjointSymbolsInEnforceMode(t *testing.T) {
 	collisions, ok := got["remote_collisions"].([]devcouncil.RemoteCollision)
 	if !ok || len(collisions) != 1 || collisions[0].CollisionKind != "disjoint_symbols" {
 		t.Fatalf("expected disjoint_symbols notice surfaced, got %#v", got["remote_collisions"])
+	}
+}
+
+func TestCheckoutFailsClosedWhenCheckerErrorsInEnforceMode(t *testing.T) {
+	svc := leaseServiceWithTask(t, "enforce", []dc.PlannedFile{
+		{Path: "src/auth.rs", AllowedChange: dc.ChangeModify},
+	})
+	svc.CollisionChecker = func(_ context.Context, _ string, _ []string) (*devcouncil.RemoteCollisionReport, error) {
+		return nil, errors.New("waylode daemon unreachable")
+	}
+
+	blocked := svc.Checkout(context.Background(), "T-SYM", "agent-1", "claude", false)
+	if blocked["ok"] != false || blocked["code"] != "remote_collision_check_failed" {
+		t.Fatalf("expected enforce mode to fail closed on checker error, got %v", blocked)
+	}
+
+	forced := svc.Checkout(context.Background(), "T-SYM", "agent-1", "claude", true)
+	if forced["ok"] != true {
+		t.Fatalf("expected force=true to override checker error, got %v", forced)
+	}
+}
+
+func TestCheckoutSkipsRemoteCheckerWhenGateIsOff(t *testing.T) {
+	svc := leaseServiceWithTask(t, "off", []dc.PlannedFile{
+		{Path: "src/auth.rs", AllowedChange: dc.ChangeModify},
+	})
+	called := false
+	svc.CollisionChecker = func(_ context.Context, _ string, _ []string) (*devcouncil.RemoteCollisionReport, error) {
+		called = true
+		return nil, errors.New("should not be called")
+	}
+
+	got := svc.Checkout(context.Background(), "T-SYM", "agent-1", "claude", false)
+	if got["ok"] != true {
+		t.Fatalf("expected checkout to succeed when gate is off, got %v", got)
+	}
+	if called {
+		t.Fatalf("expected remote collision checker not to run when gate mode is off")
+	}
+	if _, has := got["remote_collisions"]; has {
+		t.Fatalf("expected no remote_collisions when gate mode is off, got %v", got)
+	}
+}
+
+func TestCheckoutMatchesPlannedGlobsAndNormalizedPathVariants(t *testing.T) {
+	svc := leaseServiceWithTask(t, "enforce", []dc.PlannedFile{
+		{Path: "src/*.rs", AllowedChange: dc.ChangeModify},
+	})
+	svc.CollisionChecker = func(_ context.Context, _ string, _ []string) (*devcouncil.RemoteCollisionReport, error) {
+		return &devcouncil.RemoteCollisionReport{
+			RemoteCollisions: []devcouncil.RemoteCollision{
+				{
+					Path:           "./src/auth.rs",
+					SpaceID:        "sp_team",
+					TeammateHandle: "bob",
+					CollisionKind:  "shared_symbol",
+					MatchedSymbols: []string{"handle_login"},
+				},
+			},
+		}, nil
+	}
+
+	blocked := svc.Checkout(context.Background(), "T-SYM", "agent-1", "claude", false)
+	if blocked["ok"] != false || blocked["code"] != "remote_symbol_collision" {
+		t.Fatalf("expected glob+normalized path to block in enforce mode, got %v", blocked)
+	}
+}
+
+func TestCheckoutUnscopedTaskDoesNotGetFalseCollisionDenial(t *testing.T) {
+	svc := leaseServiceWithTask(t, "enforce", nil)
+	svc.CollisionChecker = func(_ context.Context, _ string, _ []string) (*devcouncil.RemoteCollisionReport, error) {
+		return &devcouncil.RemoteCollisionReport{
+			RemoteCollisions: []devcouncil.RemoteCollision{
+				{
+					Path:           "src/unrelated.rs",
+					SpaceID:        "sp_team",
+					TeammateHandle: "bob",
+					CollisionKind:  "shared_symbol",
+				},
+			},
+		}, nil
+	}
+
+	got := svc.Checkout(context.Background(), "T-SYM", "agent-1", "claude", false)
+	if got["ok"] != true {
+		t.Fatalf("unscoped task must not be blocked by unrelated collisions, got %v", got)
+	}
+}
+
+func TestCheckoutTreatsMissingCollisionKindConservativelyInEnforceMode(t *testing.T) {
+	svc := leaseServiceWithTask(t, "enforce", []dc.PlannedFile{
+		{Path: "src/auth.rs", AllowedChange: dc.ChangeModify},
+	})
+	svc.CollisionChecker = func(_ context.Context, _ string, _ []string) (*devcouncil.RemoteCollisionReport, error) {
+		return &devcouncil.RemoteCollisionReport{
+			RemoteCollisions: []devcouncil.RemoteCollision{
+				{
+					Path:           "src/auth.rs",
+					SpaceID:        "sp_team",
+					TeammateHandle: "bob",
+					// Legacy Waylode server omits collision_kind.
+				},
+			},
+		}, nil
+	}
+
+	blocked := svc.Checkout(context.Background(), "T-SYM", "agent-1", "claude", false)
+	if blocked["ok"] != false || blocked["code"] != "remote_symbol_collision" {
+		t.Fatalf("expected legacy collision without collision_kind to block in enforce mode, got %v", blocked)
+	}
+}
+
+func TestCheckoutSameClientRecoveryPreservesTokenAndSurfacesWarnings(t *testing.T) {
+	svc := leaseServiceWithTask(t, "enforce", []dc.PlannedFile{
+		{Path: "src/auth.rs", AllowedChange: dc.ChangeModify},
+	})
+	hasCollision := false
+	svc.CollisionChecker = func(_ context.Context, _ string, _ []string) (*devcouncil.RemoteCollisionReport, error) {
+		if !hasCollision {
+			return &devcouncil.RemoteCollisionReport{}, nil
+		}
+		return &devcouncil.RemoteCollisionReport{
+			RemoteCollisions: []devcouncil.RemoteCollision{
+				{
+					Path:           "src/auth.rs",
+					SpaceID:        "sp_team",
+					TeammateHandle: "bob",
+					CollisionKind:  "shared_symbol",
+					MatchedSymbols: []string{"handle_login"},
+				},
+			},
+		}, nil
+	}
+
+	first := svc.Checkout(context.Background(), "T-SYM", "agent-1", "claude", false)
+	if first["ok"] != true {
+		t.Fatalf("initial checkout failed: %v", first)
+	}
+	hasCollision = true
+
+	retry := svc.Checkout(context.Background(), "T-SYM", "agent-1", "claude", false)
+	if retry["ok"] != true {
+		t.Fatalf("same-client lease recovery should succeed despite new remote collision, got %v", retry)
+	}
+	if retry["lease_token"] != first["lease_token"] {
+		t.Fatalf("expected same lease token on recovery, got %v want %v", retry["lease_token"], first["lease_token"])
+	}
+	collisions, ok := retry["remote_collisions"].([]devcouncil.RemoteCollision)
+	if !ok || len(collisions) != 1 || collisions[0].Path != "src/auth.rs" {
+		t.Fatalf("expected recovery payload to surface current remote_collisions, got %#v", retry["remote_collisions"])
 	}
 }

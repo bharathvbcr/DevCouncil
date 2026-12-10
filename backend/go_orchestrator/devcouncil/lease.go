@@ -1,12 +1,10 @@
 package devcouncil
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -15,6 +13,8 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gatescfg"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
 const DefaultLeaseTTL = 15 * time.Minute
@@ -106,37 +106,38 @@ type RemoteCollisionReport struct {
 // symbol overlaps on `repoRoot` and `plannedPaths`.
 type RemoteCollisionChecker func(ctx context.Context, repoRoot string, plannedPaths []string) (*RemoteCollisionReport, error)
 
-const waylodeCollisionTimeout = 5 * time.Second
+const (
+	waylodeCollisionTimeout     = 5 * time.Second
+	waylodeCollisionOutputLimit = 2 << 20 // 2 MiB
+)
 
 // WaylodeMCPCollisionChecker queries `waylode-mcp call waylode_collision_risk`
-// when the binary is available on PATH (or via WAYLODE_MCP_BIN). When the
-// binary is not installed, it returns (nil, nil) so offline/standalone runs
-// stay unaffected.
+// when `waylode-mcp` is available on PATH. When the binary is not installed, it
+// returns (nil, nil) so offline/standalone runs stay unaffected.
 func WaylodeMCPCollisionChecker(ctx context.Context, repoRoot string, plannedPaths []string) (*RemoteCollisionReport, error) {
 	if strings.TrimSpace(repoRoot) == "" {
 		return nil, nil
 	}
-	bin := strings.TrimSpace(os.Getenv("WAYLODE_MCP_BIN"))
-	if bin == "" {
-		var err error
-		bin, err = exec.LookPath("waylode-mcp")
-		if err != nil {
-			return nil, nil
-		}
+	if _, err := exec.LookPath("waylode-mcp"); err != nil {
+		return nil, nil
 	}
 	callCtx, cancel := context.WithTimeout(ctx, waylodeCollisionTimeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(
 		callCtx,
-		bin,
+		"waylode-mcp",
 		"call",
 		"waylode_collision_risk",
 		"repo_path="+repoRoot,
 	)
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
-	err := cmd.Run()
+	proc.EnforceSubprocessInvariants(cmd)
+	stdout := &proc.CappedBuffer{Limit: waylodeCollisionOutputLimit}
+	cmd.Stdout = stdout
+	err, timedOut := proc.RunBounded(callCtx, func() error { return cmd.Run() })
+	if timedOut {
+		return nil, context.DeadlineExceeded
+	}
 	// waylode-mcp exits with code 3 when an answer is partial (still valid JSON).
 	if err != nil {
 		var exitErr *exec.ExitError
@@ -144,39 +145,51 @@ func WaylodeMCPCollisionChecker(ctx context.Context, repoRoot string, plannedPat
 			return nil, err
 		}
 	}
+	if stdout.Overflowed() {
+		return nil, errors.New("waylode-mcp collision output exceeded byte limit")
+	}
 	var report RemoteCollisionReport
 	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
 		return nil, err
 	}
-	return filterCollisionReport(&report, plannedPaths), nil
+	planned := make([]dc.PlannedFile, 0, len(plannedPaths))
+	for _, p := range plannedPaths {
+		if norm := dc.NormalizePlanPath(p); norm != "" {
+			planned = append(planned, dc.PlannedFile{Path: norm, AllowedChange: dc.ChangeModify})
+		}
+	}
+	return filterCollisionReportForPlanned(repoRoot, &report, planned), nil
 }
 
-func filterCollisionReport(report *RemoteCollisionReport, plannedPaths []string) *RemoteCollisionReport {
+func filterCollisionReportForPlanned(repoRoot string, report *RemoteCollisionReport, planned []dc.PlannedFile) *RemoteCollisionReport {
 	if report == nil {
 		return nil
 	}
-	if len(plannedPaths) == 0 {
-		return report
-	}
-	planned := make(map[string]struct{}, len(plannedPaths))
-	for _, p := range plannedPaths {
-		if norm := strings.TrimSpace(p); norm != "" {
-			planned[norm] = struct{}{}
-		}
-	}
 	filtered := &RemoteCollisionReport{RemoteBlastError: report.RemoteBlastError}
+	if len(planned) == 0 {
+		return filtered
+	}
+	judge := policy.NewScopeJudge(repoRoot)
+	matchesPlanned := func(path string) bool {
+		norm := dc.NormalizePlanPath(path)
+		if norm == "" {
+			return false
+		}
+		editable, readOnly := judge.Scope(norm, planned)
+		return editable || readOnly
+	}
 	for _, rc := range report.RemoteCollisions {
-		if _, ok := planned[rc.Path]; ok {
+		if matchesPlanned(rc.Path) {
 			filtered.RemoteCollisions = append(filtered.RemoteCollisions, rc)
 		}
 	}
 	for _, rb := range report.RemoteBlast {
-		if _, ok := planned[rb.Path]; ok {
+		if matchesPlanned(rb.Path) {
 			filtered.RemoteBlast = append(filtered.RemoteBlast, rb)
 			continue
 		}
 		for _, cause := range rb.BecauseOf {
-			if _, ok := planned[cause]; ok {
+			if matchesPlanned(cause) {
 				filtered.RemoteBlast = append(filtered.RemoteBlast, rb)
 				break
 			}
@@ -190,11 +203,25 @@ func hasBlockingRemoteSymbolCollision(report *RemoteCollisionReport) bool {
 		return false
 	}
 	for _, rc := range report.RemoteCollisions {
-		if rc.CollisionKind == "shared_symbol" || rc.CollisionKind == "contended_line" {
+		kind := strings.TrimSpace(rc.CollisionKind)
+		if kind == "" || kind == "shared_symbol" || kind == "contended_line" {
 			return true
 		}
 	}
 	return false
+}
+
+func attachRemoteCollisionReport(payload map[string]any, report *RemoteCollisionReport) map[string]any {
+	if report == nil {
+		return payload
+	}
+	if len(report.RemoteCollisions) > 0 {
+		payload["remote_collisions"] = report.RemoteCollisions
+	}
+	if len(report.RemoteBlast) > 0 {
+		payload["remote_blast"] = report.RemoteBlast
+	}
+	return payload
 }
 
 // LeaseService talks to dcstore for task/lease verbs the MCP surface needs.
@@ -268,30 +295,55 @@ func (s *LeaseService) Checkout(ctx context.Context, taskID, clientID, agent str
 		return map[string]any{"ok": false, "error": fmt.Sprintf("Task %s not found.", taskID), "code": "not_found", "task_id": taskID}
 	}
 
+	gate := s.GateState()
 	var remoteReport *RemoteCollisionReport
-	if checker := s.collisionChecker(); checker != nil {
-		plannedPaths := make([]string, 0, len(task.PlannedFiles))
-		for _, pf := range task.PlannedFiles {
-			if pf.Path != "" {
-				plannedPaths = append(plannedPaths, pf.Path)
+	var checkErr error
+	if gate.Mode != gatescfg.ModeOff {
+		if checker := s.collisionChecker(); checker != nil {
+			allPlanned := task.Domain().AllPlannedFiles()
+			plannedPaths := make([]string, 0, len(allPlanned))
+			for _, pf := range allPlanned {
+				if norm := dc.NormalizePlanPath(pf.Path); norm != "" {
+					plannedPaths = append(plannedPaths, norm)
+				}
+			}
+			if len(plannedPaths) > 0 {
+				var report *RemoteCollisionReport
+				report, checkErr = checker(ctx, s.Root, plannedPaths)
+				if checkErr == nil && report != nil {
+					remoteReport = filterCollisionReportForPlanned(s.Root, report, allPlanned)
+				}
 			}
 		}
-		if report, checkErr := checker(ctx, s.Root, plannedPaths); checkErr == nil && report != nil {
-			remoteReport = filterCollisionReport(report, plannedPaths)
-		}
 	}
-	if !force && s.GateState().Mode == gatescfg.ModeEnforce && hasBlockingRemoteSymbolCollision(remoteReport) {
-		payload := map[string]any{
-			"ok":                false,
-			"code":              "remote_symbol_collision",
-			"error":             fmt.Sprintf("Remote teammate is actively editing overlapping symbols for task %s; pass force=true to override.", taskID),
-			"task_id":           taskID,
-			"remote_collisions": remoteReport.RemoteCollisions,
+	if !force && gate.Mode == gatescfg.ModeEnforce {
+		if checkErr != nil {
+			if held := s.heldBy(ctx, taskID, clientID); held != nil {
+				return s.checkoutPayload(taskID, task, held)
+			}
+			return withGateConfigError(map[string]any{
+				"ok":      false,
+				"code":    "remote_collision_check_failed",
+				"error":   fmt.Sprintf("Remote collision check failed for task %s: %v; pass force=true to override.", taskID, checkErr),
+				"task_id": taskID,
+			}, gate)
 		}
-		if len(remoteReport.RemoteBlast) > 0 {
-			payload["remote_blast"] = remoteReport.RemoteBlast
+		if hasBlockingRemoteSymbolCollision(remoteReport) {
+			if held := s.heldBy(ctx, taskID, clientID); held != nil {
+				return attachRemoteCollisionReport(s.checkoutPayload(taskID, task, held), remoteReport)
+			}
+			payload := map[string]any{
+				"ok":                false,
+				"code":              "remote_symbol_collision",
+				"error":             fmt.Sprintf("Remote teammate is actively editing overlapping symbols for task %s; pass force=true to override.", taskID),
+				"task_id":           taskID,
+				"remote_collisions": remoteReport.RemoteCollisions,
+			}
+			if len(remoteReport.RemoteBlast) > 0 {
+				payload["remote_blast"] = remoteReport.RemoteBlast
+			}
+			return withGateConfigError(payload, gate)
 		}
-		return payload
 	}
 
 	owner := clientID
@@ -326,7 +378,7 @@ func (s *LeaseService) Checkout(ctx context.Context, taskID, clientID, agent str
 		// rather than lock the holder out for the whole TTL (its own token is
 		// the thing it lost, usually to a restarted session).
 		if held := s.heldBy(ctx, taskID, clientID); held != nil {
-			return s.checkoutPayload(taskID, task, held)
+			return attachRemoteCollisionReport(s.checkoutPayload(taskID, task, held), remoteReport)
 		}
 		// Python lease_ops surfaces lease_conflict (not lease_held_by_other).
 		return map[string]any{
@@ -362,15 +414,7 @@ func (s *LeaseService) Checkout(ctx context.Context, taskID, clientID, agent str
 	if revoked != "" {
 		payload["revoked_lease_owner"] = revoked
 	}
-	if remoteReport != nil {
-		if len(remoteReport.RemoteCollisions) > 0 {
-			payload["remote_collisions"] = remoteReport.RemoteCollisions
-		}
-		if len(remoteReport.RemoteBlast) > 0 {
-			payload["remote_blast"] = remoteReport.RemoteBlast
-		}
-	}
-	return payload
+	return attachRemoteCollisionReport(payload, remoteReport)
 }
 
 func (s *LeaseService) collisionChecker() RemoteCollisionChecker {
@@ -379,9 +423,6 @@ func (s *LeaseService) collisionChecker() RemoteCollisionChecker {
 	}
 	if strings.TrimSpace(s.Root) == "" {
 		return nil
-	}
-	if strings.TrimSpace(os.Getenv("WAYLODE_MCP_BIN")) != "" {
-		return WaylodeMCPCollisionChecker
 	}
 	if _, err := exec.LookPath("waylode-mcp"); err == nil {
 		return WaylodeMCPCollisionChecker
