@@ -6,6 +6,7 @@
 //! `OQ2`).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -102,6 +103,26 @@ pub struct DeltaSnapshot {
     pub extraction_schema_version: Option<String>,
 }
 
+/// A single mutation applied inside [`DeltaStore::apply_batch`].
+#[derive(Debug, Clone)]
+pub enum DeltaBatchOp {
+    Upsert {
+        rel_path: String,
+        content_hash: String,
+        extraction: Box<Extraction>,
+        edges: Vec<DeltaEdgeRecord>,
+        updated_at_ms: u64,
+    },
+    Tombstone {
+        rel_path: String,
+        tombstone_marker: String,
+        updated_at_ms: u64,
+    },
+    RemoveClean {
+        rel_path: String,
+    },
+}
+
 /// A read or write of the stacked delta store failed with `SQLITE_CORRUPT`.
 ///
 /// Carried as error context, added where the delta's own connection failed, so
@@ -191,6 +212,7 @@ fn tag_damage<T>(path: &Path, result: Result<T>) -> Result<T> {
 pub struct DeltaStore {
     conn: Mutex<Connection>,
     path: PathBuf,
+    write_tx_count: AtomicU64,
 }
 
 impl std::fmt::Debug for DeltaStore {
@@ -262,6 +284,7 @@ impl DeltaStore {
         Ok(Self {
             conn: Mutex::new(conn),
             path,
+            write_tx_count: AtomicU64::new(0),
         })
     }
 
@@ -372,6 +395,7 @@ impl DeltaStore {
             DELTA_TABLE_COUNT => Ok(Some(Self {
                 conn: Mutex::new(conn),
                 path,
+                write_tx_count: AtomicU64::new(0),
             })),
             // The schema is created in one transaction, so only damage or a
             // build older than that leaves part of it.
@@ -417,6 +441,28 @@ impl DeltaStore {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Number of committed write transactions executed through this handle.
+    pub fn write_transaction_count(&self) -> u64 {
+        self.write_tx_count.load(Ordering::Relaxed)
+    }
+
+    /// List all paths currently stored in `delta_files` without deserializing
+    /// extraction payloads or loading symbols/edges.
+    pub fn list_paths(&self) -> Result<Vec<String>> {
+        tag_damage(&self.path, self.list_paths_untagged())
+    }
+
+    fn list_paths_untagged(&self) -> Result<Vec<String>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("delta store mutex poisoned"))?;
+        let mut stmt = conn.prepare("SELECT path FROM delta_files ORDER BY path")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
     }
 
     /// Total bytes on disk of `delta.sqlite` plus any active `-wal` sidecar.
@@ -559,6 +605,151 @@ impl DeltaStore {
             ],
         )?;
         tx.commit()?;
+        self.write_tx_count.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Apply a batch of file upserts, tombstones, and clean-file removals
+    /// inside a single `TransactionBehavior::Immediate` SQLite transaction.
+    pub fn apply_batch(&self, ops: &[DeltaBatchOp]) -> Result<()> {
+        tag_damage(&self.path, self.apply_batch_untagged(ops))
+    }
+
+    fn apply_batch_untagged(&self, ops: &[DeltaBatchOp]) -> Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        // Validate paths and serialize extraction JSON before acquiring the
+        // SQLite write lock so the immediate transaction stays short.
+        let mut serialized_extractions: Vec<Option<String>> = Vec::with_capacity(ops.len());
+        let mut has_upsert = false;
+        for op in ops {
+            match op {
+                DeltaBatchOp::Upsert {
+                    rel_path,
+                    extraction,
+                    ..
+                } => {
+                    if rel_path.is_empty() {
+                        bail!("delta file path must not be empty");
+                    }
+                    has_upsert = true;
+                    serialized_extractions.push(Some(
+                        serde_json::to_string(extraction).context("serialize delta Extraction")?,
+                    ));
+                }
+                DeltaBatchOp::Tombstone { rel_path, .. } => {
+                    if rel_path.is_empty() {
+                        bail!("delta file path must not be empty");
+                    }
+                    serialized_extractions.push(None);
+                }
+                DeltaBatchOp::RemoveClean { .. } => {
+                    serialized_extractions.push(None);
+                }
+            }
+        }
+
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("delta store mutex poisoned"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut del_file = tx.prepare_cached("DELETE FROM delta_files WHERE path = ?1")?;
+            let mut ins_file = tx.prepare_cached(
+                "INSERT INTO delta_files (path, content_hash, tombstoned, extraction_json, updated_at_ms)
+                 VALUES (?1, ?2, 0, ?3, ?4)",
+            )?;
+            let mut ins_tombstone = tx.prepare_cached(
+                "INSERT INTO delta_files (path, content_hash, tombstoned, extraction_json, updated_at_ms)
+                 VALUES (?1, ?2, 1, NULL, ?3)",
+            )?;
+            let mut ins_symbol = tx.prepare_cached(
+                "INSERT OR REPLACE INTO delta_symbols
+                    (path, qualified_name, name, kind, span_start, span_end, is_exported, content_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            let mut ins_edge = tx.prepare_cached(
+                "INSERT INTO delta_edges (path, source_symbol, target_symbol, edge_kind, confidence)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+
+            for (op, extraction_json) in ops.iter().zip(serialized_extractions.iter()) {
+                match op {
+                    DeltaBatchOp::Upsert {
+                        rel_path,
+                        content_hash,
+                        extraction,
+                        edges,
+                        updated_at_ms,
+                    } => {
+                        let json = extraction_json
+                            .as_deref()
+                            .context("missing serialized delta Extraction")?;
+                        del_file.execute(params![rel_path])?;
+                        ins_file.execute(params![
+                            rel_path,
+                            content_hash,
+                            json,
+                            *updated_at_ms as i64
+                        ])?;
+                        for sym in &extraction.symbols {
+                            ins_symbol.execute(params![
+                                rel_path,
+                                sym.qualified_name,
+                                sym.name,
+                                sym.kind.as_str(),
+                                sym.span.start_byte as i64,
+                                sym.span.end_byte as i64,
+                                sym.is_exported as i32,
+                                extraction.content_hash as i64,
+                            ])?;
+                        }
+                        for edge in edges {
+                            ins_edge.execute(params![
+                                rel_path,
+                                edge.source_symbol,
+                                edge.target_symbol,
+                                edge.edge_kind,
+                                i64::from(edge.confidence.min(100)),
+                            ])?;
+                        }
+                    }
+                    DeltaBatchOp::Tombstone {
+                        rel_path,
+                        tombstone_marker,
+                        updated_at_ms,
+                    } => {
+                        del_file.execute(params![rel_path])?;
+                        ins_tombstone.execute(params![
+                            rel_path,
+                            tombstone_marker,
+                            *updated_at_ms as i64
+                        ])?;
+                    }
+                    DeltaBatchOp::RemoveClean { rel_path } => {
+                        del_file.execute(params![rel_path])?;
+                    }
+                }
+            }
+        }
+
+        if has_upsert {
+            tx.execute(
+                "CREATE TABLE IF NOT EXISTS delta_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO delta_meta (key, value) VALUES (?1, ?2)",
+                params![
+                    EXTRACTION_SCHEMA_VERSION_KEY,
+                    devmap_extract::cache::EXTRACTION_SCHEMA_VERSION
+                ],
+            )?;
+        }
+        tx.commit()?;
+        self.write_tx_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -595,6 +786,7 @@ impl DeltaStore {
             params![rel_path, tombstone_marker, updated_at_ms as i64],
         )?;
         tx.commit()?;
+        self.write_tx_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -608,14 +800,22 @@ impl DeltaStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("delta store mutex poisoned"))?;
         conn.execute("DELETE FROM delta_files WHERE path = ?1", params![rel_path])?;
+        self.write_tx_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     pub fn load_snapshot(&self) -> Result<DeltaSnapshot> {
-        tag_damage(&self.path, self.load_snapshot_untagged())
+        tag_damage(&self.path, self.load_snapshot_inner(true))
     }
 
-    fn load_snapshot_untagged(&self) -> Result<DeltaSnapshot> {
+    /// Load the subset of `delta.sqlite` needed to construct a `WorktreeOverlay`:
+    /// `delta_files`, `delta_edges`, and `delta_meta.extraction_schema_version`,
+    /// omitting the unused `delta_symbols` rows.
+    pub fn load_overlay_snapshot(&self) -> Result<DeltaSnapshot> {
+        tag_damage(&self.path, self.load_snapshot_inner(false))
+    }
+
+    fn load_snapshot_inner(&self, include_symbols: bool) -> Result<DeltaSnapshot> {
         let conn = self
             .conn
             .lock()
@@ -655,7 +855,7 @@ impl DeltaStore {
             out
         };
 
-        let symbols = {
+        let symbols = if include_symbols {
             let mut stmt = conn.prepare(
                 "SELECT path, qualified_name, name, kind, span_start, span_end, is_exported, content_hash
                  FROM delta_symbols ORDER BY path, span_start, qualified_name",
@@ -673,6 +873,8 @@ impl DeltaStore {
                 })
             })?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
         };
 
         let edges = {
@@ -1286,6 +1488,171 @@ mod tests {
         assert_eq!(ver, None);
         assert_eq!(snap_ver, None);
         assert_eq!(file_count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn synthetic_extraction(path: &str, symbol_names: &[&str], content_hash: u64) -> Extraction {
+        let symbols: Vec<serde_json::Value> = symbol_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                serde_json::json!({
+                    "name": name,
+                    "qualified_name": format!("{path}::{name}"),
+                    "kind": "Function",
+                    "span": {
+                        "start_byte": i * 10,
+                        "end_byte": i * 10 + 9,
+                        "start_line": i + 1,
+                        "end_line": i + 1
+                    },
+                    "is_exported": true
+                })
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "file_path": path,
+            "language": "rust",
+            "content_hash": content_hash,
+            "parse_outcome": "Clean",
+            "symbols": symbols,
+            "imports": [],
+            "calls": []
+        }))
+        .expect("synthetic Extraction")
+    }
+
+    #[test]
+    fn list_paths_and_apply_batch_and_load_overlay_snapshot() {
+        let dir = temp_dir("batch-and-overlay");
+        let path = dir.join("delta.sqlite");
+        let writer = DeltaStore::open(&path).unwrap();
+        assert_eq!(writer.list_paths().unwrap(), Vec::<String>::new());
+        assert_eq!(writer.write_transaction_count(), 0);
+
+        // Empty batch is a no-op and does not start a write transaction.
+        writer.apply_batch(&[]).unwrap();
+        assert_eq!(writer.write_transaction_count(), 0);
+
+        // Pre-seed a file that will be removed cleanly by the batch.
+        writer
+            .tombstone_file("src/reverted.rs", "CAS_TOMBSTONE", 1)
+            .unwrap();
+        assert_eq!(writer.write_transaction_count(), 1);
+
+        let ext_a = synthetic_extraction("src/a.rs", &["alpha", "beta"], 101);
+        let ext_b = synthetic_extraction("src/b.rs", &["gamma"], 202);
+        let edge_a = DeltaEdgeRecord {
+            path: "src/a.rs".to_string(),
+            source_symbol: "src/a.rs::alpha".to_string(),
+            target_symbol: "beta".to_string(),
+            edge_kind: "Calls".to_string(),
+            confidence: 85,
+        };
+
+        writer
+            .apply_batch(&[
+                DeltaBatchOp::Upsert {
+                    rel_path: "src/b.rs".to_string(),
+                    content_hash: "hb".to_string(),
+                    extraction: Box::new(ext_b),
+                    edges: vec![],
+                    updated_at_ms: 10,
+                },
+                DeltaBatchOp::Upsert {
+                    rel_path: "src/a.rs".to_string(),
+                    content_hash: "ha".to_string(),
+                    extraction: Box::new(ext_a),
+                    edges: vec![edge_a.clone()],
+                    updated_at_ms: 10,
+                },
+                DeltaBatchOp::Tombstone {
+                    rel_path: "src/deleted.rs".to_string(),
+                    tombstone_marker: "CAS_TOMBSTONE".to_string(),
+                    updated_at_ms: 10,
+                },
+                DeltaBatchOp::RemoveClean {
+                    rel_path: "src/reverted.rs".to_string(),
+                },
+            ])
+            .unwrap();
+        assert_eq!(
+            writer.write_transaction_count(),
+            2,
+            "entire batch must commit in 1 write transaction"
+        );
+
+        assert_eq!(
+            writer.list_paths().unwrap(),
+            vec![
+                "src/a.rs".to_string(),
+                "src/b.rs".to_string(),
+                "src/deleted.rs".to_string()
+            ]
+        );
+
+        let full = writer.load_snapshot().unwrap();
+        let overlay = writer.load_overlay_snapshot().unwrap();
+        assert_eq!(full.files.len(), 3);
+        assert_eq!(overlay.files.len(), 3);
+        assert_eq!(full.symbols.len(), 3);
+        assert!(
+            overlay.symbols.is_empty(),
+            "load_overlay_snapshot must omit unused delta_symbols rows"
+        );
+        assert_eq!(overlay.edges, full.edges);
+        assert_eq!(overlay.edges, vec![edge_a]);
+        assert_eq!(
+            overlay.extraction_schema_version.as_deref(),
+            Some(devmap_extract::cache::EXTRACTION_SCHEMA_VERSION)
+        );
+
+        // Empty rel_path fails before opening a transaction.
+        let before = writer.write_transaction_count();
+        assert!(writer
+            .apply_batch(&[DeltaBatchOp::Tombstone {
+                rel_path: String::new(),
+                tombstone_marker: "CAS_TOMBSTONE".to_string(),
+                updated_at_ms: 11,
+            }])
+            .is_err());
+        assert_eq!(writer.write_transaction_count(), before);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_paths_and_load_overlay_snapshot_tag_delta_busy() {
+        let dir = temp_dir("batch-busy");
+        let path = dir.join("delta.sqlite");
+        {
+            let writer = DeltaStore::open(&path).unwrap();
+            writer
+                .tombstone_file("src/a.rs", "CAS_TOMBSTONE", 1)
+                .unwrap();
+        }
+        let reader = DeltaStore::open_read_only_within(&path, Duration::from_millis(50))
+            .unwrap()
+            .expect("delta exists");
+        let holder = rusqlite::Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+        let err = reader.list_paths().expect_err("list_paths must see busy");
+        assert!(
+            err.downcast_ref::<DeltaBusy>().is_some(),
+            "list_paths must tag DeltaBusy: {err:#}"
+        );
+        let err = reader
+            .load_overlay_snapshot()
+            .expect_err("load_overlay_snapshot must see busy");
+        assert!(
+            err.downcast_ref::<DeltaBusy>().is_some(),
+            "load_overlay_snapshot must tag DeltaBusy: {err:#}"
+        );
+
+        holder.execute_batch("ROLLBACK;").unwrap();
+        drop(holder);
+        drop(reader);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

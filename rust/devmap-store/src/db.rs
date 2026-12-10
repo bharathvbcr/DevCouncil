@@ -765,6 +765,9 @@ pub struct Store {
     /// snapshot (`?immutable=1`, `chmod 0444`) opened on behalf of a linked
     /// worktree by `StackedStore`. `None` for every ordinary or seeded store.
     repo_root_override: Option<String>,
+    /// Number of stored extraction blobs decoded through
+    /// [`Store::latest_extraction_for_path`] on this handle.
+    latest_extraction_decodes: std::sync::atomic::AtomicU64,
     /// The latest generation's full edge set, kept for the life of that
     /// generation.
     ///

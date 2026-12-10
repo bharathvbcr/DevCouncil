@@ -45,6 +45,8 @@ use devmap_extract::safe_fs::{Access, Creation, PinnedDir};
 use devmap_resolve::model::{
     LangFamily, Resolution, ResolutionKind, UnresolvedClass, UnresolvedKind,
 };
+#[cfg(feature = "parse")]
+use devmap_store::delta::DeltaBatchOp;
 use devmap_store::delta::{DeltaEdgeRecord, DeltaStore, DEFAULT_READ_WAIT};
 use devmap_store::schema::CURRENT_SCHEMA_VERSION;
 use devmap_store::seed::{
@@ -2203,6 +2205,37 @@ impl StackedStore {
         self.record_extracted_file_locked(&normalized, &bytes, &extraction)
     }
 
+    /// Prepare a [`DeltaBatchOp`] for `rel_path` without writing to `delta.sqlite`
+    /// or reloading the overlay, for batched use inside [`Self::sync_worktree`].
+    #[cfg(feature = "parse")]
+    fn prepare_sync_file_op(&self, rel_path: &str, now_ms: u64) -> Result<Option<DeltaBatchOp>> {
+        let normalized = normalize_rel_path(rel_path)?;
+        let full = self.worktree_root.join(&normalized);
+        let bytes = fs::read(&full).with_context(|| format!("cannot read {}", full.display()))?;
+        let Ok(source_str) = std::str::from_utf8(&bytes) else {
+            return Ok(None);
+        };
+        if let Some(base_file) = self.base.latest_file(&normalized)? {
+            let lang = devmap_extract::languages::detect_language(Path::new(&normalized));
+            let key = devmap_extract::cache::CacheKey::for_source(lang, source_str);
+            if key.content_hash == base_file.content_hash {
+                return Ok(Some(DeltaBatchOp::RemoveClean {
+                    rel_path: normalized,
+                }));
+            }
+        }
+        let extraction = devmap_extract::extract_file(&normalized, source_str);
+        let cas_hash = blake3_hash(&bytes);
+        let edges = extract_delta_edges(&normalized, &extraction);
+        Ok(Some(DeltaBatchOp::Upsert {
+            rel_path: normalized,
+            content_hash: cas_hash,
+            extraction: Box::new(extraction),
+            edges,
+            updated_at_ms: now_ms,
+        }))
+    }
+
     /// Synchronize uncommitted/diverged git paths in `worktree_root` into `delta.sqlite`
     /// with real Tree-sitter extraction, auto-rebasing to a standalone CoW
     /// `devmap.sqlite` when thresholds (`250` dirty files / `16 MiB`) are exceeded.
@@ -2216,18 +2249,15 @@ impl StackedStore {
         let changed_paths = git_changed_paths_against_head(&self.worktree_root, &self.base)?;
         let policy = devmap_extract::PathPolicy::for_root(&self.worktree_root);
         let existing_delta: BTreeSet<String> = match &self.delta {
-            Some(delta) => delta
-                .load_snapshot()?
-                .files
-                .into_iter()
-                .map(|f| f.path)
-                .collect(),
+            Some(delta) => delta.list_paths()?.into_iter().collect(),
             None => BTreeSet::new(),
         };
 
         let mut synced_files = 0usize;
         let mut deleted_files = 0usize;
         let mut cleaned_files = 0usize;
+        let mut ops: Vec<DeltaBatchOp> = Vec::new();
+        let now_ms = now_unix_ms();
 
         for rel_path in &changed_paths {
             if policy.is_excluded(rel_path) {
@@ -2238,13 +2268,23 @@ impl StackedStore {
                 if !policy.evaluate(rel_path).is_indexable() {
                     continue;
                 }
-                self.sync_file_from_disk_locked_with_policy(rel_path, &policy)?;
+                if let Some(op) = self.prepare_sync_file_op(rel_path, now_ms)? {
+                    ops.push(op);
+                }
                 synced_files += 1;
             } else if self.base.latest_path_is_indexed(rel_path)? {
-                self.record_deleted_file_locked(rel_path)?;
+                let normalized = normalize_rel_path(rel_path)?;
+                ops.push(DeltaBatchOp::Tombstone {
+                    rel_path: normalized,
+                    tombstone_marker: CAS_TOMBSTONE.to_string(),
+                    updated_at_ms: now_ms,
+                });
                 deleted_files += 1;
             } else if existing_delta.contains(rel_path) {
-                self.clear_reverted_file_locked(rel_path)?;
+                let normalized = normalize_rel_path(rel_path)?;
+                ops.push(DeltaBatchOp::RemoveClean {
+                    rel_path: normalized,
+                });
                 cleaned_files += 1;
             }
         }
@@ -2253,10 +2293,24 @@ impl StackedStore {
         // or removed after it was synced; it equals the base again.
         for prev in existing_delta {
             if !changed_paths.contains(&prev) {
-                self.clear_reverted_file_locked(&prev)?;
+                let normalized = normalize_rel_path(&prev)?;
+                ops.push(DeltaBatchOp::RemoveClean {
+                    rel_path: normalized,
+                });
                 cleaned_files += 1;
             }
         }
+
+        let has_write_op = ops
+            .iter()
+            .any(|op| !matches!(op, DeltaBatchOp::RemoveClean { .. }));
+        let delta_exists = self.delta.is_some() || stack_delta_path(&self.worktree_root).exists();
+        let delta_mutated = if !ops.is_empty() && (has_write_op || delta_exists) {
+            self.writable_delta()?.apply_batch(&ops)?;
+            true
+        } else {
+            false
+        };
 
         let rebased_to_standalone = if self.needs_rebase()? {
             // Placed, then this value's handles in `stack/` closed, and only
@@ -2269,6 +2323,9 @@ impl StackedStore {
             note_unretired_stack(&placed, retired);
             Some(placed)
         } else {
+            if delta_mutated {
+                self.reload_overlay()?;
+            }
             None
         };
 
@@ -4514,18 +4571,20 @@ fn build_overlay_from_delta(
     delta: Option<&DeltaStore>,
 ) -> Result<(WorktreeOverlay, Option<String>)> {
     let snap = match delta {
-        Some(delta) => delta.load_snapshot()?,
+        Some(delta) => delta.load_overlay_snapshot()?,
         None => Default::default(),
     };
     let extraction_schema_version = snap.extraction_schema_version.clone();
     let mut overlay = WorktreeOverlay::new(worktree_id.to_string(), u64::from(generation_id));
     overlay.dirty_nodes = RoaringBitmap::new();
 
+    let delta_paths: Vec<&str> = snap.files.iter().map(|f| f.path.as_str()).collect();
+    let mut base_symbols_by_path = base.latest_qualified_names_for_paths(&delta_paths)?;
+
     for (idx, file_rec) in snap.files.into_iter().enumerate() {
         let dirty_id = u32::try_from(idx).unwrap_or(u32::MAX);
-        let base_symbols: BTreeSet<String> = base
-            .latest_extraction_for_path(&file_rec.path)?
-            .map(|ext| ext.symbols.into_iter().map(|s| s.qualified_name).collect())
+        let base_symbols: BTreeSet<String> = base_symbols_by_path
+            .remove(&file_rec.path)
             .unwrap_or_default();
 
         if file_rec.tombstoned {
@@ -10857,6 +10916,228 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "ENOTDIR-removed base file must be tombstoned"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// Reproducible benchmark measuring `StackedStore::sync_worktree` and
+    /// `StackedStore::open` latency at 50, 100, and 200 dirty files.
+    #[cfg(feature = "parse")]
+    #[test]
+    #[ignore = "manual performance benchmark; run with --release -- --ignored --nocapture"]
+    fn bench_stacked_sync_and_open_scaling() {
+        for &file_count in &[50usize, 100, 200] {
+            let root = temp_repo_dir(&format!("bench-scaling-{file_count}"));
+            let anchor = root.join("anchor");
+            fs::create_dir_all(anchor.join("src")).unwrap();
+            let mut rel_paths = Vec::with_capacity(file_count);
+            for i in 0..file_count {
+                let rel = format!("src/mod_{i:03}.rs");
+                let mut src = String::new();
+                for j in 0..10 {
+                    src.push_str(&format!(
+                        "pub fn base_fn_{i}_{j}(x: i32) -> i32 {{ x + {j} }}\n"
+                    ));
+                }
+                fs::write(anchor.join(&rel), src).unwrap();
+                rel_paths.push(rel);
+            }
+            run_git_ok(&anchor, &["init", "-b", "main"]);
+            run_git_ok(&anchor, &["add", "."]);
+            run_git_ok(&anchor, &["commit", "-m", "init"]);
+            let rel_refs: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
+            index_tree(&anchor, &rel_refs);
+
+            let lane = add_lane(&anchor, &root, "lane");
+            provision_stacked_worktree(&anchor, &lane).unwrap();
+
+            for (i, rel) in rel_paths.iter().enumerate() {
+                let mut src = String::new();
+                for j in 0..10 {
+                    src.push_str(&format!(
+                        "pub fn edited_fn_{i}_{j}(x: i32) -> i32 {{ x + {} }}\n",
+                        j + 1
+                    ));
+                }
+                fs::write(lane.join(rel), src).unwrap();
+            }
+
+            let mut stacked = StackedStore::open(&lane).unwrap();
+            let t0 = Instant::now();
+            let report = stacked.sync_worktree().unwrap();
+            let sync_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(report.synced_files, file_count);
+            assert!(report.rebased_to_standalone.is_none());
+
+            let t1 = Instant::now();
+            let reopened = StackedStore::open(&lane).unwrap();
+            let open_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(reopened.overlay().modified_files.len(), file_count);
+
+            eprintln!(
+                "BENCH files={file_count:3} sync_worktree_ms={sync_ms:8.2} open_ms={open_ms:7.2}"
+            );
+            let _ = remove_readonly_tree(&root);
+        }
+    }
+
+    /// Regression guard: syncing 100+ modified files must execute a single
+    /// SQLite write transaction on `delta.sqlite` and 0 zstd base extraction
+    /// decodes, and reopening the lane must also perform 0 base extraction
+    /// decodes while producing exact overlay tombstones and delta symbols.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn sync_worktree_batches_120_files_into_single_tx_with_zero_base_extraction_decodes() {
+        let file_count = 120usize;
+        let root = temp_repo_dir("regression-batch-120");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let mut rel_paths = Vec::with_capacity(file_count);
+        for i in 0..file_count {
+            let rel = format!("src/mod_{i:03}.rs");
+            fs::write(
+                anchor.join(&rel),
+                format!("pub fn keep_{i}() -> i32 {{ {i} }}\npub fn drop_{i}() -> i32 {{ {i} }}\n"),
+            )
+            .unwrap();
+            rel_paths.push(rel);
+        }
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        let rel_refs: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
+        index_tree(&anchor, &rel_refs);
+
+        let lane = add_lane(&anchor, &root, "lane");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        // Modify 118 files (drop `drop_i`, add `added_i`), delete 2 files.
+        for (i, rel) in rel_paths.iter().enumerate() {
+            if i >= file_count - 2 {
+                fs::remove_file(lane.join(rel)).unwrap();
+            } else {
+                fs::write(
+                    lane.join(rel),
+                    format!(
+                        "pub fn keep_{i}() -> i32 {{ {i} }}\npub fn added_{i}() -> i32 {{ {} }}\n",
+                        i + 1
+                    ),
+                )
+                .unwrap();
+            }
+        }
+
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        assert_eq!(stacked.base_store().latest_extraction_decode_count(), 0);
+
+        let report = stacked.sync_worktree().unwrap();
+        assert_eq!(report.synced_files, file_count - 2);
+        assert_eq!(report.deleted_files, 2);
+        assert_eq!(report.cleaned_files, 0);
+        assert!(report.rebased_to_standalone.is_none());
+
+        assert_eq!(
+            stacked
+                .delta_store()
+                .expect("delta created")
+                .write_transaction_count(),
+            1,
+            "sync_worktree must commit all 120 file changes in exactly 1 SQLite write transaction"
+        );
+        assert_eq!(
+            stacked.base_store().latest_extraction_decode_count(),
+            0,
+            "sync_worktree must not decode base file_payloads.extraction_json blobs"
+        );
+
+        // Verify overlay tombstones and added symbols are exact.
+        assert_eq!(stacked.overlay().added_extractions.len(), file_count - 2);
+        assert_eq!(stacked.overlay().modified_files.len(), file_count);
+        assert_eq!(stacked.overlay().tombstoned_files.len(), 2);
+        assert!(stacked
+            .overlay()
+            .tombstoned_symbols
+            .contains("src/mod_000.rs::drop_0"));
+        assert!(!stacked
+            .overlay()
+            .tombstoned_symbols
+            .contains("src/mod_000.rs::keep_0"));
+        assert!(stacked
+            .overlay()
+            .tombstoned_symbols
+            .contains("src/mod_119.rs::keep_119"));
+
+        // Re-opening the lane (as MCP `open_lane_for_call` does) must also
+        // perform 0 base extraction decodes and reconstruct the exact overlay.
+        let reopened = StackedStore::open(&lane).unwrap();
+        assert_eq!(
+            reopened.base_store().latest_extraction_decode_count(),
+            0,
+            "StackedStore::open must not decode base file_payloads.extraction_json blobs"
+        );
+        assert_eq!(
+            reopened.overlay().tombstoned_files,
+            stacked.overlay().tombstoned_files
+        );
+        assert_eq!(
+            reopened.overlay().tombstoned_symbols,
+            stacked.overlay().tombstoned_symbols
+        );
+        assert_eq!(
+            reopened.overlay().modified_files,
+            stacked.overlay().modified_files
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// When `needs_rebase()` triggers during `sync_worktree`, the batch commits,
+    /// the lane promotes to a standalone `devmap.sqlite`, and no base extraction
+    /// decodes or redundant overlay rebuilds occur.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn sync_worktree_auto_rebase_commits_batch_and_promotes_without_extraction_decodes() {
+        let root = temp_repo_dir("regression-batch-rebase");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let mut rel_paths = Vec::new();
+        for i in 0..8usize {
+            let rel = format!("src/f_{i}.rs");
+            fs::write(anchor.join(&rel), format!("pub fn base_{i}() {{}}\n")).unwrap();
+            rel_paths.push(rel);
+        }
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        let rel_refs: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
+        index_tree(&anchor, &rel_refs);
+
+        let lane = add_lane(&anchor, &root, "lane");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        // Lower the dirty-file threshold in the lease to trigger auto-rebase.
+        let lease_path = stack_lease_path(&lane);
+        let mut lease: StackLease =
+            serde_json::from_str(&fs::read_to_string(&lease_path).unwrap()).unwrap();
+        lease.rebases_after_dirty_files = 5;
+        fs::write(&lease_path, serde_json::to_string_pretty(&lease).unwrap()).unwrap();
+
+        for (i, rel) in rel_paths.iter().enumerate() {
+            fs::write(lane.join(rel), format!("pub fn edited_{i}() {{}}\n")).unwrap();
+        }
+
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        let report = stacked.sync_worktree().unwrap();
+        assert_eq!(report.synced_files, 8);
+        assert!(
+            report.rebased_to_standalone.is_some(),
+            "exceeding rebases_after_dirty_files must promote to standalone"
+        );
+        assert_eq!(stacked.base_store().latest_extraction_decode_count(), 0);
+        assert!(
+            store_path(&lane).is_file(),
+            "promoted standalone devmap.sqlite must exist"
         );
 
         let _ = remove_readonly_tree(&root);

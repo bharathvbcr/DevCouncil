@@ -16,7 +16,7 @@ use devmap_extract::model::{Extraction, SymbolKind};
 use rusqlite::types::ToSql;
 use rusqlite::OptionalExtension;
 use rusqlite::{params, params_from_iter, Connection, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 impl Store {
     pub fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<(String, String, String)>> {
@@ -817,10 +817,77 @@ impl Store {
         let Some(json) = json else {
             return Ok(None);
         };
+        self.latest_extraction_decodes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let extraction = serde_json::from_str(&json).map_err(|error| {
             refusal(format!("stored extraction for {path} is invalid: {error}"))
         })?;
         Ok(Some(extraction))
+    }
+
+    /// Number of stored extraction blobs decoded through
+    /// [`Self::latest_extraction_for_path`] on this handle.
+    pub fn latest_extraction_decode_count(&self) -> u64 {
+        self.latest_extraction_decodes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Base symbol `qualified_name`s for each path in `paths` in the latest
+    /// generation, queried directly from `file_rows`, `payload_nodes`, and
+    /// `paths` without decompressing `file_payloads.extraction_json`.
+    ///
+    /// Chunked at [`Self::MAX_CALLER_BATCH`] so large path lists stay well
+    /// below `SQLITE_MAX_VARIABLE_NUMBER`. Paths that are not indexed in the
+    /// latest generation or that declare no symbols are omitted from the
+    /// returned map.
+    pub fn latest_qualified_names_for_paths<S: AsRef<str>>(
+        &self,
+        paths: &[S],
+    ) -> Result<BTreeMap<String, BTreeSet<String>>> {
+        if paths.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let unique: Vec<&str> = {
+            let mut seen = BTreeSet::new();
+            paths
+                .iter()
+                .map(AsRef::as_ref)
+                .filter(|path| seen.insert(*path))
+                .collect()
+        };
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(BTreeMap::new());
+        };
+        let mut by_path: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for chunk in unique.chunks(Self::MAX_CALLER_BATCH) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT p.path, n.qualified_name
+                 FROM file_rows r
+                 JOIN paths p ON p.id = r.file_id
+                 JOIN payload_nodes n ON n.payload_id = r.payload_id
+                 WHERE r.valid_from <= ?1
+                   AND (r.valid_to IS NULL OR r.valid_to > ?1)
+                   AND p.path IN ({placeholders})"
+            );
+            let mut stmt = snapshot.prepare(&sql)?;
+            let mut bound: Vec<&dyn ToSql> = Vec::with_capacity(chunk.len() + 1);
+            bound.push(&gen);
+            for path in chunk {
+                bound.push(path);
+            }
+            let rows = stmt.query_map(bound.as_slice(), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (path, qualified_name) = row?;
+                by_path.entry(path).or_default().insert(qualified_name);
+            }
+        }
+        Ok(by_path)
     }
 
     /// Call edges whose *target* is one of `names`, excluding those originating
@@ -1979,4 +2046,135 @@ fn dead_evidence_from(
             .and_then(|byte| u32::try_from(byte).ok()),
         first_line: None,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use devmap_analyze::model::AnalysisSummary;
+
+    fn make_extraction(path: &str, symbol_names: &[&str], hash: u64) -> Extraction {
+        let symbols: Vec<serde_json::Value> = symbol_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                serde_json::json!({
+                    "name": name,
+                    "qualified_name": format!("{path}::{name}"),
+                    "kind": "Function",
+                    "span": {
+                        "start_byte": i * 16,
+                        "end_byte": i * 16 + 12,
+                        "start_line": i + 1,
+                        "end_line": i + 1
+                    },
+                    "is_exported": true
+                })
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "file_path": path,
+            "language": "rust",
+            "content_hash": hash,
+            "parse_outcome": "Clean",
+            "symbols": symbols,
+            "imports": [],
+            "calls": []
+        }))
+        .expect("synthetic extraction")
+    }
+
+    #[test]
+    fn latest_qualified_names_for_paths_matches_latest_extraction_across_chunks() {
+        let store = Store::open_in_memory().unwrap();
+
+        // Empty store returns empty map.
+        assert!(store
+            .latest_qualified_names_for_paths(&["src/missing.rs"])
+            .unwrap()
+            .is_empty());
+
+        // Span more than one MAX_CALLER_BATCH chunk (512) to verify chunking.
+        let total_files = Store::MAX_CALLER_BATCH + 88;
+        let mut extractions = Vec::with_capacity(total_files);
+        let mut all_paths = Vec::with_capacity(total_files + 4);
+
+        // File with 0 symbols.
+        extractions.push(make_extraction("src/empty.rs", &[], 1));
+        all_paths.push("src/empty.rs".to_string());
+
+        // Multi-symbol files spanning multiple SQL bind chunks.
+        for i in 1..total_files {
+            let path = format!("src/f_{i:04}.rs");
+            extractions.push(make_extraction(
+                &path,
+                &["alpha", "beta", "gamma"],
+                (i + 1) as u64,
+            ));
+            all_paths.push(path);
+        }
+
+        // Write generation 1, then generation 2 where one file is updated and
+        // one file is removed so we also verify `valid_from`/`valid_to` filtering.
+        let empty_res = devmap_resolve::model::ResolutionResult {
+            edges: Vec::new(),
+            receiver_types: Default::default(),
+            reexport_chains: Default::default(),
+            unresolved: Default::default(),
+        };
+        let empty_analysis = AnalysisSummary::default();
+        store
+            .save_generation(&extractions, &empty_res, &empty_analysis)
+            .unwrap();
+
+        let mut gen2_extractions = extractions;
+        // Replace f_0001.rs symbols and drop f_0002.rs in generation 2.
+        gen2_extractions[1] = make_extraction("src/f_0001.rs", &["renamed_only"], 999_001);
+        gen2_extractions.remove(2);
+        store
+            .save_generation(&gen2_extractions, &empty_res, &empty_analysis)
+            .unwrap();
+
+        // Empty input returns empty map without touching DB.
+        let empty_input: &[&str] = &[];
+        assert!(store
+            .latest_qualified_names_for_paths(empty_input)
+            .unwrap()
+            .is_empty());
+
+        // Include unindexed paths and duplicates in the query list.
+        all_paths.push("src/never_indexed.rs".to_string());
+        all_paths.push("src/f_0001.rs".to_string());
+        all_paths.push("src/f_0002.rs".to_string()); // deleted in gen 2
+
+        let before_decodes = store.latest_extraction_decode_count();
+        let batched = store.latest_qualified_names_for_paths(&all_paths).unwrap();
+        assert_eq!(
+            store.latest_extraction_decode_count(),
+            before_decodes,
+            "latest_qualified_names_for_paths must not decode extraction_json blobs"
+        );
+
+        // Verify exact equivalence against latest_extraction_for_path.
+        let mut unique_paths = BTreeSet::new();
+        for p in &all_paths {
+            if !unique_paths.insert(p.as_str()) {
+                continue;
+            }
+            let expected: BTreeSet<String> = store
+                .latest_extraction_for_path(p)
+                .unwrap()
+                .map(|ext| ext.symbols.into_iter().map(|s| s.qualified_name).collect())
+                .unwrap_or_default();
+            let actual = batched.get(p).cloned().unwrap_or_default();
+            assert_eq!(
+                actual, expected,
+                "mismatch between latest_qualified_names_for_paths and latest_extraction_for_path for {p}"
+            );
+        }
+        assert!(
+            store.latest_extraction_decode_count() > 0,
+            "sanity check: latest_extraction_for_path increments decode counter"
+        );
+    }
 }
