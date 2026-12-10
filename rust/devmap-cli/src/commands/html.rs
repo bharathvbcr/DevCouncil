@@ -1,7 +1,6 @@
 use std::path::{Path, PathBuf};
 
 use crate::cli::{default_root_hint, root_parser, Cli};
-use crate::commands::export::graph_value_for_read;
 use crate::output::{emit_json, open_for_read};
 
 #[derive(clap::Args)]
@@ -46,14 +45,12 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Dev Map".to_string());
 
-    let graph = graph_value_for_read(&store, &cli.db())?;
     let options = devmap_query::viz::VizOptions {
         symbols: *level == HtmlLevel::Symbols,
         max_nodes: *max_nodes,
         title,
     };
-    let payload = devmap_query::viz::build_payload(&graph, &options);
-    let html = devmap_query::viz::render_html(&graph, &options);
+    let (html, payload) = devmap_query::viz::render_html_from_store(&store, &options)?;
 
     let destination = out
         .clone()

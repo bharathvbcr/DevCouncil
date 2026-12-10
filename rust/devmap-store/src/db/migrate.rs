@@ -7,10 +7,10 @@ use crate::schema::{
     MIGRATION_V17_TO_V18_RENAME_EDGES, MIGRATION_V17_TO_V18_RENAME_UNRESOLVED,
     MIGRATION_V18_TO_V19, MIGRATION_V19_TO_V20, MIGRATION_V20_TO_V21, MIGRATION_V21_TO_V22,
     MIGRATION_V23_TO_V24, MIGRATION_V25_TO_V26, MIGRATION_V26_TO_V27, MIGRATION_V27_TO_V28,
-    MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30, MIGRATION_V3_TO_V4, MIGRATION_V4_TO_V5,
-    MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8,
-    MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE,
-    SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
+    MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30, MIGRATION_V30_TO_V31, MIGRATION_V3_TO_V4,
+    MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7,
+    MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION,
+    READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -288,6 +288,74 @@ impl Store {
     fn migrate_to_v30(conn: &Connection) -> Result<()> {
         if !Self::has_column(conn, "generations", "policy_rule_set")? {
             conn.execute_batch(MIGRATION_V29_TO_V30)?;
+        }
+        Ok(())
+    }
+
+    /// The v31 rung: create `payload_routes` ([`MIGRATION_V30_TO_V31`]) and
+    /// backfill it from existing `file_payloads` rows.
+    fn migrate_to_v31(conn: &Connection) -> Result<()> {
+        #[derive(serde::Deserialize)]
+        struct ExtractionRoutesOnly {
+            #[serde(default)]
+            routes: Vec<devmap_extract::model::ExtractedRoute>,
+        }
+
+        conn.execute_batch(MIGRATION_V30_TO_V31)?;
+        let payloads: Vec<(i64, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT fp.payload_id, pa.path
+                   FROM file_payloads fp
+                   JOIN paths pa ON pa.id = fp.file_id
+                  ORDER BY fp.payload_id",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<Result<Vec<_>>>()?
+        };
+        let mut read =
+            conn.prepare("SELECT extraction_json FROM file_payloads WHERE payload_id = ?1")?;
+        let mut clear = conn.prepare("DELETE FROM payload_routes WHERE payload_id = ?1")?;
+        let mut insert = conn.prepare(
+            "INSERT INTO payload_routes
+                (payload_id, ord_in_file, node_id, path_pattern, http_method,
+                 framework, span_start, span_end, middleware_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?;
+        for (payload_id, path) in payloads {
+            let doc = read.query_row(params![payload_id], |row| {
+                crate::payload_codec::decode_value(row.get_ref(0)?, &path)
+                    .map(std::borrow::Cow::into_owned)
+            })?;
+            let parsed: ExtractionRoutesOnly = serde_json::from_str(&doc).map_err(|error| {
+                refusal(format!(
+                    "moving the store to schema 31 could not decode routes for payload \
+                     {payload_id} ({path}): {error}"
+                ))
+            })?;
+            if parsed.routes.is_empty() {
+                continue;
+            }
+            clear.execute(params![payload_id])?;
+            for (ord_in_file, route) in parsed.routes.iter().enumerate() {
+                let node_id = route.node_id(&path);
+                let middleware_json =
+                    super::serialize_route_middleware(route.middleware.as_deref())?;
+                insert.execute(params![
+                    payload_id,
+                    ord_in_file as i64,
+                    node_id,
+                    route.path_pattern,
+                    route.http_method,
+                    route.framework,
+                    i64::try_from(route.span.start_byte).map_err(|error| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                    })?,
+                    i64::try_from(route.span.end_byte).map_err(|error| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                    })?,
+                    middleware_json,
+                ])?;
+            }
         }
         Ok(())
     }
@@ -801,6 +869,7 @@ impl Store {
             Self::migrate_to_v28(tx)?;
             Self::migrate_to_v29(tx)?;
             Self::migrate_to_v30(tx)?;
+            Self::migrate_to_v31(tx)?;
             // That rung drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -1228,6 +1297,11 @@ impl Store {
             Self::migrate_to_v30(conn)?;
             conn.execute("PRAGMA user_version = 30", [])?;
             version = 30;
+        }
+        if version == 30 {
+            Self::migrate_to_v31(conn)?;
+            conn.execute("PRAGMA user_version = 31", [])?;
+            version = 31;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));
