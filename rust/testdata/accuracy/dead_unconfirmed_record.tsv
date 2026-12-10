@@ -4,10 +4,16 @@
 # that moves a number fails until this file is updated in the same change.
 # Fixture rows only — these are probe-dense audit fixtures, not a corpus sample.
 # language	rows	false_positive
+c	3	0
+cpp	2	0
+csharp	2	0
 go	2	0
-java	1	0
+java	3	0
+javascript	2	0
 kotlin	15	5
+php	2	0
 python	104	2
+ruby	2	0
 rust	5	0
 swift	9	0
 tsx	8	2
