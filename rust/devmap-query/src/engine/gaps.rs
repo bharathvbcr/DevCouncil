@@ -1223,6 +1223,148 @@ impl StoreQueryEngine<'_> {
             .collect();
         Ok(radius_note(side, &keys, keys_not_checked, found))
     }
+
+    /// Batched version of [`Self::radius_attribution_gap`] for callers (like
+    /// `explore_once`) that evaluate many definitions over the same generation.
+    ///
+    /// Issues at most one `unattributed_sites_naming`, one
+    /// `unattributed_sites_within`, and (if needed) one
+    /// `unattributed_sites_in_files` store read across all requests, while
+    /// preserving per-request `MAX_RADIUS_LEDGER_KEYS` truncation flags and
+    /// `stacked` overlay tombstone filtering.
+    pub(super) fn radius_attribution_gaps_batched(
+        &self,
+        generation: Option<u32>,
+        analysis: Option<&devmap_analyze::model::AnalysisDisclosure>,
+        requests: &[(RadiusSide, &BTreeSet<(String, String)>)],
+    ) -> anyhow::Result<Vec<Option<String>>> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(analysis) = analysis else {
+            return Ok(vec![None; requests.len()]);
+        };
+        let Some(repository_wide) =
+            attribution_coverage_gap(analysis.unresolved_calls, analysis.resolution_rate.as_ref())
+        else {
+            return Ok(vec![None; requests.len()]);
+        };
+        let breakdown_usable = matches!(
+            (analysis.unresolved_calls, analysis.resolution_rate.as_ref()),
+            (Some(total), Some(rate))
+                if rate.unresolved_sites == total && rate.explained_sites <= total
+        );
+        let Some(generation) = generation.filter(|_| breakdown_usable) else {
+            return Ok(vec![Some(repository_wide); requests.len()]);
+        };
+
+        type RadiusKeyEntry = (String, BTreeSet<LangFamily>);
+        type RadiusSiteMap = BTreeMap<String, (Vec<RadiusSite>, bool)>;
+
+        let per_request: Vec<(RadiusSide, Vec<RadiusKeyEntry>, usize)> = requests
+            .iter()
+            .map(|(side, reached)| {
+                let (keys, not_checked) = radius_keys(reached, *side);
+                (*side, keys, not_checked)
+            })
+            .collect();
+
+        let mut caller_keys: BTreeSet<String> = BTreeSet::new();
+        let mut callee_keys: BTreeSet<String> = BTreeSet::new();
+        let mut file_keys: BTreeSet<String> = BTreeSet::new();
+        for (side, keys, _) in &per_request {
+            let bucket = match side {
+                RadiusSide::Callers => &mut caller_keys,
+                RadiusSide::Callees => &mut callee_keys,
+                RadiusSide::FileCallees => &mut file_keys,
+            };
+            for (key, _) in keys {
+                bucket.insert(key.clone());
+            }
+        }
+
+        let filter_overlay = |raw: devmap_store::UnresolvedSitesByName| -> RadiusSiteMap {
+            raw.into_iter()
+                .map(|(key, (rows, truncated))| {
+                    let rows = rows
+                        .into_iter()
+                        .filter(|row| {
+                            !self.stacked.is_some_and(|st| {
+                                let p = Path::new(&row.source_file);
+                                st.overlay().is_file_tombstoned(p)
+                                    || st.overlay().modified_files.contains_key(p)
+                            })
+                        })
+                        .map(|row| RadiusSite {
+                            source_file: row.source_file,
+                            callee_name: row.callee_name,
+                            receiver: row.receiver,
+                        })
+                        .collect();
+                    (key, (rows, truncated))
+                })
+                .collect()
+        };
+
+        let read_side = |side: RadiusSide,
+                         key_set: BTreeSet<String>|
+         -> anyhow::Result<Option<RadiusSiteMap>> {
+            if key_set.is_empty() {
+                return Ok(Some(BTreeMap::new()));
+            }
+            self.cancel.check()?;
+            let lookup: Vec<String> = key_set.into_iter().collect();
+            let raw = match side {
+                RadiusSide::Callers => self.store.unattributed_sites_naming(
+                    generation,
+                    &lookup,
+                    RADIUS_SITES_PER_KEY,
+                )?,
+                RadiusSide::Callees => self.store.unattributed_sites_within(
+                    generation,
+                    &lookup,
+                    RADIUS_SITES_PER_KEY,
+                )?,
+                RadiusSide::FileCallees => self.store.unattributed_sites_in_files(
+                    generation,
+                    &lookup,
+                    RADIUS_SITES_PER_KEY,
+                )?,
+            };
+            Ok(raw.map(filter_overlay))
+        };
+
+        let callers_found = read_side(RadiusSide::Callers, caller_keys)?;
+        let callees_found = read_side(RadiusSide::Callees, callee_keys)?;
+        let files_found = read_side(RadiusSide::FileCallees, file_keys)?;
+
+        let pruned_note = || {
+            format!(
+                "the unresolved ledger could not be read at generation {generation}, the one this \
+                 answer came from (it was pruned mid-query); whether calls the resolver could not \
+                 bind touch this answer is unknown — ask again"
+            )
+        };
+
+        let mut notes = Vec::with_capacity(per_request.len());
+        for (side, keys, not_checked) in per_request {
+            if keys.is_empty() {
+                notes.push(None);
+                continue;
+            }
+            let found = match side {
+                RadiusSide::Callers => callers_found.as_ref(),
+                RadiusSide::Callees => callees_found.as_ref(),
+                RadiusSide::FileCallees => files_found.as_ref(),
+            };
+            let Some(found) = found else {
+                notes.push(Some(pruned_note()));
+                continue;
+            };
+            notes.push(radius_note_ref(side, &keys, not_checked, found));
+        }
+        Ok(notes)
+    }
 }
 
 /// One unattributed site, as either engine reads it.
@@ -1276,7 +1418,16 @@ pub(super) fn radius_note(
     side: RadiusSide,
     keys: &[(String, BTreeSet<LangFamily>)],
     keys_not_checked: usize,
-    mut found: BTreeMap<String, (Vec<RadiusSite>, bool)>,
+    found: BTreeMap<String, (Vec<RadiusSite>, bool)>,
+) -> Option<String> {
+    radius_note_ref(side, keys, keys_not_checked, &found)
+}
+
+pub(super) fn radius_note_ref(
+    side: RadiusSide,
+    keys: &[(String, BTreeSet<LangFamily>)],
+    keys_not_checked: usize,
+    found: &BTreeMap<String, (Vec<RadiusSite>, bool)>,
 ) -> Option<String> {
     let mut sites = 0usize;
     let mut more = false;
@@ -1288,8 +1439,10 @@ pub(super) fn radius_note(
     let mut path_sites = 0usize;
     let mut path_labels: BTreeSet<String> = BTreeSet::new();
     for (key, families) in keys {
-        let (rows, truncated) = found.remove(key).unwrap_or_default();
-        more |= truncated;
+        let Some((rows, truncated)) = found.get(key) else {
+            continue;
+        };
+        more |= *truncated;
         for row in rows {
             // A Python call cannot be a missed caller of a Go function.
             if side == RadiusSide::Callers {
@@ -1304,11 +1457,11 @@ pub(super) fn radius_note(
             // as metadata, and a secret path's text is withheld outright.
             if row.receiver.as_deref().is_some_and(|r| r.contains("::")) {
                 path_sites += 1;
-                path_labels.insert(row.callee_name);
+                path_labels.insert(row.callee_name.clone());
                 continue;
             }
             sites += 1;
-            labels.insert(row.callee_name);
+            labels.insert(row.callee_name.clone());
         }
     }
     let mut notes = Vec::new();

@@ -68,8 +68,13 @@ pub const OWNER_COMMIT_CAP: usize = 32;
 /// Wall clock for the whole owner pass across every changed path.
 pub const OWNER_DEADLINE: Duration = Duration::from_secs(5);
 
-/// Bytes of one path's `git log` kept while collecting owners.
+/// Bytes of one chunk's `git log` kept while collecting owners.
 pub const OWNER_OUTPUT_CAP: usize = 256 * 1024;
+
+/// Maximum number of paths passed to a single `git log` invocation when
+/// collecting owners. Keeps subprocess count low while bounding argument list
+/// length and per-chunk commit caps.
+pub const OWNER_PATH_CHUNK_SIZE: usize = 16;
 
 /// A symbol the change landed inside.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1223,7 +1228,7 @@ pub fn owners_for_paths_with_program(
     let mut empty_author = false;
     let mut examined = 0usize;
 
-    for path in paths {
+    for chunk in paths.chunks(OWNER_PATH_CHUNK_SIZE) {
         let remaining = deadline.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             unavailable.push(Unavailable::OwnersUnavailable {
@@ -1235,18 +1240,26 @@ pub fn owners_for_paths_with_program(
             break;
         }
 
-        let max_count = format!("--max-count={commit_cap}");
-        let what = format!("git log -- {path}");
+        let chunk_cap = commit_cap.saturating_mul(chunk.len());
+        let max_count = format!("--max-count={chunk_cap}");
+        let what = if chunk.len() == 1 {
+            format!("git log -- {}", chunk[0])
+        } else {
+            format!("git log -- {} (+{} path(s))", chunk[0], chunk.len() - 1)
+        };
+        let mut args: Vec<&str> = Vec::with_capacity(chunk.len() + 4);
+        args.extend(["log", &max_count, "--format=%an%x00%ae", "--"]);
+        args.extend(chunk.iter().map(String::as_str));
         match history::run_git_with_deadline(
             program,
             repo,
-            &["log", &max_count, "--format=%an%x00%ae", "--", path],
+            &args,
             &what,
             OWNER_OUTPUT_CAP,
             remaining,
         ) {
             Ok(captured) => {
-                examined += 1;
+                examined += chunk.len();
                 for line in captured.stdout_lossy().lines() {
                     let line = line.trim_end_matches('\r');
                     if line.is_empty() {
@@ -1276,12 +1289,12 @@ pub fn owners_for_paths_with_program(
                 unavailable.push(Unavailable::OwnersUnavailable {
                     reason: refusal.describe(),
                 });
-                // A spawn failure means every later path will fail the same
+                // A spawn failure means every later chunk will fail the same
                 // way; stop rather than fill the ledger with duplicates.
                 if matches!(refusal, history::HistoryRefusal::GitUnavailable { .. }) {
                     break;
                 }
-                examined += 1;
+                examined += chunk.len();
             }
         }
     }

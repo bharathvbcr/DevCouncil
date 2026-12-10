@@ -109,14 +109,28 @@ const BUDGET_GAP_FILTER: &str = "generation_id = ?1 AND gap = ?2
 /// plan guard and the oracle parity test both go through it, and neither can
 /// drift from what runs.
 ///
+/// How [`keyed_ledger_sql`] filters `u.receiver` after the caller has hoisted
+/// any `generation_nodes` namesake lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LedgerReceiverFilter {
+    /// Keep all rows regardless of `receiver`.
+    Any,
+    /// Keep only receiver-less rows (`u.receiver IS NULL`).
+    ReceiverNullOnly,
+}
+
 /// Placeholder order, which the caller binds in: the `key_count` keys, the
-/// generation twice (`valid_from`, `valid_to`), then — only when
-/// `unattributed_only` — the [`devmap_resolve::UNATTRIBUTED_LABELS`] and the
-/// generation once more (the namesake subquery), and finally the per-key cap.
+/// generation once (`valid_from`) when `is_latest` or twice (`valid_from`,
+/// `valid_to`) when `!is_latest`, then — only when `unattributed_only` — the
+/// [`devmap_resolve::UNATTRIBUTED_LABELS`], and finally (only when
+/// `apply_row_cap`) the per-key cap.
 pub(super) fn keyed_ledger_sql(
     key: LedgerKey,
     key_count: usize,
     unattributed_only: bool,
+    is_latest: bool,
+    receiver_filter: LedgerReceiverFilter,
+    apply_row_cap: bool,
 ) -> String {
     let placeholders = vec!["?"; key_count].join(", ");
     let (column, key_filter) = match key {
@@ -133,25 +147,29 @@ pub(super) fn keyed_ledger_sql(
             format!("u.source_file_id IN (SELECT id FROM paths WHERE path IN ({placeholders}))"),
         ),
     };
-    // A receiver call whose method name no symbol at this generation carries
-    // cannot be a missed edge into it — an edge needs a target, and no target
-    // has that name (`rows.length`, `mu.Unlock()`: 126,023 of ScholarLM's
-    // 200,790 untyped-receiver rows). A receiver-less call keeps counting
-    // without a namesake: `f = make(); f()` may hold any function. In SQL,
-    // before the cap, for the reason the class filter is.
+    // For the latest generation, no row has `valid_to > generation`, so
+    // `u.valid_to IS NULL` is exact and lets SQLite select the partial index
+    // `idx_unresolved_rows_source_symbol` (`WHERE valid_to IS NULL`).
+    let validity_filter = if is_latest {
+        "AND u.valid_from <= ?\n                   AND u.valid_to IS NULL"
+    } else {
+        "AND u.valid_from <= ?\n                   AND (u.valid_to IS NULL OR u.valid_to > ?)"
+    };
     let class_filter = if unattributed_only {
+        let recv_clause = match receiver_filter {
+            LedgerReceiverFilter::Any => "",
+            LedgerReceiverFilter::ReceiverNullOnly => "\n                   AND u.receiver IS NULL",
+        };
         format!(
-            "AND u.classification_id IN (SELECT id FROM unresolved_texts WHERE text IN ({}))
-                   AND (u.receiver IS NULL
-                        OR u.callee_name IN (SELECT n.name FROM generation_nodes n
-                                             WHERE n.generation_id = ?))",
+            "AND u.classification_id IN (SELECT id FROM unresolved_texts WHERE text IN ({})){recv_clause}",
             vec!["?"; devmap_resolve::UNATTRIBUTED_LABELS.len()].join(", ")
         )
     } else {
         String::new()
     };
-    format!(
-        "SELECT key, path, source_symbol, receiver, class, rn, callee_name FROM (
+    if apply_row_cap {
+        format!(
+            "SELECT key, path, source_symbol, receiver, class, rn, callee_name FROM (
                  SELECT {column} AS key, p.path AS path,
                         u.source_symbol AS source_symbol, u.receiver AS receiver,
                         c.text AS class, u.callee_name AS callee_name,
@@ -163,13 +181,26 @@ pub(super) fn keyed_ledger_sql(
                  JOIN paths p            ON p.id = u.source_file_id
                  JOIN unresolved_texts c ON c.id = u.classification_id
                  WHERE {key_filter}
-                   AND u.valid_from <= ?
-                   AND (u.valid_to IS NULL OR u.valid_to > ?)
+                   {validity_filter}
                    {class_filter}
              )
              WHERE rn <= ?
              ORDER BY key, rn"
-    )
+        )
+    } else {
+        format!(
+            "SELECT {column} AS key, p.path AS path,
+                    u.source_symbol AS source_symbol, u.receiver AS receiver,
+                    c.text AS class, u.callee_name AS callee_name
+             FROM unresolved_rows u
+             JOIN paths p            ON p.id = u.source_file_id
+             JOIN unresolved_texts c ON c.id = u.classification_id
+             WHERE {key_filter}
+               {validity_filter}
+               {class_filter}
+             ORDER BY key, p.path, u.source_symbol, u.unresolved_id"
+        )
+    }
 }
 
 /// How a generation's resolver stamp relates to this binary's
@@ -469,6 +500,53 @@ impl Store {
         )
     }
 
+    /// Which of `names` appear as a symbol `name` in `generation_nodes` at
+    /// `generation`. Hoisted out of [`keyed_ledger_sql`] so a multi-chunk read
+    /// or a read with no receiver calls avoids repeatedly scanning
+    /// `payload_nodes`.
+    fn existing_node_names_at_generation(
+        conn: &rusqlite::Connection,
+        generation: i64,
+        is_latest: bool,
+        names: &[&str],
+    ) -> Result<std::collections::HashSet<String>> {
+        let mut present = std::collections::HashSet::new();
+        if names.is_empty() {
+            return Ok(present);
+        }
+        let validity = if is_latest {
+            "r.valid_from <= ? AND r.valid_to IS NULL"
+        } else {
+            "r.valid_from <= ? AND (r.valid_to IS NULL OR r.valid_to > ?)"
+        };
+        for chunk in names.chunks(Self::MAX_CALLER_BATCH) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT DISTINCT n.name
+                   FROM file_rows r
+                   JOIN payload_nodes n ON n.payload_id = r.payload_id
+                  WHERE {validity}
+                    AND n.name IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 2);
+            values.push(rusqlite::types::Value::Integer(generation));
+            if !is_latest {
+                values.push(rusqlite::types::Value::Integer(generation));
+            }
+            values.extend(
+                chunk
+                    .iter()
+                    .map(|name| rusqlite::types::Value::Text((*name).to_string())),
+            );
+            let mut rows = stmt.query(rusqlite::params_from_iter(values.iter()))?;
+            while let Some(row) = rows.next()? {
+                present.insert(row.get(0)?);
+            }
+        }
+        Ok(present)
+    }
+
     /// The one ledger read behind the four above: rows at `generation` whose
     /// `key` column is one of `keys`, at most `limit_per_key` per key, ordered
     /// by `(file, symbol)` and flagged when the cap cut them.
@@ -489,6 +567,9 @@ impl Store {
             .iter()
             .map(|name| (name.clone(), (Vec::new(), false)))
             .collect();
+        if keys.is_empty() {
+            return Ok(Some(found));
+        }
         // Each key is a bind parameter, and a list past SQLite's variable limit
         // used to fail to prepare. Chunked, never truncated: the ranking
         // partitions by key, so a key's rows all come from its own chunk and
@@ -501,43 +582,162 @@ impl Store {
             keys.iter().filter(|name| seen.insert(*name)).collect()
         };
         let generation = i64::from(generation);
+        let latest_id: Option<i64> =
+            snapshot.query_row("SELECT MAX(id) FROM generations", [], |row| row.get(0))?;
+        let is_latest = latest_id == Some(generation);
         let cap = sqlite_limit(limit_per_key.saturating_add(1));
-        for chunk in unique.chunks(Self::MAX_CALLER_BATCH) {
-            let sql = keyed_ledger_sql(key, chunk.len(), unattributed_only);
-            let mut stmt = snapshot.prepare(&sql)?;
-            let mut values: Vec<rusqlite::types::Value> = chunk
-                .iter()
-                .map(|name| rusqlite::types::Value::Text((*name).clone()))
-                .collect();
-            values.push(rusqlite::types::Value::Integer(generation));
-            values.push(rusqlite::types::Value::Integer(generation));
-            if unattributed_only {
+
+        let run_capped_chunks = |subset: &[&String],
+                                 receiver_filter: LedgerReceiverFilter,
+                                 found: &mut UnresolvedSitesByName|
+         -> Result<()> {
+            for chunk in subset.chunks(Self::MAX_CALLER_BATCH) {
+                let sql = keyed_ledger_sql(
+                    key,
+                    chunk.len(),
+                    unattributed_only,
+                    is_latest,
+                    receiver_filter,
+                    true,
+                );
+                let mut stmt = snapshot.prepare(&sql)?;
+                let mut values: Vec<rusqlite::types::Value> = chunk
+                    .iter()
+                    .map(|name| rusqlite::types::Value::Text((*name).clone()))
+                    .collect();
+                values.push(rusqlite::types::Value::Integer(generation));
+                if !is_latest {
+                    values.push(rusqlite::types::Value::Integer(generation));
+                }
+                if unattributed_only {
+                    values.extend(
+                        devmap_resolve::UNATTRIBUTED_LABELS
+                            .iter()
+                            .map(|label| rusqlite::types::Value::Text((*label).to_string())),
+                    );
+                }
+                values.push(rusqlite::types::Value::Integer(cap));
+                let mut rows = stmt.query(rusqlite::params_from_iter(values.iter()))?;
+                while let Some(row) = rows.next()? {
+                    let name: String = row.get(0)?;
+                    let rank: i64 = row.get(5)?;
+                    let Some((sites, truncated)) = found.get_mut(&name) else {
+                        continue;
+                    };
+                    if usize::try_from(rank).unwrap_or(usize::MAX) > limit_per_key {
+                        *truncated = true;
+                        continue;
+                    }
+                    sites.push(UnresolvedSiteRow {
+                        source_file: row.get(1)?,
+                        source_symbol: row.get(2)?,
+                        receiver: row.get(3)?,
+                        classification: row.get(4)?,
+                        callee_name: row.get(6)?,
+                    });
+                }
+            }
+            Ok(())
+        };
+
+        if !unattributed_only {
+            run_capped_chunks(&unique, LedgerReceiverFilter::Any, &mut found)?;
+        } else if key == LedgerKey::Callee {
+            // Every queried key IS a `callee_name`, so check once which of them
+            // have a namesake at this generation and split the chunks by
+            // whether `u.receiver IS NULL` must be enforced.
+            let unique_strs: Vec<&str> = unique.iter().map(|s| s.as_str()).collect();
+            let existing = Self::existing_node_names_at_generation(
+                &snapshot,
+                generation,
+                is_latest,
+                &unique_strs,
+            )?;
+            let mut with_namesake: Vec<&String> = Vec::new();
+            let mut without_namesake: Vec<&String> = Vec::new();
+            for name in &unique {
+                if existing.contains(name.as_str()) {
+                    with_namesake.push(*name);
+                } else {
+                    without_namesake.push(*name);
+                }
+            }
+            run_capped_chunks(&with_namesake, LedgerReceiverFilter::Any, &mut found)?;
+            run_capped_chunks(
+                &without_namesake,
+                LedgerReceiverFilter::ReceiverNullOnly,
+                &mut found,
+            )?;
+        } else {
+            // `SourceSymbol` / `SourceFile`: fetch matched candidate rows first
+            // (using `idx_unresolved_rows_source_symbol` when `is_latest`), then
+            // hoist the `generation_nodes` check to ONLY the distinct
+            // `callee_name`s of matched rows that carry a receiver.
+            let mut candidates: Vec<(String, UnresolvedSiteRow)> = Vec::new();
+            let mut receiver_callees: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            for chunk in unique.chunks(Self::MAX_CALLER_BATCH) {
+                let sql = keyed_ledger_sql(
+                    key,
+                    chunk.len(),
+                    true,
+                    is_latest,
+                    LedgerReceiverFilter::Any,
+                    false,
+                );
+                let mut stmt = snapshot.prepare(&sql)?;
+                let mut values: Vec<rusqlite::types::Value> = chunk
+                    .iter()
+                    .map(|name| rusqlite::types::Value::Text((*name).clone()))
+                    .collect();
+                values.push(rusqlite::types::Value::Integer(generation));
+                if !is_latest {
+                    values.push(rusqlite::types::Value::Integer(generation));
+                }
                 values.extend(
                     devmap_resolve::UNATTRIBUTED_LABELS
                         .iter()
                         .map(|label| rusqlite::types::Value::Text((*label).to_string())),
                 );
-                values.push(rusqlite::types::Value::Integer(generation));
+                let mut rows = stmt.query(rusqlite::params_from_iter(values.iter()))?;
+                while let Some(row) = rows.next()? {
+                    let key_val: String = row.get(0)?;
+                    let receiver: Option<String> = row.get(3)?;
+                    let callee_name: String = row.get(5)?;
+                    if receiver.is_some() {
+                        receiver_callees.insert(callee_name.clone());
+                    }
+                    candidates.push((
+                        key_val,
+                        UnresolvedSiteRow {
+                            source_file: row.get(1)?,
+                            source_symbol: row.get(2)?,
+                            receiver,
+                            classification: row.get(4)?,
+                            callee_name,
+                        },
+                    ));
+                }
             }
-            values.push(rusqlite::types::Value::Integer(cap));
-            let mut rows = stmt.query(rusqlite::params_from_iter(values.iter()))?;
-            while let Some(row) = rows.next()? {
-                let name: String = row.get(0)?;
-                let rank: i64 = row.get(5)?;
+            let callee_refs: Vec<&str> = receiver_callees.iter().map(|s| s.as_str()).collect();
+            let existing = Self::existing_node_names_at_generation(
+                &snapshot,
+                generation,
+                is_latest,
+                &callee_refs,
+            )?;
+            for (name, site) in candidates {
+                if site.receiver.is_some() && !existing.contains(&site.callee_name) {
+                    continue;
+                }
                 let Some((sites, truncated)) = found.get_mut(&name) else {
                     continue;
                 };
-                if usize::try_from(rank).unwrap_or(usize::MAX) > limit_per_key {
+                if sites.len() >= limit_per_key {
                     *truncated = true;
                     continue;
                 }
-                sites.push(UnresolvedSiteRow {
-                    source_file: row.get(1)?,
-                    source_symbol: row.get(2)?,
-                    receiver: row.get(3)?,
-                    classification: row.get(4)?,
-                    callee_name: row.get(6)?,
-                });
+                sites.push(site);
             }
         }
         Ok(Some(found))

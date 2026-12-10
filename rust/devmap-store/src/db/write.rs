@@ -2492,14 +2492,17 @@ impl Store {
                 [],
                 |row| row.get(0),
             )?;
-            let rebuild_callee_index = inserting && ledger_table_empty;
+            let rebuild_ledger_indexes = inserting && ledger_table_empty;
             let insert_rows = |tx: &rusqlite::Transaction<'_>| -> Result<()> {
                 if !inserting {
                     return Ok(());
                 }
-                if rebuild_callee_index {
+                if rebuild_ledger_indexes {
                     tx.prepare_cached(UNRESOLVED_INSERT_SQL)?.discard();
-                    tx.execute_batch("DROP INDEX IF EXISTS idx_unresolved_rows_callee")?;
+                    tx.execute_batch(
+                        "DROP INDEX IF EXISTS idx_unresolved_rows_callee;
+                         DROP INDEX IF EXISTS idx_unresolved_rows_source_symbol;",
+                    )?;
                 }
                 write_unresolved_rows(
                     tx,
@@ -2510,8 +2513,9 @@ impl Store {
                     resolution,
                     gen_id,
                 )?;
-                if rebuild_callee_index {
+                if rebuild_ledger_indexes {
                     tx.execute_batch(crate::schema::MIGRATION_V23_TO_V24)?;
+                    tx.execute_batch(crate::schema::MIGRATION_V30_TO_V31)?;
                 }
                 Ok(())
             };
