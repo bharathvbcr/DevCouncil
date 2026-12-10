@@ -115,3 +115,60 @@ jobs:
         run: |
           npm pack --dry-run
           npm run smoke:package
+
+  mcp-conformance:
+    name: MCP Stdio Conformance
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: backend/go_orchestrator/go.mod
+          cache-dependency-path: backend/go_orchestrator/go.mod
+
+      - name: Set up Gusset
+        uses: ./.github/actions/setup-gusset
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+          workspaces: rust
+
+      - name: Test conformance runner
+        working-directory: tools/mcp-conformance
+        run: |
+          set -euo pipefail
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test ./... -count=1
+
+      - name: Build devcouncil, devmap, and mcp-conformance
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd backend/go_orchestrator && go build -o "${RUNNER_TEMP}/devcouncil" ./cmd/devcouncil)
+          (cd rust && cargo build --locked -p devmap-cli --bin devmap)
+          (cd tools/mcp-conformance && go build -o "${RUNNER_TEMP}/mcp-conformance" .)
+
+      - name: Run stdio conformance against devcouncil mcp
+        shell: bash
+        run: |
+          set -euo pipefail
+          "${RUNNER_TEMP}/mcp-conformance" \
+            --transcript protocols/mcp/negotiation.v1.json \
+            -- "${RUNNER_TEMP}/devcouncil" mcp
+
+      - name: Run stdio conformance against devmap mcp
+        shell: bash
+        run: |
+          set -euo pipefail
+          "${RUNNER_TEMP}/mcp-conformance" \
+            --transcript protocols/mcp/negotiation.v1.json \
+            -- rust/target/debug/devmap mcp

@@ -81,7 +81,7 @@ describe("check:workflows", () => {
         .filter((line) => line.includes("./.github/actions/setup-gusset")).length;
     // One step per job that compiles the host. Dropping a call site puts
     // `replacement directory ../../../gusset does not exist` back on the tag.
-    assert.equal(uses("ci.yml"), 1);
+    assert.equal(uses("ci.yml"), 2);
     assert.equal(uses("analysis-plane.yml"), 3);
     // verify.sh gates, embedder shape, and the static musl host.
     assert.equal(uses("rust.yml"), 3);
