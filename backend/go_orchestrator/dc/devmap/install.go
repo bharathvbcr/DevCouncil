@@ -83,6 +83,7 @@ type IntegrateReport struct {
 type RemovedDocument struct {
 	Path    string   `json:"path"`
 	Servers []string `json:"servers"`
+	Changed bool     `json:"changed"`
 	Deleted bool     `json:"deleted"`
 	Note    string   `json:"note"`
 }
