@@ -148,15 +148,15 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	// ParseSandbox before calling Run.
 	meta.Sandbox = SandboxLocal
 	var sandboxInitErr error
-	if in.Sandbox == SandboxSeatbeltRO || in.Sandbox == SandboxBwrapRO || in.Sandbox == SandboxReadOnly {
+	if in.Sandbox != "" {
 		if resolved, err := ParseSandbox(in.Sandbox); err == nil {
 			meta.Sandbox = resolved
+			if (resolved == SandboxSeatbeltRO || resolved == SandboxBwrapRO) && in.RunCommand == nil && in.Root != "" {
+				in.RunCommand = RunSandboxedCommandWithEnv(ctx, in.Root, in.EnvPolicy)
+			}
 		} else {
 			meta.Sandbox = in.Sandbox
 			sandboxInitErr = err
-		}
-		if in.RunCommand == nil && in.Root != "" {
-			in.RunCommand = RunSandboxedCommandWithEnv(ctx, in.Root, in.EnvPolicy)
 		}
 	}
 	meta.GateMode = in.GateMode
@@ -229,8 +229,9 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 			commands = in.Task.AllowedCommands
 		}
 	}
-	commandGaps, commandRecords := runVerificationCommands(taskID, commands, in.RunCommand)
-	if sandboxInitErr != nil && len(commands) == 0 {
+	var commandGaps []Gap
+	var commandRecords []CommandRecord
+	if sandboxInitErr != nil {
 		commandGaps = append(commandGaps, Gap{
 			ID:             StableGapID(taskID, "ORACLE-SANDBOX-UNAVAILABLE"),
 			Severity:       "critical",
@@ -241,6 +242,8 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 			RecommendedFix: "Install and enable the OS read-only verification sandbox (`bwrap` with user/mount namespaces on Linux, or `/usr/bin/sandbox-exec` on macOS) before re-running verification.",
 			Blocking:       true,
 		})
+	} else {
+		commandGaps, commandRecords = runVerificationCommands(taskID, commands, in.RunCommand)
 	}
 	if oracleSnap != nil {
 		if oracleGaps := VerifyOracleSnapshot(taskID, in.Root, *oracleSnap); len(oracleGaps) > 0 {
@@ -293,9 +296,10 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	// Tool state the secret gate could not read as text, named whether or not
 	// the gate ran on the rest of it.
 	meta.DegradedReasons = append(meta.DegradedReasons, in.ToolStateUnscanned...)
-	if rigor.unavailable && !in.AllowNoRigor && modeEnforces(in.GateMode) {
-		// The secret and stub scans never ran. In enforce that is not a pass;
-		// the operator opts out explicitly, or installs dcverify.
+	if rigor.unavailable && !in.AllowNoRigor && !verificationSkipped(in.GateMode) {
+		// The secret and stub scans never ran. In any active gate mode
+		// (enforce, advisory, warn) that is not a pass; the operator opts out
+		// explicitly via AllowNoRigor, or installs dcverify.
 		meta.DegradedReasons = append(meta.DegradedReasons, rigor.skippedReason)
 	}
 
