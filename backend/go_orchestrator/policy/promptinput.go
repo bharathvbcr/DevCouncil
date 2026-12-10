@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/fnmatch"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
 
 // PromptInputPatterns name the files whose contents a later turn reads as
@@ -216,7 +217,7 @@ func lexicalRepoRel(root, raw string) (string, bool) {
 		// Slash form, as below: Windows answers `..\x`, which skipped the
 		// resolved-root retry and refused a path that was inside it.
 		if err != nil || rel == ".." || strings.HasPrefix(filepath.ToSlash(rel), "../") {
-			resolved, rerr := filepath.EvalSymlinks(root)
+			resolved, rerr := safefile.ResolvePath(root)
 			if rerr != nil {
 				return "", false
 			}

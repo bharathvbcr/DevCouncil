@@ -91,9 +91,9 @@ func OpenNoFollow(root *os.Root, name string, flag int, perm fs.FileMode) (*os.F
 		if os.SameFile(named, opened) {
 			return f, nil
 		}
-		// IsRegular is true only when no type bit is set, so it already
-		// excludes a symlink; a separate ModeSymlink test would be redundant.
-		replacedRegular := named.Mode().IsRegular() && opened.Mode().IsRegular()
+		// IsRegular is true only when no type bit is set; also exclude any
+		// platform reparse point before retrying.
+		replacedRegular := named.Mode().IsRegular() && !IsReparsePoint(named) && opened.Mode().IsRegular()
 		last = errors.Join(errors.New("opened entry changed identity or is a symbolic link"), f.Close())
 		if !replacedRegular {
 			return nil, last
@@ -126,7 +126,7 @@ func noFollowParent(root *os.Root, name string) (*os.Root, string, error) {
 		if err != nil {
 			return fail(err)
 		}
-		if !named.IsDir() || named.Mode()&fs.ModeSymlink != 0 {
+		if !named.IsDir() || IsReparsePoint(named) {
 			return fail(errors.New("file parent is not an ordinary directory"))
 		}
 		child, err := parent.OpenRoot(part)
@@ -141,7 +141,7 @@ func noFollowParent(root *os.Root, name string) (*os.Root, string, error) {
 		if err != nil {
 			return fail(errors.Join(err, child.Close()))
 		}
-		if after.Mode()&fs.ModeSymlink != 0 || !os.SameFile(named, opened) || !os.SameFile(after, opened) {
+		if IsReparsePoint(after) || !os.SameFile(named, opened) || !os.SameFile(after, opened) {
 			return fail(errors.Join(errors.New("file parent changed identity or is a symbolic link"), child.Close()))
 		}
 		if parent != root {
