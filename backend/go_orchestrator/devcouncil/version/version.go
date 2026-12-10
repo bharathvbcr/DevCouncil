@@ -16,6 +16,63 @@
 // version and the vX.Y.Z tag before any build minutes are spent.
 package version
 
+import (
+	"runtime/debug"
+	"sync"
+)
+
 // Version must match package.json, package-lock.json, rust/Cargo.toml
 // [workspace.package], and the release tag.
 const Version = "0.2.5"
+
+// buildIDOverride may be injected at link time with
+// -ldflags "-X github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/version.buildIDOverride=...".
+var buildIDOverride string
+
+var (
+	buildIDOnce sync.Once
+	cachedID    string
+)
+
+// BuildID returns the embedded build identifier: the 12-character git revision
+// (with a "-dirty" suffix when the working tree had uncommitted changes) or
+// "unknown" when VCS metadata is absent.
+func BuildID() string {
+	if buildIDOverride != "" {
+		return buildIDOverride
+	}
+	buildIDOnce.Do(func() {
+		cachedID = readBuildIDFromRuntime()
+	})
+	return cachedID
+}
+
+func readBuildIDFromRuntime() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok || info == nil {
+		return "unknown"
+	}
+	var rev, modified string
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = s.Value
+		case "vcs.modified":
+			modified = s.Value
+		}
+	}
+	return formatBuildID(rev, modified)
+}
+
+func formatBuildID(rev, modified string) string {
+	if rev == "" {
+		return "unknown"
+	}
+	if len(rev) > 12 {
+		rev = rev[:12]
+	}
+	if modified == "true" {
+		return rev + "-dirty"
+	}
+	return rev
+}

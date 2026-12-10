@@ -7,9 +7,10 @@ use crate::agents;
 use crate::cli::Cli;
 use crate::installation::{
     binaries_skew_warning, build_identity_json, duplicate_mcp_registration_warning,
-    host_command_defect_warning, inventory_devmap_binaries, mcp_registration_inventory,
-    missing_binary_warning, plugin_cleanup_note, plugin_warning, post_tool_use_matcher_warning,
-    profile_hooks_warning, stale_server_warning, stray_state_warning,
+    host_command_defect_warning, host_mcp_servers_inventory, inventory_devmap_binaries,
+    mcp_registration_inventory, missing_binary_warning, plugin_cleanup_note, plugin_warning,
+    post_tool_use_matcher_warning, profile_hooks_warning, stale_server_warning,
+    stray_state_warning,
 };
 use crate::output::emit_json;
 
@@ -73,6 +74,7 @@ fn doctor_report(
         ),
         "session_log_warning": devmap_serve::session_log::live_log_cap_warning(db),
         "mcp_registrations": mcp_registration_inventory(),
+        "host_mcp_servers": host_mcp_servers_inventory(root),
         "git": git_report(root),
     });
     extend_agent_tools(&mut report, root);

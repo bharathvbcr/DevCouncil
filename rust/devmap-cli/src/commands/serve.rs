@@ -176,6 +176,11 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     // pending then, and tokio does not replay one to a later subscriber.
     let mut signals = ShutdownSignals::install()?;
     let store = open_store(cli, &mut signals).await?;
+    let _lease = devmap_serve::lease::acquire_server_lease(
+        devmap_serve::lease::ROLE_DEVMAP_SERVE,
+        env!("CARGO_PKG_VERSION"),
+        env!("DEVMAP_BUILD_ID"),
+    );
     let daemon = Daemon::new(store, root)
         .with_shutdown_signals(signals)
         // So the daemon can notice its own store being deleted or

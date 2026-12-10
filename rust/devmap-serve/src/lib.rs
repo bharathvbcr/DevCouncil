@@ -1,9 +1,10 @@
 pub mod admission;
-mod binary_identity;
+pub mod binary_identity;
 #[cfg(test)]
 mod blast_cancel_tests;
 pub mod daemon;
 pub mod diag;
+pub mod lease;
 pub mod mcp;
 pub mod mcp_http;
 pub mod protocol;

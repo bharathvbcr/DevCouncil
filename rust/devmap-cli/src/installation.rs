@@ -88,11 +88,7 @@ pub(crate) fn inventory_devmap_binaries(
     // cost n times the bound the caller was promised.
     let mut budget = sha256::Budget::new(BINARY_HASH_WALL_BUDGET, BINARY_HASH_BYTE_BUDGET);
     if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            if dir.as_os_str().is_empty() {
-                continue;
-            }
-            let candidate = dir.join("devmap");
+        for candidate in find_devmap_binaries_on_path(&path_var, cfg!(windows)) {
             let Ok(resolved) = candidate.canonicalize() else {
                 continue;
             };
@@ -137,10 +133,9 @@ pub(crate) fn inventory_devmap_binaries(
         }
     }
     for site in host_mcp_config_paths() {
-        if let Some(command) = read_devmap_command_from_site(&site) {
+        for (label, command) in read_devmap_commands_from_site(&site) {
             let resolved = resolve_devmap_command(&command);
             let key = resolved.display().to_string();
-            let label = site.label;
             if seen.insert(key.clone()) {
                 let probe = inspect_devmap_identity(&resolved);
                 let exists = resolved.is_file();
@@ -255,8 +250,40 @@ const PLUGIN_BUNDLE_SOURCES: &[&str] = &[
     ".devmap/devmap-plugin/.mcp.json",
 ];
 
+fn user_home_dir_from(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    env("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| env("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    user_home_dir_from(&|k| std::env::var_os(k))
+}
+
+fn find_devmap_binaries_on_path(path_var: &std::ffi::OsStr, is_windows: bool) -> Vec<PathBuf> {
+    let names: &[&str] = if is_windows {
+        &["devmap.exe", "devmap"]
+    } else {
+        &["devmap"]
+    };
+    let mut out = Vec::new();
+    for dir in std::env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                out.push(candidate);
+            }
+        }
+    }
+    out
+}
+
 fn host_mcp_config_paths() -> Vec<McpConfigSite> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = user_home_dir();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     host_mcp_config_sites(home.as_deref(), &cwd)
 }
@@ -905,7 +932,15 @@ fn resolve_devmap_command(command: &str) -> PathBuf {
 
 fn resolve_on_path(command: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    resolve_on_path_in(command, &path_var, cfg!(windows))
+}
+
+fn resolve_on_path_in(
+    command: &str,
+    path_var: &std::ffi::OsStr,
+    is_windows: bool,
+) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_var) {
         if dir.as_os_str().is_empty() {
             continue;
         }
@@ -913,38 +948,199 @@ fn resolve_on_path(command: &str) -> Option<PathBuf> {
         if candidate.is_file() {
             return Some(candidate.canonicalize().unwrap_or(candidate));
         }
+        if is_windows && !command.to_ascii_lowercase().ends_with(".exe") {
+            let with_exe = dir.join(format!("{command}.exe"));
+            if with_exe.is_file() {
+                return Some(with_exe.canonicalize().unwrap_or(with_exe));
+            }
+        }
     }
     None
 }
 
-fn read_devmap_command_from_site(site: &McpConfigSite) -> Option<String> {
-    let text = integrate::read_host_config(&site.path).ok()?;
+fn read_devmap_commands_from_site(site: &McpConfigSite) -> Vec<(String, String)> {
+    read_server_commands_from_site(site, claude::MCP_SERVER_NAME)
+        .into_iter()
+        .map(|(label, cmd, _args)| (label, cmd))
+        .collect()
+}
+
+/// Extract all `(label, command, args)` entries for `server_name` from a host
+/// MCP config document. For JSON `mcpServers` documents (including
+/// `~/.claude.json`), inspects both top-level `mcpServers` and per-project
+/// `projects.<repo>.mcpServers`.
+fn read_server_commands_from_site(
+    site: &McpConfigSite,
+    server_name: &str,
+) -> Vec<(String, String, Vec<String>)> {
+    let Ok(text) = integrate::read_host_config(&site.path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
     match site.format {
         McpConfigFormat::JsonMcpServers => {
-            let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-            value
-                .pointer("/mcpServers/devmap/command")?
-                .as_str()
-                .map(str::to_string)
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                return Vec::new();
+            };
+            let extract_from =
+                |servers: &serde_json::Map<String, serde_json::Value>,
+                 label: String,
+                 out: &mut Vec<(String, String, Vec<String>)>| {
+                    let Some(entry) = servers.get(server_name) else {
+                        return;
+                    };
+                    if entry_disabled_json(entry, false) {
+                        return;
+                    }
+                    let Some(cmd) = entry.get("command").and_then(serde_json::Value::as_str) else {
+                        return;
+                    };
+                    let args = entry
+                        .get("args")
+                        .and_then(serde_json::Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .collect();
+                    out.push((label, cmd.to_string(), args));
+                };
+            if let Some(servers) = value
+                .get("mcpServers")
+                .and_then(serde_json::Value::as_object)
+            {
+                extract_from(servers, site.label.clone(), &mut out);
+            }
+            if let Some(projects) = value.get("projects").and_then(serde_json::Value::as_object) {
+                for (repo, project) in projects {
+                    if let Some(servers) = project
+                        .get("mcpServers")
+                        .and_then(serde_json::Value::as_object)
+                    {
+                        extract_from(
+                            servers,
+                            format!("{} [project: {repo}]", site.label),
+                            &mut out,
+                        );
+                    }
+                }
+            }
         }
         McpConfigFormat::TomlMcpServers => {
-            let table: toml::Table = text.parse().ok()?;
-            table
-                .get("mcp_servers")?
-                .get(claude::MCP_SERVER_NAME)?
-                .get("command")?
-                .as_str()
-                .map(str::to_string)
+            let Ok(table) = text.parse::<toml::Table>() else {
+                return Vec::new();
+            };
+            if let Some(entry) = table
+                .get("mcp_servers")
+                .and_then(toml::Value::as_table)
+                .and_then(|s| s.get(server_name))
+                .and_then(toml::Value::as_table)
+            {
+                if entry.get("disabled").and_then(toml::Value::as_bool) == Some(true)
+                    || entry.get("enabled").and_then(toml::Value::as_bool) == Some(false)
+                {
+                    return out;
+                }
+                if let Some(cmd) = entry.get("command").and_then(toml::Value::as_str) {
+                    let args = entry
+                        .get("args")
+                        .and_then(toml::Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(toml::Value::as_str)
+                        .map(str::to_string)
+                        .collect();
+                    out.push((site.label.clone(), cmd.to_string(), args));
+                }
+            }
         }
         McpConfigFormat::JsonOpenCodeMcp => {
-            let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-            let command = value.pointer("/mcp/devmap/command")?;
-            command
-                .as_str()
-                .or_else(|| command.as_array()?.first()?.as_str())
-                .map(str::to_string)
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                return Vec::new();
+            };
+            if let Some(entry) = value
+                .get("mcp")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|s| s.get(server_name))
+            {
+                if entry_disabled_json(entry, true) {
+                    return out;
+                }
+                match entry.get("command") {
+                    Some(serde_json::Value::Array(items)) => {
+                        let strs: Vec<String> = items
+                            .iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(str::to_string)
+                            .collect();
+                        if let Some((first, rest)) = strs.split_first() {
+                            out.push((site.label.clone(), first.clone(), rest.to_vec()));
+                        }
+                    }
+                    Some(serde_json::Value::String(cmd)) => {
+                        let args = entry
+                            .get("args")
+                            .and_then(serde_json::Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(str::to_string)
+                            .collect();
+                        out.push((site.label.clone(), cmd.clone(), args));
+                    }
+                    _ => {}
+                }
+            }
         }
     }
+    out
+}
+
+/// Host-configured `devmap` and `devcouncil` MCP server entries discovered
+/// across every inspected host config site.
+///
+/// `devmap` is the single owner of host MCP config layouts; `devcouncil doctor
+/// --mcp` consumes this inventory instead of maintaining a second host-config
+/// parser table.
+pub(crate) fn host_mcp_servers_inventory(root: &Path) -> Vec<serde_json::Value> {
+    let home = user_home_dir();
+    let cwd = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+    host_mcp_servers_inventory_for(home.as_deref(), &cwd)
+}
+
+fn host_mcp_servers_inventory_for(home: Option<&Path>, cwd: &Path) -> Vec<serde_json::Value> {
+    let sites = host_mcp_config_sites(home, cwd);
+    let mut rows = Vec::new();
+    for site in &sites {
+        let Some(host) = site.host.as_ref() else {
+            continue;
+        };
+        if !site.path.is_file() {
+            continue;
+        }
+        for server_name in [claude::MCP_SERVER_NAME, "devcouncil"] {
+            if site.claude_project_mcp
+                && claude::claude_project_server_rejected(home, cwd, server_name)
+            {
+                continue;
+            }
+            for (label, command, args) in read_server_commands_from_site(site, server_name) {
+                let resolved = resolve_devmap_command(&command);
+                let exists = resolved.is_file();
+                rows.push(serde_json::json!({
+                    "server": server_name,
+                    "host": host.as_str(),
+                    "config_label": label,
+                    "config_path": site.path.display().to_string(),
+                    "command": command,
+                    "resolved_command": resolved.display().to_string(),
+                    "args": args,
+                    "exists": exists,
+                }));
+            }
+        }
+    }
+    rows
 }
 
 struct BinaryIdentity {
@@ -1313,7 +1509,7 @@ fn detect_devmap_providers(site: &McpConfigSite) -> Vec<DetectedProvider> {
 /// they stand (a plugin bundle source, a disabled plugin, a project server
 /// rejected by `disabledMcpjsonServers`).
 pub(crate) fn mcp_registration_inventory() -> serde_json::Value {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = user_home_dir();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     mcp_registration_inventory_for(home.as_deref(), &cwd)
 }
@@ -1498,8 +1694,7 @@ fn stray_state_dir_without_store(dir: &Path) -> bool {
 pub(crate) fn stray_state_warning() -> Option<String> {
     let mut hits = Vec::new();
     let mut candidates = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
+    if let Some(home) = user_home_dir() {
         candidates.push(home.join(".devcouncil"));
         candidates.push(home.join(".devmap"));
     }
@@ -1534,7 +1729,7 @@ pub(crate) fn stray_state_warning() -> Option<String> {
 /// must never carry anything that remedy does not fix — see
 /// [`plugin_cleanup_note`] for what it deliberately leaves out.
 pub(crate) fn plugin_warning() -> Option<String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home = user_home_dir()?;
     let issues = plugin_health(&home).issues;
     (!issues.is_empty()).then(|| issues.join("; "))
 }
@@ -1550,7 +1745,7 @@ pub(crate) fn plugin_warning() -> Option<String> {
 /// enabled Dev Map plugin's `hooks/hooks.json` has a `SessionEnd` entry. A document that exists but cannot be read is
 /// reported as unchecked, never as clean.
 pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home = user_home_dir()?;
     let config_dir = claude::claude_config_dir(&home);
     let global = claude::claude_global_config(&home);
     let read_json = |path: &Path| -> Result<Option<serde_json::Value>, String> {
@@ -1654,7 +1849,7 @@ pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
 /// Looks where Claude Code would: the active profile's settings.json, the
 /// project's `.claude/settings*.json`, and an enabled plugin's hooks.json.
 pub(crate) fn post_tool_use_matcher_warning(cwd: &Path) -> Option<String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home = user_home_dir()?;
     let config_dir = claude::claude_config_dir(&home);
     let project_settings = cwd.join(".claude");
     let mut documents = vec![
@@ -1969,215 +2164,298 @@ fn plugin_health(home: &Path) -> PluginHealth {
     PluginHealth { issues, cleanup }
 }
 
-/// Parse `ps` elapsed time — `[[dd-]hh:]mm:ss` — into a duration.
-///
-/// In-process on purpose: the caller runs this once per matching line, and the
-/// previous spelling spawned `date` there instead. `None` for anything that is
-/// not that shape, which the caller skips rather than guessing at.
-///
-/// `cfg(unix)` because its only caller is `stale_server_warning`'s unix arm:
-/// there is no `ps` to parse on Windows, so compiling it there left dead code
-/// that `-D warnings` rejected. The tests below carry the same gate.
-#[cfg(unix)]
-fn parse_etime(text: &str) -> Option<std::time::Duration> {
-    let (days, rest) = match text.split_once('-') {
-        Some((days, rest)) => (days.parse::<u64>().ok()?, rest),
-        None => (0, text),
-    };
-    let mut fields = [0u64; 3];
-    let mut count = 0usize;
-    for piece in rest.split(':') {
-        if count == 3 || piece.is_empty() {
-            return None;
-        }
-        fields[count] = piece.parse::<u64>().ok()?;
-        count += 1;
-    }
-    let (hours, minutes, seconds) = match count {
-        3 => (fields[0], fields[1], fields[2]),
-        2 => (0, fields[0], fields[1]),
-        _ => return None,
-    };
-    // `ps` never reports 60+ here; a value that does is a format this parser
-    // does not understand, and inventing a duration from it would silently
-    // mis-age a process.
-    if minutes > 59 || seconds > 59 {
-        return None;
-    }
-    Some(std::time::Duration::from_secs(
-        days * 86_400 + hours * 3_600 + minutes * 60 + seconds,
-    ))
-}
-
-/// Where the stale-server check looks for `ps`: the system's own directories,
-/// never the caller's PATH. `devmap paths` runs in the agent's environment,
-/// where a PATH entry can name a directory inside the repository, and a `ps`
-/// planted there would both run and choose the answer — an empty listing
-/// reads as "no stale servers".
-#[cfg(unix)]
-const PROCESS_INVENTORY_PATH: &str = "/bin:/usr/bin";
-
-pub(crate) fn stale_server_warning(root: &Path) -> Option<String> {
-    // A tail expression, not `return None`: on Windows this arm *is* the whole
-    // body, so the `return` was `clippy::needless_return` on the one platform
-    // that compiles it — and `-D warnings` failed the build there on a line no
-    // other target ever sees. `None` here means "not measured" rather than
-    // "nothing is stale"; the check reads `ps`, which Windows does not have.
-    #[cfg(not(unix))]
-    {
-        let _ = root;
-        None
+/// Cross-platform liveness probe for a PID recorded in a live-server lease.
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
     }
     #[cfg(unix)]
     {
-        let Ok(exe) = std::env::current_exe() else {
-            return None;
+        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+            return false;
         };
-        let Ok(meta) = std::fs::metadata(&exe) else {
-            return None;
-        };
-        let Ok(bin_mtime) = meta.modified() else {
-            return None;
-        };
-        stale_servers_along(root, PROCESS_INVENTORY_PATH, bin_mtime)
+        let rc = unsafe { libc::kill(raw_pid, 0) };
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(windows)]
+    {
+        devmap_extract::process::windows_is_running(pid)
     }
 }
 
-/// The stale-server reading with `ps` found along `path_var` by
-/// `dc_proc::resolve_outside`, which also refuses an empty or relative entry
-/// and a candidate inside `root`. A `ps` that cannot be found or is refused
-/// is a check that could not run, and says so.
-#[cfg(unix)]
-fn stale_servers_along(
-    root: &Path,
-    path_var: &str,
-    bin_mtime: std::time::SystemTime,
-) -> Option<String> {
-    let ps = match devmap_extract::subprocess::resolve_outside(
-        std::ffi::OsStr::new("ps"),
-        Some(std::ffi::OsStr::new(path_var)),
-        root,
-    ) {
-        Ok(ps) => ps,
-        Err(failure) => {
+/// Locate the currently installed `devcouncil` binary without executing it:
+/// sibling of this `devmap` executable first, then `PATH`.
+fn installed_devcouncil_path() -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(windows) {
+        &["devcouncil.exe", "devcouncil"]
+    } else {
+        &["devcouncil"]
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        let exe = exe.canonicalize().unwrap_or(exe);
+        if let Some(dir) = exe.parent() {
+            for name in names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate.canonicalize().unwrap_or(candidate));
+                }
+            }
+        }
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for name in names {
+        if let Some(found) = resolve_on_path_in(name, &path_var, cfg!(windows)) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Strictly read-only stale-server check backed by the shared live-server lease
+/// directory.
+///
+/// Never spawns `ps`, never deletes or modifies dead lease files, and never
+/// returns a silent `None` when the lease directory is missing or unreadable.
+pub(crate) fn stale_server_warning(_root: &Path) -> Option<String> {
+    let lease_dir = match devmap_serve::lease::resolve_lease_dir() {
+        Ok(dir) => dir,
+        Err(err) => {
             return Some(format!(
-                "stale-server check unavailable: process inventory could not be read: {failure}"
-            ))
+                "stale-server check unavailable: lease directory could not be resolved: {err}"
+            ));
         }
     };
-    let mut command = ps.command();
-    // `etime=` (elapsed), not `lstart=` (a local-time wall clock). Two
-    // reasons, both load-bearing:
-    //
-    // 1. `lstart` had to be turned into an instant, and that was done by
-    //    spawning `date -j -f ...` **once per matching line**. The line
-    //    count is the number of running DevMap MCP servers, which is
-    //    unbounded and grows with exactly the thing this tool is for:
-    //    measured 2026-09-12 on this machine, 67 matches meant 67 child
-    //    processes and 2.3-2.8 s inside a function whose own `ps` call is
-    //    budgeted at 500 ms. Each spawn was individually bounded and the
-    //    fan-out was not, so `devmap paths` got slower the more DevMap
-    //    sessions were open.
-    // 2. `date -j -f` is BSD-only. On Linux that child failed, and the
-    //    whole check returned "unavailable" — so it never worked in CI or
-    //    on any Linux host, and said so in a way nothing asserted.
-    //
-    // Elapsed time needs no timezone and no subprocess.
-    command.args(["-axo", "pid=,etime=,command="]);
-    // A deadline is a ceiling, not a cost: `run_bounded` returns the moment
-    // the child exits, so a wider bound is free in the common case and only
-    // widens the worst one.
-    //
-    // 500 ms was not a ceiling here, it was a coin flip. Measured
-    // 2026-09-12 on a developer machine running several agent sessions:
-    // `ps -axo` costs 0.40-0.52 s against 1,900 processes, so the check
-    // lost its own race about a third of the time on a release build and
-    // every time on a debug one — reporting "unavailable" while a genuinely
-    // stale MCP server went unmentioned. A check that usually cannot run is
-    // worse than no check, because its answer reads the same as a clean one
-    // to anything that only looks for a warning string.
-    //
-    // 4 s is ~8x the measured worst case, in the same spirit as the
-    // wall-clock budgets in verify.sh, which are set at ~2.5x measured and
-    // documented as catching a real regression rather than a busy machine.
-    let output =
-        match devmap_extract::subprocess::run_bounded(
-            &mut command,
-            devmap_extract::subprocess::Bounds {
-                deadline: std::time::Duration::from_secs(4),
-                stdout_cap: 4 * 1024 * 1024,
-                stderr_cap: 4096,
-            },
-        ) {
-            Ok(output) if !output.stdout_truncated && !output.stderr_truncated => output,
-            // Two different unavailabilities, and they were reported as one. A
-            // `ps` that never ran is not one that ran slowly; saying it "did not
-            // complete within its bounds" sends the reader looking for a slow
-            // machine.
-            Ok(_) => return Some(
-                "stale-server check unavailable: process inventory did not complete within its \
-                 time/output bounds"
-                    .into(),
-            ),
-            Err(failure) => {
-                return Some(format!(
-                "stale-server check unavailable: process inventory could not be read: {failure}"
-            ))
+    let current_devmap_exe = std::env::current_exe()
+        .ok()
+        .map(|p| p.canonicalize().unwrap_or(p));
+    let current_devcouncil_exe = installed_devcouncil_path();
+    stale_server_warning_in(
+        &lease_dir,
+        env!("DEVMAP_BUILD_ID"),
+        current_devmap_exe.as_deref(),
+        current_devcouncil_exe.as_deref(),
+        &is_pid_alive,
+    )
+}
+
+fn stale_server_warning_in(
+    lease_dir: &Path,
+    current_devmap_build_id: &str,
+    current_devmap_exe: Option<&Path>,
+    current_devcouncil_exe: Option<&Path>,
+    pid_alive: &dyn Fn(u32) -> bool,
+) -> Option<String> {
+    let entries = match std::fs::read_dir(lease_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Some(format!(
+                "stale-server check unavailable: lease directory {} does not exist yet \
+                 (no live server lease has been published)",
+                lease_dir.display()
+            ));
+        }
+        Err(err) => {
+            return Some(format!(
+                "stale-server check unavailable: lease directory {} could not be read: {err}",
+                lease_dir.display()
+            ));
+        }
+    };
+
+    let mut stale = Vec::new();
+    let mut unreadable = Vec::new();
+
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                unreadable.push(err.to_string());
+                continue;
             }
         };
-    // The same conflation one line down from where it was just fixed: a `ps`
-    // that exited nonzero told the caller `None`, which is the answer a
-    // completed clean scan gives. Anything looking for a warning string read
-    // "no stale servers" out of a check that never produced a process list.
-    if !output.status.success() {
-        return Some(format!(
-            "stale-server check unavailable: process inventory exited with {}",
-            output
-                .status
-                .code()
-                .map(|code| code.to_string())
-                .unwrap_or_else(|| "a signal".to_string())
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                unreadable.push(format!("{}: {err}", path.display()));
+                continue;
+            }
+        };
+        let lease: devmap_serve::lease::ServerLeaseRecord = match serde_json::from_str(&raw) {
+            Ok(lease) => lease,
+            Err(err) => {
+                unreadable.push(format!("{} (invalid JSON: {err})", path.display()));
+                continue;
+            }
+        };
+        // Read-only: ignore dead lease files without deleting or modifying them.
+        if !pid_alive(lease.pid) {
+            continue;
+        }
+        if let Some(reason) = lease_staleness_reason(
+            &lease,
+            current_devmap_build_id,
+            current_devmap_exe,
+            current_devcouncil_exe,
+        ) {
+            let role_label = match lease.role.as_str() {
+                devmap_serve::lease::ROLE_DEVMAP_MCP => "devmap mcp",
+                devmap_serve::lease::ROLE_DEVMAP_SERVE => "devmap serve",
+                devmap_serve::lease::ROLE_DEVCOUNCIL_MCP => "devcouncil mcp",
+                other => other,
+            };
+            stale.push(format!(
+                "{role_label} (pid {}, build_id={}, {reason})",
+                lease.pid, lease.build_id
+            ));
+        }
+    }
+
+    stale.sort();
+    unreadable.sort();
+
+    let mut parts = Vec::new();
+    if !stale.is_empty() {
+        parts.push(format!(
+            "stale running server(s) detected: {}; restart the MCP host or daemon so it loads the \
+             current binary",
+            stale.join("; ")
         ));
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    // No per-line child process here any more: `etime=` is elapsed time
-    // that `parse_etime` reads in process, where this used to ask `ps` for a
-    // local-time `lstart=` and then spawn a `date` per matching line to turn
-    // it into an instant. That fan-out was the cost worth bounding, and
-    // removing it beats capping it.
-    let mut stale = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if !line.contains("devmap") || !line.contains("mcp") {
-            continue;
-        }
-        // `ps -axo pid=,etime=,command=` — `1-02:03:04`, `02:03:04`, `03:04`.
-        let mut parts = line.split_whitespace();
-        let Some(pid) = parts.next() else {
-            continue;
-        };
-        let Some(etime) = parts.next() else {
-            continue;
-        };
-        let Some(elapsed) = parse_etime(etime) else {
-            continue;
-        };
-        let Some(started_at) = std::time::SystemTime::now().checked_sub(elapsed) else {
-            continue;
-        };
-        if started_at < bin_mtime {
-            stale.push(pid.to_string());
+    if !unreadable.is_empty() {
+        parts.push(format!(
+            "stale-server check could not read {} lease file(s): {}",
+            unreadable.len(),
+            unreadable.join("; ")
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(" | "))
+}
+
+fn lease_staleness_reason(
+    lease: &devmap_serve::lease::ServerLeaseRecord,
+    current_devmap_build_id: &str,
+    current_devmap_exe: Option<&Path>,
+    current_devcouncil_exe: Option<&Path>,
+) -> Option<String> {
+    let resolved_path = (!lease.resolved_executable_path.is_empty())
+        .then(|| PathBuf::from(&lease.resolved_executable_path));
+    let launch_path = (!lease.launch_path.is_empty()).then(|| PathBuf::from(&lease.launch_path));
+
+    // 1. Check whether the launch symlink was repointed (symlink-flip upgrade).
+    if let (Some(launch), Some(resolved)) = (launch_path.as_deref(), resolved_path.as_deref()) {
+        match std::fs::canonicalize(launch) {
+            Ok(current_target) => {
+                let expected =
+                    std::fs::canonicalize(resolved).unwrap_or_else(|_| resolved.to_path_buf());
+                if current_target != expected {
+                    return Some(format!(
+                        "launch path {} now points to {} instead of {}",
+                        launch.display(),
+                        current_target.display(),
+                        resolved.display()
+                    ));
+                }
+            }
+            Err(_) => {
+                return Some(format!(
+                    "launch path {} is no longer present",
+                    launch.display()
+                ));
+            }
         }
     }
-    if stale.is_empty() {
-        // Every line was examined, so an empty list is a real answer.
-        return None;
+
+    // 2. Check whether the backing executable was deleted or overwritten in place.
+    if let Some(resolved) = resolved_path.as_deref() {
+        match std::fs::metadata(resolved) {
+            Ok(meta) => {
+                if let Some(size) = lease.executable_size {
+                    if meta.len() != size {
+                        return Some(format!(
+                            "binary {} changed size on disk",
+                            resolved.display()
+                        ));
+                    }
+                }
+                if let (Some(recorded_ns), Ok(mtime)) = (lease.executable_mtime_ns, meta.modified())
+                {
+                    if let Some(current_ns) = devmap_serve::lease::system_time_to_unix_nanos(mtime)
+                    {
+                        if current_ns != recorded_ns {
+                            return Some(format!(
+                                "binary {} was modified on disk after server start",
+                                resolved.display()
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                return Some(format!(
+                    "binary {} no longer exists on disk",
+                    resolved.display()
+                ));
+            }
+        }
     }
-    Some(format!(
-        "devmap mcp process(es) started before the installed binary's mtime: pid {}; \
-         restart hosts so they pick up the current binary",
-        stale.join(", ")
-    ))
+
+    // 3. Role-specific comparison against the installed binary / build ID.
+    match lease.role.as_str() {
+        devmap_serve::lease::ROLE_DEVMAP_MCP | devmap_serve::lease::ROLE_DEVMAP_SERVE => {
+            if current_devmap_build_id != "unknown"
+                && !current_devmap_build_id.is_empty()
+                && lease.build_id != current_devmap_build_id
+            {
+                return Some(format!(
+                    "outdated build_id {} != installed {}",
+                    lease.build_id, current_devmap_build_id
+                ));
+            }
+            if let (Some(resolved), Some(installed)) =
+                (resolved_path.as_deref(), current_devmap_exe)
+            {
+                let lease_canon =
+                    std::fs::canonicalize(resolved).unwrap_or_else(|_| resolved.to_path_buf());
+                let inst_canon =
+                    std::fs::canonicalize(installed).unwrap_or_else(|_| installed.to_path_buf());
+                if lease_canon != inst_canon {
+                    return Some(format!(
+                        "running from {} instead of installed {}",
+                        lease_canon.display(),
+                        inst_canon.display()
+                    ));
+                }
+            }
+        }
+        devmap_serve::lease::ROLE_DEVCOUNCIL_MCP => {
+            if let (Some(resolved), Some(installed)) =
+                (resolved_path.as_deref(), current_devcouncil_exe)
+            {
+                let lease_canon =
+                    std::fs::canonicalize(resolved).unwrap_or_else(|_| resolved.to_path_buf());
+                let inst_canon =
+                    std::fs::canonicalize(installed).unwrap_or_else(|_| installed.to_path_buf());
+                if lease_canon != inst_canon {
+                    return Some(format!(
+                        "running from {} instead of installed {}",
+                        lease_canon.display(),
+                        inst_canon.display()
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -2186,53 +2464,237 @@ mod tests {
     #[cfg(unix)]
     use std::time::Instant;
 
-    /// `ps` elapsed time, in the three shapes it actually prints.
-    ///
-    /// This replaced a `date` subprocess spawned once per matching line, so it
-    /// is now the only thing standing between a process's age and a wrong
-    /// stale-server verdict.
     #[test]
-    #[cfg(unix)]
-    fn etime_parses_every_shape_ps_prints() {
-        use std::time::Duration;
-        assert_eq!(parse_etime("03:04"), Some(Duration::from_secs(184)));
-        assert_eq!(parse_etime("02:03:04"), Some(Duration::from_secs(7384)));
-        assert_eq!(parse_etime("1-02:03:04"), Some(Duration::from_secs(93_784)));
-        assert_eq!(
-            parse_etime("10-00:00:00"),
-            Some(Duration::from_secs(864_000))
-        );
-        assert_eq!(parse_etime("00:00"), Some(Duration::ZERO));
+    fn missing_lease_dir_reports_explicit_warning() {
+        let missing =
+            std::env::temp_dir().join(format!("devmap-missing-lease-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        let warning = stale_server_warning_in(&missing, "abc123", None, None, &|_| true)
+            .expect("missing lease dir must not return silent clean");
+        assert!(warning.contains("unavailable"), "{warning}");
+        assert!(warning.contains("does not exist"), "{warning}");
     }
 
-    /// Anything that is not that shape yields `None`, never a guessed age.
-    ///
-    /// The caller skips a `None` line. Returning some plausible duration for
-    /// unparseable input would silently mis-age a process and could report a
-    /// live MCP server as stale — or hide one that is.
     #[test]
-    #[cfg(unix)]
-    fn etime_refuses_what_it_does_not_understand() {
-        for bad in [
-            "",
-            ":",
-            "::",
-            "1:2:3:4",
-            "abc",
-            "-",
-            "1-",
-            "-01:02",
-            "01:60",
-            "60:00",
-            "1--02:03:04",
-            "0x10:00",
-            "01:02:",
-            ":01:02",
-            " 01:02",
-            "99999999999999999999:00",
+    fn lease_reader_reports_stale_servers_and_ignores_dead_leases_read_only() {
+        let base = std::env::temp_dir().join(format!("devmap-lease-reader-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let lease_dir = base.join("leases");
+        std::fs::create_dir_all(&lease_dir).unwrap();
+
+        let current_devmap = base.join("current-devmap");
+        let old_devmap = base.join("old-devmap");
+        let current_devcouncil = base.join("current-devcouncil");
+        let old_devcouncil = base.join("old-devcouncil");
+        for bin in [
+            &current_devmap,
+            &old_devmap,
+            &current_devcouncil,
+            &old_devcouncil,
         ] {
-            assert_eq!(parse_etime(bad), None, "parse_etime({bad:?}) must refuse");
+            std::fs::write(bin, b"bin").unwrap();
         }
+        let current_devmap_canon = current_devmap.canonicalize().unwrap();
+        let old_devmap_canon = old_devmap.canonicalize().unwrap();
+        let current_devcouncil_canon = current_devcouncil.canonicalize().unwrap();
+        let old_devcouncil_canon = old_devcouncil.canonicalize().unwrap();
+
+        let write = |name: &str, rec: &devmap_serve::lease::ServerLeaseRecord| {
+            std::fs::write(
+                lease_dir.join(name),
+                serde_json::to_string_pretty(rec).unwrap(),
+            )
+            .unwrap();
+        };
+
+        // 1. Live, up-to-date devmap mcp -> NOT stale.
+        write(
+            "devmap-mcp-1001.json",
+            &devmap_serve::lease::ServerLeaseRecord {
+                schema_version: 1,
+                role: devmap_serve::lease::ROLE_DEVMAP_MCP.into(),
+                pid: 1001,
+                version: "0.2.5".into(),
+                build_id: "newbuild1234".into(),
+                launch_path: current_devmap_canon.display().to_string(),
+                resolved_executable_path: current_devmap_canon.display().to_string(),
+                started_at: "2026-12-09T20:00:00Z".into(),
+                executable_size: None,
+                executable_mtime_ns: None,
+            },
+        );
+        // 2. Live, stale devmap serve (newly started host pinned to old binary path & old build_id).
+        write(
+            "devmap-serve-1002.json",
+            &devmap_serve::lease::ServerLeaseRecord {
+                schema_version: 1,
+                role: devmap_serve::lease::ROLE_DEVMAP_SERVE.into(),
+                pid: 1002,
+                version: "0.2.5".into(),
+                build_id: "oldbuild0000".into(),
+                launch_path: old_devmap_canon.display().to_string(),
+                resolved_executable_path: old_devmap_canon.display().to_string(),
+                started_at: "2026-12-09T20:10:00Z".into(),
+                executable_size: None,
+                executable_mtime_ns: None,
+            },
+        );
+        // 3. Live, stale devcouncil mcp pinned to old binary path.
+        write(
+            "devcouncil-mcp-1003.json",
+            &devmap_serve::lease::ServerLeaseRecord {
+                schema_version: 1,
+                role: devmap_serve::lease::ROLE_DEVCOUNCIL_MCP.into(),
+                pid: 1003,
+                version: "0.2.5".into(),
+                build_id: "olddc0000".into(),
+                launch_path: old_devcouncil_canon.display().to_string(),
+                resolved_executable_path: old_devcouncil_canon.display().to_string(),
+                started_at: "2026-12-09T20:10:00Z".into(),
+                executable_size: None,
+                executable_mtime_ns: None,
+            },
+        );
+        // 4. Dead lease -> ignored AND NOT deleted (strictly read-only!).
+        let dead_path = lease_dir.join("devmap-mcp-9999.json");
+        write(
+            "devmap-mcp-9999.json",
+            &devmap_serve::lease::ServerLeaseRecord {
+                schema_version: 1,
+                role: devmap_serve::lease::ROLE_DEVMAP_MCP.into(),
+                pid: 9999,
+                version: "0.2.5".into(),
+                build_id: "deadbuild".into(),
+                launch_path: old_devmap_canon.display().to_string(),
+                resolved_executable_path: old_devmap_canon.display().to_string(),
+                started_at: "2026-12-09T19:00:00Z".into(),
+                executable_size: None,
+                executable_mtime_ns: None,
+            },
+        );
+
+        let warning = stale_server_warning_in(
+            &lease_dir,
+            "newbuild1234",
+            Some(&current_devmap_canon),
+            Some(&current_devcouncil_canon),
+            &|pid| matches!(pid, 1001..=1003),
+        )
+        .expect("expected stale warning for pids 1002 and 1003");
+
+        assert!(
+            !warning.contains("1001"),
+            "current live lease must not be flagged: {warning}"
+        );
+        assert!(
+            warning.contains("devmap serve")
+                && warning.contains("1002")
+                && warning.contains("oldbuild0000"),
+            "stale devmap serve must be reported: {warning}"
+        );
+        assert!(
+            warning.contains("devcouncil mcp")
+                && warning.contains("1003")
+                && warning.contains("olddc0000"),
+            "stale devcouncil mcp must be reported: {warning}"
+        );
+        assert!(
+            !warning.contains("9999"),
+            "dead lease must be ignored: {warning}"
+        );
+        assert!(
+            dead_path.is_file(),
+            "read-only lease reader must never delete dead lease files"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_path_discovery_userprofile_fallback_and_claude_project_mcp_servers() {
+        let base =
+            std::env::temp_dir().join(format!("devmap-win-claude-disc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let bin_dir = base.join("bin");
+        let home_dir = base.join("userprofile");
+        let repo_dir = base.join("myrepo");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        // 1. Windows PATH discovery finds devmap.exe.
+        let win_exe = bin_dir.join("devmap.exe");
+        std::fs::write(&win_exe, b"exe").unwrap();
+        let found = find_devmap_binaries_on_path(bin_dir.as_os_str(), true);
+        assert!(
+            found.contains(&win_exe),
+            "Windows PATH scan must match devmap.exe: {found:?}"
+        );
+        assert_eq!(
+            resolve_on_path_in("devmap", bin_dir.as_os_str(), true),
+            Some(win_exe.canonicalize().unwrap())
+        );
+
+        // 2. USERPROFILE fallback when HOME is unset.
+        let home_from_userprofile = user_home_dir_from(&|key| match key {
+            "USERPROFILE" => Some(home_dir.as_os_str().to_os_string()),
+            _ => None,
+        });
+        assert_eq!(home_from_userprofile, Some(home_dir.clone()));
+
+        // 3. Per-project `projects.<repo>.mcpServers` in ~/.claude.json.
+        let claude_json = home_dir.join(".claude.json");
+        let project_devmap = base.join("pinned-devmap");
+        let project_devcouncil = base.join("pinned-devcouncil");
+        std::fs::write(&project_devmap, b"dm").unwrap();
+        std::fs::write(&project_devcouncil, b"dc").unwrap();
+        std::fs::write(
+            &claude_json,
+            serde_json::json!({
+                "projects": {
+                    repo_dir.display().to_string(): {
+                        "mcpServers": {
+                            "devmap": {
+                                "command": project_devmap.display().to_string(),
+                                "args": ["mcp"]
+                            },
+                            "devcouncil": {
+                                "command": project_devcouncil.display().to_string(),
+                                "args": ["mcp"]
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let sites = host_mcp_config_sites(Some(&home_dir), &repo_dir);
+        let claude_site = sites
+            .iter()
+            .find(|s| s.path == claude_json)
+            .expect("claude global config site");
+        let devmap_cmds = read_devmap_commands_from_site(claude_site);
+        assert_eq!(devmap_cmds.len(), 1, "{devmap_cmds:?}");
+        assert_eq!(devmap_cmds[0].1, project_devmap.display().to_string());
+
+        let host_servers = host_mcp_servers_inventory_for(Some(&home_dir), &repo_dir);
+        assert!(
+            host_servers.iter().any(|row| {
+                row["server"] == "devmap" && row["command"] == project_devmap.display().to_string()
+            }),
+            "host_mcp_servers must include per-project devmap: {host_servers:?}"
+        );
+        assert!(
+            host_servers.iter().any(|row| {
+                row["server"] == "devcouncil"
+                    && row["command"] == project_devcouncil.display().to_string()
+            }),
+            "host_mcp_servers must include per-project devcouncil: {host_servers:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -2365,145 +2827,6 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(2),
             "passive inspection waited for the hung program"
         );
-    }
-
-    /// A scratch repository root and, beside it, a directory holding a `ps`
-    /// stand-in with `script` (none when empty). The stand-in is found by
-    /// passing that directory as the search path, never through PATH: the
-    /// check does not read PATH any more.
-    #[cfg(unix)]
-    fn ps_fixture(label: &str, script: &str) -> (PathBuf, PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
-        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let base = std::env::temp_dir().join(format!(
-            "devmap-ps-{label}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let root = base.join("repo");
-        let bin = base.join("system-bin");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&bin).unwrap();
-        if !script.is_empty() {
-            let ps = bin.join("ps");
-            std::fs::write(&ps, script).unwrap();
-            std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        (base, root, bin)
-    }
-
-    /// A stale-server check that could not run must not answer like one that
-    /// ran and found nothing: a `ps` that exits nonzero, or that is not there,
-    /// is reported as unavailable with its reason, never as `None`.
-    #[cfg(unix)]
-    #[test]
-    fn a_stale_server_check_that_could_not_run_says_so() {
-        for (label, script, expected) in [
-            (
-                "nonzero exit",
-                "#!/bin/sh\necho 'ps: unsupported option' >&2\nexit 1\n",
-                "exited with 1",
-            ),
-            ("not found", "", "could not be read"),
-        ] {
-            let (base, root, bin) = ps_fixture("fail", script);
-            let warning =
-                stale_servers_along(&root, bin.to_str().unwrap(), std::time::SystemTime::now());
-            std::fs::remove_dir_all(&base).unwrap();
-            let warning =
-                warning.unwrap_or_else(|| panic!("{label}: a check that did not run read clean"));
-            assert!(
-                warning.contains("unavailable"),
-                "{label}: a check that did not run must say so: {warning}"
-            );
-            assert!(
-                warning.contains(expected),
-                "{label}: the reason must name what happened: {warning}"
-            );
-        }
-    }
-
-    /// A process list long enough to have been a fan-out problem is now just
-    /// lines: all three hundred rows are examined and named.
-    #[cfg(unix)]
-    #[test]
-    fn a_long_process_list_is_examined_whole() {
-        // `etime` of 99 days, so every row predates the binary mtime given.
-        let (base, root, bin) = ps_fixture(
-            "long",
-            "#!/bin/sh\ni=0\nwhile [ $i -lt 300 ]; do\n  echo \"$((1000+i)) 99-00:00:01 /usr/local/bin/devmap mcp\"\n  i=$((i+1))\ndone\n",
-        );
-        let warning =
-            stale_servers_along(&root, bin.to_str().unwrap(), std::time::SystemTime::now());
-        std::fs::remove_dir_all(&base).unwrap();
-        let warning = warning.expect("expected a stale-server reading");
-        assert!(
-            warning.contains("started before the installed binary's mtime"),
-            "{warning}"
-        );
-        assert!(
-            !warning.contains("capped") && !warning.contains("incomplete"),
-            "nothing caps this scan any more: {warning}"
-        );
-        assert!(
-            warning.contains("1000"),
-            "the pids must be listed: {warning}"
-        );
-        assert!(
-            warning.contains("1299"),
-            "the last pid must be listed: {warning}"
-        );
-    }
-
-    /// The search path the check is given is held to `resolve_outside`'s
-    /// rules: a `ps` inside the repository, or behind a relative entry, is
-    /// refused and never run, and the check says it could not run.
-    #[cfg(unix)]
-    #[test]
-    fn a_ps_inside_the_repository_is_refused_not_run() {
-        let (base, root, _) = ps_fixture("inside", "");
-        let marker = base.join("planted-ps-ran");
-        let planted_dir = root.join("tools").join("bin");
-        std::fs::create_dir_all(&planted_dir).unwrap();
-        let planted = planted_dir.join("ps");
-        std::fs::write(&planted, format!("#!/bin/sh\n: > '{}'\n", marker.display())).unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let inside = stale_servers_along(
-            &root,
-            planted_dir.to_str().unwrap(),
-            std::time::SystemTime::now(),
-        );
-        let relative = stale_servers_along(&root, "tools/bin", std::time::SystemTime::now());
-        let ran = marker.exists();
-        std::fs::remove_dir_all(&base).unwrap();
-        assert!(!ran, "a ps inside the repository ran");
-        for (label, warning) in [("inside", inside), ("relative", relative)] {
-            let warning = warning.unwrap_or_else(|| panic!("{label}: a refused ps read clean"));
-            assert!(
-                warning.contains("unavailable") && warning.contains("could not be read"),
-                "{label}: {warning}"
-            );
-        }
-    }
-
-    /// The system search path is fixed, so the check finds a real `ps` with
-    /// nothing from the caller's environment.
-    #[cfg(unix)]
-    #[test]
-    fn the_system_ps_is_found_without_path() {
-        let (base, root, _) = ps_fixture("system", "");
-        let found = devmap_extract::subprocess::resolve_outside(
-            std::ffi::OsStr::new("ps"),
-            Some(std::ffi::OsStr::new(PROCESS_INVENTORY_PATH)),
-            &root,
-        );
-        std::fs::remove_dir_all(&base).unwrap();
-        let found =
-            found.unwrap_or_else(|failure| panic!("no ps in {PROCESS_INVENTORY_PATH}: {failure}"));
-        assert!(found.path().is_absolute(), "{}", found.path().display());
     }
 
     #[test]

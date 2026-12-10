@@ -24,6 +24,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/mcp"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/skills"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/version"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/durablelog"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
@@ -356,6 +357,12 @@ func runMCPServe(args []string, lg *durablelog.Logger) int {
 	reg.ResolveRepo = pool.Get
 
 	srv := &mcp.Server{Registry: reg, ResolveRegistry: pool.Get, Err: console.Stderr()}
+	lease, leaseErr := mcp.AcquireLease(mcp.RoleDevCouncilMCP, Version, version.BuildID())
+	if leaseErr != nil {
+		console.Errorf("devcouncil mcp: warning: could not write server lease: %v\n", leaseErr)
+	} else {
+		defer func() { _ = lease.Close() }()
+	}
 	if lg != nil {
 		lg.Slog().Info("serving", "root", root)
 	}

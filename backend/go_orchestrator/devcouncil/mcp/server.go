@@ -65,6 +65,9 @@ type Server struct {
 
 	// Test hook to exercise tools/list behavior when a spec schema is invalid.
 	specsOverride []devcouncil.ToolSpec
+
+	// Snapshot of this process's executable and launch symlink taken at startup.
+	startedBinary *binaryIdentity
 }
 
 // call is one request that has been accepted and not yet answered.
@@ -187,6 +190,9 @@ func (s *Server) Serve() error {
 	}
 	if s.Err == nil {
 		s.Err = os.Stderr
+	}
+	if s.startedBinary == nil {
+		s.startedBinary = captureBinaryIdentity()
 	}
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, shutdownSignals...)
@@ -650,7 +656,27 @@ func (s *Server) listTools() (map[string]any, error) {
 	return devcouncil.ToolsListResult(specs)
 }
 
+func (s *Server) binaryReplaced() string {
+	if s.startedBinary == nil || !s.startedBinary.changed() {
+		return ""
+	}
+	return fmt.Sprintf(
+		"binary_replaced: %s changed on disk after this DevCouncil MCP server (pid %d) started, "+
+			"so its answers would come from the binary that was replaced. "+
+			"Restart the MCP host, or reconnect its devcouncil server, to load the installed binary. "+
+			"`devmap doctor` lists servers still running a replaced binary.",
+		s.startedBinary.displayPath(),
+		os.Getpid(),
+	)
+}
+
 func (s *Server) callTool(ctx context.Context, req rpcRequest) rpcResponse {
+	if reason := s.binaryReplaced(); reason != "" {
+		return okResult(req.ID, map[string]any{
+			"content": []map[string]any{{"type": "text", "text": reason}},
+			"isError": true,
+		})
+	}
 	var params toolsCallParams
 	if err := json.Unmarshal(req.Params, &params); err != nil {
 		return errResult(req.ID, -32602, "invalid params")

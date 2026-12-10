@@ -21,8 +21,9 @@ import (
 // helperServerEnv gates TestHelperMCPServer: the test binary re-runs itself as
 // the fake server, so the fake decodes frames instead of pattern-matching them.
 const (
-	helperServerEnv = "DEVCOUNCIL_TEST_MCP_FAKE"
-	helperToolsEnv  = "DEVCOUNCIL_TEST_MCP_FAKE_TOOLS"
+	helperServerEnv  = "DEVCOUNCIL_TEST_MCP_FAKE"
+	helperToolsEnv   = "DEVCOUNCIL_TEST_MCP_FAKE_TOOLS"
+	helperBuildIDEnv = "DEVCOUNCIL_TEST_MCP_FAKE_BUILD_ID"
 )
 
 // fakeServer returns a spec for a server that answers initialize and
@@ -51,6 +52,7 @@ func TestHelperMCPServer(t *testing.T) {
 		_, _ = io.Copy(io.Discard, os.Stdin)
 		os.Exit(0)
 	}
+	buildID := os.Getenv(helperBuildIDEnv)
 	var list []string
 	for _, name := range strings.Split(tools, ",") {
 		if name != "" {
@@ -70,7 +72,11 @@ func TestHelperMCPServer(t *testing.T) {
 		}
 		switch req.Method {
 		case "initialize":
-			fmt.Fprintf(out, "%s\n%s\n", `{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}`, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{}}`)
+			initResult := `{}`
+			if buildID != "" {
+				initResult = `{"serverInfo":{"name":"fake","version":"0.2.5","buildId":"` + buildID + `"}}`
+			}
+			fmt.Fprintf(out, "%s\n%s\n", `{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}`, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":`+initResult+`}`)
 		case "tools/list":
 			fmt.Fprintf(out, "%s\n", `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{"tools":[`+strings.Join(list, ",")+`]}}`)
 		}
@@ -196,5 +202,205 @@ func TestProbeThatCouldNotStartIsNotRunNeverOK(t *testing.T) {
 		if got.Status != "not_run" || got.Reason == "" {
 			t.Errorf("%s: probe = %+v", spec.name, got)
 		}
+	}
+}
+
+func TestProbeDetectsBuildIDSkewAndNamesConfig(t *testing.T) {
+	spec := fakeServer(t, []string{"a", "b"}, []string{"a", "b"})
+	spec.env = append(spec.env, helperBuildIDEnv+"=old-build-111")
+	spec.expectedBuildID = "new-build-222"
+	spec.configSources = []string{"claude_code: ~/.claude.json"}
+
+	got := probeMCPServer(context.Background(), spec, 10*time.Second)
+	if got.Status != "failed" {
+		t.Fatalf("expected failed on build_id skew, got %+v", got)
+	}
+	if got.BuildID != "old-build-111" || got.ExpectedBuildID != "new-build-222" {
+		t.Fatalf("unexpected build IDs in probe: %+v", got)
+	}
+	if !strings.Contains(got.Reason, "build_id skew") || !strings.Contains(got.Reason, "claude_code: ~/.claude.json") {
+		t.Fatalf("reason should mention build_id skew and offending config, got %q", got.Reason)
+	}
+
+	// Matching build ID passes.
+	spec.expectedBuildID = "old-build-111"
+	ok := probeMCPServer(context.Background(), spec, 10*time.Second)
+	if ok.Status != "ok" || ok.BuildID != "old-build-111" {
+		t.Fatalf("expected ok when build IDs match, got %+v", ok)
+	}
+}
+
+func TestMCPServersFromInventoryDeduplicatesAndFlagsMissing(t *testing.T) {
+	inv := &devmapDoctorInventory{
+		HostMCPServers: []hostMCPServerEntry{
+			{
+				Server:          "devcouncil",
+				Host:            "claude_code",
+				ConfigLabel:     "~/.claude.json",
+				Command:         "/opt/old/devcouncil",
+				ResolvedCommand: "/opt/old/devcouncil",
+				Exists:          false,
+			},
+			{
+				Server:          "devcouncil",
+				Host:            "cursor",
+				ConfigLabel:     "~/.cursor/mcp.json",
+				Command:         "/opt/old/devcouncil",
+				ResolvedCommand: "/opt/old/devcouncil",
+				Exists:          false,
+			},
+		},
+	}
+	inv.Build.ID = "devmap-build-abc"
+
+	specs := mcpServersFromInventory("/tmp/repo", "/usr/bin/devcouncil", nil, "/usr/bin/devmap", nil, inv)
+	if len(specs) != 2 {
+		t.Fatalf("expected 2 specs (1 deduplicated devcouncil + 1 fallback devmap), got %d: %+v", len(specs), specs)
+	}
+	dc := specs[0]
+	if dc.name != "devcouncil" || dc.bin != "/opt/old/devcouncil" {
+		t.Fatalf("unexpected devcouncil spec: %+v", dc)
+	}
+	if len(dc.configSources) != 2 {
+		t.Fatalf("expected 2 merged config sources, got %+v", dc.configSources)
+	}
+	if !strings.Contains(dc.notRun, "claude_code: ~/.claude.json") || !strings.Contains(dc.notRun, "cursor: ~/.cursor/mcp.json") {
+		t.Fatalf("expected notRun to name both offending configs, got %q", dc.notRun)
+	}
+	dm := specs[1]
+	if dm.name != "devmap" || dm.bin != "/usr/bin/devmap" || dm.expectedBuildID != "devmap-build-abc" {
+		t.Fatalf("unexpected fallback devmap spec: %+v", dm)
+	}
+}
+
+func TestDevCouncilMCPSymlinkFlipRefusalAndLeaseLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	binV1 := filepath.Join(dir, "devcouncil-v1")
+	binV2 := filepath.Join(dir, "devcouncil-v2")
+	linkPath := filepath.Join(dir, "devcouncil")
+	runtimeDir := filepath.Join(dir, "runtime")
+	if err := os.MkdirAll(runtimeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	buildCmd := exec.Command("go", "build", "-o", binV1, ".")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build devcouncil failed: %v\n%s", err, out)
+	}
+	data, err := os.ReadFile(binV1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Make v2 slightly different size so both symlink target and size change.
+	if err := os.WriteFile(binV2, append(data, '\n'), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(binV1, linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, linkPath, "mcp")
+	cmd.Env = append(os.Environ(),
+		"XDG_RUNTIME_DIR="+runtimeDir,
+		"DEVCOUNCIL_PROJECT_ROOT="+dir,
+	)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start devcouncil mcp: %v", err)
+	}
+	defer func() {
+		_ = stdin.Close()
+		_ = cmd.Wait()
+	}()
+
+	reader := bufio.NewReaderSize(stdout, 64*1024)
+	if err := sendFrame(stdin, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"protocolVersion": mcpProbeProtocol,
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": "test", "version": "0"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	initRes, err := readReply(ctx, reader, 1, 10*time.Second)
+	if err != nil {
+		t.Fatalf("initialize failed: %v", err)
+	}
+	var initPayload struct {
+		ServerInfo struct {
+			BuildID string `json:"buildId"`
+		} `json:"serverInfo"`
+	}
+	if err := json.Unmarshal(initRes, &initPayload); err != nil {
+		t.Fatalf("unmarshal initialize result: %v", err)
+	}
+	if initPayload.ServerInfo.BuildID == "" {
+		t.Fatalf("expected non-empty serverInfo.buildId in %s", initRes)
+	}
+
+	// Verify lease file exists while running.
+	leasePath := filepath.Join(runtimeDir, "devcouncil", "leases", fmt.Sprintf("devcouncil-mcp-%d.json", cmd.Process.Pid))
+	if _, err := os.Stat(leasePath); err != nil {
+		t.Fatalf("expected lease file %s to exist: %v", leasePath, err)
+	}
+
+	// Flip symlink atomically to v2.
+	tmpLink := filepath.Join(dir, "devcouncil.tmp")
+	if err := os.Symlink(binV2, tmpLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpLink, linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tool call after symlink flip must be refused with binary_replaced.
+	if err := sendFrame(stdin, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "devcouncil_health",
+			"arguments": map[string]any{},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	callRes, err := readReply(ctx, reader, 2, 10*time.Second)
+	if err != nil {
+		t.Fatalf("tools/call failed: %v", err)
+	}
+	var toolResp struct {
+		IsError bool `json:"isError"`
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(callRes, &toolResp); err != nil {
+		t.Fatalf("unmarshal tools/call result: %v", err)
+	}
+	if !toolResp.IsError || len(toolResp.Content) == 0 || !strings.Contains(toolResp.Content[0].Text, "binary_replaced:") {
+		t.Fatalf("expected binary_replaced error after symlink flip, got: %s", callRes)
+	}
+
+	// Close stdin and verify clean exit removes lease file.
+	_ = stdin.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("devcouncil mcp clean exit failed: %v", err)
+	}
+	if _, err := os.Stat(leasePath); !os.IsNotExist(err) {
+		t.Fatalf("expected lease file %s to be removed on clean exit, stat err=%v", leasePath, err)
 	}
 }

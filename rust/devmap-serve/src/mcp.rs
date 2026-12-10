@@ -935,14 +935,12 @@ and select with repo_path.",
     /// `devmap doctor`'s stale-server warning asks for.
     pub fn binary_replaced(&self) -> Option<String> {
         if !crate::binary_identity::should_retire_for_new_binary(
-            self.started_as,
-            crate::binary_identity::executable_identity(),
+            &self.started_as,
+            &self.started_as.reprobe(),
         ) {
             return None;
         }
-        let executable = std::env::current_exe()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|_| "the devmap executable".to_string());
+        let executable = self.started_as.display_path();
         Some(format!(
             "binary_replaced: {executable} changed on disk after this DevMap MCP server \
 (pid {}) started, so its answers would come from the kernel that was replaced. \
@@ -3285,6 +3283,14 @@ fn roots_list_response_seq(id: &Value) -> Option<u64> {
     rest.parse().ok()
 }
 
+static SERVER_BUILD_ID: OnceLock<String> = OnceLock::new();
+
+/// Record the binary's embedded build identifier so `initialize` and `_meta`
+/// `serverInfo` publish it alongside `version`.
+pub fn set_server_build_id(build_id: impl Into<String>) {
+    let _ = SERVER_BUILD_ID.set(build_id.into());
+}
+
 /// Who answered. One copy, reached two ways.
 ///
 /// `initialize` publishes it as `serverInfo`, and [`complete`] publishes it in
@@ -3293,10 +3299,15 @@ fn roots_list_response_seq(id: &Value) -> Option<u64> {
 /// field, so `_meta` is the only place a client that never handshook can learn
 /// which build produced its answers.
 fn server_info() -> Value {
+    let build_id = SERVER_BUILD_ID
+        .get()
+        .map(String::as_str)
+        .unwrap_or("unknown");
     json!({
         "name": "devmap",
         "title": "Dev Map code intelligence",
-        "version": env!("CARGO_PKG_VERSION")
+        "version": env!("CARGO_PKG_VERSION"),
+        "buildId": build_id
     })
 }
 

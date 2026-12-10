@@ -99,6 +99,7 @@ mod impact_no_tests_flag;
 mod incremental_equivalence;
 mod kernel_defects;
 mod lean_tcb_cli;
+mod lease_and_symlink_retirement;
 mod license_declarations_agree;
 mod literals_take_a_hyphen_leading_query;
 mod manifest_is_written_once;

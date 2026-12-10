@@ -115,6 +115,13 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    devmap_serve::mcp::set_server_build_id(env!("DEVMAP_BUILD_ID"));
+    let _lease = devmap_serve::lease::acquire_server_lease(
+        devmap_serve::lease::ROLE_DEVMAP_MCP,
+        env!("CARGO_PKG_VERSION"),
+        env!("DEVMAP_BUILD_ID"),
+    );
+
     // Global registration: resolve from MCP roots/list and cwd. An
     // explicit `--root` is a pin (not folded into cwd), so a per-project
     // registration keeps answering that repository when other tabs'
