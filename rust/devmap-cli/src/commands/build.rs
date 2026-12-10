@@ -106,6 +106,15 @@ pub(crate) struct Args {
     /// bare-name fallback.
     #[arg(long)]
     pub(crate) lsp: bool,
+    /// Wall-clock timeout in seconds for the `--lsp` pass (default: 90).
+    #[arg(long, value_name = "SECS", requires = "lsp")]
+    pub(crate) lsp_timeout: Option<u64>,
+    /// Resident memory cap in MiB for each `--lsp` server process (default: 2048; 0 disables).
+    #[arg(long, value_name = "MB", requires = "lsp")]
+    pub(crate) lsp_memory_mb: Option<u64>,
+    /// Maximum unresolved files opened per `--lsp` server (default: 256).
+    #[arg(long, value_name = "N", requires = "lsp")]
+    pub(crate) lsp_max_files: Option<usize>,
     /// Start this linked worktree's store from its main checkout's, then
     /// build incrementally. Only when this worktree has no store; the path
     /// must be the worktree's registered main checkout. See `commands::seed`.
@@ -207,6 +216,9 @@ impl Args {
             adopt_guides: false,
             force: false,
             lsp: false,
+            lsp_timeout: None,
+            lsp_memory_mb: None,
+            lsp_max_files: None,
             seed_from: None,
             stamps: StampFlags::default(),
             inventory: InventoryFlags::default(),
@@ -269,6 +281,9 @@ fn run_build(
         adopt_guides,
         force,
         lsp,
+        lsp_timeout,
+        lsp_memory_mb,
+        lsp_max_files,
         seed_from,
         stamps,
         inventory,
@@ -1006,13 +1021,26 @@ fn run_build(
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let sources_vec = lsp_sources.expect("--lsp retained the scanned sources");
         let sources: std::collections::BTreeMap<String, String> = sources_vec.into_iter().collect();
+        let mut lsp_config = devmap_resolve::lsp::LspEnrichmentConfig::default();
+        if let Some(secs) = lsp_timeout {
+            let budget = std::time::Duration::from_secs(*secs);
+            lsp_config.pass_budget = budget;
+            lsp_config.load_budget = lsp_config.load_budget.min(budget);
+        }
+        if let Some(mb) = lsp_memory_mb {
+            lsp_config.memory_cap_bytes = (*mb > 0).then(|| mb.saturating_mul(1024 * 1024));
+        }
+        if let Some(max_files) = lsp_max_files {
+            lsp_config.file_budget = *max_files;
+        }
         let report = progress.timed("resolve:lsp", || {
             Ok::<_, anyhow::Error>(
-                devmap_resolve::lsp::enrich_with_language_servers_with_sources(
+                devmap_resolve::lsp::enrich_with_language_servers_configured(
                     path,
                     &extractions,
                     &sources,
                     &mut resolution,
+                    &lsp_config,
                     &cancel,
                 ),
             )
