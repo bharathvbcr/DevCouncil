@@ -40,11 +40,16 @@ const COMPONENT_ID: &str = "dcgrep";
 fn run() -> Result<String, String> {
     let args = collect_args()?;
     if args.iter().any(|arg| is_version_arg(arg)) {
+        let schema_version = SCHEMA_VERSION.to_string();
+        let cache_schema = dc_grep::CACHE_SCHEMA.to_string();
         return Ok(version_object(
             COMPONENT_ID,
             IDENTITY,
             env!("CARGO_PKG_VERSION"),
-            &[],
+            &[
+                ("schema_version", &schema_version),
+                ("cache_schema", &cache_schema),
+            ],
         ));
     }
     match args.first().map(String::as_str) {

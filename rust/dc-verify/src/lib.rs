@@ -25,6 +25,9 @@ pub mod substance;
 
 use std::fmt;
 
+/// The wire schema this crate speaks for `dcverify` JSON-on-stdio responses.
+pub const SCHEMA_VERSION: u32 = 1;
+
 /// How a file was changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangeStatus {

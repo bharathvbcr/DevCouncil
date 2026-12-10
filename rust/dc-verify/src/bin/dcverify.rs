@@ -18,7 +18,7 @@ use dc_verify::rigor::{
     Finding, Severity, Strength, detect_lean_tcb_report_with_root, detect_runner_hijack_with,
     detect_stubs_report, intersect_coverage, scan_secrets,
 };
-use dc_verify::{classify_scope, normalize_candidate, parse_unified};
+use dc_verify::{SCHEMA_VERSION, classify_scope, normalize_candidate, parse_unified};
 
 #[path = "../evidence_cli.rs"]
 mod evidence_cli;
@@ -79,15 +79,15 @@ fn main() -> ExitCode {
 const KNOWN_FLAGS: &[&str] = &["planned", "coverage", "root"];
 const IDENTITY: &str = "dc-verify";
 const COMPONENT_ID: &str = "dcverify";
-const SCHEMA_VERSION: u32 = 1;
 
 fn run(args: &[String]) -> Result<String, String> {
     if wants_version(args) {
+        let schema_version = SCHEMA_VERSION.to_string();
         return Ok(version_object(
             COMPONENT_ID,
             IDENTITY,
             env!("CARGO_PKG_VERSION"),
-            &[],
+            &[("schema_version", &schema_version)],
         ));
     }
     if args.first().is_some_and(|arg| arg == "evidence-check") {

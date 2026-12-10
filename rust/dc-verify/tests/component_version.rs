@@ -17,8 +17,9 @@ use std::process::Command;
 #[test]
 fn version_flag_reports_this_build() {
     let want = format!(
-        "{{\"ok\":true,\"id\":\"dcverify\",\"component\":\"dc-verify\",\"version\":\"{}\"}}",
-        env!("CARGO_PKG_VERSION")
+        "{{\"ok\":true,\"id\":\"dcverify\",\"component\":\"dc-verify\",\"version\":\"{}\",\"schema_version\":{}}}",
+        env!("CARGO_PKG_VERSION"),
+        dc_verify::SCHEMA_VERSION
     );
     for flag in ["--version", "-V", "-v", "version"] {
         let output = Command::new(env!("CARGO_BIN_EXE_dcverify"))
