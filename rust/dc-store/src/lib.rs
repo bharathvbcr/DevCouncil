@@ -448,6 +448,8 @@ impl Store {
             other => StoreError::Sql(other),
         })?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        schema::verify_exclusion_index(&conn)
+            .map_err(|detail| StoreError::ExclusionIndex { detail })?;
         let known: Option<u32> = conn
             .query_row(
                 "SELECT version FROM schema_version WHERE id = 'singleton'",

@@ -11,8 +11,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
 
 var saveMu sync.Mutex
@@ -61,12 +59,23 @@ func emptyState(prefix string) State {
 	}
 }
 
-// LoadState reads the receipt. A missing receipt is an empty state. A receipt
-// that exists but cannot be read or parsed is an error: every caller goes on
-// to SaveState, and saving an empty stand-in over a corrupt file would erase
-// the record of every other component. The returned State is still safe to
-// read (empty) so a caller that only reports can show it beside the error.
+// LoadState reads the install manifest (falling back to legacy components.json
+// on first read). A missing receipt is an empty state. A receipt that exists
+// but cannot be read or parsed is an error: every caller goes on to SaveState,
+// and saving an empty stand-in over a corrupt file would erase the record of
+// every other component. The returned State is still safe to read (empty) so a
+// caller that only reports can show it beside the error.
 func LoadState(prefix string) (State, error) {
+	m, err := LoadManifest(prefix)
+	if err != nil {
+		st := emptyState(prefix)
+		st.Disabled = m.Disabled
+		return st, err
+	}
+	return m.ToLegacyState(), nil
+}
+
+func loadLegacyComponentsState(prefix string) (State, error) {
 	st := emptyState(prefix)
 	data, err := os.ReadFile(statePath(prefix))
 	switch {
@@ -119,30 +128,41 @@ func sanitizeDisabled(ids []string) []string {
 }
 
 func SaveState(st State) error {
-	saveMu.Lock()
-	defer saveMu.Unlock()
-	dir := filepath.Dir(statePath(st.Prefix))
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	st.Version = stateVersion
-	st.Disabled = sanitizeDisabled(st.Disabled)
-	if st.Installed == nil {
-		st.Installed = map[string]InstallRec{}
-	}
-	data, err := json.MarshalIndent(st, "", "  ")
+	m, err := LoadManifest(st.Prefix)
 	if err != nil {
+		// If the manifest doesn't exist or is unreadable, only proceed if there
+		// is no corrupt file blocking us; LoadManifest already returns an error
+		// for corrupt files and callers should not overwrite them.
 		return err
 	}
-	data = append(data, '\n')
-	if err := safefile.WriteAtomic(statePath(st.Prefix), data, 0o644); err != nil {
-		return err
+	m.Prefix = st.Prefix
+	m.Disabled = sanitizeDisabled(st.Disabled)
+	nextBins := make(map[string]BinaryRecord, len(st.Installed))
+	for id, rec := range st.Installed {
+		prev := m.Binaries[id]
+		binName := filepath.Base(rec.Binary)
+		var aliases []string
+		if c, ok := Lookup(id); ok {
+			binName = c.Binary
+			aliases = append([]string(nil), c.Aliases...)
+		}
+		digest, derr := FileSHA256(rec.Binary)
+		if derr != nil {
+			digest = prev.SHA256
+		}
+		nextBins[id] = BinaryRecord{
+			Binary:      binName,
+			Path:        rec.Binary,
+			SHA256:      digest,
+			Version:     prev.Version,
+			Aliases:     aliases,
+			InstalledAt: rec.At,
+			Source:      rec.Source,
+			Ref:         rec.Ref,
+		}
 	}
-	body := strings.Join(st.Disabled, "\n")
-	if body != "" {
-		body += "\n"
-	}
-	return safefile.WriteAtomic(disabledTextPath(st.Prefix), []byte(body), 0o644)
+	m.Binaries = nextBins
+	return SaveManifest(m)
 }
 
 func (st *State) Record(id, binary string, from Origin) {

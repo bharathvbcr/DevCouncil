@@ -96,8 +96,8 @@ The scripts are bootstraps: each builds the Go host into a temporary directory
 and runs `devcouncil install` with the same arguments, so
 `bash scripts/install.sh --help` prints that command's presets, prefix
 selection and `--dry-run`. Once the host is on PATH, run `devcouncil install`
-directly. Without Go, install DevMap alone with
-`cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked devmap-cli`.
+directly. Without Go, install DevMap alone into `~/.local/bin` with
+`cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag v0.2.5 --locked --root ~/.local devmap-cli`.
 The host installs only from a checkout. Outside one, `devcouncil install` (the
 default preset includes the host) exits 2 and names
 `git clone https://github.com/bharathvbcr/DevCouncil.git` and

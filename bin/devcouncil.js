@@ -13,6 +13,7 @@ const {
   closeSync,
   existsSync,
   openSync,
+  readFileSync,
   readSync,
   realpathSync,
   statSync,
@@ -226,6 +227,89 @@ function missing(name, hint) {
   );
 }
 
+function localPrefixDir(env = process.env, pathMod = path) {
+  if (env.PREFIX && env.PREFIX.trim()) {
+    return env.PREFIX.trim();
+  }
+  let home = env.HOME || env.USERPROFILE || "";
+  if (pathMod === path.win32 && !/^([A-Za-z]:[\\/]|\\\\)/.test(env.HOME || "")) {
+    home = env.USERPROFILE || "";
+  }
+  return home ? pathMod.join(home, ".local") : "";
+}
+
+function packageVersion() {
+  try {
+    const pkg = JSON.parse(readFileSync(path.join(__dirname, "..", "package.json"), "utf8"));
+    return typeof pkg.version === "string" ? pkg.version.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+function readManifestHostVersion(prefix, pathMod = path) {
+  if (!prefix) {
+    return "";
+  }
+  const manifestFile = pathMod.join(prefix, "share", "devcouncil", "install-manifest.json");
+  try {
+    const raw = JSON.parse(readFileSync(manifestFile, "utf8"));
+    const ver = raw?.binaries?.host?.version;
+    return typeof ver === "string" ? ver.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+function probeNativeVersion(binPath) {
+  try {
+    const res = spawnSync(binPath, ["version", "--json"], {
+      encoding: "utf8",
+      timeout: 3000,
+      shell: false,
+      env: { ...spawnEnv(), ...childShimDepthEnv() },
+    });
+    if (res.status !== 0 || !res.stdout) {
+      return "";
+    }
+    const parsed = JSON.parse(res.stdout.trim());
+    return typeof parsed?.version === "string" ? parsed.version.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+// Check whether the resolved native binary (or install-manifest.json) matches
+// this npm package's version. Returns a warning string on mismatch, or null.
+function checkVersionParity(binPath, opts = {}) {
+  const expected = opts.expectedVersion ?? packageVersion();
+  if (!expected) {
+    return null;
+  }
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const pathMod = platform === "win32" ? path.win32 : path.posix;
+  const prefix = opts.prefix ?? localPrefixDir(env, pathMod);
+  let actual = (opts.readManifestVersion ?? readManifestHostVersion)(prefix, pathMod);
+  let source = "install-manifest.json";
+  if (!actual && binPath) {
+    actual = (opts.probeVersion ?? probeNativeVersion)(binPath);
+    source = binPath;
+  }
+  if (!actual || actual === expected) {
+    return null;
+  }
+  return `warning: devcouncil npm shim is v${expected} but native binary (${source}) is v${actual}; run \`bash scripts/install.sh\` or \`devcouncil install\` to align versions.`;
+}
+
+function missingHint(win32 = WIN32) {
+  return win32
+    ? "Build: .\\scripts\\install.ps1 -Components host (installs to %USERPROFILE%\\.local\\bin\\devcouncil.exe)"
+    : "Build from a DevCouncil checkout (with sibling ../gusset for cgo-env.sh): bash scripts/install.sh host\nOr install standalone devmap: cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag v" +
+        (packageVersion() || "0.2.5") +
+        " --locked --root ~/.local devmap-cli";
+}
+
 function main() {
   const args = process.argv.slice(2);
 
@@ -240,12 +324,12 @@ function main() {
     fail(err.message);
   }
   if (!goBin) {
-    missing(
-      "devcouncil",
-      WIN32
-        ? "Build: go -C backend/go_orchestrator build -o %USERPROFILE%\\.local\\bin\\devcouncil.exe ./cmd/devcouncil\nOr run scripts\\install.ps1, which builds it and runs `devcouncil install host`."
-        : "Build: go -C backend/go_orchestrator build -o ~/.local/bin/devcouncil ./cmd/devcouncil\nAlso: ln -sf devcouncil ~/.local/bin/dev"
-    );
+    missing("devcouncil", missingHint(WIN32));
+  }
+
+  const parityWarning = checkVersionParity(goBin);
+  if (parityWarning) {
+    console.error(parityWarning);
   }
 
   const result = run(goBin, args);
@@ -268,6 +352,8 @@ module.exports = {
   shimRecursionProblem,
   shimDepth,
   childShimDepthEnv,
+  checkVersionParity,
+  missingHint,
   SHIM_DEPTH_ENV,
   MAX_SHIM_DEPTH,
 };

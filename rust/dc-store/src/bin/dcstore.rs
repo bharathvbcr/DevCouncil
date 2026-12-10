@@ -253,8 +253,10 @@ fn parse(args: &[String]) -> Result<Parsed, Failure> {
 /// report. A store that is not there is now an answer, not a side effect.
 fn open_for(command: &str, db: &str, for_serve: bool) -> Result<Store, Failure> {
     match command {
-        "runs" | "run-get" | "handoff-get" if !for_serve => Store::open_readonly(db),
-        "health" | "runs" | "run-get" | "handoff-get" => Store::open_existing(db),
+        "health" | "ready" | "runs" | "run-get" | "handoff-get" if !for_serve => {
+            Store::open_readonly(db)
+        }
+        "health" | "ready" | "runs" | "run-get" | "handoff-get" => Store::open_existing(db),
         _ => Store::open(db),
     }
     .map_err(|e| Failure::Fatal(e.to_string()))
@@ -569,7 +571,7 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
                 })?,
             };
             let ready = store
-                .ready_tasks(mode)
+                .observe_ready_tasks(mode)
                 .map_err(|e| Failure::Fatal(e.to_string()))?;
             let ids: Vec<String> = ready.iter().map(|t| quote(&t.id)).collect();
             let detail: Vec<String> = ready
@@ -585,9 +587,14 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
             // Tasks held by a lease whose expiry cannot be read are left out of
             // `tasks` (they are not free) and named here, so an operator sees
             // why a task is missing instead of the whole store failing.
-            let unreadable = store
-                .unreadable_leases()
-                .map_err(|e| Failure::Fatal(e.to_string()))?;
+            let unreadable: Vec<_> = store
+                .observe_leases()
+                .map_err(|e| Failure::Fatal(e.to_string()))?
+                .into_iter()
+                .filter_map(|(lease, state)| {
+                    matches!(state, dc_store::LeaseState::BadExpiry(_)).then_some(lease)
+                })
+                .collect();
             Ok(object(&[
                 ("ok", &json_bool(true)),
                 ("mode", &quote(mode.as_str())),
@@ -640,16 +647,18 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
         // same-named index with a different definition answered ok while
         // handing two agents the same task.
         "health" => {
-            let leases = store
-                .active_leases()
+            let observed = store
+                .observe_leases()
                 .map_err(|e| Failure::Fatal(e.to_string()))?;
-            // Still `ok`: the store works and every other task is served. But a
-            // row whose expiry cannot be read is a fault someone has to fix, so
-            // health says so instead of reporting the same thing as a clean
-            // store.
-            let unreadable = store
-                .unreadable_leases()
-                .map_err(|e| Failure::Fatal(e.to_string()))?;
+            let mut active_count = 0usize;
+            let mut unreadable = Vec::new();
+            for (lease, state) in observed {
+                match state {
+                    dc_store::LeaseState::Live => active_count += 1,
+                    dc_store::LeaseState::BadExpiry(_) => unreadable.push(lease),
+                    dc_store::LeaseState::Expired => {}
+                }
+            }
             Ok(object(&[
                 ("ok", &json_bool(true)),
                 ("degraded", &json_bool(!unreadable.is_empty())),
@@ -660,7 +669,7 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
                 ("version", &quote(env!("CARGO_PKG_VERSION"))),
                 ("schema_version", &dc_store::SCHEMA_VERSION.to_string()),
                 ("exclusion_index", &quote(EXCLUSION_INDEX_VERIFIED)),
-                ("active_leases", &leases.len().to_string()),
+                ("active_leases", &active_count.to_string()),
             ]))
         }
 

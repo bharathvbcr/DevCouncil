@@ -1,24 +1,35 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/console"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/components"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gatescfg"
 )
 
-const doctorHelp = `devcouncil doctor — which store next_task reads, and what it holds
+const doctorHelp = `devcouncil doctor — check task store, install manifest, and component health
 
 Usage:
-  devcouncil doctor [--json] [--mcp] [--project-root DIR]
+  devcouncil doctor [--json] [--mcp] [--project-root DIR] [--prefix DIR]
 
 Reports the task store (the workbench.db config key, default
-.devcouncil/state.sqlite), whether it can be opened, the gate mode, and how many
-ready items it holds: all of them, and how many next_task would offer under the
-gate mode in force (a task with a blocking gap is not offered under enforce).
-Exits 1 when the store cannot be read.
+.devcouncil/state.sqlite), whether it can be opened read-only, the gate mode,
+and how many ready items it holds. Also validates $PREFIX/share/devcouncil/
+install-manifest.json against binaries, aliases, plugins, and workspace files
+on disk without mutating any state, and incorporates read-only warnings from
+` + "`devmap doctor --json`" + ` when devmap is installed.
+Exits 1 when the store cannot be read or manifest drift is detected.
 
 --mcp also starts each MCP server an agent here is given (this host's
 "devcouncil mcp" and "devmap mcp"), runs initialize and tools/list under a
@@ -39,11 +50,15 @@ type doctorReport struct {
 	// ReadyItems is every ready, unheld item of this repository. Offered is how
 	// many of them next_task hands out under GateMode; Blocked is the ones with
 	// a blocking gap, which only advisory and off offer, and last.
-	ReadyItems int      `json:"ready_items"`
-	Offered    int      `json:"offered_by_next_task"`
-	Blocked    int      `json:"blocked_by_gaps"`
-	NextTask   string   `json:"next_task,omitempty"`
-	Problems   []string `json:"problems,omitempty"`
+	ReadyItems     int      `json:"ready_items"`
+	Offered        int      `json:"offered_by_next_task"`
+	Blocked        int      `json:"blocked_by_gaps"`
+	NextTask       string   `json:"next_task,omitempty"`
+	ManifestPath   string   `json:"manifest_path,omitempty"`
+	ManifestStatus string   `json:"manifest_status,omitempty"`
+	ManifestDiffs  []string `json:"manifest_diffs,omitempty"`
+	DevmapWarnings []string `json:"devmap_warnings,omitempty"`
+	Problems       []string `json:"problems,omitempty"`
 	// MCP is present only under --mcp.
 	MCP []mcpProbe `json:"mcp,omitempty"`
 }
@@ -52,6 +67,7 @@ func runDoctor(args []string) int {
 	jsonOut := false
 	probeMCP := false
 	root := ""
+	prefix := ""
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "-h", "--help":
@@ -68,6 +84,13 @@ func runDoctor(args []string) int {
 				return 2
 			}
 			root = r
+		case "--prefix":
+			if i+1 >= len(args) {
+				console.Errorf("--prefix requires a directory argument\n")
+				return 2
+			}
+			i++
+			prefix = args[i]
 		default:
 			console.Errorf("unknown flag: %s\n", args[i])
 			return 2
@@ -78,7 +101,12 @@ func runDoctor(args []string) int {
 		console.Errorf("doctor: %v\n", err)
 		return 2
 	}
+	if prefix == "" {
+		prefix = components.DefaultPrefix()
+	}
 	report := inspectStore(root)
+	inspectManifest(&report, prefix, root)
+	inspectDevmapDoctor(console.Context(), &report, prefix, root)
 	if probeMCP {
 		report.MCP = probeMCPServers(console.Context(), root)
 		for _, p := range report.MCP {
@@ -99,6 +127,172 @@ func runDoctor(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// inspectManifest validates install-manifest.json strictly read-only against
+// binaries, aliases, plugins, and workspace managed files on disk.
+func inspectManifest(report *doctorReport, prefix, root string) {
+	if prefix == "" {
+		return
+	}
+	mPath := components.ManifestPath(prefix)
+	legacyPath := filepath.Join(prefix, "share", "devcouncil", "components.json")
+	_, mErr := os.Stat(mPath)
+	_, lErr := os.Stat(legacyPath)
+	if os.IsNotExist(mErr) && os.IsNotExist(lErr) {
+		report.ManifestPath = mPath
+		report.ManifestStatus = "absent"
+		return
+	}
+	report.ManifestPath = mPath
+
+	m, err := components.LoadManifest(prefix)
+	if err != nil {
+		report.ManifestStatus = "error"
+		report.Problems = append(report.Problems, "install manifest: "+err.Error())
+		report.OK = false
+		return
+	}
+
+	var diffs []string
+	binNames := make([]string, 0, len(m.Binaries))
+	for name := range m.Binaries {
+		binNames = append(binNames, name)
+	}
+	sort.Strings(binNames)
+	binDir := filepath.Join(prefix, "bin")
+	ext := ""
+	if runtime.GOOS == "windows" {
+		ext = ".exe"
+	}
+	for _, name := range binNames {
+		rec := m.Binaries[name]
+		if _, err := os.Stat(rec.Path); err != nil {
+			diffs = append(diffs, fmt.Sprintf("binary %s: missing at %s", name, rec.Path))
+			continue
+		}
+		if rec.SHA256 != "" {
+			actual, err := components.FileSHA256(rec.Path)
+			if err != nil {
+				diffs = append(diffs, fmt.Sprintf("binary %s: cannot hash %s: %v", name, rec.Path, err))
+			} else if actual != rec.SHA256 {
+				diffs = append(diffs, fmt.Sprintf("binary %s: sha256 mismatch at %s (expected %s, got %s)", name, rec.Path, rec.SHA256, actual))
+			}
+		}
+		for _, alias := range rec.Aliases {
+			aliasPath := filepath.Join(binDir, alias+ext)
+			if _, err := os.Lstat(aliasPath); err != nil {
+				diffs = append(diffs, fmt.Sprintf("binary %s: missing alias %s", name, aliasPath))
+			}
+		}
+	}
+
+	pluginKeys := make([]string, 0, len(m.Plugins))
+	for k := range m.Plugins {
+		pluginKeys = append(pluginKeys, k)
+	}
+	sort.Strings(pluginKeys)
+	for _, k := range pluginKeys {
+		rec := m.Plugins[k]
+		if info, err := os.Stat(rec.Dir); err != nil || !info.IsDir() {
+			diffs = append(diffs, fmt.Sprintf("plugin %s: missing directory %s", rec.Profile, rec.Dir))
+			continue
+		}
+		if rec.ContentSHA256 != "" {
+			actual, err := components.ComputePluginContentSHA256(rec.Dir)
+			if err != nil {
+				diffs = append(diffs, fmt.Sprintf("plugin %s: cannot hash %s: %v", rec.Profile, rec.Dir, err))
+			} else if actual != rec.ContentSHA256 {
+				diffs = append(diffs, fmt.Sprintf("plugin %s: content digest mismatch at %s (expected %s, got %s)", rec.Profile, rec.Dir, rec.ContentSHA256, actual))
+			}
+		}
+	}
+
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		absRoot = root
+	}
+	if ws, ok := m.Workspaces[absRoot]; ok {
+		skillKeys := make([]string, 0, len(ws.SkillsHashes))
+		for rel := range ws.SkillsHashes {
+			skillKeys = append(skillKeys, rel)
+		}
+		sort.Strings(skillKeys)
+		for _, rel := range skillKeys {
+			expected := ws.SkillsHashes[rel]
+			actual, err := components.FileSHA256(filepath.Join(absRoot, filepath.FromSlash(rel)))
+			if err != nil {
+				diffs = append(diffs, fmt.Sprintf("workspace skill %s: missing", rel))
+			} else if actual != expected {
+				diffs = append(diffs, fmt.Sprintf("workspace skill %s: sha256 mismatch", rel))
+			}
+		}
+
+		agentKeys := make([]string, 0, len(ws.AgentsHashes))
+		for rel := range ws.AgentsHashes {
+			agentKeys = append(agentKeys, rel)
+		}
+		sort.Strings(agentKeys)
+		for _, rel := range agentKeys {
+			expected := ws.AgentsHashes[rel]
+			actual, err := components.FileSHA256(filepath.Join(absRoot, filepath.FromSlash(rel)))
+			if err != nil {
+				diffs = append(diffs, fmt.Sprintf("workspace agent %s: missing", rel))
+			} else if actual != expected {
+				diffs = append(diffs, fmt.Sprintf("workspace agent %s: sha256 mismatch", rel))
+			}
+		}
+	}
+
+	if len(diffs) == 0 {
+		report.ManifestStatus = "ok"
+		return
+	}
+	report.ManifestStatus = "drifted"
+	report.ManifestDiffs = diffs
+	report.Problems = append(report.Problems, fmt.Sprintf("install manifest drifted (%d item(s)); run `devcouncil converge`", len(diffs)))
+	report.OK = false
+}
+
+// inspectDevmapDoctor invokes `devmap doctor --json` read-only when devmap is
+// installed in the prefix, surfacing binary skew, plugin warnings, and host
+// config defects in the unified report.
+func inspectDevmapDoctor(ctx context.Context, report *doctorReport, prefix, root string) {
+	ext := ""
+	if runtime.GOOS == "windows" {
+		ext = ".exe"
+	}
+	devmapBin := filepath.Join(prefix, "bin", "devmap"+ext)
+	if _, err := os.Stat(devmapBin); err != nil {
+		return
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, devmapBin, "doctor", "--json", "--project-root", root)
+	cmd.Env = append(os.Environ(), "DEVCOUNCIL_PREFIX="+prefix)
+	out, err := cmd.Output()
+	if err != nil {
+		return
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(out, &payload); err != nil {
+		return
+	}
+	warningKeys := []string{
+		"binary_skew_warning",
+		"missing_binary_warning",
+		"plugin_warning",
+		"host_command_defect_warning",
+		"duplicate_mcp_registration_warning",
+		"skills_receipt_warning",
+	}
+	for _, key := range warningKeys {
+		if raw, ok := payload[key]; ok {
+			if msg, ok := raw.(string); ok && strings.TrimSpace(msg) != "" {
+				report.DevmapWarnings = append(report.DevmapWarnings, key+": "+msg)
+			}
+		}
+	}
 }
 
 // inspectStore asks the store the questions next_task depends on. Every
@@ -178,6 +372,15 @@ func printDoctor(r doctorReport) {
 				console.Printf("               stderr: %s\n", p.Stderr)
 			}
 		}
+	}
+	if r.ManifestStatus != "" {
+		console.Printf("manifest:     %s (%s)\n", r.ManifestStatus, r.ManifestPath)
+		for _, d := range r.ManifestDiffs {
+			console.Printf("manifest diff:%s\n", " "+d)
+		}
+	}
+	for _, w := range r.DevmapWarnings {
+		console.Printf("devmap warn:  %s\n", w)
 	}
 	for _, p := range r.Problems {
 		console.Printf("problem:      %s\n", p)

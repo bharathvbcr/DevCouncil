@@ -88,7 +88,7 @@ func TestInstallHostWhileDevcouncilRuns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Install(cs, Options{Prefix: prefix, Runner: &fakeRunner{}, SourceRoot: src}); err != nil {
+	if err := Install(cs, Options{Prefix: prefix, Runner: &fakeRunner{}, Prober: healthyProber{}, SourceRoot: src}); err != nil {
 		t.Fatalf("install host while devcouncil.exe runs: %v", err)
 	}
 	if got, _ := os.ReadFile(out); string(got) != "fake host build" {

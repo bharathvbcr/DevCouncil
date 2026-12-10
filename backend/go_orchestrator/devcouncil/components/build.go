@@ -188,11 +188,18 @@ func healthCheck(id, bin string, p Prober) error {
 		return nil
 	}
 	switch id {
+	case "host":
+		if err := versionReply("version", "--json"); err != nil {
+			return err
+		}
 	case "dcstore":
 		if err := versionReply("--version"); err != nil {
 			return err
 		}
 		db := filepath.Join(scratch, "state.sqlite")
+		if _, err := ask("--db", db, "local-repository"); err != nil {
+			return err
+		}
 		if _, err := ask("--db", db, "ready"); err != nil {
 			return err
 		}

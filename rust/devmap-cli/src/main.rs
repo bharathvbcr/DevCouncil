@@ -105,6 +105,7 @@ mod hook;
 mod installation;
 mod integrate;
 mod interrupt;
+mod manifest;
 mod output;
 mod presentation;
 mod progress;

@@ -155,3 +155,55 @@ fn a_store_from_before_the_gap_output_columns_reads_without_being_migrated() {
         .unwrap();
     assert_eq!(columns, 0, "a reader added the column");
 }
+
+#[test]
+fn dcstore_health_and_ready_are_strictly_readonly_and_verify_exclusion_index() {
+    let dir = Scratch::new();
+    let path = dir.path().join("state.sqlite");
+    let store = Store::open(&path).unwrap();
+    support::plant(&store, "T-lapsed", "ready", "{}");
+    support::plant(&store, "T-free", "ready", "{}");
+    lease(&store, "T-lapsed", 1);
+    store
+        .connection()
+        .execute(
+            "UPDATE task_leases SET expires_at='2001-01-01T00:00:00Z' WHERE task_id='T-lapsed'",
+            [],
+        )
+        .unwrap();
+    drop(store);
+
+    let before = data_version(&path);
+    let health = support::dcstore(&path, &["health"]);
+    assert_eq!(health.code, 0, "health: {}", health.stdout);
+    assert!(health.stdout.contains("\"exclusion_index\":\"verified\""));
+    assert!(health.stdout.contains("\"active_leases\":0"));
+    assert_eq!(
+        data_version(&path),
+        before,
+        "dcstore health mutated the database"
+    );
+
+    let ready = support::dcstore(&path, &["ready"]);
+    assert_eq!(ready.code, 0, "ready: {}", ready.stdout);
+    assert!(ready.stdout.contains("T-lapsed"));
+    assert!(ready.stdout.contains("T-free"));
+    assert_eq!(
+        data_version(&path),
+        before,
+        "dcstore ready mutated the database"
+    );
+
+    // Dropping the exclusion index must make open_readonly and dcstore health fail.
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP INDEX ux_task_leases_active;")
+        .unwrap();
+    assert!(Store::open_readonly(&path).is_err());
+    let bad_health = support::dcstore(&path, &["health"]);
+    assert_ne!(
+        bad_health.code, 0,
+        "health passed without exclusion index: {}",
+        bad_health.stdout
+    );
+}
