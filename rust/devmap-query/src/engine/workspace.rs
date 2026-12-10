@@ -29,27 +29,35 @@ pub fn workspace_search(
     // `truncated: false`.
     let mut matched_total = 0u32;
 
-    for entry in &workspace.entries {
+    enum RepoSearchOutcome {
+        Unavailable(RepoUnavailable),
+        Queried {
+            stale: Option<RepoUnavailable>,
+            total: u32,
+            hits: Vec<FederatedHit>,
+        },
+    }
+
+    let outcomes = workspace.map_entries_parallel(|entry| {
         let name = &entry.spec.name;
         // Opened by the one guarded loader: read-only, symlinks refused, roots
         // confined unless the registry is trusted. What it refused is named.
-        // One store at a time, dropped before the next is opened.
         let opened = match workspace.open_entry(entry) {
             Ok(opened) => opened,
             Err(refused) => {
-                unavailable.push(RepoUnavailable {
+                return RepoSearchOutcome::Unavailable(RepoUnavailable {
                     repo: name.clone(),
                     reason: refused.degraded_reason,
                 });
-                continue;
             }
         };
-        if let Some(reason) = &opened.staleness_reason {
-            stale.push(RepoUnavailable {
+        let stale = opened
+            .staleness_reason
+            .as_ref()
+            .map(|reason| RepoUnavailable {
                 repo: name.clone(),
                 reason: reason.clone(),
             });
-        }
         let engine = StoreQueryEngine::new(&opened.store);
         // Each repository is asked for the *whole* budget's worth of hits; the
         // union is trimmed once at the end. Asking each for a slice would rank
@@ -73,30 +81,51 @@ pub fn workspace_search(
         let response = match search_result {
             Ok(response) => response,
             Err(error) => {
-                unavailable.push(RepoUnavailable {
+                return RepoSearchOutcome::Unavailable(RepoUnavailable {
                     repo: name.clone(),
                     reason: format!(
                         "search against {} could not be completed ({error}), so none of its symbols were examined",
                         opened.db_path.display()
                     ),
                 });
-                continue;
             }
         };
         if let ResolutionAvailability::Unavailable { reason } = &response.resolution {
-            unavailable.push(RepoUnavailable {
+            return RepoSearchOutcome::Unavailable(RepoUnavailable {
                 repo: name.clone(),
                 reason: reason.clone(),
             });
-            continue;
         }
-        queried += 1;
-        matched_total = matched_total.saturating_add(response.total);
-        for hit in response.items {
-            all.push(FederatedHit {
+        let hits = response
+            .items
+            .into_iter()
+            .map(|hit| FederatedHit {
                 repo: name.clone(),
                 hit,
-            });
+            })
+            .collect();
+        RepoSearchOutcome::Queried {
+            stale,
+            total: response.total,
+            hits,
+        }
+    });
+
+    for outcome in outcomes {
+        match outcome {
+            RepoSearchOutcome::Unavailable(row) => unavailable.push(row),
+            RepoSearchOutcome::Queried {
+                stale: repo_stale,
+                total,
+                hits,
+            } => {
+                if let Some(row) = repo_stale {
+                    stale.push(row);
+                }
+                queried += 1;
+                matched_total = matched_total.saturating_add(total);
+                all.extend(hits);
+            }
         }
     }
 
@@ -691,7 +720,6 @@ pub fn link_candidates(
     workspace: &crate::federate::OpenedWorkspace,
 ) -> anyhow::Result<crate::workspace::LinkCandidates> {
     use crate::workspace::{LinkCandidate, LinkKind, RepoUnavailable};
-    use devmap_extract::model::ReferenceKind;
 
     // What each repository provides, and what of that could not be read.
     // Only an admitted root is read from disk: a root confinement or the
@@ -706,24 +734,23 @@ pub fn link_candidates(
     let mut stale: Vec<RepoUnavailable> = Vec::new();
     let mut candidates: Vec<LinkCandidate> = Vec::new();
 
-    // One repository at a time: its extractions are read, reduced to the small
-    // records below, and dropped before the next store opens. Holding every
-    // repository's extractions at once peaked at 4 GB over a 21-repository
-    // registry. Import links need only the providers, which are already known;
-    // entry-name links need every repository's entry points, so the strings
-    // that might name one are kept and resolved at the end.
     let mut entry_points: std::collections::BTreeMap<String, Vec<(String, String, String)>> =
         std::collections::BTreeMap::new();
     // `(repo, file, name, from_symbol)` for each string that may name a Metal
     // entry point.
     let mut entry_names: Vec<(String, String, String, Option<String>)> = Vec::new();
 
-    for entry in &workspace.entries {
+    enum RepoLinkOutcome {
+        Gap(RepoUnavailable),
+        Queried {
+            stale: Option<RepoUnavailable>,
+            import_candidates: Vec<LinkCandidate>,
+            metal_entry_points: Vec<(String, String, String, String)>,
+        },
+    }
+
+    let outcomes = workspace.map_entries_parallel(|entry| {
         let repo_name = entry.spec.name.as_str();
-        // A repository whose store is missing, refused or will not open
-        // contributes no imports. Recorded, as `workspace_search` records it:
-        // this was a `let Ok(Some(..)) else continue`, and a workspace answer
-        // assembled from a subset read exactly like the whole.
         let opened = match workspace.open_entry(entry) {
             Ok(opened) => opened,
             Err(refused) => {
@@ -732,97 +759,194 @@ pub fn link_candidates(
                 } else {
                     "so neither its imports nor the modules it declares were examined"
                 };
-                coverage_gaps.push(RepoUnavailable {
+                return RepoLinkOutcome::Gap(RepoUnavailable {
                     repo: repo_name.to_string(),
                     reason: format!("{}, {unread}", refused.degraded_reason),
                 });
-                continue;
             }
         };
-        if let Some(reason) = &opened.staleness_reason {
-            stale.push(RepoUnavailable {
+        let repo_stale = opened
+            .staleness_reason
+            .as_ref()
+            .map(|reason| RepoUnavailable {
                 repo: repo_name.to_string(),
                 reason: reason.clone(),
             });
-        }
-        // A store that opens but whose extractions will not decode is the same
-        // kind of hole as one that will not open. `?` here failed the whole
-        // workspace answer for one damaged repository, discarding the links
-        // every healthy repository had.
-        let extractions = match workspace.read_extractions(&opened) {
-            Ok(extractions) => extractions,
-            Err(unread) => {
-                let reason = match unread {
-                    crate::federate::ExtractionsUnread::Failed(error) => format!(
-                        "stored extractions at {} could not be read ({error}), so none of its imports were examined",
+
+        let mut stopped_why = None;
+        let imports = match opened.store.latest_link_imports_until(&mut || {
+            stopped_why = workspace.bound_spent();
+            stopped_why.is_some()
+        }) {
+            Ok(Some(rows)) => rows,
+            Ok(None) => {
+                let why = stopped_why.unwrap_or("the call's time budget ran out");
+                return RepoLinkOutcome::Gap(RepoUnavailable {
+                    repo: repo_name.to_string(),
+                    reason: format!(
+                        "not examined: {why} while its imports were being read, so none of its imports were examined"
+                    ),
+                });
+            }
+            Err(error) => {
+                return RepoLinkOutcome::Gap(RepoUnavailable {
+                    repo: repo_name.to_string(),
+                    reason: format!(
+                        "stored imports at {} could not be read ({error}), so none of its imports were examined",
                         opened.db_path.display()
                     ),
-                    crate::federate::ExtractionsUnread::Stopped(why) => format!(
-                        "not examined: {why} while its extractions were being read, so none of its imports were examined"
-                    ),
-                };
-                coverage_gaps.push(RepoUnavailable {
-                    repo: repo_name.to_string(),
-                    reason,
                 });
-                continue;
             }
         };
-        for extraction in &extractions {
-            for symbol in extraction.metal_entry_points() {
-                entry_points.entry(symbol.name.clone()).or_default().push((
-                    repo_name.to_string(),
-                    extraction.file_path.clone(),
-                    symbol.qualified_name.clone(),
-                ));
-            }
-            for reference in &extraction.references {
-                if reference.kind != ReferenceKind::EntryName {
-                    continue;
-                }
-                let from_symbol = reference.enclosing_symbol.clone().or_else(|| {
-                    reference
-                        .assigned_to
-                        .as_ref()
-                        .map(|binding| format!("{}::{binding}", extraction.file_path))
+
+        let metal_rows = match opened.store.latest_metal_entry_points_until(&mut || {
+            stopped_why = workspace.bound_spent();
+            stopped_why.is_some()
+        }) {
+            Ok(Some(rows)) => rows,
+            Ok(None) => {
+                let why = stopped_why.unwrap_or("the call's time budget ran out");
+                return RepoLinkOutcome::Gap(RepoUnavailable {
+                    repo: repo_name.to_string(),
+                    reason: format!(
+                        "not examined: {why} while its entry points were being read, so none of its imports were examined"
+                    ),
                 });
-                entry_names.push((
-                    repo_name.to_string(),
-                    extraction.file_path.clone(),
-                    reference.name.clone(),
-                    from_symbol,
-                ));
             }
-            for import in &extraction.imports {
-                // A Python module loaded by file path names a file beside its
-                // loader, never a module another repository provides — and
-                // `scripts/x.py` would otherwise match a provider of `scripts`.
-                if import.path_load.is_some() {
-                    continue;
+            Err(error) => {
+                return RepoLinkOutcome::Gap(RepoUnavailable {
+                    repo: repo_name.to_string(),
+                    reason: format!(
+                        "stored entry points at {} could not be read ({error}), so none of its imports were examined",
+                        opened.db_path.display()
+                    ),
+                });
+            }
+        };
+
+        let mut import_candidates = Vec::new();
+        for import in imports {
+            let specifier = import.module_specifier.trim();
+            if specifier.is_empty() || specifier.starts_with('.') {
+                continue;
+            }
+            for Provision {
+                repo: to_repo,
+                evidence,
+                ..
+            } in providers.providers_of(repo_name, &import.file_path, specifier)
+            {
+                import_candidates.push(LinkCandidate {
+                    kind: LinkKind::Import,
+                    from_repo: repo_name.to_string(),
+                    from_file: import.file_path.clone(),
+                    module_specifier: specifier.to_string(),
+                    to_repo: to_repo.to_string(),
+                    evidence: evidence.to_string(),
+                    from_symbol: None,
+                    to_symbol: None,
+                });
+            }
+        }
+
+        let metal_entry_points = metal_rows
+            .into_iter()
+            .map(|ep| (ep.name, repo_name.to_string(), ep.file_path, ep.qualified_name))
+            .collect();
+
+        RepoLinkOutcome::Queried {
+            stale: repo_stale,
+            import_candidates,
+            metal_entry_points,
+        }
+    });
+
+    let mut queried_mask: Vec<bool> = Vec::with_capacity(outcomes.len());
+    for outcome in outcomes {
+        match outcome {
+            RepoLinkOutcome::Gap(gap) => {
+                queried_mask.push(false);
+                coverage_gaps.push(gap);
+            }
+            RepoLinkOutcome::Queried {
+                stale: repo_stale,
+                import_candidates,
+                metal_entry_points,
+            } => {
+                queried_mask.push(true);
+                if let Some(row) = repo_stale {
+                    stale.push(row);
                 }
-                let specifier = import.module_specifier.trim();
-                if specifier.is_empty() || specifier.starts_with('.') {
-                    continue;
+                candidates.extend(import_candidates);
+                for (name, repo, file_path, qualified_name) in metal_entry_points {
+                    entry_points
+                        .entry(name)
+                        .or_default()
+                        .push((repo, file_path, qualified_name));
                 }
-                // A repository importing its own module is not a
-                // cross-repository link; `providers_of` never offers it.
-                for Provision {
-                    repo: to_repo,
-                    evidence,
-                    ..
-                } in providers.providers_of(repo_name, &extraction.file_path, specifier)
-                {
-                    candidates.push(LinkCandidate {
-                        kind: LinkKind::Import,
-                        from_repo: repo_name.to_string(),
-                        from_file: extraction.file_path.clone(),
-                        module_specifier: specifier.to_string(),
-                        to_repo: to_repo.to_string(),
-                        evidence: evidence.to_string(),
-                        from_symbol: None,
-                        to_symbol: None,
-                    });
+            }
+        }
+    }
+
+    // Only scan `EntryName` references when at least one repository in the
+    // workspace actually declares Metal runtime entry points, and filter
+    // directly to those entry-point names in SQLite.
+    if !entry_points.is_empty() {
+        let ep_names: Vec<&str> = entry_points.keys().map(String::as_str).collect();
+        let ref_outcomes = workspace.map_entries_parallel(|entry| {
+            let repo_name = entry.spec.name.as_str();
+            let opened = match workspace.open_entry(entry) {
+                Ok(opened) => opened,
+                Err(_) => return Ok(Vec::new()),
+            };
+            let mut stopped_why = None;
+            match opened
+                .store
+                .latest_entry_name_refs_for_names_until(&ep_names, &mut || {
+                    stopped_why = workspace.bound_spent();
+                    stopped_why.is_some()
+                }) {
+                Ok(Some(rows)) => Ok(rows
+                    .into_iter()
+                    .map(|reference| {
+                        let from_symbol = reference.enclosing_symbol.or_else(|| {
+                            reference
+                                .assigned_to
+                                .map(|binding| format!("{}::{binding}", reference.file_path))
+                        });
+                        (
+                            repo_name.to_string(),
+                            reference.file_path,
+                            reference.name,
+                            from_symbol,
+                        )
+                    })
+                    .collect::<Vec<_>>()),
+                Ok(None) => {
+                    let why = stopped_why.unwrap_or("the call's time budget ran out");
+                    Err(RepoUnavailable {
+                        repo: repo_name.to_string(),
+                        reason: format!(
+                            "not examined: {why} while its entry-name references were being read"
+                        ),
+                    })
                 }
+                Err(error) => Err(RepoUnavailable {
+                    repo: repo_name.to_string(),
+                    reason: format!(
+                        "stored entry-name references at {} could not be read ({error})",
+                        opened.db_path.display()
+                    ),
+                }),
+            }
+        });
+        for (was_queried, outcome) in queried_mask.into_iter().zip(ref_outcomes) {
+            if !was_queried {
+                continue;
+            }
+            match outcome {
+                Ok(rows) => entry_names.extend(rows),
+                Err(gap) => coverage_gaps.push(gap),
             }
         }
     }

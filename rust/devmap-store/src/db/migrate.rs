@@ -7,10 +7,10 @@ use crate::schema::{
     MIGRATION_V17_TO_V18_RENAME_EDGES, MIGRATION_V17_TO_V18_RENAME_UNRESOLVED,
     MIGRATION_V18_TO_V19, MIGRATION_V19_TO_V20, MIGRATION_V20_TO_V21, MIGRATION_V21_TO_V22,
     MIGRATION_V23_TO_V24, MIGRATION_V25_TO_V26, MIGRATION_V26_TO_V27, MIGRATION_V27_TO_V28,
-    MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30, MIGRATION_V3_TO_V4, MIGRATION_V4_TO_V5,
-    MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8,
-    MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE,
-    SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
+    MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30, MIGRATION_V30_TO_V31, MIGRATION_V3_TO_V4,
+    MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7,
+    MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION,
+    READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -288,6 +288,42 @@ impl Store {
     fn migrate_to_v30(conn: &Connection) -> Result<()> {
         if !Self::has_column(conn, "generations", "policy_rule_set")? {
             conn.execute_batch(MIGRATION_V29_TO_V30)?;
+        }
+        Ok(())
+    }
+
+    /// The v31 rung: create normalized `payload_imports`, `payload_exports`,
+    /// and `payload_symbol_refs` tables + indexes ([`MIGRATION_V30_TO_V31`])
+    /// and backfill them one payload at a time from `file_payloads`.
+    fn migrate_to_v31(conn: &Connection) -> Result<()> {
+        use crate::payload_codec::decode_value;
+        conn.execute_batch(MIGRATION_V30_TO_V31)?;
+        let ids: Vec<i64> = conn
+            .prepare("SELECT payload_id FROM file_payloads ORDER BY payload_id")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_>>()?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut read = conn.prepare(
+            "SELECT fp.extraction_json, pa.path
+               FROM file_payloads fp JOIN paths pa ON pa.id = fp.file_id
+              WHERE fp.payload_id = ?1",
+        )?;
+        for id in ids {
+            let (json, path): (String, String) = read.query_row(params![id], |row| {
+                let path: String = row.get(1)?;
+                let json = decode_value(row.get_ref(0)?, &path)?.into_owned();
+                Ok((json, path))
+            })?;
+            let extraction: devmap_extract::model::Extraction = serde_json::from_str(&json)
+                .map_err(|error| {
+                    refusal(format!(
+                        "moving the store to schema 31 could not decode stored extraction for \
+                         {path}: {error}; the store has been left unmigrated"
+                    ))
+                })?;
+            Self::write_payload_v31_rows(conn, id, &extraction)?;
         }
         Ok(())
     }
@@ -801,6 +837,7 @@ impl Store {
             Self::migrate_to_v28(tx)?;
             Self::migrate_to_v29(tx)?;
             Self::migrate_to_v30(tx)?;
+            Self::migrate_to_v31(tx)?;
             // That rung drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -1229,6 +1266,11 @@ impl Store {
             conn.execute("PRAGMA user_version = 30", [])?;
             version = 30;
         }
+        if version == 30 {
+            Self::migrate_to_v31(conn)?;
+            conn.execute("PRAGMA user_version = 31", [])?;
+            version = 31;
+        }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));
         }
@@ -1273,4 +1315,146 @@ fn declared_views() -> &'static [(String, String)] {
             .expect("sqlite_schema rows decode");
         rows
     })
+}
+
+#[cfg(all(test, feature = "parse"))]
+mod v31_migration_tests {
+    use super::*;
+
+    fn scratch_db(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-v31-mig-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("devmap.sqlite")
+    }
+
+    #[test]
+    fn v30_to_v31_migration_backfills_normalized_tables_and_is_idempotent() {
+        let db = scratch_db("backfill");
+        let ext_a = devmap_extract::extract_file(
+            "lib.ts",
+            "import { helper as localHelper } from 'pkg/utils';\n\
+             export function computeTotal(x: number): number { return localHelper(x); }\n\
+             export { computeTotal as calcTotal } from './reexp';\n",
+        );
+        let ext_b = devmap_extract::extract_file(
+            "caller.go",
+            "package main\n\nimport \"acme.dev/billing\"\n\nfunc Run() int { return billing.ComputeTotal(1) }\n",
+        );
+        let extractions = vec![ext_a, ext_b];
+        let res = devmap_resolve::Resolver::new()
+            .resolve_all(&extractions)
+            .unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &res);
+
+        {
+            let store = Store::open(&db).unwrap();
+            store
+                .save_generation(&extractions, &res, &analysis)
+                .unwrap();
+        }
+
+        // Capture v31 baseline counts before simulating a v30 database.
+        let count_rows = |conn: &Connection, table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        let (orig_imports, orig_exports, orig_refs) = {
+            let conn = Connection::open(&db).unwrap();
+            (
+                count_rows(&conn, "payload_imports"),
+                count_rows(&conn, "payload_exports"),
+                count_rows(&conn, "payload_symbol_refs"),
+            )
+        };
+        assert!(orig_imports >= 2, "expected imports, got {orig_imports}");
+        assert!(orig_exports >= 2, "expected exports, got {orig_exports}");
+        assert!(orig_refs >= 2, "expected symbol refs, got {orig_refs}");
+
+        // Simulate a v30 database: drop the v31 tables and reset PRAGMA user_version = 30.
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "DROP TABLE payload_imports;
+                 DROP TABLE payload_exports;
+                 DROP TABLE payload_symbol_refs;
+                 PRAGMA user_version = 30;",
+            )
+            .unwrap();
+        }
+
+        // Reopen: should migrate v30 -> v31 and backfill all 3 tables.
+        {
+            let store = Store::open(&db).unwrap();
+            let link_imports = store
+                .latest_link_imports_until(&mut || false)
+                .unwrap()
+                .unwrap();
+            assert!(
+                link_imports
+                    .iter()
+                    .any(|i| i.module_specifier == "acme.dev/billing"),
+                "expected acme.dev/billing import after v30->v31 backfill: {link_imports:?}"
+            );
+            let impact = store
+                .latest_impact_repo_data_until("ComputeTotal", "ComputeTotal", true, &mut || false)
+                .unwrap()
+                .unwrap();
+            assert!(
+                impact
+                    .refs
+                    .iter()
+                    .any(|r| r.is_call && r.name.ends_with("ComputeTotal")),
+                "expected ComputeTotal call after v30->v31 backfill: {:?}",
+                impact.refs
+            );
+        }
+
+        let (mig_imports, mig_exports, mig_refs, user_ver, min_reader) = {
+            let conn = Connection::open(&db).unwrap();
+            let user_ver: i32 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            let min_reader: i32 = conn
+                .query_row(
+                    "SELECT min_reader_schema FROM reader_compat WHERE singleton = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (
+                count_rows(&conn, "payload_imports"),
+                count_rows(&conn, "payload_exports"),
+                count_rows(&conn, "payload_symbol_refs"),
+                user_ver,
+                min_reader,
+            )
+        };
+        assert_eq!(user_ver, 31);
+        assert_eq!(min_reader, 30);
+        assert_eq!(mig_imports, orig_imports);
+        assert_eq!(mig_exports, orig_exports);
+        assert_eq!(mig_refs, orig_refs);
+
+        // Idempotency: re-stamp PRAGMA user_version = 30 without dropping tables and reopen.
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute("PRAGMA user_version = 30", []).unwrap();
+        }
+        {
+            let _store = Store::open(&db).unwrap();
+            let conn = Connection::open(&db).unwrap();
+            assert_eq!(count_rows(&conn, "payload_imports"), orig_imports);
+            assert_eq!(count_rows(&conn, "payload_exports"), orig_exports);
+            assert_eq!(count_rows(&conn, "payload_symbol_refs"), orig_refs);
+        }
+
+        let _ = std::fs::remove_dir_all(db.parent().unwrap());
+    }
 }

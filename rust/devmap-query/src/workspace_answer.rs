@@ -25,7 +25,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
@@ -62,10 +62,41 @@ pub const DEFAULT_WORKSPACE_ROWS: u32 = 100;
 /// The most rows a links or impact answer may be asked for.
 pub const MAX_WORKSPACE_ROWS: u32 = 1000;
 
-/// One workspace call at a time in this process. A links answer over a
-/// 21-repository registry peaked at 1.5 GB; two at once in a long-lived server
-/// is the memory a host under pressure does not have.
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+/// Maximum number of concurrent read-only workspace answers allowed in this
+/// process. With normalized v31 payload tables, each call stays well below
+/// 150 MiB RSS, so up to four calls can safely run concurrently without
+/// exhausting host memory.
+pub const MAX_CONCURRENT_WORKSPACE_CALLS: usize = 4;
+
+struct ConcurrencyGate {
+    active: Mutex<usize>,
+    released: Condvar,
+}
+
+impl ConcurrencyGate {
+    const fn new() -> Self {
+        Self {
+            active: Mutex::new(0),
+            released: Condvar::new(),
+        }
+    }
+}
+
+struct WorkspaceTurn(&'static ConcurrencyGate);
+
+impl Drop for WorkspaceTurn {
+    fn drop(&mut self) {
+        let mut active = self
+            .0
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *active = active.saturating_sub(1);
+        self.0.released.notify_one();
+    }
+}
+
+static WORKSPACE_GATE: ConcurrencyGate = ConcurrencyGate::new();
 
 /// Answer `question` for the repository rooted at `owner`, under
 /// [`WORKSPACE_CALL_BUDGET`].
@@ -151,31 +182,37 @@ pub fn answer_within(
             "fresh": null,
             "reason": "the working trees were not walked: `stale` names stores with pending \
                 unindexed changes, read from each store's generation and pending queue; run \
-                `devmap workspace list` for a verdict that walks each tree"
+                `devmap workspace list --check-freshness` for a verdict that walks each tree"
         }),
     );
     Ok(Value::Object(body))
 }
 
-/// Wait for the one workspace slot, giving up at the deadline or on cancel.
-fn take_turn(
-    cancel: &Cancel,
-    deadline: Instant,
-) -> anyhow::Result<std::sync::MutexGuard<'static, ()>> {
+/// Wait for one of the [`MAX_CONCURRENT_WORKSPACE_CALLS`] workspace slots,
+/// giving up at the deadline or on cancel.
+fn take_turn(cancel: &Cancel, deadline: Instant) -> anyhow::Result<WorkspaceTurn> {
+    let mut active = WORKSPACE_GATE
+        .active
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     loop {
-        match ONE_AT_A_TIME.try_lock() {
-            Ok(turn) => return Ok(turn),
-            // A panicked call left nothing behind that this one reads.
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => {}
+        if *active < MAX_CONCURRENT_WORKSPACE_CALLS {
+            *active += 1;
+            return Ok(WorkspaceTurn(&WORKSPACE_GATE));
         }
         if cancel.is_cancelled() || Instant::now() >= deadline {
             anyhow::bail!(
-                "another workspace call is still running in this server, and only one runs at a \
-                 time; retry when it finishes"
+                "all {MAX_CONCURRENT_WORKSPACE_CALLS} concurrent workspace call slots are in use \
+                 in this server; retry when one finishes"
             );
         }
-        std::thread::sleep(Duration::from_millis(25));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait = remaining.min(Duration::from_millis(25));
+        let (guard, _) = WORKSPACE_GATE
+            .released
+            .wait_timeout(active, wait)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        active = guard;
     }
 }
 
@@ -305,31 +342,45 @@ fn impact(
 mod tests {
     use super::*;
 
-    /// A second answer waits for the slot and, when its budget runs out
-    /// first, says another call holds it — never runs beside it.
+    /// Up to `MAX_CONCURRENT_WORKSPACE_CALLS` calls are admitted concurrently;
+    /// once all slots are held, a further call waits and fails when its budget
+    /// runs out.
     #[test]
-    fn a_call_that_cannot_get_the_slot_in_time_says_another_is_running() {
-        let held = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    fn a_call_that_cannot_get_a_slot_in_time_says_all_slots_are_in_use() {
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_WORKSPACE_CALLS {
+            held.push(
+                take_turn(&Cancel::new(), Instant::now() + Duration::from_secs(1))
+                    .expect("slot should be available"),
+            );
+        }
         let started = Instant::now();
         let refused = match take_turn(&Cancel::new(), started + Duration::from_millis(60)) {
-            Ok(_) => panic!("the slot is held, so the turn must be refused"),
+            Ok(_) => panic!("all slots are held, so the turn must be refused"),
             Err(refused) => refused,
         };
         assert!(started.elapsed() >= Duration::from_millis(60));
         assert!(
             refused
                 .to_string()
-                .contains("another workspace call is still running"),
+                .contains("concurrent workspace call slots are in use"),
             "{refused}"
         );
-        drop(held);
+        held.pop();
         assert!(take_turn(&Cancel::new(), Instant::now() + Duration::from_millis(60)).is_ok());
+        drop(held);
     }
 
     /// A cancelled caller stops waiting at once.
     #[test]
     fn a_cancelled_call_stops_waiting_for_the_slot() {
-        let held = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_WORKSPACE_CALLS {
+            held.push(
+                take_turn(&Cancel::new(), Instant::now() + Duration::from_secs(1))
+                    .expect("slot should be available"),
+            );
+        }
         let cancel = Cancel::new();
         cancel.cancel();
         let started = Instant::now();

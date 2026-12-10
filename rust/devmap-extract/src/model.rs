@@ -3099,6 +3099,31 @@ impl Extraction {
             .collect()
     }
 
+    /// Whether `reference` survives [`Self::for_durable_store`] (dropping
+    /// call-kind references that duplicate `calls` and withholding secret-bearing
+    /// entry/selector names).
+    pub fn durable_reference_kept(&self, reference: &ExtractedReference) -> bool {
+        let call_site_is_the_reference = self.calls.is_empty()
+            && matches!(self.engine, ExtractionEngine::RegexFallback { .. })
+            && !self
+                .capabilities()
+                .contains(crate::languages::Capability::Calls);
+        let kept_shape = reference.assigned_to.is_some()
+            || (call_site_is_the_reference && reference.kind == ReferenceKind::Call)
+            || !matches!(
+                reference.kind,
+                ReferenceKind::Call | ReferenceKind::Constructor | ReferenceKind::JsxTag
+            );
+        if !kept_shape {
+            return false;
+        }
+        let secret = crate::secret::is_secret_path(&self.file_path);
+        !matches!(
+            reference.kind,
+            ReferenceKind::EntryName | ReferenceKind::Selector
+        ) || !(secret || dc_redact::contains_secret(&reference.name))
+    }
+
     /// Payload stored in `generation_files.extraction_json` and the extract
     /// cache. Re-resolve needs symbols, imports, calls, and name/type
     /// references. It does not need source text, matcher diagnostics, or the

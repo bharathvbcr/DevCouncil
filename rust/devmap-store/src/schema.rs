@@ -1777,7 +1777,73 @@ pub const MIGRATION_V29_TO_V30: &str = r#"
 ALTER TABLE generations ADD COLUMN policy_rule_set TEXT;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 30;
+/// v31: normalized `payload_id`-keyed tables for imports, exports, and symbol
+/// references (calls + non-call references), following the v28 `payload_nodes`
+/// and `payload_literals` pattern so multi-repo workspace links and federated
+/// impact queries run over SQLite indexes without decompressing
+/// `file_payloads.extraction_json`.
+///
+/// Additive only: older v30 read-only embedders never select these tables or
+/// indexes, so `MIN_READER_SCHEMA_VERSION` remains 30.
+pub const MIGRATION_V30_TO_V31: &str = r#"
+CREATE TABLE IF NOT EXISTS payload_imports (
+    payload_id          INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    ord_in_file         INTEGER NOT NULL,
+    module_specifier    TEXT NOT NULL,
+    imported_names_json TEXT NOT NULL,
+    local_names_json    TEXT NOT NULL,
+    alias               TEXT,
+    span_start          INTEGER NOT NULL,
+    span_end            INTEGER NOT NULL,
+    is_path_load        INTEGER NOT NULL,
+    PRIMARY KEY (payload_id, ord_in_file)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_payload_imports_specifier
+    ON payload_imports (module_specifier);
+
+CREATE TABLE IF NOT EXISTS payload_exports (
+    payload_id       INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    ord_in_file      INTEGER NOT NULL,
+    exported_name    TEXT NOT NULL,
+    bare_name        TEXT NOT NULL,
+    local_name       TEXT,
+    module_specifier TEXT,
+    span_start       INTEGER NOT NULL,
+    span_end         INTEGER NOT NULL,
+    PRIMARY KEY (payload_id, ord_in_file)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_payload_exports_bare_name
+    ON payload_exports (bare_name);
+
+CREATE TABLE IF NOT EXISTS payload_symbol_refs (
+    payload_id       INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    is_call          INTEGER NOT NULL,
+    ord_in_file      INTEGER NOT NULL,
+    name             TEXT NOT NULL,
+    bare_name        TEXT NOT NULL,
+    ref_kind         TEXT NOT NULL,
+    enclosing_symbol TEXT,
+    assigned_to      TEXT,
+    span_start       INTEGER NOT NULL,
+    span_end         INTEGER NOT NULL,
+    is_receiver_slot INTEGER NOT NULL,
+    PRIMARY KEY (payload_id, is_call, ord_in_file)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_payload_symbol_refs_bare_name
+    ON payload_symbol_refs (bare_name);
+
+CREATE INDEX IF NOT EXISTS idx_payload_symbol_refs_entry_name
+    ON payload_symbol_refs (ref_kind, payload_id)
+    WHERE is_call = 0 AND ref_kind = 'EntryName';
+
+CREATE INDEX IF NOT EXISTS idx_payload_nodes_name
+    ON payload_nodes (name);
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 31;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -1815,7 +1881,8 @@ pub const MIN_READER_SCHEMA_VERSION: i32 = 30;
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
 /// MIN_READER_SCHEMA_VERSION)`; a unit test holds that, so bumping the schema
 /// without deciding the new floor fails rather than silently inheriting one.
-pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[(26, 25), (27, 25), (28, 28), (29, 29), (30, 30)];
+pub const SCHEMA_READER_FLOORS: &[(i32, i32)] =
+    &[(26, 25), (27, 25), (28, 28), (29, 29), (30, 30), (31, 30)];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
 ///
@@ -1894,6 +1961,9 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V28_TO_V29,
     // v30 adds `policy_rule_set` on `generations`.
     MIGRATION_V29_TO_V30,
+    // v31 adds normalized `payload_imports`, `payload_exports`, and
+    // `payload_symbol_refs` tables + indexes.
+    MIGRATION_V30_TO_V31,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

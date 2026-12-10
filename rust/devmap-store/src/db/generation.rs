@@ -241,6 +241,16 @@ fn unsigned_epoch(text: &str) -> Option<u64> {
     text.parse().ok()
 }
 
+fn extract_json_usize_field(prefix: &str, key_colon: &str) -> Option<usize> {
+    let idx = prefix.find(key_colon)?;
+    let rest = prefix[idx + key_colon.len()..].trim_start();
+    let end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if end == 0 {
+        return None;
+    }
+    rest[..end].parse::<usize>().ok()
+}
+
 impl Store {
     /// Re-measure a build's `build_ms` once all of its work is done.
     ///
@@ -2168,6 +2178,29 @@ generation {latest}; run `devmap status` to re-verify",
     /// workspace search over every registered repository — and need to know a
     /// store holds a generation and whether edits are queued, without the
     /// counts, payload scan and tree walk [`Self::status`] does.
+    /// Returns cached `(node_count, edge_count)` for `generation` without
+    /// walking the working tree.
+    pub fn generation_counts(&self, generation: u32) -> Result<(usize, usize)> {
+        let conn = lock_conn(&self.conn)?;
+        let snapshot = conn.unchecked_transaction()?;
+        if let Ok(Some(prefix)) = snapshot
+            .query_row(
+                "SELECT substr(analysis_json, 1, 256) FROM generations WHERE id = ?1",
+                params![generation],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+        {
+            if let (Some(symbols), Some(edges)) = (
+                extract_json_usize_field(&prefix, "\"total_symbols\":"),
+                extract_json_usize_field(&prefix, "\"total_edges\":"),
+            ) {
+                return Ok((symbols, edges));
+            }
+        }
+        self.generation_counts_locked(&snapshot, generation)
+    }
+
     pub fn generation_and_pending(&self) -> Result<(Option<u32>, usize)> {
         let conn = lock_conn(&self.conn)?;
         let snapshot = conn.unchecked_transaction()?;
