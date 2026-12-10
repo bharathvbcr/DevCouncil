@@ -12,7 +12,10 @@ use dc_regress::blast::{
     blast_change_with_program, owners_for_paths_with_program, TestSignal, OWNER_COMMIT_CAP,
 };
 use dc_regress::change::{ChangeSet, ChangeStatus, ChangedRange, FileChange};
-use dc_regress::{AffectedTestFile, BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, Unavailable};
+use dc_regress::{
+    AffectedTestFile, BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, Unavailable,
+    WalkCompleteness,
+};
 
 static SEQUENCE: AtomicU32 = AtomicU32::new(0);
 
@@ -67,14 +70,23 @@ impl CodeGraph for FakeGraph {
             self.basis.clone().unwrap_or(BlobIdentity::Unknown),
         )
     }
-    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, bool) {
-        (Vec::new(), false)
+    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, WalkCompleteness) {
+        (Vec::new(), WalkCompleteness::Complete)
     }
-    fn impacted(&self, _seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, bool) {
-        (Vec::new(), false)
+    fn impacted(&self, _seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, WalkCompleteness) {
+        (Vec::new(), WalkCompleteness::Complete)
     }
-    fn affected_tests(&self, _seeds: &[String], _depth: u32) -> (Vec<AffectedTestFile>, bool) {
-        (self.tests.clone(), self.tests_incomplete)
+    fn affected_tests(
+        &self,
+        _seeds: &[String],
+        _depth: u32,
+    ) -> (Vec<AffectedTestFile>, WalkCompleteness) {
+        let completeness = if self.tests_incomplete {
+            WalkCompleteness::incomplete("unmatched target in affected-tests walk")
+        } else {
+            WalkCompleteness::Complete
+        };
+        (self.tests.clone(), completeness)
     }
     fn resolve_symptom(&self, _symptom: &str) -> Vec<String> {
         Vec::new()
@@ -366,10 +378,13 @@ fn an_incomplete_test_walk_is_unavailable_on_the_report() {
         3,
     );
     assert!(
-        report
-            .unavailable
-            .iter()
-            .any(|u| matches!(u, Unavailable::AffectedTestsIncomplete { .. })),
+        report.unavailable.iter().any(|u| matches!(
+            u,
+            Unavailable::AffectedTestsIncomplete {
+                reason: Some(reason),
+                ..
+            } if reason.contains("unmatched target in affected-tests walk")
+        )),
         "{report:#?}"
     );
     let src = report
