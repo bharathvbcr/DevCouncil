@@ -53,7 +53,10 @@ use super::*;
 /// qualifiers, qualified bindings, and `external_imports`) before the sole-hit
 /// return, with `one_cfg_identity` handling for same-file `#[cfg]` copies.
 /// (Its branch also stamped 10 over different rules, so the merge takes 11.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "11";
+/// 12: virtual dispatch fan-out (`overriding_methods` -> `dispatch_through_interface`)
+/// and cross-file field typing (`field_type_through`) extended to Java, C#,
+/// C++ (`CStyle`), PHP, and Ruby. (Its branch stamped 10; the merge takes 12.)
+pub const RESOLUTION_REUSE_EPOCH: &str = "12";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -900,11 +903,18 @@ impl Resolver {
                                                 targets,
                                             )
                                         }),
-                                    // A Kotlin receiver typed by an interface, an
-                                    // abstract or an open class may run any indexed
-                                    // subtype's override: the declaration is a symbol
-                                    // and each override is a possible runtime target.
-                                    LangFamily::Kotlin => {
+                                    // A receiver typed by an interface, abstract
+                                    // class, or base class in Kotlin, Java, C#,
+                                    // C++ (`CStyle`), PHP, or Ruby may run any
+                                    // indexed subtype's override: the declaration
+                                    // is a symbol and each override is a possible
+                                    // runtime target.
+                                    LangFamily::Kotlin
+                                    | LangFamily::Java
+                                    | LangFamily::CSharp
+                                    | LangFamily::CStyle
+                                    | LangFamily::Php
+                                    | LangFamily::Ruby => {
                                         let overriders = self.overriding_methods(
                                             family,
                                             &class_type,

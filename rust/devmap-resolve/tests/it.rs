@@ -132,6 +132,8 @@ mod namespace_over_a_barrel;
 #[cfg(feature = "parse")]
 mod non_swift_edge_compare;
 #[cfg(feature = "parse")]
+mod oo_virtual_dispatch_and_cross_file_fields;
+#[cfg(feature = "parse")]
 mod overload_self_edges;
 #[cfg(feature = "parse")]
 mod parallel_determinism;
