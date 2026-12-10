@@ -33,7 +33,7 @@ func WorkbenchMethods() []string {
 	return []string{
 		"workspaces.list", "workspaces.get", "workspaces.put", "workspaces.delete",
 		"repositories.list", "repositories.get", "repositories.put", "repositories.relink",
-		"items.list", "items.get", "items.brief.get", "items.put", "items.delete", "items.restore", "items.history",
+		"items.list", "items.get", "items.brief.get", "items.readiness", "items.put", "items.delete", "items.restore", "items.history",
 		"events.list",
 		"attention.list", "attention.get", "attention.update",
 		"notifications.settings.get", "notifications.settings.put", "notifications.pending.list",
@@ -44,7 +44,10 @@ func WorkbenchMethods() []string {
 		"enhancements.accept", "enhancements.dismiss", "enhancements.undo",
 		"enhancements.claim", "enhancements.recover", "enhancements.revise",
 		"automation.get", "automation.put", "automation.list", "automation.prepare",
-		"runs.prepare", "runs.claim", "runs.started", "runs.protocol", "runs.finish", "runs.cancel", "runs.get", "runs.list",
+		"runs.prepare", "runs.claim", "runs.started", "runs.bind_thread", "runs.protocol", "runs.finish", "runs.reconcile", "runs.cancel", "runs.get", "runs.list",
+		"queue.enqueue", "queue.acquire", "queue.member.update", "queue.verify", "queue.sweep", "queue.cancel", "queue.get", "queue.list",
+		"github_sync.link", "github_sync.observe", "github_sync.accept", "github_sync.dismiss", "github_sync.get", "github_sync.list",
+		"outbox.preview", "outbox.enqueue", "outbox.claim", "outbox.sweep_restart", "outbox.mark_unknown", "outbox.preflight", "outbox.complete", "outbox.fail", "outbox.cancel", "outbox.get", "outbox.list",
 		"store.compact", "store.upgrade",
 	}
 }
@@ -85,18 +88,55 @@ func (c *Client) Workbench(ctx context.Context, method string, input json.RawMes
 	if err := json.Unmarshal(out.Workbench, &wire); err != nil {
 		return nil, fmt.Errorf("store: work result: %w", err)
 	}
+	if err := validateWorkbenchMethodReply(method, &wire); err != nil {
+		return nil, err
+	}
+	return out.Workbench, nil
+}
+
+func validateWorkbenchMethodReply(method string, wire *workbenchReply) error {
+	if method == "outbox.preview" {
+		if len(wire.Preview) == 0 || len(wire.Item) != 0 || wire.Items != nil || wire.Sequence != nil {
+			return errors.New("store: work returned a different result shape than requested")
+		}
+		return nil
+	}
+	if len(wire.Preview) != 0 {
+		return errors.New("store: work returned a preview result for a non-preview method")
+	}
+	if method == "items.readiness" {
+		if wire.Sequence != nil {
+			return errors.New("store: work returned a sequence for read-only items.readiness")
+		}
+		if wire.Items != nil {
+			if wire.Truncated == nil {
+				return errors.New("store: work returned a different result shape than requested")
+			}
+			return nil
+		}
+		if !isReadinessItem(wire.Item) {
+			return errors.New("store: work returned a different result shape than requested")
+		}
+		return nil
+	}
 	listing := strings.HasSuffix(method, ".list") || method == "items.history"
-	if listing != (wire.Items != nil) {
-		return nil, errors.New("store: work returned a different result shape than requested")
+	if listing {
+		if wire.Items == nil || wire.Truncated != nil {
+			return errors.New("store: work returned a different result shape than requested")
+		}
+		return nil
+	}
+	if wire.Items != nil || !isVersionedItem(wire.Item) {
+		return errors.New("store: work returned a different result shape than requested")
 	}
 	// store.compact and store.upgrade are maintenance, not mutations: they commit
 	// no event of their own, so their replies carry no event sequence.
-	if !listing && !strings.HasSuffix(method, ".get") && method != "store.compact" && method != "store.upgrade" {
+	if !strings.HasSuffix(method, ".get") && method != "store.compact" && method != "store.upgrade" {
 		if wire.Sequence == nil || *wire.Sequence <= 0 {
-			return nil, errors.New("store: work mutation has no committed event sequence")
+			return errors.New("store: work mutation has no committed event sequence")
 		}
 	}
-	return out.Workbench, nil
+	return nil
 }
 
 type workbenchReply struct {
@@ -105,11 +145,57 @@ type workbenchReply struct {
 	Error      string            `json:"error"`
 	Item       json.RawMessage   `json:"item"`
 	Items      []json.RawMessage `json:"items"`
+	Preview    json.RawMessage   `json:"preview"`
 	Total      *int64            `json:"total"`
 	Shown      *int64            `json:"shown"`
 	HasMore    *bool             `json:"has_more"`
 	NextCursor json.RawMessage   `json:"next_cursor"`
+	Truncated  *bool             `json:"truncated"`
 	Sequence   *int64            `json:"sequence"`
+}
+
+func isVersionedItem(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var identity struct {
+		ID       string `json:"id"`
+		Revision int64  `json:"revision"`
+	}
+	return json.Unmarshal(raw, &identity) == nil && identity.ID != "" && identity.Revision > 0
+}
+
+func isReadinessItem(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var readiness struct {
+		ID              string `json:"id"`
+		Revision        int64  `json:"revision"`
+		Ready           *bool  `json:"ready"`
+		ReadinessReason string `json:"readiness_reason"`
+	}
+	return json.Unmarshal(raw, &readiness) == nil &&
+		readiness.ID != "" &&
+		readiness.Revision == 0 &&
+		readiness.Ready != nil &&
+		readiness.ReadinessReason != ""
+}
+
+func isPreviewObject(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	var preview struct {
+		Op            string `json:"op"`
+		OutboundOptIn *bool  `json:"outbound_opt_in"`
+		CanEnqueue    *bool  `json:"can_enqueue"`
+	}
+	return json.Unmarshal(trimmed, &preview) == nil &&
+		preview.Op != "" &&
+		preview.OutboundOptIn != nil &&
+		preview.CanEnqueue != nil
 }
 
 // decodeWorkbenchReply runs only after the shared decoder has checked process
@@ -141,7 +227,28 @@ func decodeWorkbenchReply(raw []byte) (json.RawMessage, error) {
 	if wire.Code != "" || wire.Error != "" {
 		return nil, errors.New("store: contradictory work result")
 	}
+	if len(wire.Preview) != 0 {
+		if len(wire.Item) != 0 || wire.Items != nil || wire.Total != nil || wire.Shown != nil ||
+			wire.HasMore != nil || len(wire.NextCursor) != 0 || wire.Truncated != nil || wire.Sequence != nil ||
+			!isPreviewObject(wire.Preview) {
+			return nil, errors.New("store: work preview result has invalid shape")
+		}
+		return bytes.Clone(raw), nil
+	}
 	if wire.Items != nil {
+		if wire.Truncated != nil {
+			if len(wire.Item) != 0 || wire.Total == nil || wire.Shown != nil || wire.HasMore != nil ||
+				len(wire.NextCursor) != 0 || wire.Sequence != nil ||
+				*wire.Total != int64(len(wire.Items)) || len(wire.Items) > 500 {
+				return nil, errors.New("store: work readiness batch has incomplete or inconsistent counts")
+			}
+			for _, item := range wire.Items {
+				if !isReadinessItem(item) {
+					return nil, errors.New("store: work readiness batch contains a non-readiness entry")
+				}
+			}
+			return bytes.Clone(raw), nil
+		}
 		if len(wire.Item) != 0 || wire.Total == nil || wire.Shown == nil || wire.HasMore == nil ||
 			*wire.Shown != int64(len(wire.Items)) || *wire.Total < *wire.Shown || len(wire.Items) > 200 || len(wire.NextCursor) == 0 {
 			return nil, errors.New("store: work page has incomplete or inconsistent counts")
@@ -155,11 +262,7 @@ func decodeWorkbenchReply(raw []byte) (json.RawMessage, error) {
 			}
 		}
 	} else {
-		var identity struct {
-			ID       string `json:"id"`
-			Revision int64  `json:"revision"`
-		}
-		if len(wire.Item) == 0 || json.Unmarshal(wire.Item, &identity) != nil || identity.ID == "" || identity.Revision <= 0 {
+		if !isVersionedItem(wire.Item) && !(wire.Sequence == nil && isReadinessItem(wire.Item)) {
 			return nil, errors.New("store: work result has no versioned record")
 		}
 	}

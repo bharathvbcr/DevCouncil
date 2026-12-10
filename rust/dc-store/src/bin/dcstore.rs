@@ -141,6 +141,9 @@ const KNOWN_FLAGS: &[&str] = &[
     "wire",
     // `ready`'s ordering: how a blocked task is treated, by gate mode.
     "mode",
+    // `acquire`: worktree binding for the lease.
+    "worktree-path",
+    "worktree-id",
 ];
 
 /// The identity a caller checks to confirm it is talking to this store and not
@@ -1863,5 +1866,114 @@ mod serve_frame_tests {
             body,
             "{\"ok\":false,\"error\":\"serve: argument count declares 65, over the 64 cap\"}"
         );
+    }
+}
+
+#[cfg(test)]
+mod flag_parity_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// Extracts every string literal passed to `flag("...")` or `required("...")`
+    /// in the production portion of `dcstore.rs` (before `#[cfg(test)]`).
+    fn extract_dispatch_flags(source: &str) -> BTreeSet<String> {
+        let prod = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let bytes = prod.as_bytes();
+        let mut found = BTreeSet::new();
+        for needle in ["flag(\"", "required(\""] {
+            let mut offset = 0;
+            while let Some(rel) = prod[offset..].find(needle) {
+                let start = offset + rel;
+                let prev_ok = start == 0
+                    || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+                let lit_start = start + needle.len();
+                if prev_ok && let Some(end_rel) = prod[lit_start..].find('"') {
+                    let name = &prod[lit_start..lit_start + end_rel];
+                    if !name.is_empty()
+                        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    {
+                        found.insert(name.to_string());
+                    }
+                    offset = lit_start + end_rel + 1;
+                    continue;
+                }
+                offset = lit_start;
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn every_flag_read_in_dispatch_is_in_known_flags() {
+        let source = include_str!("dcstore.rs");
+        let used = extract_dispatch_flags(source);
+        assert!(
+            used.len() >= 30,
+            "expected to find dispatch flags in dcstore.rs, only found {used:?}"
+        );
+        let missing: Vec<&String> = used
+            .iter()
+            .filter(|name| !KNOWN_FLAGS.contains(&name.as_str()))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "dcstore.rs reads flags not listed in KNOWN_FLAGS: {missing:?}"
+        );
+    }
+
+    #[test]
+    fn parse_accepts_worktree_flags_and_rejects_unknown() {
+        let args: Vec<String> = [
+            "acquire",
+            "--db",
+            "/tmp/state.sqlite",
+            "--task",
+            "T-1",
+            "--owner",
+            "builder",
+            "--worktree-path",
+            "/tmp/wt-1",
+            "--worktree-id",
+            "wt-1",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = match parse(&args) {
+            Ok(parsed) => parsed,
+            Err(Failure::Fatal(msg) | Failure::Conflict(msg)) => {
+                panic!("acquire with worktree flags must parse: {msg}")
+            }
+        };
+        assert_eq!(parsed.command.as_deref(), Some("acquire"));
+        assert!(
+            parsed
+                .flags
+                .iter()
+                .any(|(k, v)| k == "worktree-path" && v == "/tmp/wt-1")
+        );
+        assert!(
+            parsed
+                .flags
+                .iter()
+                .any(|(k, v)| k == "worktree-id" && v == "wt-1")
+        );
+
+        let bad_args: Vec<String> = [
+            "acquire",
+            "--db",
+            "/tmp/state.sqlite",
+            "--worktree-bogus",
+            "x",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let err = match parse(&bad_args) {
+            Ok(_) => panic!("unknown flag must be rejected"),
+            Err(Failure::Fatal(msg)) => msg,
+            Err(Failure::Conflict(msg)) => panic!("expected fatal error, got conflict: {msg}"),
+        };
+        assert!(err.contains("unknown flag --worktree-bogus"), "{err}");
     }
 }
