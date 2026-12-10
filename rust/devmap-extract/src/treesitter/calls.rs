@@ -379,8 +379,7 @@ pub(super) fn split_call_target_inner(
 
 pub(super) fn go_receiver(node: Node, source: &str) -> Option<(String, String)> {
     let receiver = node.child_by_field_name("receiver")?;
-    let mut receiver_cursor = receiver.walk();
-    for param in receiver.named_children(&mut receiver_cursor) {
+    for param in receiver.named_children() {
         if param.kind() != "parameter_declaration" {
             continue;
         }
@@ -420,9 +419,8 @@ pub(super) fn rust_macro_calls(
     file_symbol_name: &str,
 ) -> Vec<(String, Option<String>)> {
     let _ = file_symbol_name;
-    let mut token_cursor = node.walk();
     let Some(tokens) = node
-        .named_children(&mut token_cursor)
+        .named_children()
         .find(|child| child.kind() == "token_tree")
     else {
         return Vec::new();
@@ -693,9 +691,8 @@ pub(super) fn rust_result_error_type(function: Node, source: &str) -> Option<Str
         return None;
     }
     let arguments = returned.child_by_field_name("type_arguments")?;
-    let mut cursor = arguments.walk();
     let types: Vec<Node> = arguments
-        .named_children(&mut cursor)
+        .named_children()
         .filter(|child| !matches!(child.kind(), "line_comment" | "block_comment"))
         .collect();
     match types.as_slice() {
@@ -864,9 +861,8 @@ pub(super) fn rust_expand_local_macros(
                         });
                     }
                     let mut found = Vec::new();
-                    let mut cursor = node.walk();
                     for rule in node
-                        .named_children(&mut cursor)
+                        .named_children()
                         .filter(|child| child.kind() == "macro_rule")
                     {
                         let Some(right) = rule.child_by_field_name("right") else {
@@ -960,9 +956,8 @@ pub(super) fn rust_handler_list(node: Node, source: &str) -> Vec<(String, Option
     if macro_name.rsplit("::").next().map(str::trim) != Some("generate_handler") {
         return Vec::new();
     }
-    let mut cursor = node.walk();
     let Some(tokens) = node
-        .named_children(&mut cursor)
+        .named_children()
         .find(|child| child.kind() == "token_tree")
     else {
         return Vec::new();
@@ -1047,7 +1042,16 @@ pub(super) fn probe_macro_body(inner: &str) -> (Vec<(String, Option<String>)>, V
         }
         return (scan_rust_token_tree_calls(inner), Vec::new());
     };
-    let root = tree.root_node();
+    let deadline = WALK_DEADLINE
+        .with(|slot| slot.get())
+        .unwrap_or_else(|| std::time::Instant::now() + DEFAULT_PARSE_BUDGET);
+    let rust_lang: Language = tree_sitter_rust::LANGUAGE.into();
+    let Ok(arena) = AstArena::lower(&tree, "rust", &rust_lang, deadline) else {
+        drop(tree);
+        return (Vec::new(), Vec::new());
+    };
+    drop(tree);
+    let root = arena.root();
     if root.has_error() {
         // `select! { a => { self.f() } }` is not a valid argument list, so the
         // probe parse fail-closes. Scanning the token text recovers the calls
@@ -1071,11 +1075,10 @@ pub(super) fn probe_macro_body(inner: &str) -> (Vec<(String, Option<String>)>, V
                 }
             }
             "macro_invocation" => {
-                let mut nested_cursor = current.walk();
                 // Bound in its own statement so the borrowing iterator is
                 // dropped here rather than living to the end of the `if let`.
                 let tokens = current
-                    .named_children(&mut nested_cursor)
+                    .named_children()
                     .find(|child| child.kind() == "token_tree");
                 if let Some(tokens) = tokens {
                     if let Some(body) = macro_token_body(&get_node_text(tokens, &probe_source)) {
@@ -1326,8 +1329,7 @@ pub(super) fn rust_deref_transparent_argument<'tree>(
         return None;
     }
     let args = node.child_by_field_name("type_arguments")?;
-    let mut cursor = args.walk();
-    let named: Vec<Node<'tree>> = args.named_children(&mut cursor).collect();
+    let named: Vec<Node<'tree>> = args.named_children().collect();
     match named.as_slice() {
         [only] => Some(*only),
         _ => None,

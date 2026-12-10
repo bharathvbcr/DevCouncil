@@ -136,8 +136,7 @@ pub(super) fn python_bound_names(target: Node, source: &str) -> Vec<String> {
             | "expression_list"
             | "parenthesized_expression"
             | "as_pattern_target" => {
-                let mut cursor = node.walk();
-                let children: Vec<Node> = node.named_children(&mut cursor).collect();
+                let children: Vec<Node> = node.named_children().collect();
                 stack.extend(children.into_iter().rev());
             }
             _ => {}
@@ -153,8 +152,7 @@ pub(super) fn python_bound_names(target: Node, source: &str) -> Vec<String> {
 pub(super) fn python_pattern_captures(pattern: Node, source: &str, out: &mut Vec<String>) {
     let mut stack = vec![pattern];
     while let Some(node) = stack.pop() {
-        let mut cursor = node.walk();
-        let children: Vec<Node> = node.named_children(&mut cursor).collect();
+        let children: Vec<Node> = node.named_children().collect();
         match node.kind() {
             "dotted_name" => {
                 if let [only] = children.as_slice() {
@@ -309,8 +307,7 @@ pub(super) fn python_read_file_facts(root: Node, source: &str) -> PythonFileFact
         let mut globals: BTreeSet<String> = BTreeSet::new();
         let mut work: Vec<Node> = Vec::new();
         fn body<'t>(node: Node<'t>) -> Vec<Node<'t>> {
-            let mut cursor = node.walk();
-            node.named_children(&mut cursor).collect()
+            node.named_children().collect()
         }
         work.extend(body(scope).into_iter().rev());
         while let Some(node) = work.pop() {
@@ -340,9 +337,8 @@ pub(super) fn python_read_file_facts(root: Node, source: &str) -> PythonFileFact
                 }
                 "lambda" => continue,
                 "global_statement" => {
-                    let mut cursor = node.walk();
                     globals.extend(
-                        node.named_children(&mut cursor)
+                        node.named_children()
                             .filter(|child| child.kind() == "identifier")
                             .map(|child| get_node_text(child, source)),
                     );
@@ -360,9 +356,8 @@ pub(super) fn python_read_file_facts(root: Node, source: &str) -> PythonFileFact
                 "delete_statement" => targets(node.named_child(0), true, &mut bound),
                 "case_clause" => {
                     let mut names = Vec::new();
-                    let mut cursor = node.walk();
                     for pattern in node
-                        .named_children(&mut cursor)
+                        .named_children()
                         .filter(|child| child.kind() == "case_pattern")
                     {
                         python_pattern_captures(pattern, source, &mut names);
@@ -373,8 +368,7 @@ pub(super) fn python_read_file_facts(root: Node, source: &str) -> PythonFileFact
                     targets(node.child_by_field_name("left"), false, &mut bound)
                 }
                 "import_statement" => {
-                    let mut cursor = node.walk();
-                    for target in node.children_by_field_name("name", &mut cursor) {
+                    for target in node.children_by_field_name("name") {
                         let (local, module) = match target.kind() {
                             "aliased_import" => (
                                 target.child_by_field_name("alias"),
@@ -461,18 +455,15 @@ pub(super) fn python_read_file_facts(root: Node, source: &str) -> PythonFileFact
 /// so whitespace or a line continuation inside the path cannot leak into it.
 pub(super) fn python_module_path(node: Node, source: &str) -> String {
     match node.kind() {
-        "dotted_name" => {
-            let mut cursor = node.walk();
-            node.named_children(&mut cursor)
-                .filter(|part| part.kind() == "identifier")
-                .map(|part| get_node_text(part, source))
-                .collect::<Vec<_>>()
-                .join(".")
-        }
+        "dotted_name" => node
+            .named_children()
+            .filter(|part| part.kind() == "identifier")
+            .map(|part| get_node_text(part, source))
+            .collect::<Vec<_>>()
+            .join("."),
         "relative_import" => {
             let mut path = String::new();
-            let mut cursor = node.walk();
-            for part in node.named_children(&mut cursor) {
+            for part in node.named_children() {
                 match part.kind() {
                     "import_prefix" => {
                         path.extend(get_node_text(part, source).chars().filter(|c| *c == '.'));
@@ -500,8 +491,7 @@ pub(super) fn python_module_path(node: Node, source: &str) -> String {
 pub(super) fn python_import_bindings(node: Node, source: &str) -> (Vec<String>, Vec<String>) {
     let mut imported = Vec::new();
     let mut locals = Vec::new();
-    let mut cursor = node.walk();
-    for target in node.children_by_field_name("name", &mut cursor) {
+    for target in node.children_by_field_name("name") {
         let (name_node, alias_node) = match target.kind() {
             "aliased_import" => (
                 target.child_by_field_name("name"),
@@ -579,8 +569,7 @@ pub(super) fn js_require_bindings(
         "object_pattern" => {
             let mut names = Vec::new();
             let mut locals = Vec::new();
-            let mut cursor = pattern.walk();
-            for property in pattern.named_children(&mut cursor) {
+            for property in pattern.named_children() {
                 let (name, local) = match property.kind() {
                     "shorthand_property_identifier_pattern" => {
                         let name = get_node_text(property, source);
@@ -679,8 +668,7 @@ pub(super) fn js_dynamic_import_bindings(
 pub(super) fn js_clause_bindings(clause: Node, source: &str) -> (Vec<String>, Vec<String>) {
     let mut names = Vec::new();
     let mut locals = Vec::new();
-    let mut cursor = clause.walk();
-    for specifier in clause.named_children(&mut cursor) {
+    for specifier in clause.named_children() {
         if !matches!(specifier.kind(), "import_specifier" | "export_specifier") {
             continue;
         }
@@ -735,8 +723,7 @@ pub(super) fn js_pattern_bound_names(target: Node, source: &str) -> Vec<String> 
                 }
             }
             "object_pattern" | "array_pattern" | "rest_pattern" => {
-                let mut cursor = node.walk();
-                let children: Vec<Node> = node.named_children(&mut cursor).collect();
+                let children: Vec<Node> = node.named_children().collect();
                 stack.extend(children.into_iter().rev());
             }
             "pair_pattern" => stack.extend(node.child_by_field_name("value")),
@@ -768,8 +755,7 @@ pub(super) fn js_locally_exported_names(
         .filter(|export| export.module_specifier.is_none())
         .filter_map(|export| export.local_name.clone())
         .collect();
-    let mut cursor = root.walk();
-    for statement in root.named_children(&mut cursor) {
+    for statement in root.named_children() {
         if statement.kind() != "export_statement" {
             continue;
         }

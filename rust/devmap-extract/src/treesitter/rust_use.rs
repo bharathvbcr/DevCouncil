@@ -109,8 +109,7 @@ pub(super) fn collect_rust_use_leaves(
     }
     match node.kind() {
         "use_list" => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
+            for child in node.named_children() {
                 collect_rust_use_leaves(child, source, prefix, depth + 1, out);
             }
         }
@@ -147,8 +146,7 @@ pub(super) fn collect_rust_use_leaves(
         }
         "use_wildcard" => {
             let mut segments = prefix.to_vec();
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
+            for child in node.named_children() {
                 if !rust_path_segments(child, source, 0, &mut segments) {
                     return;
                 }
@@ -305,8 +303,7 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
                 }
             }
             "block" => {
-                let mut cursor = node.walk();
-                let holds_names = node.named_children(&mut cursor).any(|child| {
+                let holds_names = node.named_children().any(|child| {
                     rust_node_declares_names(child.kind()) || rust_statement_macro(child)
                 });
                 if holds_names {
@@ -508,9 +505,8 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
                 | "mod_item"
                 | "function_signature_item"
         ) {
-            let mut cursor = node.walk();
             let modifier = node
-                .children(&mut cursor)
+                .children()
                 .find(|child| child.kind() == "visibility_modifier");
             if let Some(modifier) = modifier {
                 let text = get_node_text(modifier, source);
@@ -646,8 +642,7 @@ fn rust_collect_block_methods(block: Node, source: &str, out: &mut Vec<RustMetho
         && block
             .child_by_field_name("type")
             .is_some_and(|ty| ty.kind() == "generic_type");
-    let mut cursor = body.walk();
-    for child in body.named_children(&mut cursor) {
+    for child in body.named_children() {
         if !matches!(child.kind(), "function_item" | "function_signature_item") {
             continue;
         }
@@ -679,7 +674,7 @@ enum RustCfgKind {
 /// `#[cfg_attr(..)]` does not poison `cfg_spans` for `R-cfg`.
 fn rust_item_cfg_kind(node: Node, source: &str) -> Option<RustCfgKind> {
     let mut has_cfg_attr = false;
-    let mut previous = crate::parent_index::prev_sibling_of(node);
+    let mut previous = node.prev_sibling();
     while let Some(sibling) = previous {
         match sibling.kind() {
             "attribute_item" => {
@@ -699,7 +694,7 @@ fn rust_item_cfg_kind(node: Node, source: &str) -> Option<RustCfgKind> {
             "line_comment" | "block_comment" => {}
             _ => break,
         }
-        previous = crate::parent_index::prev_sibling_of(sibling);
+        previous = sibling.prev_sibling();
     }
     has_cfg_attr.then_some(RustCfgKind::CfgAttr)
 }
@@ -720,7 +715,7 @@ const STD_DERIVES: &[&str] = &[
 /// The attributes written directly above `item`, comments between them skipped.
 fn rust_item_attribute_leaves(item: Node, source: &str) -> Vec<AttributeLeaf> {
     let mut leaves = Vec::new();
-    let mut previous = crate::parent_index::prev_sibling_of(item);
+    let mut previous = item.prev_sibling();
     while let Some(sibling) = previous {
         match sibling.kind() {
             "attribute_item" => {
@@ -730,7 +725,7 @@ fn rust_item_attribute_leaves(item: Node, source: &str) -> Vec<AttributeLeaf> {
             "line_comment" | "block_comment" => {}
             _ => break,
         }
-        previous = crate::parent_index::prev_sibling_of(sibling);
+        previous = sibling.prev_sibling();
     }
     leaves
 }
@@ -956,9 +951,8 @@ fn rust_attribute_is_inert(name: &str, whole: &str) -> bool {
 /// `'static` lifetime are nodes of their own and never read as the keyword, and
 /// what sits inside a nested token tree (an initializer) declares nothing here.
 fn rust_thread_local_statics(invocation: Node, source: &str) -> Vec<String> {
-    let mut cursor = invocation.walk();
     let Some(tokens) = invocation
-        .children(&mut cursor)
+        .children()
         .find(|child| child.kind() == "token_tree")
     else {
         return Vec::new();
@@ -966,8 +960,7 @@ fn rust_thread_local_statics(invocation: Node, source: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut after_static = false;
     let mut after_apostrophe = false;
-    let mut cursor = tokens.walk();
-    for token in tokens.children(&mut cursor) {
+    for token in tokens.children() {
         if matches!(token.kind(), "line_comment" | "block_comment") {
             continue;
         }
@@ -1009,8 +1002,7 @@ fn rust_statement_macro(child: Node) -> bool {
     match child.kind() {
         "macro_invocation" => true,
         "expression_statement" => {
-            let mut cursor = child.walk();
-            let first = child.named_children(&mut cursor).next();
+            let first = child.named_children().next();
             first.is_some_and(|inner| inner.kind() == "macro_invocation")
         }
         _ => false,
@@ -1047,8 +1039,7 @@ pub(super) fn rust_blanket_impl_param(node: Node, source: &str) -> Option<String
     }
     let self_type = get_node_text(self_type, source);
     let params = node.child_by_field_name("type_parameters")?;
-    let mut cursor = params.walk();
-    let declared = params.named_children(&mut cursor).any(|param| {
+    let declared = params.named_children().any(|param| {
         let name = match param.kind() {
             "type_identifier" => Some(get_node_text(param, source)),
             "constrained_type_parameter" => get_child_text(param, "left", source),
@@ -1068,9 +1059,8 @@ pub(super) fn rust_deref_impl(node: Node, source: &str) -> Option<(String, Strin
     }
     let owner = rust_type_name(node.child_by_field_name("type")?, source, 0)?;
     let body = node.child_by_field_name("body")?;
-    let mut cursor = body.walk();
     let target = body
-        .named_children(&mut cursor)
+        .named_children()
         .filter(|item| item.kind() == "type_item")
         .find(|item| get_child_text(*item, "name", source).as_deref() == Some("Target"))?;
     let target = rust_type_name(target.child_by_field_name("type")?, source, 0)?;
@@ -1339,8 +1329,7 @@ pub(super) fn rust_fn_signature(node: Node, source: &str) -> Option<String> {
 /// publish names that cannot be reached, which is the same overreach as
 /// publishing a private `use` one scope wider.
 pub(super) fn rust_use_is_public(node: Node, source: &str) -> bool {
-    let mut cursor = node.walk();
-    let public = node.children(&mut cursor).any(|child| {
+    let public = node.children().any(|child| {
         child.kind() == "visibility_modifier" && get_node_text(child, source).trim() == "pub"
     });
     public
@@ -1382,8 +1371,7 @@ pub(super) fn param_type_bindings(
         return Vec::new();
     };
     let mut out = Vec::new();
-    let mut cursor = params.walk();
-    for child in params.named_children(&mut cursor) {
+    for child in params.named_children() {
         let binding = match (lang, child.kind()) {
             ("rust", "parameter") => {
                 let name = child
@@ -1478,9 +1466,8 @@ pub(crate) fn rust_holding_wrapper(node: Node, source: &str) -> Option<String> {
                 let Some(args) = ty.child_by_field_name("type_arguments") else {
                     break;
                 };
-                let mut cursor = args.walk();
                 let types: Vec<Node> = args
-                    .named_children(&mut cursor)
+                    .named_children()
                     .filter(|arg| arg.kind() != "lifetime")
                     .collect();
                 let [only] = types.as_slice() else {
@@ -1504,9 +1491,8 @@ pub(crate) fn rust_weak_target(node: Node, source: &str) -> Option<String> {
                 let head = get_node_text(ty.child_by_field_name("type")?, source);
                 let bare = head.rsplit("::").next().unwrap_or(&head).trim().to_string();
                 let args = ty.child_by_field_name("type_arguments")?;
-                let mut cursor = args.walk();
                 let types: Vec<Node> = args
-                    .named_children(&mut cursor)
+                    .named_children()
                     .filter(|arg| arg.kind() != "lifetime")
                     .collect();
                 let [only] = types.as_slice() else {
@@ -1576,8 +1562,7 @@ pub(super) fn c_param_name(node: Node, source: &str, depth: usize) -> Option<Str
             if let Some(inner) = node.child_by_field_name("declarator") {
                 return c_param_name(inner, source, depth + 1);
             }
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
+            for child in node.named_children() {
                 if let Some(name) = c_param_name(child, source, depth + 1) {
                     return Some(name);
                 }
@@ -1603,8 +1588,7 @@ pub(super) fn c_type_name(node: Node, source: &str, depth: usize) -> Option<Stri
             if let Some(name) = get_child_text(node, "name", source).filter(|n| !n.is_empty()) {
                 return Some(name);
             }
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
+            for child in node.named_children() {
                 if let Some(name) = c_type_name(child, source, depth + 1) {
                     return Some(name);
                 }
@@ -1615,8 +1599,7 @@ pub(super) fn c_type_name(node: Node, source: &str, depth: usize) -> Option<Stri
             .child_by_field_name("declarator")
             .and_then(|inner| c_type_name(inner, source, depth + 1))
             .or_else(|| {
-                let mut cursor = node.walk();
-                for child in node.named_children(&mut cursor) {
+                for child in node.named_children() {
                     if let Some(name) = c_type_name(child, source, depth + 1) {
                         return Some(name);
                     }
@@ -1643,8 +1626,7 @@ pub(super) fn c_type_name(node: Node, source: &str, depth: usize) -> Option<Stri
                 .filter(|bare| crate::deref::CPP_DEREF_TRANSPARENT.contains(&bare.as_str()))
                 .and_then(|_| node.child_by_field_name("arguments"))
                 .and_then(|args| {
-                    let mut cursor = args.walk();
-                    let named: Vec<Node> = args.named_children(&mut cursor).collect();
+                    let named: Vec<Node> = args.named_children().collect();
                     match named.as_slice() {
                         [only] => c_type_name(*only, source, depth + 1),
                         _ => None,
@@ -1656,8 +1638,7 @@ pub(super) fn c_type_name(node: Node, source: &str, depth: usize) -> Option<Stri
         }
         _ => {
             // `const S` / elaborated types may put the identifier deeper.
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
+            for child in node.named_children() {
                 if let Some(name) = c_type_name(child, source, depth + 1) {
                     return Some(name);
                 }
@@ -1742,8 +1723,7 @@ pub(super) fn go_type_name(node: Node, source: &str, depth: usize) -> Option<Str
     }
     match node.kind() {
         "pointer_type" => {
-            let mut pointer_cursor = node.walk();
-            for child in node.named_children(&mut pointer_cursor) {
+            for child in node.named_children() {
                 if let Some(name) = go_type_name(child, source, depth + 1) {
                     return Some(name);
                 }
@@ -1770,11 +1750,10 @@ pub(super) fn go_type_name(node: Node, source: &str, depth: usize) -> Option<Str
 
 /// The dotted package a Kotlin or Java file declares, if it declares one.
 pub(super) fn jvm_package_name(root: Node, source: &str) -> Option<String> {
-    let mut cursor = root.walk();
     let header = root
-        .named_children(&mut cursor)
+        .named_children()
         .find(|child| matches!(child.kind(), "package_header" | "package_declaration"))?;
-    let name = header.named_children(&mut header.walk()).find(|child| {
+    let name = header.named_children().find(|child| {
         matches!(
             child.kind(),
             "qualified_identifier" | "scoped_identifier" | "identifier"
@@ -1788,15 +1767,13 @@ pub(super) fn jvm_package_name(root: Node, source: &str) -> Option<String> {
 }
 
 pub(super) fn go_package_name(root: Node, source: &str) -> Option<String> {
-    let mut package_cursor = root.walk();
-    let mut identifier_cursor = root.walk();
-    for child in root.named_children(&mut package_cursor) {
+    for child in root.named_children() {
         if child.kind() != "package_clause" {
             continue;
         }
         let name = get_child_text(child, "name", source).or_else(|| {
             child
-                .named_children(&mut identifier_cursor)
+                .named_children()
                 .find(|node| node.kind() == "package_identifier")
                 .map(|node| get_node_text(node, source))
         })?;

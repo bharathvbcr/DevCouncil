@@ -9,7 +9,7 @@
 //! `require 'json'` names a gem and matches no indexed file, so it produces no
 //! edge — the same shape as a C system header, and the same cost.
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use super::{file_import, first_string_literal};
 use crate::model::ExtractedImport;

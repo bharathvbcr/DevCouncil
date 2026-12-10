@@ -90,20 +90,15 @@ fn extract(path: &str, lang: &str, source: &str) -> Extracted {
         .set_language(&language)
         .expect("the grammar is already linked into this crate");
     let tree = parser.parse(source, None).expect("parse");
+    let arena = devmap_extract::ast_arena::AstArena::lower_unbounded(&tree, lang, &language);
     let mut calls = Vec::new();
     let mut references = Vec::new();
     // The same pre-order walk `extract_treesitter` performs, so call order here
     // is the order the dispatcher produces.
-    let mut worklist = vec![tree.root_node()];
-    while let Some(node) = worklist.pop() {
+    for node in arena.iter() {
         match lang {
             "swift" => swift::extract_swift_call(node, source, path, &mut calls, &mut references),
             _ => scala::extract_scala_call(node, source, path, &mut calls, &mut references),
-        }
-        for index in (0..node.child_count()).rev() {
-            if let Some(child) = node.child(index) {
-                worklist.push(child);
-            }
         }
     }
     Extracted { calls, references }

@@ -31,7 +31,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use crate::model::{
     ExtractedCall, ExtractedReference, ExtractedSymbol, ReferenceKind, Span, SymbolKind,
@@ -319,9 +319,8 @@ fn macro_definition(node: Node, source: &str) -> Option<MacroDefinition> {
     let params = node.child_by_field_name("parameters")?;
     let mut parameters = Vec::new();
     let mut variadic = false;
-    let mut cursor = params.walk();
     let mut previous_kind = "";
-    for child in params.children(&mut cursor) {
+    for child in params.children() {
         let text = source.get(child.byte_range())?;
         match child.kind() {
             "identifier" => parameters.push(text.to_string()),
@@ -693,7 +692,7 @@ fn stamped_functions(
         return Vec::new();
     };
     let mut found = Vec::new();
-    let mut stack = vec![tree.root_node()];
+    let mut stack = vec![tree.root()];
     let mut visited = 0usize;
     while let Some(node) = stack.pop() {
         visited += 1;

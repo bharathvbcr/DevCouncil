@@ -30,7 +30,7 @@
 //! declaration arm. The shared helper mirrors that arm's own tables; the
 //! per-language disagreements it exists to avoid are listed there.
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use super::scope::{clamp_receiver, enclosing_emitted_symbol};
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
@@ -147,9 +147,8 @@ fn php_callee_name_node<'tree>(
     match target.kind() {
         "name" => Some((target, None)),
         "qualified_name" => {
-            let mut name_cursor = target.walk();
             let name_node = target
-                .named_children(&mut name_cursor)
+                .named_children()
                 .last()
                 .filter(|last| last.kind() == "name")?;
             // The grammar labels every leading token `prefix`, separators
@@ -158,9 +157,8 @@ fn php_callee_name_node<'tree>(
             // `namespace_name`, and a call qualified only by a leading `\`
             // (`\strlen()`) has none, which is the right answer: the root
             // namespace qualifies nothing.
-            let mut namespace_cursor = target.walk();
             let namespace = target
-                .named_children(&mut namespace_cursor)
+                .named_children()
                 .find(|child| child.kind() == "namespace_name")
                 .map(|prefix| get_node_text(prefix, source))
                 .filter(|text| !text.is_empty());
@@ -181,7 +179,7 @@ fn php_callee_name_node<'tree>(
 fn php_scope_expr(scope: Node, source: &str) -> Option<String> {
     let text = match scope.kind() {
         "qualified_name" => scope
-            .named_children(&mut scope.walk())
+            .named_children()
             .last()
             .filter(|last| last.kind() == "name")
             .map(|last| get_node_text(last, source))?,

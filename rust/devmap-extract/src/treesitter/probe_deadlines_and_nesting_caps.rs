@@ -36,12 +36,8 @@ fn a_c_probe_stops_at_the_file_deadline_and_refuses_the_file() {
     let _armed = BudgetGuard::arm(Instant::now() + Duration::from_secs(30));
     let text = "int f(void) { return g(); }";
     let tree = parse_c_probe("c", text).expect("a probe inside its deadline parses");
-    assert!(
-        !tree.root_node().has_error(),
-        "{}",
-        tree.root_node().to_sexp()
-    );
-    assert_eq!(tree.root_node().end_byte(), text.len());
+    assert!(!tree.root().has_error(), "probe should have no error");
+    assert_eq!(tree.root().end_byte(), text.len());
 }
 
 #[test]
@@ -259,7 +255,8 @@ fn post_walk_passes_honor_expired_deadline() {
     parser.set_language(&rust_lang).expect("loads");
     let text = "pub(crate) fn f() -> u8 { 1 }";
     let tree = parser.parse(text, None).unwrap();
-    let root = tree.root_node();
+    let arena = crate::ast_arena::AstArena::lower_unbounded(&tree, "rust", &rust_lang);
+    let root = arena.root();
     let symbols = vec![ExtractedSymbol {
         name: "f".to_string(),
         qualified_name: "test.rs::f".to_string(),
@@ -296,9 +293,11 @@ fn post_walk_passes_honor_expired_deadline() {
         let ts_tree = ts_parser
             .parse("declare module 'foo' { export interface Bar {} }", None)
             .unwrap();
+        let ts_arena =
+            crate::ast_arena::AstArena::lower_unbounded(&ts_tree, "typescript", &ts_lang);
         let _armed = BudgetGuard::arm(Instant::now());
         let mut wiring = Vec::new();
-        ts_ambient_exemptions("foo.ts", ts_tree.root_node(), &symbols, &mut wiring);
+        ts_ambient_exemptions("foo.ts", ts_arena.root(), &symbols, &mut wiring);
         assert!(
             walk_overran(),
             "ts_ambient_exemptions must latch walk_overran"

@@ -23,7 +23,7 @@
 
 use std::sync::Arc;
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use crate::model::{ExtractedReference, ReferenceKind};
 
@@ -161,8 +161,7 @@ pub(crate) fn collect(
         } else {
             context
         };
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
+        for child in node.named_children() {
             stack.push((child, inner.clone()));
         }
     }
@@ -172,9 +171,8 @@ pub(crate) fn collect(
 /// The literal's text when it is exactly one content node that is an
 /// identifier, else `None`.
 fn identifier_text(node: Node, source: &str, contents: &[&str]) -> Option<String> {
-    let mut cursor = node.walk();
     let mut parts = node
-        .named_children(&mut cursor)
+        .named_children()
         .filter(|child| !is_delimiter(child.kind()));
     let content = parts.next()?;
     if parts.next().is_some() || !contents.contains(&content.kind()) {
@@ -218,9 +216,8 @@ fn bound_name(node: Node, source: &str, lang: &str) -> Option<String> {
             if pattern.kind() == "simple_identifier" {
                 return text(pattern);
             }
-            let mut cursor = pattern.walk();
             let identifier = pattern
-                .named_children(&mut cursor)
+                .named_children()
                 .find(|child| child.kind() == "simple_identifier")?;
             text(identifier)
         }

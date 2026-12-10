@@ -149,11 +149,7 @@ pub(crate) fn bounded_parent(node: Node<'_>) -> Option<Node<'_>> {
     if walk_overran() {
         return None;
     }
-    crate::parent_index::parent(node).unwrap_or_else(|| {
-        #[cfg(test)]
-        NATIVE_PARENT_READS.with(|count| count.set(count.get() + 1));
-        node.parent()
-    })
+    node.parent()
 }
 
 /// Ancestor steps taken between clock reads. See `bounded_parent`.
@@ -178,6 +174,10 @@ pub(super) const PARENT_CHECK_STRIDE: u32 = 64;
 /// is a plain `Cell` read so the loop can consult it on every node.
 pub(super) fn walk_overran() -> bool {
     WALK_OVERRAN.with(|slot| slot.get())
+}
+
+pub(crate) fn latch_walk_overran() {
+    WALK_OVERRAN.with(|slot| slot.set(true));
 }
 
 /// Declare the byte ranges of the statements the Kotlin loss detector charged.

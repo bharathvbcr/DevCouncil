@@ -32,8 +32,8 @@
 //! is the largest file in the workspace and the dispatcher below is the only
 //! shared surface.
 
+use crate::ast_arena::AstNodeRef as Node;
 use crate::model::ExtractedImport;
-use tree_sitter::Node;
 
 pub(crate) mod cfamily;
 pub(crate) mod cfml;
@@ -239,8 +239,7 @@ fn first_string_literal_within(node: Node, source: &str, depth: u8) -> Option<St
     if depth == 0 {
         return None;
     }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
+    for child in node.named_children() {
         let kind = child.kind();
         // A string that is an argument to something *else* is not this import's
         // path. `require File.join(dir, \'x\')` computes its path at runtime, and
@@ -312,9 +311,8 @@ fn is_invocation_kind(kind: &str) -> bool {
 /// specification fixes, not a convention — which is the test this module applies
 /// before claiming a language at all.
 pub(crate) fn jvm_dotted_specifier(node: Node, source: &str) -> Option<String> {
-    let mut cursor = node.walk();
     let dotted = node
-        .named_children(&mut cursor)
+        .named_children()
         .find(|child| {
             matches!(
                 child.kind(),
@@ -327,8 +325,7 @@ pub(crate) fn jvm_dotted_specifier(node: Node, source: &str) -> Option<String> {
         return None;
     }
 
-    let mut token_cursor = node.walk();
-    let children: Vec<Node> = node.children(&mut token_cursor).collect();
+    let children: Vec<Node> = node.children().collect();
     let has_wildcard = children
         .iter()
         .any(|child| matches!(child.kind(), "asterisk" | "*"));

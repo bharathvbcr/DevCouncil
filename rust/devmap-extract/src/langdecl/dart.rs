@@ -10,7 +10,7 @@
 //! invisible, and `langcalls::dart` attributed every Dart call to its file
 //! because there was no callable symbol to attribute it to.
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use crate::model::{SymbolKind, WiringKind};
 use crate::treesitter::{get_child_text, get_node_text};
@@ -72,9 +72,8 @@ fn signature_name(node: Node, source: &str) -> Option<String> {
         if let Some(name) = get_child_text(current, "name", source).filter(|n| !n.is_empty()) {
             return Some(name);
         }
-        let mut cursor = current.walk();
         let next = current
-            .named_children(&mut cursor)
+            .named_children()
             .find(|child| child.kind().ends_with("_signature"))?;
         current = next;
     }
@@ -87,9 +86,8 @@ fn signature_name(node: Node, source: &str) -> Option<String> {
 /// `named` — while `Foo(…)` puts one. The constructor's own identity is the last
 /// identifier; the first is the class, which the owner walk supplies.
 fn named_constructor(node: Node, source: &str) -> Option<String> {
-    let mut cursor = node.walk();
     let identifiers: Vec<Node> = node
-        .children_by_field_name("name", &mut cursor)
+        .children_by_field_name("name")
         .filter(|child| child.kind() == "identifier")
         .collect();
     if identifiers.len() < 2 {
@@ -143,13 +141,11 @@ fn annotation_names(node: Node, source: &str) -> Vec<String> {
         .into_iter()
         .flatten()
     {
-        let mut cursor = scope.walk();
-        for child in scope.named_children(&mut cursor) {
+        for child in scope.named_children() {
             if child.kind() != "annotation" && child.kind() != "marker_annotation" {
                 continue;
             }
-            let mut inner = scope.walk();
-            for part in child.named_children(&mut inner) {
+            for part in child.named_children() {
                 if part.kind() != "identifier" {
                     continue;
                 }

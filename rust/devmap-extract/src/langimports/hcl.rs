@@ -13,7 +13,7 @@
 //! registry addresses somewhere cannot silently start treating a provider as a
 //! local module.
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use super::{file_import, unquote};
 use crate::model::ExtractedImport;
@@ -23,9 +23,8 @@ pub(crate) fn extract_module_source(node: Node, source: &str, imports: &mut Vec<
     if node.kind() != "block" {
         return;
     }
-    let mut cursor = node.walk();
     let block_kind = node
-        .named_children(&mut cursor)
+        .named_children()
         .find(|child| child.kind() == "identifier")
         .map(|child| get_node_text(child, source).trim().to_string());
     if block_kind.as_deref() != Some("module") {
@@ -34,13 +33,11 @@ pub(crate) fn extract_module_source(node: Node, source: &str, imports: &mut Vec<
     let Some(body) = block_body(node) else {
         return;
     };
-    let mut body_cursor = body.walk();
-    for attribute in body.named_children(&mut body_cursor) {
+    for attribute in body.named_children() {
         if attribute.kind() != "attribute" {
             continue;
         }
-        let mut attr_cursor = attribute.walk();
-        let named = attribute.named_children(&mut attr_cursor).next();
+        let named = attribute.named_children().next();
         if named.map(|n| get_node_text(n, source).trim().to_string()) != Some("source".to_string())
         {
             continue;
@@ -66,10 +63,7 @@ pub(crate) fn extract_module_source(node: Node, source: &str, imports: &mut Vec<
 }
 
 fn block_body(node: Node) -> Option<Node> {
-    let mut cursor = node.walk();
-    let body = node
-        .named_children(&mut cursor)
-        .find(|child| child.kind() == "body");
+    let body = node.named_children().find(|child| child.kind() == "body");
     body
 }
 
@@ -80,8 +74,7 @@ fn first_string_lit(node: Node) -> Option<Node> {
         if depth == 0 {
             return None;
         }
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
+        for child in node.named_children() {
             if child.kind() == "string_lit" {
                 return Some(child);
             }

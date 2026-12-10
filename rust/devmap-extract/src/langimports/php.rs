@@ -13,7 +13,7 @@
 //!   to no indexed file produces no edge at all, so a project that does not
 //!   follow PSR-4 loses nothing it had, and one that does gains a real edge.
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use super::{file_import, first_string_literal};
 use crate::model::ExtractedImport;
@@ -55,9 +55,8 @@ pub(crate) fn extract_use_and_require(
 /// and collapsing it would under-report the file's actual dependencies.
 fn extract_namespace_use(node: Node, source: &str, imports: &mut Vec<ExtractedImport>) {
     let raw = get_node_text(node, source);
-    let mut cursor = node.walk();
     let mut emitted = false;
-    for clause in node.named_children(&mut cursor) {
+    for clause in node.named_children() {
         if clause.kind() != "namespace_use_clause" && clause.kind() != "namespace_use_group" {
             continue;
         }
@@ -79,9 +78,8 @@ fn push_qualified_names(
     span_node: Node,
     imports: &mut Vec<ExtractedImport>,
 ) -> bool {
-    let mut cursor = scope.walk();
     let mut emitted = false;
-    for child in scope.named_children(&mut cursor) {
+    for child in scope.named_children() {
         if !matches!(child.kind(), "qualified_name" | "namespace_name" | "name") {
             continue;
         }

@@ -32,7 +32,7 @@
 //! one per-file diagnostic, because the file stays `Clean` and would otherwise
 //! carry no trace of it.
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
 use crate::treesitter::{
@@ -223,8 +223,7 @@ fn swift_call_identity<'tree>(node: Node<'tree>, source: &str) -> Option<SwiftCa
                 return None;
             }
             let rhs = node.child_by_field_name("rhs")?;
-            let mut cursor = node.walk();
-            let op = node.children(&mut cursor).find(|child| {
+            let op = node.children().find(|child| {
                 !child.is_named()
                     && child.start_byte() >= lhs.end_byte()
                     && child.end_byte() <= rhs.start_byte()
@@ -329,13 +328,11 @@ pub(crate) fn swift_call_operand<'tree>(node: Node<'tree>) -> Node<'tree> {
 
 /// Whether a `call_expression` is really a subscript: `items[0]`, `dict["k"]`.
 fn swift_is_subscript(node: Node) -> bool {
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
+    for child in node.named_children() {
         if child.kind() != "call_suffix" {
             continue;
         }
-        let mut suffix_cursor = child.walk();
-        for grandchild in child.named_children(&mut suffix_cursor) {
+        for grandchild in child.named_children() {
             if grandchild.kind() == "value_arguments" {
                 return grandchild.child(0).is_some_and(|open| open.kind() == "[");
             }
@@ -350,8 +347,7 @@ fn swift_is_subscript(node: Node) -> bool {
 /// the first named child and the argument list — parenthesised, a trailing
 /// closure, or both — is a `call_suffix` sibling.
 fn swift_callee_target<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
+    for child in node.named_children() {
         if !matches!(
             child.kind(),
             "call_suffix" | "comment" | "multiline_comment"
@@ -527,9 +523,8 @@ fn swift_receiver(target: Node, source: &str) -> Option<String> {
         if !matches!(target.kind(), "try_expression" | "await_expression") {
             break;
         }
-        let mut cursor = target.walk();
         let inner = target
-            .named_children(&mut cursor)
+            .named_children()
             .find(|child| !matches!(child.kind(), "try_operator" | "await_operator" | "comment"));
         match inner {
             Some(inner) => target = inner,
@@ -553,13 +548,11 @@ fn swift_receiver(target: Node, source: &str) -> Option<String> {
         return receiver_from(target, source);
     };
     let parenthesised = {
-        let mut cursor = target.walk();
         let found = target
-            .named_children(&mut cursor)
+            .named_children()
             .find(|child| child.kind() == "call_suffix")
             .is_some_and(|suffix| {
-                let mut inner = suffix.walk();
-                let first = suffix.named_children(&mut inner).next();
+                let first = suffix.named_children().next();
                 first.is_some_and(|args| {
                     args.kind() == "value_arguments"
                         && args.child(0).is_some_and(|open| open.kind() == "(")
@@ -605,8 +598,7 @@ fn swift_cast_type(target: Node, source: &str) -> Option<String> {
 /// The type named by a `user_type`, and the type or module qualifying it.
 fn swift_user_type_identity(ty: Node, source: &str) -> Option<(String, Option<String>)> {
     let mut names: Vec<String> = Vec::new();
-    let mut cursor = ty.walk();
-    for child in ty.named_children(&mut cursor) {
+    for child in ty.named_children() {
         if matches!(child.kind(), "type_identifier" | "simple_identifier") {
             names.push(get_node_text(child, source));
         }
@@ -700,21 +692,15 @@ mod tests {
     fn receivers(source: &str, callee: &str) -> Vec<Option<String>> {
         // Node ids are arena addresses, so every parse starts from a clean cache.
         crate::swiftscope::reset();
+        let lang: tree_sitter::Language = tree_sitter_swift::LANGUAGE.into();
         let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&tree_sitter_swift::LANGUAGE.into())
-            .expect("swift grammar");
+        parser.set_language(&lang).expect("swift grammar");
         let tree = parser.parse(source, None).expect("parse");
+        let arena = crate::ast_arena::AstArena::lower_unbounded(&tree, "swift", &lang);
         let mut calls = Vec::new();
         let mut references = Vec::new();
-        let mut stack = vec![tree.root_node()];
-        while let Some(node) = stack.pop() {
+        for node in arena.iter() {
             extract_swift_call(node, source, "a.swift", &mut calls, &mut references);
-            for index in (0..node.child_count()).rev() {
-                if let Some(child) = node.child(index) {
-                    stack.push(child);
-                }
-            }
         }
         calls
             .into_iter()
@@ -791,21 +777,15 @@ mod tests {
     /// The callee name of every call recorded in `source`, in source order.
     fn callees(source: &str) -> Vec<String> {
         crate::swiftscope::reset();
+        let lang: tree_sitter::Language = tree_sitter_swift::LANGUAGE.into();
         let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&tree_sitter_swift::LANGUAGE.into())
-            .expect("swift grammar");
+        parser.set_language(&lang).expect("swift grammar");
         let tree = parser.parse(source, None).expect("parse");
+        let arena = crate::ast_arena::AstArena::lower_unbounded(&tree, "swift", &lang);
         let mut calls = Vec::new();
         let mut references = Vec::new();
-        let mut stack = vec![tree.root_node()];
-        while let Some(node) = stack.pop() {
+        for node in arena.iter() {
             extract_swift_call(node, source, "a.swift", &mut calls, &mut references);
-            for index in (0..node.child_count()).rev() {
-                if let Some(child) = node.child(index) {
-                    stack.push(child);
-                }
-            }
         }
         calls.into_iter().map(|call| call.callee_name).collect()
     }

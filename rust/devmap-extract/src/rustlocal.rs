@@ -37,9 +37,9 @@
 //! is not one of these shapes — answers `None`, which leaves the existing facts
 //! to answer exactly as before.
 
+use crate::ast_arena::AstNodeRef as Node;
 use crate::treesitter::{bounded_parent, get_node_text, rust_type_name};
 use std::collections::HashMap;
-use tree_sitter::Node;
 
 /// How many ancestors a binder search climbs, and how deep a type is peeled.
 ///
@@ -349,9 +349,8 @@ fn closure_argument_hint(closure: Node, param: usize, source: &str) -> Option<St
     if function.kind() != "identifier" {
         return None;
     }
-    let mut cursor = arguments.walk();
     let arg = arguments
-        .named_children(&mut cursor)
+        .named_children()
         .filter(|child| !child.kind().ends_with("comment"))
         .position(|child| child.id() == closure.id())?;
     Some(format!(
@@ -366,8 +365,7 @@ fn index_block<'tree>(
     source: &str,
 ) -> HashMap<String, Vec<(usize, Option<Binder<'tree>>)>> {
     let mut lets: HashMap<String, Vec<(usize, Option<Binder<'tree>>)>> = HashMap::new();
-    let mut cursor = block.walk();
-    for statement in block.named_children(&mut cursor) {
+    for statement in block.named_children() {
         if statement.kind() != "let_declaration" {
             continue;
         }
@@ -546,9 +544,8 @@ fn binder_of<'tree>(
 fn parameter_binder<'tree>(scope: Node<'tree>, name: &str, source: &str) -> Option<Binder<'tree>> {
     let params = scope.child_by_field_name("parameters")?;
     let closure = scope.kind() == "closure_expression";
-    let mut cursor = params.walk();
     for (index, param) in params
-        .named_children(&mut cursor)
+        .named_children()
         .filter(|param| !param.kind().ends_with("comment"))
         .enumerate()
     {
@@ -575,9 +572,8 @@ fn simple_pattern_is(pattern: Node, name: &str, source: &str) -> bool {
     match pattern.kind() {
         "identifier" => get_node_text(pattern, source) == name,
         "mut_pattern" => {
-            let mut cursor = pattern.walk();
             let mut inner = pattern
-                .named_children(&mut cursor)
+                .named_children()
                 .filter(|child| child.kind() != "mutable_specifier");
             match (inner.next(), inner.next()) {
                 (Some(only), None) => simple_pattern_is(only, name, source),
@@ -606,9 +602,8 @@ fn unwrap_pattern(pattern: Node, name: &str, source: &str) -> Option<Unwrapper> 
         "Some" => Unwrapper::Some,
         _ => return None,
     };
-    let mut cursor = pattern.walk();
     let bindings: Vec<Node> = pattern
-        .named_children(&mut cursor)
+        .named_children()
         .filter(|child| {
             pattern
                 .child_by_field_name("type")
@@ -634,8 +629,7 @@ fn pattern_mentions(pattern: Node, name: &str, source: &str) -> bool {
         if node.kind() == "identifier" && get_node_text(node, source) == name {
             return true;
         }
-        let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
+        stack.extend(node.named_children());
     }
     false
 }
@@ -655,8 +649,7 @@ fn pattern_identifiers(pattern: Node, source: &str) -> Option<Vec<String>> {
         if node.kind() == "identifier" {
             names.push(get_node_text(node, source));
         }
-        let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
+        stack.extend(node.named_children());
     }
     names.sort();
     names.dedup();
@@ -981,9 +974,8 @@ fn closure_element<'tree>(
     let arguments = bounded_parent(closure).filter(|node| node.kind() == "arguments")?;
     let call = bounded_parent(arguments).filter(|node| node.kind() == "call_expression")?;
     let (receiver, method, _) = method_call(call, source)?;
-    let mut cursor = arguments.walk();
     let arg = arguments
-        .named_children(&mut cursor)
+        .named_children()
         .filter(|child| !child.kind().ends_with("comment"))
         .position(|child| child.id() == closure.id())?;
     let receives_item = match method.as_str() {
@@ -1048,9 +1040,8 @@ fn vec_macro_element<'tree>(value: Node<'tree>, source: &str) -> Option<Node<'tr
     {
         return None;
     }
-    let mut cursor = value.walk();
     let tokens = value
-        .named_children(&mut cursor)
+        .named_children()
         .find(|child| child.kind() == "token_tree")?;
     let first = tokens.named_child(0)?;
     if first.kind() != "identifier"
@@ -1099,9 +1090,8 @@ fn single_argument_of<'tree>(
         return None;
     }
     let args = ty.child_by_field_name("type_arguments")?;
-    let mut cursor = args.walk();
     let types: Vec<Node<'tree>> = args
-        .named_children(&mut cursor)
+        .named_children()
         .filter(|arg| arg.kind() != "lifetime")
         .collect();
     match types.as_slice() {
@@ -1122,10 +1112,7 @@ fn first_argument_of<'tree>(ty: Node<'tree>, outers: &[&str], source: &str) -> O
         return None;
     }
     let args = ty.child_by_field_name("type_arguments")?;
-    let mut cursor = args.walk();
-    let first = args
-        .named_children(&mut cursor)
-        .find(|arg| arg.kind() != "lifetime");
+    let first = args.named_children().find(|arg| arg.kind() != "lifetime");
     first
 }
 

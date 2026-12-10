@@ -37,7 +37,7 @@
 
 use std::collections::HashSet;
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use super::scope::{clamp_receiver, enclosing_emitted_symbol};
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
@@ -441,8 +441,7 @@ fn methods_defined_without_def(scope: Node, source: &str) -> Option<HashSet<Stri
                     }
                 }
                 "alias" => {
-                    let mut cursor = child.walk();
-                    for name in child.named_children(&mut cursor) {
+                    for name in child.named_children() {
                         names.insert(get_node_text(name, source));
                     }
                 }
@@ -481,8 +480,7 @@ fn is_method_defining_macro(call: Node, source: &str) -> bool {
 /// The names an argument list spells as literals: `:x`, `:"x"`, `'x'`, `"x"`.
 fn literal_names(arguments: Node, source: &str) -> Vec<String> {
     let mut names = Vec::new();
-    let mut cursor = arguments.walk();
-    for argument in arguments.named_children(&mut cursor) {
+    for argument in arguments.named_children() {
         if matches!(
             argument.kind(),
             "simple_symbol" | "delimited_symbol" | "string"
@@ -662,17 +660,8 @@ fn push_named_children<'tree>(
     worklist: &mut Vec<(Node<'tree>, Slot)>,
 ) {
     let mark = worklist.len();
-    let mut cursor = node.walk();
-    if cursor.goto_first_child() {
-        loop {
-            let child = cursor.node();
-            if child.is_named() {
-                worklist.push((child, slot.descend(node, cursor.field_name())));
-            }
-            if !cursor.goto_next_sibling() {
-                break;
-            }
-        }
+    for child in node.named_children() {
+        worklist.push((child, slot.descend(node, child.field_name())));
     }
     worklist[mark..].reverse();
 }

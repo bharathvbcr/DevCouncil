@@ -22,7 +22,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use crate::treesitter::{bounded_parent, get_node_text, note_nesting_cap, TYPE_NESTING_MAX_DEPTH};
 
@@ -162,8 +162,7 @@ fn file_index(from: Node, source: &str) -> Option<Rc<FileIndex>> {
             }
             _ => {}
         }
-        let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
+        stack.extend(node.named_children());
     }
     let built = Rc::new(built);
     FILE_INDEX.with(|index| index.borrow_mut().insert(id, Rc::clone(&built)));
@@ -293,8 +292,7 @@ fn alias_index(from: Node, source: &str) -> Option<Rc<AliasIndex>> {
             }
             _ => {}
         }
-        let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
+        stack.extend(node.named_children());
     }
     let built = Rc::new(built);
     ALIAS_INDEX.with(|index| index.borrow_mut().insert(id, Rc::clone(&built)));
@@ -311,9 +309,8 @@ fn index_alias(node: Node, source: &str, built: &mut AliasIndex) {
     while let Some(outer) = ancestor {
         match outer.kind() {
             "class_declaration" => {
-                let mut cursor = outer.walk();
                 if outer
-                    .named_children(&mut cursor)
+                    .named_children()
                     .any(|child| child.kind() == "type_parameters")
                 {
                     readable = false;
@@ -329,15 +326,14 @@ fn index_alias(node: Node, source: &str, built: &mut AliasIndex) {
         }
         ancestor = bounded_parent(outer);
     }
-    let mut cursor = node.walk();
     let written = node
-        .named_children(&mut cursor)
+        .named_children()
         .filter(|child| {
             child.id() != name.id() && !matches!(child.kind(), "modifiers" | "type_parameters")
         })
         .last();
     let generic = node
-        .named_children(&mut node.walk())
+        .named_children()
         .any(|child| child.kind() == "type_parameters");
     let target = (readable && !generic)
         .then(|| {
@@ -412,8 +408,7 @@ fn declares_local_alias(from: Node, source: &str, name: &str) -> bool {
                 {
                     return true;
                 }
-                let mut cursor = node.walk();
-                stack.extend(node.named_children(&mut cursor));
+                stack.extend(node.named_children());
             }
         }
         ancestor = bounded_parent(scope);
@@ -494,9 +489,8 @@ fn index_function(node: Node, source: &str, built: &mut FileIndex) {
     // different types, and the wipe would make them indistinguishable.
     let shape_return = returned.clone();
     // A function with parameters never states what a bare `name()` returns.
-    let mut cursor = node.walk();
     let takes_parameters = node
-        .named_children(&mut cursor)
+        .named_children()
         .any(|child| child.kind() == "parameter");
     if takes_parameters {
         returned = None;
@@ -532,9 +526,8 @@ fn plain_nominal(node: Node, source: &str, bounds: &BTreeMap<String, String>) ->
     if node.kind() != "user_type" || !single_segment(node) {
         return None;
     }
-    let mut cursor = node.walk();
     if node
-        .named_children(&mut cursor)
+        .named_children()
         .any(|child| child.kind() == "type_arguments")
     {
         return None;
@@ -582,16 +575,13 @@ fn merge_declared<K: std::hash::Hash + Eq>(
 /// The generic parameter names a declaration lists: `<T, U: P>`.
 fn generic_names(node: Node, source: &str) -> HashSet<String> {
     let mut names = HashSet::new();
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
+    for child in node.named_children() {
         if child.kind() != "type_parameters" {
             continue;
         }
-        let mut params = child.walk();
-        for param in child.named_children(&mut params) {
-            let mut inner = param.walk();
+        for param in child.named_children() {
             let first = param
-                .named_children(&mut inner)
+                .named_children()
                 .find(|item| item.kind() == "type_identifier");
             if let Some(first) = first {
                 names.insert(get_node_text(first, source));
@@ -615,9 +605,8 @@ fn constructed_property_type(node: Node, source: &str) -> Option<String> {
     if value.kind() != "call_expression" || swift_is_subscript_call(value) {
         return None;
     }
-    let mut cursor = value.walk();
     let callee = value
-        .named_children(&mut cursor)
+        .named_children()
         .find(|child| child.kind() != "call_suffix")?;
     if callee.kind() != "simple_identifier" {
         return None;
@@ -636,9 +625,8 @@ fn constructed_property_type(node: Node, source: &str) -> Option<String> {
 fn type_path(node: Node, source: &str) -> Option<(String, bool)> {
     let name = node.child_by_field_name("name")?;
     if name.kind() == "user_type" {
-        let mut cursor = name.walk();
         let segments: Vec<String> = name
-            .named_children(&mut cursor)
+            .named_children()
             .filter(|child| child.kind() == "type_identifier")
             .map(|child| get_node_text(child, source))
             .collect();
@@ -680,8 +668,7 @@ fn index_type(node: Node, source: &str, built: &mut FileIndex) {
         return;
     };
     let bounds = generic_bounds(node, source);
-    let mut cursor = body.walk();
-    for member in body.named_children(&mut cursor) {
+    for member in body.named_children() {
         if member.kind() != "property_declaration" {
             continue;
         }
@@ -738,9 +725,8 @@ fn declared_properties(
                 collect_bound(child, source, &mut pending);
             }
             (_, "type_annotation") => {
-                let mut cursor = child.walk();
                 typed = child
-                    .named_children(&mut cursor)
+                    .named_children()
                     .find_map(|inner| normalize(inner, source, bounds));
             }
             _ => {}
@@ -880,8 +866,7 @@ fn build_wrapper_index(root: Node, source: &str) -> Option<WrapperIndex> {
                     });
             }
         }
-        let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
+        stack.extend(node.named_children());
     }
     Some(built)
 }
@@ -890,13 +875,11 @@ fn build_wrapper_index(root: Node, source: &str) -> Option<WrapperIndex> {
 /// `modifiers`. An attribute nested in an argument is not one of them.
 fn attribute_nodes(node: Node) -> Vec<Node> {
     let mut found = Vec::new();
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
+    for child in node.named_children() {
         if child.kind() == "attribute" {
             found.push(child);
         } else if child.kind() == "modifiers" {
-            let mut inner = child.walk();
-            for item in child.named_children(&mut inner) {
+            for item in child.named_children() {
                 if item.kind() == "attribute" {
                     found.push(item);
                 }
@@ -909,16 +892,14 @@ fn attribute_nodes(node: Node) -> Vec<Node> {
 /// The plain type an attribute names. `@Env(Client.self)` names `Env`; the
 /// argument list is not part of the name.
 fn attribute_nominal(attribute: Node, source: &str) -> Option<String> {
-    let mut cursor = attribute.walk();
     let user = attribute
-        .named_children(&mut cursor)
+        .named_children()
         .find(|child| child.kind() == "user_type")?;
     if !single_segment(user) {
         return None;
     }
-    let mut inner = user.walk();
     if user
-        .named_children(&mut inner)
+        .named_children()
         .any(|child| child.kind() == "type_arguments")
     {
         return None;
@@ -931,8 +912,7 @@ fn attribute_nominal(attribute: Node, source: &str) -> Option<String> {
 fn stored_wrapped_type(declaration: Node, source: &str) -> Option<String> {
     let body = declaration.child_by_field_name("body")?;
     let mut found = Vec::new();
-    let mut cursor = body.walk();
-    for member in body.named_children(&mut cursor) {
+    for member in body.named_children() {
         if member.kind() != "property_declaration" || is_computed_property(member) {
             continue;
         }
@@ -947,12 +927,10 @@ fn stored_wrapped_type(declaration: Node, source: &str) -> Option<String> {
     let [only] = found.as_slice() else {
         return None;
     };
-    let mut cursor = only.walk();
     let annotation = only
-        .named_children(&mut cursor)
+        .named_children()
         .find(|child| child.kind() == "type_annotation")?;
-    let mut inner = annotation.walk();
-    let written = annotation.named_children(&mut inner).next()?;
+    let written = annotation.named_children().next()?;
     plain_nominal(written, source, &BTreeMap::new())
 }
 
@@ -960,7 +938,7 @@ fn stored_wrapped_type(declaration: Node, source: &str) -> Option<String> {
 fn is_computed_property(node: Node) -> bool {
     node.child_by_field_name("computed_value").is_some()
         || node
-            .named_children(&mut node.walk())
+            .named_children()
             .any(|child| child.kind() == "computed_property")
 }
 
@@ -1016,8 +994,7 @@ pub(crate) fn bindings(scope: Node, source: &str) -> Rc<Bindings> {
 fn compute(scope: Node, source: &str) -> Bindings {
     let mut out = Bindings::new();
     let bounds = generic_bounds(scope, source);
-    let mut cursor = scope.walk();
-    let children: Vec<Node> = scope.named_children(&mut cursor).collect();
+    let children: Vec<Node> = scope.named_children().collect();
     if scope.kind() == "lambda_literal" {
         lambda_parameters(scope, source, &bounds, &mut out);
     } else {
@@ -1062,8 +1039,7 @@ fn compute(scope: Node, source: &str) -> Bindings {
         }
         // Any other pattern binds a name with no type this pass can state:
         // `case let .some(x)`, `catch let e`, a tuple destructuring.
-        let mut walker = node.walk();
-        let mut named: Vec<Node> = node.named_children(&mut walker).collect();
+        let mut named: Vec<Node> = node.named_children().collect();
         if node.kind() == "catch_block" {
             bind(&mut out, "error".to_string(), None);
         }
@@ -1116,19 +1092,8 @@ fn compute(scope: Node, source: &str) -> Bindings {
 }
 
 /// The field `child` occupies on `parent`.
-fn field_of<'a>(parent: Node<'a>, child: Node<'a>) -> Option<&'static str> {
-    let mut cursor = parent.walk();
-    if !cursor.goto_first_child() {
-        return None;
-    }
-    loop {
-        if cursor.node().id() == child.id() {
-            return cursor.field_name();
-        }
-        if !cursor.goto_next_sibling() {
-            return None;
-        }
-    }
+fn field_of<'a>(_parent: Node<'a>, child: Node<'a>) -> Option<&'static str> {
+    child.field_name()
 }
 
 /// Record `name`. The first declaration in source order keeps its type: a later
@@ -1252,14 +1217,12 @@ fn tuple_members(
     name: &str,
     out: &mut Bindings,
 ) {
-    let mut cursor = tuple.walk();
     let mut position = 0usize;
-    for item in tuple.named_children(&mut cursor) {
+    for item in tuple.named_children() {
         if item.kind() != "tuple_type_item" {
             continue;
         }
-        let mut inner = item.walk();
-        let parts: Vec<Node> = item.named_children(&mut inner).collect();
+        let parts: Vec<Node> = item.named_children().collect();
         let (label, written) = match parts.as_slice() {
             [label, written] if label.kind() == "simple_identifier" => {
                 (Some(get_node_text(*label, source)), *written)
@@ -1286,25 +1249,21 @@ fn lambda_parameters(
     out: &mut Bindings,
 ) {
     let mut explicit: Vec<(String, Option<String>)> = Vec::new();
-    let mut cursor = scope.walk();
-    for child in scope.named_children(&mut cursor) {
+    for child in scope.named_children() {
         if child.kind() != "lambda_function_type" {
             continue;
         }
-        let mut inner = child.walk();
-        for list in child.named_children(&mut inner) {
+        for list in child.named_children() {
             if list.kind() != "lambda_function_type_parameters" {
                 continue;
             }
-            let mut params = list.walk();
-            for param in list.named_children(&mut params) {
+            for param in list.named_children() {
                 if param.kind() != "lambda_parameter" {
                     continue;
                 }
                 let mut name = None;
                 let mut ty = None;
-                let mut fields = param.walk();
-                for item in param.named_children(&mut fields) {
+                for item in param.named_children() {
                     if item.kind() == "simple_identifier" && name.is_none() {
                         name = Some(get_node_text(item, source));
                     } else if item.kind() != "simple_identifier" {
@@ -1398,9 +1357,8 @@ fn property(node: Node, source: &str, bounds: &BTreeMap<String, String>, out: &m
                     pending.len() == 1 && child.child_by_field_name("bound_identifier").is_some();
             }
             (_, "type_annotation") => {
-                let mut cursor = child.walk();
                 typed = child
-                    .named_children(&mut cursor)
+                    .named_children()
                     .find_map(|inner| normalize(inner, source, bounds));
             }
             (Some("value"), "simple_identifier") if typed.is_none() && single => {
@@ -1450,8 +1408,7 @@ fn pattern_binding_names(pattern: Node, source: &str) -> Vec<String> {
             names.push(get_node_text(identifier, source));
             continue;
         }
-        let mut cursor = node.walk();
-        let children: Vec<Node> = node.named_children(&mut cursor).collect();
+        let children: Vec<Node> = node.named_children().collect();
         if let [only] = children.as_slice() {
             if only.kind() == "simple_identifier" {
                 names.push(get_node_text(*only, source));
@@ -1513,9 +1470,8 @@ fn initializer_shape(call: Node, source: &str, from: Node, current: &Bindings) -
 /// `store?.snapshot`: tree-sitter-swift drops the `?`, so the source between
 /// the receiver and the member is what says the call is optional.
 fn navigation_is_optional(call: Node, source: &str) -> bool {
-    let mut cursor = call.walk();
     let Some(callee) = call
-        .named_children(&mut cursor)
+        .named_children()
         .find(|child| child.kind() != "call_suffix")
     else {
         return false;
@@ -1564,9 +1520,8 @@ fn method_returns_disagree(index: &FileIndex, ty: &str, method: &str) -> bool {
 /// resolver types by the callee's written return type. A constructor call has
 /// the same spelling and is typed by the constructed type instead.
 fn call_shape(call: Node, source: &str) -> Option<String> {
-    let mut cursor = call.walk();
     let callee = call
-        .named_children(&mut cursor)
+        .named_children()
         .find(|child| child.kind() != "call_suffix")?;
     match callee.kind() {
         "simple_identifier" => Some(get_node_text(callee, source)),
@@ -1593,8 +1548,7 @@ fn collect_bound(pattern: Node, source: &str, out: &mut Vec<String>) {
         if node.kind() == "simple_identifier" && field_of_parent(node) == Some("bound_identifier") {
             out.push(get_node_text(node, source));
         }
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
+        for child in node.named_children() {
             stack.push(child);
         }
     }
@@ -1916,9 +1870,8 @@ fn own_method_call_type(call: Node, source: &str, current: &Bindings) -> Option<
     if swift_is_subscript_call(call) || !call_passes_nothing(call) {
         return None;
     }
-    let mut cursor = call.walk();
     let callee = call
-        .named_children(&mut cursor)
+        .named_children()
         .find(|child| child.kind() != "call_suffix")?;
     if callee.kind() != "simple_identifier" {
         return None;
@@ -1936,15 +1889,13 @@ fn own_method_call_type(call: Node, source: &str, current: &Bindings) -> Option<
 
 /// Whether a call passes no arguments and no trailing closure.
 fn call_passes_nothing(call: Node) -> bool {
-    let mut cursor = call.walk();
     let Some(suffix) = call
-        .named_children(&mut cursor)
+        .named_children()
         .find(|child| child.kind() == "call_suffix")
     else {
         return false;
     };
-    let mut inner = suffix.walk();
-    let mut parts = suffix.named_children(&mut inner);
+    let mut parts = suffix.named_children();
     let first = parts.next();
     first.is_some_and(|args| args.kind() == "value_arguments" && args.named_child_count() == 0)
         && parts.next().is_none()
@@ -1991,8 +1942,7 @@ fn expression_type_unaliased(
                 .or_else(|| constructed_member_type(node, source, &owner, &member))
         }
         "tuple_expression" => {
-            let mut cursor = node.walk();
-            let mut values = node.named_children(&mut cursor);
+            let mut values = node.named_children();
             let only = values.next()?;
             values.next().is_none().then(|| recurse(only)).flatten()
         }
@@ -2001,8 +1951,7 @@ fn expression_type_unaliased(
             // `try? f()` is an Optional: `.map` on it hands the closure the whole
             // collection, so the collection is marked optional.
             let optional = {
-                let mut cursor = node.walk();
-                let found = node.named_children(&mut cursor).any(|child| {
+                let found = node.named_children().any(|child| {
                     child.kind() == "try_operator" && get_node_text(child, source) == "try?"
                 });
                 found
@@ -2040,9 +1989,8 @@ fn expression_type_unaliased(
             if swift_is_subscript_call(node) || !call_passes_nothing(node) {
                 return None;
             }
-            let mut cursor = node.walk();
             let callee = node
-                .named_children(&mut cursor)
+                .named_children()
                 .find(|child| child.kind() != "call_suffix")?;
             // `history.pop()`: a method of the receiver's type, declared in this
             // file, with a written return type.
@@ -2107,9 +2055,8 @@ fn collection_call_type(
     if swift_is_subscript_call(call) {
         return None;
     }
-    let mut cursor = call.walk();
     let callee = call
-        .named_children(&mut cursor)
+        .named_children()
         .find(|child| child.kind() != "call_suffix")?;
     if callee.kind() != "navigation_expression" {
         return None;
@@ -2180,8 +2127,7 @@ fn is_model_context(
     let Some(body) = owner.child_by_field_name("body") else {
         return false;
     };
-    let mut cursor = body.walk();
-    let members: Vec<Node> = body.named_children(&mut cursor).collect();
+    let members: Vec<Node> = body.named_children().collect();
     members.into_iter().any(|member| {
         if member.kind() != "property_declaration" {
             return false;
@@ -2201,12 +2147,10 @@ fn fetched_collection(call: Node, source: &str) -> Option<String> {
     if !file_index(call, source)?.imports.contains("SwiftData") {
         return None;
     }
-    let mut cursor = call.walk();
     let suffix = call
-        .named_children(&mut cursor)
+        .named_children()
         .find(|child| child.kind() == "call_suffix")?;
-    let mut inner = suffix.walk();
-    let mut parts = suffix.named_children(&mut inner);
+    let mut parts = suffix.named_children();
     let arguments = parts
         .next()
         .filter(|args| args.kind() == "value_arguments")?;
@@ -2223,9 +2167,8 @@ fn fetched_collection(call: Node, source: &str) -> Option<String> {
     {
         return None;
     }
-    let mut cursor = constructed.walk();
     let arguments = constructed
-        .named_children(&mut cursor)
+        .named_children()
         .find(|child| child.kind() == "type_arguments")?;
     if arguments.named_child_count() != 1 {
         return None;
@@ -2245,13 +2188,11 @@ fn fetched_collection(call: Node, source: &str) -> Option<String> {
 
 /// `items[0]` is a `call_expression` whose argument list opens with `[`.
 fn swift_is_subscript_call(call: Node) -> bool {
-    let mut cursor = call.walk();
-    for child in call.named_children(&mut cursor) {
+    for child in call.named_children() {
         if child.kind() != "call_suffix" {
             continue;
         }
-        let mut inner = child.walk();
-        for grandchild in child.named_children(&mut inner) {
+        for grandchild in child.named_children() {
             if grandchild.kind() == "value_arguments" {
                 return grandchild.child(0).is_some_and(|open| open.kind() == "[");
             }
@@ -2278,9 +2219,8 @@ fn element_of(collection: &str) -> Option<String> {
 fn element_type(lambda: Node, source: &str) -> Option<String> {
     let suffix = bounded_parent(lambda).filter(|n| n.kind() == "call_suffix")?;
     let call = bounded_parent(suffix).filter(|n| n.kind() == "call_expression")?;
-    let mut cursor = call.walk();
     let callee = call
-        .named_children(&mut cursor)
+        .named_children()
         .find(|child| child.kind() != "call_suffix")?;
     if callee.kind() != "navigation_expression" {
         return None;
@@ -2336,9 +2276,8 @@ fn in_optional_chain(node: Node, source: &str) -> bool {
                 node = target;
             }
             "call_expression" => {
-                let mut cursor = node.walk();
                 let Some(callee) = node
-                    .named_children(&mut cursor)
+                    .named_children()
                     .find(|child| child.kind() != "call_suffix")
                 else {
                     return false;
@@ -2411,31 +2350,27 @@ fn annotated_closure_parameters(
     if patterns != 1 || annotations.len() != 1 {
         return None;
     }
-    let mut cursor = annotations[0].walk();
-    let mut written = annotations[0].named_children(&mut cursor).next()?;
+    let mut written = annotations[0].named_children().next()?;
     written = unwrap_type_wrappers(written)?;
     if in_array {
         if written.kind() != "array_type" {
             return None;
         }
-        let mut inner = written.walk();
-        written = unwrap_type_wrappers(written.named_children(&mut inner).next()?)?;
+        written = unwrap_type_wrappers(written.named_children().next()?)?;
     }
     if let Some((position, count)) = tuple_slot {
         if written.kind() != "tuple_type" {
             return None;
         }
-        let mut items = written.walk();
         let elements: Vec<Node> = written
-            .named_children(&mut items)
+            .named_children()
             .filter(|item| item.kind() == "tuple_type_item")
             .collect();
         if elements.len() != count {
             return None;
         }
-        let mut inner = elements[position].walk();
         let element = elements[position]
-            .named_children(&mut inner)
+            .named_children()
             .filter(|node| node.kind() != "simple_identifier")
             .last()?;
         written = unwrap_type_wrappers(element)?;
@@ -2449,9 +2384,8 @@ fn annotated_closure_parameters(
         if item.kind() != "tuple_type_item" {
             break;
         }
-        let mut inner = item.walk();
         let Some(next) = item
-            .named_children(&mut inner)
+            .named_children()
             .filter(|node| node.kind() != "simple_identifier")
             .last()
         else {
@@ -2466,15 +2400,13 @@ fn annotated_closure_parameters(
     if params.kind() != "tuple_type" {
         return None;
     }
-    let mut cursor = params.walk();
     let mut out = Vec::new();
-    for item in params.named_children(&mut cursor) {
+    for item in params.named_children() {
         if item.kind() != "tuple_type_item" {
             return None;
         }
-        let mut inner = item.walk();
         let ty = item
-            .named_children(&mut inner)
+            .named_children()
             .filter(|node| node.kind() != "simple_identifier")
             .last()
             .and_then(|node| normalize(node, source, bounds));
@@ -2490,8 +2422,7 @@ fn unwrap_type_wrappers(node: Node) -> Option<Node> {
         if !matches!(node.kind(), "optional_type" | "parenthesized_type") {
             return Some(node);
         }
-        let mut cursor = node.walk();
-        node = node.named_children(&mut cursor).next()?;
+        node = node.named_children().next()?;
     }
     note_nesting_cap("swiftscope::unwrap_type_wrappers");
     None
@@ -2517,18 +2448,13 @@ fn function_typed_members(scope: Node, source: &str) -> Vec<String> {
         return Vec::new();
     };
     let mut names = Vec::new();
-    let mut cursor = body.walk();
-    for member in body.named_children(&mut cursor) {
+    for member in body.named_children() {
         if member.kind() != "property_declaration" {
             continue;
         }
-        let mut inner = member.walk();
-        let function_typed = member.named_children(&mut inner).any(|child| {
+        let function_typed = member.named_children().any(|child| {
             child.kind() == "type_annotation" && {
-                let mut types = child.walk();
-                let found = child
-                    .named_children(&mut types)
-                    .any(|ty| is_function_type(ty));
+                let found = child.named_children().any(|ty| is_function_type(ty));
                 found
             }
         });
@@ -2558,9 +2484,8 @@ fn is_function_type_within(node: Node, depth: usize) -> bool {
     match node.kind() {
         "function_type" => true,
         "optional_type" | "implicitly_unwrapped_type" | "parenthesized_type" => {
-            let mut cursor = node.walk();
             let found = node
-                .named_children(&mut cursor)
+                .named_children()
                 .any(|child| is_function_type_within(child, depth + 1));
             found
         }
@@ -2572,19 +2497,16 @@ fn is_function_type_within(node: Node, depth: usize) -> bool {
 /// and for each `where T: P` clause.
 fn generic_bounds(scope: Node, source: &str) -> BTreeMap<String, String> {
     let mut bounds = BTreeMap::new();
-    let mut cursor = scope.walk();
-    for child in scope.named_children(&mut cursor) {
+    for child in scope.named_children() {
         match child.kind() {
             "type_parameters" => {
-                let mut params = child.walk();
-                for param in child.named_children(&mut params) {
+                for param in child.named_children() {
                     if param.kind() != "type_parameter" {
                         continue;
                     }
                     let mut name = None;
                     let mut bound = None;
-                    let mut inner = param.walk();
-                    for item in param.named_children(&mut inner) {
+                    for item in param.named_children() {
                         match item.kind() {
                             "type_identifier" if name.is_none() => {
                                 name = Some(get_node_text(item, source));
@@ -2599,12 +2521,10 @@ fn generic_bounds(scope: Node, source: &str) -> BTreeMap<String, String> {
                 }
             }
             "type_constraints" => {
-                let mut items = child.walk();
-                for constraint in child.named_children(&mut items) {
-                    let mut inner = constraint.walk();
+                for constraint in child.named_children() {
                     let mut name = None;
                     let mut bound = None;
-                    for item in constraint.named_children(&mut inner) {
+                    for item in constraint.named_children() {
                         match item.kind() {
                             "identifier" | "type_identifier" | "user_type" if name.is_none() => {
                                 name = Some(get_node_text(item, source));
@@ -2626,18 +2546,16 @@ fn generic_bounds(scope: Node, source: &str) -> BTreeMap<String, String> {
 
 /// Whether a `user_type` is one bare name, not `Outer.Inner`.
 fn single_segment(node: Node) -> bool {
-    let mut cursor = node.walk();
     let segments = node
-        .named_children(&mut cursor)
+        .named_children()
         .filter(|child| child.kind() == "type_identifier")
         .count();
     segments == 1
 }
 
 fn user_type_name(node: Node, source: &str) -> Option<String> {
-    let mut cursor = node.walk();
     let name = node
-        .named_children(&mut cursor)
+        .named_children()
         .filter(|child| child.kind() == "type_identifier")
         .last()
         .map(|child| get_node_text(child, source));
@@ -2684,12 +2602,10 @@ fn normalize_within(
             }
             // `Array<T>` is `[T]`: one type argument, itself a written type.
             if name == "Array" {
-                let mut cursor = node.walk();
                 let arguments = node
-                    .named_children(&mut cursor)
+                    .named_children()
                     .find(|child| child.kind() == "type_arguments")?;
-                let mut inner = arguments.walk();
-                let mut items = arguments.named_children(&mut inner);
+                let mut items = arguments.named_children();
                 let only = items.next()?;
                 if items.next().is_some() {
                     return None;
@@ -2699,8 +2615,7 @@ fn normalize_within(
             Some(bounds.get(&name).cloned().unwrap_or(name))
         }
         "optional_type" | "implicitly_unwrapped_type" => {
-            let mut cursor = node.walk();
-            let inner = node.named_children(&mut cursor).find_map(normalize)?;
+            let inner = node.named_children().find_map(normalize)?;
             // An optional collection stays marked: `Optional.map` is not the
             // collection's `map`. A wrapped nominal type is still the type.
             Some(if inner.starts_with('[') && !inner.ends_with('?') {
@@ -2710,13 +2625,11 @@ fn normalize_within(
             })
         }
         "opaque_type" | "existential_type" | "parenthesized_type" => {
-            let mut cursor = node.walk();
-            let inner = node.named_children(&mut cursor).find_map(normalize);
+            let inner = node.named_children().find_map(normalize);
             inner
         }
         "array_type" => {
-            let mut cursor = node.walk();
-            let element = node.named_children(&mut cursor).find_map(normalize)?;
+            let element = node.named_children().find_map(normalize)?;
             Some(format!("[{element}]"))
         }
         _ => None,
@@ -2727,26 +2640,25 @@ fn normalize_within(
 mod tests {
     use super::*;
 
+    fn parse_swift_arena(source: &str) -> crate::ast_arena::AstArena {
+        let lang: tree_sitter::Language = tree_sitter_swift::LANGUAGE.into();
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&lang).expect("swift grammar");
+        let tree = parser.parse(source, None).expect("parse");
+        crate::ast_arena::AstArena::lower_unbounded(&tree, "swift", &lang)
+    }
+
     fn bound(source: &str, function: &str) -> Bindings {
         // Node ids are arena addresses, so every parse starts from a clean cache.
         reset();
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&tree_sitter_swift::LANGUAGE.into())
-            .expect("swift grammar");
-        let tree = parser.parse(source, None).expect("parse");
-        let mut stack = vec![tree.root_node()];
-        while let Some(node) = stack.pop() {
+        let arena = parse_swift_arena(source);
+        for node in arena.iter() {
             if node.kind() == "function_declaration"
                 && node
                     .child_by_field_name("name")
                     .is_some_and(|name| get_node_text(name, source) == function)
             {
                 return (*bindings(node, source)).clone();
-            }
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                stack.push(child);
             }
         }
         panic!("no function {function}");
@@ -2755,20 +2667,11 @@ mod tests {
     /// The bindings of the `nth` closure literal in `source`, in source order.
     fn lambda_bound(source: &str, nth: usize) -> Bindings {
         reset();
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&tree_sitter_swift::LANGUAGE.into())
-            .expect("swift grammar");
-        let tree = parser.parse(source, None).expect("parse");
-        let mut lambdas = Vec::new();
-        let mut stack = vec![tree.root_node()];
-        while let Some(node) = stack.pop() {
-            if node.kind() == "lambda_literal" {
-                lambdas.push(node);
-            }
-            let mut cursor = node.walk();
-            stack.extend(node.named_children(&mut cursor));
-        }
+        let arena = parse_swift_arena(source);
+        let mut lambdas: Vec<_> = arena
+            .iter()
+            .filter(|node| node.kind() == "lambda_literal")
+            .collect();
         lambdas.sort_by_key(|node| node.start_byte());
         (*bindings(lambdas[nth], source)).clone()
     }
@@ -3080,24 +2983,16 @@ mod tests {
              struct B {{ func make() -> Pod {{ Pod() }}\n func run() {{ let p = make(); p.w() }} }}"
         );
         reset();
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&tree_sitter_swift::LANGUAGE.into())
-            .expect("swift grammar");
-        let tree = parser.parse(two.as_str(), None).expect("parse");
-        let mut runs = Vec::new();
-        let mut stack = vec![tree.root_node()];
-        while let Some(node) = stack.pop() {
-            if node.kind() == "function_declaration"
-                && node
-                    .child_by_field_name("name")
-                    .is_some_and(|name| get_node_text(name, &two) == "run")
-            {
-                runs.push(node);
-            }
-            let mut cursor = node.walk();
-            stack.extend(node.named_children(&mut cursor));
-        }
+        let arena = parse_swift_arena(two.as_str());
+        let mut runs: Vec<_> = arena
+            .iter()
+            .filter(|node| {
+                node.kind() == "function_declaration"
+                    && node
+                        .child_by_field_name("name")
+                        .is_some_and(|name| get_node_text(name, &two) == "run")
+            })
+            .collect();
         runs.sort_by_key(|node| node.start_byte());
         assert_eq!(runs.len(), 2);
         let types: Vec<Option<String>> = runs
@@ -3267,20 +3162,13 @@ mod tests {
     /// initializer of the binding that introduces `name`.
     fn in_own_initializer(source: &str, name: &str, nth: usize) -> bool {
         reset();
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&tree_sitter_swift::LANGUAGE.into())
-            .expect("swift grammar");
-        let tree = parser.parse(source, None).expect("parse");
-        let mut found = Vec::new();
-        let mut stack = vec![tree.root_node()];
-        while let Some(node) = stack.pop() {
-            if node.kind() == "simple_identifier" && get_node_text(node, source) == name {
-                found.push(node);
-            }
-            let mut cursor = node.walk();
-            stack.extend(node.named_children(&mut cursor));
-        }
+        let arena = parse_swift_arena(source);
+        let mut found: Vec<_> = arena
+            .iter()
+            .filter(|node| {
+                node.kind() == "simple_identifier" && get_node_text(*node, source) == name
+            })
+            .collect();
         found.sort_by_key(|node| node.start_byte());
         use_is_in_own_initializer(found[nth], source, name)
     }
@@ -3362,13 +3250,9 @@ mod tests {
         let source = "typealias Step = Parcel\nextension Host { typealias Entry = Item }\n\
              struct Host { typealias Row = Item }";
         reset();
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&tree_sitter_swift::LANGUAGE.into())
-            .expect("swift grammar");
-        let tree = parser.parse(source, None).expect("parse");
+        let arena = parse_swift_arena(source);
         assert_eq!(
-            declared_aliases(tree.root_node(), source),
+            declared_aliases(arena.root(), source),
             vec!["Entry".to_string(), "Row".to_string(), "Step".to_string()]
         );
     }
@@ -4393,15 +4277,10 @@ mod tests {
         assert_tuple_not_crossed(unicode_and_blank);
     }
 
-    fn with_property(source: &str, name: &str, check: impl Fn(tree_sitter::Node)) {
+    fn with_property(source: &str, name: &str, check: impl Fn(crate::ast_arena::AstNodeRef)) {
         reset();
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&tree_sitter_swift::LANGUAGE.into())
-            .expect("swift grammar");
-        let tree = parser.parse(source, None).expect("parse");
-        let mut stack = vec![tree.root_node()];
-        while let Some(node) = stack.pop() {
+        let arena = parse_swift_arena(source);
+        for node in arena.iter() {
             if node.kind() == "property_declaration" {
                 let text = get_node_text(node, source);
                 if text.contains(&format!("var {name}")) || text.contains(&format!("let {name}")) {
@@ -4409,8 +4288,6 @@ mod tests {
                     return;
                 }
             }
-            let mut cursor = node.walk();
-            stack.extend(node.named_children(&mut cursor));
         }
         panic!("no property {name} in {source}");
     }

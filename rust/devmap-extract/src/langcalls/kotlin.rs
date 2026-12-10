@@ -43,9 +43,9 @@
 
 use super::jvm_dotnet::{receiver_of, record, CallSite};
 use super::scope::receiver_from;
+use crate::ast_arena::AstNodeRef as Node;
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind, ScopeReceiver};
 use crate::treesitter::is_anonymous_callable;
-use tree_sitter::Node;
 
 pub(crate) fn extract_kotlin_call(
     node: Node,
@@ -215,8 +215,7 @@ fn callee_target<'tree>(
 
 /// Whether `node` has a direct child of exactly this kind (an anonymous token).
 fn has_child_kind(node: Node, kind: &str) -> bool {
-    let mut cursor = node.walk();
-    let found = node.children(&mut cursor).any(|child| child.kind() == kind);
+    let found = node.children().any(|child| child.kind() == kind);
     found
 }
 
@@ -264,8 +263,7 @@ pub(crate) fn scope_receivers(root: Node, source: &str) -> Vec<ScopeReceiver> {
                 found.push(scope);
             }
         }
-        let mut cursor = node.walk();
-        worklist.extend(node.named_children(&mut cursor));
+        worklist.extend(node.named_children());
     }
     found.sort_by_key(|scope| (scope.body_start, scope.body_end));
     found
@@ -322,9 +320,8 @@ fn cast_type(parenthesized: Node, source: &str) -> Option<String> {
     if ty.kind() != "user_type" {
         return None;
     }
-    let mut cursor = ty.walk();
     let name = ty
-        .named_children(&mut cursor)
+        .named_children()
         .filter(|child| child.kind() == "identifier")
         .last()?;
     Some(crate::treesitter::get_node_text(name, source))

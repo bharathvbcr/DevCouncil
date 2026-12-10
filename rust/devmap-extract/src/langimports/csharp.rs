@@ -12,12 +12,12 @@
 //! `using Alias = ...;`, and `using static` lookups accurately while failing
 //! closed on `global using` and pre-extraction payloads.
 
+use crate::ast_arena::AstNodeRef as Node;
 use crate::model::{
     CSharpNamespaceScope, CSharpUsingFact, CSharpUsingKind, ExtractedImport, TextRange,
     MAX_CSHARP_NAMESPACE_SCOPES_PER_FILE, MAX_CSHARP_USINGS_PER_FILE,
 };
 use crate::treesitter::{bounded_parent, get_child_text, get_node_text, node_span};
-use tree_sitter::Node;
 
 #[derive(Debug, Default)]
 pub(crate) struct CSharpUsingExtraction {
@@ -59,10 +59,9 @@ fn parse_using_directive(node: Node, source: &str) -> Option<ParsedUsing> {
     if node.kind() != "using_directive" {
         return None;
     }
-    let mut cursor = node.walk();
     let mut is_global = false;
     let mut is_static = false;
-    for child in node.children(&mut cursor) {
+    for child in node.children() {
         match child.kind() {
             "global" => is_global = true,
             "static" => is_static = true,
@@ -76,8 +75,7 @@ fn parse_using_directive(node: Node, source: &str) -> Option<ParsedUsing> {
         .filter(|s| !s.is_empty());
 
     let alias_id = alias_node.map(|n| n.id());
-    let mut named_cursor = node.walk();
-    let target_node = node.named_children(&mut named_cursor).find(|child| {
+    let target_node = node.named_children().find(|child| {
         if Some(child.id()) == alias_id {
             return false;
         }
@@ -179,7 +177,6 @@ pub(crate) fn collect_csharp_usings_and_namespaces(
 ) -> CSharpUsingExtraction {
     let mut out = CSharpUsingExtraction::default();
     let mut stack = vec![root];
-    let mut cursor = root.walk();
     while let Some(node) = stack.pop() {
         match node.kind() {
             "namespace_declaration" => {
@@ -248,17 +245,9 @@ pub(crate) fn collect_csharp_usings_and_namespaces(
             _ => {}
         }
 
-        cursor.reset(node);
         let start_len = stack.len();
-        if cursor.goto_first_child() {
-            loop {
-                stack.push(cursor.node());
-                if !cursor.goto_next_sibling() {
-                    break;
-                }
-            }
-            stack[start_len..].reverse();
-        }
+        stack.extend(node.children());
+        stack[start_len..].reverse();
     }
     out.usings.sort();
     out.usings.dedup();

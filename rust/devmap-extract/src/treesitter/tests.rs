@@ -4251,9 +4251,10 @@ fn kotlin_root_outcome(lost: &crate::kotlinloss::LostScan) -> (usize, ParseOutco
     let mut parser = Parser::new();
     parser.set_language(&language).expect("load grammar");
     let tree = parser.parse(source, None).expect("tree");
+    let arena = crate::ast_arena::AstArena::lower_unbounded(&tree, "kotlin", &language);
     (
         source.len(),
-        parse_outcome_of(tree.root_node(), source, false, false, true, lost),
+        parse_outcome_of(arena.root(), source, false, false, true, lost),
     )
 }
 

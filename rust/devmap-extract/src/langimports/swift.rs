@@ -18,7 +18,7 @@
 //! The module is the first path segment; the member is recorded so
 //! classification can see `Date` as coming from `Foundation`.
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use super::{file_import, named_import};
 use crate::model::ExtractedImport;
@@ -45,8 +45,7 @@ pub(crate) fn extract_import(node: Node, source: &str, imports: &mut Vec<Extract
     }
     let mut kinded = false;
     let mut identifier = None;
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
+    for child in node.children() {
         if IMPORT_KINDS.contains(&child.kind()) {
             kinded = true;
         }

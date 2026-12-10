@@ -7,7 +7,7 @@
 //! header, saw none of these, and called every method public — so a private
 //! method nothing calls was exempt and never reported (measured 2026-10-09).
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use crate::model::{ExtractedSymbol, SymbolKind};
 use crate::treesitter::{bounded_parent, get_node_text, node_span, walk_deadline_passed};
@@ -48,7 +48,7 @@ pub(crate) fn is_exported(node: Node, source: &str, name: &str) -> bool {
     }
     // A bare `private` / `protected` / `public` earlier in the same body sets
     // the default for this `def`; the nearest one wins.
-    let mut sibling = crate::parent_index::prev_named_sibling_of(node);
+    let mut sibling = node.prev_named_sibling();
     while let Some(previous) = sibling {
         if previous.kind() == "identifier" {
             let word = get_node_text(previous, source);
@@ -59,19 +59,17 @@ pub(crate) fn is_exported(node: Node, source: &str, name: &str) -> bool {
                 break;
             }
         }
-        sibling = crate::parent_index::prev_named_sibling_of(previous);
+        sibling = previous.prev_named_sibling();
     }
     // `private :helper, :other` anywhere in the same body.
-    let mut cursor = parent.walk();
-    for statement in parent.named_children(&mut cursor) {
+    for statement in parent.named_children() {
         if !bare_call_method(statement, source).is_some_and(|word| restricts(&word)) {
             continue;
         }
         let Some(arguments) = statement.child_by_field_name("arguments") else {
             continue;
         };
-        let mut inner = arguments.walk();
-        let names_this = arguments.named_children(&mut inner).any(|argument| {
+        let names_this = arguments.named_children().any(|argument| {
             let text = get_node_text(argument, source);
             text.trim_start_matches(':')
                 .trim_matches(|c| c == '"' || c == '\'')
@@ -113,8 +111,7 @@ pub(crate) fn attribute_names(call: Node, source: &str) -> Vec<String> {
     // name every literal argument. A splat or a computed name is not a literal
     // and is skipped, which leaves the send refused rather than misbound.
     let mut names = Vec::new();
-    let mut cursor = arguments.walk();
-    for argument in arguments.named_children(&mut cursor) {
+    for argument in arguments.named_children() {
         if !matches!(
             argument.kind(),
             "simple_symbol" | "delimited_symbol" | "string"
@@ -199,8 +196,7 @@ pub(crate) fn attribute_symbols(
                 }
             }
         }
-        let mut cursor = node.walk();
-        worklist.extend(node.named_children(&mut cursor));
+        worklist.extend(node.named_children());
     }
     found.sort_by_key(|symbol| (symbol.span.start_byte, symbol.qualified_name.clone()));
     found

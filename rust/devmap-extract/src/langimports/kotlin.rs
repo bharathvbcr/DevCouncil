@@ -11,7 +11,7 @@
 //! resolver concern; extracting the specifier is correct either way, and a
 //! specifier that matches no file produces no edge rather than a wrong one.
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use super::{file_import, jvm_dotted_specifier};
 use crate::model::ExtractedImport;
@@ -31,8 +31,7 @@ pub(crate) fn extract_import(node: Node, source: &str, imports: &mut Vec<Extract
     let mut import = file_import(&get_node_text(node, source), specifier, node_span(node));
     // `import a.b.format as fmt`: the grammar puts the alias in an identifier
     // after the dotted name. Without it `fmt(3)` names nothing the file binds.
-    let mut cursor = node.walk();
-    let mut named = node.named_children(&mut cursor);
+    let mut named = node.named_children();
     if let (Some(path), Some(alias)) = (named.next(), named.next()) {
         if path.kind() == "qualified_identifier" && alias.kind() == "identifier" {
             import.alias = Some(get_node_text(alias, source));

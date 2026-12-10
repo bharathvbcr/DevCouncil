@@ -15,8 +15,8 @@
 //! `treesitter.rs`, which is already 5.6k lines and was the single hottest file
 //! in this workspace. The dispatcher below is the only shared surface.
 
+use crate::ast_arena::AstNodeRef as Node;
 use crate::model::{ExtractedCall, ExtractedReference};
-use tree_sitter::Node;
 
 pub(crate) mod csharp;
 pub(crate) mod dart;

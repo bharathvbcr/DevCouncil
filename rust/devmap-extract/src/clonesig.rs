@@ -85,8 +85,8 @@ fn is_comment_kind(kind: &str) -> bool {
 #[cfg(feature = "parse")]
 mod parse_impl {
     use super::*;
+    use crate::ast_arena::AstNodeRef as Node;
     use crate::model::{ExtractedSymbol, SymbolKind};
-    use tree_sitter::Node;
 
     /// Hash the subtree rooted at `node` into a Type-1 and a Type-2 signature.
     ///
@@ -109,7 +109,6 @@ mod parse_impl {
         // the stack. Children are pushed in reverse so `pop` yields tree-sitter
         // pre-order, which makes the hash a function of the tree alone.
         let mut stack = vec![node];
-        let mut cursor = node.walk();
         while let Some(current) = stack.pop() {
             let kind = current.kind();
             if is_comment_kind(kind) {
@@ -129,7 +128,7 @@ mod parse_impl {
                 }
                 continue;
             }
-            let children: Vec<Node> = current.children(&mut cursor).collect();
+            let children: Vec<Node> = current.children().collect();
             stack.extend(children.into_iter().rev());
         }
 
@@ -178,7 +177,6 @@ mod parse_impl {
         let bytes = source.as_bytes();
         let mut hash = FNV_OFFSET_BASIS;
 
-        let mut cursor = node.walk();
         let mut stack = vec![node];
         while let Some(current) = stack.pop() {
             let kind = current.kind();
@@ -199,7 +197,7 @@ mod parse_impl {
                 }
                 continue;
             }
-            let children: Vec<Node> = current.children(&mut cursor).collect();
+            let children: Vec<Node> = current.children().collect();
             stack.extend(children.into_iter().rev());
         }
         Some(hash)

@@ -25,7 +25,7 @@
 
 use std::time::Instant;
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use crate::model::{
     ExtractedSymbol, JvmDeclFact, LocalExtent, PackageScope, ParseOutcome, TextRange,

@@ -15,7 +15,7 @@
 //!
 //! The rule here reads the declaration's own modifier list, never its body.
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use crate::langdecl::Declaration;
 use crate::model::{SymbolKind, WiringKind};
@@ -48,13 +48,11 @@ fn carrier(node: Node) -> Node {
 pub(crate) fn modifier_words(node: Node, source: &str) -> Vec<String> {
     let declaration = carrier(node);
     let mut words = Vec::new();
-    let mut cursor = declaration.walk();
-    for child in declaration.children(&mut cursor) {
+    for child in declaration.children() {
         match child.kind() {
             "modifier" => words.push(get_node_text(child, source).trim().to_string()),
             "modifiers" => {
-                let mut inner = child.walk();
-                for word in child.children(&mut inner) {
+                for word in child.children() {
                     if word.kind().ends_with("annotation") {
                         continue;
                     }
@@ -106,9 +104,8 @@ fn is_csharp_class_member(node: Node) -> bool {
 /// is how it is called.
 fn is_explicit_interface_implementation(node: Node) -> bool {
     let declaration = carrier(node);
-    let mut cursor = declaration.walk();
     let found = declaration
-        .children(&mut cursor)
+        .children()
         .any(|child| child.kind() == "explicit_interface_specifier");
     found
 }
