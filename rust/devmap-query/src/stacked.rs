@@ -67,6 +67,34 @@ use crate::overlay::{OverlayEdge, RoaringBitmap, WorktreeOverlay};
 /// `(generation, repository root, [(path, language)])`: the file list a scope resolves against.
 pub type ScopeInputs = (u32, Option<String>, Vec<(String, String)>);
 
+/// Base generation docstrings paired with an optional delta override for
+/// changed files in a stacked worktree lane.
+pub struct MergedDocstrings {
+    base: Arc<HashMap<String, String>>,
+    delta: Option<DeltaDocstrings>,
+}
+
+struct DeltaDocstrings {
+    overridden_files: HashSet<String>,
+    docstrings: HashMap<String, String>,
+}
+
+impl MergedDocstrings {
+    /// Look up the trimmed non-empty docstring for a symbol in `file_path`.
+    ///
+    /// If `file_path` was modified or tombstoned in the delta lane, only the
+    /// delta's docstrings are consulted (so removed docstrings return `None`
+    /// rather than falling back to the base generation).
+    pub fn get(&self, file_path: &str, qualified_name: &str) -> Option<&str> {
+        if let Some(delta) = &self.delta {
+            if delta.overridden_files.contains(file_path) {
+                return delta.docstrings.get(qualified_name).map(String::as_str);
+            }
+        }
+        self.base.get(qualified_name).map(String::as_str)
+    }
+}
+
 /// Format of both the lease and the published manifest. 2 moved the base into
 /// the lane (`stack/`); a v1 lease named a shared cache entry.
 pub const STACK_FORMAT_VERSION: u32 = 2;
@@ -3095,6 +3123,53 @@ impl StackedStore {
             exts.push(ext.clone());
         }
         Ok(exts)
+    }
+
+    /// Trimmed non-empty docstrings for the base generation merged with delta
+    /// overrides for changed files only.
+    ///
+    /// Reads base docstrings from the base store's generation-keyed cache
+    /// (`latest_docstrings_until`) without cloning the base map, and builds a
+    /// small delta map solely from the lane's `added_extractions`.
+    pub fn merged_docstrings_cancellable(
+        &self,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<MergedDocstrings> {
+        let base = self
+            .base
+            .latest_docstrings_until(&mut || cancel.check().is_err())?
+            .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))?;
+        if !self.has_delta_changes() {
+            return Ok(MergedDocstrings { base, delta: None });
+        }
+        let mut overridden_files = HashSet::new();
+        for path in self.overlay.modified_files.keys() {
+            overridden_files.insert(path.to_string_lossy().into_owned());
+        }
+        for path in &self.overlay.tombstoned_files {
+            overridden_files.insert(path.to_string_lossy().into_owned());
+        }
+        let mut delta_docstrings = HashMap::new();
+        for (path, ext) in &self.overlay.added_extractions {
+            overridden_files.insert(path.clone());
+            for symbol in &ext.symbols {
+                if let Some(doc) = symbol
+                    .docstring
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                {
+                    delta_docstrings.insert(symbol.qualified_name.clone(), doc.to_string());
+                }
+            }
+        }
+        Ok(MergedDocstrings {
+            base,
+            delta: Some(DeltaDocstrings {
+                overridden_files,
+                docstrings: delta_docstrings,
+            }),
+        })
     }
 
     pub fn latest_clone_candidates(&self) -> Result<(Vec<devmap_analyze::CloneCandidate>, usize)> {
@@ -10860,5 +10935,58 @@ mod tests {
         );
 
         let _ = remove_readonly_tree(&root);
+    }
+
+    #[test]
+    fn merged_docstrings_overlays_modified_added_and_removed_docs() {
+        let mut base = HashMap::new();
+        base.insert(
+            "src/base.py::unchanged".to_string(),
+            "Base unchanged doc.".to_string(),
+        );
+        base.insert("src/edited.py::updated".to_string(), "Old doc.".to_string());
+        base.insert(
+            "src/edited.py::stripped".to_string(),
+            "Will be removed.".to_string(),
+        );
+
+        let mut overridden_files = HashSet::new();
+        overridden_files.insert("src/edited.py".to_string());
+        overridden_files.insert("src/added.py".to_string());
+
+        let mut delta_docstrings = HashMap::new();
+        delta_docstrings.insert(
+            "src/edited.py::updated".to_string(),
+            "New delta doc.".to_string(),
+        );
+        delta_docstrings.insert(
+            "src/added.py::brand_new".to_string(),
+            "Brand new doc.".to_string(),
+        );
+
+        let docstrings = MergedDocstrings {
+            base: Arc::new(base),
+            delta: Some(DeltaDocstrings {
+                overridden_files,
+                docstrings: delta_docstrings,
+            }),
+        };
+        assert_eq!(
+            docstrings.get("src/base.py", "src/base.py::unchanged"),
+            Some("Base unchanged doc.")
+        );
+        assert_eq!(
+            docstrings.get("src/edited.py", "src/edited.py::updated"),
+            Some("New delta doc.")
+        );
+        assert_eq!(
+            docstrings.get("src/edited.py", "src/edited.py::stripped"),
+            None,
+            "removed docstring in a modified file must not fall back to base"
+        );
+        assert_eq!(
+            docstrings.get("src/added.py", "src/added.py::brand_new"),
+            Some("Brand new doc.")
+        );
     }
 }
