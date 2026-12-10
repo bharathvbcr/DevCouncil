@@ -1896,7 +1896,25 @@ CREATE INDEX IF NOT EXISTS idx_edge_rows_missing_resolution
  WHERE valid_to IS NULL AND resolution IS NULL;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 33;
+/// v34: store extracted HTTP routes per payload so `cypher`, `routes`,
+/// `shape-check`, `api-impact`, `html`, and `export` can read route nodes
+/// directly from indexed SQLite tables without decoding `file_payloads`.
+pub const MIGRATION_V33_TO_V34: &str = r#"
+CREATE TABLE IF NOT EXISTS payload_routes (
+    payload_id      INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    ord_in_file     INTEGER NOT NULL CHECK (ord_in_file >= 0),
+    node_id         TEXT NOT NULL,
+    path_pattern    TEXT NOT NULL,
+    http_method     TEXT NOT NULL,
+    framework       TEXT NOT NULL,
+    span_start      INTEGER NOT NULL,
+    span_end        INTEGER NOT NULL,
+    middleware_json TEXT,
+    PRIMARY KEY (payload_id, ord_in_file)
+) WITHOUT ROWID;
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 34;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -1943,6 +1961,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (31, 30),
     (32, 30),
     (33, 30),
+    (34, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2029,6 +2048,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V31_TO_V32,
     // v33 adds precomputed edge snapshots and generation status summaries.
     MIGRATION_V32_TO_V33,
+    // v34 adds `payload_routes` for direct indexed route queries.
+    MIGRATION_V33_TO_V34,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

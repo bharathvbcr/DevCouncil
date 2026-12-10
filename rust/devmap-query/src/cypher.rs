@@ -695,6 +695,229 @@ pub fn run(graph: &Value, query: &str, default_limit: usize) -> Value {
     Value::Object(result)
 }
 
+/// Run a Cypher query directly against indexed SQLite tables (`payload_nodes`,
+/// `payload_routes`, `file_rows`, `paths`) and `Store::generation_edges`
+/// without decoding `file_payloads`, reading source files from disk, or
+/// materializing a `serde_json::Value` graph DOM.
+pub fn run_from_store(
+    store: &devmap_store::Store,
+    query: &str,
+    default_limit: usize,
+    cancel: &crate::cancel::Cancel,
+) -> anyhow::Result<Value> {
+    cancel.check()?;
+    store
+        .latest_generation_id()?
+        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
+
+    let pattern = match parse_query(query, default_limit) {
+        Ok(pattern) => pattern,
+        Err(error) => return Ok(error),
+    };
+
+    if !pattern.where_clause.unparsed.is_empty() {
+        return Ok(json!({
+            "ok": false,
+            "code": "unsupported_where",
+            "error": format!(
+                "Unsupported WHERE term(s): {}. Supported: contains(a.name, '…') and \
+        starts with(b.path, '…'), joined by AND. Refusing rather than returning unfiltered rows.",
+                pattern.where_clause.unparsed.join("; ")
+            ),
+            "unparsed_where": pattern.where_clause.unparsed,
+            "recovery": crate::recovery::cypher_syntax_hint(format!(
+                "Use contains(a.name, '...') and/or starts with(b.path, '...') joined by AND. Example: {}",
+                crate::recovery::CYPHER_EXAMPLE_QUERY
+            )),
+        }));
+    }
+
+    let limit = pattern.limit_requested.clamp(1, MAX_ROW_LIMIT);
+    let name_filter = pattern
+        .where_clause
+        .name_filter
+        .as_deref()
+        .map(str::to_lowercase);
+    let path_prefix = pattern.where_clause.path_prefix.as_deref();
+
+    let raw_nodes = store
+        .latest_graph_nodes_until(&mut || cancel.check().is_err())?
+        .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))?;
+    let raw_routes = store
+        .latest_routes_until(&mut || cancel.check().is_err())?
+        .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))?;
+    cancel.check()?;
+
+    struct CypherNode {
+        id: String,
+        name: String,
+        path: String,
+        kind: &'static str,
+    }
+
+    // Merge symbol nodes and route nodes per file in exact `code_graph.rs`
+    // order (files sorted by path; within each file, symbols sorted by
+    // (qualified_name, span_start, span_end) followed by routes in ord_in_file
+    // order), keeping the first node for any duplicate id.
+    let mut nodes: Vec<CypherNode> = Vec::with_capacity(raw_nodes.len() + raw_routes.len());
+    let mut seen_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(raw_nodes.len() + raw_routes.len());
+    let mut ni = 0usize;
+    let mut ri = 0usize;
+    let mut merged = 0usize;
+    while ni < raw_nodes.len() || ri < raw_routes.len() {
+        merged += 1;
+        cancel.check_every(merged)?;
+        let current_path: String = match (raw_nodes.get(ni), raw_routes.get(ri)) {
+            (Some(n), Some(r)) => {
+                if n.path <= r.path {
+                    n.path.clone()
+                } else {
+                    r.path.clone()
+                }
+            }
+            (Some(n), None) => n.path.clone(),
+            (None, Some(r)) => r.path.clone(),
+            (None, None) => break,
+        };
+        while let Some(n) = raw_nodes.get(ni) {
+            if n.path != current_path {
+                break;
+            }
+            ni += 1;
+            if seen_ids.insert(n.id.clone()) {
+                nodes.push(CypherNode {
+                    id: n.id.clone(),
+                    name: n.name.clone(),
+                    path: n.path.clone(),
+                    kind: crate::code_graph::node_kind_label_from_str(&n.kind),
+                });
+            }
+        }
+        while let Some(r) = raw_routes.get(ri) {
+            if r.path != current_path {
+                break;
+            }
+            ri += 1;
+            if seen_ids.insert(r.node_id.clone()) {
+                nodes.push(CypherNode {
+                    id: r.node_id.clone(),
+                    name: format!("{} {}", r.http_method, r.path_pattern),
+                    path: r.path.clone(),
+                    kind: crate::code_graph::node_kind_label(
+                        devmap_extract::model::SymbolKind::Route,
+                    ),
+                });
+            }
+        }
+    }
+    drop(seen_ids);
+    drop(raw_nodes);
+    drop(raw_routes);
+
+    let mut rows: Vec<Value> = Vec::new();
+    let mut total = 0usize;
+
+    if pattern.relationships.is_empty() {
+        for (idx, node) in nodes.iter().enumerate() {
+            cancel.check_every(idx + 1)?;
+            if let Some(needle) = &name_filter {
+                if !node.name.to_lowercase().contains(needle) {
+                    continue;
+                }
+            }
+            total += 1;
+            if rows.len() < limit {
+                rows.push(json!({
+                    "a_id": node.id,
+                    "a_name": node.name,
+                    "a_path": node.path,
+                    "a_kind": node.kind,
+                }));
+            }
+        }
+    } else {
+        let by_id: std::collections::HashMap<&str, &CypherNode> =
+            nodes.iter().map(|node| (node.id.as_str(), node)).collect();
+        let edge_index = store.generation_edges()?;
+        if let Some(edge_index) = edge_index {
+            // Collect, sort, and deduplicate matching edges identically to
+            // `code_graph::graph_core` so row order and multiplicity match 1:1.
+            let mut edge_keys: Vec<(
+                &str,
+                &str,
+                &'static str,
+                &'static str,
+                &'static str,
+                &'static str,
+            )> = Vec::new();
+            for eid in 0..edge_index.len() as u32 {
+                cancel.check_every(eid as usize + 1)?;
+                let kind_label = crate::code_graph::edge_kind_label(edge_index.kind(eid));
+                if !pattern.relationships.iter().any(|k| k == kind_label) {
+                    continue;
+                }
+                let res = edge_index.resolution(eid);
+                edge_keys.push((
+                    edge_index.source_symbol(eid),
+                    edge_index.target_symbol(eid),
+                    kind_label,
+                    crate::code_graph::confidence_label(edge_index.confidence(eid)),
+                    res.kind.label(),
+                    res.source.label(),
+                ));
+            }
+            edge_keys.sort_unstable();
+            edge_keys.dedup_by(|left, right| {
+                (left.0, left.1, left.2, left.3) == (right.0, right.1, right.2, right.3)
+            });
+
+            for (idx, (source, target, kind, _, _, _)) in edge_keys.into_iter().enumerate() {
+                cancel.check_every(idx + 1)?;
+                let (Some(a), Some(b)) = (by_id.get(source), by_id.get(target)) else {
+                    continue;
+                };
+                if let Some(needle) = &name_filter {
+                    if !a.name.to_lowercase().contains(needle) {
+                        continue;
+                    }
+                }
+                if let Some(prefix) = path_prefix {
+                    if !b.path.starts_with(prefix) {
+                        continue;
+                    }
+                }
+                total += 1;
+                if rows.len() < limit {
+                    rows.push(json!({
+                        "a_id": a.id, "a_name": a.name,
+                        "a_path": a.path, "a_kind": a.kind,
+                        "rel": kind,
+                        "b_id": b.id, "b_name": b.name,
+                        "b_path": b.path, "b_kind": b.kind,
+                    }));
+                }
+            }
+        }
+    }
+
+    cancel.check()?;
+    let mut result = Map::new();
+    result.insert("ok".into(), json!(true));
+    result.insert("shown".into(), json!(rows.len()));
+    result.insert("total".into(), json!(total));
+    result.insert("truncated".into(), json!(rows.len() < total));
+    result.insert("limit_requested".into(), json!(pattern.limit_requested));
+    result.insert("limit_applied".into(), json!(limit));
+    result.insert(
+        "limit_capped".into(),
+        json!(limit != pattern.limit_requested),
+    );
+    result.insert("relationships".into(), json!(pattern.relationships));
+    result.insert("rows".into(), json!(rows));
+    Ok(Value::Object(result))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -76,6 +76,8 @@ mod dependencies_are_outbound;
 mod dependencies_attack;
 #[cfg(feature = "parse")]
 mod dependencies_close_attack;
+#[cfg(feature = "parse")]
+mod direct_store_queries_match_legacy;
 mod documentation_visibility;
 #[cfg(feature = "parse")]
 mod dynamic_references_clear_unwired;

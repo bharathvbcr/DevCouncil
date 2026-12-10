@@ -25,10 +25,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         max_file_bytes,
     } = args;
     let store = open_for_read(cli)?.require_plain()?;
-    let graph = devmap_query::graph_core_for_store(&store)?;
     let budget = scan_budget(*max_files, *max_file_bytes);
     let root = repo_root_for(&store, path)?;
-    let impact = devmap_query::api_routes::api_impact(&root, &graph, &budget, route);
+    let impact = devmap_query::api_routes::api_impact_from_store(&root, &store, &budget, route)?;
     if cli.json {
         emit_store_answer(cli, &store, impact)?;
     } else {

@@ -30,8 +30,8 @@ impl std::error::Error for JsonRefusal {}
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let Args { query, limit } = args;
     let store = open_for_read(cli)?.require_plain()?;
-    let graph = devmap_query::graph_core_for_store(&store)?;
-    let result = devmap_query::cypher::run(&graph, query, *limit);
+    let result =
+        devmap_query::cypher::run_from_store(&store, query, *limit, &devmap_query::Cancel::new())?;
     if cli.json {
         let refused_message = (result["ok"].as_bool() == Some(false)).then(|| {
             result["error"]
