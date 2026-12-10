@@ -48,6 +48,8 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let mut digests = crate::digest_cache::BinaryDigests::open(Some(&state_dir));
     let binaries = inventory_devmap_binaries(&root, &mut digests)?;
     let skew = binaries_skew_warning(&binaries);
+    let missing_binary = missing_binary_warning(&binaries);
+    let stale_server = stale_server_warning(&root);
     let mut payload = serde_json::json!({
         "root": root,
         "state_dir": state_dir,
@@ -63,12 +65,12 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         "plugin_dir": devmap_extract::paths::plugin_dir(&root),
         "binaries": binaries,
         "binary_skew_warning": skew,
-        "missing_binary_warning": missing_binary_warning(&binaries),
+        "missing_binary_warning": missing_binary,
         "duplicate_mcp_registration_warning": duplicate_mcp_registration_warning(&root),
         "stray_state_warning": stray_state_warning(),
         "plugin_warning": plugin_warning(),
         "plugin_cleanup_note": plugin_cleanup_note(),
-        "stale_server_warning": stale_server_warning(&root),
+        "stale_server_warning": stale_server,
         "version": env!("CARGO_PKG_VERSION"),
         "build": build_identity_json(),
     });
@@ -88,6 +90,12 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             outln!("{key:<12} {}", payload[key].as_str().unwrap_or(""));
         }
         if let Some(warning) = skew {
+            outln!("warning: {warning}");
+        }
+        if let Some(warning) = missing_binary {
+            outln!("warning: {warning}");
+        }
+        if let Some(warning) = stale_server {
             outln!("warning: {warning}");
         }
         for row in payload["binaries"].as_array().into_iter().flatten() {

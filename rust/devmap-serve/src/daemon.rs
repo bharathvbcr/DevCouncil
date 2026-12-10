@@ -2467,7 +2467,7 @@ impl Daemon {
                             ),
                         }
                     }
-                    if should_retire_for_new_binary(started_as, executable_identity()) {
+                    if should_retire_for_new_binary(&started_as, &executable_identity()) {
                         info!(
                             "devmap binary changed on disk since this daemon started; \
                              retiring so the next client gets the current kernel \

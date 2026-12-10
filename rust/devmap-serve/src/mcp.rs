@@ -935,14 +935,12 @@ and select with repo_path.",
     /// `devmap doctor`'s stale-server warning asks for.
     pub fn binary_replaced(&self) -> Option<String> {
         if !crate::binary_identity::should_retire_for_new_binary(
-            self.started_as,
-            crate::binary_identity::executable_identity(),
+            &self.started_as,
+            &crate::binary_identity::executable_identity(),
         ) {
             return None;
         }
-        let executable = std::env::current_exe()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|_| "the devmap executable".to_string());
+        let executable = self.started_as.display_executable();
         Some(format!(
             "binary_replaced: {executable} changed on disk after this DevMap MCP server \
 (pid {}) started, so its answers would come from the kernel that was replaced. \
@@ -3356,12 +3354,25 @@ fn roots_list_response_seq(id: &Value) -> Option<u64> {
 /// era has no `initialize` at all, and `DiscoverResult` carries no `serverInfo`
 /// field, so `_meta` is the only place a client that never handshook can learn
 /// which build produced its answers.
+static SERVER_BUILD_ID: OnceLock<&'static str> = OnceLock::new();
+
+/// Register the binary's build identifier so MCP `serverInfo` announces it.
+pub fn set_build_id(id: &'static str) {
+    let _ = SERVER_BUILD_ID.set(id);
+}
+
 fn server_info() -> Value {
-    json!({
+    let mut info = json!({
         "name": "devmap",
         "title": "Dev Map code intelligence",
         "version": env!("CARGO_PKG_VERSION")
-    })
+    });
+    if let Some(build_id) = SERVER_BUILD_ID.get() {
+        if let Some(obj) = info.as_object_mut() {
+            obj.insert("buildId".to_string(), json!(build_id));
+        }
+    }
+    info
 }
 
 /// Protocol revisions this server serves under the modern, per-request era.

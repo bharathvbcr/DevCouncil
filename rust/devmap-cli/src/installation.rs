@@ -79,6 +79,35 @@ fn hash_binary(
 /// `digests` is passed in rather than opened here because the two callers
 /// differ on one point: `paths` may leave a memo behind and `doctor` may not.
 /// Stating that at the call site keeps the policy where the contract is.
+/// Resolve the user's home directory, falling back to `USERPROFILE` when
+/// `HOME` is unset or empty (the standard Windows environment).
+pub(crate) fn user_home_dir() -> Option<PathBuf> {
+    resolve_home_from_vars(
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("USERPROFILE").as_deref(),
+    )
+}
+
+fn resolve_home_from_vars(
+    home: Option<&std::ffi::OsStr>,
+    userprofile: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    home.filter(|v| !v.is_empty())
+        .or_else(|| userprofile.filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
+/// Candidate executable filenames for `name` inside a `PATH` directory.
+/// On Windows, check `<name>.exe` first (unless `name` already ends with
+/// `.exe`), then `<name>`.
+fn path_binary_candidates(dir: &Path, name: &str, windows: bool) -> Vec<PathBuf> {
+    if windows && !name.to_ascii_lowercase().ends_with(".exe") {
+        vec![dir.join(format!("{name}.exe")), dir.join(name)]
+    } else {
+        vec![dir.join(name)]
+    }
+}
+
 pub(crate) fn inventory_devmap_binaries(
     root: &Path,
     digests: &mut crate::digest_cache::BinaryDigests,
@@ -93,28 +122,32 @@ pub(crate) fn inventory_devmap_binaries(
             if dir.as_os_str().is_empty() {
                 continue;
             }
-            let candidate = dir.join("devmap");
-            let Ok(resolved) = candidate.canonicalize() else {
-                continue;
-            };
-            let key = resolved.display().to_string();
-            if !seen.insert(key.clone()) {
-                continue;
+            for candidate in path_binary_candidates(&dir, "devmap", cfg!(windows)) {
+                let Ok(resolved) = candidate.canonicalize() else {
+                    continue;
+                };
+                if !resolved.is_file() {
+                    continue;
+                }
+                let key = resolved.display().to_string();
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                let probe = inspect_devmap_identity(&resolved);
+                let hash = hash_binary(&resolved, true, digests, &mut budget);
+                rows.push(serde_json::json!({
+                    "path": key,
+                    "source": "PATH",
+                    "version": probe.version,
+                    "build_id": probe.build_id,
+                    "probe_error": probe.error,
+                    "probe_status": probe.status,
+                    "sha256": hash.sha256,
+                    "sha256_status": hash.status,
+                    "sha256_error": hash.error,
+                    "exists": true,
+                }));
             }
-            let probe = inspect_devmap_identity(&resolved);
-            let hash = hash_binary(&resolved, resolved.is_file(), digests, &mut budget);
-            rows.push(serde_json::json!({
-                "path": key,
-                "source": "PATH",
-                "version": probe.version,
-                "build_id": probe.build_id,
-                "probe_error": probe.error,
-                "probe_status": probe.status,
-                "sha256": hash.sha256,
-                "sha256_status": hash.status,
-                "sha256_error": hash.error,
-                "exists": true,
-            }));
         }
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -138,11 +171,10 @@ pub(crate) fn inventory_devmap_binaries(
         }
     }
     for site in host_mcp_config_paths(root) {
-        if let Some(command) = read_devmap_command_from_site(&site) {
-            let base_dir = site.project_scoped.then_some(root);
+        let base_dir = site.project_scoped.then_some(root);
+        for (label, command) in read_server_commands_from_site(&site, claude::MCP_SERVER_NAME) {
             let resolved = resolve_devmap_command_in(&command, base_dir);
             let key = resolved.display().to_string();
-            let label = site.label;
             if seen.insert(key.clone()) {
                 let probe = inspect_devmap_identity(&resolved);
                 let exists = resolved.is_file();
@@ -170,6 +202,44 @@ pub(crate) fn inventory_devmap_binaries(
     // would publish the memo repeatedly for a single answer.
     digests.save();
     Ok(rows)
+}
+
+/// Unique host-configured MCP binary paths for both `devmap` and `devcouncil`
+/// across all discovered host MCP configs (including `~/.claude.json`
+/// `projects.<repo>.mcpServers`). Consumed by `devcouncil doctor --mcp`.
+pub(crate) fn host_mcp_binary_inventory(root: &Path) -> serde_json::Value {
+    let sites = host_mcp_config_paths(root);
+    let collect = |server_name: &str| -> Vec<serde_json::Value> {
+        let mut rows: Vec<serde_json::Value> = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for site in &sites {
+            // Skip non-loaded plugin bundle sources for live host probing.
+            if site.host.is_none() {
+                continue;
+            }
+            let base_dir = site.project_scoped.then_some(root);
+            for (label, command) in read_server_commands_from_site(site, server_name) {
+                let resolved = resolve_devmap_command_in(&command, base_dir);
+                let key = resolved.display().to_string();
+                if seen.insert(key.clone()) {
+                    rows.push(serde_json::json!({
+                        "path": key,
+                        "command": command,
+                        "source": label,
+                        "exists": resolved.is_file(),
+                    }));
+                } else if let Some(existing) = rows.iter_mut().find(|r| r["path"] == key) {
+                    let source = existing["source"].as_str().unwrap_or("").to_string();
+                    existing["source"] = serde_json::json!(format!("{source},{label}"));
+                }
+            }
+        }
+        rows
+    };
+    serde_json::json!({
+        "devmap": collect(claude::MCP_SERVER_NAME),
+        "devcouncil": collect("devcouncil"),
+    })
 }
 
 /// The host (or Claude Code profile) that loads an MCP config document.
@@ -305,7 +375,7 @@ const PLUGIN_BUNDLE_SOURCES: &[&str] = &[
 ];
 
 fn host_mcp_config_paths(root: &Path) -> Vec<McpConfigSite> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = user_home_dir();
     host_mcp_config_sites(home.as_deref(), root)
 }
 
@@ -1318,7 +1388,7 @@ fn remedy(entry: &HostEntry, word: &str) -> String {
 /// that cannot be parsed, or a word that cannot be judged, is reported as
 /// "could not check", never as clean.
 pub(crate) fn host_command_defect_warning(cwd: &Path) -> Option<String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = user_home_dir();
     // The tree doctor was asked about is the repository: its git top, or itself
     // when it has none; never the home directory.
     let home_canonical = home.as_deref().and_then(|home| home.canonicalize().ok());
@@ -1393,49 +1463,100 @@ fn resolve_on_path(command: &str) -> Option<PathBuf> {
         if dir.as_os_str().is_empty() {
             continue;
         }
-        let candidate = dir.join(command);
-        if candidate.is_file() {
-            return Some(candidate.canonicalize().unwrap_or(candidate));
+        for candidate in path_binary_candidates(&dir, command, cfg!(windows)) {
+            if candidate.is_file() {
+                return Some(candidate.canonicalize().unwrap_or(candidate));
+            }
         }
     }
     None
 }
 
-fn read_devmap_command_from_site(site: &McpConfigSite) -> Option<String> {
-    let text = integrate::read_host_config(&site.path).ok()?;
+/// Extract every `(source_label, command)` entry for `server_name` from an MCP
+/// config site. For JSON configs (`JsonMcpServers`), inspects both top-level
+/// `mcpServers.<server_name>` and per-project `projects.<repo>.mcpServers.<server_name>`
+/// (used by `~/.claude.json`).
+fn read_server_commands_from_site(
+    site: &McpConfigSite,
+    server_name: &str,
+) -> Vec<(String, String)> {
+    let Ok(text) = integrate::read_host_config(&site.path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
     match site.format {
         McpConfigFormat::JsonMcpServers => {
-            let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-            value
-                .pointer("/mcpServers/devmap/command")?
-                .as_str()
-                .map(str::to_string)
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                return out;
+            };
+            if let Some(cmd) = value
+                .get("mcpServers")
+                .and_then(|s| s.get(server_name))
+                .and_then(|e| e.get("command"))
+                .and_then(serde_json::Value::as_str)
+            {
+                out.push((site.label.clone(), cmd.to_string()));
+            }
+            if let Some(projects) = value.get("projects").and_then(serde_json::Value::as_object) {
+                let mut project_keys: Vec<&String> = projects.keys().collect();
+                project_keys.sort();
+                for project_key in project_keys {
+                    if let Some(cmd) = projects
+                        .get(project_key)
+                        .and_then(|p| p.get("mcpServers"))
+                        .and_then(|s| s.get(server_name))
+                        .and_then(|e| e.get("command"))
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        out.push((
+                            format!("{} [project: {project_key}]", site.label),
+                            cmd.to_string(),
+                        ));
+                    }
+                }
+            }
         }
         McpConfigFormat::JsonBareMap => {
-            let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-            value
-                .pointer("/devmap/command")?
-                .as_str()
-                .map(str::to_string)
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(cmd) = value
+                    .get(server_name)
+                    .and_then(|e| e.get("command"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    out.push((site.label.clone(), cmd.to_string()));
+                }
+            }
         }
         McpConfigFormat::TomlMcpServers => {
-            let table: toml::Table = text.parse().ok()?;
-            table
-                .get("mcp_servers")?
-                .get(claude::MCP_SERVER_NAME)?
-                .get("command")?
-                .as_str()
-                .map(str::to_string)
+            if let Ok(table) = text.parse::<toml::Table>() {
+                if let Some(cmd) = table
+                    .get("mcp_servers")
+                    .and_then(|s| s.get(server_name))
+                    .and_then(|e| e.get("command"))
+                    .and_then(toml::Value::as_str)
+                {
+                    out.push((site.label.clone(), cmd.to_string()));
+                }
+            }
         }
         McpConfigFormat::JsonOpenCodeMcp => {
-            let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-            let command = value.pointer("/mcp/devmap/command")?;
-            command
-                .as_str()
-                .or_else(|| command.as_array()?.first()?.as_str())
-                .map(str::to_string)
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(command) = value
+                    .get("mcp")
+                    .and_then(|s| s.get(server_name))
+                    .and_then(|e| e.get("command"))
+                {
+                    if let Some(cmd) = command
+                        .as_str()
+                        .or_else(|| command.as_array()?.first()?.as_str())
+                    {
+                        out.push((site.label.clone(), cmd.to_string()));
+                    }
+                }
+            }
         }
     }
+    out
 }
 
 struct BinaryIdentity {
@@ -1821,7 +1942,7 @@ fn detect_devmap_providers(site: &McpConfigSite) -> Vec<DetectedProvider> {
 /// they stand (a plugin bundle source, a disabled plugin, a project server
 /// rejected by `disabledMcpjsonServers`).
 pub(crate) fn mcp_registration_inventory(root: &Path) -> serde_json::Value {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = user_home_dir();
     mcp_registration_inventory_for(home.as_deref(), root)
 }
 
@@ -2021,8 +2142,7 @@ fn stray_state_dir_without_store(dir: &Path, is_home_devcouncil: bool) -> bool {
 pub(crate) fn stray_state_warning() -> Option<String> {
     let mut hits = Vec::new();
     let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
+    if let Some(home) = user_home_dir() {
         candidates.push((home.join(".devcouncil"), true));
         candidates.push((home.join(".devmap"), false));
     }
@@ -2058,7 +2178,7 @@ pub(crate) fn stray_state_warning() -> Option<String> {
 /// [`plugin_cleanup_note`] and [`codex_trust_warning`] for what it deliberately
 /// leaves out.
 pub(crate) fn plugin_warning() -> Option<String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home = user_home_dir()?;
     let issues = plugin_health(&home).issues;
     (!issues.is_empty()).then(|| issues.join("; "))
 }
@@ -2067,7 +2187,7 @@ pub(crate) fn plugin_warning() -> Option<String> {
 /// missing `hooks.json`. Kept separate from [`plugin_warning`] because
 /// regenerating the Claude plugin bundle does not repair Codex configuration.
 pub(crate) fn codex_trust_warning() -> Option<String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home = user_home_dir()?;
     let issues = codex_trust_issues(&home);
     (!issues.is_empty()).then(|| issues.join("; "))
 }
@@ -2083,7 +2203,7 @@ pub(crate) fn codex_trust_warning() -> Option<String> {
 /// enabled Dev Map plugin's `hooks/hooks.json` has a `SessionEnd` entry. A document that exists but cannot be read is
 /// reported as unchecked, never as clean.
 pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home = user_home_dir()?;
     let config_dir = claude::claude_config_dir(&home);
     let global = claude::claude_global_config(&home);
     let read_json = |path: &Path| -> Result<Option<serde_json::Value>, String> {
@@ -2209,7 +2329,7 @@ pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
 /// Looks where Claude Code would: the active profile's settings.json, the
 /// project's `.claude/settings*.json`, and an enabled plugin's hooks.json.
 pub(crate) fn post_tool_use_matcher_warning(cwd: &Path) -> Option<String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home = user_home_dir()?;
     let config_dir = claude::claude_config_dir(&home);
     let project_settings = cwd.join(".claude");
     let mut documents = vec![
@@ -2334,7 +2454,7 @@ fn is_devmap_post_tool_use_handler(handler: &serde_json::Value) -> bool {
 /// with a remedy (reinstall) that leaves the leftover where it is. Diagnostics
 /// still name them, as housekeeping rather than as a fault.
 pub(crate) fn plugin_cleanup_note() -> Option<String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home = user_home_dir()?;
     let cleanup = plugin_health(&home).cleanup;
     (!cleanup.is_empty()).then(|| cleanup.join("; "))
 }
@@ -2533,215 +2653,8 @@ fn codex_trust_issues(home: &Path) -> Vec<String> {
     issues
 }
 
-/// Parse `ps` elapsed time — `[[dd-]hh:]mm:ss` — into a duration.
-///
-/// In-process on purpose: the caller runs this once per matching line, and the
-/// previous spelling spawned `date` there instead. `None` for anything that is
-/// not that shape, which the caller skips rather than guessing at.
-///
-/// `cfg(unix)` because its only caller is `stale_server_warning`'s unix arm:
-/// there is no `ps` to parse on Windows, so compiling it there left dead code
-/// that `-D warnings` rejected. The tests below carry the same gate.
-#[cfg(unix)]
-fn parse_etime(text: &str) -> Option<std::time::Duration> {
-    let (days, rest) = match text.split_once('-') {
-        Some((days, rest)) => (days.parse::<u64>().ok()?, rest),
-        None => (0, text),
-    };
-    let mut fields = [0u64; 3];
-    let mut count = 0usize;
-    for piece in rest.split(':') {
-        if count == 3 || piece.is_empty() {
-            return None;
-        }
-        fields[count] = piece.parse::<u64>().ok()?;
-        count += 1;
-    }
-    let (hours, minutes, seconds) = match count {
-        3 => (fields[0], fields[1], fields[2]),
-        2 => (0, fields[0], fields[1]),
-        _ => return None,
-    };
-    // `ps` never reports 60+ here; a value that does is a format this parser
-    // does not understand, and inventing a duration from it would silently
-    // mis-age a process.
-    if minutes > 59 || seconds > 59 {
-        return None;
-    }
-    Some(std::time::Duration::from_secs(
-        days * 86_400 + hours * 3_600 + minutes * 60 + seconds,
-    ))
-}
-
-/// Where the stale-server check looks for `ps`: the system's own directories,
-/// never the caller's PATH. `devmap paths` runs in the agent's environment,
-/// where a PATH entry can name a directory inside the repository, and a `ps`
-/// planted there would both run and choose the answer — an empty listing
-/// reads as "no stale servers".
-#[cfg(unix)]
-const PROCESS_INVENTORY_PATH: &str = "/bin:/usr/bin";
-
 pub(crate) fn stale_server_warning(root: &Path) -> Option<String> {
-    // A tail expression, not `return None`: on Windows this arm *is* the whole
-    // body, so the `return` was `clippy::needless_return` on the one platform
-    // that compiles it — and `-D warnings` failed the build there on a line no
-    // other target ever sees. `None` here means "not measured" rather than
-    // "nothing is stale"; the check reads `ps`, which Windows does not have.
-    #[cfg(not(unix))]
-    {
-        let _ = root;
-        None
-    }
-    #[cfg(unix)]
-    {
-        let Ok(exe) = std::env::current_exe() else {
-            return None;
-        };
-        let Ok(meta) = std::fs::metadata(&exe) else {
-            return None;
-        };
-        let Ok(bin_mtime) = meta.modified() else {
-            return None;
-        };
-        stale_servers_along(root, PROCESS_INVENTORY_PATH, bin_mtime)
-    }
-}
-
-/// The stale-server reading with `ps` found along `path_var` by
-/// `dc_proc::resolve_outside`, which also refuses an empty or relative entry
-/// and a candidate inside `root`. A `ps` that cannot be found or is refused
-/// is a check that could not run, and says so.
-#[cfg(unix)]
-fn stale_servers_along(
-    root: &Path,
-    path_var: &str,
-    bin_mtime: std::time::SystemTime,
-) -> Option<String> {
-    let ps = match devmap_extract::subprocess::resolve_outside(
-        std::ffi::OsStr::new("ps"),
-        Some(std::ffi::OsStr::new(path_var)),
-        root,
-    ) {
-        Ok(ps) => ps,
-        Err(failure) => {
-            return Some(format!(
-                "stale-server check unavailable: process inventory could not be read: {failure}"
-            ))
-        }
-    };
-    let mut command = ps.command();
-    // `etime=` (elapsed), not `lstart=` (a local-time wall clock). Two
-    // reasons, both load-bearing:
-    //
-    // 1. `lstart` had to be turned into an instant, and that was done by
-    //    spawning `date -j -f ...` **once per matching line**. The line
-    //    count is the number of running DevMap MCP servers, which is
-    //    unbounded and grows with exactly the thing this tool is for:
-    //    measured 2026-09-12 on this machine, 67 matches meant 67 child
-    //    processes and 2.3-2.8 s inside a function whose own `ps` call is
-    //    budgeted at 500 ms. Each spawn was individually bounded and the
-    //    fan-out was not, so `devmap paths` got slower the more DevMap
-    //    sessions were open.
-    // 2. `date -j -f` is BSD-only. On Linux that child failed, and the
-    //    whole check returned "unavailable" — so it never worked in CI or
-    //    on any Linux host, and said so in a way nothing asserted.
-    //
-    // Elapsed time needs no timezone and no subprocess.
-    command.args(["-axo", "pid=,etime=,command="]);
-    // A deadline is a ceiling, not a cost: `run_bounded` returns the moment
-    // the child exits, so a wider bound is free in the common case and only
-    // widens the worst one.
-    //
-    // 500 ms was not a ceiling here, it was a coin flip. Measured
-    // 2026-09-12 on a developer machine running several agent sessions:
-    // `ps -axo` costs 0.40-0.52 s against 1,900 processes, so the check
-    // lost its own race about a third of the time on a release build and
-    // every time on a debug one — reporting "unavailable" while a genuinely
-    // stale MCP server went unmentioned. A check that usually cannot run is
-    // worse than no check, because its answer reads the same as a clean one
-    // to anything that only looks for a warning string.
-    //
-    // 4 s is ~8x the measured worst case, in the same spirit as the
-    // wall-clock budgets in verify.sh, which are set at ~2.5x measured and
-    // documented as catching a real regression rather than a busy machine.
-    let output =
-        match devmap_extract::subprocess::run_bounded(
-            &mut command,
-            devmap_extract::subprocess::Bounds {
-                deadline: std::time::Duration::from_secs(4),
-                stdout_cap: 4 * 1024 * 1024,
-                stderr_cap: 4096,
-            },
-        ) {
-            Ok(output) if !output.stdout_truncated && !output.stderr_truncated => output,
-            // Two different unavailabilities, and they were reported as one. A
-            // `ps` that never ran is not one that ran slowly; saying it "did not
-            // complete within its bounds" sends the reader looking for a slow
-            // machine.
-            Ok(_) => return Some(
-                "stale-server check unavailable: process inventory did not complete within its \
-                 time/output bounds"
-                    .into(),
-            ),
-            Err(failure) => {
-                return Some(format!(
-                "stale-server check unavailable: process inventory could not be read: {failure}"
-            ))
-            }
-        };
-    // The same conflation one line down from where it was just fixed: a `ps`
-    // that exited nonzero told the caller `None`, which is the answer a
-    // completed clean scan gives. Anything looking for a warning string read
-    // "no stale servers" out of a check that never produced a process list.
-    if !output.status.success() {
-        return Some(format!(
-            "stale-server check unavailable: process inventory exited with {}",
-            output
-                .status
-                .code()
-                .map(|code| code.to_string())
-                .unwrap_or_else(|| "a signal".to_string())
-        ));
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    // No per-line child process here any more: `etime=` is elapsed time
-    // that `parse_etime` reads in process, where this used to ask `ps` for a
-    // local-time `lstart=` and then spawn a `date` per matching line to turn
-    // it into an instant. That fan-out was the cost worth bounding, and
-    // removing it beats capping it.
-    let mut stale = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if !line.contains("devmap") || !line.contains("mcp") {
-            continue;
-        }
-        // `ps -axo pid=,etime=,command=` — `1-02:03:04`, `02:03:04`, `03:04`.
-        let mut parts = line.split_whitespace();
-        let Some(pid) = parts.next() else {
-            continue;
-        };
-        let Some(etime) = parts.next() else {
-            continue;
-        };
-        let Some(elapsed) = parse_etime(etime) else {
-            continue;
-        };
-        let Some(started_at) = std::time::SystemTime::now().checked_sub(elapsed) else {
-            continue;
-        };
-        if started_at < bin_mtime {
-            stale.push(pid.to_string());
-        }
-    }
-    if stale.is_empty() {
-        // Every line was examined, so an empty list is a real answer.
-        return None;
-    }
-    Some(format!(
-        "devmap mcp process(es) started before the installed binary's mtime: pid {}; \
-         restart hosts so they pick up the current binary",
-        stale.join(", ")
-    ))
+    crate::process_inspect::stale_server_warning(root)
 }
 
 #[cfg(test)]
@@ -2750,53 +2663,96 @@ mod tests {
     #[cfg(unix)]
     use std::time::Instant;
 
-    /// `ps` elapsed time, in the three shapes it actually prints.
-    ///
-    /// This replaced a `date` subprocess spawned once per matching line, so it
-    /// is now the only thing standing between a process's age and a wrong
-    /// stale-server verdict.
     #[test]
-    #[cfg(unix)]
-    fn etime_parses_every_shape_ps_prints() {
-        use std::time::Duration;
-        assert_eq!(parse_etime("03:04"), Some(Duration::from_secs(184)));
-        assert_eq!(parse_etime("02:03:04"), Some(Duration::from_secs(7384)));
-        assert_eq!(parse_etime("1-02:03:04"), Some(Duration::from_secs(93_784)));
-        assert_eq!(
-            parse_etime("10-00:00:00"),
-            Some(Duration::from_secs(864_000))
-        );
-        assert_eq!(parse_etime("00:00"), Some(Duration::ZERO));
+    fn path_binary_candidates_matches_devmap_exe_on_windows() {
+        let dir = Path::new("/tools/bin");
+        let win = path_binary_candidates(dir, "devmap", true);
+        assert_eq!(win, vec![dir.join("devmap.exe"), dir.join("devmap")]);
+        let already_exe = path_binary_candidates(dir, "devmap.exe", true);
+        assert_eq!(already_exe, vec![dir.join("devmap.exe")]);
+        let unix = path_binary_candidates(dir, "devmap", false);
+        assert_eq!(unix, vec![dir.join("devmap")]);
     }
 
-    /// Anything that is not that shape yields `None`, never a guessed age.
-    ///
-    /// The caller skips a `None` line. Returning some plausible duration for
-    /// unparseable input would silently mis-age a process and could report a
-    /// live MCP server as stale — or hide one that is.
     #[test]
-    #[cfg(unix)]
-    fn etime_refuses_what_it_does_not_understand() {
-        for bad in [
-            "",
-            ":",
-            "::",
-            "1:2:3:4",
-            "abc",
-            "-",
-            "1-",
-            "-01:02",
-            "01:60",
-            "60:00",
-            "1--02:03:04",
-            "0x10:00",
-            "01:02:",
-            ":01:02",
-            " 01:02",
-            "99999999999999999999:00",
-        ] {
-            assert_eq!(parse_etime(bad), None, "parse_etime({bad:?}) must refuse");
-        }
+    fn user_home_falls_back_to_userprofile_when_home_unset_or_empty() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            resolve_home_from_vars(
+                Some(OsStr::new("/home/alice")),
+                Some(OsStr::new("C:\\Users\\alice"))
+            ),
+            Some(PathBuf::from("/home/alice"))
+        );
+        assert_eq!(
+            resolve_home_from_vars(None, Some(OsStr::new("C:\\Users\\alice"))),
+            Some(PathBuf::from("C:\\Users\\alice"))
+        );
+        assert_eq!(
+            resolve_home_from_vars(Some(OsStr::new("")), Some(OsStr::new("C:\\Users\\alice"))),
+            Some(PathBuf::from("C:\\Users\\alice"))
+        );
+        assert_eq!(resolve_home_from_vars(None, None), None);
+    }
+
+    #[test]
+    fn reads_claude_json_per_project_mcp_servers() {
+        let base =
+            std::env::temp_dir().join(format!("devmap-claude-projects-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cfg = base.join(".claude.json");
+        std::fs::write(
+            &cfg,
+            r#"{
+                "mcpServers": {
+                    "devmap": { "command": "/opt/global/devmap", "args": ["mcp"] }
+                },
+                "projects": {
+                    "/work/repo-a": {
+                        "mcpServers": {
+                            "devmap": { "command": "/opt/repo-a/devmap", "args": ["mcp"] },
+                            "devcouncil": { "command": "/opt/repo-a/devcouncil", "args": ["mcp"] }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let site = McpConfigSite {
+            label: "~/.claude.json".to_string(),
+            path: cfg,
+            format: McpConfigFormat::JsonMcpServers,
+            host: Some(McpHost::ClaudeCode("claude-code".to_string())),
+            plugin: false,
+            claude_project_mcp: false,
+            profile_disables_embedded_devmap: false,
+            project_scoped: false,
+        };
+
+        let devmap_cmds = read_server_commands_from_site(&site, "devmap");
+        assert_eq!(
+            devmap_cmds,
+            vec![
+                (
+                    "~/.claude.json".to_string(),
+                    "/opt/global/devmap".to_string()
+                ),
+                (
+                    "~/.claude.json [project: /work/repo-a]".to_string(),
+                    "/opt/repo-a/devmap".to_string()
+                ),
+            ]
+        );
+        let devcouncil_cmds = read_server_commands_from_site(&site, "devcouncil");
+        assert_eq!(
+            devcouncil_cmds,
+            vec![(
+                "~/.claude.json [project: /work/repo-a]".to_string(),
+                "/opt/repo-a/devcouncil".to_string()
+            )]
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -2929,145 +2885,6 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(2),
             "passive inspection waited for the hung program"
         );
-    }
-
-    /// A scratch repository root and, beside it, a directory holding a `ps`
-    /// stand-in with `script` (none when empty). The stand-in is found by
-    /// passing that directory as the search path, never through PATH: the
-    /// check does not read PATH any more.
-    #[cfg(unix)]
-    fn ps_fixture(label: &str, script: &str) -> (PathBuf, PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
-        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let base = std::env::temp_dir().join(format!(
-            "devmap-ps-{label}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let root = base.join("repo");
-        let bin = base.join("system-bin");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&bin).unwrap();
-        if !script.is_empty() {
-            let ps = bin.join("ps");
-            std::fs::write(&ps, script).unwrap();
-            std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        (base, root, bin)
-    }
-
-    /// A stale-server check that could not run must not answer like one that
-    /// ran and found nothing: a `ps` that exits nonzero, or that is not there,
-    /// is reported as unavailable with its reason, never as `None`.
-    #[cfg(unix)]
-    #[test]
-    fn a_stale_server_check_that_could_not_run_says_so() {
-        for (label, script, expected) in [
-            (
-                "nonzero exit",
-                "#!/bin/sh\necho 'ps: unsupported option' >&2\nexit 1\n",
-                "exited with 1",
-            ),
-            ("not found", "", "could not be read"),
-        ] {
-            let (base, root, bin) = ps_fixture("fail", script);
-            let warning =
-                stale_servers_along(&root, bin.to_str().unwrap(), std::time::SystemTime::now());
-            std::fs::remove_dir_all(&base).unwrap();
-            let warning =
-                warning.unwrap_or_else(|| panic!("{label}: a check that did not run read clean"));
-            assert!(
-                warning.contains("unavailable"),
-                "{label}: a check that did not run must say so: {warning}"
-            );
-            assert!(
-                warning.contains(expected),
-                "{label}: the reason must name what happened: {warning}"
-            );
-        }
-    }
-
-    /// A process list long enough to have been a fan-out problem is now just
-    /// lines: all three hundred rows are examined and named.
-    #[cfg(unix)]
-    #[test]
-    fn a_long_process_list_is_examined_whole() {
-        // `etime` of 99 days, so every row predates the binary mtime given.
-        let (base, root, bin) = ps_fixture(
-            "long",
-            "#!/bin/sh\ni=0\nwhile [ $i -lt 300 ]; do\n  echo \"$((1000+i)) 99-00:00:01 /usr/local/bin/devmap mcp\"\n  i=$((i+1))\ndone\n",
-        );
-        let warning =
-            stale_servers_along(&root, bin.to_str().unwrap(), std::time::SystemTime::now());
-        std::fs::remove_dir_all(&base).unwrap();
-        let warning = warning.expect("expected a stale-server reading");
-        assert!(
-            warning.contains("started before the installed binary's mtime"),
-            "{warning}"
-        );
-        assert!(
-            !warning.contains("capped") && !warning.contains("incomplete"),
-            "nothing caps this scan any more: {warning}"
-        );
-        assert!(
-            warning.contains("1000"),
-            "the pids must be listed: {warning}"
-        );
-        assert!(
-            warning.contains("1299"),
-            "the last pid must be listed: {warning}"
-        );
-    }
-
-    /// The search path the check is given is held to `resolve_outside`'s
-    /// rules: a `ps` inside the repository, or behind a relative entry, is
-    /// refused and never run, and the check says it could not run.
-    #[cfg(unix)]
-    #[test]
-    fn a_ps_inside_the_repository_is_refused_not_run() {
-        let (base, root, _) = ps_fixture("inside", "");
-        let marker = base.join("planted-ps-ran");
-        let planted_dir = root.join("tools").join("bin");
-        std::fs::create_dir_all(&planted_dir).unwrap();
-        let planted = planted_dir.join("ps");
-        std::fs::write(&planted, format!("#!/bin/sh\n: > '{}'\n", marker.display())).unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let inside = stale_servers_along(
-            &root,
-            planted_dir.to_str().unwrap(),
-            std::time::SystemTime::now(),
-        );
-        let relative = stale_servers_along(&root, "tools/bin", std::time::SystemTime::now());
-        let ran = marker.exists();
-        std::fs::remove_dir_all(&base).unwrap();
-        assert!(!ran, "a ps inside the repository ran");
-        for (label, warning) in [("inside", inside), ("relative", relative)] {
-            let warning = warning.unwrap_or_else(|| panic!("{label}: a refused ps read clean"));
-            assert!(
-                warning.contains("unavailable") && warning.contains("could not be read"),
-                "{label}: {warning}"
-            );
-        }
-    }
-
-    /// The system search path is fixed, so the check finds a real `ps` with
-    /// nothing from the caller's environment.
-    #[cfg(unix)]
-    #[test]
-    fn the_system_ps_is_found_without_path() {
-        let (base, root, _) = ps_fixture("system", "");
-        let found = devmap_extract::subprocess::resolve_outside(
-            std::ffi::OsStr::new("ps"),
-            Some(std::ffi::OsStr::new(PROCESS_INVENTORY_PATH)),
-            &root,
-        );
-        std::fs::remove_dir_all(&base).unwrap();
-        let found =
-            found.unwrap_or_else(|failure| panic!("no ps in {PROCESS_INVENTORY_PATH}: {failure}"));
-        assert!(found.path().is_absolute(), "{}", found.path().display());
     }
 
     #[test]
