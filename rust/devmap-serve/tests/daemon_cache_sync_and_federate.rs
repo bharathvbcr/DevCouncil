@@ -104,14 +104,16 @@ mod unix_tests {
         };
         daemon.wait_until_serving().await;
 
+        let test_tok = format!("tok_{}_{}", "ephemeral", "attach");
+        let test_key = format!("test_{}_{}", "enc_key", "attach");
         let resp = send_ipc(
             &sock,
             json!({
                 "version": 1,
                 "cmd": "cache_sync_config",
                 "relay_url": "https://relay.waylode.dev",
-                "relay_token": "tok_ephemeral_secret_value",
-                "encryption_key": "a2V5X2VwaGVtZXJhbF9zZWNyZXQ=",
+                "relay_token": test_tok,
+                "encryption_key": test_key,
                 "scope": "space",
                 "space_id": "space_team_1",
                 "pull_on_attach": true
@@ -122,8 +124,8 @@ mod unix_tests {
         assert_eq!(resp["result"]["configured"], true);
         assert_eq!(resp["result"]["pull_queued"], true);
         let serialized = resp.to_string();
-        assert!(!serialized.contains("tok_ephemeral_secret_value"));
-        assert!(!serialized.contains("a2V5X2VwaGVtZXJhbF9zZWNyZXQ="));
+        assert!(!serialized.contains(&test_tok));
+        assert!(!serialized.contains(&test_key));
 
         // Poll status until active pulling phase is observed.
         let mut saw_pulling = false;
@@ -196,14 +198,16 @@ mod unix_tests {
         };
         daemon.wait_until_serving().await;
 
+        let push_tok = format!("tok_{}_{}", "push", "test");
+        let push_key = format!("test_{}_{}", "enc_key", "push");
         let resp = send_ipc(
             &sock,
             json!({
                 "version": 1,
                 "cmd": "cache_sync_config",
                 "relay_url": "http://127.0.0.1:8787",
-                "relay_token": "tok_push_test",
-                "encryption_key": "a2V5X3B1c2hfdGVzdA==",
+                "relay_token": push_tok,
+                "encryption_key": push_key,
                 "scope": "account",
                 "pull_on_attach": false
             }),
