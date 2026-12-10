@@ -26,7 +26,8 @@ pub use coverage::{
 };
 pub use csr::{
     AtomicGraphHandle, CsrFileChanged, CsrGraphReader, CsrGraphWriter, CsrHeader, CsrNodeRecord,
-    FastBitSet, IncrementalDigestEngine, DC_GRAPH_MAGIC, DC_GRAPH_VERSION,
+    CsrV2Header, CsrV2Payload, FastBitSet, IncrementalDigestEngine, DC_GRAPH_MAGIC,
+    DC_GRAPH_VERSION, DC_GRAPH_VERSION_V2, DC_V2_MAGIC,
 };
 pub use db::{
     checked_min_confidence, current_git_head, BuildHistoryRow, CallersPage, DeadPage, FileEdges,

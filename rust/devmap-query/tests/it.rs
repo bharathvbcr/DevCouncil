@@ -69,6 +69,8 @@ mod coupling_spans_inheritance;
 #[cfg(feature = "parse")]
 mod coverage_loss_artifacts;
 #[cfg(feature = "parse")]
+mod csr_v2_stacked_parity;
+#[cfg(feature = "parse")]
 mod dead_clusters_reach_a_query;
 #[cfg(feature = "parse")]
 mod dependencies_are_outbound;

@@ -844,6 +844,35 @@ impl Store {
             &PayloadTuning::default(),
             excluded_by_policy,
             policy_rule_set,
+            true,
+        )
+    }
+
+    /// [`Self::save_generation_timed_with_policy`] without materializing the
+    /// `.csr` sidecar, for callers (`devmap build`) that write the sidecar
+    /// strictly once post-commit prunes and vacuum finish.
+    #[cfg(feature = "parse")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_generation_timed_with_policy_defer_csr(
+        &self,
+        extractions: &[Extraction],
+        resolution: &ResolutionResult,
+        analysis: &AnalysisSummary,
+        opts: GenerationWriteOpts,
+        head_sha: &str,
+        excluded_by_policy: Option<&[crate::DiscoveryRefusal]>,
+        policy_rule_set: Option<&str>,
+    ) -> Result<(u32, WriteBreakdown)> {
+        self.save_generation_tuned_with_policy(
+            extractions,
+            resolution,
+            analysis,
+            opts,
+            head_sha,
+            &PayloadTuning::default(),
+            excluded_by_policy,
+            policy_rule_set,
+            false,
         )
     }
 
@@ -954,6 +983,7 @@ impl Store {
             tuning,
             None,
             None,
+            true,
         )
     }
 
@@ -969,6 +999,7 @@ impl Store {
         tuning: &PayloadTuning,
         excluded_by_policy: Option<&[crate::DiscoveryRefusal]>,
         policy_rule_set: Option<&str>,
+        write_csr: bool,
     ) -> Result<(u32, WriteBreakdown)> {
         if tuning.threads == 0 {
             return Err(refusal(
@@ -2775,6 +2806,74 @@ impl Store {
             .build_started
             .map(|started| i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX));
 
+        // Persist summary counters inside the same transaction so cold
+        // `devmap status` reads avoid full scans of `generation_nodes`,
+        // `generation_edges`, and `generation_files`.
+        let edge_confidence_mismatches: i64 = {
+            let ladder: String = devmap_resolve::model::ResolutionKind::ALL
+                .iter()
+                .map(|kind| {
+                    format!(
+                        " WHEN '{}' THEN {}",
+                        kind.label(),
+                        kind.confidence().to_millis()
+                    )
+                })
+                .collect();
+            let sql = format!(
+                "SELECT COUNT(*) FROM generation_edges
+                 WHERE generation_id = ?1 AND resolution IS NOT NULL
+                   AND CAST(ROUND(confidence * 1000) AS INTEGER) != CASE resolution{ladder} ELSE -1 END"
+            );
+            tx.query_row(&sql, params![gen_id], |row| row.get(0))?
+        };
+        let edge_resolution_source: Option<&'static str> = if edges > 0 {
+            let stored: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT resolution FROM generation_edges
+                     WHERE generation_id = ?1 ORDER BY ordinal LIMIT 1",
+                    params![gen_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            stored.map(|res| {
+                if res.is_some() {
+                    "stored"
+                } else {
+                    "reconstructed"
+                }
+            })
+        } else {
+            None
+        };
+        let unconverted_payloads: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM file_payloads
+              WHERE typeof(extraction_json) <> 'blob' OR entry_wiring_json IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        let payload_encoding_clean: i64 = i64::from(unconverted_payloads == 0);
+        tx.execute(
+            "INSERT OR REPLACE INTO generation_summary
+             (generation_id, file_count, node_count, edge_count,
+              edge_confidence_mismatches, edge_resolution_source, payload_encoding_clean)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                gen_id,
+                files,
+                symbols,
+                edges,
+                edge_confidence_mismatches,
+                edge_resolution_source,
+                payload_encoding_clean,
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM generation_summary
+              WHERE generation_id NOT IN (SELECT id FROM generations)",
+            [],
+        )?;
+
         tx.execute(
             "INSERT OR REPLACE INTO build_history
              (generation_id, built_at, head_sha, files, symbols, edges,
@@ -2808,6 +2907,13 @@ impl Store {
         {
             let _charge = charge(&mut spent.commit);
             tx.commit()?;
+        }
+        drop(conn);
+        if write_csr && self.db_path.is_some() && !self.read_only {
+            // Best-effort sidecar materialization for direct store writers;
+            // `devmap build` calls `save_generation_timed_with_policy_defer_csr`
+            // and writes the sidecar strictly after prunes and vacuum.
+            let _ = self.write_latest_csr_sidecar();
         }
         spent.attribute_residual(write_started.elapsed().as_secs_f64());
         Ok((gen_id, spent))

@@ -9,6 +9,17 @@ use std::path::Path;
 
 pub const DC_GRAPH_MAGIC: &[u8; 8] = b"DCGRAPH1";
 pub const DC_GRAPH_VERSION: u32 = 1;
+pub const DC_GRAPH_VERSION_V2: u32 = 2;
+pub const DC_V2_MAGIC: &[u8; 8] = b"DCV2EDGE";
+
+/// Sentinel stored in v2 `edge_resolution` column when SQLite `resolution` was NULL.
+pub const CSR_V2_NO_RESOLUTION: u32 = u32::MAX;
+
+/// v2 flag: generation carries stored resolution labels (vs reconstructed).
+pub const CSR_V2_FLAG_HAS_STORED_RESOLUTIONS: u32 = 1 << 0;
+/// v2 flag: generation carries a serialized `AnalysisDisclosure` JSON payload.
+pub const CSR_V2_FLAG_HAS_ANALYSIS: u32 = 1 << 1;
+const CSR_V2_KNOWN_FLAGS: u32 = CSR_V2_FLAG_HAS_STORED_RESOLUTIONS | CSR_V2_FLAG_HAS_ANALYSIS;
 
 /// Fixed-size 32-byte node metadata record.
 #[repr(C)]
@@ -56,6 +67,55 @@ pub struct CsrHeader {
     pub row_offsets_offset: u64,
     pub col_indices_offset: u64,
     pub attributes_offset: u64,
+}
+
+/// Extended v2 header placed immediately after [`CsrHeader`] (at byte offset 80).
+///
+/// Stores offsets and counts for the deduplicated UTF-8 string pool, per-edge
+/// rank/confidence columns in `EdgeOrder::ReadOrder`, bidirectional symbol and
+/// file CSR adjacencies, and optional `AnalysisDisclosure` JSON payload.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CsrV2Header {
+    pub v2_magic: [u8; 8],
+    pub v2_flags: u32,
+    pub symbol_count: u32,
+    pub file_count: u32,
+    pub kind_count: u32,
+    pub resolution_label_count: u32,
+    pub _reserved: u32,
+    pub confidence_mismatches: u64,
+
+    pub string_pool_offset: u64,
+    pub string_pool_len: u64,
+    pub symbol_str_offsets_offset: u64,
+    pub file_str_offsets_offset: u64,
+    pub kind_str_offsets_offset: u64,
+    pub resolution_str_offsets_offset: u64,
+
+    pub edge_source_symbol_offset: u64,
+    pub edge_target_symbol_offset: u64,
+    pub edge_source_file_offset: u64,
+    pub edge_target_file_offset: u64,
+    pub edge_kind_offset: u64,
+    pub edge_resolution_offset: u64,
+    pub edge_confidence_bits_offset: u64,
+
+    pub by_source_symbol_offsets_offset: u64,
+    pub by_source_symbol_ids_offset: u64,
+    pub by_target_symbol_offsets_offset: u64,
+    pub by_target_symbol_ids_offset: u64,
+    pub by_source_file_offsets_offset: u64,
+    pub by_source_file_ids_offset: u64,
+    pub by_target_file_offsets_offset: u64,
+    pub by_target_file_ids_offset: u64,
+
+    pub analysis_offset: u64,
+    pub analysis_len: u64,
+    /// Number of rows in SQLite's `paths` table when the sidecar was written
+    /// (0 if not stamped). Checked on open so raw SQLite surgery deleting a
+    /// `paths` row invalidates the sidecar and falls back to SQLite's refusal.
+    pub db_paths_count: u64,
 }
 
 /// The mapped file changed after it was mapped: it was truncated, extended or
@@ -212,6 +272,35 @@ impl StorageBackend {
     }
 }
 
+struct CsrV2ReaderData {
+    header: CsrV2Header,
+    string_pool: *const u8,
+    string_pool_len: usize,
+    symbol_str_offsets: *const u32,
+    file_str_offsets: *const u32,
+    kind_str_offsets: *const u32,
+    resolution_str_offsets: *const u32,
+    kind_values: Vec<devmap_extract::model::EdgeKind>,
+    resolution_kinds: Vec<devmap_resolve::model::ResolutionKind>,
+    edge_source_symbol: *const u32,
+    edge_target_symbol: *const u32,
+    edge_source_file: *const u32,
+    edge_target_file: *const u32,
+    edge_kind: *const u32,
+    edge_resolution: *const u32,
+    edge_confidence_bits: *const u32,
+    by_source_symbol_offsets: *const u32,
+    by_source_symbol_ids: *const u32,
+    by_target_symbol_offsets: *const u32,
+    by_target_symbol_ids: *const u32,
+    by_source_file_offsets: *const u32,
+    by_source_file_ids: *const u32,
+    by_target_file_offsets: *const u32,
+    by_target_file_ids: *const u32,
+    analysis_ptr: *const u8,
+    analysis_len: usize,
+}
+
 /// Zero-copy CSR graph reader. Provides direct memory slice references with no deserialization.
 pub struct CsrGraphReader {
     _storage: StorageBackend,
@@ -220,6 +309,7 @@ pub struct CsrGraphReader {
     row_offsets: *const u64,
     col_indices: *const u32,
     attributes: *const u16,
+    v2: Option<CsrV2ReaderData>,
 }
 
 // Safety: The memory buffer is immutable once loaded into CsrGraphReader.
@@ -267,8 +357,21 @@ impl CsrGraphReader {
         if &header.magic != DC_GRAPH_MAGIC {
             bail!("Invalid CSR graph magic bytes");
         }
-        if header.version != DC_GRAPH_VERSION {
+        if header.version != DC_GRAPH_VERSION && header.version != DC_GRAPH_VERSION_V2 {
             bail!("Unsupported CSR graph version: {}", header.version);
+        }
+        let is_v2 = header.version == DC_GRAPH_VERSION_V2;
+        let min_section_offset = if is_v2 {
+            header_len + std::mem::size_of::<CsrV2Header>()
+        } else {
+            header_len
+        };
+        if slice.len() < min_section_offset {
+            bail!(
+                "Buffer too small for CSR v{} header: {} bytes",
+                header.version,
+                slice.len()
+            );
         }
 
         let n = usize::try_from(header.node_count)
@@ -298,8 +401,10 @@ impl CsrGraphReader {
                         slice.len()
                     );
                 }
-                if offset < header_len {
-                    bail!("CSR {name} section at {offset} overlaps the {header_len}-byte header");
+                if offset < min_section_offset {
+                    bail!(
+                    "CSR {name} section at {offset} overlaps the {min_section_offset}-byte header"
+                );
                 }
                 if base.wrapping_add(offset) % align != 0 {
                     bail!("CSR {name} section at {offset} is not aligned to {align} bytes");
@@ -364,6 +469,394 @@ impl CsrGraphReader {
         let col_indices = unsafe { slice.as_ptr().add(cols_at) as *const u32 };
         let attributes = unsafe { slice.as_ptr().add(attrs_at) as *const u16 };
 
+        let v2 = if is_v2 {
+            // SAFETY: `slice.len() >= header_len + size_of::<CsrV2Header>()` was
+            // checked above and every bit pattern is a valid `CsrV2Header`.
+            let v2_header = unsafe {
+                std::ptr::read_unaligned(slice.as_ptr().add(header_len) as *const CsrV2Header)
+            };
+            if &v2_header.v2_magic != DC_V2_MAGIC {
+                bail!("Invalid CSR v2 magic bytes");
+            }
+            if (v2_header.v2_flags & !CSR_V2_KNOWN_FLAGS) != 0 {
+                bail!("Unknown CSR v2 flags: {:#x}", v2_header.v2_flags);
+            }
+            if u64::from(v2_header.symbol_count) != header.node_count {
+                bail!(
+                    "CSR v2 symbol_count ({}) does not match header node_count ({})",
+                    v2_header.symbol_count,
+                    header.node_count
+                );
+            }
+            let edge_count_u32 =
+                u32::try_from(header.edge_count).context("CSR v2 edge count exceeds u32::MAX")?;
+            let symbol_count = v2_header.symbol_count as usize;
+            let file_count = v2_header.file_count as usize;
+            let kind_count = v2_header.kind_count as usize;
+            let res_count = v2_header.resolution_label_count as usize;
+            let pool_len = usize::try_from(v2_header.string_pool_len)
+                .context("CSR v2 string pool length does not fit")?;
+            let analysis_len = usize::try_from(v2_header.analysis_len)
+                .context("CSR v2 analysis length does not fit")?;
+
+            let pool_at = section(
+                "v2 string pool",
+                v2_header.string_pool_offset,
+                pool_len,
+                1,
+                1,
+            )?;
+            let sym_off_at = section(
+                "v2 symbol string offsets",
+                v2_header.symbol_str_offsets_offset,
+                symbol_count
+                    .checked_add(1)
+                    .context("symbol offset count overflow")?,
+                std::mem::size_of::<u32>(),
+                std::mem::align_of::<u32>(),
+            )?;
+            let file_off_at = section(
+                "v2 file string offsets",
+                v2_header.file_str_offsets_offset,
+                file_count
+                    .checked_add(1)
+                    .context("file offset count overflow")?,
+                std::mem::size_of::<u32>(),
+                std::mem::align_of::<u32>(),
+            )?;
+            let kind_off_at = section(
+                "v2 kind string offsets",
+                v2_header.kind_str_offsets_offset,
+                kind_count
+                    .checked_add(1)
+                    .context("kind offset count overflow")?,
+                std::mem::size_of::<u32>(),
+                std::mem::align_of::<u32>(),
+            )?;
+            let res_off_at = section(
+                "v2 resolution string offsets",
+                v2_header.resolution_str_offsets_offset,
+                res_count
+                    .checked_add(1)
+                    .context("resolution offset count overflow")?,
+                std::mem::size_of::<u32>(),
+                std::mem::align_of::<u32>(),
+            )?;
+
+            let edge_src_sym_at = section(
+                "v2 edge source_symbol",
+                v2_header.edge_source_symbol_offset,
+                m,
+                std::mem::size_of::<u32>(),
+                std::mem::align_of::<u32>(),
+            )?;
+            let edge_dst_sym_at = section(
+                "v2 edge target_symbol",
+                v2_header.edge_target_symbol_offset,
+                m,
+                std::mem::size_of::<u32>(),
+                std::mem::align_of::<u32>(),
+            )?;
+            let edge_src_file_at = section(
+                "v2 edge source_file",
+                v2_header.edge_source_file_offset,
+                m,
+                std::mem::size_of::<u32>(),
+                std::mem::align_of::<u32>(),
+            )?;
+            let edge_dst_file_at = section(
+                "v2 edge target_file",
+                v2_header.edge_target_file_offset,
+                m,
+                std::mem::size_of::<u32>(),
+                std::mem::align_of::<u32>(),
+            )?;
+            let edge_kind_at = section(
+                "v2 edge kind",
+                v2_header.edge_kind_offset,
+                m,
+                std::mem::size_of::<u32>(),
+                std::mem::align_of::<u32>(),
+            )?;
+            let edge_res_at = section(
+                "v2 edge resolution",
+                v2_header.edge_resolution_offset,
+                m,
+                std::mem::size_of::<u32>(),
+                std::mem::align_of::<u32>(),
+            )?;
+            let edge_conf_at = section(
+                "v2 edge confidence",
+                v2_header.edge_confidence_bits_offset,
+                m,
+                std::mem::size_of::<u32>(),
+                std::mem::align_of::<u32>(),
+            )?;
+
+            let by_src_sym_off_at = section(
+                "v2 by_source_symbol offsets",
+                v2_header.by_source_symbol_offsets_offset,
+                symbol_count + 1,
+                std::mem::size_of::<u32>(),
+                std::mem::align_of::<u32>(),
+            )?;
+            let by_src_sym_ids_at = section(
+                "v2 by_source_symbol ids",
+                v2_header.by_source_symbol_ids_offset,
+                m,
+                std::mem::size_of::<u32>(),
+                std::mem::align_of::<u32>(),
+            )?;
+            let by_dst_sym_off_at = section(
+                "v2 by_target_symbol offsets",
+                v2_header.by_target_symbol_offsets_offset,
+                symbol_count + 1,
+                std::mem::size_of::<u32>(),
+                std::mem::align_of::<u32>(),
+            )?;
+            let by_dst_sym_ids_at = section(
+                "v2 by_target_symbol ids",
+                v2_header.by_target_symbol_ids_offset,
+                m,
+                std::mem::size_of::<u32>(),
+                std::mem::align_of::<u32>(),
+            )?;
+            let by_src_file_off_at = section(
+                "v2 by_source_file offsets",
+                v2_header.by_source_file_offsets_offset,
+                file_count + 1,
+                std::mem::size_of::<u32>(),
+                std::mem::align_of::<u32>(),
+            )?;
+            let by_src_file_ids_at = section(
+                "v2 by_source_file ids",
+                v2_header.by_source_file_ids_offset,
+                m,
+                std::mem::size_of::<u32>(),
+                std::mem::align_of::<u32>(),
+            )?;
+            let by_dst_file_off_at = section(
+                "v2 by_target_file offsets",
+                v2_header.by_target_file_offsets_offset,
+                file_count + 1,
+                std::mem::size_of::<u32>(),
+                std::mem::align_of::<u32>(),
+            )?;
+            let by_dst_file_ids_at = section(
+                "v2 by_target_file ids",
+                v2_header.by_target_file_ids_offset,
+                m,
+                std::mem::size_of::<u32>(),
+                std::mem::align_of::<u32>(),
+            )?;
+            let analysis_at = section(
+                "v2 analysis json",
+                v2_header.analysis_offset,
+                analysis_len,
+                1,
+                1,
+            )?;
+
+            // Validate string pool is UTF-8 once, then validate every string offset table.
+            let pool_bytes = &slice[pool_at..pool_at + pool_len];
+            let pool_str =
+                std::str::from_utf8(pool_bytes).context("CSR v2 string pool is not valid UTF-8")?;
+
+            let validate_str_offsets = |name: &str, at: usize, count: usize| -> Result<&[u32]> {
+                let offs = unsafe {
+                    std::slice::from_raw_parts(slice.as_ptr().add(at) as *const u32, count + 1)
+                };
+                let mut prev = 0u32;
+                for (i, &off) in offs.iter().enumerate() {
+                    if i > 0 && off < prev {
+                        bail!("CSR v2 {name} string offset {i} ({off}) is out of order (< {prev})");
+                    }
+                    let off_usize = off as usize;
+                    if off_usize > pool_len || !pool_str.is_char_boundary(off_usize) {
+                        bail!("CSR v2 {name} string offset {i} ({off}) is out of bounds or not a UTF-8 boundary");
+                    }
+                    prev = off;
+                }
+                Ok(offs)
+            };
+
+            let sym_offs = validate_str_offsets("symbol", sym_off_at, symbol_count)?;
+            let _file_offs = validate_str_offsets("file", file_off_at, file_count)?;
+            let kind_offs = validate_str_offsets("kind", kind_off_at, kind_count)?;
+            let res_offs = validate_str_offsets("resolution", res_off_at, res_count)?;
+
+            // Validate symbols are sorted in ascending byte order for binary search.
+            let mut prev_sym: Option<&str> = None;
+            for rank in 0..symbol_count {
+                let s = &pool_str[sym_offs[rank] as usize..sym_offs[rank + 1] as usize];
+                if let Some(prev) = prev_sym {
+                    if s < prev {
+                        bail!("CSR v2 symbols are not sorted in byte order at rank {rank}");
+                    }
+                }
+                prev_sym = Some(s);
+            }
+
+            // Parse and validate all kind labels and resolution labels once.
+            let mut kind_values = Vec::with_capacity(kind_count);
+            for rank in 0..kind_count {
+                let label = &pool_str[kind_offs[rank] as usize..kind_offs[rank + 1] as usize];
+                let parsed = crate::edge_index::edge_kind_from_stored(label)
+                    .map_err(|e| anyhow::anyhow!("CSR v2 invalid edge kind: {e}"))?;
+                kind_values.push(parsed);
+            }
+            let mut resolution_kinds = Vec::with_capacity(res_count);
+            for rank in 0..res_count {
+                let label = &pool_str[res_offs[rank] as usize..res_offs[rank + 1] as usize];
+                let parsed = crate::edge_index::resolution_kind_from_stored(label)
+                    .map_err(|e| anyhow::anyhow!("CSR v2 invalid resolution kind: {e}"))?;
+                resolution_kinds.push(parsed);
+            }
+
+            // Validate adjacency offset tables and edge id bounds.
+            let validate_adj = |name: &str,
+                                off_at: usize,
+                                ranks: usize,
+                                ids_at: usize|
+             -> Result<()> {
+                let offs = unsafe {
+                    std::slice::from_raw_parts(slice.as_ptr().add(off_at) as *const u32, ranks + 1)
+                };
+                let mut prev = 0u32;
+                for (r, &b) in offs.iter().enumerate() {
+                    let ok = if r == 0 { b == 0 } else { b >= prev };
+                    if !ok || b > edge_count_u32 {
+                        bail!("CSR v2 {name} boundary {r} ({b}) is out of order or past {m} edges");
+                    }
+                    prev = b;
+                }
+                if prev != edge_count_u32 {
+                    bail!("CSR v2 {name} boundaries end at {prev}, expected {m}");
+                }
+                let ids = unsafe {
+                    std::slice::from_raw_parts(slice.as_ptr().add(ids_at) as *const u32, m)
+                };
+                for &eid in ids {
+                    if eid >= edge_count_u32 {
+                        bail!("CSR v2 {name} edge id {eid} out of bounds (>= {m})");
+                    }
+                }
+                Ok(())
+            };
+
+            validate_adj(
+                "by_source_symbol",
+                by_src_sym_off_at,
+                symbol_count,
+                by_src_sym_ids_at,
+            )?;
+            validate_adj(
+                "by_target_symbol",
+                by_dst_sym_off_at,
+                symbol_count,
+                by_dst_sym_ids_at,
+            )?;
+            validate_adj(
+                "by_source_file",
+                by_src_file_off_at,
+                file_count,
+                by_src_file_ids_at,
+            )?;
+            validate_adj(
+                "by_target_file",
+                by_dst_file_off_at,
+                file_count,
+                by_dst_file_ids_at,
+            )?;
+
+            // Validate per-edge column rank bounds.
+            let check_col =
+                |name: &str, at: usize, limit: u32, allow_sentinel: bool| -> Result<()> {
+                    let col = unsafe {
+                        std::slice::from_raw_parts(slice.as_ptr().add(at) as *const u32, m)
+                    };
+                    for &val in col {
+                        if allow_sentinel && val == CSR_V2_NO_RESOLUTION {
+                            continue;
+                        }
+                        if val >= limit {
+                            bail!("CSR v2 {name} rank {val} out of bounds (>= {limit})");
+                        }
+                    }
+                    Ok(())
+                };
+            check_col(
+                "source_symbol",
+                edge_src_sym_at,
+                v2_header.symbol_count,
+                false,
+            )?;
+            check_col(
+                "target_symbol",
+                edge_dst_sym_at,
+                v2_header.symbol_count,
+                false,
+            )?;
+            check_col("source_file", edge_src_file_at, v2_header.file_count, false)?;
+            check_col("target_file", edge_dst_file_at, v2_header.file_count, false)?;
+            check_col("kind", edge_kind_at, v2_header.kind_count, false)?;
+            check_col(
+                "resolution",
+                edge_res_at,
+                v2_header.resolution_label_count,
+                true,
+            )?;
+
+            if (v2_header.v2_flags & CSR_V2_FLAG_HAS_ANALYSIS) != 0 {
+                let analysis_bytes = &slice[analysis_at..analysis_at + analysis_len];
+                let _ = std::str::from_utf8(analysis_bytes)
+                    .context("CSR v2 analysis payload is not valid UTF-8")?;
+            }
+
+            Some(CsrV2ReaderData {
+                header: v2_header,
+                string_pool: unsafe { slice.as_ptr().add(pool_at) },
+                string_pool_len: pool_len,
+                symbol_str_offsets: unsafe { slice.as_ptr().add(sym_off_at) as *const u32 },
+                file_str_offsets: unsafe { slice.as_ptr().add(file_off_at) as *const u32 },
+                kind_str_offsets: unsafe { slice.as_ptr().add(kind_off_at) as *const u32 },
+                resolution_str_offsets: unsafe { slice.as_ptr().add(res_off_at) as *const u32 },
+                kind_values,
+                resolution_kinds,
+                edge_source_symbol: unsafe { slice.as_ptr().add(edge_src_sym_at) as *const u32 },
+                edge_target_symbol: unsafe { slice.as_ptr().add(edge_dst_sym_at) as *const u32 },
+                edge_source_file: unsafe { slice.as_ptr().add(edge_src_file_at) as *const u32 },
+                edge_target_file: unsafe { slice.as_ptr().add(edge_dst_file_at) as *const u32 },
+                edge_kind: unsafe { slice.as_ptr().add(edge_kind_at) as *const u32 },
+                edge_resolution: unsafe { slice.as_ptr().add(edge_res_at) as *const u32 },
+                edge_confidence_bits: unsafe { slice.as_ptr().add(edge_conf_at) as *const u32 },
+                by_source_symbol_offsets: unsafe {
+                    slice.as_ptr().add(by_src_sym_off_at) as *const u32
+                },
+                by_source_symbol_ids: unsafe {
+                    slice.as_ptr().add(by_src_sym_ids_at) as *const u32
+                },
+                by_target_symbol_offsets: unsafe {
+                    slice.as_ptr().add(by_dst_sym_off_at) as *const u32
+                },
+                by_target_symbol_ids: unsafe {
+                    slice.as_ptr().add(by_dst_sym_ids_at) as *const u32
+                },
+                by_source_file_offsets: unsafe {
+                    slice.as_ptr().add(by_src_file_off_at) as *const u32
+                },
+                by_source_file_ids: unsafe { slice.as_ptr().add(by_src_file_ids_at) as *const u32 },
+                by_target_file_offsets: unsafe {
+                    slice.as_ptr().add(by_dst_file_off_at) as *const u32
+                },
+                by_target_file_ids: unsafe { slice.as_ptr().add(by_dst_file_ids_at) as *const u32 },
+                analysis_ptr: unsafe { slice.as_ptr().add(analysis_at) },
+                analysis_len,
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             _storage: storage,
             header,
@@ -371,6 +864,7 @@ impl CsrGraphReader {
             row_offsets,
             col_indices,
             attributes,
+            v2,
         })
     }
 
@@ -472,6 +966,307 @@ impl CsrGraphReader {
         }
         reachable
     }
+
+    /// Whether this reader holds validated CSR v2 bidirectional edge tables and string pools.
+    #[inline(always)]
+    pub fn is_v2(&self) -> bool {
+        self.v2.is_some()
+    }
+
+    #[inline(always)]
+    pub fn format_version(&self) -> u32 {
+        self.header.version
+    }
+
+    #[inline(always)]
+    fn v2(&self) -> &CsrV2ReaderData {
+        self.v2
+            .as_ref()
+            .expect("CsrGraphReader v2 accessor called on v1 reader")
+    }
+
+    #[inline(always)]
+    fn v2_pool_str(&self) -> &str {
+        let v2 = self.v2();
+        unsafe {
+            let bytes = std::slice::from_raw_parts(v2.string_pool, v2.string_pool_len);
+            std::str::from_utf8_unchecked(bytes)
+        }
+    }
+
+    #[inline(always)]
+    fn v2_str_at(&self, offsets: *const u32, rank: u32) -> &str {
+        let pool = self.v2_pool_str();
+        unsafe {
+            let start = *offsets.add(rank as usize) as usize;
+            let end = *offsets.add(rank as usize + 1) as usize;
+            pool.get_unchecked(start..end)
+        }
+    }
+
+    #[inline(always)]
+    pub fn v2_symbol_count(&self) -> usize {
+        self.v2().header.symbol_count as usize
+    }
+
+    #[inline(always)]
+    pub fn v2_file_count(&self) -> usize {
+        self.v2().header.file_count as usize
+    }
+
+    #[inline(always)]
+    pub fn v2_symbol_str(&self, rank: u32) -> &str {
+        debug_assert!((rank as usize) < self.v2_symbol_count());
+        self.v2_str_at(self.v2().symbol_str_offsets, rank)
+    }
+
+    #[inline(always)]
+    pub fn v2_file_str(&self, rank: u32) -> &str {
+        debug_assert!((rank as usize) < self.v2_file_count());
+        self.v2_str_at(self.v2().file_str_offsets, rank)
+    }
+
+    #[inline(always)]
+    pub fn v2_kind_label_str(&self, rank: u32) -> &str {
+        debug_assert!((rank as usize) < self.v2().header.kind_count as usize);
+        self.v2_str_at(self.v2().kind_str_offsets, rank)
+    }
+
+    #[inline(always)]
+    pub fn v2_resolution_label_str(&self, rank: u32) -> &str {
+        debug_assert!((rank as usize) < self.v2().header.resolution_label_count as usize);
+        self.v2_str_at(self.v2().resolution_str_offsets, rank)
+    }
+
+    /// Binary search for `symbol` in the byte-sorted v2 symbol string table.
+    pub fn v2_symbol_rank(&self, symbol: &str) -> Option<u32> {
+        let count = self.v2_symbol_count();
+        let mut lo = 0usize;
+        let mut hi = count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.v2_symbol_str(mid as u32).cmp(symbol) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Some(mid as u32),
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    pub fn v2_edge_source_symbol_rank(&self, id: u32) -> u32 {
+        assert!((id as usize) < self.edge_count());
+        unsafe { *self.v2().edge_source_symbol.add(id as usize) }
+    }
+
+    #[inline(always)]
+    pub fn v2_edge_target_symbol_rank(&self, id: u32) -> u32 {
+        assert!((id as usize) < self.edge_count());
+        unsafe { *self.v2().edge_target_symbol.add(id as usize) }
+    }
+
+    #[inline(always)]
+    pub fn v2_edge_source_file_rank(&self, id: u32) -> u32 {
+        assert!((id as usize) < self.edge_count());
+        unsafe { *self.v2().edge_source_file.add(id as usize) }
+    }
+
+    #[inline(always)]
+    pub fn v2_edge_target_file_rank(&self, id: u32) -> u32 {
+        assert!((id as usize) < self.edge_count());
+        unsafe { *self.v2().edge_target_file.add(id as usize) }
+    }
+
+    #[inline(always)]
+    pub fn v2_edge_kind_rank(&self, id: u32) -> u32 {
+        assert!((id as usize) < self.edge_count());
+        unsafe { *self.v2().edge_kind.add(id as usize) }
+    }
+
+    #[inline(always)]
+    pub fn v2_edge_resolution_rank(&self, id: u32) -> u32 {
+        assert!((id as usize) < self.edge_count());
+        unsafe { *self.v2().edge_resolution.add(id as usize) }
+    }
+
+    #[inline(always)]
+    pub fn v2_edge_confidence(&self, id: u32) -> f32 {
+        assert!((id as usize) < self.edge_count());
+        f32::from_bits(unsafe { *self.v2().edge_confidence_bits.add(id as usize) })
+    }
+
+    #[inline(always)]
+    pub fn v2_edge_source_symbol(&self, id: u32) -> &str {
+        self.v2_symbol_str(self.v2_edge_source_symbol_rank(id))
+    }
+
+    #[inline(always)]
+    pub fn v2_edge_target_symbol(&self, id: u32) -> &str {
+        self.v2_symbol_str(self.v2_edge_target_symbol_rank(id))
+    }
+
+    #[inline(always)]
+    pub fn v2_edge_source_file(&self, id: u32) -> &str {
+        self.v2_file_str(self.v2_edge_source_file_rank(id))
+    }
+
+    #[inline(always)]
+    pub fn v2_edge_target_file(&self, id: u32) -> &str {
+        self.v2_file_str(self.v2_edge_target_file_rank(id))
+    }
+
+    #[inline(always)]
+    pub fn v2_edge_kind(&self, id: u32) -> devmap_extract::model::EdgeKind {
+        self.v2().kind_values[self.v2_edge_kind_rank(id) as usize]
+    }
+
+    #[inline(always)]
+    pub fn v2_edge_kind_label(&self, id: u32) -> &str {
+        self.v2_kind_label_str(self.v2_edge_kind_rank(id))
+    }
+
+    #[inline(always)]
+    pub fn v2_edge_resolution_label(&self, id: u32) -> Option<&str> {
+        let rank = self.v2_edge_resolution_rank(id);
+        if rank == CSR_V2_NO_RESOLUTION {
+            None
+        } else {
+            Some(self.v2_resolution_label_str(rank))
+        }
+    }
+
+    #[inline(always)]
+    pub fn v2_has_stored_resolutions(&self) -> bool {
+        (self.v2().header.v2_flags & CSR_V2_FLAG_HAS_STORED_RESOLUTIONS) != 0
+    }
+
+    #[inline(always)]
+    pub fn v2_edge_resolution(&self, id: u32) -> devmap_resolve::model::Evidence {
+        let v2 = self.v2();
+        if (v2.header.v2_flags & CSR_V2_FLAG_HAS_STORED_RESOLUTIONS) != 0 {
+            let rank = self.v2_edge_resolution_rank(id);
+            if rank != CSR_V2_NO_RESOLUTION {
+                return devmap_resolve::model::Evidence {
+                    kind: v2.resolution_kinds[rank as usize],
+                    source: devmap_resolve::model::ResolutionSource::Stored,
+                };
+            }
+        }
+        devmap_resolve::model::Evidence {
+            kind: if self.v2_edge_source_file_rank(id) == self.v2_edge_target_file_rank(id) {
+                devmap_resolve::model::ResolutionKind::SameFile
+            } else {
+                devmap_resolve::model::ResolutionKind::UniqueGlobal
+            },
+            source: devmap_resolve::model::ResolutionSource::Reconstructed,
+        }
+    }
+
+    #[inline(always)]
+    pub fn v2_confidence_mismatches(&self) -> usize {
+        self.v2().header.confidence_mismatches as usize
+    }
+
+    #[inline(always)]
+    pub fn v2_analysis_json_bytes(&self) -> Option<&[u8]> {
+        let v2 = self.v2();
+        if (v2.header.v2_flags & CSR_V2_FLAG_HAS_ANALYSIS) == 0 {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts(v2.analysis_ptr, v2.analysis_len) })
+    }
+
+    #[inline(always)]
+    pub fn v2_db_paths_count(&self) -> u64 {
+        self.v2.as_ref().map_or(0, |v2| v2.header.db_paths_count)
+    }
+
+    #[inline(always)]
+    fn v2_adj_run(&self, offsets: *const u32, ids: *const u32, ranks: usize, rank: u32) -> &[u32] {
+        let idx = rank as usize;
+        if idx >= ranks {
+            return &[];
+        }
+        unsafe {
+            let start = *offsets.add(idx) as usize;
+            let end = *offsets.add(idx + 1) as usize;
+            std::slice::from_raw_parts(ids.add(start), end - start)
+        }
+    }
+
+    #[inline(always)]
+    pub fn v2_by_source_symbol_run(&self, rank: u32) -> &[u32] {
+        let v2 = self.v2();
+        self.v2_adj_run(
+            v2.by_source_symbol_offsets,
+            v2.by_source_symbol_ids,
+            v2.header.symbol_count as usize,
+            rank,
+        )
+    }
+
+    #[inline(always)]
+    pub fn v2_by_target_symbol_run(&self, rank: u32) -> &[u32] {
+        let v2 = self.v2();
+        self.v2_adj_run(
+            v2.by_target_symbol_offsets,
+            v2.by_target_symbol_ids,
+            v2.header.symbol_count as usize,
+            rank,
+        )
+    }
+
+    #[inline(always)]
+    pub fn v2_by_source_file_run(&self, rank: u32) -> &[u32] {
+        let v2 = self.v2();
+        self.v2_adj_run(
+            v2.by_source_file_offsets,
+            v2.by_source_file_ids,
+            v2.header.file_count as usize,
+            rank,
+        )
+    }
+
+    #[inline(always)]
+    pub fn v2_by_target_file_run(&self, rank: u32) -> &[u32] {
+        let v2 = self.v2();
+        self.v2_adj_run(
+            v2.by_target_file_offsets,
+            v2.by_target_file_ids,
+            v2.header.file_count as usize,
+            rank,
+        )
+    }
+}
+
+/// Optional CSR v2 payload attached to [`CsrGraphWriter`] to emit a full
+/// bidirectional zero-copy graph sidecar.
+pub struct CsrV2Payload {
+    pub has_stored_resolutions: bool,
+    pub confidence_mismatches: u64,
+    pub string_pool: Vec<u8>,
+    pub symbol_str_offsets: Vec<u32>,
+    pub file_str_offsets: Vec<u32>,
+    pub kind_str_offsets: Vec<u32>,
+    pub resolution_str_offsets: Vec<u32>,
+    pub edge_source_symbol: Vec<u32>,
+    pub edge_target_symbol: Vec<u32>,
+    pub edge_source_file: Vec<u32>,
+    pub edge_target_file: Vec<u32>,
+    pub edge_kind: Vec<u32>,
+    pub edge_resolution: Vec<u32>,
+    pub edge_confidence_bits: Vec<u32>,
+    pub by_source_symbol_offsets: Vec<u32>,
+    pub by_source_symbol_ids: Vec<u32>,
+    pub by_target_symbol_offsets: Vec<u32>,
+    pub by_target_symbol_ids: Vec<u32>,
+    pub by_source_file_offsets: Vec<u32>,
+    pub by_source_file_ids: Vec<u32>,
+    pub by_target_file_offsets: Vec<u32>,
+    pub by_target_file_ids: Vec<u32>,
+    pub analysis_json: Option<Vec<u8>>,
+    pub db_paths_count: u64,
 }
 
 /// Builder for constructing flat CSR binary representations.
@@ -479,6 +1274,7 @@ pub struct CsrGraphWriter {
     generation: u64,
     nodes: Vec<CsrNodeRecord>,
     edges: Vec<Vec<(u32, u16)>>, // node_id -> Vec<(target_id, attribute)>
+    v2: Option<CsrV2Payload>,
 }
 
 impl CsrGraphWriter {
@@ -487,7 +1283,13 @@ impl CsrGraphWriter {
             generation,
             nodes: Vec::new(),
             edges: Vec::new(),
+            v2: None,
         }
+    }
+
+    pub fn with_v2_payload(mut self, payload: CsrV2Payload) -> Self {
+        self.v2 = Some(payload);
+        self
     }
 
     pub fn add_node(&mut self, mut record: CsrNodeRecord) -> u32 {
@@ -522,7 +1324,11 @@ impl CsrGraphWriter {
             edge_count += edge_list.len();
         }
 
-        let header_size = 128usize; // padded header
+        let header_size = if self.v2.is_some() {
+            align_8(std::mem::size_of::<CsrHeader>() + std::mem::size_of::<CsrV2Header>())
+        } else {
+            128usize // padded v1 header
+        };
         let nodes_offset = header_size;
         let nodes_size = n * std::mem::size_of::<CsrNodeRecord>();
 
@@ -535,12 +1341,96 @@ impl CsrGraphWriter {
         let attributes_offset = align_8(col_indices_offset + col_indices_size);
         let attributes_size = edge_count * std::mem::size_of::<u16>();
 
-        let total_size = align_8(attributes_offset + attributes_size);
+        let v1_end = align_8(attributes_offset + attributes_size);
+
+        // Compute v2 section layout if present.
+        let v2_layout = self.v2.as_ref().map(|p| {
+            let mut cursor = v1_end;
+            let mut alloc = |bytes: usize| -> usize {
+                let off = align_8(cursor);
+                cursor = off + bytes;
+                off
+            };
+            let string_pool_offset = alloc(p.string_pool.len());
+            let symbol_str_offsets_offset = alloc(p.symbol_str_offsets.len() * 4);
+            let file_str_offsets_offset = alloc(p.file_str_offsets.len() * 4);
+            let kind_str_offsets_offset = alloc(p.kind_str_offsets.len() * 4);
+            let resolution_str_offsets_offset = alloc(p.resolution_str_offsets.len() * 4);
+
+            let edge_source_symbol_offset = alloc(p.edge_source_symbol.len() * 4);
+            let edge_target_symbol_offset = alloc(p.edge_target_symbol.len() * 4);
+            let edge_source_file_offset = alloc(p.edge_source_file.len() * 4);
+            let edge_target_file_offset = alloc(p.edge_target_file.len() * 4);
+            let edge_kind_offset = alloc(p.edge_kind.len() * 4);
+            let edge_resolution_offset = alloc(p.edge_resolution.len() * 4);
+            let edge_confidence_bits_offset = alloc(p.edge_confidence_bits.len() * 4);
+
+            let by_source_symbol_offsets_offset = alloc(p.by_source_symbol_offsets.len() * 4);
+            let by_source_symbol_ids_offset = alloc(p.by_source_symbol_ids.len() * 4);
+            let by_target_symbol_offsets_offset = alloc(p.by_target_symbol_offsets.len() * 4);
+            let by_target_symbol_ids_offset = alloc(p.by_target_symbol_ids.len() * 4);
+            let by_source_file_offsets_offset = alloc(p.by_source_file_offsets.len() * 4);
+            let by_source_file_ids_offset = alloc(p.by_source_file_ids.len() * 4);
+            let by_target_file_offsets_offset = alloc(p.by_target_file_offsets.len() * 4);
+            let by_target_file_ids_offset = alloc(p.by_target_file_ids.len() * 4);
+
+            let analysis_len = p.analysis_json.as_ref().map_or(0, Vec::len);
+            let analysis_offset = alloc(analysis_len);
+
+            let mut v2_flags = 0u32;
+            if p.has_stored_resolutions {
+                v2_flags |= CSR_V2_FLAG_HAS_STORED_RESOLUTIONS;
+            }
+            if p.analysis_json.is_some() {
+                v2_flags |= CSR_V2_FLAG_HAS_ANALYSIS;
+            }
+            let header = CsrV2Header {
+                v2_magic: *DC_V2_MAGIC,
+                v2_flags,
+                symbol_count: p.symbol_str_offsets.len().saturating_sub(1) as u32,
+                file_count: p.file_str_offsets.len().saturating_sub(1) as u32,
+                kind_count: p.kind_str_offsets.len().saturating_sub(1) as u32,
+                resolution_label_count: p.resolution_str_offsets.len().saturating_sub(1) as u32,
+                _reserved: 0,
+                confidence_mismatches: p.confidence_mismatches,
+                string_pool_offset: string_pool_offset as u64,
+                string_pool_len: p.string_pool.len() as u64,
+                symbol_str_offsets_offset: symbol_str_offsets_offset as u64,
+                file_str_offsets_offset: file_str_offsets_offset as u64,
+                kind_str_offsets_offset: kind_str_offsets_offset as u64,
+                resolution_str_offsets_offset: resolution_str_offsets_offset as u64,
+                edge_source_symbol_offset: edge_source_symbol_offset as u64,
+                edge_target_symbol_offset: edge_target_symbol_offset as u64,
+                edge_source_file_offset: edge_source_file_offset as u64,
+                edge_target_file_offset: edge_target_file_offset as u64,
+                edge_kind_offset: edge_kind_offset as u64,
+                edge_resolution_offset: edge_resolution_offset as u64,
+                edge_confidence_bits_offset: edge_confidence_bits_offset as u64,
+                by_source_symbol_offsets_offset: by_source_symbol_offsets_offset as u64,
+                by_source_symbol_ids_offset: by_source_symbol_ids_offset as u64,
+                by_target_symbol_offsets_offset: by_target_symbol_offsets_offset as u64,
+                by_target_symbol_ids_offset: by_target_symbol_ids_offset as u64,
+                by_source_file_offsets_offset: by_source_file_offsets_offset as u64,
+                by_source_file_ids_offset: by_source_file_ids_offset as u64,
+                by_target_file_offsets_offset: by_target_file_offsets_offset as u64,
+                by_target_file_ids_offset: by_target_file_ids_offset as u64,
+                analysis_offset: analysis_offset as u64,
+                analysis_len: analysis_len as u64,
+                db_paths_count: p.db_paths_count,
+            };
+            (header, align_8(cursor))
+        });
+
+        let total_size = v2_layout.map_or(v1_end, |(_, end)| end);
         let mut buffer = vec![0u8; total_size];
 
         let header = CsrHeader {
             magic: *DC_GRAPH_MAGIC,
-            version: DC_GRAPH_VERSION,
+            version: if self.v2.is_some() {
+                DC_GRAPH_VERSION_V2
+            } else {
+                DC_GRAPH_VERSION
+            },
             flags: 0,
             generation: self.generation,
             node_count: n as u64,
@@ -602,6 +1492,128 @@ impl CsrGraphWriter {
                     buffer.as_mut_ptr().add(attributes_offset),
                     attributes_size,
                 );
+            }
+        }
+
+        if let (Some(p), Some((v2_header, _))) = (self.v2.as_ref(), v2_layout) {
+            unsafe {
+                std::ptr::write_unaligned(
+                    buffer.as_mut_ptr().add(std::mem::size_of::<CsrHeader>()) as *mut CsrV2Header,
+                    v2_header,
+                );
+            }
+            let copy_bytes = |buf: &mut [u8], off: u64, src: &[u8]| {
+                if !src.is_empty() {
+                    let start = off as usize;
+                    buf[start..start + src.len()].copy_from_slice(src);
+                }
+            };
+            let copy_u32s = |buf: &mut [u8], off: u64, src: &[u32]| {
+                if !src.is_empty() {
+                    let byte_len = std::mem::size_of_val(src);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src.as_ptr() as *const u8,
+                            buf.as_mut_ptr().add(off as usize),
+                            byte_len,
+                        );
+                    }
+                }
+            };
+            copy_bytes(&mut buffer, v2_header.string_pool_offset, &p.string_pool);
+            copy_u32s(
+                &mut buffer,
+                v2_header.symbol_str_offsets_offset,
+                &p.symbol_str_offsets,
+            );
+            copy_u32s(
+                &mut buffer,
+                v2_header.file_str_offsets_offset,
+                &p.file_str_offsets,
+            );
+            copy_u32s(
+                &mut buffer,
+                v2_header.kind_str_offsets_offset,
+                &p.kind_str_offsets,
+            );
+            copy_u32s(
+                &mut buffer,
+                v2_header.resolution_str_offsets_offset,
+                &p.resolution_str_offsets,
+            );
+            copy_u32s(
+                &mut buffer,
+                v2_header.edge_source_symbol_offset,
+                &p.edge_source_symbol,
+            );
+            copy_u32s(
+                &mut buffer,
+                v2_header.edge_target_symbol_offset,
+                &p.edge_target_symbol,
+            );
+            copy_u32s(
+                &mut buffer,
+                v2_header.edge_source_file_offset,
+                &p.edge_source_file,
+            );
+            copy_u32s(
+                &mut buffer,
+                v2_header.edge_target_file_offset,
+                &p.edge_target_file,
+            );
+            copy_u32s(&mut buffer, v2_header.edge_kind_offset, &p.edge_kind);
+            copy_u32s(
+                &mut buffer,
+                v2_header.edge_resolution_offset,
+                &p.edge_resolution,
+            );
+            copy_u32s(
+                &mut buffer,
+                v2_header.edge_confidence_bits_offset,
+                &p.edge_confidence_bits,
+            );
+            copy_u32s(
+                &mut buffer,
+                v2_header.by_source_symbol_offsets_offset,
+                &p.by_source_symbol_offsets,
+            );
+            copy_u32s(
+                &mut buffer,
+                v2_header.by_source_symbol_ids_offset,
+                &p.by_source_symbol_ids,
+            );
+            copy_u32s(
+                &mut buffer,
+                v2_header.by_target_symbol_offsets_offset,
+                &p.by_target_symbol_offsets,
+            );
+            copy_u32s(
+                &mut buffer,
+                v2_header.by_target_symbol_ids_offset,
+                &p.by_target_symbol_ids,
+            );
+            copy_u32s(
+                &mut buffer,
+                v2_header.by_source_file_offsets_offset,
+                &p.by_source_file_offsets,
+            );
+            copy_u32s(
+                &mut buffer,
+                v2_header.by_source_file_ids_offset,
+                &p.by_source_file_ids,
+            );
+            copy_u32s(
+                &mut buffer,
+                v2_header.by_target_file_offsets_offset,
+                &p.by_target_file_offsets,
+            );
+            copy_u32s(
+                &mut buffer,
+                v2_header.by_target_file_ids_offset,
+                &p.by_target_file_ids,
+            );
+            if let Some(analysis) = p.analysis_json.as_deref() {
+                copy_bytes(&mut buffer, v2_header.analysis_offset, analysis);
             }
         }
 

@@ -10,8 +10,9 @@ pub mod sqlite_v30;
 
 pub use bitset::FastBitSet;
 pub use graph::{
-    CsrFileChanged, CsrGraphReader, CsrGraphWriter, CsrHeader, CsrNodeRecord, DC_GRAPH_MAGIC,
-    DC_GRAPH_VERSION,
+    CsrFileChanged, CsrGraphReader, CsrGraphWriter, CsrHeader, CsrNodeRecord, CsrV2Header,
+    CsrV2Payload, CSR_V2_FLAG_HAS_ANALYSIS, CSR_V2_FLAG_HAS_STORED_RESOLUTIONS,
+    CSR_V2_NO_RESOLUTION, DC_GRAPH_MAGIC, DC_GRAPH_VERSION, DC_GRAPH_VERSION_V2, DC_V2_MAGIC,
 };
 pub use handle::AtomicGraphHandle;
 pub use sqlite_v30::IncrementalDigestEngine;

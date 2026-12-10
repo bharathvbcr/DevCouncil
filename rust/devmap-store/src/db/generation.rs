@@ -767,6 +767,32 @@ impl Store {
         Self::resolver_stamp_on(&conn)
     }
 
+    fn classify_resolver_stamp(row: StampRow) -> ResolverStamp {
+        let (valid, keys, kind, prefix, length) = row;
+        if valid != Some(1) {
+            return ResolverStamp::Unreadable;
+        }
+        match (keys.unwrap_or(0), kind.as_deref()) {
+            (0, _) => ResolverStamp::Unrecorded,
+            (1, Some("text")) => {
+                let current = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
+                let stored = prefix.unwrap_or_default();
+                if usize::try_from(length.unwrap_or(0)).ok() == Some(stored.chars().count())
+                    && stored == current
+                {
+                    ResolverStamp::Current
+                } else {
+                    match (unsigned_epoch(&stored), unsigned_epoch(current)) {
+                        (Some(stored), Some(current)) if stored < current => ResolverStamp::Older,
+                        (Some(stored), Some(current)) if stored > current => ResolverStamp::Newer,
+                        _ => ResolverStamp::Different,
+                    }
+                }
+            }
+            _ => ResolverStamp::Malformed,
+        }
+    }
+
     fn resolver_stamp_on(conn: &rusqlite::Connection) -> Result<ResolverStamp> {
         // `json_each` lists a duplicated key once per occurrence, so the count
         // sees what `json_extract` would silently resolve. Only a bounded prefix
@@ -797,31 +823,10 @@ impl Store {
                 },
             )
             .optional()?;
-        let Some((valid, keys, kind, prefix, length)) = row else {
+        let Some(row) = row else {
             return Ok(ResolverStamp::Current);
         };
-        if valid != Some(1) {
-            return Ok(ResolverStamp::Unreadable);
-        }
-        Ok(match (keys.unwrap_or(0), kind.as_deref()) {
-            (0, _) => ResolverStamp::Unrecorded,
-            (1, Some("text")) => {
-                let current = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
-                let stored = prefix.unwrap_or_default();
-                if usize::try_from(length.unwrap_or(0)).ok() == Some(stored.chars().count())
-                    && stored == current
-                {
-                    ResolverStamp::Current
-                } else {
-                    match (unsigned_epoch(&stored), unsigned_epoch(current)) {
-                        (Some(stored), Some(current)) if stored < current => ResolverStamp::Older,
-                        (Some(stored), Some(current)) if stored > current => ResolverStamp::Newer,
-                        _ => ResolverStamp::Different,
-                    }
-                }
-            }
-            _ => ResolverStamp::Malformed,
-        })
+        Ok(Self::classify_resolver_stamp(row))
     }
 
     /// Whether the extractor that wrote the latest generation's payloads is the
@@ -1078,6 +1083,33 @@ impl Store {
         Ok(Some(summary))
     }
 
+    /// Number of indexed files in the latest generation, read in O(1) from
+    /// `generation_summary` when available (falling back to `COUNT(*)`).
+    pub fn latest_generation_file_count(&self) -> Result<Option<usize>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+            return Ok(None);
+        };
+        if Self::relation_is_table(&snapshot, "generation_summary")? {
+            if let Some(count) = snapshot
+                .query_row(
+                    "SELECT file_count FROM generation_summary WHERE generation_id = ?1",
+                    params![generation],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+            {
+                return Ok(Some(count.max(0) as usize));
+            }
+        }
+        let count: i64 = snapshot.query_row(
+            "SELECT COUNT(*) FROM generation_files WHERE generation_id = ?1",
+            params![generation],
+            |row| row.get(0),
+        )?;
+        Ok(Some(count.max(0) as usize))
+    }
+
     /// Node and edge counts for `generation`, counted at most once.
     ///
     /// See [`Store::generation_counts`] for why the generation id is a
@@ -1094,6 +1126,26 @@ impl Store {
                 if cached == generation {
                     return Ok((nodes, edges));
                 }
+            }
+        }
+        if Self::relation_is_table(snapshot, "generation_summary")? {
+            if let Some((nodes, edges)) = snapshot
+                .query_row(
+                    "SELECT node_count, edge_count FROM generation_summary WHERE generation_id = ?1",
+                    params![generation],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?.max(0) as usize,
+                            row.get::<_, i64>(1)?.max(0) as usize,
+                        ))
+                    },
+                )
+                .optional()?
+            {
+                if let Ok(mut cache) = self.generation_counts.lock() {
+                    *cache = Some((generation, nodes, edges));
+                }
+                return Ok((nodes, edges));
             }
         }
         let nodes: usize = snapshot.query_row(
@@ -1809,6 +1861,18 @@ generation {latest}; run `devmap status` to re-verify",
             gate: &self.lazy_walk,
             failure: None,
         };
+        // A zero budget can never finish a tree walk; avoid spawning and
+        // joining a thread just to time out immediately (unless a test probe or
+        // spawn-failure hook is installed to observe cancellation/spawn errors).
+        #[cfg(test)]
+        let short_circuit_zero = budget.is_zero() && probe.is_none() && !fail_spawn;
+        #[cfg(not(test))]
+        let short_circuit_zero = budget.is_zero();
+        if short_circuit_zero {
+            let why = "the walk did not finish within 0ms and was cancelled".to_string();
+            ending.failure = Some((generation, why.clone()));
+            return with_lazy_note(fallback, &why);
+        }
         let was_poisoned = self.conn.is_poisoned();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -2010,10 +2074,12 @@ generation {latest}; run `devmap status` to re-verify",
         }
         let scan = match (cancel, max_source_bytes) {
             (Some(flag), Some(limit)) => {
-                devmap_extract::scan_tree_bounded(Path::new(&root), flag, limit)
+                devmap_extract::scan_tree_hashes_bounded(Path::new(&root), flag, limit)
             }
-            (Some(flag), None) => devmap_extract::scan_tree_cancellable(Path::new(&root), flag),
-            (None, _) => devmap_extract::scan_tree(Path::new(&root)),
+            (Some(flag), None) => {
+                devmap_extract::scan_tree_hashes_cancellable(Path::new(&root), flag)
+            }
+            (None, _) => devmap_extract::scan_tree_hashes(Path::new(&root)),
         };
         let scanned = match scan {
             Ok(scanned) => scanned,
@@ -2316,7 +2382,85 @@ generation {latest}; run `devmap status` to re-verify",
                 "generation provenance is unreadable ({error}); run `devmap build` to rewrite it"
             )
         });
-        let resolver_stamp = Self::resolver_stamp_on(&snapshot).map_err(|error| error.to_string());
+        // Extract the resolver stamp, analysis status, and resolution rate in a
+        // single SQL pass over `generations.analysis_json` so subsequent calls
+        // to `latest_analysis_status` and `latest_resolution_rate` hit memory.
+        let resolver_stamp = match latest {
+            Some(gen_id) => match snapshot
+                .query_row(
+                    "SELECT json_valid(analysis_json),
+                            CASE WHEN json_valid(analysis_json) THEN
+                                 (SELECT count(*) FROM json_each(analysis_json)
+                                   WHERE key = 'resolver_epoch') END,
+                            CASE WHEN json_valid(analysis_json) THEN
+                                 json_type(analysis_json, '$.resolver_epoch') END,
+                            CASE WHEN json_valid(analysis_json) THEN
+                                 substr(json_extract(analysis_json, '$.resolver_epoch'), 1, 24) END,
+                            CASE WHEN json_valid(analysis_json) THEN
+                                 length(json_extract(analysis_json, '$.resolver_epoch')) END,
+                            CASE WHEN json_valid(analysis_json) THEN
+                                 analysis_json -> '$.status' END,
+                            CASE WHEN json_valid(analysis_json) THEN
+                                 json_extract(analysis_json, '$.resolution_rate') END
+                       FROM generations WHERE id = ?1",
+                    params![gen_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<i64>>(0)?,
+                            row.get::<_, Option<i64>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                            row.get::<_, Option<i64>>(4)?,
+                            row.get::<_, Option<String>>(5)?,
+                            row.get::<_, Option<String>>(6)?,
+                        ))
+                    },
+                )
+                .optional()
+            {
+                Ok(Some((
+                    valid,
+                    keys,
+                    kind,
+                    prefix,
+                    length,
+                    status_json,
+                    resolution_rate_json,
+                ))) => {
+                    if valid == Some(1) {
+                        if let Some(json) = status_json {
+                            if let Ok(status) = serde_json::from_str::<AnalysisStatus>(&json) {
+                                if let Ok(mut cache) = self.generation_analysis_status.lock() {
+                                    *cache = Some((gen_id, status));
+                                }
+                            }
+                        }
+                        match resolution_rate_json {
+                            Some(raw) => {
+                                if let Ok(rate) =
+                                    serde_json::from_str::<devmap_analyze::ResolutionRate>(&raw)
+                                {
+                                    if let Ok(mut cache) = self.generation_resolution_rate.lock() {
+                                        *cache = Some((gen_id, Some(rate)));
+                                    }
+                                }
+                            }
+                            None => {
+                                if let Ok(mut cache) = self.generation_resolution_rate.lock() {
+                                    *cache = Some((gen_id, None));
+                                }
+                            }
+                        }
+                    }
+                    Ok(Self::classify_resolver_stamp((
+                        valid, keys, kind, prefix, length,
+                    )))
+                }
+                Ok(None) => Ok(ResolverStamp::Current),
+                Err(error) => Err(error.to_string()),
+            },
+            None => Ok(ResolverStamp::Current),
+        };
         let policy_rule_set: Option<String> = match latest {
             Some(gen_id) => snapshot
                 .query_row(
@@ -2377,6 +2521,32 @@ generation {latest}; run `devmap status` to re-verify",
         if let (Some(generation), Ok(checks)) = (generation, self.generation_checks.lock()) {
             if Keyed::holds(&checks.payload_encoding_clean, generation, stamp).is_some() {
                 return Ok(None);
+            }
+        }
+        if let Some(generation) = generation {
+            if Self::relation_is_table(snapshot, "generation_summary")? {
+                let clean: Option<i64> = snapshot
+                    .query_row(
+                        "SELECT payload_encoding_clean FROM generation_summary
+                          WHERE generation_id = ?1",
+                        params![generation],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if clean == Some(1) {
+                    let non_blob: i64 = snapshot.query_row(
+                        "SELECT COUNT(*) FROM file_payloads
+                          WHERE typeof(extraction_json) <> 'blob'",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    if non_blob == 0 {
+                        if let Ok(mut checks) = self.generation_checks.lock() {
+                            checks.payload_encoding_clean = Some(Keyed::new(generation, stamp, ()));
+                        }
+                        return Ok(None);
+                    }
+                }
             }
         }
         let reason = Self::payload_encoding_reason_locked(snapshot)?;
@@ -2758,6 +2928,22 @@ generation {latest}; run `devmap status` to re-verify",
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
+        if Self::relation_is_table(&snapshot, "generation_summary")? {
+            if let Some(label) = snapshot
+                .query_row(
+                    "SELECT edge_resolution_source FROM generation_summary WHERE generation_id = ?1",
+                    params![generation],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+            {
+                return Ok(match label.as_deref() {
+                    Some("stored") => Some(ResolutionSource::Stored),
+                    Some("reconstructed") => Some(ResolutionSource::Reconstructed),
+                    _ => None,
+                });
+            }
+        }
         let stored: Option<Option<String>> = snapshot
             .query_row(
                 "SELECT resolution FROM generation_edges
@@ -2790,6 +2976,13 @@ generation {latest}; run `devmap status` to re-verify",
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
+        if let Ok(cache) = self.generation_resolution_rate.lock() {
+            if let Some((cached, rate)) = cache.as_ref() {
+                if *cached == generation {
+                    return Ok(rate.clone());
+                }
+            }
+        }
         let raw: Option<String> = snapshot
             .query_row(
                 "SELECT json_extract(analysis_json, '$.resolution_rate')
@@ -2799,16 +2992,20 @@ generation {latest}; run `devmap status` to re-verify",
             )
             .optional()?
             .flatten();
-        let Some(raw) = raw else {
-            return Ok(None);
+        let rate = match raw {
+            Some(raw) => serde_json::from_str::<devmap_analyze::ResolutionRate>(&raw)
+                .map(Some)
+                .map_err(|error| {
+                    refusal(format!(
+                        "stored generation resolution_rate is invalid: {error}"
+                    ))
+                })?,
+            None => None,
         };
-        serde_json::from_str::<devmap_analyze::ResolutionRate>(&raw)
-            .map(Some)
-            .map_err(|error| {
-                refusal(format!(
-                    "stored generation resolution_rate is invalid: {error}"
-                ))
-            })
+        if let Ok(mut cache) = self.generation_resolution_rate.lock() {
+            *cache = Some((generation, rate.clone()));
+        }
+        Ok(rate)
     }
 
     /// Files of the latest generation that were refused for the wall-clock

@@ -881,8 +881,12 @@ fn a_stale_csr_beside_an_absent_store_is_replaced_by_a_fresh_one_when_the_donor_
     let fx = Fixture::new();
     fx.build_main();
     let main = fx.main();
+    let donor_csr = main.join(".devmap/codeintel/devmap.sqlite.csr");
+    if donor_csr.exists() {
+        fs::remove_file(&donor_csr).unwrap();
+    }
     assert!(
-        !main.join(".devmap/codeintel/devmap.sqlite.csr").exists(),
+        !donor_csr.exists(),
         "fixture precondition: the donor has no CSR sidecar"
     );
     let lane = fx.at("lane");
@@ -1807,6 +1811,7 @@ fn seed_lane_over_bad_donor_csr(kind: &str, standalone: bool) -> (Fixture, PathB
     fx.build_main();
     let main = fx.main();
     let donor_csr = main.join(".devmap/codeintel/devmap.sqlite.csr");
+    let _ = fs::remove_file(&donor_csr);
     match kind {
         "corrupt header" => fs::write(&donor_csr, b"not a csr header").unwrap(),
         "directory" => fs::create_dir_all(&donor_csr).unwrap(),

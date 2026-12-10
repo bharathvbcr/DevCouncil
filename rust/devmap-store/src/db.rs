@@ -828,6 +828,11 @@ pub struct Store {
     /// on the ScholarLM corpus is milliseconds; `devmap status` asks for it on
     /// every call and nothing else about it can change.
     generation_analysis_status: Mutex<Option<(u32, AnalysisStatus)>>,
+    /// The build-time `resolution_rate` persisted in `generations.analysis_json`
+    /// for the generation last asked about. Immutable per generation id, so
+    /// populating it during `status_snapshot` lets `latest_resolution_rate`
+    /// avoid re-parsing `analysis_json`.
+    generation_resolution_rate: Mutex<Option<(u32, Option<devmap_analyze::ResolutionRate>)>>,
     /// Whole-generation reads `status` makes on every call.
     ///
     /// Scans of the generation's rows (`generation_files` for the payload
@@ -2744,7 +2749,8 @@ struct StoredPayload<'a> {
 /// Only the relation gate's test reads this list, so it exists only in test
 /// builds; a release build would otherwise warn that it is never used.
 #[cfg(test)]
-pub(crate) const OPTIONAL_RELATIONS: &[&str] = &["reader_compat", "seed_rebind"];
+pub(crate) const OPTIONAL_RELATIONS: &[&str] =
+    &["reader_compat", "seed_rebind", "generation_summary"];
 
 const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     ("paths", &["id", "path"]),

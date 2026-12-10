@@ -27,7 +27,9 @@ use anyhow::{bail, Context, Result};
 use devmap_extract::paths::csr_path_for_store;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
-use crate::csr::{CsrGraphReader, CsrHeader, DC_GRAPH_MAGIC, DC_GRAPH_VERSION};
+use crate::csr::{
+    CsrGraphReader, CsrHeader, DC_GRAPH_MAGIC, DC_GRAPH_VERSION, DC_GRAPH_VERSION_V2,
+};
 
 /// How the staged file was produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1150,7 +1152,7 @@ pub fn csr_generation_of_open_file(file: &std::fs::File) -> Result<u64> {
     if &header.magic != DC_GRAPH_MAGIC {
         bail!("Invalid CSR graph magic bytes");
     }
-    if header.version != DC_GRAPH_VERSION {
+    if header.version != DC_GRAPH_VERSION && header.version != DC_GRAPH_VERSION_V2 {
         bail!("Unsupported CSR graph version: {}", header.version);
     }
     Ok(header.generation)

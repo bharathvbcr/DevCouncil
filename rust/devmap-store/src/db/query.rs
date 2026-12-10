@@ -1187,6 +1187,34 @@ impl Store {
         Ok(self.generation_edges_with_id()?.map(|(_, index)| index))
     }
 
+    /// Try opening a generation-matched, validated CSR v2 mmap sidecar from
+    /// disk without ever writing to the filesystem or scanning SQLite edges.
+    fn open_csr_v2_sidecar_for_generation(
+        &self,
+        generation: u32,
+    ) -> Option<crate::csr::CsrGraphReader> {
+        let db_path = self.db_path.as_deref()?;
+        let csr_path = Self::csr_sidecar_path(db_path);
+        if !csr_path.is_file() {
+            return None;
+        }
+        let reader = crate::csr::CsrGraphReader::open_mmap(&csr_path).ok()?;
+        if reader.is_v2() && reader.generation() == u64::from(generation) {
+            Some(reader)
+        } else {
+            None
+        }
+    }
+
+    /// Whether `<db_path>.csr` already exists on disk as a valid v2 sidecar for
+    /// the store's latest generation.
+    pub fn has_current_csr_v2_sidecar(&self) -> Result<bool> {
+        let Some(current) = self.latest_generation_id()? else {
+            return Ok(false);
+        };
+        Ok(self.open_csr_v2_sidecar_for_generation(current).is_some())
+    }
+
     /// [`Self::generation_edges`], with the generation the index was built from.
     ///
     /// For a caller that pairs the walk with a second read — the unresolved
@@ -1195,17 +1223,32 @@ impl Store {
     pub fn generation_edges_with_id(
         &self,
     ) -> Result<Option<(u32, std::sync::Arc<GenerationEdges>)>> {
-        let current = {
+        let (current, db_paths_count) = {
             let conn = lock_conn(&self.conn)?;
-            Self::latest_generation_id_locked(&conn)?
-        };
-        let Some(current) = current else {
-            return Ok(None);
+            let Some(current) = Self::latest_generation_id_locked(&conn)? else {
+                return Ok(None);
+            };
+            let db_paths_count: u64 = conn
+                .query_row("SELECT COUNT(*) FROM paths", [], |row| row.get::<_, i64>(0))?
+                .max(0) as u64;
+            (current, db_paths_count)
         };
         if let Ok(cache) = self.edge_index.lock() {
             if let Some((generation, index)) = cache.as_ref() {
-                if *generation == current {
+                if *generation == current && index.ensure_unchanged().is_ok() {
                     return Ok(Some((current, std::sync::Arc::clone(index))));
+                }
+            }
+        }
+        if let Some(reader) = self.open_csr_v2_sidecar_for_generation(current) {
+            let stamped_paths = reader.v2_db_paths_count();
+            if stamped_paths == 0 || stamped_paths == db_paths_count {
+                if let Ok(index) = GenerationEdges::from_csr_reader(reader) {
+                    let index = std::sync::Arc::new(index.with_generation(current));
+                    if let Ok(mut cache) = self.edge_index.lock() {
+                        *cache = Some((current, std::sync::Arc::clone(&index)));
+                    }
+                    return Ok(Some((current, index)));
                 }
             }
         }
@@ -1233,11 +1276,19 @@ impl Store {
         let Some((_, index)) = self.generation_edges_with_id()? else {
             return Ok(None);
         };
+        let db_paths_count: u64 = {
+            let conn = lock_conn(&self.conn)?;
+            conn.query_row("SELECT COUNT(*) FROM paths", [], |row| row.get::<_, i64>(0))?
+                .max(0) as u64
+        };
         let csr_path = Self::csr_sidecar_path(db_path);
         // `write_to_file` owns the one temp-then-rename layer (with the
         // directory fsync and the replaced file's mode), so the sidecar is
         // written straight to its final name.
-        match index.to_csr_writer().write_to_file(&csr_path) {
+        match index
+            .to_csr_writer_with_paths_count(db_paths_count)
+            .write_to_file(&csr_path)
+        {
             Ok(()) => Ok(Some(csr_path)),
             // Written, with its durability unconfirmed: say so, not "cannot write".
             Err(err)
@@ -1296,7 +1347,7 @@ impl Store {
             let csr_path = Self::csr_sidecar_path(db_path);
             if csr_path.is_file() {
                 if let Ok(reader) = crate::csr::CsrGraphReader::open_mmap(&csr_path) {
-                    if reader.generation() == u64::from(current) {
+                    if reader.is_v2() && reader.generation() == u64::from(current) {
                         return Ok(Some(reader));
                     }
                 }
@@ -1304,7 +1355,7 @@ impl Store {
             if !self.read_only {
                 if let Ok(Some(written_path)) = self.write_latest_csr_sidecar() {
                     if let Ok(reader) = crate::csr::CsrGraphReader::open_mmap(&written_path) {
-                        if reader.generation() == u64::from(current) {
+                        if reader.is_v2() && reader.generation() == u64::from(current) {
                             return Ok(Some(reader));
                         }
                     }

@@ -2293,44 +2293,78 @@ impl ScannedTree {
         previous: &BTreeMap<String, u64>,
         sample_cap: usize,
     ) -> (progress::FileDelta, Vec<String>) {
-        let mut delta = progress::FileDelta::default();
-        let mut samples = Vec::new();
-        let mut push = |path: &str| {
-            if samples.len() < sample_cap {
-                samples.push(path.to_string());
-            }
-        };
         let current: BTreeMap<&str, u64> = self.file_hashes().into_iter().collect();
-        for (path, hash) in &current {
-            match previous.get(*path) {
-                None => {
-                    delta.added += 1;
-                    push(path);
-                }
-                Some(stored) if stored == hash => delta.unchanged += 1,
-                Some(_) => {
-                    delta.changed += 1;
-                    push(path);
-                }
-            }
-        }
-        let over_limit: std::collections::BTreeSet<&str> = self
-            .report
-            .over_limit()
-            .map(|(path, _, _)| path.as_str())
+        file_delta_from_hashes(&current, &self.report, previous, sample_cap)
+    }
+}
+
+/// Output of a streaming hash-only tree scan: every admitted file's
+/// `(relative_path, content_hash)` plus the discovery report, without
+/// retaining source text buffers in memory.
+#[derive(Debug, Clone)]
+pub struct ScannedHashes {
+    pub hashes: Vec<(String, u64)>,
+    pub report: DiscoveryReport,
+}
+
+impl ScannedHashes {
+    /// Like [`ScannedTree::file_delta_with_samples`], computed directly from
+    /// the streamed hashes without retaining source text in memory.
+    pub fn file_delta_with_samples(
+        &self,
+        previous: &BTreeMap<String, u64>,
+        sample_cap: usize,
+    ) -> (progress::FileDelta, Vec<String>) {
+        let current: BTreeMap<&str, u64> = self
+            .hashes
+            .iter()
+            .map(|(path, hash)| (path.as_str(), *hash))
             .collect();
-        for path in previous.keys() {
-            if !current.contains_key(path.as_str()) {
-                if over_limit.contains(path.as_str()) {
-                    delta.over_limit += 1;
-                } else {
-                    delta.removed += 1;
-                }
+        file_delta_from_hashes(&current, &self.report, previous, sample_cap)
+    }
+}
+
+fn file_delta_from_hashes(
+    current: &BTreeMap<&str, u64>,
+    report: &DiscoveryReport,
+    previous: &BTreeMap<String, u64>,
+    sample_cap: usize,
+) -> (progress::FileDelta, Vec<String>) {
+    let mut delta = progress::FileDelta::default();
+    let mut samples = Vec::new();
+    let mut push = |path: &str| {
+        if samples.len() < sample_cap {
+            samples.push(path.to_string());
+        }
+    };
+    for (path, hash) in current {
+        match previous.get(*path) {
+            None => {
+                delta.added += 1;
+                push(path);
+            }
+            Some(stored) if stored == hash => delta.unchanged += 1,
+            Some(_) => {
+                delta.changed += 1;
                 push(path);
             }
         }
-        (delta, samples)
     }
+    let over_limit: std::collections::BTreeSet<&str> = report
+        .over_limit()
+        .map(|(path, _, _)| path.as_str())
+        .collect();
+    for path in previous.keys() {
+        if !current.contains_key(path.as_str()) {
+            if over_limit.contains(path.as_str()) {
+                delta.over_limit += 1;
+            } else {
+                delta.removed += 1;
+            }
+            push(path);
+        }
+    }
+    (delta, samples)
 }
 
 /// Collect source files and report each admitted or rejected candidate.
@@ -2409,6 +2443,98 @@ pub fn read_source_with_limit(path: &Path, byte_limit: u64) -> std::io::Result<S
     }
     String::from_utf8(bytes)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+/// Streaming hash-only equivalent of [`scan_tree`]: reads each admitted file,
+/// computes its [`source_identity`] hash, and drops the file buffer immediately
+/// so peak RSS stays bounded by worker concurrency rather than corpus size.
+pub fn scan_tree_hashes(root: &Path) -> anyhow::Result<ScannedHashes> {
+    scan_tree_hashes_inner(root, None, None)
+}
+
+/// Cancellable variant of [`scan_tree_hashes`].
+pub fn scan_tree_hashes_cancellable(
+    root: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> anyhow::Result<ScannedHashes> {
+    scan_tree_hashes_inner(root, Some(cancel), None)
+}
+
+/// Cancellable and byte-budgeted variant of [`scan_tree_hashes`].
+pub fn scan_tree_hashes_bounded(
+    root: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    max_source_bytes: u64,
+) -> anyhow::Result<ScannedHashes> {
+    scan_tree_hashes_inner(root, Some(cancel), Some(max_source_bytes))
+}
+
+fn scan_tree_hashes_inner(
+    root: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    max_source_bytes: Option<u64>,
+) -> anyhow::Result<ScannedHashes> {
+    let cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+    let (candidates, mut report) = walk_candidates(root, cancel)?;
+
+    let scanned_bytes = std::sync::atomic::AtomicU64::new(0);
+    let over_budget = || {
+        max_source_bytes
+            .is_some_and(|limit| scanned_bytes.load(std::sync::atomic::Ordering::Relaxed) > limit)
+    };
+    let read: Vec<Result<(String, u64), (String, DiscoverySkipReason)>> = candidates
+        .into_par_iter()
+        .map(|(relative, absolute)| {
+            if cancelled() || over_budget() {
+                return Err((
+                    relative,
+                    DiscoverySkipReason::Unreadable {
+                        reason: "scan cancelled".to_string(),
+                    },
+                ));
+            }
+            match read_source(&absolute) {
+                Ok(source) => {
+                    scanned_bytes
+                        .fetch_add(source.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    let hash = source_identity(&source);
+                    // Drop `source` immediately so file text is never retained across the scan.
+                    drop(source);
+                    Ok((relative, hash))
+                }
+                Err(error) => Err((
+                    relative,
+                    DiscoverySkipReason::Unreadable {
+                        reason: error.to_string(),
+                    },
+                )),
+            }
+        })
+        .collect();
+    if cancelled() {
+        return Err(BuildCancelled.into());
+    }
+    if let Some(limit_bytes) = max_source_bytes.filter(|_| over_budget()) {
+        return Err(ScanBudgetExceeded { limit_bytes }.into());
+    }
+
+    let mut hashes = Vec::with_capacity(read.len());
+    for outcome in read {
+        match outcome {
+            Ok((relative, hash)) => {
+                report.yielded_paths.push(relative.clone());
+                hashes.push((relative, hash));
+            }
+            Err(skip) => report.skipped_paths.push(skip),
+        }
+    }
+
+    hashes.sort_by(|left, right| left.0.cmp(&right.0));
+    report.yielded_paths.sort();
+    report
+        .skipped_paths
+        .sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(ScannedHashes { hashes, report })
 }
 
 pub fn scan_tree(root: &Path) -> anyhow::Result<ScannedTree> {
@@ -3601,6 +3727,44 @@ mod ignore_walk_stability_tests {
         };
         assert!(settled(true)(&verdict("ignored.py")));
         assert!(settled(false)(&verdict("agent.py")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_tree_hashes_matches_scan_tree_and_respects_cancel_and_budget() {
+        use std::sync::atomic::AtomicBool;
+
+        let root = scratch_repo("scan-tree-hashes");
+        std::fs::create_dir_all(root.join("pkg")).unwrap();
+        std::fs::write(root.join("pkg/a.py"), "def alpha():\n    return 1\n").unwrap();
+        std::fs::write(root.join("pkg/b.py"), "def beta():\n    return 2\n").unwrap();
+
+        let full = super::scan_tree(&root).unwrap();
+        let hashed = super::scan_tree_hashes(&root).unwrap();
+
+        let full_hashes: std::collections::BTreeMap<String, u64> = full
+            .sources
+            .iter()
+            .map(|(path, src)| (path.clone(), super::source_identity(src)))
+            .collect();
+        let stream_hashes: std::collections::BTreeMap<String, u64> =
+            hashed.hashes.into_iter().collect();
+        assert_eq!(stream_hashes, full_hashes);
+        assert_eq!(hashed.report.yielded_paths, full.report.yielded_paths);
+        assert_eq!(hashed.report.skipped_paths, full.report.skipped_paths);
+
+        // Pre-set cancellation flag returns BuildCancelled.
+        let cancelled = AtomicBool::new(true);
+        let cancel_err = super::scan_tree_hashes_cancellable(&root, &cancelled).unwrap_err();
+        assert!(cancel_err.downcast_ref::<super::BuildCancelled>().is_some());
+
+        // Tiny byte budget returns ScanBudgetExceeded.
+        let budget_err =
+            super::scan_tree_hashes_bounded(&root, &AtomicBool::new(false), 1).unwrap_err();
+        assert!(budget_err
+            .downcast_ref::<super::ScanBudgetExceeded>()
+            .is_some());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

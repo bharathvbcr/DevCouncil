@@ -308,10 +308,6 @@ impl Adjacency {
         let end = self.offsets[rank as usize + 1] as usize;
         &self.ids[start..end]
     }
-
-    fn ranks(&self) -> usize {
-        self.offsets.len().saturating_sub(1)
-    }
 }
 
 /// The order every reader of a generation's edges sees, as one comparator.
@@ -624,7 +620,7 @@ impl GenerationEdgesBuilder {
     /// [`GenerationEdges::analysis`]. A hand-built index in a test passes
     /// `None`, which is the truth for one.
     pub fn finish(self, analysis: Option<AnalysisDisclosure>, order: EdgeOrder) -> GenerationEdges {
-        self.finish_with(analysis, order, None)
+        self.finish_with(analysis, order, false)
     }
 
     /// [`Self::finish`], decoding `generation_edges.resolution` instead of
@@ -643,23 +639,22 @@ impl GenerationEdgesBuilder {
     ) -> Result<GenerationEdges, UnknownResolutionKind> {
         // The whole refusal happens here, before anything is built: a label
         // this binary cannot read is not a partially-decoded index.
-        let mut kinds = Vec::with_capacity(self.text.resolution_labels.len());
         for label in &self.text.resolution_labels {
-            kinds.push(resolution_kind_from_stored(label)?);
+            let _ = resolution_kind_from_stored(label)?;
         }
-        Ok(self.finish_with(analysis, order, Some(kinds)))
+        Ok(self.finish_with(analysis, order, true))
     }
 
-    /// `stored_kinds` is `Some` when the caller wants the row's own label read
-    /// back, `None` when every tier is to be reconstructed. One body, because
-    /// the two answers differ in exactly one expression and everything else —
-    /// the ranking, the ordering, the adjacency, the honesty count — has to be
-    /// identical or the two paths are two indexes.
+    /// `use_stored_evidence` is `true` when the caller wants the row's own label
+    /// read back, `false` when every tier is to be reconstructed. One body,
+    /// because the two answers differ in exactly one expression and everything
+    /// else — the ranking, the ordering, the adjacency, the honesty count — has
+    /// to be identical or the two paths are two indexes.
     fn finish_with(
         mut self,
         analysis: Option<AnalysisDisclosure>,
         order: EdgeOrder,
-        stored_kinds: Option<Vec<StoredResolutionKind>>,
+        use_stored_evidence: bool,
     ) -> GenerationEdges {
         // Ids are `u32`. A generation with more edges than that cannot be
         // addressed, and answering over a silently truncated prefix would be a
@@ -670,6 +665,23 @@ impl GenerationEdgesBuilder {
             "a generation with more than u32::MAX edges cannot be indexed"
         );
         self.rank_by_bytes();
+        // Decode `stored_kinds` AFTER `rank_by_bytes()` so each index matches
+        // the byte-ordered `self.text.resolution_labels` ranks held by
+        // `self.resolution`.
+        let stored_kinds: Option<Vec<StoredResolutionKind>> = if use_stored_evidence {
+            Some(
+                self.text
+                    .resolution_labels
+                    .iter()
+                    .map(|label| {
+                        resolution_kind_from_stored(label)
+                            .expect("validated by finish_with_stored_evidence")
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
         // The symbol map is rebuilt over the byte-ordered table: interning
         // filled it with first-seen ranks, which are no longer the ranks the
         // columns hold.
@@ -756,20 +768,23 @@ impl GenerationEdgesBuilder {
         let symbol_ranks = self.text.symbols.len();
         let file_ranks = self.text.files.len();
         GenerationEdges {
-            by_source_symbol: Adjacency::build(&self.source_symbol, symbol_ranks),
-            by_target_symbol: Adjacency::build(&self.target_symbol, symbol_ranks),
-            by_source_file: Adjacency::build(&self.source_file, file_ranks),
-            by_target_file: Adjacency::build(&self.target_file, file_ranks),
-            source_symbol: self.source_symbol,
-            target_symbol: self.target_symbol,
-            source_file: self.source_file,
-            target_file: self.target_file,
-            kind: self.kind,
-            resolution: self.resolution,
-            confidence,
-            resolutions,
-            confidence_mismatches,
-            text: self.text,
+            backing: EdgeBacking::Owned(OwnedEdges {
+                by_source_symbol: Adjacency::build(&self.source_symbol, symbol_ranks),
+                by_target_symbol: Adjacency::build(&self.target_symbol, symbol_ranks),
+                by_source_file: Adjacency::build(&self.source_file, file_ranks),
+                by_target_file: Adjacency::build(&self.target_file, file_ranks),
+                source_symbol: self.source_symbol,
+                target_symbol: self.target_symbol,
+                source_file: self.source_file,
+                target_file: self.target_file,
+                kind: self.kind,
+                resolution: self.resolution,
+                confidence,
+                resolutions,
+                has_stored_resolutions: stored_kinds.is_some(),
+                confidence_mismatches,
+                text: self.text,
+            }),
             analysis,
             generation: None,
             empty: Vec::new(),
@@ -825,10 +840,8 @@ fn permute(column: &mut Vec<u32>, permutation: &[u32]) {
 ///
 /// What a caller needs a *row* for — [`Self::stored_edge`] — it still gets, one
 /// row at a time, for the edges its answer actually contains.
-pub struct GenerationEdges {
+struct OwnedEdges {
     text: EdgeText,
-    /// Per edge, in id order: the ranks of its two symbols, its two files, its
-    /// kind, and its stored resolution label ([`NO_RESOLUTION`] for SQL NULL).
     source_symbol: Vec<u32>,
     target_symbol: Vec<u32>,
     source_file: Vec<u32>,
@@ -836,17 +849,22 @@ pub struct GenerationEdges {
     kind: Vec<u32>,
     resolution: Vec<u32>,
     confidence: Vec<f32>,
-    /// The evidence tier behind each edge, decoded once, in edge-id order.
-    ///
-    /// Travels with the adjacency for the same reason `analysis` does: a
-    /// consumer holding an edge has to be able to ask what it was resolved by
-    /// *and* whether that answer was read or reconstructed, and taking the two
-    /// from separate reads lets them describe different generations.
     resolutions: Vec<EdgeResolution>,
-    /// How many edges with a *stored* kind carry a confidence that kind does
-    /// not entitle. Zero on every generation a correct writer produced; the
-    /// number is reported, never repaired, because the row is the evidence.
+    has_stored_resolutions: bool,
     confidence_mismatches: usize,
+    by_source_symbol: Adjacency,
+    by_target_symbol: Adjacency,
+    by_source_file: Adjacency,
+    by_target_file: Adjacency,
+}
+
+enum EdgeBacking {
+    Owned(OwnedEdges),
+    Mmap(crate::csr::CsrGraphReader),
+}
+
+pub struct GenerationEdges {
+    backing: EdgeBacking,
     /// How much of the corpus the generation that produced these edges
     /// actually read, travelling with the adjacency rather than beside it.
     ///
@@ -863,10 +881,6 @@ pub struct GenerationEdges {
     /// ledger read needs the id to make both describe one generation, and
     /// without it must say the paired read could not run.
     generation: Option<u32>,
-    by_source_symbol: Adjacency,
-    by_target_symbol: Adjacency,
-    by_source_file: Adjacency,
-    by_target_file: Adjacency,
     empty: Vec<u32>,
 }
 
@@ -875,8 +889,9 @@ impl std::fmt::Debug for GenerationEdges {
         formatter
             .debug_struct("GenerationEdges")
             .field("edges", &self.len())
-            .field("symbols", &self.text.symbols.len())
-            .field("files", &self.text.files.len())
+            .field("symbols", &self.symbol_count())
+            .field("files", &self.file_count())
+            .field("mmap", &self.is_mmap_backed())
             .finish()
     }
 }
@@ -918,6 +933,46 @@ impl GenerationEdges {
         Ok(builder.finish(analysis, EdgeOrder::AsPushed))
     }
 
+    /// Wrap a validated CSR v2 [`crate::csr::CsrGraphReader`] as a zero-copy
+    /// [`GenerationEdges`] index without deserializing edges or string tables.
+    pub fn from_csr_reader(reader: crate::csr::CsrGraphReader) -> anyhow::Result<Self> {
+        if !reader.is_v2() {
+            anyhow::bail!(
+                "CSR reader is version {}, expected v2",
+                reader.format_version()
+            );
+        }
+        let analysis = match reader.v2_analysis_json_bytes() {
+            Some(bytes) => {
+                let disclosure: AnalysisDisclosure = serde_json::from_slice(bytes)
+                    .map_err(|err| anyhow::anyhow!("invalid CSR v2 analysis disclosure: {err}"))?;
+                Some(disclosure)
+            }
+            None => None,
+        };
+        let generation = u32::try_from(reader.generation()).ok().filter(|&g| g > 0);
+        Ok(Self {
+            backing: EdgeBacking::Mmap(reader),
+            analysis,
+            generation,
+            empty: Vec::new(),
+        })
+    }
+
+    /// Whether this index is backed by a zero-copy CSR v2 mapping.
+    pub fn is_mmap_backed(&self) -> bool {
+        matches!(self.backing, EdgeBacking::Mmap(_))
+    }
+
+    /// Check that an mmap-backed sidecar has not been modified or truncated on
+    /// disk since it was mapped. Owned indexes are always unchanged.
+    pub fn ensure_unchanged(&self) -> Result<(), crate::csr::CsrFileChanged> {
+        match &self.backing {
+            EdgeBacking::Owned(_) => Ok(()),
+            EdgeBacking::Mmap(reader) => reader.ensure_unchanged(),
+        }
+    }
+
     /// The coverage disclosure of the generation these edges came from.
     ///
     /// `None` is "could not be read", not "complete" — see the field.
@@ -939,11 +994,14 @@ impl GenerationEdges {
     }
 
     pub fn len(&self) -> usize {
-        self.kind.len()
+        match &self.backing {
+            EdgeBacking::Owned(o) => o.kind.len(),
+            EdgeBacking::Mmap(r) => r.edge_count(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.kind.is_empty()
+        self.len() == 0
     }
 
     /// The row behind an id, materialised.
@@ -978,54 +1036,86 @@ impl GenerationEdges {
     }
 
     pub fn source_symbol(&self, id: u32) -> &str {
-        &self.text.symbols[self.source_symbol[id as usize] as usize]
+        match &self.backing {
+            EdgeBacking::Owned(o) => &o.text.symbols[o.source_symbol[id as usize] as usize],
+            EdgeBacking::Mmap(r) => r.v2_edge_source_symbol(id),
+        }
     }
 
     pub fn target_symbol(&self, id: u32) -> &str {
-        &self.text.symbols[self.target_symbol[id as usize] as usize]
+        match &self.backing {
+            EdgeBacking::Owned(o) => &o.text.symbols[o.target_symbol[id as usize] as usize],
+            EdgeBacking::Mmap(r) => r.v2_edge_target_symbol(id),
+        }
     }
 
     pub fn source_file(&self, id: u32) -> &str {
-        &self.text.files[self.source_file[id as usize] as usize]
+        match &self.backing {
+            EdgeBacking::Owned(o) => &o.text.files[o.source_file[id as usize] as usize],
+            EdgeBacking::Mmap(r) => r.v2_edge_source_file(id),
+        }
     }
 
     pub fn target_file(&self, id: u32) -> &str {
-        &self.text.files[self.target_file[id as usize] as usize]
+        match &self.backing {
+            EdgeBacking::Owned(o) => &o.text.files[o.target_file[id as usize] as usize],
+            EdgeBacking::Mmap(r) => r.v2_edge_target_file(id),
+        }
     }
 
     pub fn confidence(&self, id: u32) -> f32 {
-        self.confidence[id as usize]
+        match &self.backing {
+            EdgeBacking::Owned(o) => o.confidence[id as usize],
+            EdgeBacking::Mmap(r) => r.v2_edge_confidence(id),
+        }
     }
 
     pub fn kind(&self, id: u32) -> EdgeKind {
-        self.text.kind_values[self.kind[id as usize] as usize]
+        match &self.backing {
+            EdgeBacking::Owned(o) => o.text.kind_values[o.kind[id as usize] as usize],
+            EdgeBacking::Mmap(r) => r.v2_edge_kind(id),
+        }
     }
 
     /// The edge kind as the store spells it.
     pub fn kind_label(&self, id: u32) -> &str {
-        &self.text.kind_labels[self.kind[id as usize] as usize]
+        match &self.backing {
+            EdgeBacking::Owned(o) => &o.text.kind_labels[o.kind[id as usize] as usize],
+            EdgeBacking::Mmap(r) => r.v2_edge_kind_label(id),
+        }
     }
 
     /// `generation_edges.resolution` as stored, or `None` on a row written
     /// before the column existed.
     pub fn resolution_label(&self, id: u32) -> Option<&str> {
-        let label = self.resolution[id as usize];
-        if label == NO_RESOLUTION {
-            None
-        } else {
-            Some(&self.text.resolution_labels[label as usize])
+        match &self.backing {
+            EdgeBacking::Owned(o) => {
+                let label = o.resolution[id as usize];
+                if label == NO_RESOLUTION {
+                    None
+                } else {
+                    Some(&o.text.resolution_labels[label as usize])
+                }
+            }
+            EdgeBacking::Mmap(r) => r.v2_edge_resolution_label(id),
         }
     }
 
     /// The evidence tier behind an edge, and whether it was read or guessed.
     pub fn resolution(&self, id: u32) -> EdgeResolution {
-        self.resolutions[id as usize]
+        match &self.backing {
+            EdgeBacking::Owned(o) => o.resolutions[id as usize],
+            EdgeBacking::Mmap(r) => r.v2_edge_resolution(id),
+        }
     }
 
     /// Stored edges whose confidence contradicts the resolution kind the store
     /// recorded for them. See the field.
     pub fn confidence_mismatches(&self) -> usize {
-        self.confidence_mismatches
+        match &self.backing {
+            EdgeBacking::Owned(o) => o.confidence_mismatches,
+            EdgeBacking::Mmap(r) => r.v2_confidence_mismatches(),
+        }
     }
 
     /// Whether the confidence floor admits this edge.
@@ -1040,77 +1130,150 @@ impl GenerationEdges {
     /// has 41,276 symbols and 271,543 edges. Symbols with no edge on the asked
     /// side are skipped, as the per-side maps this replaced never held them.
     pub fn symbols(&self, reverse: bool) -> impl Iterator<Item = (&str, &[u32])> {
-        let adjacency = if reverse {
-            &self.by_target_symbol
-        } else {
-            &self.by_source_symbol
-        };
-        (0..adjacency.ranks() as u32).filter_map(move |rank| {
-            let ids = adjacency.run(rank);
+        let count = self.symbol_count() as u32;
+        (0..count).filter_map(move |rank| {
+            let (name, ids) = match &self.backing {
+                EdgeBacking::Owned(o) => {
+                    let adj = if reverse {
+                        &o.by_target_symbol
+                    } else {
+                        &o.by_source_symbol
+                    };
+                    (&*o.text.symbols[rank as usize], adj.run(rank))
+                }
+                EdgeBacking::Mmap(r) => {
+                    let ids = if reverse {
+                        r.v2_by_target_symbol_run(rank)
+                    } else {
+                        r.v2_by_source_symbol_run(rank)
+                    };
+                    (r.v2_symbol_str(rank), ids)
+                }
+            };
             if ids.is_empty() {
                 None
             } else {
-                Some((&*self.text.symbols[rank as usize], ids))
+                Some((name, ids))
             }
         })
     }
 
     /// Distinct file paths on one side, each with the ids of its edges.
     pub fn files(&self, reverse: bool) -> impl Iterator<Item = (&str, &[u32])> {
-        let adjacency = if reverse {
-            &self.by_target_file
-        } else {
-            &self.by_source_file
-        };
-        (0..adjacency.ranks() as u32).filter_map(move |rank| {
-            let ids = adjacency.run(rank);
+        let count = self.file_count() as u32;
+        (0..count).filter_map(move |rank| {
+            let (name, ids) = match &self.backing {
+                EdgeBacking::Owned(o) => {
+                    let adj = if reverse {
+                        &o.by_target_file
+                    } else {
+                        &o.by_source_file
+                    };
+                    (&*o.text.files[rank as usize], adj.run(rank))
+                }
+                EdgeBacking::Mmap(r) => {
+                    let ids = if reverse {
+                        r.v2_by_target_file_run(rank)
+                    } else {
+                        r.v2_by_source_file_run(rank)
+                    };
+                    (r.v2_file_str(rank), ids)
+                }
+            };
             if ids.is_empty() {
                 None
             } else {
-                Some((&*self.text.files[rank as usize], ids))
+                Some((name, ids))
             }
         })
     }
 
     /// Ids of the edges leaving `symbol`, ascending.
     pub fn from_source_symbol(&self, symbol: &str) -> &[u32] {
-        match self.text.symbol_rank.get(symbol) {
-            Some(rank) => self.by_source_symbol.run(*rank),
-            None => &self.empty,
+        match &self.backing {
+            EdgeBacking::Owned(o) => match o.text.symbol_rank.get(symbol) {
+                Some(rank) => o.by_source_symbol.run(*rank),
+                None => &self.empty,
+            },
+            EdgeBacking::Mmap(r) => match r.v2_symbol_rank(symbol) {
+                Some(rank) => r.v2_by_source_symbol_run(rank),
+                None => &self.empty,
+            },
         }
     }
 
     /// Ids of the edges entering `symbol`, ascending.
     pub fn into_target_symbol(&self, symbol: &str) -> &[u32] {
-        match self.text.symbol_rank.get(symbol) {
-            Some(rank) => self.by_target_symbol.run(*rank),
-            None => &self.empty,
+        match &self.backing {
+            EdgeBacking::Owned(o) => match o.text.symbol_rank.get(symbol) {
+                Some(rank) => o.by_target_symbol.run(*rank),
+                None => &self.empty,
+            },
+            EdgeBacking::Mmap(r) => match r.v2_symbol_rank(symbol) {
+                Some(rank) => r.v2_by_target_symbol_run(rank),
+                None => &self.empty,
+            },
         }
     }
 
     /// Number of distinct ranked symbols in this generation's edge index.
     pub fn symbol_count(&self) -> usize {
-        self.text.symbols.len()
+        match &self.backing {
+            EdgeBacking::Owned(o) => o.text.symbols.len(),
+            EdgeBacking::Mmap(r) => r.v2_symbol_count(),
+        }
+    }
+
+    fn file_count(&self) -> usize {
+        match &self.backing {
+            EdgeBacking::Owned(o) => o.text.files.len(),
+            EdgeBacking::Mmap(r) => r.v2_file_count(),
+        }
     }
 
     /// Look up the dense CSR node rank (`0..symbol_count`) for `symbol`.
     pub fn symbol_rank(&self, symbol: &str) -> Option<u32> {
-        self.text.symbol_rank.get(symbol).copied()
+        match &self.backing {
+            EdgeBacking::Owned(o) => o.text.symbol_rank.get(symbol).copied(),
+            EdgeBacking::Mmap(r) => r.v2_symbol_rank(symbol),
+        }
     }
 
     /// Look up the symbol name for a dense CSR node rank (`0..symbol_count`).
     pub fn symbol_at_rank(&self, rank: u32) -> Option<&str> {
-        self.text.symbols.get(rank as usize).map(|s| &**s)
+        match &self.backing {
+            EdgeBacking::Owned(o) => o.text.symbols.get(rank as usize).map(|s| &**s),
+            EdgeBacking::Mmap(r) => {
+                if (rank as usize) < r.v2_symbol_count() {
+                    Some(r.v2_symbol_str(rank))
+                } else {
+                    None
+                }
+            }
+        }
     }
 
-    /// Materialize this generation's symbol adjacency into a flat zero-copy
-    /// [`crate::csr::CsrGraphWriter`] stamped with `self.generation().unwrap_or(0)`.
+    /// Materialize this generation's bidirectional edge index into a flat
+    /// zero-copy CSR v2 [`crate::csr::CsrGraphWriter`] stamped with
+    /// `self.generation().unwrap_or(0)`.
     pub fn to_csr_writer(&self) -> crate::csr::CsrGraphWriter {
-        use crate::csr::{CsrGraphWriter, CsrNodeRecord, IncrementalDigestEngine};
+        self.to_csr_writer_with_paths_count(0)
+    }
+
+    pub fn to_csr_writer_with_paths_count(
+        &self,
+        db_paths_count: u64,
+    ) -> crate::csr::CsrGraphWriter {
+        use crate::csr::{CsrGraphWriter, CsrNodeRecord, CsrV2Payload, IncrementalDigestEngine};
         let gen = u64::from(self.generation.unwrap_or(0));
         let mut writer = CsrGraphWriter::new(gen);
-        for (rank, sym) in self.text.symbols.iter().enumerate() {
-            let out_edges = self.by_source_symbol.run(rank as u32);
+        let sym_count = self.symbol_count();
+        for rank in 0..sym_count {
+            let sym = self.symbol_at_rank(rank as u32).unwrap_or("");
+            let out_edges = match &self.backing {
+                EdgeBacking::Owned(o) => o.by_source_symbol.run(rank as u32),
+                EdgeBacking::Mmap(r) => r.v2_by_source_symbol_run(rank as u32),
+            };
             let file_hash = out_edges
                 .first()
                 .map(|&eid| {
@@ -1128,13 +1291,108 @@ impl GenerationEdges {
                 file_path_hash: file_hash,
             });
         }
-        for id in 0..self.len() {
-            let src = self.source_symbol[id];
-            let dst = self.target_symbol[id];
-            let attr = confidence_millis(self.confidence[id]).clamp(0, i64::from(u16::MAX)) as u16;
+        for id in 0..self.len() as u32 {
+            let (src, dst) = match &self.backing {
+                EdgeBacking::Owned(o) => {
+                    (o.source_symbol[id as usize], o.target_symbol[id as usize])
+                }
+                EdgeBacking::Mmap(r) => (
+                    r.v2_edge_source_symbol_rank(id),
+                    r.v2_edge_target_symbol_rank(id),
+                ),
+            };
+            let attr = confidence_millis(self.confidence(id)).clamp(0, i64::from(u16::MAX)) as u16;
             writer.add_edge(src, dst, attr);
         }
-        writer
+
+        // Build CSR v2 payload (deduplicated UTF-8 string pool + columns + 4 adjacencies).
+        let mut string_pool = Vec::new();
+        let pack_strings = |pool: &mut Vec<u8>, iter: &mut dyn Iterator<Item = &str>| -> Vec<u32> {
+            let mut offsets = Vec::new();
+            offsets.push(pool.len() as u32);
+            for s in iter {
+                pool.extend_from_slice(s.as_bytes());
+                offsets.push(pool.len() as u32);
+            }
+            offsets
+        };
+        let payload = match &self.backing {
+            EdgeBacking::Owned(o) => {
+                let symbol_str_offsets =
+                    pack_strings(&mut string_pool, &mut o.text.symbols.iter().map(|s| &**s));
+                let file_str_offsets =
+                    pack_strings(&mut string_pool, &mut o.text.files.iter().map(|s| &**s));
+                let kind_str_offsets = pack_strings(
+                    &mut string_pool,
+                    &mut o.text.kind_labels.iter().map(|s| &**s),
+                );
+                let resolution_str_offsets = pack_strings(
+                    &mut string_pool,
+                    &mut o.text.resolution_labels.iter().map(|s| &**s),
+                );
+                let analysis_json = self
+                    .analysis
+                    .as_ref()
+                    .and_then(|a| serde_json::to_vec(a).ok());
+                CsrV2Payload {
+                    has_stored_resolutions: o.has_stored_resolutions,
+                    confidence_mismatches: o.confidence_mismatches as u64,
+                    string_pool,
+                    symbol_str_offsets,
+                    file_str_offsets,
+                    kind_str_offsets,
+                    resolution_str_offsets,
+                    edge_source_symbol: o.source_symbol.clone(),
+                    edge_target_symbol: o.target_symbol.clone(),
+                    edge_source_file: o.source_file.clone(),
+                    edge_target_file: o.target_file.clone(),
+                    edge_kind: o.kind.clone(),
+                    edge_resolution: o.resolution.clone(),
+                    edge_confidence_bits: o.confidence.iter().map(|c| c.to_bits()).collect(),
+                    by_source_symbol_offsets: o.by_source_symbol.offsets.clone(),
+                    by_source_symbol_ids: o.by_source_symbol.ids.clone(),
+                    by_target_symbol_offsets: o.by_target_symbol.offsets.clone(),
+                    by_target_symbol_ids: o.by_target_symbol.ids.clone(),
+                    by_source_file_offsets: o.by_source_file.offsets.clone(),
+                    by_source_file_ids: o.by_source_file.ids.clone(),
+                    by_target_file_offsets: o.by_target_file.offsets.clone(),
+                    by_target_file_ids: o.by_target_file.ids.clone(),
+                    analysis_json,
+                    db_paths_count,
+                }
+            }
+            EdgeBacking::Mmap(r) => {
+                // Re-serialize from an existing v2 reader.
+                let edge_count = r.edge_count();
+                let mut builder = GenerationEdgesBuilder::with_capacity(edge_count);
+                let file_ranks: Vec<u32> = (0..r.v2_file_count() as u32)
+                    .map(|rank| builder.intern_file(r.v2_file_str(rank)))
+                    .collect();
+                for id in 0..edge_count as u32 {
+                    let sf = file_ranks[r.v2_edge_source_file_rank(id) as usize];
+                    let tf = file_ranks[r.v2_edge_target_file_rank(id) as usize];
+                    let _ = builder.push_ranked(
+                        sf,
+                        tf,
+                        r.v2_edge_source_symbol(id),
+                        r.v2_edge_target_symbol(id),
+                        r.v2_edge_kind_label(id),
+                        f64::from(r.v2_edge_confidence(id)),
+                        r.v2_edge_resolution_label(id),
+                    );
+                }
+                let owned = if r.v2_has_stored_resolutions() {
+                    builder
+                        .finish_with_stored_evidence(self.analysis.clone(), EdgeOrder::AsPushed)
+                        .expect("validated v2 reader has valid resolution kinds")
+                } else {
+                    builder.finish(self.analysis.clone(), EdgeOrder::AsPushed)
+                }
+                .with_generation(self.generation.unwrap_or(0));
+                return owned.to_csr_writer_with_paths_count(db_paths_count);
+            }
+        };
+        writer.with_v2_payload(payload)
     }
 
     /// Build an in-memory zero-copy [`crate::csr::CsrGraphReader`] directly from this index.

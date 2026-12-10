@@ -682,6 +682,9 @@ fn run_build(
                 drop(store);
                 staged.commit(progress, true)?
             } else {
+                if !store.has_current_csr_v2_sidecar()? {
+                    progress.timed("persist:csr", || store.write_latest_csr_sidecar_strict())?;
+                }
                 store
             };
             // The artifacts, from the generation this build just
@@ -1110,7 +1113,7 @@ fn run_build(
     // so nothing out here can separate them.
     let gen_id = progress.timed_split("persist:write", || {
         store
-            .save_generation_timed_with_policy(
+            .save_generation_timed_with_policy_defer_csr(
                 &extractions,
                 &resolution,
                 &analysis,
@@ -1265,6 +1268,9 @@ fn run_build(
         drop(store);
         staged.commit(progress, false)?
     } else {
+        // Materialize the CSR v2 sidecar atomically so cold CLI reads hit the
+        // mmap path immediately after a build.
+        progress.timed("persist:csr", || store.write_latest_csr_sidecar_strict())?;
         store
     };
     if emit_artifacts {

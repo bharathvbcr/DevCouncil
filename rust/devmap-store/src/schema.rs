@@ -1843,6 +1843,48 @@ CREATE TABLE IF NOT EXISTS seed_rebind (
 );
 "#;
 
+/// Persisted per-generation summary counters written alongside each generation
+/// so cold `devmap status` reads avoid full table scans of `generation_nodes`,
+/// `generation_edges`, and `generation_files`.
+///
+/// The two partial indexes (`idx_file_payloads_unconverted` and
+/// `idx_edge_rows_confidence_mismatch`) stay empty on a clean store, so SQLite
+/// answers both integrity checks in O(1) while still catching any external raw
+/// SQLite tampering without triggers.
+pub const GENERATION_SUMMARY_TABLE: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_summary (
+    generation_id              INTEGER PRIMARY KEY,
+    file_count                 INTEGER NOT NULL,
+    node_count                 INTEGER NOT NULL,
+    edge_count                 INTEGER NOT NULL,
+    edge_confidence_mismatches INTEGER NOT NULL,
+    edge_resolution_source     TEXT,
+    payload_encoding_clean     INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_file_payloads_non_blob
+    ON file_payloads(payload_id)
+    WHERE typeof(extraction_json) <> 'blob';
+
+CREATE INDEX IF NOT EXISTS idx_edge_rows_confidence_mismatch
+    ON edge_rows(valid_from, valid_to)
+    WHERE resolution IS NOT NULL
+      AND CAST(ROUND(confidence * 1000) AS INTEGER) != CASE resolution
+          WHEN 'SameFile' THEN 1000
+          WHEN 'SamePackage' THEN 1000
+          WHEN 'ImportScoped' THEN 1000
+          WHEN 'ReceiverType' THEN 1000
+          WHEN 'LanguageServer' THEN 900
+          WHEN 'UniqueGlobal' THEN 900
+          WHEN 'AmbiguousGlobal' THEN 200
+          WHEN 'LanguageServerDispatch' THEN 200
+          WHEN 'Dispatch' THEN 400
+          WHEN 'Unresolved' THEN 200
+          WHEN 'Structural' THEN 1000
+          ELSE -1
+      END;
+"#;
+
 /// The `user_version` the Python engine's `index.sqlite` carries — a database
 /// this kernel never wrote and cannot read. Named once, here, so the store's
 /// refusal and the CLI's `status` report the same number for the same file
@@ -1898,6 +1940,7 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
     SEED_REBIND_TABLE,
+    GENERATION_SUMMARY_TABLE,
 ];
 
 /// The name in the body of a `CREATE [UNIQUE] INDEX [IF NOT EXISTS] <name> ...`

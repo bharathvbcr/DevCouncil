@@ -181,6 +181,13 @@ impl Cli {
             .map(std::time::Duration::from_millis)
             .unwrap_or(devmap_store::db::CLI_SOURCE_FRESHNESS_WALK_BUDGET)
     }
+
+    pub(crate) fn cli_freshness_budget_explicit(&self) -> bool {
+        std::env::var(CLI_FRESHNESS_BUDGET_MS_ENV)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .is_some()
+    }
     /// The tree this invocation is about.
     ///
     /// Only the subcommands that actually name a repository root contribute

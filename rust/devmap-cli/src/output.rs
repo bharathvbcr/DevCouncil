@@ -90,7 +90,21 @@ pub(crate) fn open_for_read(cli: &Cli) -> anyhow::Result<ReadStore> {
         store.validate_repo_root(&cli.root_hint())?;
     }
     if !cli.freshness_walk_disabled() {
-        store.enable_lazy_source_verification_with_budget(cli.cli_freshness_walk_budget());
+        // Inline tree re-walks only finish within the 30ms CLI budget on small
+        // repositories; on larger repositories they would block every one-shot
+        // read command on the thread join only to cancel. Run the inline walk
+        // when the caller explicitly configured a budget or the store has at
+        // most 512 indexed files (read in O(1) from `generation_summary`).
+        const INLINE_FRESHNESS_MAX_FILES: usize = 512;
+        let run_inline_walk = cli.cli_freshness_budget_explicit()
+            || store
+                .latest_generation_file_count()
+                .ok()
+                .flatten()
+                .is_none_or(|files| files <= INLINE_FRESHNESS_MAX_FILES);
+        if run_inline_walk {
+            store.enable_lazy_source_verification_with_budget(cli.cli_freshness_walk_budget());
+        }
     }
     Ok(ReadStore::Plain(Box::new(store)))
 }

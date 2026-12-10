@@ -77,6 +77,7 @@ mod common;
 mod content_bearing_keys_are_published;
 mod coverage_invariants;
 mod crash_consistency;
+mod csr_v2_cli_parity;
 mod cstyle_reuse_epoch;
 mod daemon_storm_soak;
 mod dead_tier_eligibility;

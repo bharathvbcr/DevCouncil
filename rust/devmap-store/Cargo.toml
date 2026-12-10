@@ -213,3 +213,8 @@ required-features = ["parse"]
 [[test]]
 name = "c_header_reparse_and_statics_roundtrip"
 required-features = ["parse"]
+
+# CSR v2 mmap parity and generation_summary tests build generations from extracted source.
+[[test]]
+name = "csr_v2_parity"
+required-features = ["parse"]

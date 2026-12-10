@@ -156,7 +156,7 @@ pub struct CommunityReport {
 ///
 /// `analysis_disclosure_agrees_with_the_summary_it_reads` pins the two together;
 /// a field that drifts out of this struct silently becomes "not recorded".
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalysisDisclosure {
     pub total_files: usize,
     pub total_symbols: usize,
@@ -176,7 +176,7 @@ pub struct AnalysisDisclosure {
 
 /// Scalar projection of `ResolutionRate`, computed by the existing rate owner.
 /// No defaults on the counters: a partial breakdown cannot imply zero gaps.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttributionCoverage {
     pub unresolved_sites: usize,
     pub explained_sites: usize,
