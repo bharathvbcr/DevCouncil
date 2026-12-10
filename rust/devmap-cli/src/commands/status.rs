@@ -58,6 +58,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                             .get("search_index_damaged")
                             .and_then(serde_json::Value::as_bool)
                             .unwrap_or(false),
+                        false,
                     ));
                     attach_session_log_warning(&mut payload, &cli.db());
                     emit_json(cli, &serde_json::Value::Object(payload))?;
@@ -249,12 +250,74 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     // reason's `devmap repair --fts` rebuilds the index without curing it (the
     // repair itself failing on config or data page damage is ft-72758783). Damage
     // the schema check can see in another table still fails the open, here as before.
+    let mut auto_rebuilt = false;
     let opened = match Store::open_existing(cli.db()) {
         Err(error) if Store::sqlite_error_is_full_text_damage(&error) => {
             Some(Store::open_read_only_with(
                 cli.db(),
                 devmap_store::ReaderMemory::CURRENT.tolerating_full_text_damage(),
             )?)
+        }
+        Err(error) if Store::missing_declared_indexes(&error).is_some() => {
+            let missing_indexes = Store::missing_declared_indexes(&error)
+                .unwrap_or_default()
+                .to_vec();
+            let mut payload = serde_json::json!({
+                "generation_id": serde_json::Value::Null,
+                "pending_count": 0,
+                "node_count": 0,
+                "edge_count": 0,
+                "is_fresh": false,
+                "db_path": cli.db().display().to_string(),
+                "degraded_reason": error.to_string(),
+                "missing_indexes": missing_indexes,
+                "quarantined_count": 0,
+                "quarantined_paths": Vec::<String>::new(),
+                "coverage_gaps": serde_json::Value::Null,
+                "edge_resolution_source": serde_json::Value::Null,
+                "edge_confidence_mismatches": serde_json::Value::Null,
+                "resolution_rate": serde_json::Value::Null,
+                "schema_outdated": false,
+                "schema_version": stored_schema,
+                "expected_schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+                "capabilities": kernel_capabilities(),
+            });
+            if let Some(obj) = payload.as_object_mut() {
+                attach_rebuild_fields(obj, false);
+                attach_session_log_warning(obj, &cli.db());
+            }
+            if *auto_rebuild
+                && payload
+                    .get("rebuild_required")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            {
+                match run_auto_rebuild(cli) {
+                    Ok(()) => {
+                        auto_rebuilt = true;
+                        Store::open_existing(cli.db())?
+                    }
+                    Err(err) => {
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("auto_rebuild_error".into(), serde_json::json!(err));
+                            obj.extend(host_contract_fields(
+                                Some(stored_schema),
+                                None,
+                                false,
+                                true,
+                            ));
+                        }
+                        emit_json(cli, &payload)?;
+                        return Ok(());
+                    }
+                }
+            } else {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.extend(host_contract_fields(Some(stored_schema), None, false, true));
+                }
+                emit_json(cli, &payload)?;
+                return Ok(());
+            }
         }
         other => other?,
     };
@@ -276,6 +339,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     );
     payload.insert("capabilities".into(), kernel_capabilities());
     attach_rebuild_fields(&mut payload, false);
+    if auto_rebuilt {
+        payload.insert("auto_rebuilt".into(), serde_json::json!(true));
+    }
     if *auto_rebuild
         && payload
             .get("rebuild_required")
@@ -312,6 +378,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             .get("search_index_damaged")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
+        false,
     ));
     attach_session_log_warning(&mut payload, &cli.db());
     emit_json(cli, &serde_json::Value::Object(payload))?;
@@ -395,6 +462,7 @@ fn host_contract_fields(
     stored_schema: Option<i32>,
     generation_id: Option<i64>,
     search_index_damaged: bool,
+    missing_indexes: bool,
 ) -> serde_json::Map<String, serde_json::Value> {
     let relation = match stored_schema {
         None => "missing",
@@ -404,7 +472,7 @@ fn host_contract_fields(
         Some(version) if Store::schema_is_migratable(version) => "upgradeable",
         Some(_) => "unsupported",
     };
-    let reader_ready = relation == "current";
+    let reader_ready = relation == "current" && !missing_indexes;
     serde_json::Map::from_iter([
         (
             "host_contract_version".into(),
@@ -432,7 +500,12 @@ fn extend_host_contract(
     generation_id: Option<i64>,
 ) {
     if let Some(fields) = value.as_object_mut() {
-        fields.extend(host_contract_fields(stored_schema, generation_id, false));
+        fields.extend(host_contract_fields(
+            stored_schema,
+            generation_id,
+            false,
+            false,
+        ));
     }
 }
 

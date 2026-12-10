@@ -1,4 +1,7 @@
-use super::{refusal, unsupported_schema_error, Store, UnsupportedSchema, REQUIRED_SCHEMA};
+use super::{
+    missing_declared_indexes_error, refusal, unsupported_schema_error, MissingDeclaredIndexes,
+    Store, UnsupportedSchema, REQUIRED_SCHEMA,
+};
 use crate::schema::{
     declared_index_names, declared_index_statements, BUILD_HISTORY_TABLE, COVERAGE_GAPS_TABLE,
     CREATE_SCHEMA_V3, CURRENT_SCHEMA_VERSION, MIGRATION_V10_TO_V11, MIGRATION_V11_TO_V12,
@@ -754,14 +757,12 @@ impl Store {
                 .collect::<Result<_>>()?;
             names
         };
-        for index in declared_index_names() {
-            if !present.contains(&index) {
-                return Err(refusal(format!(
-                    "required index {index} is missing and was not recreated; the store \
-                     would answer correctly and scan for every answer — move or delete the \
-                     store and run `devmap build`"
-                )));
-            }
+        let missing: Vec<String> = declared_index_names()
+            .into_iter()
+            .filter(|index| !present.contains(index))
+            .collect();
+        if !missing.is_empty() {
+            return Err(missing_declared_indexes_error(missing));
         }
         Ok(())
     }
@@ -799,6 +800,20 @@ impl Store {
     /// Whether `err` is a typed unsupported-schema refusal from this store.
     pub fn is_unsupported_schema(err: &rusqlite::Error) -> bool {
         Self::unsupported_schema_versions(err).is_some()
+    }
+
+    /// Downcast a store-open error to the missing declared index names.
+    ///
+    /// Callers such as `devmap status` and `devmap doctor` classify missing
+    /// indexes through this typed path rather than matching substrings of
+    /// Display text.
+    pub fn missing_declared_indexes(err: &rusqlite::Error) -> Option<&[String]> {
+        match err {
+            rusqlite::Error::ToSqlConversionFailure(inner) => inner
+                .downcast_ref::<MissingDeclaredIndexes>()
+                .map(|typed| typed.indexes.as_slice()),
+            _ => None,
+        }
     }
 
     /// The schema version stamped on an existing store, without migrating it.

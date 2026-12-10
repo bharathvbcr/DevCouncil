@@ -104,6 +104,7 @@ mod literals_take_a_hyphen_leading_query;
 mod manifest_is_written_once;
 mod mcp_over_real_stdio;
 mod min_rung_flag;
+mod missing_index_diagnostics;
 mod outside_index_and_leaf_answers;
 mod over_limit_files_are_listed_not_lost;
 mod partial_parses_are_a_coverage_bucket;
