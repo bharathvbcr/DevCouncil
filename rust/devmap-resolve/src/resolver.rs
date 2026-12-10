@@ -407,6 +407,14 @@ pub struct Resolver {
     /// Ambiguity abstains rather than picking, the same rule
     /// [`Self::unique_basename`] follows.
     rust_crate_roots: TrackedMap<String, Option<String>>,
+    /// Per-crate dependency root maps keyed by owning manifest directory
+    /// (`RustCrateManifest::dir`), mapping each Cargo dependency's local code
+    /// spelling (`RustDependency::name`) to its target crate's source root
+    /// (`Some(src_root)`), or `None` when the dependency is external,
+    /// unresolved-inherited, or ambiguous. Checked before global
+    /// `rust_crate_roots` so `package = "..."` renames and `path = "..."`
+    /// targets resolve accurately without poisoning duplicate names.
+    rust_crate_dep_roots: TrackedMap<String, BTreeMap<String, Option<String>>>,
     /// The `Cargo.toml` packages the manifest pass read, so a crate is also
     /// known by the names its manifest gives it — `[package] name` and `[lib]
     /// name` — and not only by its directory. Set by
@@ -1047,6 +1055,7 @@ impl Resolver {
             path_module_bindings: TrackedMap::new(TableId::PathModuleBindings),
             py_search_dirs: TrackedMap::new(TableId::PySearchDirs),
             rust_crate_roots: TrackedMap::new(TableId::RustCrateRoots),
+            rust_crate_dep_roots: TrackedMap::new(TableId::RustCrateDepRoots),
             rust_manifest_crates: TrackedVec::new(TableId::RustManifestCrates),
             rust_declared_roots: TrackedMap::new(TableId::RustDeclaredRoots),
             rust_declared_libs: TrackedMap::new(TableId::RustDeclaredLibs),
@@ -1194,6 +1203,7 @@ impl Resolver {
         self.path_module_bindings.write_fingerprints(&mut out);
         self.py_search_dirs.write_fingerprints(&mut out);
         self.rust_crate_roots.write_fingerprints(&mut out);
+        self.rust_crate_dep_roots.write_fingerprints(&mut out);
         self.rust_manifest_crates.write_debug_fingerprint(&mut out);
         self.rust_declared_roots.write_fingerprints(&mut out);
         self.rust_declared_libs.write_fingerprints(&mut out);

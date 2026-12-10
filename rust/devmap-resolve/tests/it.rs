@@ -223,6 +223,8 @@ mod rust_resolver_guards;
 #[cfg(feature = "parse")]
 mod rust_same_file_typed_receiver;
 #[cfg(feature = "parse")]
+mod rust_scope_manifest_generic;
+#[cfg(feature = "parse")]
 mod rust_self_type;
 #[cfg(feature = "parse")]
 mod rust_trait_dispatch;

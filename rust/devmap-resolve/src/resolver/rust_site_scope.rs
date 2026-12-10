@@ -2064,6 +2064,66 @@ impl Resolver {
         self.rust_item_origin(file, scope_id, name, &Self::rust_type_kind)
     }
 
+    /// Resolve a Rust type spelling — bare (`Client`) or qualified
+    /// (`crate_a::Client`, `mod_a::sub::Client`, `self::Client`) — to its
+    /// declaring `(file, symbol)` home using `file`'s `use` and module scope.
+    pub(super) fn rust_resolve_type_path_origin(
+        &self,
+        file: &str,
+        site_pos: usize,
+        site_scope_id: usize,
+        type_path: &str,
+    ) -> RustOriginOutcome {
+        if let Some((mod_path, tail)) = type_path.rsplit_once("::") {
+            if mod_path == "self" {
+                return self.rust_type_origin(file, site_scope_id, tail);
+            }
+            if let Some(Ok((target_mod_file, inline_chain))) =
+                self.rust_exact_module_target_from(file, Site::of(site_pos), mod_path)
+            {
+                if let Some(target_scope_id) = self
+                    .rust_site_scope
+                    .get(&target_mod_file)
+                    .and_then(|s| s.module_scope_for_chain(&inline_chain))
+                {
+                    return self.rust_type_origin(&target_mod_file, target_scope_id, tail);
+                }
+            }
+            return RustOriginOutcome::Unknown;
+        }
+        self.rust_type_origin(file, site_scope_id, type_path)
+    }
+
+    /// Resolve a multi-hit Rust method on `type_path` (bare or qualified) at
+    /// `file` / `scope` via `rust_resolve_type_path_origin` + `rust_pick_method`.
+    pub(super) fn rust_pick_method_for_type_path(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        type_path: &str,
+        method: &str,
+        hits: &[(String, String)],
+    ) -> Option<(String, String)> {
+        if self.rust_interim_files.contains_key(file) {
+            return None;
+        }
+        let site_scope = self.rust_site_scope.get(file).filter(|s| s.is_known())?;
+        let module_path = scope
+            .and_then(|s| s.rsplit_once("::").map(|(m, _)| m))
+            .unwrap_or("");
+        let scope_id = site_scope
+            .module_scope_for_path_str(module_path)
+            .unwrap_or(0);
+        let site_pos = site_scope.scopes.get(scope_id).map_or(0, |s| s.start);
+        let home = self
+            .rust_resolve_type_path_origin(file, site_pos, scope_id, type_path)
+            .one()?;
+        match self.rust_pick_method(&home, hits, method, file, scope_id) {
+            RustPick::One(picked) => Some(picked),
+            RustPick::None | RustPick::Abstain(_) => None,
+        }
+    }
+
     /// A named Rust import whose module declares nothing by that name: follow the
     /// barrel's `use` / re-export items (`pub use a::name;`, `pub(crate) use b::*;`).
     pub(super) fn rust_import_through_barrel(

@@ -450,7 +450,7 @@ impl Resolver {
         let written = self
             .return_types
             .get(&(callee_file.clone(), callee.clone()))?;
-        let mut nominal = Self::admissible_nominal_type(written)?;
+        let mut nominal = Self::admissible_nominal_type_for(Some(family), written)?;
         if nominal == "Self" {
             nominal = self.declaring_type_of(&callee_file, &callee)?.to_string();
         }

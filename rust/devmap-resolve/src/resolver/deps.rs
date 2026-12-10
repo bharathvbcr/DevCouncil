@@ -328,6 +328,7 @@ pub(super) enum TableId {
     CSharpTypeByFqn = 119,
     CSharpTypeMembers = 120,
     CSharpHasGlobalUsing = 121,
+    RustCrateDepRoots = 122,
 }
 
 #[inline]

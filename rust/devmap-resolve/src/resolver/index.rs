@@ -15,6 +15,7 @@ impl Resolver {
         self.path_module_bindings.clear();
         self.py_search_dirs.clear();
         self.rust_crate_roots.clear();
+        self.rust_crate_dep_roots.clear();
         self.rust_declared_roots.clear();
         self.rust_declared_libs.clear();
         self.rust_signatures.clear();
@@ -788,6 +789,7 @@ impl Resolver {
         // directories do; a manifest's name outranks a directory's guess at
         // one, which is a convention and not a declaration.
         let mut manifest_claims: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut manifest_src_by_dir: BTreeMap<String, String> = BTreeMap::new();
         for manifest in &self.rust_manifest_crates {
             let src_root = match &manifest.lib_path {
                 Some(lib) => {
@@ -808,6 +810,9 @@ impl Resolver {
                     src_root
                 }
             };
+            if !shared_lib_dirs.contains(&src_root) {
+                manifest_src_by_dir.insert(manifest.dir.clone(), src_root.clone());
+            }
             for name in &manifest.names {
                 // Two libraries rooted in one directory: the directory cannot
                 // say which root a name means.
@@ -822,7 +827,44 @@ impl Resolver {
         for dir in &shared_lib_dirs {
             declared_libs.remove(dir);
         }
+        let mut rust_crate_dep_roots: BTreeMap<String, BTreeMap<String, Option<String>>> =
+            BTreeMap::new();
+        for manifest in &self.rust_manifest_crates {
+            let deps_map = rust_crate_dep_roots
+                .entry(manifest.dir.clone())
+                .or_default();
+            for dep in &manifest.dependencies {
+                let resolved_root: Option<String> = if dep.unresolved_inherited {
+                    None
+                } else if let Some(dep_path) = &dep.path {
+                    Self::normalize_rel(&dep_path.base, &dep_path.path)
+                        .and_then(|target_dir| manifest_src_by_dir.get(&target_dir).cloned())
+                } else if let Some(pkg) = dep.package.as_deref() {
+                    rust_crate_roots.get(pkg).and_then(Clone::clone)
+                } else {
+                    None
+                };
+                match resolved_root {
+                    Some(src_root) => {
+                        Self::claim_rust_crate_name(deps_map, dep.name.clone(), src_root);
+                    }
+                    None => {
+                        deps_map.insert(dep.name.clone(), None);
+                    }
+                }
+            }
+            // A crate's own tests (`tests/*.rs`) and binaries (`src/bin/*.rs`)
+            // import its own library by `[package] name` or `[lib] name`.
+            if let Some(own_src) = manifest_src_by_dir.get(&manifest.dir) {
+                for name in &manifest.names {
+                    deps_map
+                        .entry(name.clone())
+                        .or_insert_with(|| Some(own_src.clone()));
+                }
+            }
+        }
         self.rust_crate_roots.replace(rust_crate_roots);
+        self.rust_crate_dep_roots.replace(rust_crate_dep_roots);
         self.rust_declared_roots.replace(declared_roots);
         self.rust_declared_libs.replace(declared_libs);
         self.index_cpp_extractions(extractions);
@@ -981,11 +1023,25 @@ impl Resolver {
             // an index gap however the ladder failed it, exactly as a
             // repo-relative one is. Filing it `External` printed live code's
             // only callers as "expected", and nothing vetoed the dead verdict.
+            let ext_rust_dep_roots = (ext.language == "rust")
+                .then(|| {
+                    devmap_extract::gomod::owning_rust_crate(
+                        &self.rust_manifest_crates,
+                        &ext.file_path,
+                    )
+                    .and_then(|m| self.rust_crate_dep_roots.get(&m.dir))
+                    .cloned()
+                })
+                .flatten();
             let names_an_indexed_package = |specifier: &str| {
                 let root = Self::path_root(specifier.trim_matches(|c| c == '\'' || c == '"'));
                 match ext.language.as_str() {
                     "python" => python_packages.contains(root),
-                    "rust" => rust_crates.contains(root),
+                    "rust" => match ext_rust_dep_roots.as_ref().and_then(|deps| deps.get(root)) {
+                        Some(Some(_)) => true,
+                        Some(None) => false,
+                        None => rust_crates.contains(root),
+                    },
                     "typescript" | "tsx" | "javascript" | "jsx" => {
                         let spec = specifier.trim_matches(|c| c == '\'' || c == '"');
                         spec.starts_with('@')
