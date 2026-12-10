@@ -566,12 +566,19 @@ func rawResolution(raw json.RawMessage) bool {
 	}
 }
 
+// HostContractVersion is the devmap status contract this build reads. It
+// mirrors devmap_query::contract::HOST_CONTRACT_VERSION, which moved from 1 to
+// 2 when status `source_freshness` became the 4-field object (fresh,
+// generation_id, reason, verified_age_ms). Status does not decode that field,
+// so the v2 shape needs no other change here.
+const HostContractVersion = 2
+
 func validateAdvancedStatus(status *Status, kind QueryKind) error {
 	if status == nil {
 		return fmt.Errorf("devmap status is missing")
 	}
-	if status.HostContractVersion != 1 {
-		return fmt.Errorf("devmap host contract %d is unsupported; this build requires 1", status.HostContractVersion)
+	if status.HostContractVersion != HostContractVersion {
+		return fmt.Errorf("devmap host contract %d is unsupported; this build requires %d", status.HostContractVersion, HostContractVersion)
 	}
 	// The versioned host contract owns compatibility. Schema numbers and the
 	// relation string are diagnostics; treating exact equality as the contract
