@@ -42,11 +42,13 @@ fn doctor_report(
     let mut digests = crate::digest_cache::BinaryDigests::open_read_only(Some(&state_dir));
     let binaries = inventory_devmap_binaries(&mut digests)?;
     let skew = binaries_skew_warning(&binaries);
-    let mismatches = doctor_edge_confidence_mismatches(db, schema_version);
+    let probe = probe_store_health(db, schema_version);
     let mut report = serde_json::json!({
         // `null` when nothing was measured; the warning then says why.
-        "edge_confidence_mismatches": mismatches.as_ref().ok(),
-        "edge_confidence_warning": edge_confidence_warning(&mismatches),
+        "edge_confidence_mismatches": probe.edge_confidence_mismatches.as_ref().ok(),
+        "edge_confidence_warning": edge_confidence_warning(&probe.edge_confidence_mismatches),
+        "missing_indexes": probe.missing_indexes,
+        "store_index_warning": probe.store_index_warning,
         "schema_version": schema_version,
         "expected_schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
         "code_graph_schema_version": CODE_GRAPH_SCHEMA_VERSION,
@@ -182,34 +184,71 @@ pub(crate) fn extend_agent_tools(value: &mut serde_json::Value, root: &Path) {
     }
 }
 
-/// The edges check `doctor` lost when the Go `dcmap doctor` was retired:
-/// stored edges whose confidence contradicts their recorded resolution kind.
+struct StoreHealthProbe {
+    missing_indexes: Option<Vec<String>>,
+    store_index_warning: Option<String>,
+    edge_confidence_mismatches: Result<usize, String>,
+}
+
+/// The edges and index-integrity checks `doctor` runs on a single read-only
+/// open: stored edges whose confidence contradicts their recorded resolution
+/// kind, plus any declared indexes missing from the store.
 ///
 /// Read through the same SQL owner `status` uses, on a read-only connection,
 /// and only when the stored schema is the one this binary speaks — `Store::open`
 /// migrates, and a probe must not rewrite a store it was only asked to judge.
-/// `Err` carries why nothing was measured — no store, a schema this binary does
-/// not read, no generation, or a read that failed — so the report can say so
-/// instead of failing the whole diagnosis over one check.
-fn doctor_edge_confidence_mismatches(
-    db: &std::path::Path,
-    schema_version: Option<i32>,
-) -> Result<usize, String> {
+/// `Err` carries why edge confidence was not measured — no store, a schema this
+/// binary does not read, no generation, or a read that failed — so the report
+/// can say so instead of failing the whole diagnosis over one check.
+fn probe_store_health(db: &std::path::Path, schema_version: Option<i32>) -> StoreHealthProbe {
     match schema_version {
-        None => return Err("no devmap store at this path".to_string()),
+        None => {
+            return StoreHealthProbe {
+                missing_indexes: None,
+                store_index_warning: None,
+                edge_confidence_mismatches: Err("no devmap store at this path".to_string()),
+            };
+        }
         Some(version) if version != devmap_store::CURRENT_SCHEMA_VERSION => {
-            return Err(format!(
-                "store schema is {version}, this binary reads {}",
-                devmap_store::CURRENT_SCHEMA_VERSION
-            ))
+            return StoreHealthProbe {
+                missing_indexes: None,
+                store_index_warning: None,
+                edge_confidence_mismatches: Err(format!(
+                    "store schema is {version}, this binary reads {}",
+                    devmap_store::CURRENT_SCHEMA_VERSION
+                )),
+            };
         }
         Some(_) => {}
     }
-    let store = Store::open_read_only(db).map_err(|error| format!("store unreadable: {error}"))?;
-    store
-        .edge_confidence_mismatches()
-        .map_err(|error| format!("edge read failed: {error}"))?
-        .ok_or_else(|| "the store holds no generation".to_string())
+    match Store::open_read_only(db) {
+        Ok(store) => {
+            let mismatches = store
+                .edge_confidence_mismatches()
+                .map_err(|error| format!("edge read failed: {error}"))
+                .and_then(|count| count.ok_or_else(|| "the store holds no generation".to_string()));
+            StoreHealthProbe {
+                missing_indexes: Some(Vec::new()),
+                store_index_warning: None,
+                edge_confidence_mismatches: mismatches,
+            }
+        }
+        Err(error) => {
+            if let Some(indexes) = Store::missing_declared_indexes(&error) {
+                StoreHealthProbe {
+                    missing_indexes: Some(indexes.to_vec()),
+                    store_index_warning: Some(error.to_string()),
+                    edge_confidence_mismatches: Err(format!("store unreadable: {error}")),
+                }
+            } else {
+                StoreHealthProbe {
+                    missing_indexes: None,
+                    store_index_warning: None,
+                    edge_confidence_mismatches: Err(format!("store unreadable: {error}")),
+                }
+            }
+        }
+    }
 }
 
 /// Zero is the only passing reading. A count above zero is a store whose

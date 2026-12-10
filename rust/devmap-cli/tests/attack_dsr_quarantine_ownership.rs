@@ -394,13 +394,41 @@ fn ownership_status_does_not_heal_a_dropped_index() {
 
     let status = devmap_at(&b, &db, &["status"]);
     assert!(
-        !status.ok
-            && status
-                .stderr
-                .contains("required index idx_edge_rows_source is missing and was not recreated"),
-        "status must refuse a missing index instead of recreating it: ok={} {}",
         status.ok,
+        "status must emit structured degraded JSON for a missing index: {}",
         status.stderr
+    );
+    assert_eq!(
+        status.json["reader_ready"],
+        serde_json::json!(false),
+        "reader_ready must be false: {}",
+        status.json
+    );
+    assert_eq!(
+        status.json["query_ready"],
+        serde_json::json!(false),
+        "query_ready must be false: {}",
+        status.json
+    );
+    assert_eq!(
+        status.json["rebuild_required"],
+        serde_json::json!(true),
+        "rebuild_required must be true: {}",
+        status.json
+    );
+    assert_eq!(
+        status.json["missing_indexes"],
+        serde_json::json!(["idx_edge_rows_source"]),
+        "missing_indexes must list the dropped index: {}",
+        status.json
+    );
+    let degraded = status.json["degraded_reason"].as_str().unwrap_or_default();
+    assert!(
+        degraded.contains("idx_edge_rows_source")
+            && degraded.contains("devmap build")
+            && !degraded.contains("move or delete"),
+        "degraded_reason must name the index and advise `devmap build` without deleting the store: {}",
+        status.json
     );
     let still = scalar_of(
         &db,
