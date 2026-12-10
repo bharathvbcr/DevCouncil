@@ -309,7 +309,7 @@ func CheckCodexRegistration(root, selfBin, devmapBin string) []string {
 		context.Background(),
 		"codex",
 		devmap.InstallCheck,
-		[]devmap.Server{devcouncilServer(selfBin, absRoot)},
+		[]devmap.Server{devcouncilServer(selfBin)},
 		"",
 	)
 	if err != nil {
