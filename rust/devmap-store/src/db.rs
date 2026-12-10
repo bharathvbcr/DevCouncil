@@ -191,8 +191,8 @@ impl UnsupportedSchema {
     fn new(store: &str, found: i32) -> Self {
         let expected = CURRENT_SCHEMA_VERSION;
         let remedy = if found > expected {
-            "this devmap binary is older than the store; rebuild it with \
-             `cargo build --release -p devmap-cli` or set DEVMAP_BINARY to a newer build"
+            "this devmap binary is older than the store; upgrade the `devmap` binary \
+             or set DEVMAP_BINARY to a newer binary"
                 .to_string()
         } else if (1..=PYTHON_INDEX_SCHEMA_VERSION).contains(&found) {
             format!(

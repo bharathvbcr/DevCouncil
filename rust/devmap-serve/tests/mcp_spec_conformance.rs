@@ -1441,4 +1441,34 @@ async fn the_doc_drift_tool_reports_drift_over_mcp() {
     );
 }
 
+#[tokio::test]
+async fn zero_generation_queries_return_tool_error_with_build_remedy() {
+    let empty = Arc::new(StoreSlot::ready(
+        "empty",
+        Arc::new(Store::open_in_memory().expect("store")),
+    ));
+
+    for (name, args) in [
+        ("devmap_dependencies", json!({"target": "src/lib.rs"})),
+        ("devmap_skeleton", json!({"file": "src/lib.rs"})),
+        ("devmap_literals", json!({"query": "hello"})),
+    ] {
+        let reply = tool(&empty, name, args).await;
+        assert_eq!(
+            reply["isError"],
+            json!(true),
+            "{name} on 0-generation store must set isError=true: {reply}"
+        );
+        let text = reply["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(
+            text.contains("no persisted generation") && text.contains("devmap build --manifest"),
+            "{name} refusal must explain unbuilt index and name devmap build --manifest: {text}"
+        );
+        assert!(
+            !text.contains("is not indexed"),
+            "{name} must not report a target miss on a 0-generation store: {text}"
+        );
+    }
+}
+
 mod workspace_fixture;

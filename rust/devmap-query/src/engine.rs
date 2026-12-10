@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use crate::cancel::Cancel;
 use crate::model::*;
 
+const NO_PERSISTED_GENERATION_REASON: &str =
+    "no persisted generation is available; run `devmap build --manifest` to build the index";
+
 // The engine's helpers, by area. Each item keeps the path it had when it was
 // defined in this file: public ones are re-exported below, and private ones are
 // `pub(super)` there and imported here, so `engine::` names are unchanged.
@@ -531,6 +534,12 @@ impl<'a> StoreQueryEngine<'a> {
     ) -> anyhow::Result<Response<ResolvedEdge>> {
         self.exit(|| {
             self.cancel.check()?;
+            devmap_store::checked_min_confidence(req.min_confidence)?;
+            if self.store.latest_generation_id()?.is_none() {
+                return Ok(unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: NO_PERSISTED_GENERATION_REASON.to_string(),
+                }));
+            }
             // An indexed file path is read first and wins a spelling collision with
             // a symbol. Anything else is a symbol query and goes through the same
             // resolution `impact` uses.
@@ -638,7 +647,9 @@ impl<'a> StoreQueryEngine<'a> {
             })
         };
         let Some(index) = self.generation_edges()? else {
-            return Ok(not_indexed());
+            return Ok(unavailable_response(ResolutionAvailability::Unavailable {
+                reason: NO_PERSISTED_GENERATION_REASON.to_string(),
+            }));
         };
         let target = req.query.trim();
         let outbound_starts =
@@ -806,7 +817,7 @@ impl<'a> StoreQueryEngine<'a> {
             let layer_budget = req.token_budget / 2;
             let edge_budget = req.token_budget.saturating_sub(layer_budget);
             let Some((generation, index)) = self.generation_edges_with_id()? else {
-                let reason = "no persisted generation is available".to_string();
+                let reason = NO_PERSISTED_GENERATION_REASON.to_string();
                 return Ok(LayeredImpact {
                     edges: unavailable_response(ResolutionAvailability::Unavailable {
                         reason: reason.clone(),
@@ -1039,7 +1050,7 @@ impl<'a> StoreQueryEngine<'a> {
                 .map(|target| {
                     let unavailable = || {
                         unavailable_response(ResolutionAvailability::Unavailable {
-                            reason: "no persisted generation is available".to_string(),
+                            reason: NO_PERSISTED_GENERATION_REASON.to_string(),
                         })
                     };
                     Neighbors {
@@ -1180,7 +1191,7 @@ impl<'a> StoreQueryEngine<'a> {
             devmap_store::checked_min_confidence(req.min_confidence)?;
             let Some(index) = self.generation_edges()? else {
                 return Ok(unavailable_response(ResolutionAvailability::Unavailable {
-                    reason: "no persisted generation is available".to_string(),
+                    reason: NO_PERSISTED_GENERATION_REASON.to_string(),
                 }));
             };
             let (from, to) = req.query;
@@ -1369,7 +1380,7 @@ impl<'a> StoreQueryEngine<'a> {
         // while it unwinds.
         let Some((generation, index)) = self.generation_edges_with_id()? else {
             return Ok(unavailable_response(ResolutionAvailability::Unavailable {
-                reason: "no persisted generation is available".to_string(),
+                reason: NO_PERSISTED_GENERATION_REASON.to_string(),
             }));
         };
         let direction = index.directed(reverse, req.min_confidence);
@@ -2179,7 +2190,7 @@ impl<'a> StoreQueryEngine<'a> {
 
         self.cancel.check()?;
         let Some(index) = self.generation_edges()? else {
-            return Ok(empty("no persisted generation is available".to_string()));
+            return Ok(empty(NO_PERSISTED_GENERATION_REASON.to_string()));
         };
         // One directed view per direction for the whole fan-out. There are only
         // ever two directions, so there are only ever two views, and each is a
@@ -2277,7 +2288,7 @@ impl<'a> StoreQueryEngine<'a> {
             };
             if self.store.latest_generation_id()?.is_none() {
                 return Ok(empty_report(
-                    "no persisted generation is available".to_string(),
+                    NO_PERSISTED_GENERATION_REASON.to_string(),
                 ));
             }
             if targets.is_empty() {
@@ -2295,7 +2306,7 @@ impl<'a> StoreQueryEngine<'a> {
 
             let Some(index) = self.generation_edges()? else {
                 return Ok(empty_report(
-                    "no persisted generation is available".to_string(),
+                    NO_PERSISTED_GENERATION_REASON.to_string(),
                 ));
             };
             let walk = self.blast_walk(&index, targets, max_depth, min_confidence)?;
@@ -2553,7 +2564,7 @@ impl<'a> StoreQueryEngine<'a> {
             };
             let Some(page) = page else {
                 return Ok(unavailable_response(ResolutionAvailability::Unavailable {
-                    reason: "no persisted generation is available".to_string(),
+                    reason: NO_PERSISTED_GENERATION_REASON.to_string(),
                 }));
             };
             let mut rows = page.rows;
@@ -2685,7 +2696,7 @@ impl<'a> StoreQueryEngine<'a> {
             if self.store.latest_generation_id()?.is_none() {
                 return Ok(CloneReport {
                     groups: unavailable_response(ResolutionAvailability::Unavailable {
-                        reason: "no persisted generation is available".to_string(),
+                        reason: NO_PERSISTED_GENERATION_REASON.to_string(),
                     }),
                     signed_symbols: 0,
                     unsigned_symbols: 0,
@@ -2786,7 +2797,7 @@ impl<'a> StoreQueryEngine<'a> {
                         truncated: false,
                         source_freshness: freshness,
                         resolution: ResolutionAvailability::Unavailable {
-                            reason: "no persisted generation is available".to_string(),
+                            reason: NO_PERSISTED_GENERATION_REASON.to_string(),
                         },
                     });
                 }
@@ -2941,7 +2952,7 @@ impl<'a> StoreQueryEngine<'a> {
             self.cancel.check()?;
             let Some((mut snapshot, resolved)) = self.ranking_corpus(scope)? else {
                 return Ok(unavailable_response(ResolutionAvailability::Unavailable {
-                    reason: "no persisted generation is available".to_string(),
+                    reason: NO_PERSISTED_GENERATION_REASON.to_string(),
                 }));
             };
             let mut report = resolved.map(|resolved| resolved.report);
@@ -3054,7 +3065,10 @@ impl<'a> StoreQueryEngine<'a> {
                 total: 0,
                 truncated: false,
                 tokens_used: 0,
-                walk_incomplete: Some("no persisted generation is available".to_string()),
+                walk_incomplete: Some(NO_PERSISTED_GENERATION_REASON.to_string()),
+                resolution: ResolutionAvailability::Unavailable {
+                    reason: NO_PERSISTED_GENERATION_REASON.to_string(),
+                },
             });
         };
         let fetched = page.rows.len();
@@ -3102,6 +3116,7 @@ impl<'a> StoreQueryEngine<'a> {
             truncated: hidden > 0,
             tokens_used,
             walk_incomplete,
+            resolution: ResolutionAvailability::Available,
         })
     }
 
@@ -3496,7 +3511,7 @@ impl<'a> StoreQueryEngine<'a> {
         let Some((snapshot, resolved)) = self.ranking_corpus(scope)? else {
             return Ok((
                 unavailable_response(ResolutionAvailability::Unavailable {
-                    reason: "no persisted generation is available".to_string(),
+                    reason: NO_PERSISTED_GENERATION_REASON.to_string(),
                 }),
                 Vec::new(),
                 None,
@@ -4579,7 +4594,7 @@ impl KeywordRead {
     fn into_page(self) -> Result<devmap_store::SearchPage, String> {
         match self {
             Self::Page(page) => Ok(*page),
-            Self::NoGeneration => Err("no persisted generation is available".to_string()),
+            Self::NoGeneration => Err(NO_PERSISTED_GENERATION_REASON.to_string()),
             Self::Pruned(generation) => Err(format!(
                 "generation {generation}, the one this query was reading, was pruned while the \
                  query ran — the index is not empty or unbuilt; retry the query"
@@ -4619,6 +4634,70 @@ mod tests;
 #[cfg(test)]
 #[path = "engine/tests/indexed_start_equivalence_tests.rs"]
 mod indexed_start_equivalence_tests;
+
+#[cfg(test)]
+mod zero_generation_refusal_tests {
+    use super::*;
+
+    #[test]
+    fn dependencies_skeleton_and_literals_refuse_zero_generation_with_build_hint() {
+        let store = Store::open_in_memory().expect("in-memory store");
+        let engine = StoreQueryEngine::new(&store);
+
+        let deps = engine
+            .dependencies(Request {
+                query: "src/lib.rs".to_string(),
+                token_budget: 2000,
+                min_confidence: 0.0,
+                max_depth: 1,
+            })
+            .expect("dependencies");
+        match deps.resolution {
+            ResolutionAvailability::Unavailable { reason } => {
+                assert!(
+                    reason.contains("no persisted generation")
+                        && reason.contains("devmap build --manifest"),
+                    "dependencies 0-gen reason must mention unbuilt index and build command: {reason}"
+                );
+                assert!(
+                    !reason.contains("is not indexed"),
+                    "dependencies 0-gen must not report target miss: {reason}"
+                );
+            }
+            ResolutionAvailability::Available => {
+                panic!("dependencies must not be Available on a 0-generation store");
+            }
+        }
+
+        let skel = engine.skeleton("src/lib.rs", 2000).expect("skeleton");
+        match skel.resolution {
+            ResolutionAvailability::Unavailable { reason } => {
+                assert!(
+                    reason.contains("no persisted generation")
+                        && reason.contains("devmap build --manifest"),
+                    "skeleton 0-gen reason must mention unbuilt index and build command: {reason}"
+                );
+            }
+            ResolutionAvailability::Available => {
+                panic!("skeleton must not be Available on a 0-generation store");
+            }
+        }
+
+        let lits = engine.literals("hello", false, 2000).expect("literals");
+        match lits.resolution {
+            ResolutionAvailability::Unavailable { reason } => {
+                assert!(
+                    reason.contains("no persisted generation")
+                        && reason.contains("devmap build --manifest"),
+                    "literals 0-gen reason must mention unbuilt index and build command: {reason}"
+                );
+            }
+            ResolutionAvailability::Available => {
+                panic!("literals must not be Available on a 0-generation store");
+            }
+        }
+    }
+}
 
 // Needs the parsing frontend: every case here builds a real generation from
 // source. Without `parse` the crate answers questions about a persisted map and

@@ -691,7 +691,7 @@ pub fn store_for_repo_path(raw: &str) -> Result<RepositoryRef, String> {
         let remedy = if devmap_extract::main_checkout_of(&root).is_some() {
             " Run `devmap seed` (or `devmap build --manifest`) in that worktree first."
         } else {
-            ""
+            " Run `devmap build --manifest` in that repository first."
         };
         return Err(format!(
             "repo_path {}: no readable DevMap store at {}. This call will not fall back to \

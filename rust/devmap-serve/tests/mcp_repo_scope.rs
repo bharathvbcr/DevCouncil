@@ -1886,3 +1886,31 @@ async fn mcp_dead_over_a_lane_drops_the_cluster_scan_when_the_delta_deletes_the_
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn store_for_repo_path_missing_store_in_main_repo_suggests_devmap_build_manifest() {
+    let dir = std::env::temp_dir().join(format!(
+        "devmap-missing-main-repo-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let status = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&dir)
+        .status()
+        .expect("git init");
+    assert!(status.success());
+
+    let err = devmap_serve::repo_scope::store_for_repo_path(&dir.display().to_string())
+        .expect_err("unindexed main repo must be refused");
+    assert!(
+        err.contains("devmap build --manifest"),
+        "missing store error for main repo must include `devmap build --manifest`: {err}"
+    );
+    assert!(
+        !err.contains("devmap seed"),
+        "main repo error must not suggest worktree-only `devmap seed`: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

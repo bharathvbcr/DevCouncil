@@ -807,6 +807,10 @@ pub struct LiteralSite {
 /// `shown + hidden == total`. `walk_incomplete` is set when a page cap cut the
 /// rows before the token budget did, so `hidden` includes sites this page
 /// never loaded.
+fn default_resolution_available() -> ResolutionAvailability {
+    ResolutionAvailability::Available
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LiteralReport {
     pub query: String,
@@ -819,6 +823,8 @@ pub struct LiteralReport {
     pub tokens_used: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub walk_incomplete: Option<String>,
+    #[serde(default = "default_resolution_available")]
+    pub resolution: ResolutionAvailability,
 }
 
 /// A test file the inbound walk reached, and how far away it was.

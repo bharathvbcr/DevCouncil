@@ -73,8 +73,12 @@ fn k3_future_schema_refusal_names_the_store_the_versions_and_the_remedy() {
         "the refusal must state this binary's schema version: {error}"
     );
     assert!(
-        error.contains("cargo build --release -p devmap-cli") && error.contains("DEVMAP_BINARY"),
-        "the refusal must name the remedy (rebuild the binary): {error}"
+        error.contains("upgrade") && error.contains("DEVMAP_BINARY"),
+        "the refusal must name the remedy (upgrade the binary or set DEVMAP_BINARY): {error}"
+    );
+    assert!(
+        !error.contains("cargo build --release -p devmap-cli"),
+        "the refusal must not assume a Rust source checkout: {error}"
     );
     let _ = fs::remove_dir_all(&dir);
 }

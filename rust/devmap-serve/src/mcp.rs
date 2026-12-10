@@ -2696,7 +2696,9 @@ Candidate list to verify, not a delete list.",
                 "tokens_used": {"type": "integer"},
                 "walk_incomplete": {"type": "string",
                     "description": "Set when the page cap cut the read, so hidden includes sites \
-        this page never loaded, or when no generation was available."}
+        this page never loaded, or when no generation was available."},
+                "resolution": {"description": "\"Available\", or {\"Unavailable\": {\"reason\": …}} \
+        when no persisted generation is available."}
             },
             "required": ["query", "exact", "items", "shown", "hidden", "total", "truncated",
                 "tokens_used"],
@@ -4124,6 +4126,9 @@ fn tool_success(
     candidates: &[PathBuf],
     repo_path_provided: bool,
 ) -> Value {
+    if let Some(reason) = unbuilt_or_unreadable_index_reason(name, &value) {
+        return tool_error(reason);
+    }
     if let Some(object) = value.as_object_mut() {
         object.insert("repository".into(), attribution.to_json());
         if name == "devmap_status" {
@@ -4165,6 +4170,55 @@ argument — the call itself was well-formed."
         return tool_error(refusal);
     }
     result
+}
+
+/// Returns the refusal reason when a query result failed because the index is
+/// unbuilt (no persisted generation) or unreadable, so MCP surfaces it with
+/// `isError: true` instead of wrapping an empty-looking payload with
+/// `isError: false`.
+fn unbuilt_or_unreadable_index_reason(tool: &str, value: &Value) -> Option<String> {
+    if tool == "devmap_status" {
+        return None;
+    }
+    fn unavailable_reason(node: &Value) -> Option<&str> {
+        node.get("resolution")?
+            .get("Unavailable")?
+            .get("reason")?
+            .as_str()
+    }
+    fn is_index_level_failure(reason: &str) -> bool {
+        let lower = reason.to_ascii_lowercase();
+        lower.contains("no persisted generation")
+            || lower.contains("was pruned while the query ran")
+            || lower.contains("unreadable")
+            || lower.contains("database disk image is malformed")
+    }
+    let candidates = [
+        Some(value),
+        value.get("edges"),
+        value.get("definitions"),
+        value.get("tests"),
+        value.get("groups"),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if let Some(reason) = unavailable_reason(candidate) {
+            if is_index_level_failure(reason) {
+                return Some(reason.to_string());
+            }
+        }
+    }
+    if let Some(neighbors) = value.get("neighbors").and_then(Value::as_array) {
+        for entry in neighbors {
+            for dir in ["callers", "callees"] {
+                if let Some(reason) = entry.get(dir).and_then(unavailable_reason) {
+                    if is_index_level_failure(reason) {
+                        return Some(reason.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Why this result is too large to send, if it is.
