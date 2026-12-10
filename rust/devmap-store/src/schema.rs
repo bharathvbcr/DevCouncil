@@ -1777,7 +1777,74 @@ pub const MIGRATION_V29_TO_V30: &str = r#"
 ALTER TABLE generations ADD COLUMN policy_rule_set TEXT;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 30;
+/// v31: normalize `payload_literals` to a rowid-backed table referencing
+/// `payload_nodes(payload_id, ord_in_file)` via `symbol_ord` (`-1` when
+/// unenclosed) instead of duplicating `qualified_name` and `symbol_name` in
+/// both the `WITHOUT ROWID` primary key and `idx_payload_literals_value`.
+pub const MIGRATION_V30_TO_V31: &str = r#"
+CREATE TABLE payload_literals_v31 (
+    id          INTEGER PRIMARY KEY,
+    payload_id  INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    line        INTEGER NOT NULL,
+    span_start  INTEGER NOT NULL,
+    value       TEXT NOT NULL,
+    symbol_ord  INTEGER NOT NULL DEFAULT -1,
+    UNIQUE(payload_id, span_start, value, symbol_ord)
+);
+
+INSERT OR IGNORE INTO payload_literals_v31
+    (payload_id, line, span_start, value, symbol_ord)
+SELECT l.payload_id,
+       l.line,
+       l.span_start,
+       l.value,
+       CASE
+           WHEN l.qualified_name = '' THEN -1
+           ELSE COALESCE(
+               (SELECT n.ord_in_file
+                  FROM payload_nodes n
+                 WHERE n.payload_id = l.payload_id
+                   AND n.qualified_name = l.qualified_name
+                   AND n.name = l.symbol_name
+                 ORDER BY n.ord_in_file
+                 LIMIT 1),
+               (SELECT n.ord_in_file
+                  FROM payload_nodes n
+                 WHERE n.payload_id = l.payload_id
+                   AND n.qualified_name = l.qualified_name
+                 ORDER BY n.ord_in_file
+                 LIMIT 1),
+               -1
+           )
+       END
+  FROM payload_literals l;
+
+DROP VIEW IF EXISTS generation_literals;
+DROP TABLE payload_literals;
+ALTER TABLE payload_literals_v31 RENAME TO payload_literals;
+
+CREATE INDEX IF NOT EXISTS idx_payload_literals_value
+    ON payload_literals (value);
+
+CREATE VIEW generation_literals AS
+SELECT g.id                           AS generation_id,
+       r.file_id                      AS file_id,
+       l.line                         AS line,
+       l.span_start                   AS span_start,
+       l.value                        AS value,
+       COALESCE(n.qualified_name, '') AS qualified_name,
+       COALESCE(n.name, '')           AS symbol_name
+  FROM file_rows r
+  JOIN generations g
+    ON g.id >= r.valid_from
+   AND (r.valid_to IS NULL OR g.id < r.valid_to)
+  JOIN payload_literals l ON l.payload_id = r.payload_id
+  LEFT JOIN payload_nodes n
+    ON n.payload_id = l.payload_id
+   AND n.ord_in_file = l.symbol_ord;
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 31;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -1809,13 +1876,14 @@ pub const CURRENT_SCHEMA_VERSION: i32 = 30;
 ///
 /// Writers stay exact-match: a binary never migrates or writes a store newer
 /// than itself, whatever this floor says.
-pub const MIN_READER_SCHEMA_VERSION: i32 = 30;
+pub const MIN_READER_SCHEMA_VERSION: i32 = 31;
 
 /// `(schema, floor)` for every schema since the floor was introduced, oldest
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
 /// MIN_READER_SCHEMA_VERSION)`; a unit test holds that, so bumping the schema
 /// without deciding the new floor fails rather than silently inheriting one.
-pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[(26, 25), (27, 25), (28, 28), (29, 29), (30, 30)];
+pub const SCHEMA_READER_FLOORS: &[(i32, i32)] =
+    &[(26, 25), (27, 25), (28, 28), (29, 29), (30, 30), (31, 31)];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
 ///
@@ -1894,6 +1962,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V28_TO_V29,
     // v30 adds `policy_rule_set` on `generations`.
     MIGRATION_V29_TO_V30,
+    // v31 normalizes `payload_literals` to a rowid-backed table with `symbol_ord`.
+    MIGRATION_V30_TO_V31,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

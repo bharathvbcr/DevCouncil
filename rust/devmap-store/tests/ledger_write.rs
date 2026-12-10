@@ -1140,7 +1140,12 @@ fn a_sampled_symbol_keeps_the_literal_the_extractor_emitted() {
     let conn = Connection::open(&db).unwrap();
     let stored: Vec<(String, String)> = conn
         .prepare(
-            "SELECT value, symbol_name FROM payload_literals WHERE value = ?1 ORDER BY symbol_name",
+            "SELECT l.value, COALESCE(n.name, '')
+               FROM payload_literals l
+               LEFT JOIN payload_nodes n
+                 ON n.payload_id = l.payload_id AND n.ord_in_file = l.symbol_ord
+              WHERE l.value = ?1
+              ORDER BY 2",
         )
         .unwrap()
         .query_map(["schema29-literal-sample"], |row| {

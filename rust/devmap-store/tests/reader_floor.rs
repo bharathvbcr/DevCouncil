@@ -337,6 +337,10 @@ fn every_schema_since_the_floor_records_a_deliberate_floor() {
         "CURRENT_SCHEMA_VERSION moved without a decision about the reader floor: add a row \
          to SCHEMA_READER_FLOORS and set MIN_READER_SCHEMA_VERSION (see its docs)"
     );
+    assert!(
+        SCHEMA_READER_FLOORS.contains(&(31, 31)),
+        "v31 replaces payload_literals columns with symbol_ord and must record floor (31, 31)"
+    );
     for window in SCHEMA_READER_FLOORS.windows(2) {
         let ((a, fa), (b, fb)) = (window[0], window[1]);
         assert!(b > a, "schemas must ascend: {a} then {b}");

@@ -435,9 +435,12 @@ impl Store {
         let total =
             u32::try_from(count).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))?;
         let page_sql = format!(
-            "SELECT p.path, l.line, l.span_start, l.value, l.qualified_name, l.symbol_name
+            "SELECT p.path, l.line, l.span_start, l.value,
+                    COALESCE(n.qualified_name, ''), COALESCE(n.name, '')
              FROM {LITERAL_SITES}
              JOIN paths p ON p.id = r.file_id
+             LEFT JOIN payload_nodes n
+               ON n.payload_id = l.payload_id AND n.ord_in_file = l.symbol_ord
              WHERE {predicate}
              ORDER BY p.path, l.line, l.span_start
              LIMIT ?"
