@@ -2094,6 +2094,8 @@ fn list_items(input: &Input<'_>) -> Result<String> {
         "archived",
         "order",
         "deleted",
+        "label",
+        "updated_since",
     ])?;
     let order = match input.text("order", 32)?.as_deref() {
         None | Some("board") => Order::Board,
@@ -2124,6 +2126,16 @@ fn list_items(input: &Input<'_>) -> Result<String> {
         .text("status", 32)?
         .map(|named| task_status(&named))
         .transpose()?;
+    let label = input.text("label", 128)?;
+    if let Some(ref value) = label
+        && value.trim().is_empty()
+    {
+        return Err(Error::invalid("label must not be blank"));
+    }
+    let updated_since = match input.kind("updated_since")?.as_deref() {
+        None | Some("null") => None,
+        Some(_) => Some(input.integer("updated_since", None, MAX_INTEGER)?),
+    };
     let query = input.text("query", 512)?;
     let fts = query.filter(|q| !q.trim().is_empty()).map(|q| {
         let tokens = q
@@ -2141,6 +2153,8 @@ fn list_items(input: &Input<'_>) -> Result<String> {
         status,
         archived,
         deleted,
+        label: label.as_deref(),
+        updated_since,
     };
     let (query, values) = item_query(
         workspace.as_deref(),
@@ -2153,7 +2167,14 @@ fn list_items(input: &Input<'_>) -> Result<String> {
         return list_scoped_items(input, &query, values, p, order);
     }
     let total = match fts.as_deref() {
-        Some(fts) if repo.is_none() && status.is_none() && archived.is_none() && !deleted => {
+        Some(fts)
+            if repo.is_none()
+                && status.is_none()
+                && archived.is_none()
+                && label.is_none()
+                && updated_since.is_none()
+                && !deleted =>
+        {
             global_search_total(input.conn, fts)?
         }
         _ => input.conn.query_row(
@@ -2212,6 +2233,8 @@ struct ItemFilter<'a> {
     archived: Option<bool>,
     /// Read deleted tasks instead of live ones.
     deleted: bool,
+    label: Option<&'a str>,
+    updated_since: Option<i64>,
 }
 
 /// Live tasks matching an unscoped, unfiltered search.
@@ -2311,15 +2334,15 @@ fn item_query(
     ordered_search: bool,
 ) -> (String, Vec<rusqlite::types::Value>) {
     let mut values = Vec::new();
-    let mut bind = |value: &str| {
-        values.push(rusqlite::types::Value::Text(value.into()));
+    let mut bind = |value: rusqlite::types::Value| {
+        values.push(value);
         format!("?{}", values.len())
     };
     // A literal: one of two program constants, which keeps the board index usable.
     let deleted = i64::from(filter.deleted);
     let mut filters = vec![format!("t.deleted={deleted}")];
     let source = if let Some(workspace) = workspace {
-        let parameter = bind(workspace);
+        let parameter = bind(rusqlite::types::Value::Text(workspace.into()));
         // UNION deduplicates home membership and every matching linked repo.
         // CROSS JOIN keeps indexed members as the outer loop: an absent or
         // small workspace must not walk the entire profile's live tasks.
@@ -2327,7 +2350,10 @@ fn item_query(
             "(SELECT id FROM work_items WHERE home_workspace_id={parameter} AND deleted={deleted} UNION SELECT ir.item_id FROM work_workspace_repositories wr CROSS JOIN work_item_repositories ir ON ir.repository_id=wr.repository_id WHERE wr.workspace_id={parameter}) selected CROSS JOIN work_items t ON t.id=selected.id"
         )
     } else if let Some(repo) = repo {
-        filters.push(format!("selected.repository_id={}", bind(repo)));
+        filters.push(format!(
+            "selected.repository_id={}",
+            bind(rusqlite::types::Value::Text(repo.into()))
+        ));
         "work_item_repositories selected CROSS JOIN work_items t ON t.id=selected.item_id".into()
     } else if fts.is_some() && !ordered_search {
         "work_items_fts CROSS JOIN work_items t ON t.rowid=work_items_fts.rowid".into()
@@ -2335,15 +2361,30 @@ fn item_query(
         "work_items t".into()
     };
     if let Some(status) = filter.status {
-        filters.push(format!("t.status={}", bind(status)));
+        filters.push(format!(
+            "t.status={}",
+            bind(rusqlite::types::Value::Text(status.into()))
+        ));
     }
     if let Some(archived) = filter.archived {
         // A literal, not a parameter: it is one of two program constants, and
         // the planner can then use the archive index for it.
         filters.push(format!("t.archived={}", i64::from(archived)));
     }
+    if let Some(label) = filter.label {
+        let parameter = bind(rusqlite::types::Value::Text(label.into()));
+        filters.push(format!(
+            "EXISTS(SELECT 1 FROM json_each(coalesce(json_extract(t.body,'$.labels'),'[]')) WHERE type='text' AND value={parameter})"
+        ));
+    }
+    if let Some(updated_since) = filter.updated_since {
+        let parameter = bind(rusqlite::types::Value::Integer(updated_since));
+        filters.push(format!(
+            "coalesce(json_extract(t.body,'$.updated_at'),0)>={parameter}"
+        ));
+    }
     if let Some(fts) = fts {
-        let parameter = bind(fts);
+        let parameter = bind(rusqlite::types::Value::Text(fts.into()));
         filters.push(if workspace.is_some() || repo.is_some() || ordered_search {
             // Evaluate MATCH once. A correlated rowid constraint still reopens
             // the virtual-table search for every member, and its work is not
