@@ -349,9 +349,18 @@ impl CacheSyncState {
     /// Store ephemeral credentials in memory and optionally queue an attach-time pull.
     pub fn configure(&self, creds: CacheSyncCredentials, pull_on_attach: bool) -> bool {
         let mut inner = crate::lock_recover(&self.inner);
-        let first_config = inner.credentials.is_none();
+        let destination_changed = inner.credentials.as_ref().is_none_or(|prev| {
+            prev.relay_url != creds.relay_url
+                || prev.scope != creds.scope
+                || prev.space_id != creds.space_id
+        });
+        if destination_changed {
+            inner.last_pull_ok = None;
+            inner.last_push_ok = None;
+            inner.last_synced_generation = None;
+        }
         inner.credentials = Some(creds);
-        let queue_pull = pull_on_attach && (first_config || inner.last_pull_ok.is_none());
+        let queue_pull = pull_on_attach && (destination_changed || inner.last_pull_ok.is_none());
         if queue_pull {
             inner.pull_requested = true;
         }
