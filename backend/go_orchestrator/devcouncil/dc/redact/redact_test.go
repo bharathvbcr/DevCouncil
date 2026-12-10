@@ -37,6 +37,18 @@ func TestScrubFallbackPatternsAndNoFalsePositives(t *testing.T) {
 	pemHdr := "-----BEGIN " + "RSA PRIVATE KEY-----"
 	pemEnd := "-----END " + "RSA PRIVATE KEY-----"
 	pemBlock := pemHdr + "\nMIIEpAIBAAKCAQEAtestbody\n" + pemEnd
+	jwtStd := "ey" + "JhbGciOiJIUzI1NiJ9." + "ey" + "JzdWIiOiIxMjM0NTY3ODkwIn0." + "SynthSig0123456789ab"
+	jwtWs := "ey" + "AiYWxnIjogIkhTMjU2IiB9." + "ey" + "IwIjoiYWRtaW4ifQ." + "SynthSig0123456789ab"
+	jwtPad := "ey" + "JhbGciOiJSUzI1NiIsImtpZCI6IjEifQ==." + "ey" + "JzdWIiOiIxMjM0NTY3ODkwIn0." + "SynthSig0123456789ab=="
+	jweStd := "ey" + "JhbGciOiJSU0EtT0FFUCIsImVuYyI6IkEyNTZHQ00ifQ." +
+		"OKOawDo13gRp2ojaHV7LFpZcgV7T6DVZKTyKOMTYUmKoTCVJRgckCL9kiMT03JGe." +
+		"48V1_ALb6US04U3b." +
+		"5eym8TW_c8SuK0ltJ3rpYIzOeDQz7TALvtu6UG9oMo4vpzs9tX_EFShS8iB7j6ji." +
+		"XFBoMYUZodetZdvTiFvSkQ"
+	jweDir := "ey" + "JhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0.." +
+		"48V1_ALb6US04U3b." +
+		"5eym8TW_c8SuK0ltJ3rpYIzOeDQz7TALvtu6UG9oMo4vpzs9tX_EFShS8iB7j6ji." +
+		"XFBoMYUZodetZdvTiFvSkQ"
 
 	cases := []struct {
 		name   string
@@ -53,6 +65,11 @@ func TestScrubFallbackPatternsAndNoFalsePositives(t *testing.T) {
 		{"pem_header_only", "prefix " + pemHdr + " suffix", pemHdr, "[REDACTED:private-key]"},
 		{"underscore_joined_aws_and_ghp", "pkg/" + awsKey + "_" + ghpTok + ".go", awsKey, "[REDACTED:aws-key]"},
 		{"underscore_joined_ghp_part", "pkg/" + awsKey + "_" + ghpTok + ".go", ghpTok, "[REDACTED:github-token]"},
+		{"jwt_standard", "Bearer " + jwtStd + ".", jwtStd, "[REDACTED:jwt]"},
+		{"jwt_whitespace_and_numeric_key", "token=" + jwtWs + ".json", jwtWs, "[REDACTED:jwt]"},
+		{"jwt_padded", "token=" + jwtPad, jwtPad, "[REDACTED:jwt]"},
+		{"jwe_5_part", "jwe=" + jweStd, "XFBoMYUZodetZdvTiFvSkQ", "[REDACTED:jwt]"},
+		{"jwe_direct_empty_ek", "jwe=" + jweDir, "XFBoMYUZodetZdvTiFvSkQ", "[REDACTED:jwt]"},
 	}
 
 	for _, tc := range cases {
