@@ -902,7 +902,10 @@ impl Resolver {
             if let Some(qualifier) =
                 self.declared_receiver_slot(&ext.file_path, enclosing, receiver, binding, "@mod")
             {
-                if is_external_root(qualifier) {
+                // The `@mod` slot holds the whole written qualifier
+                // (`std::process` for `&mut std::process::Command`), so the
+                // crate it names is its first segment.
+                if is_external_root(Self::path_root(qualifier)) {
                     return true;
                 }
             }
