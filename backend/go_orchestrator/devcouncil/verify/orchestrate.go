@@ -302,6 +302,10 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	// RigorApplied that a reader could take for "no findings".
 	rigor := runRigorGates(ctx, in, taskID, plannedExpectingChange(planned))
 	gaps = append(gaps, rigor.gaps...)
+	if len(rigor.orphans) > 0 {
+		gaps = append(gaps, DetectOrphanDiffGapsWith(judge, taskID, planned, rigor.orphans, in.AddedFiles)...)
+		gaps = append(gaps, DetectDependencyRiskGapsWith(judge, taskID, planned, rigor.orphans)...)
+	}
 	meta.RigorApplied = rigor.applied
 	meta.RigorSkippedReason = rigor.skippedReason
 	meta.CoverageMeasured = rigor.coverageMeasured
