@@ -339,7 +339,12 @@ impl<'a> StoreQueryEngine<'a> {
     ) -> anyhow::Result<Response<SymbolHit>> {
         self.exit(|| {
             if req.query.trim().is_empty() && filter.is_none() {
-                return Ok(budget_take(Vec::new(), req.token_budget, |_| 0));
+                return Ok(budget_take(
+                    Vec::new(),
+                    req.token_budget,
+                    |_| 0,
+                    CompletenessEnvelope::clean(),
+                ));
             }
             let page = search_page_size(req.token_budget);
             let pool = search_rank_pool_size(req.token_budget);
@@ -405,7 +410,11 @@ impl<'a> StoreQueryEngine<'a> {
                     score,
                 ));
             }
-            let mut response = budget_take(hits, req.token_budget, search_hit_tokens);
+            let mut completeness = CompletenessEnvelope::clean();
+            if let Some(gap) = coverage_gap.as_ref() {
+                completeness.push_coverage_gap(gap.clone());
+            }
+            let mut response = budget_take(hits, req.token_budget, search_hit_tokens, completeness);
             response.total = total;
             response.hidden = total.saturating_sub(response.shown);
             response.truncated = response.hidden > 0;
@@ -600,7 +609,11 @@ impl<'a> StoreQueryEngine<'a> {
                 min_rung,
                 shadowed_symbols,
             });
-            let mut response = budget_take(edges, req.token_budget, |_| 25);
+            let mut completeness = CompletenessEnvelope::clean();
+            if let Some(gap) = coverage_gap.as_ref() {
+                completeness.push_coverage_gap(gap.clone());
+            }
+            let mut response = budget_take(edges, req.token_budget, |_| 25, completeness);
             response.rungs = Some(rungs);
             response.note = note;
             // Composed, not assigned: `budget_take` may already have set a reason
@@ -739,6 +752,14 @@ impl<'a> StoreQueryEngine<'a> {
             if let Some(reason) = call_blind.refusal_when_empty(&req.query) {
                 let mut response =
                     unavailable_response(ResolutionAvailability::Unavailable { reason });
+                for (blind_path, lang) in &call_blind.blind {
+                    response
+                        .completeness
+                        .push_call_blind_file(blind_path.clone(), lang.clone());
+                }
+                if let Some(gap) = coverage_gap.as_ref() {
+                    response.completeness.push_coverage_gap(gap.clone());
+                }
                 response.walk_incomplete = coverage_gap;
                 return Ok(response);
             }
@@ -751,7 +772,14 @@ impl<'a> StoreQueryEngine<'a> {
             min_rung,
             shadowed_symbols: 0,
         });
-        let mut response = budget_take(edges, req.token_budget, |_| EDGE_TOKENS);
+        let mut completeness = CompletenessEnvelope::clean();
+        if let Some(gap) = coverage_gap.as_ref() {
+            completeness.push_coverage_gap(gap.clone());
+        }
+        for (blind_path, lang) in &call_blind.blind {
+            completeness.push_call_blind_file(blind_path.clone(), lang.clone());
+        }
+        let mut response = budget_take(edges, req.token_budget, |_| EDGE_TOKENS, completeness);
         response.rungs = Some(rungs);
         response.note = note;
         response.walk_incomplete = devmap_analyze::combine_reasons(
@@ -1257,12 +1285,23 @@ impl<'a> StoreQueryEngine<'a> {
                 analysis_status_gap(index.analysis()),
             )?;
             let coverage_gap = devmap_analyze::combine_reasons(
-                devmap_analyze::combine_reasons(corpus, attribution),
+                devmap_analyze::combine_reasons(corpus.clone(), attribution.clone()),
                 call_blind.reason(),
             );
+            let mut base_completeness = CompletenessEnvelope::clean();
+            if let Some(gap) = corpus.as_ref() {
+                base_completeness.push_coverage_gap(gap.clone());
+            }
+            if let Some(gap) = attribution.as_ref() {
+                base_completeness.push_coverage_gap(gap.clone());
+            }
+            for (blind_path, lang) in &call_blind.blind {
+                base_completeness.push_call_blind_file(blind_path.clone(), lang.clone());
+            }
             let unavailable = |reason: String| {
                 let mut response =
                     unavailable_response(ResolutionAvailability::Unavailable { reason });
+                response.completeness.merge(&base_completeness);
                 response.walk_incomplete = coverage_gap.clone();
                 response
             };
@@ -1303,7 +1342,8 @@ impl<'a> StoreQueryEngine<'a> {
                     )));
                 }
             };
-            let mut response = atomic_budget_take(path, req.token_budget, |_| 25);
+            let mut response =
+                atomic_budget_take(path, req.token_budget, |_| 25, base_completeness);
             response.walk_incomplete = coverage_gap;
             Ok(response)
         })
@@ -1782,7 +1822,12 @@ impl<'a> StoreQueryEngine<'a> {
                     start_gap,
                 );
                 let (edges, rungs) = crate::rung::narrow(Vec::new(), min_rung);
-                let mut response = budget_take(edges, req.token_budget, |_| EDGE_TOKENS);
+                let mut completeness = CompletenessEnvelope::clean();
+                if let Some(gap) = coverage_gap.as_ref() {
+                    completeness.push_coverage_gap(gap.clone());
+                }
+                let mut response =
+                    budget_take(edges, req.token_budget, |_| EDGE_TOKENS, completeness);
                 response.rungs = Some(rungs);
                 response.walk_incomplete = coverage_gap.clone();
                 let bands = band_budget.map(|budget| {
@@ -1878,7 +1923,10 @@ impl<'a> StoreQueryEngine<'a> {
         // the two halves partition one set, and a node can appear in one and not
         // the other only if the budgeter trimmed it, which the budgeter counts.
         let incomplete = devmap_analyze::combine_reasons(
-            devmap_analyze::combine_reasons(walk.stop.reason(max_depth, max_nodes), coverage_gap),
+            devmap_analyze::combine_reasons(
+                walk.stop.reason(max_depth, max_nodes),
+                coverage_gap.clone(),
+            ),
             call_blind.reason(),
         );
         // Refused rather than qualified only when nothing was measured: every
@@ -1899,7 +1947,24 @@ impl<'a> StoreQueryEngine<'a> {
                 incomplete.clone(),
             )
         });
-        let mut response = budget_take(traversed, req.token_budget, |_| EDGE_TOKENS);
+        let mut completeness = CompletenessEnvelope::clean();
+        if let Some(stop_reason) = walk.stop.reason(max_depth, max_nodes) {
+            completeness.cap_truncation.truncated = true;
+            if walk.stop.depth_capped {
+                completeness.cap_truncation.depth_capped = Some(true);
+            }
+            if walk.stop.node_capped || walk.stop.starts_dropped > 0 {
+                completeness.cap_truncation.node_capped = Some(true);
+            }
+            completeness.cap_truncation.reason = Some(stop_reason);
+        }
+        if let Some(gap) = coverage_gap.as_ref() {
+            completeness.push_coverage_gap(gap.clone());
+        }
+        for (blind_path, lang) in &call_blind.blind {
+            completeness.push_call_blind_file(blind_path.clone(), lang.clone());
+        }
+        let mut response = budget_take(traversed, req.token_budget, |_| EDGE_TOKENS, completeness);
         response.rungs = Some(rungs);
         // Two independent qualifications, composed rather than ranked.
         //
@@ -2152,11 +2217,30 @@ impl<'a> StoreQueryEngine<'a> {
                 source_omitted_bytes: hit.source_span_omitted_bytes,
                 withheld: hit.withheld,
                 score: hit.score,
-                callers: budget_take(Vec::new(), 0, |_| EDGE_TOKENS),
-                callees: budget_take(Vec::new(), 0, |_| EDGE_TOKENS),
+                callers: budget_take(
+                    Vec::new(),
+                    0,
+                    |_| EDGE_TOKENS,
+                    CompletenessEnvelope::clean(),
+                ),
+                callees: budget_take(
+                    Vec::new(),
+                    0,
+                    |_| EDGE_TOKENS,
+                    CompletenessEnvelope::clean(),
+                ),
             })
             .collect();
-        let mut definitions = budget_take(shells, budget.definitions, explore_definition_tokens);
+        let mut def_completeness = CompletenessEnvelope::clean();
+        if let Some(gap) = coverage_gap.as_ref() {
+            def_completeness.push_coverage_gap(gap.clone());
+        }
+        let mut definitions = budget_take(
+            shells,
+            budget.definitions,
+            explore_definition_tokens,
+            def_completeness,
+        );
         // `budget_take` counts the page it was handed; the index-wide count is
         // the honest denominator, exactly as `search` reports it.
         definitions.total = total;
@@ -2335,7 +2419,12 @@ impl<'a> StoreQueryEngine<'a> {
                 .collect();
             // Nearest first, then alphabetically — ranked before the budgeter cuts.
             tests.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.path.cmp(&b.path)));
-            let mut response = budget_take(tests, list_budget, affected_test_tokens);
+            let mut response = budget_take(
+                tests,
+                list_budget,
+                affected_test_tokens,
+                walk.completeness(),
+            );
             // A test list derived from a walk that stopped early is a lower bound,
             // and the counters above cannot say so — they describe the budget.
             response.walk_incomplete = walk.incomplete_reason();
@@ -2382,6 +2471,21 @@ impl<'a> StoreQueryEngine<'a> {
         }
         let starts_dropped = seed_set.len().saturating_sub(TRAVERSAL_MAX_NODES);
         let seeds: Vec<(String, String)> = seed_set.into_iter().take(TRAVERSAL_MAX_NODES).collect();
+        let call_blind = self.call_blind_starts(
+            seeds
+                .iter()
+                .map(|(_, file)| file.as_str())
+                .chain(unmatched.iter().filter_map(|target| query_file(target))),
+        )?;
+        let call_blind_files: Vec<CallBlindFile> = call_blind
+            .blind
+            .iter()
+            .map(|(path, language)| CallBlindFile {
+                path: path.clone(),
+                language: language.clone(),
+            })
+            .collect();
+        let call_blind_reason = call_blind.reason();
         let mut walk = BlastWalk {
             seeds,
             unmatched,
@@ -2395,6 +2499,8 @@ impl<'a> StoreQueryEngine<'a> {
             unresolved_seeds: false,
             // The corpus half; the reached radius adds its own below.
             coverage_gap: analysis_status_gap(index.analysis()),
+            call_blind_files,
+            call_blind_reason,
         };
         if walk.seeds.is_empty() {
             walk.unresolved_seeds = true;
@@ -2558,7 +2664,17 @@ impl<'a> StoreQueryEngine<'a> {
             };
             let mut rows = page.rows;
             self.locate_dead_evidence(&mut rows)?;
-            let mut response = budget_take(rows, token_budget, |_| DEAD_SYMBOL_TOKENS);
+            let mut completeness = CompletenessEnvelope::clean();
+            let dead_gap = analysis_coverage_gap(page.analysis.as_ref());
+            if let Some(gap) = dead_gap.as_ref() {
+                completeness.push_coverage_gap(gap.clone());
+            }
+            let lower_bound = self.stacked.and_then(|s| s.dead_lower_bound_reason());
+            if let Some(reason) = lower_bound.as_ref() {
+                completeness.push_coverage_gap(reason.clone());
+            }
+            let mut response =
+                budget_take(rows, token_budget, |_| DEAD_SYMBOL_TOKENS, completeness);
             response.excluded = Some(page.excluded);
             // `budget_take` counts the page it was handed, and the page is now a
             // bounded read — so the generation-wide count has to be restored as the
@@ -2569,10 +2685,10 @@ impl<'a> StoreQueryEngine<'a> {
                 .max(response.shown);
             response.hidden = response.total.saturating_sub(response.shown);
             response.truncated = response.hidden > 0;
-            response.walk_incomplete = analysis_coverage_gap(page.analysis.as_ref());
+            response.walk_incomplete = dead_gap;
             // A lane's list is the base's with the delta's resurrections
             // removed; what the delta killed is not in it, so say so.
-            if let Some(reason) = self.stacked.and_then(|s| s.dead_lower_bound_reason()) {
+            if let Some(reason) = lower_bound {
                 response.walk_incomplete =
                     devmap_analyze::combine_reasons(response.walk_incomplete.take(), Some(reason));
             }
@@ -2750,7 +2866,12 @@ impl<'a> StoreQueryEngine<'a> {
                 })
                 .collect();
             Ok(CloneReport {
-                groups: budget_take(matching, token_budget, clone_group_tokens),
+                groups: budget_take(
+                    matching,
+                    token_budget,
+                    clone_group_tokens,
+                    CompletenessEnvelope::clean(),
+                ),
                 signed_symbols: summary.signed_symbols,
                 unsigned_symbols: summary.unsigned_symbols,
             })
@@ -2777,6 +2898,7 @@ impl<'a> StoreQueryEngine<'a> {
                 // Both look like an empty list; only the latter is a finding about
                 // the path the caller named.
                 if self.store.latest_generation_id()?.is_none() {
+                    let reason = "no persisted generation is available".to_string();
                     return Ok(SkeletonReport {
                         file: path,
                         presence: SkeletonPresence::NotInIndex,
@@ -2786,8 +2908,9 @@ impl<'a> StoreQueryEngine<'a> {
                         truncated: false,
                         source_freshness: freshness,
                         resolution: ResolutionAvailability::Unavailable {
-                            reason: "no persisted generation is available".to_string(),
+                            reason: reason.clone(),
                         },
+                        completeness: CompletenessEnvelope::unavailable(reason),
                     });
                 }
                 return Ok(SkeletonReport {
@@ -2799,6 +2922,7 @@ impl<'a> StoreQueryEngine<'a> {
                     truncated: false,
                     source_freshness: freshness,
                     resolution: ResolutionAvailability::Available,
+                    completeness: CompletenessEnvelope::clean(),
                 });
             };
 
@@ -2812,6 +2936,7 @@ impl<'a> StoreQueryEngine<'a> {
                     truncated: false,
                     source_freshness: freshness,
                     resolution: ResolutionAvailability::Available,
+                    completeness: CompletenessEnvelope::clean(),
                 });
             }
 
@@ -2876,10 +3001,16 @@ impl<'a> StoreQueryEngine<'a> {
             });
 
             let total = u32::try_from(items.len()).unwrap_or(u32::MAX);
-            let mut packed = budget_take(items, token_budget, skeleton_symbol_tokens);
+            let mut packed = budget_take(
+                items,
+                token_budget,
+                skeleton_symbol_tokens,
+                CompletenessEnvelope::clean(),
+            );
             packed.total = total;
             packed.hidden = total.saturating_sub(packed.shown);
             packed.truncated = packed.hidden > 0;
+            packed.sync_completeness();
 
             Ok(SkeletonReport {
                 file: path,
@@ -2890,6 +3021,7 @@ impl<'a> StoreQueryEngine<'a> {
                 truncated: packed.truncated,
                 source_freshness: freshness,
                 resolution: ResolutionAvailability::Available,
+                completeness: packed.completeness,
             })
         })
     }
@@ -3185,9 +3317,13 @@ impl<'a> StoreQueryEngine<'a> {
         snapshot: devmap_store::SearchPage,
     ) -> anyhow::Result<Response<SymbolHit>> {
         let coverage_gap = search_coverage_gap(analysis_status_gap(snapshot.analysis.as_ref()));
+        let mut base_completeness = CompletenessEnvelope::clean();
+        if let Some(gap) = coverage_gap.as_ref() {
+            base_completeness.push_coverage_gap(gap.clone());
+        }
         let symbols = snapshot.rows;
         if symbols.is_empty() || query.trim().is_empty() {
-            let mut response = budget_take(Vec::new(), token_budget, |_| 0);
+            let mut response = budget_take(Vec::new(), token_budget, |_| 0, base_completeness);
             response.walk_incomplete = coverage_gap;
             return Ok(response);
         }
@@ -3226,7 +3362,8 @@ impl<'a> StoreQueryEngine<'a> {
         // `total` is the whole ranked corpus, not the page: budgeting a page
         // and reporting its length as the total is how a capped sample comes
         // back labelled complete.
-        let mut response = budget_take(hits, token_budget, search_hit_tokens);
+        let mut response =
+            budget_take(hits, token_budget, search_hit_tokens, base_completeness);
         response.total = total;
         response.hidden = total.saturating_sub(response.shown);
         response.truncated = response.hidden > 0;
@@ -3343,7 +3480,16 @@ impl<'a> StoreQueryEngine<'a> {
                     min_confidence,
                     resolved.as_ref(),
                 )?,
-                None => (budget_take(Vec::new(), test_budget, |_| 0), None, 0),
+                None => (
+                    budget_take(
+                        Vec::new(),
+                        test_budget,
+                        |_| 0,
+                        CompletenessEnvelope::clean(),
+                    ),
+                    None,
+                    0,
+                ),
             };
             // The pack states both directions of every hit — `calls` and
             // `called_by` — so its gap does too: the walk above asked about the
@@ -3423,7 +3569,16 @@ impl<'a> StoreQueryEngine<'a> {
             }
         }
         if targets.is_empty() {
-            return Ok((budget_take(Vec::new(), token_budget, |_| 0), None, 0));
+            return Ok((
+                budget_take(
+                    Vec::new(),
+                    token_budget,
+                    |_| 0,
+                    CompletenessEnvelope::clean(),
+                ),
+                None,
+                0,
+            ));
         }
         let walk = self.blast_walk(edges, &targets, EVIDENCE_TEST_DEPTH, min_confidence)?;
         // Seeds are implementation hits by construction, so only the bands can
@@ -3457,7 +3612,12 @@ impl<'a> StoreQueryEngine<'a> {
             })
             .collect();
         tests.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.path.cmp(&b.path)));
-        let mut related = budget_take(tests, token_budget, affected_test_tokens);
+        let mut related = budget_take(
+            tests,
+            token_budget,
+            affected_test_tokens,
+            walk.completeness(),
+        );
         related.walk_incomplete = walk.stop.reason(walk.depth_cap, TRAVERSAL_MAX_NODES);
         let outside_scope = u32::try_from(outside_scope.len()).unwrap_or(u32::MAX);
         Ok((related, walk.coverage_gap, outside_scope))
@@ -3526,9 +3686,13 @@ impl<'a> StoreQueryEngine<'a> {
         scope: Option<&crate::scope::ResolvedScope>,
     ) -> anyhow::Result<(Response<SymbolHit>, Vec<String>)> {
         let coverage_gap = search_coverage_gap(analysis_status_gap(snapshot.analysis.as_ref()));
+        let mut base_completeness = CompletenessEnvelope::clean();
+        if let Some(gap) = coverage_gap.as_ref() {
+            base_completeness.push_coverage_gap(gap.clone());
+        }
         let symbols = snapshot.rows;
         if symbols.is_empty() || query.trim().is_empty() {
-            let mut response = budget_take(Vec::new(), token_budget, |_| 0);
+            let mut response = budget_take(Vec::new(), token_budget, |_| 0, base_completeness);
             response.walk_incomplete = coverage_gap;
             return Ok((response, Vec::new()));
         }
@@ -3556,7 +3720,7 @@ impl<'a> StoreQueryEngine<'a> {
         let index = crate::semantic::SemanticIndex::build(&texts, &self.cancel)?;
         let scored = index.score_terms(&crate::ask::question_terms(query), &self.cancel)?;
         if scored.is_empty() {
-            let mut response = budget_take(Vec::new(), token_budget, |_| 0);
+            let mut response = budget_take(Vec::new(), token_budget, |_| 0, base_completeness);
             response.walk_incomplete =
                 devmap_analyze::combine_reasons(coverage_gap, empty_ask_gap(query));
             return Ok((response, Vec::new()));
@@ -3643,7 +3807,7 @@ impl<'a> StoreQueryEngine<'a> {
             crate::ask::call_adjacency(&edges, &nodes, &seed_names, min_confidence);
 
         if any_call_touched_seed && !admitted_call_touched_seed {
-            let mut response = budget_take(Vec::new(), token_budget, |_| 0);
+            let mut response = budget_take(Vec::new(), token_budget, |_| 0, base_completeness);
             response.walk_incomplete = devmap_analyze::combine_reasons(
                 coverage_gap,
                 Some(crate::ask::confidence_withheld_reason()),
@@ -3738,10 +3902,16 @@ impl<'a> StoreQueryEngine<'a> {
                 score,
             ));
         }
+        let mut completeness = CompletenessEnvelope::clean();
+        if let Some(gap) = coverage_gap.as_ref() {
+            completeness.push_coverage_gap(gap.clone());
+        }
         let mut response = if fold_aware {
-            crate::evidence::fold_aware_take(hits, token_budget)
+            let mut resp = crate::evidence::fold_aware_take(hits, token_budget);
+            resp.completeness.merge(&completeness);
+            resp
         } else {
-            budget_take(hits, token_budget, search_hit_tokens)
+            budget_take(hits, token_budget, search_hit_tokens, completeness)
         };
         response.total = total;
         response.hidden = total.saturating_sub(response.shown);
@@ -3898,6 +4068,7 @@ impl<'a> StoreQueryEngine<'a> {
                 unresolved_namesakes: None,
                 note: None,
                 scope: None,
+                completeness: CompletenessEnvelope::clean(),
             };
 
             // `Skipped` is here for the same reason `Failed` is, and the reason is
@@ -3908,21 +4079,27 @@ impl<'a> StoreQueryEngine<'a> {
             if let ParseOutcome::Failed { reason } | ParseOutcome::Skipped { reason } =
                 &candidate.parse_outcome
             {
+                let degraded_msg = format!(
+                    "the buffer was not parsed ({reason}); no delta is reported, \
+                     because an unparsed file yields no symbols and would read \
+                     as a deletion of every symbol in it"
+                );
+                let mut completeness = CompletenessEnvelope::clean();
+                completeness.push_coverage_gap(degraded_msg.clone());
+                let mut broken_callers = empty_callers();
+                broken_callers.completeness = completeness.clone();
                 return Ok(PreviewReport {
                     file_path: path.to_string(),
                     parse_status,
                     delta_available: false,
                     file_is_indexed: self.latest_extraction_for_path(path)?.is_some(),
                     compared_against: "nothing".to_string(),
-                    degraded_reason: Some(format!(
-                        "the buffer was not parsed ({reason}); no delta is reported, \
-                     because an unparsed file yields no symbols and would read \
-                     as a deletion of every symbol in it"
-                    )),
+                    degraded_reason: Some(degraded_msg),
                     symbols: Vec::new(),
                     bodies_not_compared: 0,
                     ambiguous_callers: 0,
-                    broken_callers: empty_callers(),
+                    broken_callers,
+                    completeness,
                 });
             }
 
@@ -4153,6 +4330,61 @@ against nothing and no symbol can be reported as removed; this is not a clean de
                 None => (true, degraded_reason),
             };
 
+            let mut completeness = CompletenessEnvelope::clean();
+            if let Some(reason) = degraded_reason.as_ref() {
+                completeness.push_coverage_gap(reason.clone());
+            }
+            let call_blind = self.call_blind_starts(std::iter::once(path))?;
+            for (blind_path, lang) in &call_blind.blind {
+                completeness.push_call_blind_file(blind_path.clone(), lang.clone());
+            }
+            let mut graph_gap = call_blind.reason();
+            if let Some(index) = self.generation_edges()? {
+                let mut reached: BTreeSet<(String, String)> = at_risk
+                    .iter()
+                    .map(|sym| (sym.clone(), path.to_string()))
+                    .collect();
+                if reached.is_empty() {
+                    reached.insert((path.to_string(), path.to_string()));
+                }
+                for caller in &callers {
+                    reached.insert((caller.caller_symbol.clone(), caller.caller_file.clone()));
+                }
+                let radius_gap = self.radius_attribution_gap(
+                    index.generation(),
+                    index.analysis(),
+                    &reached,
+                    RadiusSide::Callers,
+                )?;
+                let corpus_gap = self.radius_corpus_gap(
+                    index.generation(),
+                    index.analysis(),
+                    &reached,
+                    RadiusSide::Callers,
+                    analysis_status_gap(index.analysis()),
+                )?;
+                if let Some(gap) = corpus_gap.as_ref() {
+                    completeness.push_coverage_gap(gap.clone());
+                }
+                if let Some(gap) = radius_gap.as_ref() {
+                    completeness.push_coverage_gap(gap.clone());
+                }
+                graph_gap = devmap_analyze::combine_reasons(
+                    devmap_analyze::combine_reasons(corpus_gap, radius_gap),
+                    graph_gap,
+                );
+            }
+            let mut broken_callers = budget_take(
+                callers,
+                token_budget,
+                |_| PREVIEW_CALLER_TOKENS,
+                completeness.clone(),
+            );
+            broken_callers.walk_incomplete =
+                devmap_analyze::combine_reasons(broken_callers.walk_incomplete.take(), graph_gap);
+            broken_callers.sync_completeness();
+            let report_completeness = broken_callers.completeness.clone();
+
             Ok(PreviewReport {
                 file_path: path.to_string(),
                 parse_status,
@@ -4163,7 +4395,8 @@ against nothing and no symbol can be reported as removed; this is not a clean de
                 symbols,
                 bodies_not_compared,
                 ambiguous_callers,
-                broken_callers: budget_take(callers, token_budget, |_| PREVIEW_CALLER_TOKENS),
+                broken_callers,
+                completeness: report_completeness,
             })
         })
     }

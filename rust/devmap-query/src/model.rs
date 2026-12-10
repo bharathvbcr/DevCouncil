@@ -1,3 +1,7 @@
+pub use devmap_extract::completeness::{
+    CallBlindFile, CapTruncation, CompletenessEnvelope, CompletenessStaleness, ResolutionState,
+    ResolutionStatus, UnresolvedNamesakesSummary,
+};
 use devmap_resolve::model::ResolvedEdge;
 use serde::{Deserialize, Serialize};
 
@@ -305,6 +309,89 @@ pub struct Response<T> {
     /// know, and answers unscoped without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<crate::scope::ScopeReport>,
+    /// Unified completeness envelope capturing staleness, cap truncation,
+    /// coverage gaps, call-blind files, unmatched targets, unresolved
+    /// namesakes, and resolution availability.
+    #[serde(default)]
+    pub completeness: CompletenessEnvelope,
+}
+
+impl<T> Response<T> {
+    /// Synchronize `self.completeness` from the sibling envelope fields so no
+    /// completeness signal is ever dropped or stale relative to `Response<T>`.
+    pub fn sync_completeness(&mut self) {
+        self.completeness.staleness.fresh = self.source_freshness.fresh;
+        self.completeness.staleness.generation_id = self.source_freshness.generation_id;
+        self.completeness.staleness.reason = self.source_freshness.reason.clone();
+        self.completeness.staleness.verified_age_ms = self.source_freshness.verified_age_ms;
+
+        if self.truncated || self.hidden > 0 {
+            self.completeness.cap_truncation.truncated = true;
+            self.completeness.cap_truncation.budget_truncated = Some(true);
+            if self.hidden > 0 {
+                self.completeness.cap_truncation.hidden = Some(self.hidden);
+            }
+        }
+
+        match &self.resolution {
+            ResolutionAvailability::Available => {
+                if !self.completeness.resolution.is_unavailable() {
+                    self.completeness.resolution = ResolutionState::available();
+                }
+            }
+            ResolutionAvailability::Unavailable { reason } => {
+                self.completeness.resolution = ResolutionState::unavailable(reason.clone());
+            }
+        }
+
+        if let Some(ref un) = self.unresolved_namesakes {
+            let count = un.sites.len();
+            self.completeness.unresolved_namesakes = UnresolvedNamesakesSummary {
+                present: count > 0 || un.truncated || un.names_not_checked > 0 || un.sites_omitted > 0,
+                count,
+                truncated: if un.truncated { Some(true) } else { None },
+                names_not_checked: if un.names_not_checked > 0 {
+                    Some(un.names_not_checked)
+                } else {
+                    None
+                },
+                sites_omitted: if un.sites_omitted > 0 {
+                    Some(un.sites_omitted)
+                } else {
+                    None
+                },
+            };
+        }
+
+        if let Some(ref reason) = self.walk_incomplete {
+            let already_accounted = self.completeness.cap_truncation.truncated
+                || !self.completeness.graph_coverage_gaps.is_empty()
+                || !self.completeness.call_blind_files.is_empty();
+            if !already_accounted {
+                let lower = reason.to_ascii_lowercase();
+                if lower.contains("stopped at depth")
+                    || lower.contains("node cap")
+                    || lower.contains("edge cap")
+                    || lower.contains("rank pool")
+                    || lower.contains("capped")
+                    || lower.contains("budget")
+                {
+                    self.completeness.cap_truncation.truncated = true;
+                    if lower.contains("depth") {
+                        self.completeness.cap_truncation.depth_capped = Some(true);
+                    }
+                    if lower.contains("node") {
+                        self.completeness.cap_truncation.node_capped = Some(true);
+                    }
+                    if self.completeness.cap_truncation.reason.is_none() {
+                        self.completeness.cap_truncation.reason = Some(reason.clone());
+                    }
+                } else {
+                    self.completeness.push_coverage_gap(reason.clone());
+                }
+            }
+        }
+    }
 }
 
 /// The unresolved call sites that name an `impact` target. See
@@ -554,6 +641,9 @@ pub struct PreviewReport {
     pub ambiguous_callers: usize,
     /// Calls from other files into symbols this edit removes or re-declares.
     pub broken_callers: Response<PreviewCaller>,
+    /// Unified completeness envelope for the preview and its caller lookup.
+    #[serde(default)]
+    pub completeness: CompletenessEnvelope,
 }
 
 /// A duplicate-code report, with the coverage it was computed over.
@@ -989,4 +1079,6 @@ pub struct SkeletonReport {
     pub truncated: bool,
     pub source_freshness: SourceFreshness,
     pub resolution: ResolutionAvailability,
+    #[serde(default)]
+    pub completeness: CompletenessEnvelope,
 }

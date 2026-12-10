@@ -86,14 +86,22 @@ impl CodeGraph for Graph {
             self.basis.clone(),
         )
     }
-    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, bool) {
-        (Vec::new(), false)
+    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, dc_regress::CompletenessEnvelope) {
+        (Vec::new(), dc_regress::CompletenessEnvelope::clean())
     }
-    fn impacted(&self, _seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, bool) {
-        (Vec::new(), false)
+    fn impacted(
+        &self,
+        _seeds: &[String],
+        _depth: u32,
+    ) -> (Vec<ConeEntry>, dc_regress::CompletenessEnvelope) {
+        (Vec::new(), dc_regress::CompletenessEnvelope::clean())
     }
-    fn affected_tests(&self, _seeds: &[String], _depth: u32) -> (Vec<AffectedTestFile>, bool) {
-        (Vec::new(), false)
+    fn affected_tests(
+        &self,
+        _seeds: &[String],
+        _depth: u32,
+    ) -> (Vec<AffectedTestFile>, dc_regress::CompletenessEnvelope) {
+        (Vec::new(), dc_regress::CompletenessEnvelope::clean())
     }
     fn resolve_symptom(&self, _symptom: &str) -> Vec<String> {
         Vec::new()

@@ -526,7 +526,7 @@ fn keyword_search_reads_only_as_many_files_as_the_budget_could_show() {
 #[test]
 fn scoped_trace_budget_never_returns_a_misleading_prefix() {
     let path = vec![path_edge("a", "b", 1.0), path_edge("b", "c", 1.0)];
-    let response = atomic_budget_take(path, 25, |_| 25);
+    let response = atomic_budget_take(path, 25, |_| 25, CompletenessEnvelope::clean());
     assert!(response.items.is_empty());
     assert_eq!(response.total, 2);
     assert_eq!(response.hidden, 2);

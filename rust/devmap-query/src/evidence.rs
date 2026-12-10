@@ -47,7 +47,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::cancel::{Cancel, QueryCancelled};
 use crate::engine::{budget_take, is_test_path, search_hit_tokens, SEARCH_HIT_OVERHEAD_TOKENS};
-use crate::model::{AffectedTest, ResolutionAvailability, Response, SourceFreshness, SymbolHit};
+use crate::model::{
+    AffectedTest, CompletenessEnvelope, ResolutionAvailability, Response, SourceFreshness,
+    SymbolHit,
+};
 
 /// What a file is to the question, by path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +127,8 @@ pub struct EvidencePack {
     /// `related_tests_outside_scope` counts what that left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<crate::scope::ScopeReport>,
+    #[serde(default)]
+    pub completeness: CompletenessEnvelope,
 }
 
 /// Build the pack from an `ask` response and its index-aligned qualified names.
@@ -151,6 +156,7 @@ pub fn assemble(
         resolution,
         walk_incomplete,
         scope,
+        completeness,
         ..
     } = response;
 
@@ -235,6 +241,7 @@ pub fn assemble(
         resolution,
         walk_incomplete,
         scope,
+        completeness,
     })
 }
 
@@ -341,9 +348,13 @@ pub fn fold_aware_take(hits: Vec<SymbolHit>, token_budget: u32) -> Response<Symb
         used += cost;
         accepted.push(hit);
     }
-    let mut response = budget_take(accepted, u32::MAX, |_| 0);
+    let mut response = budget_take(accepted, u32::MAX, |_| 0, CompletenessEnvelope::clean());
     response.tokens_used = used;
     response.truncated = truncated;
+    if truncated {
+        response.completeness.cap_truncation.truncated = true;
+        response.completeness.cap_truncation.budget_truncated = Some(true);
+    }
     response
 }
 
@@ -498,6 +509,7 @@ mod tests {
             ],
             10_000,
             |_| 1,
+            CompletenessEnvelope::clean(),
         );
         let qualified = vec![
             "b.late".to_string(),
@@ -510,7 +522,7 @@ mod tests {
             None,
             1.0,
             &HashSet::from(["b.late".to_string()]),
-            crate::engine::budget_take(Vec::new(), 0, |_| 0),
+            crate::engine::budget_take(Vec::new(), 0, |_| 0, CompletenessEnvelope::clean()),
             &Cancel::default(),
         )
         .unwrap();

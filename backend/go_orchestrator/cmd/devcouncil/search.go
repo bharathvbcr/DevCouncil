@@ -26,15 +26,19 @@ type UnifiedMatch struct {
 
 // UnifiedSearchResult represents the canonical search response envelope.
 type UnifiedSearchResult struct {
-	OK          bool           `json:"ok"`
-	Query       string         `json:"query"`
-	RoutingType string         `json:"routing_type"`
-	EngineUsed  string         `json:"engine_used"`
-	Total       int            `json:"total"`
-	Shown       int            `json:"shown"`
-	Truncated   bool           `json:"truncated"`
-	Matches     []UnifiedMatch `json:"matches"`
-	Error       string         `json:"error,omitempty"`
+	OK           bool                        `json:"ok"`
+	Query        string                      `json:"query"`
+	RoutingType  string                      `json:"routing_type"`
+	EngineUsed   string                      `json:"engine_used"`
+	Total        int                         `json:"total"`
+	Shown        int                         `json:"shown"`
+	Truncated    bool                        `json:"truncated"`
+	Stale        bool                        `json:"stale,omitempty"`
+	Degraded     []string                    `json:"degraded,omitempty"`
+	Note         string                      `json:"note,omitempty"`
+	Completeness devmap.CompletenessEnvelope `json:"completeness"`
+	Matches      []UnifiedMatch              `json:"matches"`
+	Error        string                      `json:"error,omitempty"`
 }
 
 var identRegex = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -200,14 +204,18 @@ func routeDevmapSymbol(ctx context.Context, root, query string, maxResults int) 
 	}
 
 	return UnifiedSearchResult{
-		OK:          true,
-		Query:       query,
-		RoutingType: "symbol",
-		EngineUsed:  "devmap",
-		Total:       len(matches) + rawRes.Hidden,
-		Shown:       len(matches),
-		Truncated:   rawRes.Hidden > 0,
-		Matches:     matches,
+		OK:           true,
+		Query:        query,
+		RoutingType:  "symbol",
+		EngineUsed:   "devmap",
+		Total:        len(matches) + rawRes.Hidden,
+		Shown:        len(matches),
+		Truncated:    rawRes.Hidden > 0,
+		Stale:        rawRes.Stale,
+		Degraded:     rawRes.Degraded,
+		Note:         rawRes.Note,
+		Completeness: rawRes.Completeness,
+		Matches:      matches,
 	}, nil
 }
 
@@ -237,14 +245,18 @@ func routeDevmapAst(ctx context.Context, root, query string, maxResults int) (Un
 	}
 
 	return UnifiedSearchResult{
-		OK:          true,
-		Query:       query,
-		RoutingType: "structural",
-		EngineUsed:  "devmap",
-		Total:       len(matches) + rawRes.Hidden,
-		Shown:       len(matches),
-		Truncated:   rawRes.Hidden > 0,
-		Matches:     matches,
+		OK:           true,
+		Query:        query,
+		RoutingType:  "structural",
+		EngineUsed:   "devmap",
+		Total:        len(matches) + rawRes.Hidden,
+		Shown:        len(matches),
+		Truncated:    rawRes.Hidden > 0,
+		Stale:        rawRes.Stale,
+		Degraded:     rawRes.Degraded,
+		Note:         rawRes.Note,
+		Completeness: rawRes.Completeness,
+		Matches:      matches,
 	}, nil
 }
 
@@ -285,15 +297,21 @@ func routeDcgreg(ctx context.Context, root, query, searchPath string, maxResults
 		routingType = "regex"
 	}
 
+	completeness := devmap.CleanCompleteness()
+	if rawRes.Truncated {
+		completeness.CapTruncation.Truncated = true
+	}
+
 	return UnifiedSearchResult{
-		OK:          true,
-		Query:       query,
-		RoutingType: routingType,
-		EngineUsed:  engine,
-		Total:       len(matches),
-		Shown:       len(matches),
-		Truncated:   rawRes.Truncated,
-		Matches:     matches,
+		OK:           true,
+		Query:        query,
+		RoutingType:  routingType,
+		EngineUsed:   engine,
+		Total:        len(matches),
+		Shown:        len(matches),
+		Truncated:    rawRes.Truncated,
+		Completeness: completeness,
+		Matches:      matches,
 	}, nil
 }
 

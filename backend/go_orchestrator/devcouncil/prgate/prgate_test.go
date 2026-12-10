@@ -116,6 +116,61 @@ func TestQualifyBlastContractTable(t *testing.T) {
 	}
 }
 
+func TestQualifyBlastCompletenessEnvelope(t *testing.T) {
+	// 1. Graph coverage gap -> Degraded (fail closed), and free-form Rust text must not leak.
+	bGap := cleanBlast()
+	bGap.Completeness = devmap.CleanCompleteness()
+	bGap.Completeness.PushCoverageGap("INTERNAL_RUST_DIAGNOSTIC_SECRET_TEXT")
+	qGap := QualifyBlast(bGap, nil, testHead)
+	if qGap.Error || qGap.Complete || len(qGap.Degraded) != 1 || qGap.Degraded[0].Code != BlastDegGraphCoverageGap {
+		t.Fatalf("graph_coverage_gaps should fail closed as Degraded: %+v", qGap)
+	}
+	if strings.Contains(qGap.Degraded[0].Message, "INTERNAL_RUST_DIAGNOSTIC_SECRET_TEXT") {
+		t.Fatalf("free-form Rust diagnostic leaked into PR gate message: %+v", qGap.Degraded[0])
+	}
+
+	// 2. Call-blind file -> Degraded with validated repo path.
+	bBlind := cleanBlast()
+	bBlind.Completeness = devmap.CleanCompleteness()
+	bBlind.Completeness.PushCallBlindFile(devmap.CallBlindFile{Path: "scripts/deploy.sh", Language: "shell"})
+	qBlind := QualifyBlast(bBlind, nil, testHead)
+	if qBlind.Error || qBlind.Complete || len(qBlind.Degraded) != 1 || qBlind.Degraded[0].Code != BlastDegCallBlindFile || qBlind.Degraded[0].Path != "scripts/deploy.sh" {
+		t.Fatalf("call_blind_files should fail closed as Degraded: %+v", qBlind)
+	}
+
+	// 3. Call-blind file with traversal path -> Error (invalid path).
+	bBlindBad := cleanBlast()
+	bBlindBad.Completeness = devmap.CleanCompleteness()
+	bBlindBad.Completeness.PushCallBlindFile(devmap.CallBlindFile{Path: "../outside.sh", Language: "shell"})
+	if q := QualifyBlast(bBlindBad, nil, testHead); !q.Error || q.ErrorCode != BlastErrInvalidPath {
+		t.Fatalf("call_blind_files traversal path should fail with invalid path: %+v", q)
+	}
+
+	// 4. Resolution unavailable -> Degraded, without leaking reason text.
+	bUnavail := cleanBlast()
+	bUnavail.Completeness = devmap.CleanCompleteness()
+	bUnavail.Completeness.Resolution = devmap.ResolutionState{
+		Status: devmap.ResolutionUnavailable,
+		Reason: "SECRET_RESOLUTION_ERROR_DETAIL",
+	}
+	qUnavail := QualifyBlast(bUnavail, nil, testHead)
+	if qUnavail.Error || qUnavail.Complete || len(qUnavail.Degraded) != 1 || qUnavail.Degraded[0].Code != BlastDegResolutionUnavailable {
+		t.Fatalf("resolution unavailable should fail closed as Degraded: %+v", qUnavail)
+	}
+	if strings.Contains(qUnavail.Degraded[0].Message, "SECRET_RESOLUTION_ERROR_DETAIL") {
+		t.Fatalf("free-form resolution reason leaked into PR gate message: %+v", qUnavail.Degraded[0])
+	}
+
+	// 5. Cap truncation alone -> Notices only (NOT Degraded).
+	bCap := cleanBlast()
+	bCap.Completeness = devmap.CleanCompleteness()
+	bCap.Completeness.CapTruncation.Truncated = true
+	qCap := QualifyBlast(bCap, nil, testHead)
+	if qCap.Error || len(qCap.Degraded) != 0 || len(qCap.Notices) != 1 || qCap.Notices[0].Code != BlastNoticeCapTruncated {
+		t.Fatalf("cap_truncation alone should be Notice only: %+v", qCap)
+	}
+}
+
 func TestEvaluateExitCodesAndFailClosedContract(t *testing.T) {
 	// Pass -> 0, status success.
 	rep := Evaluate(EvalInput{

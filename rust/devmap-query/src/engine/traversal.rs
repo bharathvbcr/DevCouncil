@@ -466,15 +466,50 @@ pub(super) struct BlastWalk {
     /// "nothing is impacted" that nothing actually looked for.
     pub(super) unresolved_seeds: bool,
     pub(super) coverage_gap: Option<String>,
+    pub(super) call_blind_files: Vec<crate::model::CallBlindFile>,
+    pub(super) call_blind_reason: Option<String>,
 }
 
 impl BlastWalk {
     /// Why the walk is a lower bound, or `None` when it ran to completion.
     pub(super) fn incomplete_reason(&self) -> Option<String> {
         devmap_analyze::combine_reasons(
-            self.stop.reason(self.depth_cap, TRAVERSAL_MAX_NODES),
-            self.coverage_gap.clone(),
+            devmap_analyze::combine_reasons(
+                self.stop.reason(self.depth_cap, TRAVERSAL_MAX_NODES),
+                self.coverage_gap.clone(),
+            ),
+            self.call_blind_reason.clone(),
         )
+    }
+
+    /// Build the unified completeness envelope for this walk.
+    pub(super) fn completeness(&self) -> crate::model::CompletenessEnvelope {
+        let mut env = crate::model::CompletenessEnvelope::clean();
+        if let Some(reason) = self.stop.reason(self.depth_cap, TRAVERSAL_MAX_NODES) {
+            env.cap_truncation.truncated = true;
+            if self.stop.depth_capped {
+                env.cap_truncation.depth_capped = Some(true);
+            }
+            if self.stop.node_capped || self.stop.starts_dropped > 0 {
+                env.cap_truncation.node_capped = Some(true);
+            }
+            env.cap_truncation.reason = Some(reason);
+        }
+        if let Some(ref gap) = self.coverage_gap {
+            env.push_coverage_gap(gap.clone());
+        }
+        for blind in &self.call_blind_files {
+            env.push_call_blind_file(blind.path.clone(), blind.language.clone());
+        }
+        for target in &self.unmatched {
+            env.push_unmatched_target(target.clone());
+        }
+        if self.unresolved_seeds {
+            env.resolution = crate::model::ResolutionState::unavailable(
+                "no target matched an indexed traversal start",
+            );
+        }
+        env
     }
 
     /// Sample each band and pack the bands into `token_budget`.
@@ -483,6 +518,7 @@ impl BlastWalk {
     /// `nodes_omitted` per band, `hidden`/`truncated` for the band list.
     pub(super) fn into_radius(self, token_budget: u32) -> BlastRadius {
         let incomplete = self.incomplete_reason();
+        let completeness = self.completeness();
         let layers: Vec<BlastLayer> = self
             .bands
             .into_iter()
@@ -513,6 +549,7 @@ impl BlastWalk {
             layers,
             self.total_impacted,
             token_budget,
+            completeness,
         );
         if self.unresolved_seeds {
             radius.layers.resolution = ResolutionAvailability::Unavailable {
@@ -520,6 +557,7 @@ impl BlastWalk {
             };
         }
         radius.layers.walk_incomplete = incomplete;
+        radius.layers.sync_completeness();
         radius
     }
 }
@@ -586,6 +624,7 @@ fn pack_radius(
     mut layers: Vec<BlastLayer>,
     total_impacted: u32,
     token_budget: u32,
+    mut completeness: crate::model::CompletenessEnvelope,
 ) -> BlastRadius {
     let seeds_total = u32::try_from(seeds.len()).unwrap_or(u32::MAX);
     let share = token_budget / BLAST_SEED_BUDGET_SHARE;
@@ -604,12 +643,31 @@ fn pack_radius(
         .collect();
     let band_budget = token_budget.saturating_sub(spent);
     fit_bands(&mut layers, band_budget);
+    let seeds_omitted = seeds_total.saturating_sub(u32::try_from(listed.len()).unwrap_or(u32::MAX));
+    let nodes_omitted: u32 = layers
+        .iter()
+        .fold(0u32, |acc, layer| acc.saturating_add(layer.nodes_omitted));
+    if seeds_omitted > 0 || nodes_omitted > 0 {
+        completeness.cap_truncation.truncated = true;
+        if nodes_omitted > 0 {
+            completeness.cap_truncation.nodes_omitted = Some(
+                completeness
+                    .cap_truncation
+                    .nodes_omitted
+                    .unwrap_or(0)
+                    .saturating_add(nodes_omitted),
+            );
+        }
+    }
+    for target in &unmatched_targets {
+        completeness.push_unmatched_target(target.clone());
+    }
     BlastRadius {
-        seeds_omitted: seeds_total.saturating_sub(u32::try_from(listed.len()).unwrap_or(u32::MAX)),
+        seeds_omitted,
         seeds: listed,
         seeds_total,
         unmatched_targets,
-        layers: budget_take(layers, band_budget, blast_layer_tokens),
+        layers: budget_take(layers, band_budget, blast_layer_tokens, completeness),
         total_impacted,
     }
 }
@@ -762,8 +820,10 @@ pub(super) fn blast_radius_from_edges(
         layers,
         total_impacted,
         token_budget,
+        crate::model::CompletenessEnvelope::clean(),
     );
     radius.layers.walk_incomplete = walk_incomplete;
+    radius.layers.sync_completeness();
     radius
 }
 

@@ -138,8 +138,8 @@ pub fn suspects_bounded<G: CodeGraph>(
     let mut cone: BTreeMap<String, (String, u32)> = BTreeMap::new();
     let mut cone_incomplete = false;
     for target in &targets {
-        let (entries, incomplete) = graph.cone(target, depth);
-        cone_incomplete |= incomplete;
+        let (entries, completeness) = graph.cone(target, depth);
+        cone_incomplete |= completeness.is_incomplete();
         for entry in entries {
             cone.entry(entry.qualified_name)
                 .and_modify(|held| {

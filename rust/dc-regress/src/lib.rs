@@ -70,6 +70,10 @@ pub mod rank;
 pub mod suspects;
 
 pub use blame::{BlameLine, BlameRefusal, FileBlame};
+pub use devmap_extract::completeness::{
+    CallBlindFile, CapTruncation, CompletenessEnvelope, CompletenessStaleness, ResolutionState,
+    ResolutionStatus, UnresolvedNamesakesSummary,
+};
 pub use blast::{
     blast, AffectedTestFile, BlastReport, ImpactedFile, ImpactedModule, ImpactedSymbol, Owner,
     SeedSymbol, TestSignal, UnattributedChange, UnattributedReason, DEFAULT_BLAST_DEPTH,
@@ -388,9 +392,10 @@ pub trait CodeGraph {
     /// purpose: it returns the symptom alone and the report reads as "no
     /// commit touched anything relevant".
     ///
-    /// The returned flag is `true` when the walk was stopped by a cap — a
-    /// lower bound, not a complete answer.
-    fn cone(&self, symbol: &str, depth: u32) -> (Vec<ConeEntry>, bool);
+    /// The returned [`CompletenessEnvelope`] records any cap truncation, graph
+    /// coverage gaps, call-blind files, or resolution unavailability — a lower
+    /// bound rather than a complete answer whenever incomplete.
+    fn cone(&self, symbol: &str, depth: u32) -> (Vec<ConeEntry>, CompletenessEnvelope);
 
     /// Symbols that can reach `seeds`, walking **inbound** call edges to
     /// `depth` — everything that would be affected if the seeds changed.
@@ -405,14 +410,14 @@ pub trait CodeGraph {
     /// each with its direction in its contract, cannot be passed the wrong
     /// way round.
     ///
-    /// Seeds are included at distance zero. The returned flag is `true` when
-    /// the walk was stopped by a cap or a budget, which makes the answer a
-    /// lower bound.
+    /// Seeds are included at distance zero. The returned
+    /// [`CompletenessEnvelope`] records caps, graph coverage gaps, call-blind
+    /// files, unmatched targets, and resolution unavailability.
     ///
     /// Required rather than defaulted: a default returning an empty list would
     /// let a graph that cannot answer this produce a report that reads exactly
     /// like a change affecting nothing.
-    fn impacted(&self, seeds: &[String], depth: u32) -> (Vec<ConeEntry>, bool);
+    fn impacted(&self, seeds: &[String], depth: u32) -> (Vec<ConeEntry>, CompletenessEnvelope);
 
     /// Test files reachable from `seeds` through the same **inbound** walk.
     ///
@@ -421,8 +426,13 @@ pub trait CodeGraph {
     /// its own budget to it, and re-deriving the list from a budget-trimmed
     /// symbol set would silently drop the tests whose band the budget cut.
     ///
-    /// The returned flag is `true` when the list is a lower bound.
-    fn affected_tests(&self, seeds: &[String], depth: u32) -> (Vec<blast::AffectedTestFile>, bool);
+    /// The returned [`CompletenessEnvelope`] records any truncation, graph
+    /// gaps, or resolution unavailability.
+    fn affected_tests(
+        &self,
+        seeds: &[String],
+        depth: u32,
+    ) -> (Vec<blast::AffectedTestFile>, CompletenessEnvelope);
 
     /// The reader this graph resolves its spans' basis through, if it has
     /// one. An analysis handed a graph that reads the same repository through

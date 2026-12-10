@@ -44,7 +44,7 @@ use crate::change::{
     WHOLE_FILE_END_LINE,
 };
 use crate::history;
-use crate::{BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, Unavailable};
+use crate::{BlobIdentity, CodeGraph, CompletenessEnvelope, ConeEntry, GraphSymbol, Unavailable};
 
 /// How far the inbound walk goes by default.
 ///
@@ -285,6 +285,10 @@ pub struct BlastReport {
     /// Everything that could not be done. Non-empty means every list above is
     /// a lower bound.
     pub unavailable: Vec<Unavailable>,
+    /// Unified completeness metadata merged across the inbound impact and
+    /// affected-tests walks.
+    #[serde(default)]
+    pub completeness: CompletenessEnvelope,
     /// False whenever anything at all could not be done.
     pub complete: bool,
 }
@@ -305,7 +309,38 @@ impl BlastReport {
         owners: Vec<Owner>,
         unavailable: Vec<Unavailable>,
     ) -> Self {
-        let complete = unavailable.is_empty();
+        Self::with_completeness(
+            change,
+            changed_files,
+            seeds,
+            unattributed,
+            impacted,
+            files,
+            modules,
+            tests,
+            owners,
+            unavailable,
+            CompletenessEnvelope::clean(),
+        )
+    }
+
+    /// Build a report with an explicit [`CompletenessEnvelope`], deriving
+    /// `complete` from both `unavailable` and `completeness.has_graph_gaps()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_completeness(
+        change: String,
+        changed_files: Vec<FileChange>,
+        seeds: Vec<SeedSymbol>,
+        unattributed: Vec<UnattributedChange>,
+        impacted: Vec<ImpactedSymbol>,
+        files: Vec<ImpactedFile>,
+        modules: Vec<ImpactedModule>,
+        tests: Vec<AffectedTestFile>,
+        owners: Vec<Owner>,
+        unavailable: Vec<Unavailable>,
+        completeness: CompletenessEnvelope,
+    ) -> Self {
+        let complete = unavailable.is_empty() && !completeness.has_graph_gaps();
         Self {
             change,
             changed_files,
@@ -317,13 +352,18 @@ impl BlastReport {
             tests,
             owners,
             unavailable,
+            completeness,
             complete,
         }
     }
 
     /// An empty answer that says why it is empty.
     pub fn refused(change: String, unavailable: Vec<Unavailable>) -> Self {
-        Self::new(
+        let reason = unavailable
+            .first()
+            .map(Unavailable::describe)
+            .unwrap_or_else(|| "blast analysis refused".to_string());
+        Self::with_completeness(
             change,
             Vec::new(),
             Vec::new(),
@@ -334,6 +374,7 @@ impl BlastReport {
             Vec::new(),
             Vec::new(),
             unavailable,
+            CompletenessEnvelope::unavailable(reason),
         )
     }
 }
@@ -603,11 +644,12 @@ fn blast_change_inner<G: CodeGraph>(
     // with an empty `files` list, reporting that a change which demonstrably
     // touched a file had touched none. The roll-up is below every branch now,
     // so there is no second path for it to be forgotten on.
-    let (reached, walk_incomplete) = if seed_names.is_empty() {
-        (Vec::new(), false)
+    let (reached, walk_completeness) = if seed_names.is_empty() {
+        (Vec::new(), CompletenessEnvelope::clean())
     } else {
         graph.impacted(&seed_names, depth)
     };
+    let walk_incomplete = walk_completeness.is_incomplete();
     if walk_incomplete {
         unavailable.push(Unavailable::ImpactIncomplete {
             depth,
@@ -619,14 +661,18 @@ fn blast_change_inner<G: CodeGraph>(
     let files = roll_up_files(&impacted, &ordered, &changed_paths);
     let mut modules = roll_up_modules(&files);
 
-    let (tests, tests_incomplete) = if seed_names.is_empty() {
-        (Vec::new(), false)
+    let (tests, tests_completeness) = if seed_names.is_empty() {
+        (Vec::new(), CompletenessEnvelope::clean())
     } else {
         graph.affected_tests(&seed_names, depth)
     };
+    let tests_incomplete = tests_completeness.is_incomplete();
     if tests_incomplete {
         unavailable.push(Unavailable::AffectedTestsIncomplete { found: tests.len() });
     }
+
+    let mut completeness = walk_completeness;
+    completeness.merge(&tests_completeness);
 
     annotate_test_signals(
         &mut modules,
@@ -652,7 +698,7 @@ fn blast_change_inner<G: CodeGraph>(
     };
     unavailable.extend(owner_gaps);
 
-    BlastReport::new(
+    BlastReport::with_completeness(
         label.to_string(),
         changed_files,
         ordered,
@@ -663,6 +709,7 @@ fn blast_change_inner<G: CodeGraph>(
         tests,
         owners,
         unavailable,
+        completeness,
     )
 }
 

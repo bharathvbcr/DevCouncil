@@ -90,8 +90,12 @@ pub fn semantic_snapshot_for_file(
         });
     }
     symbols.sort_by(|a, b| a.name.cmp(&b.name));
-    let resp: Response<SemanticSnapshotSymbol> =
-        budget_take(symbols, token_budget, |_| SNAPSHOT_SYMBOL_TOKENS);
+    let resp: Response<SemanticSnapshotSymbol> = budget_take(
+        symbols,
+        token_budget,
+        |_| SNAPSHOT_SYMBOL_TOKENS,
+        crate::model::CompletenessEnvelope::clean(),
+    );
     SemanticSnapshot {
         file_path: ext.file_path.clone(),
         language: reported_language(ext).to_string(),
@@ -122,33 +126,20 @@ pub fn semantic_snapshots(
     // `DevMapClient._budgeted` raises on any response over its budget, which
     // turned a large answer into a client-side error rather than a truncated
     // one.
-    let resp = budget_take(out, req.token_budget, snapshot_tokens);
+    let mut resp = budget_take(
+        out,
+        req.token_budget,
+        snapshot_tokens,
+        crate::model::CompletenessEnvelope::clean(),
+    );
     let hidden = total.saturating_sub(resp.shown);
-    Response {
-        source_freshness: crate::model::SourceFreshness::unverified(
-            "whole-tree source freshness was not checked for this answer",
-        ),
-        total,
-        shown: resp.shown,
-        hidden,
-        // `truncated` means exactly "something was withheld". Deriving it from
-        // `hidden` keeps the flag and the count from ever disagreeing.
-        truncated: hidden > 0,
-        tokens_used: resp.tokens_used,
-        items: resp.items,
-        resolution: resp.resolution,
-        walk_incomplete: None,
-        rungs: None,
-        // A snapshot re-frames one answer's counters; it does not produce a
-        // dead-code answer, so it carries neither cluster field.
-        dead_clusters: None,
-        dead_clusters_truncated: 0,
-        dead_clusters_incomplete: None,
-        excluded: None,
-        unresolved_namesakes: None,
-        note: None,
-        scope: None,
-    }
+    resp.total = total;
+    resp.hidden = hidden;
+    // `truncated` means exactly "something was withheld". Deriving it from
+    // `hidden` keeps the flag and the count from ever disagreeing.
+    resp.truncated = hidden > 0;
+    resp.sync_completeness();
+    resp
 }
 
 #[cfg(all(test, feature = "parse"))]
