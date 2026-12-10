@@ -94,6 +94,7 @@ const (
 	LLMLocalAssumePrefill     = "llm.local.assume_reasoning_prefill"
 	LLMLocalCoreToolsOnly     = "llm.local.core_tools_only"
 	LLMLocalDynamicTools      = "llm.local.dynamic_tools"
+	LLMLocalToolSurface       = "llm.local.tool_surface"
 	LLMLocalGuidanceRouter    = "llm.local.guidance_router"
 
 	// LLMEffort is the reasoning tier sent with every request, in each
@@ -124,6 +125,13 @@ const (
 	ModeEnforce  = "enforce"
 	ModeAdvisory = "advisory"
 	ModeOff      = "off"
+)
+
+// Tool surface modes shared by llm.local.tool_surface and harness.tool_surface.
+const (
+	ToolSurfaceFull     = "full"
+	ToolSurfaceDynamic  = "dynamic"
+	ToolSurfaceCoreOnly = "core_only"
 )
 
 // Postures are the three ways the harness can be run.
@@ -478,12 +486,18 @@ func DefineHarnessFlags(r *Registry) error {
 			Description: "Abandon a stream that produces no bytes for this long. Bounds the gap between tokens, not the length of the response, because legitimate first-token latency on a large local model can exceed a hosted model's entire reply. Unset uses the adapter default of 5m; 0, 0s, 'off' or 'none' disable it entirely. A negative value is refused — use one of those spellings to switch it off.",
 		},
 		{
+			Key: LLMLocalToolSurface, Kind: KindEnum, Default: ToolSurfaceDynamic,
+			Values:  []string{ToolSurfaceFull, ToolSurfaceDynamic, ToolSurfaceCoreOnly},
+			Mutable: HumanOnly,
+			Description: "Tool surface mode for local models: full (offer every registered tool), dynamic (start with a lean core working set and load extended tools on demand via devcouncil_search_tools / devcouncil_activate_tools), or core_only (offer only core edit-loop tools, omitting discovery and extended tools). Replaces the deprecated llm.local.core_tools_only and llm.local.dynamic_tools booleans.",
+		},
+		{
 			Key: LLMLocalCoreToolsOnly, Kind: KindBool, Default: "false", Mutable: HumanOnly,
-			Description: "Offer only the core edit-loop tools to a local model, omitting task lifecycle, code-graph and sub-agent tools. Measured on Qwen3.8-27B over 240 paired trials: selection accuracy on tasks both surfaces can answer was 87.5% full vs 90.9% reduced, which is not statistically detectable (McNemar p=0.25) — though the reduced surface was never worse on any pair, and it removed the one observed distractor capture, where devcouncil_next_task answered \"delete this file\" 3 times in 8. The cost is not small and not safe: on tasks needing an omitted tool the reduced surface scored 0/32 and never once declined, substituting a confident wrong call every time (\"which task next?\" answered with list_dir). It saves 1,124 prompt tokens per request, but those sit in the cached prefix. Off by default because a measured 3.4pp that does not reach significance does not buy a silent 0%.",
+			Description: "Deprecated: use llm.local.tool_surface=core_only instead. Offer only the core edit-loop tools to a local model, omitting task lifecycle, code-graph and sub-agent tools. Measured on Qwen3.8-27B over 240 paired trials: selection accuracy on tasks both surfaces can answer was 87.5% full vs 90.9% reduced, which is not statistically detectable (McNemar p=0.25) — though the reduced surface was never worse on any pair, and it removed the one observed distractor capture, where devcouncil_next_task answered \"delete this file\" 3 times in 8. The cost is not small and not safe: on tasks needing an omitted tool the reduced surface scored 0/32 and never once declined, substituting a confident wrong call every time (\"which task next?\" answered with list_dir). It saves 1,124 prompt tokens per request, but those sit in the cached prefix. Off by default because a measured 3.4pp that does not reach significance does not buy a silent 0%.",
 		},
 		{
 			Key: LLMLocalDynamicTools, Kind: KindBool, Default: "true", Mutable: HumanOnly,
-			Description: "Enable dynamic on-demand tool loading for local models. Starts with a lean core working set and loads extended tools (subagents, devmap navigation, MCP, artifacts) on demand via devcouncil_search_tools / devcouncil_activate_tools. Measured on the shipped registry: 44 tools and 5,207 estimated prompt tokens of schema become 24 and 2,550, a saving of 2,657 tokens per request — 8% of the default 32,768-token local window. The starting set is the same one llm.local.core_tools_only pins, but this is a floor rather than a ceiling: the discovery and activation tools are always offered, so a task needing an omitted tool can fetch it. That difference is the whole reason this defaults on where core_tools_only defaults off — core_tools_only was measured scoring 0/32 on tasks needing an omitted tool and never once declining, and an escape hatch is what turns that into a recoverable step. The prompt gains a tool-discovery section whenever this is on; without it the model is told an unlisted tool does not exist, which reproduces exactly that substitution. Note the saved tokens sit in the cached prefix, and activating a tool mid-turn invalidates it: the win is context headroom and selection accuracy, not per-turn prefill.",
+			Description: "Deprecated: use llm.local.tool_surface=dynamic (or full to disable) instead. Enable dynamic on-demand tool loading for local models. Starts with a lean core working set and loads extended tools (subagents, devmap navigation, MCP, artifacts) on demand via devcouncil_search_tools / devcouncil_activate_tools. Measured on the shipped registry: 44 tools and 5,207 estimated prompt tokens of schema become 24 and 2,550, a saving of 2,657 tokens per request — 8% of the default 32,768-token local window. The starting set is the same one llm.local.core_tools_only pins, but this is a floor rather than a ceiling: the discovery and activation tools are always offered, so a task needing an omitted tool can fetch it. That difference is the whole reason this defaults on where core_tools_only defaults off — core_tools_only was measured scoring 0/32 on tasks needing an omitted tool and never once declining, and an escape hatch is what turns that into a recoverable step. The prompt gains a tool-discovery section whenever this is on; without it the model is told an unlisted tool does not exist, which reproduces exactly that substitution. Note the saved tokens sit in the cached prefix, and activating a tool mid-turn invalidates it: the win is context headroom and selection accuracy, not per-turn prefill.",
 		},
 		{
 			Key: LLMLocalGuidanceRouter, Kind: KindBool, Default: "true", Mutable: HumanOnly,
