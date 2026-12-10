@@ -381,26 +381,6 @@ fn symbol_id(file: &str, symbol: &str) -> String {
 /// Characters of a caveat message kept in the compact text form.
 const WALK_INCOMPLETE_TEXT_CHARS: usize = 160;
 
-/// The text-mode form of a `walk_incomplete` reason on one line, for a
-/// sub-section label (`  callers: …`): the first [`honesty_lines`] line, with a
-/// count of the rest. `--verbose` keeps every caveat; `--json` keeps the whole
-/// reason.
-pub(crate) fn walk_incomplete_line(reason: &str, verbose: bool) -> String {
-    let lines = honesty_lines(
-        &devmap_query::HonestySummary::from_legacy_reason(reason),
-        verbose,
-    );
-    match lines.split_first() {
-        None => format!("warning: {reason}"),
-        Some((first, [])) => first.clone(),
-        Some(_) if verbose => lines.join("; "),
-        Some((first, rest)) => format!(
-            "{first} (+{} more caveats; full detail: --verbose or --json)",
-            rest.len()
-        ),
-    }
-}
-
 /// Render a structured [`devmap_query::HonestySummary`] into text-mode lines.
 ///
 /// `note:` is reserved strictly for a standalone depth-only stop (no warnings
@@ -749,7 +729,10 @@ mod tests {
                       so a name that matches nothing here may still be declared in a file that \
                       was never indexed: the analysis is partial: 1 file(s) partially parsed \
                       (ERROR/MISSING in syntax tree); 2 file(s) failed to parse";
-        let compact = walk_incomplete_line(reason, false);
+        let summary = devmap_query::HonestySummary::from_legacy_reason(reason);
+        let compact_lines = honesty_lines(&summary, false);
+        assert_eq!(compact_lines.len(), 1, "{compact_lines:?}");
+        let compact = &compact_lines[0];
         assert!(compact.starts_with("warning: "), "{compact}");
         assert!(!compact.contains('\n'), "{compact:?}");
         // Rendered through `honesty_lines` (#173): one clipped caveat line
@@ -759,8 +742,8 @@ mod tests {
             compact.contains("--verbose") && compact.contains("--json"),
             "{compact}"
         );
-        let full = walk_incomplete_line(reason, true);
-        assert_eq!(full, format!("warning: {reason}"));
+        let full = honesty_lines(&summary, true);
+        assert_eq!(full, vec![format!("warning: {reason}")]);
     }
 
     /// `ensure_parent` actually creates the directory it promises.

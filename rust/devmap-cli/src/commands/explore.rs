@@ -131,7 +131,7 @@ fn emit_edge_walk_incomplete(
         edge_reason.and_then(|r| dedup_edge_walk_incomplete(r, definitions_reason))
     {
         // Prefixing with `callers:` / `callees:` identifies the direction and
-        // ensures `walk_incomplete_line` does not rewrite a depth-1 stop into a
+        // ensures `honesty_lines` does not rewrite a depth-1 stop into a
         // suggestion to raise `--depth` (which only affects the blast radius).
         emit_walk_incomplete(&format!("{direction}: {reason}"), verbose);
     }
@@ -212,10 +212,12 @@ fn emit_explore(report: &devmap_query::ExploreReport, verbose: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::output::walk_incomplete_line;
+    use crate::output::honesty_lines;
 
     fn empty_edge_response() -> devmap_query::Response<devmap_resolve::ResolvedEdge> {
         devmap_query::Response {
+            index_state: devmap_query::IndexState::Ready,
+            recovery_action: None,
             source_freshness: devmap_query::SourceFreshness::unverified(
                 "whole-tree source freshness was not checked for this answer",
             ),
@@ -285,7 +287,11 @@ mod tests {
     fn prefixed_depth_one_edge_warning_does_not_suggest_raising_depth() {
         let reason = "the walk did not complete: stopped at depth 1; the result is a lower bound, \
                       not the full blast radius";
-        let line = walk_incomplete_line(&format!("callers: {reason}"), false);
+        let lines = honesty_lines(
+            &devmap_query::HonestySummary::from_legacy_reason(&format!("callers: {reason}")),
+            false,
+        );
+        let line = lines.join("; ");
         assert!(line.starts_with("warning: callers: "), "{line}");
         assert!(
             !line.contains("--depth"),
