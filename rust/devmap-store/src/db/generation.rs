@@ -2179,6 +2179,30 @@ generation {latest}; run `devmap status` to re-verify",
         Ok((latest, pending))
     }
 
+    /// Lightweight `(node_count, edge_count)` for `generation` without walking
+    /// the working tree or running a full [`Self::status`] snapshot.
+    ///
+    /// Reads the O(1) `build_history` row for `generation` when present and
+    /// falls back to counting `generation_nodes` and `generation_edges` inside
+    /// a single read snapshot if the history row is absent.
+    pub fn latest_generation_counts(&self, generation: u32) -> Result<(usize, usize)> {
+        let conn = lock_conn(&self.conn)?;
+        let snapshot = conn.unchecked_transaction()?;
+        let from_history: Option<(i64, i64)> = snapshot
+            .query_row(
+                "SELECT symbols, edges FROM build_history WHERE generation_id = ?1",
+                params![generation],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((symbols, edges)) = from_history {
+            if symbols >= 0 && edges >= 0 {
+                return Ok((symbols as usize, edges as usize));
+            }
+        }
+        self.generation_counts_locked(&snapshot, generation)
+    }
+
     fn status_snapshot(&self, db_path: &str) -> Result<StoreStatus> {
         #[cfg(test)]
         STATUS_SNAPSHOTS.with(|taken| taken.set(taken.get() + 1));
