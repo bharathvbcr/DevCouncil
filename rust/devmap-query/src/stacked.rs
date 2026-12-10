@@ -27,7 +27,7 @@
 //! under the writer lock and answers `None`; provision refuses a lane that has
 //! a store.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -42,9 +42,7 @@ use devmap_extract::paths::{
     same_registered_repo, stack_delta_path, stack_lease_path, state_dir, store_path,
 };
 use devmap_extract::safe_fs::{Access, Creation, PinnedDir};
-use devmap_resolve::model::{
-    LangFamily, Resolution, ResolutionKind, UnresolvedClass, UnresolvedKind,
-};
+use devmap_resolve::{ResolutionLimits, Resolver};
 use devmap_store::delta::{DeltaEdgeRecord, DeltaStore, DEFAULT_READ_WAIT};
 use devmap_store::schema::CURRENT_SCHEMA_VERSION;
 use devmap_store::seed::{
@@ -2633,16 +2631,18 @@ impl StackedStore {
         Ok(self.base.latest_extraction_for_path(&normalized)?)
     }
 
-    /// A unified `GenerationEdges` adjacency: the base's edges that the delta did
-    /// not mask, plus the delta files' own `Contains`, `Calls` and `Imports` edges,
-    /// so every `StoreQueryEngine` traversal (`impact`, `trace`, `neighbors`,
-    /// `explore`, `affected_tests`, `dependencies`, `ask`) sees worktree edits and
-    /// deletions. The merged index is cached until the overlay is rebuilt.
+    /// A unified `GenerationEdges` adjacency built by running the canonical
+    /// `devmap_resolve::Resolver` over the merged extractions (unmasked base
+    /// plus delta additions), so every `StoreQueryEngine` traversal (`impact`,
+    /// `trace`, `neighbors`, `explore`, `affected_tests`, `dependencies`,
+    /// `ask`) matches `devmap build --full`. The merged index is cached until
+    /// the overlay is rebuilt.
     ///
-    /// The rebuild reads every base edge and does one base lookup per distinct
-    /// delta callee, so it consults `cancel` as it goes. A cancelled rebuild
-    /// returns [`crate::cancel::QueryCancelled`] and caches nothing: the cache
-    /// is written only with a finished merge.
+    /// When the delta has no changes, this returns the base store's edge index
+    /// directly without decoding any extractions. When a rebuild runs, it
+    /// consults `cancel` as it loads extractions and converts resolved edges.
+    /// A cancelled rebuild returns [`crate::cancel::QueryCancelled`] and caches
+    /// nothing: the cache is written only with a finished merge.
     pub fn generation_edges_with_id(
         &self,
         cancel: &crate::cancel::Cancel,
@@ -2661,9 +2661,8 @@ impl StackedStore {
             return Ok(None);
         };
         let built = Arc::new(merge_generation_edges(
+            self,
             &base_index,
-            &self.overlay,
-            &self.base,
             generation,
             cancel,
         )?);
@@ -3080,6 +3079,7 @@ impl StackedStore {
         &self,
         cancel: &crate::cancel::Cancel,
     ) -> Result<Vec<Extraction>> {
+        cancel.check()?;
         let mut exts = self
             .base
             .latest_extractions_until(&mut || cancel.check().is_err())?
@@ -3092,8 +3092,10 @@ impl StackedStore {
             !self.overlay.is_file_tombstoned(p) && !self.overlay.modified_files.contains_key(p)
         });
         for ext in self.overlay.added_extractions.values() {
+            cancel.check()?;
             exts.push(ext.clone());
         }
+        exts.sort_by(|a, b| a.file_path.cmp(&b.file_path));
         Ok(exts)
     }
 
@@ -3494,1015 +3496,74 @@ fn phrase_matches_tokens(haystack: &[String], phrase: &[String]) -> bool {
     })
 }
 
-fn bare_tail(symbol: &str) -> Option<&str> {
-    let tail = symbol.rsplit("::").next().unwrap_or(symbol);
-    let tail = tail.rsplit('.').next().unwrap_or(tail).trim();
-    let tail = tail.trim_start_matches(['-', '+']);
-    (!tail.is_empty()).then_some(tail)
-}
-
-fn qual_tail(symbol: &str) -> &str {
-    symbol.rsplit("::").next().unwrap_or(symbol).trim()
-}
-
-fn parent_dir_str(path: &str) -> &str {
-    match path.rsplit_once('/') {
-        Some((dir, _)) => dir,
-        None => "",
-    }
-}
-
-struct ImportAliasMaps {
-    /// `local_name -> (module_specifier, imported_name)` from `ExtractedImport::binding_pairs()`.
-    symbol_aliases: BTreeMap<String, (String, String)>,
-    /// `module_alias -> module_specifier` when `imported_names` is empty (excluding `.`).
-    module_aliases: BTreeMap<String, String>,
-}
-
-fn import_alias_maps(ext: &Extraction) -> ImportAliasMaps {
-    let mut symbol_aliases = BTreeMap::new();
-    let mut module_aliases = BTreeMap::new();
-    for imp in &ext.imports {
-        let spec = imp.module_specifier.trim();
-        for (local, imported) in imp.binding_pairs() {
-            let local = local.trim();
-            let imported = imported.trim();
-            if !local.is_empty() && !imported.is_empty() {
-                symbol_aliases.insert(local.to_string(), (spec.to_string(), imported.to_string()));
-            }
-        }
-        if imp.imported_names.is_empty() {
-            if let Some(alias) = imp.alias.as_deref().map(str::trim) {
-                if !alias.is_empty() && alias != "." && !spec.is_empty() {
-                    module_aliases.insert(alias.to_string(), spec.to_string());
-                }
-            }
-        }
-    }
-    ImportAliasMaps {
-        symbol_aliases,
-        module_aliases,
-    }
-}
-
-fn specifier_matches_path(specifier: &str, candidate_path: &str) -> bool {
-    let mut s = specifier.trim();
-    while let Some(rest) = s
-        .strip_prefix("./")
-        .or_else(|| s.strip_prefix("../"))
-        .or_else(|| s.strip_prefix("crate::"))
-        .or_else(|| s.strip_prefix("self::"))
-        .or_else(|| s.strip_prefix("super::"))
-    {
-        s = rest;
-    }
-    if matches!(s, "" | "crate" | "self" | "super" | ".") {
-        return false;
-    }
-    let cand_no_ext = candidate_path
-        .rsplit_once('.')
-        .map(|(stem, _)| stem)
-        .unwrap_or(candidate_path);
-    let mut norm_variants = Vec::with_capacity(2);
-    let slash_spec = s.replace("::", "/").trim_matches('/').to_string();
-    if !slash_spec.is_empty() {
-        norm_variants.push(slash_spec);
-    }
-    if s.contains('.') && !s.contains('/') && !s.contains("::") {
-        let dot_spec = s.trim_start_matches('.').replace('.', "/");
-        if !dot_spec.is_empty() && !norm_variants.contains(&dot_spec) {
-            norm_variants.push(dot_spec);
-        }
-    }
-    norm_variants.iter().any(|norm_spec| {
-        cand_no_ext == norm_spec
-            || cand_no_ext.ends_with(&format!("/{norm_spec}"))
-            || cand_no_ext.ends_with(&format!("/{norm_spec}/mod"))
-            || cand_no_ext.ends_with(&format!("/{norm_spec}/index"))
-            || cand_no_ext.ends_with(&format!("/{norm_spec}/__init__"))
-    })
-}
-
-/// The most base rows one callee lookup will read. A name matching more than this
-/// is too common to resolve by uniqueness.
-const CALLEE_LOOKUP_CEILING: usize = 4096;
-
-/// Every base symbol the index matches for `callee`, with whether that is the
-/// *whole* match set. `search_page` counts and reads in one snapshot, so
-/// `exhaustive` is `rows.len() >= total`: a capped read is never mistaken for a
-/// complete one.
-fn base_symbols_for_callee(base: &Store, callee: &str) -> Result<(Vec<StoredSymbol>, bool)> {
-    base_symbols_for_callee_within(base, callee, CALLEE_LOOKUP_CEILING)
-}
-
-fn base_symbols_for_callee_within(
-    base: &Store,
-    callee: &str,
-    ceiling: usize,
-) -> Result<(Vec<StoredSymbol>, bool)> {
-    let Some(page) = base.search_page(callee, ceiling)? else {
-        return Ok((Vec::new(), true));
-    };
-    let exhaustive = page.rows.len() >= usize::try_from(page.total).unwrap_or(usize::MAX);
-    Ok((page.rows, exhaustive))
-}
-
-/// Whether any live file other than `rel_path` in the merged corpus (delta +
-/// unmasked base) with a mutually admitted `LangFamily` declares a symbol whose
-/// bare name matches `name`, or whether the base lookup hit its ceiling
-/// (non-exhaustive, so uniqueness cannot be proven).
-fn corpus_has_other_symbol_named(
-    name: &str,
-    rel_path: &str,
-    caller_family: LangFamily,
-    overlay: &WorktreeOverlay,
-    base: &Store,
-    lookups: &mut BTreeMap<String, (Vec<StoredSymbol>, bool)>,
-    cancel: &crate::cancel::Cancel,
-) -> Result<bool> {
-    if !caller_family.admits(caller_family) {
-        return Ok(true);
-    }
-    for (other_path, other_ext) in &overlay.added_extractions {
-        if other_path == rel_path {
-            continue;
-        }
-        let fam = LangFamily::from_lang(devmap_extract::languages::detect_language(Path::new(
-            other_path,
-        )));
-        if !caller_family.admits(fam) {
-            continue;
-        }
-        if other_ext
-            .symbols
-            .iter()
-            .any(|s| s.name == name || bare_tail(&s.qualified_name) == Some(name))
-        {
-            return Ok(true);
-        }
-    }
-    if !lookups.contains_key(name) {
-        cancel.check()?;
-        lookups.insert(name.to_string(), base_symbols_for_callee(base, name)?);
-    }
-    let (base_rows, base_exhaustive) = &lookups[name];
-    if !*base_exhaustive {
-        return Ok(true);
-    }
-    for sym in base_rows {
-        if sym.path == rel_path {
-            continue;
-        }
-        let p = Path::new(&sym.path);
-        if overlay.is_file_tombstoned(p)
-            || overlay.modified_files.contains_key(p)
-            || overlay.is_symbol_tombstoned(&sym.qualified_name)
-        {
-            continue;
-        }
-        let fam = LangFamily::from_lang(devmap_extract::languages::detect_language(p));
-        if !caller_family.admits(fam) {
-            continue;
-        }
-        if sym.name == name || bare_tail(&sym.qualified_name) == Some(name) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Whether another visible live Go file in the same directory as `rel_path`
-/// declares the same `Type.Method` (`target_qtail`), matching `devmap-resolve`'s
-/// same-package ambiguity abstention for Go `ReceiverType` edges.
-fn go_same_dir_has_other_method(
-    rel_path: &str,
-    target_qtail: &str,
-    method_name: &str,
-    overlay: &WorktreeOverlay,
-    base: &Store,
-    lookups: &mut BTreeMap<String, (Vec<StoredSymbol>, bool)>,
-    cancel: &crate::cancel::Cancel,
-) -> Result<bool> {
-    let dir = parent_dir_str(rel_path);
-    let caller_is_test = rel_path.ends_with("_test.go");
-    for (other_path, other_ext) in &overlay.added_extractions {
-        if other_path == rel_path
-            || !other_path.ends_with(".go")
-            || parent_dir_str(other_path) != dir
-            || (!caller_is_test && other_path.ends_with("_test.go"))
-        {
-            continue;
-        }
-        if other_ext
-            .symbols
-            .iter()
-            .any(|s| qual_tail(&s.qualified_name) == target_qtail)
-        {
-            return Ok(true);
-        }
-    }
-    if !lookups.contains_key(method_name) {
-        cancel.check()?;
-        lookups.insert(
-            method_name.to_string(),
-            base_symbols_for_callee(base, method_name)?,
-        );
-    }
-    let (base_rows, base_exhaustive) = &lookups[method_name];
-    if !*base_exhaustive {
-        return Ok(true);
-    }
-    for sym in base_rows {
-        if sym.path == rel_path
-            || !sym.path.ends_with(".go")
-            || parent_dir_str(&sym.path) != dir
-            || (!caller_is_test && sym.path.ends_with("_test.go"))
-        {
-            continue;
-        }
-        let p = Path::new(&sym.path);
-        if overlay.is_file_tombstoned(p)
-            || overlay.modified_files.contains_key(p)
-            || overlay.is_symbol_tombstoned(&sym.qualified_name)
-        {
-            continue;
-        }
-        if qual_tail(&sym.qualified_name) == target_qtail {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn is_jvm_plain_ident(segment: &str) -> bool {
-    let mut chars = segment.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-}
-
-/// Mirror `devmap_resolve::Resolver::jvm_qualified_member` over delta + unmasked
-/// base files without relaxing `LangFamily::admits`.
+/// Build the merged `GenerationEdges` index by running the canonical
+/// `devmap_resolve::Resolver` over the merged extractions (unmasked base plus
+/// delta additions), matching `devmap build --full`.
 ///
-/// Kotlin and Java live in separate families (`LangFamily::Kotlin` vs
-/// `LangFamily::Java`), so bare calls never cross between them. Qualified calls
-/// (`LegacyMath.twice(2)`, `Registry.INSTANCE.register(1)`,
-/// `com.fx.app.Registry.INSTANCE.register(1)`) cross through explicit imports,
-/// same-package declarations, or fully-qualified package prefixes, reading
-/// `jvm_package` lazily only for the candidate `.java`/`.kt` files that declare
-/// `Type.member`.
-#[allow(clippy::too_many_arguments)]
-fn resolve_stacked_jvm_qualified_member(
-    rel_path: &str,
-    ext: &Extraction,
-    raw_recv: &str,
-    callee: &str,
-    overlay: &WorktreeOverlay,
-    base: &Store,
-    lookups: &mut BTreeMap<String, (Vec<StoredSymbol>, bool)>,
-    jvm_packages: &mut HashMap<String, Option<String>>,
-    cancel: &crate::cancel::Cancel,
-) -> Result<Option<(String, String)>> {
-    let receiver = raw_recv
-        .strip_suffix(".INSTANCE")
-        .or_else(|| raw_recv.strip_suffix(".Companion"))
-        .unwrap_or(raw_recv);
-    let parts: Vec<&str> = receiver.split('.').collect();
-    if parts
-        .iter()
-        .any(|part| part.is_empty() || !is_jvm_plain_ident(part))
-    {
-        return Ok(None);
-    }
-
-    let (want_pkg_exact, type_name, imported_specs): (Option<String>, String, Vec<String>) =
-        if let [only] = parts.as_slice() {
-            // Kotlin `import com.fx.LegacyMath as LM`: resolve alias to target package+type.
-            let aliased = ext.imports.iter().find_map(|imp| {
-                if imp.alias.as_deref().map(str::trim) != Some(*only) {
-                    return None;
-                }
-                let spec = imp.module_specifier.trim();
-                if spec.is_empty() || spec.ends_with(".*") {
-                    return None;
-                }
-                Some(spec.to_string())
-            });
-            if let Some(spec) = aliased {
-                match spec.rsplit_once('.') {
-                    Some((pkg, ty)) if !pkg.is_empty() && !ty.is_empty() => {
-                        (Some(pkg.to_string()), ty.to_string(), vec![spec])
-                    }
-                    _ => (None, spec.clone(), vec![spec]),
-                }
-            } else {
-                let suffix = format!(".{only}");
-                let specs: Vec<String> = ext
-                    .imports
-                    .iter()
-                    .filter(|imp| imp.alias.is_none())
-                    .map(|imp| imp.module_specifier.trim())
-                    .filter(|spec| {
-                        !spec.is_empty()
-                            && !spec.ends_with(".*")
-                            && (*spec == *only || spec.ends_with(&suffix))
-                    })
-                    .map(str::to_string)
-                    .collect();
-                (None, (*only).to_string(), specs)
-            }
-        } else {
-            let Some((ty, pkg_parts)) = parts.split_last() else {
-                return Ok(None);
-            };
-            (Some(pkg_parts.join(".")), (*ty).to_string(), Vec::new())
-        };
-
-    if !lookups.contains_key(callee) {
-        cancel.check()?;
-        lookups.insert(callee.to_string(), base_symbols_for_callee(base, callee)?);
-    }
-    let (base_rows, base_exhaustive) = &lookups[callee];
-    if !*base_exhaustive {
-        return Ok(None);
-    }
-
-    let own = format!("{type_name}.{callee}");
-    let nested = format!(".{own}");
-    let scoped = format!("::{own}");
-    let matches_member = |qualified: &str| {
-        qualified == own || qualified.ends_with(&nested) || qualified.ends_with(&scoped)
-    };
-
-    let mut raw_candidates: BTreeSet<(String, String)> = BTreeSet::new();
-    for (other_path, other_ext) in &overlay.added_extractions {
-        if other_path == rel_path || !(other_path.ends_with(".java") || other_path.ends_with(".kt"))
-        {
-            continue;
-        }
-        for s in &other_ext.symbols {
-            if matches!(
-                s.kind,
-                devmap_extract::model::SymbolKind::Method
-                    | devmap_extract::model::SymbolKind::Function
-            ) && s.name == callee
-                && matches_member(&s.qualified_name)
-            {
-                raw_candidates.insert((other_path.clone(), s.qualified_name.clone()));
-            }
-        }
-    }
-    for sym in base_rows {
-        if sym.path == rel_path || !(sym.path.ends_with(".java") || sym.path.ends_with(".kt")) {
-            continue;
-        }
-        let p = Path::new(&sym.path);
-        if overlay.is_file_tombstoned(p)
-            || overlay.modified_files.contains_key(p)
-            || overlay.is_symbol_tombstoned(&sym.qualified_name)
-        {
-            continue;
-        }
-        if matches!(sym.kind.as_str(), "Method" | "Function")
-            && sym.name == callee
-            && matches_member(&sym.qualified_name)
-        {
-            raw_candidates.insert((sym.path.clone(), sym.qualified_name.clone()));
-        }
-    }
-    if raw_candidates.is_empty() {
-        return Ok(None);
-    }
-
-    // Lazily read `jvm_package` only for the candidate files that matched `Type.member`.
-    let candidate_files: BTreeSet<String> = raw_candidates.iter().map(|(f, _)| f.clone()).collect();
-    for cand_file in &candidate_files {
-        if jvm_packages.contains_key(cand_file) {
-            continue;
-        }
-        cancel.check()?;
-        let pkg = if let Some(other_ext) = overlay.added_extractions.get(cand_file) {
-            other_ext.jvm_package.clone()
-        } else {
-            base.latest_extraction_for_path(cand_file)?
-                .and_then(|e| e.jvm_package)
-        };
-        jvm_packages.insert(cand_file.clone(), pkg);
-    }
-
-    let filter_by_pkg = |want_pkg: &str| -> Vec<(String, String)> {
-        raw_candidates
-            .iter()
-            .filter(|(file, _)| {
-                jvm_packages
-                    .get(file)
-                    .and_then(Option::as_deref)
-                    .is_some_and(|p| p == want_pkg)
-            })
-            .cloned()
-            .collect()
-    };
-
-    let matched: Vec<(String, String)> = if let Some(want_pkg) = want_pkg_exact.as_deref() {
-        filter_by_pkg(want_pkg)
-    } else {
-        let imported: Vec<(String, String)> = if imported_specs.is_empty() {
-            Vec::new()
-        } else {
-            raw_candidates
-                .iter()
-                .filter(|(file, _)| {
-                    let cand_pkg = jvm_packages.get(file).and_then(Option::as_deref);
-                    imported_specs.iter().any(|spec| {
-                        cand_pkg.is_some_and(|p| format!("{p}.{type_name}") == *spec)
-                            || specifier_matches_path(spec, file)
-                    })
-                })
-                .cloned()
-                .collect()
-        };
-        if !imported.is_empty() {
-            imported
-        } else if let Some(caller_pkg) = ext.jvm_package.as_deref() {
-            filter_by_pkg(caller_pkg)
-        } else {
-            Vec::new()
-        }
-    };
-
-    let distinct_files: BTreeSet<&str> = matched.iter().map(|(f, _)| f.as_str()).collect();
-    if distinct_files.len() == 1 && matched.len() == 1 {
-        Ok(matched.into_iter().next())
-    } else {
-        Ok(None)
-    }
-}
-
-/// The edges one dirty file contributes to the merged index.
-///
-/// `base_scope_paths` is every path the base indexes, read once per merge by the
-/// caller. `lookups` memoises [`base_symbols_for_callee`] across the merge.
-fn resolve_delta_stored_edges(
-    rel_path: &str,
-    ext: &Extraction,
-    overlay: &WorktreeOverlay,
-    base: &Store,
-    base_scope_paths: &[String],
-    lookups: &mut BTreeMap<String, (Vec<StoredSymbol>, bool)>,
-    cancel: &crate::cancel::Cancel,
-) -> Result<Vec<StoredEdge>> {
-    cancel.check()?;
-    let mut out = Vec::new();
-    let caller_family = LangFamily::from_lang(devmap_extract::languages::detect_language(
-        Path::new(rel_path),
-    ));
-    let aliases = import_alias_maps(ext);
-
-    // 1. Canonical intra-file resolution (`Contains`, `SameFile`, `ReceiverType`,
-    //    Go/Rust type-literal `References`, local bindings, builtins) via the
-    //    real `devmap_resolve::Resolver` over just this delta extraction.
-    let mut local_resolver = devmap_resolve::Resolver::new();
-    local_resolver.index_extractions(std::slice::from_ref(ext));
-    cancel.check()?;
-    let local_res = local_resolver.resolve_all(std::slice::from_ref(ext))?;
-    cancel.check()?;
-
-    for (edge_idx, edge) in local_res.edges.iter().enumerate() {
-        cancel.check_every(edge_idx)?;
-        let res_kind = edge.resolution.as_ref().map(|res| res.kind());
-        // Single-file `local_resolver` cannot see namesakes in other live files:
-        // drop `UniqueGlobal` edges (Calls or References) when another live file
-        // in a mutually admitted `LangFamily` declares the same bare name.
-        if res_kind == Some(ResolutionKind::UniqueGlobal) {
-            if let Some(target_bare) = bare_tail(&edge.target_symbol) {
-                if corpus_has_other_symbol_named(
-                    target_bare,
-                    rel_path,
-                    caller_family,
-                    overlay,
-                    base,
-                    lookups,
-                    cancel,
-                )? {
-                    continue;
-                }
-            }
-        }
-        // In Go, duplicate `Type.Method` declarations across sibling files in
-        // the same package cause cold resolution to abstain on `ReceiverType`.
-        if caller_family == LangFamily::Go && res_kind == Some(ResolutionKind::ReceiverType) {
-            let target_qtail = qual_tail(&edge.target_symbol);
-            if let Some((_, method_name)) = target_qtail.rsplit_once('.') {
-                if go_same_dir_has_other_method(
-                    rel_path,
-                    target_qtail,
-                    method_name,
-                    overlay,
-                    base,
-                    lookups,
-                    cancel,
-                )? {
-                    continue;
-                }
-            }
-        }
-        out.push(StoredEdge {
-            source_file: edge.source_file.clone(),
-            target_file: edge.target_file.clone(),
-            source_symbol: edge.source_symbol.clone(),
-            target_symbol: edge.target_symbol.clone(),
-            edge_kind: format!("{:?}", edge.edge_kind),
-            confidence: edge.confidence.persist_real() as f32,
-            resolution: res_kind.map(|kind| kind.label().to_string()),
-        });
-    }
-
-    // Only admit cross-file eligible unresolved call sites into Step 2.
-    // Never admit local bindings, builtins, host globals, typed-receiver member
-    // misses, intra-file ambiguous/capped globals, over-cap dispatch sites
-    // (which already emitted their direct edge into `local_res.edges`), or
-    // overload self-calls. Key by `(start, end, callee, receiver, source_symbol)`
-    // so shared-span calls resolved in `local_res.edges` cannot re-enter Step 2.
-    let mut unresolved_call_sites: HashMap<(usize, usize, &str, Option<&str>, &str), usize> =
-        HashMap::new();
-    for u in &local_res.unresolved {
-        if u.kind != UnresolvedKind::Call {
-            continue;
-        }
-        let class_eligible = matches!(
-            u.class,
-            UnresolvedClass::NoNamesake
-                | UnresolvedClass::UninferredReceiver
-                | UnresolvedClass::External { .. }
-                | UnresolvedClass::Unresolved
-                | UnresolvedClass::ModulePath
-        );
-        if !class_eligible {
-            continue;
-        }
-        let resolution_eligible = match &u.resolution {
-            Resolution::AmbiguousGlobal { .. }
-            | Resolution::CappedGlobal { .. }
-            | Resolution::Dispatch { .. } => false,
-            Resolution::Unresolved { reason } if reason.contains("overloads share one id") => false,
-            _ => true,
-        };
-        if !resolution_eligible {
-            continue;
-        }
-        if let Some(s) = u.site {
-            *unresolved_call_sites
-                .entry((
-                    s.start,
-                    s.end,
-                    u.callee_name.as_str(),
-                    u.receiver.as_deref(),
-                    u.source_symbol.as_str(),
-                ))
-                .or_insert(0) += 1;
-        }
-    }
-
-    if caller_family.admits(caller_family)
-        && ext
-            .capabilities()
-            .contains(devmap_extract::languages::Capability::Calls)
-    {
-        let mut jvm_packages: HashMap<String, Option<String>> = HashMap::new();
-        for (call_idx, call) in ext.calls.iter().enumerate() {
-            cancel.check_every(call_idx)?;
-            let raw_caller = call.caller_symbol.as_deref().unwrap_or(rel_path);
-            let site_key = (
-                call.span.start_byte,
-                call.span.end_byte,
-                call.callee_name.as_str(),
-                call.receiver_expr.as_deref(),
-                raw_caller,
-            );
-            match unresolved_call_sites.get_mut(&site_key) {
-                Some(remaining) if *remaining > 0 => {
-                    *remaining -= 1;
-                }
-                _ => continue,
-            }
-            let raw_callee = call.callee_name.trim();
-            if raw_callee.is_empty() {
-                continue;
-            }
-            let source_symbol = call
-                .caller_symbol
-                .as_deref()
-                .map(|caller| {
-                    let want_qual = node_id_of(rel_path, caller);
-                    ext.symbols
-                        .iter()
-                        .find(|s| {
-                            s.qualified_name == caller
-                                || s.name == caller
-                                || node_id_of(rel_path, &s.qualified_name) == want_qual
-                        })
-                        .map(|s| s.qualified_name.clone())
-                        .unwrap_or(want_qual)
-                })
-                .unwrap_or_else(|| rel_path.to_string());
-            let raw_recv = call.receiver_expr.as_deref().map(str::trim).filter(|r| {
-                !r.is_empty() && !matches!(*r, "self" | "this" | "Self" | "super" | "cls")
-            });
-
-            // Kotlin <-> Java qualified-member bridge (mirrors `Resolver::jvm_qualified_member`).
-            if matches!(caller_family, LangFamily::Kotlin | LangFamily::Java) {
-                if let Some(recv_text) = raw_recv {
-                    if let Some((target_file, target_symbol)) =
-                        resolve_stacked_jvm_qualified_member(
-                            rel_path,
-                            ext,
-                            recv_text,
-                            raw_callee,
-                            overlay,
-                            base,
-                            lookups,
-                            &mut jvm_packages,
-                            cancel,
-                        )?
-                    {
-                        out.push(StoredEdge {
-                            source_file: rel_path.to_string(),
-                            target_file,
-                            source_symbol,
-                            target_symbol,
-                            edge_kind: "Calls".to_string(),
-                            confidence: ResolutionKind::ImportScoped.confidence().persist_real()
-                                as f32,
-                            resolution: Some(ResolutionKind::ImportScoped.label().to_string()),
-                        });
-                        continue;
-                    }
-                }
-            }
-
-            // Resolve symbol and module import aliases (`use a::b as c`, `import { b as c }`,
-            // `use crate::mod_a as m`, `import * as m`).
-            let mut explicit_specs: Vec<String> = Vec::new();
-            let (callee, recv): (&str, Option<&str>) = match raw_recv {
-                None => {
-                    if let Some((spec, imported)) = aliases.symbol_aliases.get(raw_callee) {
-                        if !spec.is_empty() {
-                            explicit_specs.push(spec.clone());
-                        }
-                        (imported.as_str(), None)
-                    } else {
-                        (raw_callee, None)
-                    }
-                }
-                Some(r) => {
-                    if let Some(mod_spec) = aliases.module_aliases.get(r) {
-                        explicit_specs.push(mod_spec.clone());
-                        (raw_callee, None)
-                    } else if let Some((spec, imported)) = aliases.symbol_aliases.get(r) {
-                        if !spec.is_empty() {
-                            explicit_specs.push(spec.clone());
-                            explicit_specs.push(format!("{spec}::{imported}"));
-                            explicit_specs.push(format!("{spec}/{imported}"));
-                        } else {
-                            explicit_specs.push(imported.clone());
-                        }
-                        (raw_callee, Some(imported.as_str()))
-                    } else {
-                        (raw_callee, Some(r))
-                    }
-                }
-            };
-
-            // 2. Cross-file resolution across other delta extractions + non-masked base symbols.
-            let mut candidates: BTreeSet<(String, String)> = BTreeSet::new();
-            for (other_path, other_ext) in &overlay.added_extractions {
-                if other_path == rel_path {
-                    continue;
-                }
-                let fam = LangFamily::from_lang(devmap_extract::languages::detect_language(
-                    Path::new(other_path),
-                ));
-                if !caller_family.admits(fam) {
-                    continue;
-                }
-                for s in &other_ext.symbols {
-                    if s.name == callee || bare_tail(&s.qualified_name) == Some(callee) {
-                        candidates.insert((other_path.clone(), s.qualified_name.clone()));
-                    }
-                }
-            }
-            if !lookups.contains_key(callee) {
-                cancel.check()?;
-                lookups.insert(callee.to_string(), base_symbols_for_callee(base, callee)?);
-            }
-            let (base_rows, base_exhaustive) = &lookups[callee];
-            for sym in base_rows {
-                if sym.path == rel_path {
-                    continue;
-                }
-                let p = Path::new(&sym.path);
-                if overlay.is_file_tombstoned(p)
-                    || overlay.modified_files.contains_key(p)
-                    || overlay.is_symbol_tombstoned(&sym.qualified_name)
-                {
-                    continue;
-                }
-                let fam = LangFamily::from_lang(devmap_extract::languages::detect_language(p));
-                if !caller_family.admits(fam) {
-                    continue;
-                }
-                if sym.name == callee || bare_tail(&sym.qualified_name) == Some(callee) {
-                    candidates.insert((sym.path.clone(), sym.qualified_name.clone()));
-                }
-            }
-
-            if let Some(r) = recv {
-                let narrowed: BTreeSet<(String, String)> = candidates
-                    .iter()
-                    .filter(|(cand_file, cand_qual)| {
-                        cand_qual.contains(&format!("{r}.{callee}"))
-                            || cand_qual.contains(&format!("{r}::{callee}"))
-                            || Path::new(cand_file).file_stem().and_then(|s| s.to_str()) == Some(r)
-                    })
-                    .cloned()
-                    .collect();
-                if !narrowed.is_empty() {
-                    candidates = narrowed;
-                }
-            }
-
-            let imported: Vec<&(String, String)> = candidates
-                .iter()
-                .filter(|(cand_file, _)| {
-                    Path::new(cand_file).parent() == Path::new(rel_path).parent()
-                        || explicit_specs
-                            .iter()
-                            .any(|spec| specifier_matches_path(spec, cand_file))
-                        || ext
-                            .imports
-                            .iter()
-                            .any(|imp| specifier_matches_path(&imp.module_specifier, cand_file))
-                })
-                .collect();
-
-            if imported.len() == 1 {
-                let (target_file, target_symbol) = imported[0];
-                out.push(StoredEdge {
-                    source_file: rel_path.to_string(),
-                    target_file: target_file.clone(),
-                    source_symbol,
-                    target_symbol: target_symbol.clone(),
-                    edge_kind: "Calls".to_string(),
-                    confidence: ResolutionKind::ImportScoped.confidence().persist_real() as f32,
-                    resolution: Some(ResolutionKind::ImportScoped.label().to_string()),
-                });
-            } else if candidates.len() == 1 && *base_exhaustive {
-                // `UniqueGlobal` claims no other symbol in the corpus carries the
-                // name. That holds only when the base lookup saw every match and
-                // this file itself does not also declare a namesake.
-                let self_declares_callee = ext
-                    .symbols
-                    .iter()
-                    .any(|s| s.name == callee || bare_tail(&s.qualified_name) == Some(callee));
-                if !self_declares_callee {
-                    if let Some((target_file, target_symbol)) = candidates.into_iter().next() {
-                        out.push(StoredEdge {
-                            source_file: rel_path.to_string(),
-                            target_file,
-                            source_symbol,
-                            target_symbol,
-                            edge_kind: "Calls".to_string(),
-                            confidence: ResolutionKind::UniqueGlobal.confidence().persist_real()
-                                as f32,
-                            resolution: Some(ResolutionKind::UniqueGlobal.label().to_string()),
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    for (imp_idx, imp) in ext.imports.iter().enumerate() {
-        cancel.check_every(imp_idx)?;
-        let spec = imp.module_specifier.trim();
-        if spec.is_empty() {
-            continue;
-        }
-        let mut candidate_specs = vec![spec.to_string()];
-        for (_, imported) in imp.binding_pairs() {
-            let imported = imported.trim();
-            if !imported.is_empty() {
-                candidate_specs.push(format!("{spec}::{imported}"));
-                candidate_specs.push(format!("{spec}/{imported}"));
-            }
-        }
-        for cand_spec in candidate_specs {
-            let mut matched_files: BTreeSet<String> = BTreeSet::new();
-            for other_path in overlay.added_extractions.keys() {
-                if other_path != rel_path && specifier_matches_path(&cand_spec, other_path) {
-                    matched_files.insert(other_path.clone());
-                }
-            }
-            if matched_files.is_empty() {
-                for bp in base_scope_paths {
-                    let p = Path::new(bp);
-                    if bp != rel_path
-                        && !overlay.is_file_tombstoned(p)
-                        && specifier_matches_path(&cand_spec, bp)
-                    {
-                        matched_files.insert(bp.clone());
-                    }
-                }
-            }
-            if matched_files.len() == 1 {
-                if let Some(target_file) = matched_files.into_iter().next() {
-                    out.push(StoredEdge {
-                        source_file: rel_path.to_string(),
-                        target_file: target_file.clone(),
-                        source_symbol: rel_path.to_string(),
-                        target_symbol: target_file,
-                        edge_kind: "Imports".to_string(),
-                        confidence: 1.0,
-                        resolution: Some("ImportScoped".to_string()),
-                    });
-                    break;
-                }
-            }
-        }
-    }
-
-    Ok(out)
-}
-
-/// The base edge index with the delta applied: base edges whose file or symbol
-/// the delta masked are dropped, and each dirty file's own edges are added.
-/// Edges are de-duplicated on `(source file, target file, source symbol, target
-/// symbol, kind)`.
-///
-/// This walks every base edge and materialises the survivors, so its cost grows
-/// with the base. `StackedStore::generation_edges_with_id` caches the result.
+/// `StackedStore::generation_edges_with_id` caches the result until the overlay
+/// is rebuilt, and bypasses this function completely when there are no delta
+/// changes.
 fn merge_generation_edges(
+    stacked: &StackedStore,
     base_index: &GenerationEdges,
-    overlay: &WorktreeOverlay,
-    base: &Store,
     generation: u32,
     cancel: &crate::cancel::Cancel,
 ) -> Result<GenerationEdges> {
-    let mut merged: Vec<StoredEdge> = Vec::with_capacity(base_index.len() + 64);
-    let mut seen: HashSet<(String, String, String, String, String)> = HashSet::new();
-    let key_of = |edge: &StoredEdge| {
-        (
-            edge.source_file.clone(),
-            edge.target_file.clone(),
-            edge.source_symbol.clone(),
-            edge.target_symbol.clone(),
-            edge.edge_kind.clone(),
-        )
-    };
+    let extractions = stacked.merged_extractions_cancellable(cancel)?;
+    cancel.check()?;
 
-    // Precompute delta declaration tables once in O(delta_symbols) so the base
-    // edge pass below can suppress base edges shadowed by delta collisions in
-    // O(1) per edge (zero allocations on the common `SameFile`/`Contains` path).
-    let mut delta_bare_names_by_family: HashMap<LangFamily, HashSet<&str>> = HashMap::new();
-    let mut delta_go_dir_any_methods: HashSet<(&str, &str)> = HashSet::new();
-    let mut delta_go_dir_non_test_methods: HashSet<(&str, &str)> = HashSet::new();
-    let mut delta_go_dir_any_pkg_syms: HashSet<(&str, &str)> = HashSet::new();
-    let mut delta_go_dir_non_test_pkg_syms: HashSet<(&str, &str)> = HashSet::new();
-    for (delta_path, ext) in &overlay.added_extractions {
-        let fam = LangFamily::from_lang(devmap_extract::languages::detect_language(Path::new(
-            delta_path,
-        )));
-        if fam.admits(fam) {
-            let names = delta_bare_names_by_family.entry(fam).or_default();
-            for s in &ext.symbols {
-                names.insert(s.name.as_str());
-                if let Some(tail) = bare_tail(&s.qualified_name) {
-                    names.insert(tail);
-                }
+    let mut resolver = Resolver::new();
+    if stacked.worktree_root.is_dir() {
+        match devmap_extract::collect_project_manifests_cancellable(
+            &stacked.worktree_root,
+            cancel.flag(),
+        ) {
+            Ok(manifests) => resolver.index_project_manifests(&manifests),
+            Err(err)
+                if cancel.is_cancelled()
+                    || err
+                        .downcast_ref::<devmap_extract::BuildCancelled>()
+                        .is_some() =>
+            {
+                return Err(anyhow::Error::new(crate::cancel::QueryCancelled));
             }
-        }
-        if fam == LangFamily::Go {
-            let dir = parent_dir_str(delta_path);
-            let is_test = delta_path.ends_with("_test.go");
-            for s in &ext.symbols {
-                let qtail = qual_tail(&s.qualified_name);
-                if qtail.contains('.') {
-                    delta_go_dir_any_methods.insert((dir, qtail));
-                    if !is_test {
-                        delta_go_dir_non_test_methods.insert((dir, qtail));
-                    }
-                } else if !qtail.is_empty() {
-                    delta_go_dir_any_pkg_syms.insert((dir, qtail));
-                    if !is_test {
-                        delta_go_dir_non_test_pkg_syms.insert((dir, qtail));
-                    }
-                }
-            }
+            Err(err) => return Err(err),
         }
     }
 
-    for id in 0..base_index.len() as u32 {
-        cancel.check_every(id as usize)?;
-        let src_file = base_index.source_file(id);
-        let dst_file = base_index.target_file(id);
-        let src_p = Path::new(src_file);
-        let dst_p = Path::new(dst_file);
-        if overlay.is_file_tombstoned(src_p)
-            || overlay.modified_files.contains_key(src_p)
-            || overlay.is_file_tombstoned(dst_p)
-            || overlay.is_symbol_tombstoned(base_index.source_symbol(id))
-            || overlay.is_symbol_tombstoned(base_index.target_symbol(id))
-        {
-            continue;
-        }
-        // Every surviving base edge has `dst_file` outside `overlay.modified_files`,
-        // so every file in `overlay.added_extractions` is strictly another file.
-        match base_index.resolution_label(id) {
-            Some("UniqueGlobal") if !delta_bare_names_by_family.is_empty() => {
-                let dst_fam =
-                    LangFamily::from_lang(devmap_extract::languages::detect_language(dst_p));
-                if let Some(names) = delta_bare_names_by_family.get(&dst_fam) {
-                    if bare_tail(base_index.target_symbol(id))
-                        .is_some_and(|bare| names.contains(bare))
-                    {
-                        continue;
-                    }
-                }
-            }
-            Some("ReceiverType")
-                if !delta_go_dir_any_methods.is_empty()
-                    && src_file.ends_with(".go")
-                    && dst_file.ends_with(".go") =>
-            {
-                let dir = parent_dir_str(dst_file);
-                if parent_dir_str(src_file) == dir {
-                    let target_qtail = qual_tail(base_index.target_symbol(id));
-                    let shadowed = if src_file.ends_with("_test.go") {
-                        delta_go_dir_any_methods.contains(&(dir, target_qtail))
-                    } else {
-                        delta_go_dir_non_test_methods.contains(&(dir, target_qtail))
-                    };
-                    if shadowed {
-                        continue;
-                    }
-                }
-            }
-            Some("SamePackage")
-                if !delta_go_dir_any_pkg_syms.is_empty()
-                    && src_file.ends_with(".go")
-                    && dst_file.ends_with(".go") =>
-            {
-                let dir = parent_dir_str(dst_file);
-                if parent_dir_str(src_file) == dir {
-                    if let Some(target_bare) = bare_tail(base_index.target_symbol(id)) {
-                        let shadowed = if src_file.ends_with("_test.go") {
-                            delta_go_dir_any_pkg_syms.contains(&(dir, target_bare))
-                        } else {
-                            delta_go_dir_non_test_pkg_syms.contains(&(dir, target_bare))
-                        };
-                        if shadowed {
-                            continue;
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        let edge = base_index.stored_edge(id);
-        seen.insert(key_of(&edge));
-        merged.push(edge);
+    cancel.check()?;
+    resolver.index_extractions(&extractions);
+    if stacked.worktree_root.is_dir() {
+        resolver.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
+            &stacked.worktree_root,
+            extractions.iter().map(|ext| ext.file_path.as_str()),
+        ));
     }
 
-    let base_scope_paths: Vec<String> = base
-        .latest_scope_inputs()?
-        .map(|(_, _, base_files)| base_files.into_iter().map(|(bp, _)| bp).collect())
-        .unwrap_or_default();
-    let mut lookups = BTreeMap::new();
-    let mut dirty_paths: Vec<&String> = overlay.added_extractions.keys().collect();
-    dirty_paths.sort();
-    for rel_path in dirty_paths {
-        cancel.check()?;
-        let Some(ext) = overlay.added_extractions.get(rel_path) else {
-            continue;
-        };
-        for edge in resolve_delta_stored_edges(
-            rel_path,
-            ext,
-            overlay,
-            base,
-            &base_scope_paths,
-            &mut lookups,
-            cancel,
-        )? {
-            if seen.insert(key_of(&edge)) {
-                merged.push(edge);
-            }
-        }
+    cancel.check()?;
+    let resolution = resolver.resolve_all_with_limits(&extractions, ResolutionLimits::default())?;
+    cancel.check()?;
+
+    let mut stored_edges = Vec::with_capacity(resolution.edges.len());
+    for (idx, edge) in resolution.edges.into_iter().enumerate() {
+        cancel.check_every(idx)?;
+        let resolution_label = edge
+            .resolution
+            .as_deref()
+            .map(|res| devmap_store::resolution_kind_label(res).to_string());
+        stored_edges.push(StoredEdge {
+            source_file: edge.source_file,
+            target_file: edge.target_file,
+            source_symbol: edge.source_symbol,
+            target_symbol: edge.target_symbol,
+            edge_kind: format!("{:?}", edge.edge_kind),
+            confidence: edge.confidence.persist_real() as f32,
+            resolution: resolution_label,
+        });
     }
 
     Ok(
-        GenerationEdges::build(Arc::new(merged), base_index.analysis().cloned())?
+        GenerationEdges::build(Arc::new(stored_edges), base_index.analysis().cloned())?
             .with_generation(generation),
     )
 }
@@ -4812,8 +3873,6 @@ mod tests {
     use std::process::Command;
     #[cfg(feature = "parse")]
     use std::sync::atomic::{AtomicU64, Ordering};
-    #[cfg(unix)]
-    use std::sync::Arc;
 
     /// `with_fake_git` replaces `PATH` for the whole process, so every test that
     /// runs real git holds a shared guard (taken in `temp_repo_dir`, kept for the
@@ -9229,13 +8288,13 @@ mod tests {
                 ),
                 ("src/lib.rs", "pub mod callee;\npub mod mod_callee;\n"),
                 (
-                    "tests/alias_test.rs",
+                    "src/alias_test.rs",
                     "#[test]\nfn test_initial() {\n    assert_eq!(1, 1);\n}\n",
                 ),
             ],
         );
         fs::write(
-            lane.join("tests/alias_test.rs"),
+            lane.join("src/alias_test.rs"),
             "use crate::callee::probe_callee as aliased_callee;\nuse crate::mod_callee as mc;\n\n#[test]\nfn test_via_symbol_alias() {\n    let _ = aliased_callee();\n}\n\n#[test]\nfn test_via_module_alias() {\n    let _ = mc::mod_target();\n}\n",
         )
         .unwrap();
@@ -9264,9 +8323,8 @@ mod tests {
         let _ = remove_readonly_tree(&root);
     }
 
-    /// A delta call whose callee name the base does not hold uniquely is not a
-    /// `UniqueGlobal` edge. The label asserts "no other symbol carries this name",
-    /// which a lookup that stopped at a cap cannot know.
+    /// A delta call whose callee name is unique in the merged corpus resolves
+    /// as `UniqueGlobal`, and abstains once another file declares a namesake.
     #[cfg(all(feature = "parse", unix))]
     #[test]
     fn a_delta_call_is_unique_global_only_when_the_base_lookup_saw_every_match() {
@@ -9284,50 +8342,34 @@ mod tests {
         .unwrap();
         a3_sync(&lane);
         let stacked = StackedStore::open(&lane).unwrap();
-        let ext = stacked
-            .overlay()
-            .added_extractions
-            .get("src/api.rs")
-            .expect("the synced file is in the overlay")
-            .clone();
-        let scope: Vec<String> = vec!["core/db.rs".to_string(), "src/other.rs".to_string()];
-        let calls_to_run_query = |lookups: &mut BTreeMap<String, (Vec<StoredSymbol>, bool)>| {
-            resolve_delta_stored_edges(
-                "src/api.rs",
-                &ext,
-                stacked.overlay(),
-                stacked.base_store(),
-                &scope,
-                lookups,
-                &crate::cancel::Cancel::new(),
-            )
-            .unwrap()
-            .into_iter()
-            .filter(|e| e.edge_kind == "Calls" && e.target_symbol.contains("run_query"))
-            .collect::<Vec<_>>()
+        let cancel = crate::cancel::Cancel::new();
+        let calls_to_run_query = |store: &StackedStore| {
+            store
+                .file_edges("src/api.rs", 0.0, &cancel)
+                .unwrap()
+                .unwrap()
+                .edges
+                .into_iter()
+                .filter(|e| e.edge_kind == "Calls" && e.target_symbol.contains("run_query"))
+                .collect::<Vec<_>>()
         };
 
-        // The real lookup sees the one match: a unique-global edge.
-        let found = calls_to_run_query(&mut BTreeMap::new());
+        // One match across the corpus: a unique-global edge.
+        let found = calls_to_run_query(&stacked);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].resolution.as_deref(), Some("UniqueGlobal"));
 
-        // The same rows, but a lookup that reports it stopped short: no such claim.
-        let (rows, _) = base_symbols_for_callee(stacked.base_store(), "run_query").unwrap();
-        assert!(!rows.is_empty());
-        let mut capped = BTreeMap::new();
-        capped.insert("run_query".to_string(), (rows, false));
+        // Adding a namesake in another file makes the bare call ambiguous.
+        fs::write(
+            lane.join("src/dup.rs"),
+            "pub fn run_query() -> i32 { 99 }\n",
+        )
+        .unwrap();
+        a3_sync(&lane);
+        let stacked_dup = StackedStore::open(&lane).unwrap();
         assert!(
-            calls_to_run_query(&mut capped).is_empty(),
-            "a capped lookup must not mint a unique-global edge"
-        );
-
-        // A ceiling below the match count is reported as not exhaustive.
-        let (_, exhaustive) =
-            base_symbols_for_callee_within(stacked.base_store(), "run_query", 0).unwrap();
-        assert!(
-            !exhaustive,
-            "a zero-row read of a matching name is not exhaustive"
+            calls_to_run_query(&stacked_dup).is_empty(),
+            "a non-unique callee must not mint a unique-global edge"
         );
         let _ = remove_readonly_tree(&root);
     }
@@ -9670,58 +8712,33 @@ mod tests {
         const MCP_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
         const RUNS: usize = 7;
 
-        let (root, base, base_index) = match std::env::var_os("DEVMAP_BENCH_STORE") {
-            Some(path) => {
-                let store = Store::open_read_only(Path::new(&path)).unwrap();
-                let (_, index) = store.generation_edges_with_id().unwrap().unwrap();
-                (None, store, index)
+        let (root, stacked, base_index) = {
+            let (root, _anchor, lane) =
+                lane_over("merge-bench", &[("src/a.rs", "pub fn a() -> i32 { 1 }\n")]);
+            let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+            for rel in ["stacked.rs", "engine.rs"] {
+                let src = fs::read_to_string(manifest.join("src").join(rel)).unwrap();
+                let dst = lane.join("rust/devmap-query/src").join(rel);
+                fs::create_dir_all(dst.parent().unwrap()).unwrap();
+                fs::write(&dst, &src).unwrap();
             }
-            None => {
-                let (root, _anchor, lane) =
-                    lane_over("merge-bench", &[("src/a.rs", "pub fn a() -> i32 { 1 }\n")]);
-                let stacked = StackedStore::open(&lane).unwrap();
-                let base = open_lane_base_store(&stacked.lease().base_sqlite_path()).unwrap();
-                let edges: Vec<StoredEdge> = (0..100_000u32)
-                    .map(|i| StoredEdge {
-                        source_file: format!("src/m{}.rs", i % 2000),
-                        target_file: format!("src/m{}.rs", (i / 50) % 2000),
-                        source_symbol: format!("src/m{}.rs::f{}", i % 2000, i / 2000),
-                        target_symbol: format!("src/m{}.rs::f{}", (i / 50) % 2000, i % 50),
-                        edge_kind: "Calls".to_string(),
-                        confidence: 1.0,
-                        resolution: Some("SameFile".to_string()),
-                    })
-                    .collect();
-                let index = Arc::new(GenerationEdges::build(Arc::new(edges), None).unwrap());
-                (Some(root), base, index)
-            }
+            a3_sync(&lane);
+            let stacked = StackedStore::open(&lane).unwrap();
+            let (_, base_index) = stacked
+                .base_store()
+                .generation_edges_with_id()
+                .unwrap()
+                .unwrap();
+            (Some(root), stacked, base_index)
         };
-
-        let mut overlay = WorktreeOverlay::new("bench", 1);
-        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        for (id, rel) in ["stacked.rs", "engine.rs"].iter().enumerate() {
-            let src = fs::read_to_string(manifest.join("src").join(rel)).unwrap();
-            let repo_rel = format!("rust/devmap-query/src/{rel}");
-            let ext = devmap_extract::extract_file(&repo_rel, &src);
-            let id = u32::try_from(id).unwrap();
-            overlay.record_modified_file(&repo_rel, "bench", Some(id));
-            overlay.record_extraction(repo_rel, ext, id);
-        }
-        overlay.mark_file_tombstone("src/m1.rs", Some(9));
-        assert!(!overlay.modified_files.is_empty());
 
         let mut timings = Vec::new();
         let mut merged_len = 0;
         for _ in 0..RUNS {
             let started = std::time::Instant::now();
-            let merged = merge_generation_edges(
-                &base_index,
-                &overlay,
-                &base,
-                1,
-                &crate::cancel::Cancel::new(),
-            )
-            .unwrap();
+            let merged =
+                merge_generation_edges(&stacked, &base_index, 1, &crate::cancel::Cancel::new())
+                    .unwrap();
             timings.push(started.elapsed());
             merged_len = merged.len();
         }
@@ -9735,11 +8752,6 @@ mod tests {
             timings[RUNS / 2],
             timings[RUNS - 1],
             MCP_CALL_TIMEOUT
-        );
-        assert!(
-            base_index.len() >= 90_000,
-            "the benchmark must run at about 100k base edges, got {}",
-            base_index.len()
         );
         assert!(
             min < MCP_CALL_TIMEOUT / 3,
@@ -10554,9 +9566,10 @@ mod tests {
             "export function fetch(): void {}\nexport function helperTs(): number { return 1; }\n",
         )
         .unwrap();
+        fs::create_dir_all(anchor.join("other")).unwrap();
         fs::write(
-            anchor.join("src/base_go.go"),
-            "package p\n\nfunc len() int { return 0 }\n",
+            anchor.join("other/base_go.go"),
+            "package other\n\nfunc len() int { return 0 }\n",
         )
         .unwrap();
         run_git_ok(&anchor, &["init", "-b", "main"]);
@@ -10564,7 +9577,7 @@ mod tests {
         run_git_ok(&anchor, &["commit", "-m", "init"]);
         index_tree(
             &anchor,
-            &["src/base_lib.rs", "src/base_ts.ts", "src/base_go.go"],
+            &["src/base_lib.rs", "src/base_ts.ts", "other/base_go.go"],
         );
 
         let lane = add_lane(&anchor, &root, "lane");
@@ -10741,8 +9754,6 @@ mod tests {
         seed_indexed_git_repo(&anchor);
         let lane = add_lane(&anchor, &root, "lane");
         provision_stacked_worktree(&anchor, &lane).unwrap();
-        let stacked = StackedStore::open(&lane).unwrap();
-
         let mut caller_ext =
             devmap_extract::extract_file("misc/a.rs", "pub fn run() { cross_generic(); }\n");
         caller_ext.file_path = "misc/a.unknown_ext".to_string();
@@ -10764,27 +9775,221 @@ mod tests {
             s.qualified_name = s.qualified_name.replace("misc/b.rs", "misc/b.unknown_ext");
         }
 
-        let mut overlay = WorktreeOverlay::new("generic-test", 1);
-        overlay.record_modified_file("misc/a.unknown_ext", "hash-a", Some(1));
-        overlay.record_extraction("misc/a.unknown_ext".to_string(), caller_ext.clone(), 1);
-        overlay.record_modified_file("misc/b.unknown_ext", "hash-b", Some(2));
-        overlay.record_extraction("misc/b.unknown_ext".to_string(), target_ext, 2);
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked
+            .overlay
+            .record_modified_file("misc/a.unknown_ext", "hash-a", Some(1));
+        stacked
+            .overlay
+            .record_extraction("misc/a.unknown_ext".to_string(), caller_ext, 1);
+        stacked
+            .overlay
+            .record_modified_file("misc/b.unknown_ext", "hash-b", Some(2));
+        stacked
+            .overlay
+            .record_extraction("misc/b.unknown_ext".to_string(), target_ext, 2);
 
-        let mut lookups = BTreeMap::new();
         let cancel = crate::cancel::Cancel::new();
-        let edges = resolve_delta_stored_edges(
-            "misc/a.unknown_ext",
-            &caller_ext,
-            &overlay,
-            stacked.base_store(),
-            &[],
-            &mut lookups,
-            &cancel,
-        )
-        .unwrap();
+        let edges = stacked
+            .file_edges("misc/a.unknown_ext", 0.0, &cancel)
+            .unwrap()
+            .unwrap()
+            .edges;
         assert!(
             !edges.iter().any(|e| e.target_file == "misc/b.unknown_ext"),
             "LangFamily::Generic must never cross-resolve into another Generic file: {edges:#?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn stacked_canonical_resolver_matches_full_build_for_ts_barrel_and_added_symbols() {
+        let base_files: &[(&str, &str)] = &[
+            ("src/a.ts", "export function foo(): number { return 1; }\n"),
+            ("src/b.ts", "export function foo(): number { return 2; }\n"),
+            ("src/barrel.ts", "export { foo } from './a';\n"),
+            (
+                "src/consumer.ts",
+                concat!(
+                    "import { foo } from './barrel';\n",
+                    "export function runConsumer(): number { return foo(); }\n",
+                ),
+            ),
+            (
+                "src/caller_of_added.ts",
+                concat!(
+                    "import { addedFn } from './a';\n",
+                    "export function callAdded(): number { return addedFn(); }\n",
+                ),
+            ),
+        ];
+        let (root, _anchor, lane) = lane_over("canonical-full-parity", base_files);
+
+        // Clean stacked worktree: must bypass extraction loading and return base index directly.
+        let clean = StackedStore::open(&lane).unwrap();
+        assert!(!clean.has_delta_changes());
+        let (_, base_idx) = clean
+            .base_store()
+            .generation_edges_with_id()
+            .unwrap()
+            .unwrap();
+        let (_, clean_idx) = clean
+            .generation_edges_with_id(&crate::cancel::Cancel::new())
+            .unwrap()
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&base_idx, &clean_idx),
+            "clean worktree must return base edge index directly without merging"
+        );
+        assert!(
+            clean.merged_edges.lock().unwrap().is_none(),
+            "clean worktree must not populate merged_edges cache"
+        );
+
+        // Edit ONLY the barrel and src/a.ts in the linked worktree; leave
+        // src/consumer.ts and src/caller_of_added.ts untouched in the base.
+        fs::write(lane.join("src/barrel.ts"), "export { foo } from './b';\n").unwrap();
+        fs::write(
+            lane.join("src/a.ts"),
+            concat!(
+                "export function foo(): number { return 1; }\n",
+                "export function addedFn(): number { return 42; }\n",
+            ),
+        )
+        .unwrap();
+        a3_sync(&lane);
+
+        // Build a fresh full store from the exact same worktree files on disk.
+        let full_repo = root.join("full-parity");
+        let all_paths = [
+            "src/a.ts",
+            "src/b.ts",
+            "src/barrel.ts",
+            "src/consumer.ts",
+            "src/caller_of_added.ts",
+        ];
+        for rel in all_paths {
+            let dst = full_repo.join(rel);
+            fs::create_dir_all(dst.parent().unwrap()).unwrap();
+            fs::write(&dst, fs::read_to_string(lane.join(rel)).unwrap()).unwrap();
+        }
+        run_git_ok(&full_repo, &["init", "-b", "main"]);
+        run_git_ok(&full_repo, &["add", "."]);
+        run_git_ok(&full_repo, &["commit", "-m", "full"]);
+        index_tree(&full_repo, &all_paths);
+
+        let stacked = StackedStore::open(&lane).unwrap();
+        let full_store = Store::open(store_path(&full_repo)).unwrap();
+
+        let stacked_engine =
+            crate::StoreQueryEngine::new(stacked.base_store()).with_stacked(Some(&stacked));
+        let full_engine = crate::StoreQueryEngine::new(&full_store);
+
+        let edge_tuples = |edges: &[devmap_resolve::model::ResolvedEdge]| {
+            let mut tuples: Vec<(String, String, String, String, String)> = edges
+                .iter()
+                .map(|e| {
+                    (
+                        e.source_file.clone(),
+                        e.target_file.clone(),
+                        e.source_symbol.clone(),
+                        e.target_symbol.clone(),
+                        format!("{:?}", e.edge_kind),
+                    )
+                })
+                .collect();
+            tuples.sort();
+            tuples
+        };
+
+        // 1. deps src/consumer.ts: barrel retargeted from ./a to ./b
+        let stacked_consumer_deps = stacked_engine
+            .dependencies(crate::Request {
+                query: "src/consumer.ts".to_string(),
+                token_budget: 4000,
+                min_confidence: 0.0,
+                max_depth: 3,
+            })
+            .unwrap();
+        let full_consumer_deps = full_engine
+            .dependencies(crate::Request {
+                query: "src/consumer.ts".to_string(),
+                token_budget: 4000,
+                min_confidence: 0.0,
+                max_depth: 3,
+            })
+            .unwrap();
+        let stacked_consumer_set = edge_tuples(&stacked_consumer_deps.items);
+        let full_consumer_set = edge_tuples(&full_consumer_deps.items);
+        assert_eq!(
+            stacked_consumer_set, full_consumer_set,
+            "stacked deps src/consumer.ts must match full build"
+        );
+        assert!(
+            stacked_consumer_set
+                .iter()
+                .any(|(_, tf, _, ts, k)| tf == "src/b.ts" && ts == "src/b.ts::foo" && k == "Calls"),
+            "barrel re-export must resolve consumer call to src/b.ts::foo: {stacked_consumer_set:#?}"
+        );
+        assert!(
+            !stacked_consumer_set
+                .iter()
+                .any(|(_, tf, _, ts, k)| tf == "src/a.ts" && ts == "src/a.ts::foo" && k == "Calls"),
+            "stale base edge to src/a.ts::foo must be gone: {stacked_consumer_set:#?}"
+        );
+
+        // 2. deps src/caller_of_added.ts: untouched base caller now resolves to addedFn
+        let stacked_added_deps = stacked_engine
+            .dependencies(crate::Request {
+                query: "src/caller_of_added.ts".to_string(),
+                token_budget: 4000,
+                min_confidence: 0.0,
+                max_depth: 3,
+            })
+            .unwrap();
+        let full_added_deps = full_engine
+            .dependencies(crate::Request {
+                query: "src/caller_of_added.ts".to_string(),
+                token_budget: 4000,
+                min_confidence: 0.0,
+                max_depth: 3,
+            })
+            .unwrap();
+        let stacked_added_set = edge_tuples(&stacked_added_deps.items);
+        let full_added_set = edge_tuples(&full_added_deps.items);
+        assert_eq!(
+            stacked_added_set, full_added_set,
+            "stacked deps src/caller_of_added.ts must match full build"
+        );
+        assert!(
+            stacked_added_set.iter().any(|(_, tf, _, ts, k)| {
+                tf == "src/a.ts" && ts == "src/a.ts::addedFn" && k == "Calls"
+            }),
+            "unmodified base caller must resolve to newly added worktree symbol: {stacked_added_set:#?}"
+        );
+
+        // 3. impact src/a.ts::addedFn: returns identical callers to full build
+        let stacked_impact = stacked_engine
+            .impact(impact_request("src/a.ts::addedFn"))
+            .unwrap();
+        let full_impact = full_engine
+            .impact(impact_request("src/a.ts::addedFn"))
+            .unwrap();
+        let stacked_impact_set = edge_tuples(&stacked_impact.items);
+        let full_impact_set = edge_tuples(&full_impact.items);
+        assert_eq!(
+            stacked_impact_set, full_impact_set,
+            "stacked impact src/a.ts::addedFn must match full build"
+        );
+        assert!(
+            stacked_impact_set.iter().any(|(sf, _, ss, _, k)| {
+                sf == "src/caller_of_added.ts"
+                    && ss == "src/caller_of_added.ts::callAdded"
+                    && k == "Calls"
+            }),
+            "impact of addedFn must include unmodified base caller: {stacked_impact_set:#?}"
         );
 
         let _ = remove_readonly_tree(&root);

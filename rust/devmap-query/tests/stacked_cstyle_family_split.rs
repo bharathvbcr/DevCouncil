@@ -145,7 +145,7 @@ fn staged_lane(tag: &str) -> (PathBuf, PathBuf) {
             ),
             (
                 "jv/Sh.java",
-                "class Sh { static int shared_name(int x) { return x; } }\n",
+                "package jv;\npublic class Sh { public static int shared_name(int x) { return x; } }\n",
             ),
             (
                 "cs0/Sh.cs",
@@ -167,7 +167,7 @@ fn staged_lane(tag: &str) -> (PathBuf, PathBuf) {
     write(
         &lane,
         "app3/Use.java",
-        "class U { int go() { return shared_name(1); } }\n",
+        "import static jv.Sh.shared_name;\nclass U { int go() { return shared_name(1); } }\n",
     );
     write(
         &lane,
@@ -179,7 +179,7 @@ fn staged_lane(tag: &str) -> (PathBuf, PathBuf) {
     write(
         &lane,
         "d1/Decl.java",
-        "class Decl { static int dd_name(int x) { return x; } }\n",
+        "package d1;\npublic class Decl { public static int dd_name(int x) { return x; } }\n",
     );
     write(
         &lane,
@@ -189,7 +189,7 @@ fn staged_lane(tag: &str) -> (PathBuf, PathBuf) {
     write(
         &lane,
         "d3/Call.java",
-        "class JD { int go() { return dd_name(1); } }\n",
+        "import static d1.Decl.dd_name;\nclass JD { int go() { return dd_name(1); } }\n",
     );
     write(&lane, "d4/Decl2.c", "int dd_c(int x) { return x; }\n");
     write(
@@ -255,7 +255,7 @@ fn a_delta_csharp_call_binds_the_csharp_base_declaration_uniquely() {
 #[test]
 fn a_delta_java_call_binds_the_java_base_declaration_and_never_a_c_one() {
     let (root, lane) = staged_lane("java");
-    assert_unique(
+    assert_import_scoped(
         &lane,
         "app3/Use.java",
         "U.go",
@@ -268,13 +268,13 @@ fn a_delta_java_call_binds_the_java_base_declaration_and_never_a_c_one() {
 
 /// Delta-to-delta site: a delta C call of a name only a delta Java file
 /// declares binds nothing; a delta Java call of it, and a delta C call of a
-/// delta C declaration, bind uniquely.
+/// delta C declaration, bind inside their own groups.
 #[cfg(unix)]
 #[test]
 fn a_delta_call_binds_another_delta_files_declaration_only_inside_its_group() {
     let (root, lane) = staged_lane("dd");
     assert_none(&lane, "d2/Call.c", "c_calls_dd");
-    assert_unique(
+    assert_import_scoped(
         &lane,
         "d3/Call.java",
         "JD.go",
