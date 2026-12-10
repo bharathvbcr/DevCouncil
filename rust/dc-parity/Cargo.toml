@@ -27,3 +27,9 @@ devmap-resolve = { path = "../devmap-resolve", default-features = false }
 devmap-store = { path = "../devmap-store", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+# A CI and operator verification tool, like dcjsoncheck in dc-verify: not a
+# release artefact. Disting it would ship dc-parity beside the CLI on every
+# GitHub Release.
+[package.metadata.dist]
+dist = false
