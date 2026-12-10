@@ -237,6 +237,10 @@ jobs:
             echo "gofmt would rewrite:"; echo "$unformatted"; exit 1
           fi
 
+      - name: Check dcgrep wire types freshness
+        working-directory: backend/go_orchestrator
+        run: go run ./dc/dcgrep/gen --check
+
       - name: Set up Gusset
         uses: ./.github/actions/setup-gusset
 
