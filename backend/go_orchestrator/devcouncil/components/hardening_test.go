@@ -200,7 +200,7 @@ func TestInstallRustUsesStructuredArgsNotFields(t *testing.T) {
 	}
 	r := &fakeRunner{}
 	prefix := filepath.Join(t.TempDir(), "pref ix")
-	if err := Install(cs, Options{Prefix: prefix, Runner: r, SourceRoot: "/no/such/checkout"}); err != nil {
+	if err := Install(cs, Options{Prefix: prefix, Runner: r, Prober: healthyProber{}, SourceRoot: "/no/such/checkout", NoRefresh: true}); err != nil {
 		t.Fatal(err)
 	}
 	if len(r.calls) != 1 {

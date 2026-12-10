@@ -442,6 +442,11 @@ fn a_locked_database_is_an_error_not_an_empty_ready_list() {
     let db = seeded("tasks-locked");
     plant_db(&db, "T", "ready", "{}");
     let holder = Connection::open(&db).unwrap();
+    // In WAL mode, read-only connections (`ready`) do not contend with a
+    // writer's lock; switch to DELETE mode so BEGIN EXCLUSIVE blocks readers.
+    holder
+        .pragma_update(None, "journal_mode", "DELETE")
+        .unwrap();
     holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
     let reply = dcstore(&db, &["ready"]);
     holder.execute_batch("ROLLBACK").unwrap();
