@@ -1,9 +1,14 @@
 package devcouncil
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
@@ -57,6 +62,141 @@ func AppliedSkillNames() []string {
 	}
 }
 
+// RemoteCollision matches Waylode's MCP `remote_collisions` schema, including
+// capability-negotiated symbol collision fields.
+type RemoteCollision struct {
+	Path              string   `json:"path"`
+	SpaceID           string   `json:"space_id"`
+	TeammateHandle    string   `json:"teammate_handle"`
+	Account           string   `json:"account,omitempty"`
+	DeviceID          string   `json:"device_id,omitempty"`
+	Branch            string   `json:"branch,omitempty"`
+	Lane              string   `json:"lane,omitempty"`
+	RepoHash          string   `json:"repo_hash,omitempty"`
+	CollisionKind     string   `json:"collision_kind,omitempty"`
+	MatchedSymbols    []string `json:"matched_symbols,omitempty"`
+	UntrustedMetadata bool     `json:"untrusted_metadata,omitempty"`
+}
+
+// RemoteBlast matches Waylode's MCP `remote_blast` schema, preserving
+// `source_symbol` and `target_symbol` from walked code-graph edges.
+type RemoteBlast struct {
+	Path              string   `json:"path"`
+	BecauseOf         []string `json:"because_of"`
+	SpaceID           string   `json:"space_id"`
+	TeammateHandle    string   `json:"teammate_handle"`
+	Branch            string   `json:"branch,omitempty"`
+	Lane              string   `json:"lane,omitempty"`
+	SourceSymbol      string   `json:"source_symbol,omitempty"`
+	TargetSymbol      string   `json:"target_symbol,omitempty"`
+	CollisionKind     string   `json:"collision_kind,omitempty"`
+	MatchedSymbols    []string `json:"matched_symbols,omitempty"`
+	UntrustedMetadata bool     `json:"untrusted_metadata,omitempty"`
+}
+
+// RemoteCollisionReport is the subset of Waylode's `waylode_collision_risk`
+// response relevant to pre-checkout symbol overlap checks.
+type RemoteCollisionReport struct {
+	RemoteCollisions []RemoteCollision `json:"remote_collisions,omitempty"`
+	RemoteBlast      []RemoteBlast     `json:"remote_blast,omitempty"`
+	RemoteBlastError string            `json:"remote_blast_error,omitempty"`
+}
+
+// RemoteCollisionChecker queries Waylode's MCP collision endpoint for remote
+// symbol overlaps on `repoRoot` and `plannedPaths`.
+type RemoteCollisionChecker func(ctx context.Context, repoRoot string, plannedPaths []string) (*RemoteCollisionReport, error)
+
+const waylodeCollisionTimeout = 5 * time.Second
+
+// WaylodeMCPCollisionChecker queries `waylode-mcp call waylode_collision_risk`
+// when the binary is available on PATH (or via WAYLODE_MCP_BIN). When the
+// binary is not installed, it returns (nil, nil) so offline/standalone runs
+// stay unaffected.
+func WaylodeMCPCollisionChecker(ctx context.Context, repoRoot string, plannedPaths []string) (*RemoteCollisionReport, error) {
+	if strings.TrimSpace(repoRoot) == "" {
+		return nil, nil
+	}
+	bin := strings.TrimSpace(os.Getenv("WAYLODE_MCP_BIN"))
+	if bin == "" {
+		var err error
+		bin, err = exec.LookPath("waylode-mcp")
+		if err != nil {
+			return nil, nil
+		}
+	}
+	callCtx, cancel := context.WithTimeout(ctx, waylodeCollisionTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(
+		callCtx,
+		bin,
+		"call",
+		"waylode_collision_risk",
+		"repo_path="+repoRoot,
+	)
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	err := cmd.Run()
+	// waylode-mcp exits with code 3 when an answer is partial (still valid JSON).
+	if err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 3 {
+			return nil, err
+		}
+	}
+	var report RemoteCollisionReport
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		return nil, err
+	}
+	return filterCollisionReport(&report, plannedPaths), nil
+}
+
+func filterCollisionReport(report *RemoteCollisionReport, plannedPaths []string) *RemoteCollisionReport {
+	if report == nil {
+		return nil
+	}
+	if len(plannedPaths) == 0 {
+		return report
+	}
+	planned := make(map[string]struct{}, len(plannedPaths))
+	for _, p := range plannedPaths {
+		if norm := strings.TrimSpace(p); norm != "" {
+			planned[norm] = struct{}{}
+		}
+	}
+	filtered := &RemoteCollisionReport{RemoteBlastError: report.RemoteBlastError}
+	for _, rc := range report.RemoteCollisions {
+		if _, ok := planned[rc.Path]; ok {
+			filtered.RemoteCollisions = append(filtered.RemoteCollisions, rc)
+		}
+	}
+	for _, rb := range report.RemoteBlast {
+		if _, ok := planned[rb.Path]; ok {
+			filtered.RemoteBlast = append(filtered.RemoteBlast, rb)
+			continue
+		}
+		for _, cause := range rb.BecauseOf {
+			if _, ok := planned[cause]; ok {
+				filtered.RemoteBlast = append(filtered.RemoteBlast, rb)
+				break
+			}
+		}
+	}
+	return filtered
+}
+
+func hasBlockingRemoteSymbolCollision(report *RemoteCollisionReport) bool {
+	if report == nil {
+		return false
+	}
+	for _, rc := range report.RemoteCollisions {
+		if rc.CollisionKind == "shared_symbol" || rc.CollisionKind == "contended_line" {
+			return true
+		}
+	}
+	return false
+}
+
 // LeaseService talks to dcstore for task/lease verbs the MCP surface needs.
 type LeaseService struct {
 	Store    *store.Client
@@ -68,6 +208,11 @@ type LeaseService struct {
 	// caller that has already decided (a test, an embedder); leave it empty to
 	// follow the config.
 	GateMode string
+	// CollisionChecker, when set, checks Waylode's remote symbol collision
+	// endpoint before acquiring a task lease. When nil and Root is non-empty,
+	// Checkout falls back to WaylodeMCPCollisionChecker if `waylode-mcp` is
+	// installed.
+	CollisionChecker RemoteCollisionChecker
 }
 
 func (s *LeaseService) ttl() time.Duration {
@@ -121,6 +266,32 @@ func (s *LeaseService) Checkout(ctx context.Context, taskID, clientID, agent str
 	}
 	if task == nil {
 		return map[string]any{"ok": false, "error": fmt.Sprintf("Task %s not found.", taskID), "code": "not_found", "task_id": taskID}
+	}
+
+	var remoteReport *RemoteCollisionReport
+	if checker := s.collisionChecker(); checker != nil {
+		plannedPaths := make([]string, 0, len(task.PlannedFiles))
+		for _, pf := range task.PlannedFiles {
+			if pf.Path != "" {
+				plannedPaths = append(plannedPaths, pf.Path)
+			}
+		}
+		if report, checkErr := checker(ctx, s.Root, plannedPaths); checkErr == nil && report != nil {
+			remoteReport = filterCollisionReport(report, plannedPaths)
+		}
+	}
+	if !force && s.GateState().Mode == gatescfg.ModeEnforce && hasBlockingRemoteSymbolCollision(remoteReport) {
+		payload := map[string]any{
+			"ok":                false,
+			"code":              "remote_symbol_collision",
+			"error":             fmt.Sprintf("Remote teammate is actively editing overlapping symbols for task %s; pass force=true to override.", taskID),
+			"task_id":           taskID,
+			"remote_collisions": remoteReport.RemoteCollisions,
+		}
+		if len(remoteReport.RemoteBlast) > 0 {
+			payload["remote_blast"] = remoteReport.RemoteBlast
+		}
+		return payload
 	}
 
 	owner := clientID
@@ -191,7 +362,31 @@ func (s *LeaseService) Checkout(ctx context.Context, taskID, clientID, agent str
 	if revoked != "" {
 		payload["revoked_lease_owner"] = revoked
 	}
+	if remoteReport != nil {
+		if len(remoteReport.RemoteCollisions) > 0 {
+			payload["remote_collisions"] = remoteReport.RemoteCollisions
+		}
+		if len(remoteReport.RemoteBlast) > 0 {
+			payload["remote_blast"] = remoteReport.RemoteBlast
+		}
+	}
 	return payload
+}
+
+func (s *LeaseService) collisionChecker() RemoteCollisionChecker {
+	if s.CollisionChecker != nil {
+		return s.CollisionChecker
+	}
+	if strings.TrimSpace(s.Root) == "" {
+		return nil
+	}
+	if strings.TrimSpace(os.Getenv("WAYLODE_MCP_BIN")) != "" {
+		return WaylodeMCPCollisionChecker
+	}
+	if _, err := exec.LookPath("waylode-mcp"); err == nil {
+		return WaylodeMCPCollisionChecker
+	}
+	return nil
 }
 
 // activeLease returns the live lease on a task, or nil when there is none or
