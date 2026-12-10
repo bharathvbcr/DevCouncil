@@ -2185,6 +2185,18 @@ impl Daemon {
         // not aged out. The guard clears it however this loop leaves.
         let _watching = WatcherLive::mark(&self.store);
 
+        // IPC queries read through a bounded pool of read-only handles sharing
+        // `self.store`'s live-watcher and freshness state, while the watcher
+        // callback and background drain worker keep `self.store` for writes.
+        let reader_pool_path = self
+            .store_path
+            .clone()
+            .or_else(|| self.store.db_path().map(std::path::Path::to_path_buf));
+        let reader_pool = Arc::new(crate::protocol::DaemonReaderPool::new(
+            Arc::clone(&self.store),
+            reader_pool_path,
+        ));
+
         #[cfg(unix)]
         let mut ipc_task = AbortTaskOnDrop({
             let server = crate::protocol::UnixIpcServer::bind(&self.ipc_path)?;
@@ -2192,13 +2204,11 @@ impl Daemon {
             // so this is where the endpoint is live — before the accept loop is
             // even spawned, exactly as a connecting client sees it.
             self.announce_serving();
-            let store = Arc::clone(&self.store);
-            tokio::spawn(server.run(store, Arc::clone(&state)))
+            tokio::spawn(server.run_with_pool(reader_pool, Arc::clone(&state)))
         });
 
         #[cfg(windows)]
         let mut ipc_task = AbortTaskOnDrop({
-            let store = Arc::clone(&self.store);
             let state = Arc::clone(&state);
             let name = self.ipc_path.to_string_lossy().into_owned();
             // The named pipe's first instance is created inside the loop rather
@@ -2207,8 +2217,10 @@ impl Daemon {
             // would announce a spawned task, not a live endpoint.
             let serving = self.clone();
             tokio::spawn(async move {
-                crate::protocol::run_named_pipe(store, &name, state, || serving.announce_serving())
-                    .await
+                crate::protocol::run_named_pipe_with_pool(reader_pool, &name, state, || {
+                    serving.announce_serving()
+                })
+                .await
             })
         });
 

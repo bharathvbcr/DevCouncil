@@ -60,10 +60,11 @@ use crate::protocol::{
     dispatch, dispatch_with_stacked, validate_request, IpcCommand, IpcRequest, PROTOCOL_VERSION,
 };
 use crate::repo_scope::{
-    canonicalize_path, corrupt_store_message, infer_root_from_store, open_mcp_store_classified,
-    store_for_repo_path, CacheLookup, CorruptContext, DamageKind, DamageMemory, DamageStamp,
-    IdleSweeper, OpenFailure, RepositoryRef, StoreFileIdentity, StoreLru, StoreOrigin,
-    DAMAGE_MEMORY_TTL, STORE_IDLE_SWEEP,
+    canonicalize_path, corrupt_store_message, infer_root_from_store,
+    open_mcp_store_classified_with, store_for_repo_path, CacheLookup, CorruptContext, DamageKind,
+    DamageMemory, DamageStamp, IdleSweeper, OpenFailure, OpenReservation, PoolCheckout,
+    RepositoryRef, StoreFileIdentity, StoreLease, StoreLru, StoreOrigin, DAMAGE_MEMORY_TTL,
+    POOLED_READER_MEMORY, STORE_IDLE_SWEEP,
 };
 use crate::root_resolve::{file_uri_to_path, roots_with_stores, RootResolveInput, MAX_ROOTS};
 
@@ -115,6 +116,9 @@ enum SlotMode {
 pub struct StoreSlot {
     mode: SlotMode,
     opened: Arc<Mutex<StoreLru>>,
+    /// Wakes tasks waiting on a full per-path reader pool when a [`StoreLease`]
+    /// returns or an entry is evicted.
+    pool_notify: Arc<tokio::sync::Notify>,
     /// Maps `store_path` spellings to the resolved cache key so steady-state
     /// `cache_open` hits skip `resolve_file_alias` and pay one `metadata` stat.
     aliases: Mutex<HashMap<PathBuf, PathBuf>>,
@@ -175,6 +179,7 @@ untracked registry lists, or call through an unpinned server.",
                 db_path: db_path.into(),
             },
             opened: Arc::new(Mutex::new(StoreLru::new())),
+            pool_notify: Arc::new(tokio::sync::Notify::new()),
             aliases: Mutex::new(HashMap::new()),
             sweeper: OnceLock::new(),
             damaged: Mutex::new(DamageMemory::default()),
@@ -213,6 +218,7 @@ untracked registry lists, or call through an unpinned server.",
                 roots_error: Mutex::new(None),
             },
             opened: Arc::new(Mutex::new(StoreLru::new())),
+            pool_notify: Arc::new(tokio::sync::Notify::new()),
             aliases: Mutex::new(HashMap::new()),
             sweeper: OnceLock::new(),
             damaged: Mutex::new(DamageMemory::default()),
@@ -242,6 +248,7 @@ untracked registry lists, or call through an unpinned server.",
                 db_path: db_path.clone(),
             },
             opened: Arc::new(Mutex::new(cache)),
+            pool_notify: Arc::new(tokio::sync::Notify::new()),
             aliases: Mutex::new(aliases),
             sweeper: OnceLock::new(),
             damaged: Mutex::new(DamageMemory::default()),
@@ -700,7 +707,7 @@ with an absolute repository path."
             _ => return Err(explain_absence(store_path)),
         };
         let stamp_before = self.probe_damage_stamp(&key);
-        let store = match open_mcp_store_classified(store_path) {
+        let store = match open_mcp_store_classified_with(store_path, POOLED_READER_MEMORY) {
             Ok(store) => Arc::new(store),
             Err(failure) => {
                 // Damage found while opening is remembered like damage found
@@ -722,6 +729,258 @@ with an absolute repository path."
         self.sweeper
             .get_or_init(|| IdleSweeper::start(Arc::downgrade(&self.opened), STORE_IDLE_SWEEP));
         Ok(store)
+    }
+
+    /// Try to check out an idle pooled handle (or open a new one up to the
+    /// per-path pool cap) without waiting. Returns `Ok(None)` when all pooled
+    /// handles for `store_path` are currently checked out.
+    fn try_cache_checkout(&self, store_path: &Path) -> Result<Option<StoreLease>, String> {
+        let make_lease = |store: Arc<Store>, lease: Option<(PathBuf, u64)>| match lease {
+            Some((k, epoch)) => StoreLease::pooled(
+                store,
+                Arc::downgrade(&self.opened),
+                Arc::clone(&self.pool_notify),
+                k,
+                epoch,
+            ),
+            None => StoreLease::detached(store),
+        };
+        let open_reserved = |key: PathBuf, epoch: u64| -> Result<StoreLease, String> {
+            let reservation = OpenReservation::new(
+                Arc::downgrade(&self.opened),
+                Arc::clone(&self.pool_notify),
+                key.clone(),
+                epoch,
+            );
+            let stamp_before = self.probe_damage_stamp(&key);
+            let store = match open_mcp_store_classified_with(store_path, POOLED_READER_MEMORY) {
+                Ok(store) => Arc::new(store),
+                Err(failure) => {
+                    if failure.corrupt {
+                        self.remember_damage(
+                            store_path,
+                            DamageKind::File,
+                            stamp_before,
+                            &failure.raw,
+                        );
+                    }
+                    return Err(failure.message);
+                }
+            };
+            Ok(reservation.into_lease(store))
+        };
+
+        let cached_key = crate::lock_recover(&self.aliases).get(store_path).cloned();
+        if let Some(ref key) = cached_key {
+            if let Some(cause) = self.known_damage(key, DamageKind::File) {
+                return Err(corrupt_store_message(
+                    key,
+                    &cause,
+                    CorruptContext::KnownUnchanged,
+                ));
+            }
+            let (idle, checkout) = {
+                let mut cache = crate::lock_recover(&self.opened);
+                let idle = cache.evict_idle();
+                let checkout = cache.checkout_verified(key, |_| self.probe_metadata(store_path));
+                (idle, checkout)
+            };
+            drop(idle);
+            match checkout {
+                PoolCheckout::Hit {
+                    store,
+                    lease,
+                    dropped,
+                } => {
+                    drop(dropped);
+                    return Ok(Some(make_lease(store, lease)));
+                }
+                PoolCheckout::NeedOpen {
+                    key,
+                    epoch,
+                    dropped,
+                } => {
+                    drop(dropped);
+                    return open_reserved(key, epoch).map(Some);
+                }
+                PoolCheckout::Full { dropped } => {
+                    drop(dropped);
+                    return Ok(None);
+                }
+                PoolCheckout::Evicted { dropped } => {
+                    drop(dropped);
+                    self.forget_alias(store_path);
+                }
+                PoolCheckout::Miss => {
+                    self.forget_alias(store_path);
+                }
+            }
+        }
+
+        let key = self
+            .probe_resolve_alias(store_path)
+            .map_err(|error| format!("unsafe store path: {error}"))?;
+        let idle = crate::lock_recover(&self.opened).evict_idle();
+        drop(idle);
+        if let Some(cause) = self.known_damage(&key, DamageKind::File) {
+            return Err(corrupt_store_message(
+                &key,
+                &cause,
+                CorruptContext::KnownUnchanged,
+            ));
+        }
+        {
+            let mut candidates = Vec::with_capacity(2);
+            candidates.push(key.as_path());
+            if key.as_path() != store_path {
+                candidates.push(store_path);
+            }
+            for candidate in candidates {
+                let checkout = {
+                    let mut cache = crate::lock_recover(&self.opened);
+                    cache.checkout_verified(candidate, |path| self.probe_metadata(path))
+                };
+                match checkout {
+                    PoolCheckout::Hit {
+                        store,
+                        lease,
+                        dropped,
+                    } => {
+                        drop(dropped);
+                        self.remember_alias(store_path, candidate);
+                        return Ok(Some(make_lease(store, lease)));
+                    }
+                    PoolCheckout::NeedOpen {
+                        key: pool_key,
+                        epoch,
+                        dropped,
+                    } => {
+                        drop(dropped);
+                        self.remember_alias(store_path, candidate);
+                        return open_reserved(pool_key, epoch).map(Some);
+                    }
+                    PoolCheckout::Full { dropped } => {
+                        drop(dropped);
+                        self.remember_alias(store_path, candidate);
+                        return Ok(None);
+                    }
+                    PoolCheckout::Evicted { dropped } => {
+                        drop(dropped);
+                    }
+                    PoolCheckout::Miss => {}
+                }
+            }
+        }
+
+        let identity = match self.probe_metadata(store_path) {
+            Ok(metadata) if metadata.is_file() => StoreFileIdentity::of(&metadata, store_path),
+            _ => return Err(explain_absence(store_path)),
+        };
+        let stamp_before = self.probe_damage_stamp(&key);
+        let store = match open_mcp_store_classified_with(store_path, POOLED_READER_MEMORY) {
+            Ok(store) => Arc::new(store),
+            Err(failure) => {
+                if failure.corrupt {
+                    self.remember_damage(store_path, DamageKind::File, stamp_before, &failure.raw);
+                }
+                return Err(failure.message);
+            }
+        };
+        let (lease_meta, evicted) = {
+            let mut cache = crate::lock_recover(&self.opened);
+            cache.attach_checked_out(key.clone(), identity)
+        };
+        drop(evicted);
+        self.remember_alias(store_path, &key);
+        self.sweeper
+            .get_or_init(|| IdleSweeper::start(Arc::downgrade(&self.opened), STORE_IDLE_SWEEP));
+        Ok(Some(make_lease(store, lease_meta)))
+    }
+
+    /// Check out a pooled [`StoreLease`] for `store_path`, waiting up to
+    /// `budget` (or until `cancel` trips) if all pooled handles are currently
+    /// in flight.
+    async fn cache_checkout(
+        &self,
+        store_path: &Path,
+        budget: Duration,
+        cancel: &devmap_query::Cancel,
+    ) -> Result<StoreLease, String> {
+        let deadline = Instant::now() + budget;
+        loop {
+            let notified = self.pool_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if let Some(lease) = self.try_cache_checkout(store_path)? {
+                return Ok(lease);
+            }
+            if cancel.is_cancelled() {
+                return Err("request cancelled while waiting for a pooled store handle".to_string());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "timed out waiting for a pooled store handle for {}",
+                    store_path.display()
+                ));
+            }
+            let wait = remaining.min(Duration::from_millis(50));
+            let _ = tokio::time::timeout(wait, notified).await;
+        }
+    }
+
+    async fn checkout_reopen(
+        &self,
+        store_path: &Path,
+        budget: Duration,
+        cancel: &devmap_query::Cancel,
+    ) -> Result<StoreLease, String> {
+        self.cache_checkout(store_path, budget, cancel).await
+    }
+
+    async fn checkout_for_call(
+        &self,
+        repo_path: Option<&str>,
+        budget: Duration,
+        cancel: &devmap_query::Cancel,
+    ) -> Result<(StoreLease, RepositoryRef), String> {
+        if let Some(raw) = repo_path {
+            let requested_root = crate::root_resolve::validate_repo_path(raw)?;
+            if let Some(pin) = self.explicit_root() {
+                let pin_canon = canonicalize_path(&pin);
+                if requested_root != pin_canon
+                    && !devmap_extract::same_registered_repo(&requested_root, &pin_canon)
+                {
+                    return Err(format!(
+                        "repo_path {} does not match this server's --root pin {}. \
+A pinned MCP registration only answers for that repository (and its registered git worktrees) — \
+started with --workspace-tools, it also reads the repositories that repository's own untracked \
+registry lists, through the three workspace tools only; \
+pass the pin path, a registered worktree of that repository, or use an unpinned shared server \
+and select with repo_path.",
+                        requested_root.display(),
+                        pin.display()
+                    ));
+                }
+            }
+            let attr = store_for_repo_path(raw)?;
+            let lease = self.cache_checkout(&attr.store, budget, cancel).await?;
+            return Ok((lease, attr));
+        }
+        let resolved = self.resolve_path()?;
+        let attr = self.attribution_for_resolved(&resolved);
+        let lease = self.cache_checkout(&resolved, budget, cancel).await?;
+        Ok((lease, attr))
+    }
+
+    #[cfg(test)]
+    fn with_pool_cap(self, cap: usize) -> Self {
+        let mut cache = crate::lock_recover(&self.opened);
+        let prev = std::mem::replace(&mut *cache, StoreLru::new().with_pool_cap(cap));
+        drop(cache);
+        drop(prev);
+        self
     }
 
     /// The store at exactly `store_path`, opened again if need be, with no
@@ -761,6 +1020,7 @@ with an absolute repository path."
         // Closed here, after the cache lock is released.
         let dropped = !evicted.is_empty();
         drop(evicted);
+        self.pool_notify.notify_waiters();
         if dropped {
             self.forget_alias(store_path);
             Eviction::Dropped
@@ -838,7 +1098,10 @@ with an absolute repository path."
                 corrupt: false,
                 raw: explain_absence(store_path),
             })?;
-        let store = Arc::new(open_mcp_store_classified(store_path)?);
+        let store = Arc::new(open_mcp_store_classified_with(
+            store_path,
+            POOLED_READER_MEMORY,
+        )?);
         Ok(Candidate {
             key: Self::damage_key(store_path),
             store,
@@ -866,6 +1129,7 @@ with an absolute repository path."
             replaced
         };
         drop(replaced);
+        self.pool_notify.notify_waiters();
     }
 
     /// Open the store this call should read, honouring optional `repo_path`.
@@ -3582,7 +3846,14 @@ async fn call_tool(
     // a retryable condition rather than a permanent one.
     // `repo_path` is honoured before the slot's MCP-root resolve, and a miss
     // is a tool error naming that path — never a fallback to another repository.
-    let (engine, attribution) = match store.open_for_call(repo_path.as_deref()) {
+    let (engine, attribution) = match store
+        .checkout_for_call(
+            repo_path.as_deref(),
+            CALL_TIMEOUT.saturating_sub(started.elapsed()),
+            &cancel,
+        )
+        .await
+    {
         Ok(opened) => opened,
         Err(reason) => {
             log_err(&PathBuf::new(), &reason);
@@ -3825,7 +4096,14 @@ async fn recover_from_damage(
         }
         Eviction::Dropped | Eviction::NotCached => {}
     }
-    let engine = match slot.reopen(db_path) {
+    let engine = match slot
+        .checkout_reopen(
+            db_path,
+            CALL_TIMEOUT.saturating_sub(started.elapsed()),
+            cancel,
+        )
+        .await
+    {
         Ok(engine) => engine,
         // Keep the first failure in the answer: the reopen failing says the
         // file is unreadable now, not what this call first saw.
@@ -3893,7 +4171,14 @@ async fn recover_from_poison(
     if matches!(slot.evict_cached(db_path), Eviction::CallerOwned) {
         return Ok(Ok(Err(first)));
     }
-    let engine = match slot.reopen(db_path) {
+    let engine = match slot
+        .checkout_reopen(
+            db_path,
+            CALL_TIMEOUT.saturating_sub(started.elapsed()),
+            cancel,
+        )
+        .await
+    {
         Ok(engine) => engine,
         Err(reason) => {
             return Ok(Ok(Err(anyhow::anyhow!(
@@ -3985,7 +4270,7 @@ async fn recover_from_full_text_damage(
         Err(err) => return report(err.message().to_string()),
     };
     let again = run_dispatch(
-        Arc::clone(&candidate.store),
+        StoreLease::detached(Arc::clone(&candidate.store)),
         attr_root,
         IpcRequest {
             version: PROTOCOL_VERSION,
@@ -4032,7 +4317,7 @@ type DispatchOutcome =
 /// The cancel flag is what stops the traversal when the budget runs out;
 /// dropping a blocking task's handle only detaches it.
 async fn run_dispatch(
-    engine: Arc<Store>,
+    engine: StoreLease,
     attr_root: PathBuf,
     request: IpcRequest,
     cancel: &devmap_query::Cancel,
@@ -4041,6 +4326,7 @@ async fn run_dispatch(
     let worker_cancel = cancel.clone();
     let unapplied = crate::protocol::UnappliedEdits::default();
     let handle = tokio::task::spawn_blocking(move || {
+        let engine = engine;
         dispatch_with_stacked_overlay(&engine, &attr_root, request, &worker_cancel, &unapplied)
     });
     tokio::time::timeout(budget, handle).await
@@ -6079,5 +6365,122 @@ mod cache_open_stat_and_poison_tests {
         let after_mid = slot.get().expect("fresh store after recover_from_poison");
         assert!(!Arc::ptr_eq(&before_mid, &after_mid));
         assert!(!after_mid.is_poisoned());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pipelined_searches_run_in_parallel_without_stalling_behind_ask() {
+        let scratch_dir = scratch("mcp-parallel-pool");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = build_generations(&root, 1);
+        let slot = Arc::new(StoreSlot::new(&db));
+
+        // Verify pooled handles use POOLED_READER_MEMORY (4 MiB cache, no mmap).
+        let warmed = slot.get().expect("warm cache");
+        assert_eq!(
+            warmed.memory_settings().unwrap(),
+            crate::repo_scope::POOLED_READER_MEMORY
+        );
+
+        // Check out 4 distinct leases concurrently and verify they are backed
+        // by distinct Store handles (each with its own SQLite Connection).
+        let cancel = devmap_query::Cancel::new();
+        let mut leases = Vec::new();
+        for _ in 0..crate::repo_scope::STORE_POOL_CAP {
+            let (lease, _) = slot
+                .checkout_for_call(None, std::time::Duration::from_secs(5), &cancel)
+                .await
+                .expect("checkout pooled handle");
+            for existing in &leases {
+                let existing: &crate::repo_scope::StoreLease = existing;
+                assert!(
+                    !Arc::ptr_eq(existing.store(), lease.store()),
+                    "concurrent checkouts must receive distinct pooled Store handles"
+                );
+            }
+            leases.push(lease);
+        }
+        drop(leases);
+
+        // Now simulate one slow `devmap_ask` holding a pooled handle while 4
+        // pipelined `devmap_search` calls run concurrently. Because `StoreSlot`
+        // pools 4 handles, the searches complete in parallel without waiting
+        // for the slow handle to be released.
+        let (slow_ask_lease, _) = slot
+            .checkout_for_call(None, std::time::Duration::from_secs(5), &cancel)
+            .await
+            .expect("reserve slow ask handle");
+
+        let mut search_tasks = Vec::new();
+        for i in 0..4 {
+            let slot = Arc::clone(&slot);
+            search_tasks.push(tokio::spawn(async move {
+                let frame = json!({
+                    "jsonrpc": "2.0",
+                    "id": i + 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "devmap_search",
+                        "arguments": {"query": "alpha"}
+                    }
+                })
+                .to_string();
+                handle_line(&slot, &frame).await.expect("search reply")
+            }));
+        }
+
+        let replies = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut out = Vec::new();
+            for task in search_tasks {
+                out.push(task.await.expect("search task joined"));
+            }
+            out
+        })
+        .await
+        .expect("4 pipelined searches must finish while slow ask holds a pooled handle");
+
+        for reply in replies {
+            assert_eq!(reply["result"]["isError"], json!(false), "{reply}");
+        }
+        drop(slow_ask_lease);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn panic_inside_spawn_blocking_mcp_worker_releases_pool_permit() {
+        let scratch_dir = scratch("mcp-panic-permit");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = build_generations(&root, 1);
+        let slot = Arc::new(StoreSlot::new(&db).with_pool_cap(2));
+        let cancel = devmap_query::Cancel::new();
+
+        // Trigger 4 worker panics (> pool_cap = 2) while holding checked-out
+        // StoreLeases inside spawn_blocking. Each unwind must release its slot.
+        for _ in 0..4 {
+            let (lease, _) = slot
+                .checkout_for_call(None, std::time::Duration::from_secs(5), &cancel)
+                .await
+                .expect("checkout before panic");
+            let joined = tokio::task::spawn_blocking(move || {
+                let _held = lease;
+                panic!("simulated MCP worker panic while holding StoreLease");
+            })
+            .await;
+            assert!(joined.unwrap_err().is_panic());
+        }
+
+        // Pool must still have full capacity (2 concurrent checkouts succeed)
+        // and answer normal MCP queries cleanly.
+        let (l1, _) = slot
+            .checkout_for_call(None, std::time::Duration::from_secs(5), &cancel)
+            .await
+            .expect("first checkout after panics");
+        let (l2, _) = slot
+            .checkout_for_call(None, std::time::Duration::from_secs(5), &cancel)
+            .await
+            .expect("second checkout after panics");
+        assert!(!Arc::ptr_eq(l1.store(), l2.store()));
+        drop((l1, l2));
+
+        let reply = call_status(&slot).await.expect("status reply");
+        assert_eq!(reply["result"]["isError"], json!(false), "{reply}");
     }
 }

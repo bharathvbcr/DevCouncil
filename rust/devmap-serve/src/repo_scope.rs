@@ -20,6 +20,15 @@ use crate::root_resolve::validate_repo_path;
 /// How many distinct stores one MCP process will hold open.
 pub const STORE_CACHE_CAP: usize = 8;
 
+/// Maximum number of concurrent read-only `Store` handles pooled per database
+/// path in `StoreLru`.
+///
+/// Tightly bounded because each `Store` allocates its own `edge_index`,
+/// `generation_counts`, `fts_reachable`, and `source_freshness_cache`. Four
+/// handles let pipelined read queries (e.g. `devmap_search`) execute in
+/// parallel alongside a slow `devmap_ask` without unbounded heap duplication.
+pub const STORE_POOL_CAP: usize = 4;
+
 /// Page cache and file mapping of the connections this server keeps open.
 ///
 /// 16 MiB against the 64 MiB every other read-only connection uses, and no
@@ -31,6 +40,18 @@ pub const STORE_CACHE_CAP: usize = 8;
 /// the spread, and a truncated mapped file is SIGBUS, so it is not used.
 pub const MCP_READER_MEMORY: devmap_store::ReaderMemory = devmap_store::ReaderMemory {
     cache_kib: 16_384,
+    mmap_bytes: 0,
+    tolerate_full_text_damage: false,
+};
+
+/// Smaller per-handle page cache for pooled read-only `Store` handles in
+/// `devmap-serve` (MCP and daemon transports).
+///
+/// 4 MiB per handle × [`STORE_POOL_CAP`] (4) keeps the total SQLite page cache
+/// budget per database path at 16 MiB — matching the previous single-handle
+/// [`MCP_READER_MEMORY`] cap while allowing concurrent WAL reads.
+pub const POOLED_READER_MEMORY: devmap_store::ReaderMemory = devmap_store::ReaderMemory {
+    cache_kib: 4_096,
     mmap_bytes: 0,
     tolerate_full_text_damage: false,
 };
@@ -185,17 +206,57 @@ pub enum CacheLookup {
     Miss,
 }
 
+/// Result of attempting to check out a pooled store handle from [`StoreLru`].
+pub enum PoolCheckout {
+    /// Checked out a healthy handle from the pool (or cloned a caller-owned
+    /// handle). Drop `dropped` outside the cache lock.
+    Hit {
+        store: Arc<Store>,
+        /// `Some((key, epoch))` for pooled `Opened` handles that must return on
+        /// drop; `None` for `CallerOwned` handles.
+        lease: Option<(PathBuf, u64)>,
+        /// Any poisoned idle handles evicted while searching for a healthy one.
+        dropped: Vec<Arc<Store>>,
+    },
+    /// No idle handle was available, but `checked_out < pool_cap`, so a slot
+    /// was reserved. The caller must open a new read-only `Store` outside the
+    /// lock and convert the reservation into a [`StoreLease`] (or let
+    /// [`OpenReservation`] cancel it on error/panic).
+    NeedOpen {
+        key: PathBuf,
+        epoch: u64,
+        dropped: Vec<Arc<Store>>,
+    },
+    /// All `pool_cap` handles for this path are currently checked out.
+    Full { dropped: Vec<Arc<Store>> },
+    /// An entry existed, but its file identity changed or disappeared; all
+    /// idle handles were evicted. Drop `dropped` outside the cache lock.
+    Evicted { dropped: Vec<Arc<Store>> },
+    /// No entry under this key.
+    Miss,
+}
+
 struct LruEntry {
     key: PathBuf,
-    store: Arc<Store>,
+    /// Idle handles available for checkout (LIFO for cache warmth). For
+    /// `StoreOrigin::CallerOwned`, holds the single shared handle.
+    idle: Vec<Arc<Store>>,
+    /// Number of handles currently checked out or reserved for opening.
+    /// Always 0 for `StoreOrigin::CallerOwned`.
+    checked_out: usize,
+    /// Monotonic epoch incremented whenever an entry is created or replaced,
+    /// so leases from an evicted entry drop instead of re-entering a new pool.
+    epoch: u64,
     origin: StoreOrigin,
     last_used: Instant,
 }
 
-/// Bounded LRU of open stores, keyed by canonical store path.
+/// Bounded LRU of open store pools, keyed by canonical store path.
 pub struct StoreLru {
     entries: Vec<LruEntry>,
     clock: Clock,
+    pool_cap: usize,
+    next_epoch: u64,
 }
 
 impl Default for StoreLru {
@@ -213,7 +274,25 @@ impl StoreLru {
         Self {
             entries: Vec::new(),
             clock,
+            pool_cap: STORE_POOL_CAP,
+            next_epoch: 1,
         }
+    }
+
+    /// Override the maximum number of concurrent handles pooled per path.
+    pub fn with_pool_cap(mut self, cap: usize) -> Self {
+        self.pool_cap = cap.max(1);
+        self
+    }
+
+    pub fn pool_cap(&self) -> usize {
+        self.pool_cap
+    }
+
+    fn alloc_epoch(&mut self) -> u64 {
+        let epoch = self.next_epoch;
+        self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
+        epoch
     }
 
     pub fn len(&self) -> usize {
@@ -224,9 +303,10 @@ impl StoreLru {
         self.entries.is_empty()
     }
 
-    /// Take out the store this cache opened under `key`. A caller-owned store
-    /// is never taken: it may exist nowhere else, so it is reported on and
-    /// kept, not dropped and lost.
+    /// Take out every idle handle this cache opened under `key` and remove the
+    /// entry so any in-flight leases drop instead of returning. A caller-owned
+    /// store is never taken: it may exist nowhere else, so it is reported on
+    /// and kept, not dropped and lost.
     ///
     /// The evicted handles are returned, not dropped here: closing a SQLite
     /// connection and freeing an edge index must not happen while the caller
@@ -237,8 +317,9 @@ impl StoreLru {
         self.take_where(|entry| entry.key == key && matches!(entry.origin, StoreOrigin::Opened(_)))
     }
 
-    /// Take out every store this cache opened that has gone [`STORE_IDLE_TTL`]
-    /// without a lookup. Returned for the caller to drop outside the lock, as
+    /// Take out every store pool this cache opened that has no active leases
+    /// and has gone [`STORE_IDLE_TTL`] without a lookup or lease return.
+    /// Returned for the caller to drop outside the lock, as
     /// [`Self::evict_opened`] explains.
     #[must_use = "drop the evicted stores after releasing the cache lock"]
     pub fn evict_idle(&mut self) -> Vec<Arc<Store>> {
@@ -246,7 +327,8 @@ impl StoreLru {
         self.take_where(|entry| match entry.origin {
             StoreOrigin::CallerOwned => false,
             StoreOrigin::Opened(_) => {
-                now.saturating_duration_since(entry.last_used) >= STORE_IDLE_TTL
+                entry.checked_out == 0
+                    && now.saturating_duration_since(entry.last_used) >= STORE_IDLE_TTL
             }
         })
     }
@@ -263,7 +345,7 @@ impl StoreLru {
         let mut kept = Vec::with_capacity(self.entries.len());
         for entry in self.entries.drain(..) {
             if selected(&entry) {
-                taken.push(entry.store);
+                taken.extend(entry.idle);
             } else {
                 kept.push(entry);
             }
@@ -276,8 +358,8 @@ impl StoreLru {
         self.entries.last().map(|entry| entry.key.clone())
     }
 
-    /// The cached store under `key`, provided the file at `key` is still the
-    /// one it was opened on.
+    /// Peek a cached store under `key`, provided the file at `key` is still
+    /// the one it was opened on.
     ///
     /// `stat` is asked at most once — `FnOnce` makes that a property of the
     /// signature — and only when an entry exists, so a steady-state hit costs
@@ -304,9 +386,178 @@ impl StoreLru {
         }
         let mut entry = self.entries.remove(pos);
         entry.last_used = (self.clock)();
-        let store = Arc::clone(&entry.store);
+        let store = entry
+            .idle
+            .iter()
+            .rev()
+            .find(|s| !s.is_poisoned())
+            .or_else(|| entry.idle.last())
+            .cloned();
         self.entries.push(entry);
-        CacheLookup::Hit(store)
+        match store {
+            Some(store) => CacheLookup::Hit(store),
+            None => CacheLookup::Miss,
+        }
+    }
+
+    /// Check out an idle healthy handle from the pool for `key`, or reserve a
+    /// slot to open one if below `pool_cap`.
+    ///
+    /// Poisoned idle handles are evicted individually without dropping sibling
+    /// handles in the pool. A file-identity mismatch evicts the entire entry.
+    pub fn checkout_verified(
+        &mut self,
+        key: &Path,
+        stat: impl FnOnce(&Path) -> std::io::Result<std::fs::Metadata>,
+    ) -> PoolCheckout {
+        let Some(pos) = self.entries.iter().position(|entry| entry.key == key) else {
+            return PoolCheckout::Miss;
+        };
+        if let StoreOrigin::Opened(recorded) = self.entries[pos].origin {
+            let current = stat(key)
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+                .map(|metadata| StoreFileIdentity::of(&metadata, key));
+            if current != Some(recorded) {
+                let evicted = self.entries.remove(pos);
+                return PoolCheckout::Evicted {
+                    dropped: evicted.idle,
+                };
+            }
+        }
+        let mut entry = self.entries.remove(pos);
+        entry.last_used = (self.clock)();
+
+        if matches!(entry.origin, StoreOrigin::CallerOwned) {
+            let store = Arc::clone(&entry.idle[0]);
+            self.entries.push(entry);
+            return PoolCheckout::Hit {
+                store,
+                lease: None,
+                dropped: Vec::new(),
+            };
+        }
+
+        let mut dropped = Vec::new();
+        while let Some(store) = entry.idle.pop() {
+            if store.is_poisoned() {
+                dropped.push(store);
+                continue;
+            }
+            entry.checked_out += 1;
+            let lease = Some((entry.key.clone(), entry.epoch));
+            self.entries.push(entry);
+            return PoolCheckout::Hit {
+                store,
+                lease,
+                dropped,
+            };
+        }
+
+        if entry.checked_out < self.pool_cap {
+            entry.checked_out += 1;
+            let key = entry.key.clone();
+            let epoch = entry.epoch;
+            self.entries.push(entry);
+            PoolCheckout::NeedOpen {
+                key,
+                epoch,
+                dropped,
+            }
+        } else {
+            self.entries.push(entry);
+            PoolCheckout::Full { dropped }
+        }
+    }
+
+    /// Register a newly opened cold-miss handle as checked out under `key`.
+    ///
+    /// If another racing request already created an entry for `key` with the
+    /// same `identity` while this handle was opening, this joins that pool up
+    /// to `pool_cap`; otherwise returns `None` so the caller uses it detached
+    /// and drops it when finished.
+    #[must_use = "drop evicted stores after releasing the cache lock"]
+    pub fn attach_checked_out(
+        &mut self,
+        key: PathBuf,
+        identity: StoreFileIdentity,
+    ) -> (Option<(PathBuf, u64)>, Vec<Arc<Store>>) {
+        if let Some(pos) = self.entries.iter().position(|entry| entry.key == key) {
+            if self.entries[pos].origin == StoreOrigin::Opened(identity)
+                && self.entries[pos].checked_out < self.pool_cap
+            {
+                let mut entry = self.entries.remove(pos);
+                entry.checked_out += 1;
+                entry.last_used = (self.clock)();
+                let lease = (entry.key.clone(), entry.epoch);
+                self.entries.push(entry);
+                return (Some(lease), Vec::new());
+            }
+            return (None, Vec::new());
+        }
+        let mut evicted = Vec::new();
+        if self.entries.len() >= STORE_CACHE_CAP {
+            evicted.extend(self.entries.remove(0).idle);
+        }
+        let epoch = self.alloc_epoch();
+        let last_used = (self.clock)();
+        self.entries.push(LruEntry {
+            key: key.clone(),
+            idle: Vec::new(),
+            checked_out: 1,
+            epoch,
+            origin: StoreOrigin::Opened(identity),
+            last_used,
+        });
+        (Some((key, epoch)), evicted)
+    }
+
+    /// Return a checked-out handle to the pool.
+    ///
+    /// Returns `Some(store)` when the handle should be dropped outside the
+    /// lock (because it is poisoned, the entry was evicted/replaced, or the
+    /// pool is already at capacity).
+    #[must_use = "drop the returned store after releasing the cache lock"]
+    pub fn return_lease(
+        &mut self,
+        key: &Path,
+        epoch: u64,
+        store: Arc<Store>,
+    ) -> Option<Arc<Store>> {
+        let Some(pos) = self
+            .entries
+            .iter()
+            .position(|entry| entry.key == key && entry.epoch == epoch)
+        else {
+            return Some(store);
+        };
+        let entry = &mut self.entries[pos];
+        entry.checked_out = entry.checked_out.saturating_sub(1);
+        entry.last_used = (self.clock)();
+        if !store.is_poisoned() && entry.idle.len() + entry.checked_out < self.pool_cap {
+            entry.idle.push(store);
+            None
+        } else {
+            if entry.checked_out == 0 && entry.idle.is_empty() {
+                self.entries.remove(pos);
+            }
+            Some(store)
+        }
+    }
+
+    /// Release a `NeedOpen` slot reservation when opening failed or panicked.
+    pub fn cancel_reservation(&mut self, key: &Path, epoch: u64) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|entry| entry.key == key && entry.epoch == epoch)
+        {
+            let entry = &mut self.entries[pos];
+            entry.checked_out = entry.checked_out.saturating_sub(1);
+            if entry.checked_out == 0 && entry.idle.is_empty() {
+                self.entries.remove(pos);
+            }
+        }
     }
 
     pub fn insert(&mut self, key: PathBuf, store: Arc<Store>, origin: StoreOrigin) {
@@ -316,13 +567,147 @@ impl StoreLru {
         if self.entries.len() >= STORE_CACHE_CAP {
             self.entries.remove(0);
         }
+        let epoch = self.alloc_epoch();
         let last_used = (self.clock)();
         self.entries.push(LruEntry {
             key,
-            store,
+            idle: vec![store],
+            checked_out: 0,
+            epoch,
             origin,
             last_used,
         });
+    }
+}
+
+struct LeaseReturn {
+    cache: Weak<Mutex<StoreLru>>,
+    notify: Arc<tokio::sync::Notify>,
+    key: PathBuf,
+    epoch: u64,
+}
+
+/// RAII lease for a checked-out read-only `Store` handle from [`StoreLru`].
+///
+/// Dropping the lease (including during a `spawn_blocking` worker panic)
+/// returns a healthy handle to the pool or drops a poisoned/stale handle
+/// outside the cache lock, and wakes a waiting task via `Notify`.
+pub struct StoreLease {
+    store: Option<Arc<Store>>,
+    return_target: Option<LeaseReturn>,
+}
+
+impl StoreLease {
+    pub fn pooled(
+        store: Arc<Store>,
+        cache: Weak<Mutex<StoreLru>>,
+        notify: Arc<tokio::sync::Notify>,
+        key: PathBuf,
+        epoch: u64,
+    ) -> Self {
+        Self {
+            store: Some(store),
+            return_target: Some(LeaseReturn {
+                cache,
+                notify,
+                key,
+                epoch,
+            }),
+        }
+    }
+
+    /// A lease that does not return to any pool on drop (for `CallerOwned`
+    /// handles and detached candidate/overflow opens).
+    pub fn detached(store: Arc<Store>) -> Self {
+        Self {
+            store: Some(store),
+            return_target: None,
+        }
+    }
+
+    pub fn store(&self) -> &Arc<Store> {
+        self.store
+            .as_ref()
+            .expect("StoreLease always holds a Store until Drop")
+    }
+}
+
+impl std::ops::Deref for StoreLease {
+    type Target = Store;
+
+    fn deref(&self) -> &Self::Target {
+        self.store()
+    }
+}
+
+impl Drop for StoreLease {
+    fn drop(&mut self) {
+        let Some(store) = self.store.take() else {
+            return;
+        };
+        let Some(target) = self.return_target.take() else {
+            drop(store);
+            return;
+        };
+        let to_drop = if let Some(cache) = target.cache.upgrade() {
+            let mut guard = crate::lock_recover(&cache);
+            guard.return_lease(&target.key, target.epoch, store)
+        } else {
+            Some(store)
+        };
+        target.notify.notify_one();
+        drop(to_drop);
+    }
+}
+
+/// RAII guard for a reserved pool slot while opening a new read-only `Store`
+/// outside the cache lock. Cancels the reservation and wakes a waiter if the
+/// open fails or panics.
+pub struct OpenReservation {
+    cache: Weak<Mutex<StoreLru>>,
+    notify: Arc<tokio::sync::Notify>,
+    key: PathBuf,
+    epoch: u64,
+    active: bool,
+}
+
+impl OpenReservation {
+    pub fn new(
+        cache: Weak<Mutex<StoreLru>>,
+        notify: Arc<tokio::sync::Notify>,
+        key: PathBuf,
+        epoch: u64,
+    ) -> Self {
+        Self {
+            cache,
+            notify,
+            key,
+            epoch,
+            active: true,
+        }
+    }
+
+    pub fn into_lease(mut self, store: Arc<Store>) -> StoreLease {
+        self.active = false;
+        StoreLease::pooled(
+            store,
+            self.cache.clone(),
+            Arc::clone(&self.notify),
+            self.key.clone(),
+            self.epoch,
+        )
+    }
+}
+
+impl Drop for OpenReservation {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Some(cache) = self.cache.upgrade() {
+            crate::lock_recover(&cache).cancel_reservation(&self.key, self.epoch);
+        }
+        self.notify.notify_one();
     }
 }
 
@@ -395,6 +780,15 @@ impl OpenFailure {
 
 /// [`open_mcp_store`], saying whether the failure was damage.
 pub fn open_mcp_store_classified(path: &Path) -> Result<Store, OpenFailure> {
+    open_mcp_store_classified_with(path, MCP_READER_MEMORY)
+}
+
+/// Like [`open_mcp_store_classified`], with an explicit [`devmap_store::ReaderMemory`]
+/// configuration (e.g. [`POOLED_READER_MEMORY`] for pooled handles).
+pub fn open_mcp_store_classified_with(
+    path: &Path,
+    memory: devmap_store::ReaderMemory,
+) -> Result<Store, OpenFailure> {
     if path.file_name().and_then(|n| n.to_str()) == Some("base.sqlite") {
         // A lane's private base: opened through its lease and recorded identity,
         // the same checks `StackedStore::open` makes.
@@ -406,7 +800,7 @@ pub fn open_mcp_store_classified(path: &Path) -> Result<Store, OpenFailure> {
         })?;
         // The lane opener takes no memory setting; the lane base is held open
         // for as long as the cache holds it, like any other store here.
-        base.apply_reader_memory(MCP_READER_MEMORY).map_err(|err| {
+        base.apply_reader_memory(memory).map_err(|err| {
             OpenFailure::other(format!(
                 "immutable base snapshot at {} could not be configured: {err}",
                 path.display()
@@ -445,7 +839,7 @@ will not be migrated in-place. Run `devmap build` in that repository. {err}",
         store.enable_lazy_source_verification();
         store
     };
-    match Store::open_read_only_with(path, MCP_READER_MEMORY).map(lazy) {
+    match Store::open_read_only_with(path, memory).map(lazy) {
         Ok(store) => Ok(store),
         // The strict open found the full-text index to be the only fault. The
         // rest of the store is sound, so open it degraded: tools that do not
@@ -453,7 +847,7 @@ will not be migrated in-place. Run `devmap build` in that repository. {err}",
         // a handle that met the damage later produces. Anything the degraded
         // open finds beyond the index fails as whole-file damage.
         Err(err) if Store::sqlite_error_is_full_text_damage(&err) => {
-            Store::open_read_only_with(path, MCP_READER_MEMORY.tolerating_full_text_damage())
+            Store::open_read_only_with(path, memory.tolerating_full_text_damage())
                 .map(lazy)
                 .map_err(classify)
         }
@@ -1207,5 +1601,201 @@ mod tests {
             ),
             CacheLookup::Hit(_)
         ));
+    }
+
+    #[test]
+    fn pooled_checkout_caps_handles_reuses_returned_and_evicts_all_on_identity_change() {
+        let file = scratch_file("pool-cap");
+        let identity = StoreFileIdentity::of(&std::fs::metadata(&file).unwrap(), &file);
+        let cache = Arc::new(Mutex::new(StoreLru::new().with_pool_cap(2)));
+        let notify = Arc::new(tokio::sync::Notify::new());
+
+        let s1 = Arc::new(Store::open_in_memory().unwrap());
+        let (lease_meta, evicted) = cache
+            .lock()
+            .unwrap()
+            .attach_checked_out(file.clone(), identity);
+        assert!(evicted.is_empty());
+        let (k1, e1) = lease_meta.expect("first handle attaches");
+        let lease1 = super::StoreLease::pooled(
+            Arc::clone(&s1),
+            Arc::downgrade(&cache),
+            Arc::clone(&notify),
+            k1,
+            e1,
+        );
+
+        // Second checkout reserves a new slot because pool_cap is 2.
+        let second = cache
+            .lock()
+            .unwrap()
+            .checkout_verified(&file, |p| std::fs::metadata(p));
+        let super::PoolCheckout::NeedOpen {
+            key,
+            epoch,
+            dropped,
+        } = second
+        else {
+            panic!("second checkout must request a new handle");
+        };
+        assert!(dropped.is_empty());
+        let s2 = Arc::new(Store::open_in_memory().unwrap());
+        let lease2 =
+            super::OpenReservation::new(Arc::downgrade(&cache), Arc::clone(&notify), key, epoch)
+                .into_lease(Arc::clone(&s2));
+
+        // Third concurrent checkout sees Full.
+        assert!(matches!(
+            cache
+                .lock()
+                .unwrap()
+                .checkout_verified(&file, |p| std::fs::metadata(p)),
+            super::PoolCheckout::Full { .. }
+        ));
+
+        // Dropping lease1 returns s1 to idle; next checkout reuses s1.
+        drop(lease1);
+        let reused = cache
+            .lock()
+            .unwrap()
+            .checkout_verified(&file, |p| std::fs::metadata(p));
+        let super::PoolCheckout::Hit {
+            store: reused_store,
+            lease: reused_meta,
+            ..
+        } = reused
+        else {
+            panic!("returned handle must be reused");
+        };
+        assert!(Arc::ptr_eq(&reused_store, &s1));
+        let (rk, re) = reused_meta.expect("pooled lease");
+        let lease1_again = super::StoreLease::pooled(
+            reused_store,
+            Arc::downgrade(&cache),
+            Arc::clone(&notify),
+            rk,
+            re,
+        );
+
+        // Return lease1_again so s1 is idle while lease2 stays checked out.
+        drop(lease1_again);
+
+        // Replace the file on disk: checkout_verified must evict all idle handles.
+        let _held = std::fs::File::open(&file).unwrap();
+        let sibling = file.with_extension("replacement");
+        std::fs::write(&sibling, b"replaced store bytes").unwrap();
+        std::fs::rename(&sibling, &file).unwrap();
+
+        let after_replace = cache
+            .lock()
+            .unwrap()
+            .checkout_verified(&file, |p| std::fs::metadata(p));
+        let super::PoolCheckout::Evicted { dropped } = after_replace else {
+            panic!("replaced file must evict entry");
+        };
+        assert_eq!(dropped.len(), 1, "idle handle s1 must be evicted");
+        assert!(Arc::ptr_eq(&dropped[0], &s1));
+        drop(dropped);
+
+        // Dropping stale lease2 after eviction must not re-insert into cache.
+        drop(lease2);
+        assert!(cache.lock().unwrap().is_empty());
+        assert_eq!(Arc::strong_count(&s2), 1, "stale lease dropped cleanly");
+
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn idle_eviction_skips_active_leases_and_evicts_all_idle_handles() {
+        let (clock, offset) = manual_clock();
+        let file = scratch_file("pool-idle");
+        let identity = StoreFileIdentity::of(&std::fs::metadata(&file).unwrap(), &file);
+        let cache = Arc::new(Mutex::new(StoreLru::with_clock(clock).with_pool_cap(2)));
+        let notify = Arc::new(tokio::sync::Notify::new());
+
+        let (m1, _) = cache
+            .lock()
+            .unwrap()
+            .attach_checked_out(file.clone(), identity);
+        let (k1, e1) = m1.unwrap();
+        let l1 = super::StoreLease::pooled(
+            Arc::new(Store::open_in_memory().unwrap()),
+            Arc::downgrade(&cache),
+            Arc::clone(&notify),
+            k1,
+            e1,
+        );
+        let super::PoolCheckout::NeedOpen { key, epoch, .. } = cache
+            .lock()
+            .unwrap()
+            .checkout_verified(&file, |p| std::fs::metadata(p))
+        else {
+            panic!("expected NeedOpen");
+        };
+        let l2 =
+            super::OpenReservation::new(Arc::downgrade(&cache), Arc::clone(&notify), key, epoch)
+                .into_lease(Arc::new(Store::open_in_memory().unwrap()));
+
+        // Advance past TTL while leases are checked out: must NOT evict.
+        advance(&offset, STORE_IDLE_TTL + A_MOMENT);
+        assert!(cache.lock().unwrap().evict_idle().is_empty());
+
+        // Return both handles: last_used refreshes, so still not idle yet.
+        drop(l1);
+        drop(l2);
+        assert!(cache.lock().unwrap().evict_idle().is_empty());
+
+        // Advance past TTL with 0 checked_out: both idle handles are evicted.
+        advance(&offset, STORE_IDLE_TTL);
+        let evicted = cache.lock().unwrap().evict_idle();
+        assert_eq!(evicted.len(), 2, "both pooled idle handles must be evicted");
+        assert!(cache.lock().unwrap().is_empty());
+        drop(evicted);
+
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn caller_owned_pool_checkout_shares_single_handle_and_never_evicts() {
+        let mut cache = StoreLru::new().with_pool_cap(1);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        cache.insert(
+            PathBuf::from("caller-owned"),
+            Arc::clone(&store),
+            StoreOrigin::CallerOwned,
+        );
+        for _ in 0..3 {
+            let checkout = cache.checkout_verified(Path::new("caller-owned"), |_| {
+                panic!("caller-owned must not stat")
+            });
+            let super::PoolCheckout::Hit {
+                store: hit,
+                lease,
+                dropped,
+            } = checkout
+            else {
+                panic!("caller-owned must always hit");
+            };
+            assert!(Arc::ptr_eq(&hit, &store));
+            assert!(
+                lease.is_none(),
+                "caller-owned must fall back to shared handle"
+            );
+            assert!(dropped.is_empty());
+        }
+        assert!(cache.evict_opened(Path::new("caller-owned")).is_empty());
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn pooled_reader_memory_keeps_total_page_cache_bounded() {
+        assert_eq!(super::STORE_POOL_CAP, 4);
+        assert_eq!(super::POOLED_READER_MEMORY.cache_kib, 4_096);
+        assert_eq!(super::POOLED_READER_MEMORY.mmap_bytes, 0);
+        assert_eq!(
+            super::POOLED_READER_MEMORY.cache_kib as usize * super::STORE_POOL_CAP,
+            super::MCP_READER_MEMORY.cache_kib as usize,
+            "pooled page cache budget across STORE_POOL_CAP matches single-handle MCP_READER_MEMORY"
+        );
     }
 }

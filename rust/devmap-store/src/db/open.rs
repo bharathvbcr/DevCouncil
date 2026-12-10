@@ -349,8 +349,10 @@ impl Store {
             fts_reachable: Mutex::new(None),
             generation_analysis_status: Mutex::new(None),
             generation_checks: Mutex::new(GenerationChecks::default()),
-            source_freshness_cache: Mutex::new(None),
-            source_freshness_watcher_live: std::sync::atomic::AtomicBool::new(false),
+            source_freshness_cache: std::sync::Arc::new(Mutex::new(None)),
+            source_freshness_watcher_live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            )),
             lazy_source_verification: std::sync::atomic::AtomicBool::new(false),
             lazy_walk: Mutex::new(LazyWalk::default()),
             db_path: Some(path.to_path_buf()),
@@ -358,6 +360,11 @@ impl Store {
             full_text_damage,
             repo_root_override: None,
         })
+    }
+
+    /// The file path this store was opened from, or `None` for an in-memory store.
+    pub fn db_path(&self) -> Option<&std::path::Path> {
+        self.db_path.as_deref()
     }
 
     /// Why the full-text index was found damaged when this store was opened
@@ -540,8 +547,10 @@ impl Store {
             fts_reachable: Mutex::new(None),
             generation_analysis_status: Mutex::new(None),
             generation_checks: Mutex::new(GenerationChecks::default()),
-            source_freshness_cache: Mutex::new(None),
-            source_freshness_watcher_live: std::sync::atomic::AtomicBool::new(false),
+            source_freshness_cache: std::sync::Arc::new(Mutex::new(None)),
+            source_freshness_watcher_live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            )),
             lazy_source_verification: std::sync::atomic::AtomicBool::new(false),
             lazy_walk: Mutex::new(LazyWalk::default()),
             db_path: Some(path.to_path_buf()),
@@ -1444,8 +1453,10 @@ impl Store {
             fts_reachable: Mutex::new(None),
             generation_analysis_status: Mutex::new(None),
             generation_checks: Mutex::new(GenerationChecks::default()),
-            source_freshness_cache: Mutex::new(None),
-            source_freshness_watcher_live: std::sync::atomic::AtomicBool::new(false),
+            source_freshness_cache: std::sync::Arc::new(Mutex::new(None)),
+            source_freshness_watcher_live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            )),
             lazy_source_verification: std::sync::atomic::AtomicBool::new(false),
             lazy_walk: Mutex::new(LazyWalk::default()),
             db_path: Some(path.to_path_buf()),
@@ -1467,8 +1478,10 @@ impl Store {
             fts_reachable: Mutex::new(None),
             generation_analysis_status: Mutex::new(None),
             generation_checks: Mutex::new(GenerationChecks::default()),
-            source_freshness_cache: Mutex::new(None),
-            source_freshness_watcher_live: std::sync::atomic::AtomicBool::new(false),
+            source_freshness_cache: std::sync::Arc::new(Mutex::new(None)),
+            source_freshness_watcher_live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            )),
             lazy_source_verification: std::sync::atomic::AtomicBool::new(false),
             lazy_walk: Mutex::new(LazyWalk::default()),
             db_path: None,

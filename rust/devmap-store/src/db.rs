@@ -851,13 +851,13 @@ pub struct Store {
     /// surface that verifies; queries disclose the last known verdict for the
     /// generation they answered from, or an explicit unverified reason when
     /// nothing has been checked in this process.
-    source_freshness_cache: Mutex<Option<CachedSourceFreshness>>,
+    source_freshness_cache: std::sync::Arc<Mutex<Option<CachedSourceFreshness>>>,
     /// Whether a live file watcher is reporting this store's edits. Set by the
     /// daemon for as long as its watcher runs ([`Store::set_watcher_live`]);
     /// false for the CLI and for an MCP-only process, which nothing watches.
     /// A verdict remembered while it was true is not aged out (see
     /// [`SOURCE_FRESHNESS_MAX_AGE`]).
-    source_freshness_watcher_live: std::sync::atomic::AtomicBool,
+    source_freshness_watcher_live: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Whether a query that finds its unwatched verdict aged out (or absent)
     /// may re-run the read-only source-freshness walk itself. Set by long-lived
     /// readers ([`Store::enable_lazy_source_verification`], the MCP server's
