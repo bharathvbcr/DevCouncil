@@ -1,0 +1,6 @@
+# Dead-code truth for C++ accuracy fixture.
+# verdict	symbol_id	why
+truly_dead	src/math_util.cpp::fx.unused_cpp_helper	static helper, uncalled
+truly_dead	src/other.cpp::OtherStore	unreferenced class in .cpp translation unit
+exempt	src/other.cpp::OtherStore.fetch	public method
+exempt	src/main.cpp::main	entry point

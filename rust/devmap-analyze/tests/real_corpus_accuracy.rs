@@ -73,7 +73,7 @@ const HIGH_MILLIS: i64 = 900;
 const UNIQUE_GLOBAL_PRECISION_FLOOR: f64 = 0.95;
 
 /// The recall keys `corpora.json` must carry, floor and target alike.
-const RECALL_KEYS: [&str; 7] = [
+const RECALL_KEYS: [&str; 9] = [
     "go",
     "python",
     "typescript",
@@ -81,13 +81,15 @@ const RECALL_KEYS: [&str; 7] = [
     "rust_non_self",
     "swift",
     "kotlin",
+    "c",
+    "java",
 ];
 
 /// The lowest each recall *floor* (the E3 baseline: today's measurement minus
 /// two points) may ever be. A language card raises its floor in its own
 /// change; nothing lowers one. Lowering `corpora.json` below this fails
 /// `no_recall_floor_or_card_target_is_ever_lowered`.
-const MIN_RECALL_FLOORS_PERCENT: [(&str, f64); 7] = [
+const MIN_RECALL_FLOORS_PERCENT: [(&str, f64); 9] = [
     ("go", 95.0),
     ("python", 78.0),
     ("typescript", 67.0),
@@ -95,11 +97,13 @@ const MIN_RECALL_FLOORS_PERCENT: [(&str, f64); 7] = [
     ("rust_non_self", 46.0),
     ("swift", 80.0),
     ("kotlin", 60.0),
+    ("c", 60.0),
+    ("java", 60.0),
 ];
 
 /// The recall each language card claims (audit 2026-10-13). These are gated
 /// absolutely: below target, or unmeasured, fails.
-const MIN_RECALL_TARGETS_PERCENT: [(&str, f64); 7] = [
+const MIN_RECALL_TARGETS_PERCENT: [(&str, f64); 9] = [
     ("go", 95.0),
     ("python", 88.0),
     ("typescript", 85.0),
@@ -107,6 +111,8 @@ const MIN_RECALL_TARGETS_PERCENT: [(&str, f64); 7] = [
     ("rust_non_self", 75.0),
     ("swift", 90.0),
     ("kotlin", 85.0),
+    ("c", 85.0),
+    ("java", 85.0),
 ];
 
 fn accuracy_root() -> PathBuf {
@@ -4564,7 +4570,7 @@ fn the_committed_baselines_are_the_documented_idle_counts() {
 #[test]
 fn build_status_counts_budget_refusals_by_the_stores_own_test() {
     use devmap_extract::model::{ParseOutcome, BUDGET_REFUSAL_PREFIX};
-    let dir = common::fixture_dirs().remove(0);
+    let dir = accuracy_root().join("go");
     let mut built = common::build(&dir);
     let before = build_status(&built).expect("a fixture build has a readable status");
     assert_eq!(before.budget_refused_total, 0, "{before:?}");
@@ -4659,7 +4665,7 @@ fn a_clean_run_still_rewrites_the_record_and_open_gates() {
 // name the defect; the rest pin behavior that holds.
 
 fn fixture_built() -> Built {
-    common::build(&common::fixture_dirs().remove(0))
+    common::build(&accuracy_root().join("go"))
 }
 
 /// Mark the parseable source file at index `skip` as failed with `reason`;
@@ -4737,6 +4743,16 @@ fn fixture_parse_failed() -> usize {
     build_status(&fixture_built()).unwrap().parse_failed
 }
 
+fn unmeasured_parse_failed_corpora(value: &Value) -> Vec<String> {
+    value["corpora"]
+        .as_array()
+        .expect("corpora is an array")
+        .iter()
+        .filter(|c| c.get("parse_failed") == Some(&json!(UNMEASURED_BASELINE)))
+        .map(|c| c["name"].as_str().unwrap_or("<unnamed>").to_string())
+        .collect()
+}
+
 #[test]
 fn every_pinned_corpus_spells_its_parse_failed_baseline() {
     let raw = std::fs::read_to_string(accuracy_root().join("corpora.json")).unwrap();
@@ -4747,6 +4763,33 @@ fn every_pinned_corpus_spells_its_parse_failed_baseline() {
         let ok = baseline.is_some_and(|v| v.is_u64() || v == UNMEASURED_BASELINE);
         assert!(ok, "{}: parse_failed {baseline:?}", c["name"]);
     }
+}
+
+#[test]
+fn no_active_corpus_in_corpora_json_has_unmeasured_parse_failed() {
+    let raw = std::fs::read_to_string(accuracy_root().join("corpora.json")).unwrap();
+    let value: Value = serde_json::from_str(&raw).unwrap();
+    let unmeasured = unmeasured_parse_failed_corpora(&value);
+    assert!(
+        unmeasured.is_empty(),
+        "active corpora in corpora.json must not set parse_failed to {UNMEASURED_BASELINE:?}; \
+         measure their idle parse_failed count before pinning them: {unmeasured:?}"
+    );
+
+    let mut with_unmeasured = value;
+    with_unmeasured["corpora"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "name": "UnmeasuredProbe",
+            "commit": "0000000000000000000000000000000000000000",
+            "parse_failed": UNMEASURED_BASELINE,
+            "languages": ["rust"],
+        }));
+    assert_eq!(
+        unmeasured_parse_failed_corpora(&with_unmeasured),
+        vec!["UnmeasuredProbe".to_string()]
+    );
 }
 
 #[test]
