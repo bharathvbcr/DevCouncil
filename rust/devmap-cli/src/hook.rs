@@ -1079,10 +1079,15 @@ fn parse_status(raw: &str) -> Option<Value> {
 /// the lane's tree, and its own sync-delta path keeps it current.
 fn index_is_behind_the_tree(status: &Value) -> bool {
     let flag = |key: &str| status.get(key).and_then(Value::as_bool);
+    let source_stale = match status.get("source_freshness") {
+        Some(Value::Bool(b)) => !*b,
+        Some(Value::Object(obj)) => obj.get("fresh").and_then(Value::as_bool) == Some(false),
+        _ => flag("source_freshness_verified") == Some(false),
+    };
     flag("query_ready") == Some(true)
         && flag("rebuild_required") != Some(true)
         && status.get("stacked").is_none()
-        && (flag("source_freshness") == Some(false)
+        && (source_stale
             || status
                 .get("pending_count")
                 .and_then(Value::as_u64)
@@ -9718,8 +9723,10 @@ mod tests {
                 })
                 .collect(),
             shown: 80,
+            hidden: 0,
             total: 80,
             truncated: false,
+            walk_incomplete: None,
             source_freshness: devmap_query::SourceFreshness::unverified("test"),
             resolution: devmap_query::ResolutionAvailability::Available,
         };
@@ -9769,8 +9776,10 @@ mod tests {
                 },
             ],
             shown: 2,
+            hidden: 0,
             total: 2,
             truncated: false,
+            walk_incomplete: None,
             source_freshness: devmap_query::SourceFreshness::unverified("test"),
             resolution: devmap_query::ResolutionAvailability::Available,
         };
@@ -9792,8 +9801,10 @@ mod tests {
             presence: devmap_query::SkeletonPresence::NotInIndex,
             items: vec![],
             shown: 0,
+            hidden: 0,
             total: 0,
             truncated: false,
+            walk_incomplete: None,
             source_freshness: devmap_query::SourceFreshness::unverified("test"),
             resolution: devmap_query::ResolutionAvailability::Available,
         });
@@ -9802,8 +9813,10 @@ mod tests {
             presence: devmap_query::SkeletonPresence::Empty,
             items: vec![],
             shown: 0,
+            hidden: 0,
             total: 0,
             truncated: false,
+            walk_incomplete: None,
             source_freshness: devmap_query::SourceFreshness::unverified("test"),
             resolution: devmap_query::ResolutionAvailability::Available,
         });
