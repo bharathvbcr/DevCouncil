@@ -45,6 +45,8 @@ use devmap_extract::safe_fs::{Access, Creation, PinnedDir};
 use devmap_resolve::model::{
     LangFamily, Resolution, ResolutionKind, UnresolvedClass, UnresolvedKind,
 };
+#[cfg(feature = "parse")]
+use devmap_store::delta::DeltaBatchOp;
 use devmap_store::delta::{DeltaEdgeRecord, DeltaStore, DEFAULT_READ_WAIT};
 use devmap_store::schema::CURRENT_SCHEMA_VERSION;
 use devmap_store::seed::{
@@ -1939,6 +1941,15 @@ impl StackedStore {
         self.delta.is_some()
     }
 
+    /// SQLite's `PRAGMA data_version` on the lane's `delta.sqlite` connection,
+    /// or `None` when no delta file is open.
+    pub fn delta_data_version(&self) -> Result<Option<i64>> {
+        self.delta
+            .as_ref()
+            .map(DeltaStore::data_version)
+            .transpose()
+    }
+
     /// The writable delta, created on first use. Only write paths call this.
     fn writable_delta(&mut self) -> Result<&DeltaStore> {
         if !self.delta_writable || self.delta.is_none() {
@@ -2145,7 +2156,21 @@ impl StackedStore {
             &edges,
             now_unix_ms(),
         )?;
-        self.reload_overlay()
+        let base_syms = self
+            .base
+            .latest_qualified_names_for_paths(std::slice::from_ref(&normalized))?;
+        let overlay_edges = delta_edges_to_overlay(&edges);
+        self.overlay.patch_upserted_file(
+            &normalized,
+            cas_hash,
+            extraction.clone(),
+            base_syms.get(&normalized),
+            overlay_edges,
+        );
+        self.overlay.rebuild_delta_edges();
+        self.delta_extraction_schema_version =
+            Some(devmap_extract::cache::EXTRACTION_SCHEMA_VERSION.to_string());
+        self.invalidate_merged_edges()
     }
 
     /// Mark `rel_path` as deleted in the worktree's private `delta.sqlite` and
@@ -2160,7 +2185,21 @@ impl StackedStore {
         let normalized = normalize_rel_path(rel_path)?;
         self.writable_delta()?
             .tombstone_file(&normalized, CAS_TOMBSTONE, now_unix_ms())?;
-        self.reload_overlay()
+        if self.delta_extraction_schema_version.is_none() {
+            if let Some(delta) = &self.delta {
+                self.delta_extraction_schema_version = delta.extraction_schema_version()?;
+            }
+        }
+        let base_syms = self
+            .base
+            .latest_qualified_names_for_paths(std::slice::from_ref(&normalized))?;
+        self.overlay.patch_tombstoned_file(
+            &normalized,
+            CAS_TOMBSTONE.to_string(),
+            base_syms.get(&normalized),
+        );
+        self.overlay.rebuild_delta_edges();
+        self.invalidate_merged_edges()
     }
 
     /// Clear `rel_path` from `delta.sqlite` when it matches the base snapshot again.
@@ -2176,7 +2215,56 @@ impl StackedStore {
             return Ok(());
         }
         self.writable_delta()?.remove_clean_file(&normalized)?;
-        self.reload_overlay()
+        self.overlay.clear_path(&normalized);
+        self.overlay.rebuild_delta_edges();
+        self.invalidate_merged_edges()
+    }
+
+    fn invalidate_merged_edges(&mut self) -> Result<()> {
+        *self
+            .merged_edges
+            .get_mut()
+            .map_err(|_| anyhow::anyhow!("StackedStore merged_edges mutex poisoned"))? = None;
+        Ok(())
+    }
+
+    /// Prepare a [`DeltaBatchOp`] for a regular file on disk without mutating
+    /// `delta.sqlite` or `self.overlay`.
+    #[cfg(feature = "parse")]
+    fn prepare_disk_sync_op(
+        &self,
+        rel_path: &str,
+        policy: &devmap_extract::PathPolicy,
+        updated_at_ms: u64,
+    ) -> Result<Option<DeltaBatchOp>> {
+        let normalized = normalize_rel_path(rel_path)?;
+        if policy.is_excluded(&normalized) || !policy.evaluate(&normalized).is_indexable() {
+            return Ok(None);
+        }
+        let full = self.worktree_root.join(&normalized);
+        let bytes = fs::read(&full).with_context(|| format!("cannot read {}", full.display()))?;
+        let Ok(source_str) = std::str::from_utf8(&bytes) else {
+            return Ok(None);
+        };
+        if let Some(base_file) = self.base.latest_file(&normalized)? {
+            let lang = devmap_extract::languages::detect_language(Path::new(&normalized));
+            let key = devmap_extract::cache::CacheKey::for_source(lang, source_str);
+            if key.content_hash == base_file.content_hash {
+                return Ok(Some(DeltaBatchOp::Remove {
+                    rel_path: normalized,
+                }));
+            }
+        }
+        let extraction = devmap_extract::extract_file(&normalized, source_str);
+        let cas_hash = blake3_hash(&bytes);
+        let edges = extract_delta_edges(&normalized, &extraction);
+        Ok(Some(DeltaBatchOp::Upsert {
+            rel_path: normalized,
+            content_hash: cas_hash,
+            extraction: Box::new(extraction),
+            edges,
+            updated_at_ms,
+        }))
     }
 
     /// Re-extract `rel_path` from `<worktree_root>/<rel_path>` using the real
@@ -2244,18 +2332,15 @@ impl StackedStore {
         let changed_paths = git_changed_paths_against_head(&self.worktree_root, &self.base)?;
         let policy = devmap_extract::PathPolicy::for_root(&self.worktree_root);
         let existing_delta: BTreeSet<String> = match &self.delta {
-            Some(delta) => delta
-                .load_snapshot()?
-                .files
-                .into_iter()
-                .map(|f| f.path)
-                .collect(),
+            Some(delta) => delta.list_paths()?,
             None => BTreeSet::new(),
         };
 
         let mut synced_files = 0usize;
         let mut deleted_files = 0usize;
         let mut cleaned_files = 0usize;
+        let mut ops: Vec<DeltaBatchOp> = Vec::new();
+        let now_ms = now_unix_ms();
 
         for rel_path in &changed_paths {
             if policy.is_excluded(rel_path) {
@@ -2266,13 +2351,21 @@ impl StackedStore {
                 if !policy.evaluate(rel_path).is_indexable() {
                     continue;
                 }
-                self.sync_file_from_disk_locked_with_policy(rel_path, &policy)?;
+                if let Some(op) = self.prepare_disk_sync_op(rel_path, &policy, now_ms)? {
+                    ops.push(op);
+                }
                 synced_files += 1;
             } else if self.base.latest_path_is_indexed(rel_path)? {
-                self.record_deleted_file_locked(rel_path)?;
+                ops.push(DeltaBatchOp::Tombstone {
+                    rel_path: normalize_rel_path(rel_path)?,
+                    tombstone_marker: CAS_TOMBSTONE.to_string(),
+                    updated_at_ms: now_ms,
+                });
                 deleted_files += 1;
             } else if existing_delta.contains(rel_path) {
-                self.clear_reverted_file_locked(rel_path)?;
+                ops.push(DeltaBatchOp::Remove {
+                    rel_path: normalize_rel_path(rel_path)?,
+                });
                 cleaned_files += 1;
             }
         }
@@ -2281,15 +2374,28 @@ impl StackedStore {
         // or removed after it was synced; it equals the base again.
         for prev in existing_delta {
             if !changed_paths.contains(&prev) {
-                self.clear_reverted_file_locked(&prev)?;
+                ops.push(DeltaBatchOp::Remove {
+                    rel_path: normalize_rel_path(&prev)?,
+                });
                 cleaned_files += 1;
             }
+        }
+
+        let has_non_remove = ops
+            .iter()
+            .any(|op| !matches!(op, DeltaBatchOp::Remove { .. }));
+        let has_delta_on_disk =
+            self.delta.is_some() || stack_delta_path(&self.worktree_root).exists();
+        let wrote_batch = !ops.is_empty() && (has_non_remove || has_delta_on_disk);
+        if wrote_batch {
+            self.writable_delta()?.apply_batch(&ops)?;
         }
 
         let rebased_to_standalone = if self.needs_rebase()? {
             // Placed, then this value's handles in `stack/` closed, and only
             // then retired: on Windows an open handle there makes the retire
-            // fail after it has already removed the lease.
+            // fail after it has already removed the lease. Skip overlay
+            // patching because the lane handles are being released.
             let placed = self.place_seeded_store(Store::WRITER_LOCK_WAIT)?;
             let retired = self
                 .release_stack_handles()
@@ -2297,6 +2403,65 @@ impl StackedStore {
             note_unretired_stack(&placed, retired);
             Some(placed)
         } else {
+            if wrote_batch {
+                let paths_needing_base: Vec<String> = ops
+                    .iter()
+                    .filter_map(|op| match op {
+                        DeltaBatchOp::Upsert { rel_path, .. }
+                        | DeltaBatchOp::Tombstone { rel_path, .. } => Some(rel_path.clone()),
+                        DeltaBatchOp::Remove { .. } => None,
+                    })
+                    .collect();
+                let base_syms_by_path = self
+                    .base
+                    .latest_qualified_names_for_paths(&paths_needing_base)?;
+                let mut wrote_extraction = false;
+                for op in ops {
+                    match op {
+                        DeltaBatchOp::Upsert {
+                            rel_path,
+                            content_hash,
+                            extraction,
+                            edges,
+                            ..
+                        } => {
+                            wrote_extraction = true;
+                            let overlay_edges = delta_edges_to_overlay(&edges);
+                            self.overlay.patch_upserted_file(
+                                &rel_path,
+                                content_hash,
+                                *extraction,
+                                base_syms_by_path.get(&rel_path),
+                                overlay_edges,
+                            );
+                        }
+                        DeltaBatchOp::Tombstone {
+                            rel_path,
+                            tombstone_marker,
+                            ..
+                        } => {
+                            self.overlay.patch_tombstoned_file(
+                                &rel_path,
+                                tombstone_marker,
+                                base_syms_by_path.get(&rel_path),
+                            );
+                        }
+                        DeltaBatchOp::Remove { rel_path } => {
+                            self.overlay.clear_path(&rel_path);
+                        }
+                    }
+                }
+                self.overlay.rebuild_delta_edges();
+                if wrote_extraction {
+                    self.delta_extraction_schema_version =
+                        Some(devmap_extract::cache::EXTRACTION_SCHEMA_VERSION.to_string());
+                } else if self.delta_extraction_schema_version.is_none() {
+                    if let Some(delta) = &self.delta {
+                        self.delta_extraction_schema_version = delta.extraction_schema_version()?;
+                    }
+                }
+                self.invalidate_merged_edges()?;
+            }
             None
         };
 
@@ -3425,24 +3590,6 @@ impl StackedStore {
             needs_rebase: dirty_files > self.lease.rebases_after_dirty_files
                 || delta_bytes > self.lease.rebases_after_delta_bytes,
         })
-    }
-
-    fn reload_overlay(&mut self) -> Result<()> {
-        let wt_str = self.worktree_root.to_string_lossy().into_owned();
-        let (overlay, delta_extraction_schema_version) = build_overlay_from_delta(
-            &wt_str,
-            self.lease.generation_id,
-            &self.base,
-            self.delta.as_ref(),
-        )?;
-        self.overlay = overlay;
-        self.delta_extraction_schema_version = delta_extraction_schema_version;
-        // The merged edge index was built from the overlay just replaced.
-        *self
-            .merged_edges
-            .get_mut()
-            .map_err(|_| anyhow::anyhow!("StackedStore merged_edges mutex poisoned"))? = None;
-        Ok(())
     }
 }
 
@@ -4725,6 +4872,18 @@ fn merge_generation_edges(
     )
 }
 
+fn delta_edges_to_overlay(edges: &[DeltaEdgeRecord]) -> Vec<OverlayEdge> {
+    edges
+        .iter()
+        .map(|edge| OverlayEdge {
+            source: edge.source_symbol.clone(),
+            target: edge.target_symbol.clone(),
+            kind: edge.edge_kind.clone(),
+            confidence: edge.confidence,
+        })
+        .collect()
+}
+
 fn build_overlay_from_delta(
     worktree_id: &str,
     generation_id: u32,
@@ -4739,41 +4898,40 @@ fn build_overlay_from_delta(
     let mut overlay = WorktreeOverlay::new(worktree_id.to_string(), u64::from(generation_id));
     overlay.dirty_nodes = RoaringBitmap::new();
 
+    let delta_paths: Vec<String> = snap.files.iter().map(|f| f.path.clone()).collect();
+    let base_symbols_by_path = base.latest_qualified_names_for_paths(&delta_paths)?;
+
     for (idx, file_rec) in snap.files.into_iter().enumerate() {
         let dirty_id = u32::try_from(idx).unwrap_or(u32::MAX);
-        let base_symbols: BTreeSet<String> = base
-            .latest_extraction_for_path(&file_rec.path)?
-            .map(|ext| ext.symbols.into_iter().map(|s| s.qualified_name).collect())
-            .unwrap_or_default();
+        let base_symbols = base_symbols_by_path.get(&file_rec.path);
 
         if file_rec.tombstoned {
-            overlay.mark_file_tombstone(&file_rec.path, Some(dirty_id));
-            for old_sym in base_symbols {
-                overlay.mark_symbol_tombstone(old_sym, Some(dirty_id));
-            }
+            overlay.patch_tombstoned_file(&file_rec.path, file_rec.content_hash, base_symbols);
+            overlay.dirty_nodes.insert(dirty_id);
+        } else if let Some(ext) = file_rec.extraction {
+            overlay.patch_upserted_file(
+                &file_rec.path,
+                file_rec.content_hash,
+                ext,
+                base_symbols,
+                Vec::new(),
+            );
+            overlay.dirty_nodes.insert(dirty_id);
         } else {
             overlay.record_modified_file(&file_rec.path, &file_rec.content_hash, Some(dirty_id));
-            if let Some(ext) = file_rec.extraction {
-                let current_symbols: BTreeSet<String> = ext
-                    .symbols
-                    .iter()
-                    .map(|s| s.qualified_name.clone())
-                    .collect();
-                for removed_sym in base_symbols.difference(&current_symbols) {
-                    overlay.mark_symbol_tombstone(removed_sym.clone(), Some(dirty_id));
-                }
-                overlay.record_extraction(file_rec.path.clone(), ext, dirty_id);
-            }
         }
     }
 
     for edge in snap.edges {
-        overlay.add_edge(OverlayEdge {
-            source: edge.source_symbol,
-            target: edge.target_symbol,
-            kind: edge.edge_kind,
-            confidence: edge.confidence,
-        });
+        overlay.append_snapshot_edge(
+            &edge.path,
+            OverlayEdge {
+                source: edge.source_symbol,
+                target: edge.target_symbol,
+                kind: edge.edge_kind,
+                confidence: edge.confidence,
+            },
+        );
     }
 
     Ok((overlay, extraction_schema_version))
@@ -11131,5 +11289,233 @@ mod tests {
             docstrings.get("src/added.py", "src/added.py::brand_new"),
             Some("Brand new doc.")
         );
+    }
+
+    #[cfg(feature = "parse")]
+    fn assert_overlay_matches_fresh(lane: &Path, stacked: &StackedStore, stage: &str) {
+        let fresh = StackedStore::open(lane).unwrap();
+        let actual = stacked.overlay();
+        let expected = fresh.overlay();
+        assert_eq!(
+            actual.tombstoned_files, expected.tombstoned_files,
+            "tombstoned_files mismatch at {stage}"
+        );
+        assert_eq!(
+            actual.tombstoned_symbols, expected.tombstoned_symbols,
+            "tombstoned_symbols mismatch at {stage}"
+        );
+        assert_eq!(
+            actual.modified_files, expected.modified_files,
+            "modified_files mismatch at {stage}"
+        );
+        let actual_ext_keys: BTreeSet<&String> = actual.added_extractions.keys().collect();
+        let expected_ext_keys: BTreeSet<&String> = expected.added_extractions.keys().collect();
+        assert_eq!(
+            actual_ext_keys, expected_ext_keys,
+            "added_extractions keys mismatch at {stage}"
+        );
+        for (path, exp_ext) in &expected.added_extractions {
+            let act_ext = actual.added_extractions.get(path).unwrap();
+            assert_eq!(
+                act_ext.content_hash, exp_ext.content_hash,
+                "extraction content_hash mismatch for {path} at {stage}"
+            );
+            let act_syms: Vec<&str> = act_ext
+                .symbols
+                .iter()
+                .map(|s| s.qualified_name.as_str())
+                .collect();
+            let exp_syms: Vec<&str> = exp_ext
+                .symbols
+                .iter()
+                .map(|s| s.qualified_name.as_str())
+                .collect();
+            assert_eq!(
+                act_syms, exp_syms,
+                "extraction symbols mismatch for {path} at {stage}"
+            );
+        }
+        assert_eq!(
+            actual.delta_edges, expected.delta_edges,
+            "delta_edges mismatch at {stage}"
+        );
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn incremental_overlay_patching_matches_fresh_open_across_mixed_mutations() {
+        let root = temp_repo_dir("incremental-parity");
+        let anchor = root.join("anchor");
+        seed_indexed_git_repo(&anchor);
+        let lane = root.join("lane");
+        run_git_ok(
+            &anchor,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "parity-lane",
+                lane.to_str().unwrap(),
+            ],
+        );
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        let orig_svc = fs::read_to_string(lane.join("src/svc.go")).unwrap();
+        let mut stacked = StackedStore::open(&lane).unwrap();
+
+        // 1. Single-file upsert removing Helper and adding ExtraCall.
+        fs::write(
+            lane.join("src/svc.go"),
+            "package svc\n\ntype Server struct{}\n\nfunc (s *Server) Handle() int { return ExtraCall() }\nfunc ExtraCall() int { return 42 }\n",
+        )
+        .unwrap();
+        stacked.sync_file_from_disk("src/svc.go").unwrap();
+        assert_overlay_matches_fresh(&lane, &stacked, "step 1: single upsert");
+
+        // 2. Add a brand-new file and modify another via sync_worktree.
+        fs::write(
+            lane.join("src/new_mod.rs"),
+            "pub fn added_fn() -> usize { helper_call() }\npub fn helper_call() -> usize { 7 }\n",
+        )
+        .unwrap();
+        fs::write(
+            lane.join("src/limits.rs"),
+            "pub const MAX_BATCH: usize = 128;\npub fn within_cap(v: usize) -> bool { v < MAX_BATCH }\n",
+        )
+        .unwrap();
+        stacked.sync_worktree().unwrap();
+        assert_overlay_matches_fresh(&lane, &stacked, "step 2: batch upsert + new file");
+
+        // 3. Re-edit src/svc.go (restoring Helper, changing edges) + delete src/routes.ts.
+        fs::write(
+            lane.join("src/svc.go"),
+            "package svc\n\ntype Server struct{}\n\nfunc (s *Server) Handle() int { return Helper() }\nfunc Helper() int { return 99 }\n",
+        )
+        .unwrap();
+        fs::remove_file(lane.join("src/routes.ts")).unwrap();
+        stacked.sync_worktree().unwrap();
+        assert_overlay_matches_fresh(&lane, &stacked, "step 3: re-edit + delete base file");
+
+        // 4. Revert src/svc.go to base content and remove untracked src/new_mod.rs.
+        fs::write(lane.join("src/svc.go"), &orig_svc).unwrap();
+        fs::remove_file(lane.join("src/new_mod.rs")).unwrap();
+        stacked.sync_worktree().unwrap();
+        assert_overlay_matches_fresh(&lane, &stacked, "step 4: revert + remove untracked");
+
+        // 5. Re-create deleted src/routes.ts via single-file sync, then revert src/limits.rs.
+        fs::write(
+            lane.join("src/routes.ts"),
+            "export const API_ROUTE = '/v2/items';\nexport class Router {\n  dispatch(): string { return API_ROUTE; }\n}\n",
+        )
+        .unwrap();
+        stacked.sync_file_from_disk("src/routes.ts").unwrap();
+        assert_overlay_matches_fresh(&lane, &stacked, "step 5: recreate tombstoned file");
+
+        stacked.clear_reverted_file("src/limits.rs").unwrap();
+        assert_overlay_matches_fresh(&lane, &stacked, "step 6: single-file clear");
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn sync_worktree_regression_guard_120_dirty_files_single_tx_zero_decodes() {
+        let root = temp_repo_dir("regression-120");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let file_count = 120usize;
+        let mut rels = Vec::with_capacity(file_count);
+        for i in 0..file_count {
+            let rel = format!("src/mod_{i:03}.rs");
+            fs::write(
+                anchor.join(&rel),
+                format!(
+                    "pub fn f_{i}(x: usize) -> usize {{ g_{i}(x) }}\npub fn g_{i}(v: usize) -> usize {{ v + {i} }}\n"
+                ),
+            )
+            .unwrap();
+            rels.push(rel);
+        }
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "initial"]);
+        let rel_refs: Vec<&str> = rels.iter().map(String::as_str).collect();
+        index_tree(&anchor, &rel_refs);
+
+        let lane = root.join("lane");
+        run_git_ok(
+            &anchor,
+            &["worktree", "add", "-b", "reg-120", lane.to_str().unwrap()],
+        );
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        for i in 0..file_count {
+            fs::write(
+                lane.join(format!("src/mod_{i:03}.rs")),
+                format!(
+                    "pub fn f_{i}(x: usize) -> usize {{ h_{i}(x + 1) }}\npub fn h_{i}(v: usize) -> usize {{ v * 2 }}\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        assert_eq!(stacked.base_store().latest_extraction_for_path_calls(), 0);
+
+        let report = stacked.sync_worktree().unwrap();
+        assert_eq!(report.synced_files, file_count);
+        assert!(report.rebased_to_standalone.is_none());
+
+        let delta = stacked
+            .delta_store()
+            .expect("delta must be open after sync");
+        assert_eq!(
+            delta.write_tx_count(),
+            1,
+            "sync_worktree must commit all 120 files in exactly 1 SQLite write transaction"
+        );
+        assert_eq!(
+            delta.load_snapshot_count(),
+            0,
+            "sync_worktree must perform 0 full load_snapshot() reloads"
+        );
+        assert_eq!(
+            stacked.base_store().latest_extraction_for_path_calls(),
+            0,
+            "sync_worktree must perform 0 latest_extraction_for_path decodes"
+        );
+
+        // Verify SQLite file header change counter (bytes 24..28, big-endian u32)
+        // increments by exactly 1 on a second 120-file batch re-sync.
+        let read_change_counter = |p: &Path| -> u32 {
+            let bytes = fs::read(p).unwrap();
+            u32::from_be_bytes([bytes[24], bytes[25], bytes[26], bytes[27]])
+        };
+        let delta_path = stack_delta_path(&lane);
+        let cc_before = read_change_counter(&delta_path);
+
+        for i in 0..file_count {
+            fs::write(
+                lane.join(format!("src/mod_{i:03}.rs")),
+                format!(
+                    "pub fn f_{i}(x: usize) -> usize {{ h_{i}(x + 2) }}\npub fn h_{i}(v: usize) -> usize {{ v * 3 }}\n"
+                ),
+            )
+            .unwrap();
+        }
+        let report2 = stacked.sync_worktree().unwrap();
+        assert_eq!(report2.synced_files, file_count);
+        let delta2 = stacked.delta_store().unwrap();
+        assert_eq!(delta2.write_tx_count(), 2);
+        assert_eq!(delta2.load_snapshot_count(), 0);
+        assert_eq!(stacked.base_store().latest_extraction_for_path_calls(), 0);
+        assert_eq!(
+            read_change_counter(&delta_path),
+            cc_before + 1,
+            "SQLite file change counter must advance by exactly 1 for the batch commit"
+        );
+        assert_overlay_matches_fresh(&lane, &stacked, "after 120-file batch re-sync");
+
+        let _ = remove_readonly_tree(&root);
     }
 }

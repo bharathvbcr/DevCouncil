@@ -60,10 +60,10 @@ use crate::protocol::{
     dispatch, dispatch_with_stacked, validate_request, IpcCommand, IpcRequest, PROTOCOL_VERSION,
 };
 use crate::repo_scope::{
-    canonicalize_path, corrupt_store_message, infer_root_from_store, open_mcp_store_classified,
-    store_for_repo_path, CacheLookup, CorruptContext, DamageKind, DamageMemory, DamageStamp,
-    IdleSweeper, OpenFailure, RepositoryRef, StoreFileIdentity, StoreLru, StoreOrigin,
-    DAMAGE_MEMORY_TTL, STORE_IDLE_SWEEP,
+    canonicalize_path, corrupt_store_message, infer_root_from_store, is_lane_evictable_error,
+    open_mcp_store_classified, store_for_repo_path, CacheLookup, CorruptContext, DamageKind,
+    DamageMemory, DamageStamp, IdleSweeper, LaneCache, OpenFailure, RepositoryRef,
+    StoreFileIdentity, StoreLru, StoreOrigin, DAMAGE_MEMORY_TTL, STORE_IDLE_SWEEP,
 };
 use crate::root_resolve::{file_uri_to_path, roots_with_stores, RootResolveInput, MAX_ROOTS};
 
@@ -115,6 +115,8 @@ enum SlotMode {
 pub struct StoreSlot {
     mode: SlotMode,
     opened: Arc<Mutex<StoreLru>>,
+    /// Bounded, file-validated, idle-evicting cache of read-only stacked lanes.
+    lanes: LaneCache,
     /// Maps `store_path` spellings to the resolved cache key so steady-state
     /// `cache_open` hits skip `resolve_file_alias` and pay one `metadata` stat.
     aliases: Mutex<HashMap<PathBuf, PathBuf>>,
@@ -175,6 +177,7 @@ untracked registry lists, or call through an unpinned server.",
                 db_path: db_path.into(),
             },
             opened: Arc::new(Mutex::new(StoreLru::new())),
+            lanes: LaneCache::new(),
             aliases: Mutex::new(HashMap::new()),
             sweeper: OnceLock::new(),
             damaged: Mutex::new(DamageMemory::default()),
@@ -213,6 +216,7 @@ untracked registry lists, or call through an unpinned server.",
                 roots_error: Mutex::new(None),
             },
             opened: Arc::new(Mutex::new(StoreLru::new())),
+            lanes: LaneCache::new(),
             aliases: Mutex::new(HashMap::new()),
             sweeper: OnceLock::new(),
             damaged: Mutex::new(DamageMemory::default()),
@@ -242,6 +246,7 @@ untracked registry lists, or call through an unpinned server.",
                 db_path: db_path.clone(),
             },
             opened: Arc::new(Mutex::new(cache)),
+            lanes: LaneCache::new(),
             aliases: Mutex::new(aliases),
             sweeper: OnceLock::new(),
             damaged: Mutex::new(DamageMemory::default()),
@@ -3391,6 +3396,7 @@ async fn call_tool(
     let attr_root = attribution.root.clone();
     let mut outcome = run_dispatch(
         engine,
+        store.lanes.clone(),
         attr_root.clone(),
         request,
         &cancel,
@@ -3633,6 +3639,7 @@ async fn recover_from_damage(
     };
     let again = run_dispatch(
         engine,
+        slot.lanes.clone(),
         attr_root,
         IpcRequest {
             version: PROTOCOL_VERSION,
@@ -3699,6 +3706,7 @@ async fn recover_from_poison(
     };
     run_dispatch(
         engine,
+        slot.lanes.clone(),
         attr_root,
         IpcRequest {
             version: PROTOCOL_VERSION,
@@ -3778,6 +3786,7 @@ async fn recover_from_full_text_damage(
     };
     let again = run_dispatch(
         Arc::clone(&candidate.store),
+        slot.lanes.clone(),
         attr_root,
         IpcRequest {
             version: PROTOCOL_VERSION,
@@ -3857,6 +3866,7 @@ fn heavy_blocking_runtime() -> Option<&'static tokio::runtime::Runtime> {
 /// dropping a blocking task's handle only detaches it.
 async fn run_dispatch(
     engine: Arc<Store>,
+    lanes: LaneCache,
     attr_root: PathBuf,
     request: IpcRequest,
     cancel: &devmap_query::Cancel,
@@ -3866,7 +3876,14 @@ async fn run_dispatch(
     let unapplied = crate::protocol::UnappliedEdits::default();
     let heavy = is_heavy_command(&request.command);
     let task = move || {
-        dispatch_with_stacked_overlay(&engine, &attr_root, request, &worker_cancel, &unapplied)
+        dispatch_with_stacked_overlay(
+            &engine,
+            &lanes,
+            &attr_root,
+            request,
+            &worker_cancel,
+            &unapplied,
+        )
     };
     let handle = if heavy {
         if let Some(rt) = heavy_blocking_runtime() {
@@ -3882,6 +3899,7 @@ async fn run_dispatch(
 
 fn dispatch_with_stacked_overlay(
     engine: &Store,
+    lanes: &LaneCache,
     attr_root: &Path,
     request: IpcRequest,
     cancel: &devmap_query::Cancel,
@@ -3895,13 +3913,22 @@ fn dispatch_with_stacked_overlay(
     if crate::workspace_tools::is_workspace_command(&request.command) {
         return crate::workspace_tools::answer(attr_root, &request.command, cancel);
     }
-    let stacked = match crate::repo_scope::open_lane_for_call(attr_root) {
+    let stacked = match lanes.open_for_call(attr_root) {
         Ok(Some(stacked)) => stacked,
         Ok(None) => return dispatch(engine, request, cancel, unapplied),
-        Err(error) => return Err(name_lane_damage(attr_root, error)),
+        Err(error) => {
+            if is_lane_evictable_error(&error) {
+                lanes.evict(attr_root);
+            }
+            return Err(name_lane_damage(attr_root, error));
+        }
     };
-    lane_answer(&stacked, request, cancel, unapplied)
-        .map_err(|error| name_lane_damage(attr_root, error))
+    lane_answer(&stacked, request, cancel, unapplied).map_err(|error| {
+        if is_lane_evictable_error(&error) {
+            lanes.evict(attr_root);
+        }
+        name_lane_damage(attr_root, error)
+    })
 }
 
 fn lane_answer(
