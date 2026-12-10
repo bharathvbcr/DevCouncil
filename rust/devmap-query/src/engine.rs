@@ -185,6 +185,12 @@ pub struct StoreQueryEngine<'a> {
     interleave: Option<Box<dyn Fn() + Send + Sync + 'a>>,
 }
 
+struct DeferredAttributionGap {
+    side: RadiusSide,
+    reached: BTreeSet<(String, String)>,
+    trailing_reason: Option<String>,
+}
+
 impl<'a> StoreQueryEngine<'a> {
     pub fn new(store: &'a Store) -> Self {
         Self {
@@ -862,6 +868,69 @@ impl<'a> StoreQueryEngine<'a> {
         })
     }
 
+    /// Multi-seed inbound layered impact in a single `blast_walk`.
+    ///
+    /// Runs one `blast_walk` over all `targets`, then executes
+    /// `attach_unresolved_namesakes` and `note_failed_parses` once rather than
+    /// once per seed.
+    pub fn impact_layered_many(
+        &self,
+        targets: &[String],
+        token_budget: u32,
+        min_confidence: f32,
+        max_depth: usize,
+    ) -> anyhow::Result<LayeredImpact> {
+        self.exit(|| {
+            devmap_store::checked_min_confidence(min_confidence)?;
+            let layer_budget = token_budget / 2;
+            let edge_budget = token_budget.saturating_sub(layer_budget);
+            let empty_layered = |reason: String| LayeredImpact {
+                edges: unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: reason.clone(),
+                }),
+                blast_radius: BlastRadius {
+                    seeds: Vec::new(),
+                    unmatched_targets: targets.to_vec(),
+                    layers: unavailable_response(ResolutionAvailability::Unavailable { reason }),
+                    seeds_total: 0,
+                    seeds_omitted: 0,
+                    total_impacted: 0,
+                },
+            };
+            if targets.is_empty() {
+                return Ok(empty_layered(
+                    "impact_layered_many requires at least one target".to_string(),
+                ));
+            }
+            let Some((generation, index)) = self.generation_edges_with_id()? else {
+                return Ok(empty_layered(
+                    "no persisted generation is available".to_string(),
+                ));
+            };
+            let walk = self.blast_walk(&index, targets, max_depth, min_confidence)?;
+            let seeds = walk.seeds.clone();
+            let mut blast_radius = walk.into_radius(layer_budget);
+            let mut edges = budget_take(Vec::<ResolvedEdge>::new(), edge_budget, |_| EDGE_TOKENS);
+            edges.walk_incomplete = blast_radius.layers.walk_incomplete.clone();
+            let added = self.attach_unresolved_namesakes_for_starts(
+                generation,
+                targets,
+                &seeds,
+                edge_budget,
+                &mut edges,
+            )?;
+            blast_radius.layers.walk_incomplete =
+                devmap_analyze::combine_reasons(blast_radius.layers.walk_incomplete.take(), added);
+            let failed = self.note_failed_parses(&mut edges)?;
+            blast_radius.layers.walk_incomplete =
+                devmap_analyze::combine_reasons(blast_radius.layers.walk_incomplete.take(), failed);
+            Ok(LayeredImpact {
+                edges,
+                blast_radius,
+            })
+        })
+    }
+
     /// Answer both call-graph directions for several targets in one pass.
     ///
     /// This is a composition, not new analysis: each target still gets exactly
@@ -1442,7 +1511,24 @@ impl<'a> StoreQueryEngine<'a> {
         // reported by the walk; the names below then come from the query text.
         let starts = indexed_traversal_starts(index, target, true, min_confidence, &self.cancel)
             .unwrap_or_default();
-        let mut namesakes = match self.unresolved_namesakes(generation, target, &starts)? {
+        self.attach_unresolved_namesakes_for_starts(
+            generation,
+            &[target.to_string()],
+            &starts,
+            token_budget,
+            response,
+        )
+    }
+
+    fn attach_unresolved_namesakes_for_starts<T>(
+        &self,
+        generation: u32,
+        targets: &[String],
+        starts: &[(String, String)],
+        token_budget: u32,
+        response: &mut Response<T>,
+    ) -> anyhow::Result<Option<String>> {
+        let mut namesakes = match self.unresolved_namesakes_many(generation, targets, starts)? {
             NamesakeRead::NotApplicable => return Ok(None),
             NamesakeRead::GenerationGone => {
                 // Checked, and could not be answered consistently: saying
@@ -1521,10 +1607,20 @@ impl<'a> StoreQueryEngine<'a> {
     /// the query itself; a path query names no callee. Sites in another
     /// language family than the start that named them are counted and dropped.
     /// With no start there is no family to compare, and every site is kept.
+    #[cfg(test)]
     fn unresolved_namesakes(
         &self,
         generation: u32,
         target: &str,
+        starts: &[(String, String)],
+    ) -> anyhow::Result<NamesakeRead> {
+        self.unresolved_namesakes_many(generation, &[target.to_string()], starts)
+    }
+
+    fn unresolved_namesakes_many(
+        &self,
+        generation: u32,
+        targets: &[String],
         starts: &[(String, String)],
     ) -> anyhow::Result<NamesakeRead> {
         // name → the families of the starts that carry it; empty = unknown.
@@ -1541,25 +1637,29 @@ impl<'a> StoreQueryEngine<'a> {
             }
         }
         if wanted.is_empty() {
-            let (name, families) = match crate::query_match::classify(target.trim()) {
-                crate::query_match::StartQuery::Qualified { file, symbol } => (
-                    bare_callee_name(symbol),
-                    if crate::query_match::looks_like_path(file) {
-                        BTreeSet::from([family_of_path(file)])
-                    } else {
-                        BTreeSet::new()
-                    },
-                ),
-                crate::query_match::StartQuery::Symbol(name) => {
-                    (bare_callee_name(name), BTreeSet::new())
+            for target in targets {
+                let (name, families) = match crate::query_match::classify(target.trim()) {
+                    crate::query_match::StartQuery::Qualified { file, symbol } => (
+                        bare_callee_name(symbol),
+                        if crate::query_match::looks_like_path(file) {
+                            BTreeSet::from([family_of_path(file)])
+                        } else {
+                            BTreeSet::new()
+                        },
+                    ),
+                    crate::query_match::StartQuery::Symbol(name) => {
+                        (bare_callee_name(name), BTreeSet::new())
+                    }
+                    crate::query_match::StartQuery::Path(_)
+                    | crate::query_match::StartQuery::Nothing => (None, BTreeSet::new()),
+                };
+                if let Some(name) = name {
+                    wanted.entry(name.to_string()).or_default().extend(families);
                 }
-                crate::query_match::StartQuery::Path(_)
-                | crate::query_match::StartQuery::Nothing => (None, BTreeSet::new()),
-            };
-            let Some(name) = name else {
+            }
+            if wanted.is_empty() {
                 return Ok(NamesakeRead::NotApplicable);
-            };
-            wanted.insert(name.to_string(), families);
+            }
         }
         let names_not_checked = wanted.len().saturating_sub(MAX_NAMESAKE_NAMES);
         let wanted: Vec<(String, BTreeSet<LangFamily>)> =
@@ -1638,6 +1738,18 @@ impl<'a> StoreQueryEngine<'a> {
             .0)
     }
 
+    fn traverse_over_deferred(
+        &self,
+        index: &GenerationEdges,
+        direction: &devmap_store::DirectedEdges<'_>,
+        req: Request<String>,
+        min_rung: Option<crate::rung::Rung>,
+    ) -> anyhow::Result<(Response<ResolvedEdge>, Option<DeferredAttributionGap>)> {
+        let (response, _, deferred) =
+            self.traverse_walked_inner(index, direction, req, min_rung, None, true)?;
+        Ok((response, deferred))
+    }
+
     /// [`Self::traverse_over`], optionally banding the same walk by distance.
     ///
     /// One body, so `impact` and `impact --layers` cannot answer from two
@@ -1662,6 +1774,24 @@ impl<'a> StoreQueryEngine<'a> {
         min_rung: Option<crate::rung::Rung>,
         band_budget: Option<u32>,
     ) -> anyhow::Result<(Response<ResolvedEdge>, Option<BlastRadius>)> {
+        let (response, bands, _) =
+            self.traverse_walked_inner(index, direction, req, min_rung, band_budget, false)?;
+        Ok((response, bands))
+    }
+
+    fn traverse_walked_inner(
+        &self,
+        index: &GenerationEdges,
+        direction: &devmap_store::DirectedEdges<'_>,
+        req: Request<String>,
+        min_rung: Option<crate::rung::Rung>,
+        band_budget: Option<u32>,
+        defer_attribution: bool,
+    ) -> anyhow::Result<(
+        Response<ResolvedEdge>,
+        Option<BlastRadius>,
+        Option<DeferredAttributionGap>,
+    )> {
         let min_confidence = devmap_store::checked_min_confidence(req.min_confidence)?;
         // The direction is the view's, not a second argument that could
         // disagree with it. A reversed walk over a forward index answers
@@ -1722,7 +1852,7 @@ impl<'a> StoreQueryEngine<'a> {
             // symbol(s) when known, falling back to the query text. (Toward
             // callers, `attach_unresolved_namesakes` asks.)
             let start_gap = if reverse {
-                None
+                (None, None)
             } else {
                 let named: Option<(RadiusSide, BTreeSet<(String, String)>)> =
                     if !indexed_in.is_empty() {
@@ -1741,16 +1871,29 @@ impl<'a> StoreQueryEngine<'a> {
                             | crate::query_match::StartQuery::Nothing => None,
                         }
                     };
-                match named {
-                    Some((side, keys)) => self.radius_attribution_gap(
-                        index.generation(),
-                        index.analysis(),
-                        &keys,
-                        side,
-                    )?,
-                    None => None,
-                }
+                let (start_gap, deferred_start) = match named {
+                    Some((side, keys)) if defer_attribution => (
+                        None,
+                        Some(DeferredAttributionGap {
+                            side,
+                            reached: keys,
+                            trailing_reason: None,
+                        }),
+                    ),
+                    Some((side, keys)) => (
+                        self.radius_attribution_gap(
+                            index.generation(),
+                            index.analysis(),
+                            &keys,
+                            side,
+                        )?,
+                        None,
+                    ),
+                    None => (None, None),
+                };
+                (start_gap, deferred_start)
             };
+            let (start_gap, deferred_start) = start_gap;
             // A leaf read whole reached only itself, so the corpus half is
             // scoped to it as any walk's is; a target that could not be looked
             // at keeps the corpus half whole.
@@ -1795,7 +1938,7 @@ impl<'a> StoreQueryEngine<'a> {
                         coverage_gap.clone(),
                     )
                 });
-                return Ok((response, bands));
+                return Ok((response, bands, deferred_start));
             }
             let reason = match call_blind.reason() {
                 Some(blind) => format!("{target} has no indexed traversal start: {blind}"),
@@ -1822,7 +1965,7 @@ impl<'a> StoreQueryEngine<'a> {
                 seeds_omitted: 0,
                 total_impacted: 0,
             });
-            return Ok((response, bands));
+            return Ok((response, bands, deferred_start));
         }
         // `traverse_indexed` is bounded by `max_nodes`/`max_depth` and does not
         // itself consult the flag; checking on either side of it keeps an
@@ -1861,26 +2004,46 @@ impl<'a> StoreQueryEngine<'a> {
         };
         // Up to here `coverage_gap` is the corpus half alone (the start-less
         // exits above returned), so it is scoped to what this walk reached.
-        let coverage_gap = devmap_analyze::combine_reasons(
-            self.radius_corpus_gap(
-                index.generation(),
-                index.analysis(),
-                &reached,
-                side,
-                coverage_gap,
-            )?,
-            self.radius_attribution_gap(index.generation(), index.analysis(), &reached, side)?,
-        );
+        let corpus_gap = self.radius_corpus_gap(
+            index.generation(),
+            index.analysis(),
+            &reached,
+            side,
+            coverage_gap,
+        )?;
+        let (attribution_gap, deferred) = if defer_attribution {
+            (
+                None,
+                Some(DeferredAttributionGap {
+                    side,
+                    reached,
+                    trailing_reason: call_blind.reason(),
+                }),
+            )
+        } else {
+            (
+                self.radius_attribution_gap(index.generation(), index.analysis(), &reached, side)?,
+                None,
+            )
+        };
+        let coverage_gap = devmap_analyze::combine_reasons(corpus_gap, attribution_gap);
         // Also before the budget, and for the same reason: the bands describe
         // the population the walk reached, not the slice that fitted. They are
         // built from `traversed` rather than from `walk.traversed_edges` so that
         // every banded node is an endpoint of an edge this answer measured —
         // the two halves partition one set, and a node can appear in one and not
         // the other only if the budgeter trimmed it, which the budgeter counts.
-        let incomplete = devmap_analyze::combine_reasons(
-            devmap_analyze::combine_reasons(walk.stop.reason(max_depth, max_nodes), coverage_gap),
-            call_blind.reason(),
-        );
+        let incomplete = if defer_attribution {
+            devmap_analyze::combine_reasons(walk.stop.reason(max_depth, max_nodes), coverage_gap)
+        } else {
+            devmap_analyze::combine_reasons(
+                devmap_analyze::combine_reasons(
+                    walk.stop.reason(max_depth, max_nodes),
+                    coverage_gap,
+                ),
+                call_blind.reason(),
+            )
+        };
         // Refused rather than qualified only when nothing was measured: every
         // start is call-blind *and* the walk found nothing. A bare name that
         // also matched a Python symbol has a real half, and an answer with
@@ -1926,7 +2089,7 @@ impl<'a> StoreQueryEngine<'a> {
                 bands.layers.resolution = ResolutionAvailability::Unavailable { reason };
             }
         }
-        Ok((response, bands))
+        Ok((response, bands, deferred))
     }
 
     /// Which of `files` a grammar read in a language with no call extractor,
@@ -2189,9 +2352,10 @@ impl<'a> StoreQueryEngine<'a> {
         let per_direction = edges_per_direction(&budget, definitions.shown);
         let mut budget = budget;
         budget.edges_per_direction = per_direction;
-        for definition in &mut definitions.items {
+        let mut deferred_slots: Vec<(usize, bool, DeferredAttributionGap)> = Vec::new();
+        for (idx, definition) in definitions.items.iter_mut().enumerate() {
             self.cancel.check()?;
-            definition.callers = self.traverse_over(
+            let (callers, callers_deferred) = self.traverse_over_deferred(
                 &index,
                 &inbound,
                 Request {
@@ -2202,7 +2366,11 @@ impl<'a> StoreQueryEngine<'a> {
                 },
                 None,
             )?;
-            definition.callees = self.traverse_over(
+            definition.callers = callers;
+            if let Some(gap) = callers_deferred {
+                deferred_slots.push((idx, true, gap));
+            }
+            let (callees, callees_deferred) = self.traverse_over_deferred(
                 &index,
                 &outbound,
                 Request {
@@ -2213,6 +2381,32 @@ impl<'a> StoreQueryEngine<'a> {
                 },
                 None,
             )?;
+            definition.callees = callees;
+            if let Some(gap) = callees_deferred {
+                deferred_slots.push((idx, false, gap));
+            }
+        }
+        if !deferred_slots.is_empty() {
+            let requests: Vec<(RadiusSide, &BTreeSet<(String, String)>)> = deferred_slots
+                .iter()
+                .map(|(_, _, gap)| (gap.side, &gap.reached))
+                .collect();
+            let notes = self.radius_attribution_gaps_batched(
+                index.generation(),
+                index.analysis(),
+                &requests,
+            )?;
+            for ((idx, is_callers, gap), note) in deferred_slots.into_iter().zip(notes) {
+                let response = if is_callers {
+                    &mut definitions.items[idx].callers
+                } else {
+                    &mut definitions.items[idx].callees
+                };
+                response.walk_incomplete = devmap_analyze::combine_reasons(
+                    devmap_analyze::combine_reasons(response.walk_incomplete.take(), note),
+                    gap.trailing_reason,
+                );
+            }
         }
 
         let seeds: Vec<String> = definitions
@@ -2256,6 +2450,37 @@ impl<'a> StoreQueryEngine<'a> {
         token_budget: u32,
         min_confidence: f32,
         max_depth: usize,
+    ) -> anyhow::Result<AffectedTestsReport> {
+        self.affected_tests_inner(targets, token_budget, min_confidence, max_depth, None)
+    }
+
+    /// [`Self::affected_tests`] with a caller-preloaded set from
+    /// [`Self::latest_test_entry_symbols`], avoiding repeated store reads when
+    /// chunking large target sets.
+    pub fn affected_tests_with_symbols(
+        &self,
+        targets: &[String],
+        token_budget: u32,
+        min_confidence: f32,
+        max_depth: usize,
+        test_symbols: &std::collections::HashSet<String>,
+    ) -> anyhow::Result<AffectedTestsReport> {
+        self.affected_tests_inner(
+            targets,
+            token_budget,
+            min_confidence,
+            max_depth,
+            Some(test_symbols),
+        )
+    }
+
+    fn affected_tests_inner(
+        &self,
+        targets: &[String],
+        token_budget: u32,
+        min_confidence: f32,
+        max_depth: usize,
+        preloaded_test_symbols: Option<&std::collections::HashSet<String>>,
     ) -> anyhow::Result<AffectedTestsReport> {
         self.exit(|| {
             devmap_store::checked_min_confidence(min_confidence)?;
@@ -2302,7 +2527,14 @@ impl<'a> StoreQueryEngine<'a> {
             // A test is a symbol in a test file or one a test runner invokes, so a
             // `#[test] fn` beside the code it tests is named too; its file is the
             // entry's `path`, like any other test's.
-            let test_symbols = self.latest_test_entry_symbols()?;
+            let loaded_test_symbols;
+            let test_symbols = match preloaded_test_symbols {
+                Some(preloaded) => preloaded,
+                None => {
+                    loaded_test_symbols = self.latest_test_entry_symbols()?;
+                    &loaded_test_symbols
+                }
+            };
 
             // Derived from the *complete* walk, never from the budgeted layers.
             // Reading the presentation back would drop every test whose band the
@@ -2316,11 +2548,11 @@ impl<'a> StoreQueryEngine<'a> {
             // counts as an affected test.
             let mut nearest: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
             for (symbol, file) in &walk.seeds {
-                record_test_hit(&mut nearest, &test_symbols, symbol, file, 0);
+                record_test_hit(&mut nearest, test_symbols, symbol, file, 0);
             }
             for band in &walk.bands {
                 for (symbol, file) in &band.members {
-                    record_test_hit(&mut nearest, &test_symbols, symbol, file, band.depth);
+                    record_test_hit(&mut nearest, test_symbols, symbol, file, band.depth);
                 }
             }
 
