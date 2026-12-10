@@ -704,7 +704,7 @@ impl Store {
         };
         let hashes = self.latest_file_hashes()?;
         let stored = self.latest_discovery_inventory()?;
-        let scanned = match devmap_extract::scan_tree(Path::new(&root)) {
+        let scanned = match devmap_extract::scan_tree_hashes(Path::new(&root)) {
             Ok(scanned) => scanned,
             Err(error) => {
                 return Err(refusal(format!(
@@ -2010,10 +2010,12 @@ generation {latest}; run `devmap status` to re-verify",
         }
         let scan = match (cancel, max_source_bytes) {
             (Some(flag), Some(limit)) => {
-                devmap_extract::scan_tree_bounded(Path::new(&root), flag, limit)
+                devmap_extract::scan_tree_hashes_bounded(Path::new(&root), flag, limit)
             }
-            (Some(flag), None) => devmap_extract::scan_tree_cancellable(Path::new(&root), flag),
-            (None, _) => devmap_extract::scan_tree(Path::new(&root)),
+            (Some(flag), None) => {
+                devmap_extract::scan_tree_hashes_cancellable(Path::new(&root), flag)
+            }
+            (None, _) => devmap_extract::scan_tree_hashes(Path::new(&root)),
         };
         let scanned = match scan {
             Ok(scanned) => scanned,

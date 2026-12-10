@@ -290,6 +290,9 @@ pub struct Daemon {
     /// say — and the store half of [`Daemon::vanished_reason`] is then skipped
     /// rather than guessed at. A guess here retires a working daemon.
     store_path: Option<std::path::PathBuf>,
+    /// Build identifier of the binary hosting this daemon, reported in IPC
+    /// handshakes so upgraded CLI binaries can retire an older daemon cleanly.
+    build_id: Option<String>,
     /// Device and inode of `store_path` at [`Self::with_store_path`].
     ///
     /// `None` when that path was not a regular file then. There is nothing to
@@ -542,6 +545,7 @@ impl Daemon {
             // way.
             serving: Arc::new(tokio::sync::watch::channel(false).0),
             store_path: None,
+            build_id: None,
             #[cfg(unix)]
             opened_store: None,
             drain_write_budget: DEFAULT_DRAIN_WRITE_BUDGET,
@@ -601,6 +605,13 @@ impl Daemon {
             .preinstalled_signals
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(signals);
+        self
+    }
+
+    /// Record the build identifier of the binary hosting this daemon so IPC
+    /// handshakes can detect an upgraded CLI and retire the daemon cleanly.
+    pub fn with_build_id(mut self, build_id: impl Into<String>) -> Self {
+        self.build_id = Some(build_id.into());
         self
     }
 
@@ -2114,7 +2125,14 @@ impl Daemon {
             info!("bounded-idle retirement disabled (DEVMAP_MAX_IDLE_SECS=0)");
         }
 
-        let state = Arc::new(crate::protocol::ServeState::default());
+        let state = Arc::new(crate::protocol::ServeState::with_identity(
+            crate::protocol::ServeIdentity {
+                build_id: self.build_id.clone(),
+                store_path: self.store_path.clone(),
+                started_executable: started_as,
+            },
+            Arc::clone(&self.shutdown),
+        ));
         state.unapplied.begin_initial_sweep();
         let max_idle = self.resolved_max_idle();
 

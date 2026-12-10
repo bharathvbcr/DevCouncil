@@ -1,9 +1,10 @@
 use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
+use crate::daemon_client::{try_query, DaemonQueryOutcome};
 use crate::output::{
-    emit_blast_radius, emit_scope, emit_truncation, emit_unavailable, open_for_read,
-    WIDEN_LIMIT_OR_BUDGET,
+    emit_blast_radius, emit_daemon_answer, emit_scope, emit_truncation, emit_unavailable,
+    open_for_read, WIDEN_LIMIT_OR_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -44,6 +45,34 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         kinds,
     } = args;
     let filter = devmap_query::NameQueryFilter::new(paths, languages, kinds)?;
+    match try_query(
+        cli,
+        serde_json::json!({
+            "version": devmap_serve::PROTOCOL_VERSION,
+            "cmd": "explore",
+            "query": query,
+            "limit": *limit,
+            "budget": *budget,
+            "depth": *depth,
+            "min_confidence": *min_confidence,
+            "paths": paths,
+            "languages": languages,
+            "kinds": kinds,
+        }),
+    ) {
+        DaemonQueryOutcome::Answered(value) => {
+            if cli.json {
+                emit_daemon_answer(cli, &cli.db(), value)?;
+                return Ok(());
+            }
+            if let Ok(report) = serde_json::from_value::<devmap_query::ExploreReport>(value) {
+                emit_explore(&report, cli.verbose);
+                return Ok(());
+            }
+        }
+        DaemonQueryOutcome::Rejected(err) => return Err(err),
+        DaemonQueryOutcome::Fallback => {}
+    }
     let store = open_for_read(cli)?;
     let report = store.engine().explore_filtered(
         query,

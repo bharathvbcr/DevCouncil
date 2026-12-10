@@ -99,6 +99,7 @@ mod cache_archive;
 mod claude;
 mod cli;
 mod commands;
+mod daemon_client;
 mod digest_cache;
 mod filelog;
 mod hook;
