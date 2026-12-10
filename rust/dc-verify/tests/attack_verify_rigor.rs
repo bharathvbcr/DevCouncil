@@ -504,6 +504,23 @@ fn degraded_nonempty(reply: &str) -> bool {
     reply.contains("stub_ast_degraded\":[") && !reply.contains("stub_ast_degraded\":[]")
 }
 
+/// True when the v2 reply's structured `binary_scan_degraded` list names
+/// `path` with a reason. Since the v2 wire (#108) a skipped binary read is
+/// reported there, no longer as a sentinel inside `stub_ast_degraded`.
+fn binary_scan_degraded_names(reply: &str, path: &str) -> bool {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(reply.trim()) else {
+        return false;
+    };
+    parsed["binary_scan_degraded"]
+        .as_array()
+        .is_some_and(|entries| {
+            entries.iter().any(|e| {
+                e["path"].as_str() == Some(path)
+                    && e["reason"].as_str().is_some_and(|r| !r.is_empty())
+            })
+        })
+}
+
 #[test]
 fn attack_malformed_diff_error_does_not_quote_an_added_secret_line() {
     // One added line more than the hunk declares. The parse error used to carry
@@ -614,7 +631,7 @@ fn attack_binary_in_a_symlinked_parent_directory_is_not_read() {
         "the reply carries bytes read through a symlinked parent"
     );
     assert!(
-        degraded_nonempty(&run.stdout),
+        binary_scan_degraded_names(&run.stdout, "d/blob.bin"),
         "a binary path behind a symlinked parent was neither read nor degraded: {}",
         run.stdout
     );
