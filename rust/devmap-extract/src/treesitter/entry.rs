@@ -1485,6 +1485,7 @@ pub(super) fn extract_treesitter_before_deadline(
                     csharp_usings: csharp_using_extraction.usings,
                     csharp_namespace_scopes: csharp_using_extraction.namespace_scopes,
                     csharp_using_extracted,
+                    csharp_project_root: None,
                 };
                 if lang == "java" {
                     extraction.java_facts =

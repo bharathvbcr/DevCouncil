@@ -810,17 +810,18 @@ pub(super) fn collect_site_bindings(
                             }
                             let named_scope = callable_binding_name(scope, source).is_some()
                                 || is_c_family_callable(scope)
-                                || lang == "java";
+                                || matches!(lang, "java" | "csharp");
                             let scope_name = named_scope
                                 .then(|| {
                                     scope.child(0).and_then(|child| {
                                         // Kotlin names a member `Type.m` and an
                                         // extension `Receiver.m`, which only the
-                                        // declaration emitter spells; the generic
-                                        // walk would answer `F::m`, so the binding
-                                        // would never meet the type facts keyed by
-                                        // the emitted identity.
-                                        if matches!(lang, "kotlin" | "java") {
+                                        // declaration emitter spells; Java and C#
+                                        // also emit record/struct/interface owners
+                                        // through `langdecl`, so the generic walk
+                                        // would answer `F::m` and miss the emitted
+                                        // identity.
+                                        if matches!(lang, "kotlin" | "java" | "csharp") {
                                             crate::langcalls::scope::enclosing_emitted_symbol(
                                                 child,
                                                 source,
@@ -1667,10 +1668,18 @@ pub(super) fn collect_scope_locals(
             // `scope_locals_are_keyed_by_the_identity_calls_report_as_their_caller`.
             let skip_merge = node.kind() == "closure_expression";
             if !skip_merge {
-                if let Some(scope) = node
-                    .child(0)
-                    .and_then(|child| enclosing_callable_qualified(child, source, file_symbol_name))
-                {
+                if let Some(scope) = node.child(0).and_then(|child| {
+                    if lang == "csharp" {
+                        crate::langcalls::scope::enclosing_emitted_symbol(
+                            child,
+                            source,
+                            lang,
+                            file_symbol_name,
+                        )
+                    } else {
+                        enclosing_callable_qualified(child, source, file_symbol_name)
+                    }
+                }) {
                     let entry = by_scope.entry(scope).or_default();
                     with_scope_locals(node, source, |locals| {
                         entry.extend(locals.iter().cloned());

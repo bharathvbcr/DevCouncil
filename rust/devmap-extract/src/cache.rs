@@ -957,7 +957,16 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// them are removed. The grammar identity in the cache key already moves
 /// with the crate; the number moves too because the repair pass a v108 row
 /// went through no longer exists.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "109";
+///
+/// v110 is the project-scoped C# compilation model: dedicated `langdecl/csharp`
+/// (`record` / `record struct` declarations and exact `enclosing_emitted_symbol`
+/// scope keys for struct/record/interface methods), C# binding extraction for
+/// parameters, typed locals, `foreach`, and `declaration_pattern` (with
+/// `generic_name` and `qualified_name` in `nominal_type_name`), C# method
+/// `returns` extraction, and the additive `Extraction::csharp_project_root`
+/// metadata field for `.csproj`-scoped resolution. A v109 row lacks C# local
+/// parameter/pattern types, method `return_type`, and record scope keys.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "110";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
