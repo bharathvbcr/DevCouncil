@@ -137,6 +137,11 @@ pub(crate) struct Cli {
     #[arg(long, global = true, default_value_t = false)]
     pub(crate) json: bool,
 
+    /// Maximum byte size of a `--json` response on stdout. Arrays are trimmed
+    /// with `result_truncation` metadata when a payload exceeds this ceiling.
+    #[arg(long, global = true, default_value_t = devmap_wire_budget::DEFAULT_CLI_JSON_BYTES)]
+    pub(crate) max_json_bytes: usize,
+
     /// Command progress policy. Auto animates work on interactive stderr;
     /// always also emits plain progress in logs. JSON stdout stays clean.
     #[arg(long, value_enum, global = true, default_value_t = ProgressMode::Auto)]
@@ -158,6 +163,42 @@ pub(crate) struct Cli {
 
 pub(crate) const NO_CLI_FRESHNESS_ENV: &str = "DEVMAP_NO_CLI_FRESHNESS";
 pub(crate) const CLI_FRESHNESS_BUDGET_MS_ENV: &str = "DEVMAP_CLI_FRESHNESS_BUDGET_MS";
+
+impl Cli {
+    /// Canonical command name for the shared `devmap-wire-budget` capability
+    /// registry, so `result_truncation.retry_guidance` cites real CLI flags.
+    pub(crate) fn command_budget_name(&self) -> &'static str {
+        match &self.command {
+            Commands::Status(_) => "status",
+            Commands::Routes(_) => "routes",
+            Commands::ApiImpact(_) => "api-impact",
+            Commands::Workspace(args) => match &args.action {
+                commands::workspace::WorkspaceAction::Links { .. } => "workspace links",
+                commands::workspace::WorkspaceAction::Search { .. } => "workspace search",
+                _ => "workspace",
+            },
+            Commands::Federate(_) => "federate impact",
+            Commands::Blast(_) => "blast",
+            Commands::Suspects(_) => "suspects",
+            Commands::Search(_) => "search",
+            Commands::Explore(_) => "explore",
+            Commands::Cypher(_) => "cypher",
+            Commands::Impact(_) => "impact",
+            Commands::Deps(_) => "dependencies",
+            Commands::Trace(_) => "trace",
+            Commands::Neighbors(_) => "neighbors",
+            Commands::Dead(_) => "dead",
+            Commands::Clones(_) => "clones",
+            Commands::Preview(_) => "preview",
+            Commands::Literals(_) => "literals",
+            Commands::DocDrift(_) => "doc-drift",
+            Commands::Affected(_) => "affected-tests",
+            Commands::Ask(_) => "ask",
+            Commands::Skeleton(_) => "skeleton",
+            _ => "devmap",
+        }
+    }
+}
 
 impl Cli {
     /// Whether the bounded CLI lazy freshness walk was opted out via

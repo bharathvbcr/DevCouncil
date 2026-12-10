@@ -1548,7 +1548,17 @@ many files are pending, any degraded reason, and the build-time resolution_rate 
 attribution coverage). Call this first when another tool returns an empty or surprising answer — \
 a zero node_count means the index is not built, which is a different fact from 'the symbol does \
 not exist'. When resolution_rate is null the rate was not recorded; that is not a rate of zero.",
-            json!({"type": "object", "properties": {}, "additionalProperties": false}),
+            json!({
+                "type": "object",
+                "properties": {
+                    "summary": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Omit per-file path lists inside coverage_gaps, returning only counts (total, shown: 0, truncated)."
+                    }
+                },
+                "additionalProperties": false
+            }),
         ),
         "search" => (
             "Find symbols by name. This does not find string literals; use devmap_literals \
@@ -2739,7 +2749,30 @@ Candidate list to verify, not a delete list.",
         }),
         other => unreachable!("command tag {other} has no output schema"),
     };
-    with_repository_output(schema)
+    with_wire_budget_output(with_repository_output(schema))
+}
+
+fn with_wire_budget_output(mut schema: Value) -> Value {
+    let Some(object) = schema.as_object_mut() else {
+        return schema;
+    };
+    if let Some(properties) = object.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.insert(
+            devmap_wire_budget::TRUNCATION_KEY.into(),
+            json!({
+                "type": "object",
+                "description": "Present when the wire budgeter trimmed one or more arrays to fit \
+the response frame. Reports budget_bytes, original_bytes, cut array pointers, and retry_guidance."
+            }),
+        );
+        properties.entry("truncated").or_insert_with(|| {
+            json!({
+                "type": "boolean",
+                "description": "True when the response was truncated by a query or wire budget."
+            })
+        });
+    }
+    schema
 }
 
 fn repository_output_schema() -> Value {
@@ -4077,7 +4110,7 @@ fn lane_answer(
     unapplied: &crate::protocol::UnappliedEdits,
 ) -> anyhow::Result<Value> {
     let st = stacked.status()?;
-    let is_status = matches!(request.command, IpcCommand::Status);
+    let is_status = matches!(request.command, IpcCommand::Status { .. });
     // The engine merges the delta itself (`keyword_page` for search, the merged
     // edge index for every traversal), so no answer is patched afterwards.
     let mut value = dispatch_with_stacked(
@@ -4140,12 +4173,22 @@ fn tool_success(
             object.insert("ambiguous".into(), json!(ambiguous));
         }
     }
+    // Fit the payload through the shared wire budgeter: cap `content[0].text`
+    // at `TEXT_MIRROR_BYTES` (256 KiB), trim eligible arrays in
+    // `structuredContent` when the frame exceeds the wire budget, and fall
+    // back to a tool-accurate refusal when no cuttable list remains.
+    let wire_budget = MAX_RESULT_BYTES.saturating_sub(devmap_wire_budget::ENVELOPE_RESERVE_BYTES);
+    let fitted = match devmap_wire_budget::fit_for_tool(Some(name), true, value, wire_budget) {
+        Ok(fitted) => fitted,
+        Err(refusal) => return tool_error(refusal),
+    };
+    let structured = fitted.structured.unwrap_or(Value::Null);
     // Checked here, against the tool's own published `outputSchema`, because
     // declaring one makes conformance a MUST and a client is entitled to
     // validate. If this ever fails, the honest answer is the failure: a
     // validating client would reject the result anyway and the agent would be
     // left with a rejection and no reason, whereas this names the field.
-    if let Some(violation) = structured_content_violation(name, &value) {
+    if let Some(violation) = structured_content_violation(name, &structured) {
         return tool_error(format!(
             "{name} produced a result that does not satisfy the outputSchema it publishes: \
 {violation}. The answer is withheld rather than sent, because a client validating against the \
@@ -4153,12 +4196,9 @@ declared schema would reject it and could not say why. This is a server defect, 
 argument — the call itself was well-formed."
         ));
     }
-    let text = serde_json::to_string(&value).unwrap_or_else(|err| {
-        format!("{{\"error\":\"{name} result was not serializable: {err}\"}}")
-    });
     let result = json!({
-        "content": [{"type": "text", "text": text}],
-        "structuredContent": value,
+        "content": [{"type": "text", "text": fitted.text}],
+        "structuredContent": structured,
         "isError": false
     });
     if let Some(refusal) = oversized_result_refusal(name, &result) {
@@ -4193,20 +4233,10 @@ size could not be checked and it cannot be sent"
     if measured <= MAX_RESULT_BYTES {
         return None;
     }
-    let fan_out = if tool == "devmap_neighbors" {
-        format!(
-            " devmap_neighbors spends its budget once per target and once per direction, so the \
-number you passed was multiplied by up to {}; lower `budget`, or ask about fewer targets.",
-            devmap_query::MAX_NEIGHBOR_TARGETS * 2
-        )
-    } else {
-        " Lower `budget` and ask again.".to_string()
-    };
-    Some(format!(
-        "{tool} produced {measured} bytes, over the {MAX_RESULT_BYTES}-byte limit on a single \
-result. Nothing is being sent: this server refuses to write a frame larger than it would agree \
-to read, and a truncated answer is worse than none because a cut list reads exactly like a \
-complete one.{fan_out}"
+    Some(devmap_wire_budget::format_oversized_refusal(
+        tool,
+        measured,
+        MAX_RESULT_BYTES,
     ))
 }
 
@@ -6079,5 +6109,166 @@ mod cache_open_stat_and_poison_tests {
         let after_mid = slot.get().expect("fresh store after recover_from_poison");
         assert!(!Arc::ptr_eq(&before_mid, &after_mid));
         assert!(!after_mid.is_poisoned());
+    }
+
+    #[test]
+    fn tool_success_caps_text_mirror_and_trims_oversized_arrays_passing_schema() {
+        use super::{
+            oversized_result_refusal, structured_content_violation, tool_success, MAX_RESULT_BYTES,
+        };
+        use crate::repo_scope::RepositoryRef;
+
+        let attribution = RepositoryRef {
+            root: "/tmp/repo".into(),
+            store: "/tmp/repo/.devmap/devmap.sqlite".into(),
+            resolved_from: "explicit",
+        };
+        // 1. Medium payload (> 256 KiB, < 8 MiB): text mirror is capped,
+        //    structuredContent stays whole and passes schema validation.
+        let medium_items: Vec<Value> = (0..100)
+            .map(|i| json!({"name": format!("sym_{i}"), "source_span": "a".repeat(4000)}))
+            .collect();
+        let medium = json!({
+            "items": medium_items,
+            "shown": 100,
+            "hidden": 0,
+            "total": 100,
+            "truncated": false,
+            "tokens_used": 1000,
+            "resolution": "Available",
+        });
+        let medium_res = tool_success("devmap_search", medium, &attribution, &[], true);
+        assert_eq!(medium_res["isError"], json!(false), "{medium_res}");
+        let text = medium_res["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.len() <= devmap_wire_budget::TEXT_MIRROR_BYTES,
+            "text mirror was {} bytes",
+            text.len()
+        );
+        assert_eq!(
+            medium_res["structuredContent"]["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            100
+        );
+        assert!(medium_res["structuredContent"]
+            .get(devmap_wire_budget::TRUNCATION_KEY)
+            .is_none());
+
+        // 2. Oversized payload (> 8 MiB) with cuttable array: trimmed to fit,
+        //    shown + hidden == total, passes structured_content_violation, and
+        //    carries result_truncation with tool-accurate retry_guidance.
+        let huge_items: Vec<Value> = (0..200)
+            .map(|i| json!({"name": format!("sym_{i}"), "source_span": "x".repeat(50_000)}))
+            .collect();
+        let huge = json!({
+            "items": huge_items,
+            "shown": 200,
+            "hidden": 0,
+            "total": 200,
+            "truncated": false,
+            "tokens_used": 99_000,
+            "resolution": "Available",
+        });
+        let huge_res = tool_success("devmap_search", huge, &attribution, &[], true);
+        assert_eq!(huge_res["isError"], json!(false), "{huge_res}");
+        let sc = &huge_res["structuredContent"];
+        let kept = sc["items"].as_array().unwrap().len() as u64;
+        assert!(kept < 200, "oversized items must be trimmed");
+        assert_eq!(sc["shown"].as_u64().unwrap(), kept);
+        assert_eq!(sc["hidden"].as_u64().unwrap(), 200 - kept);
+        assert_eq!(sc["truncated"], json!(true));
+        let guidance = sc[devmap_wire_budget::TRUNCATION_KEY]["retry_guidance"]
+            .as_str()
+            .unwrap();
+        assert!(guidance.contains("`budget`"), "{guidance}");
+        assert!(guidance.contains("`paths`"), "{guidance}");
+        assert!(
+            structured_content_violation("devmap_search", sc).is_none(),
+            "trimmed structuredContent must pass outputSchema validation"
+        );
+        assert!(oversized_result_refusal("devmap_search", &huge_res).is_none());
+
+        // 3. Uncuttable oversized payload (> 8 MiB, giant string with no list):
+        //    refused with tool-accurate narrowing parameters.
+        let uncuttable_cypher = json!({
+            "query": "MATCH (a)->(b) RETURN a, b",
+            "rows": [],
+            "shown": 0,
+            "total": 0,
+            "truncated": false,
+            "giant": "z".repeat(MAX_RESULT_BYTES + 1024),
+        });
+        let refused = tool_success("devmap_cypher", uncuttable_cypher, &attribution, &[], true);
+        assert_eq!(refused["isError"], json!(true), "{refused}");
+        let msg = refused["content"][0]["text"].as_str().unwrap();
+        assert!(msg.contains("`limit`"), "{msg}");
+        assert!(!msg.contains("`budget`"), "{msg}");
+    }
+
+    #[test]
+    fn status_summary_omits_coverage_gap_paths() {
+        use crate::protocol::{IpcCommand, IpcRequest};
+
+        let scratch_dir = scratch("status-summary");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = root.join("index.sqlite");
+        let store = devmap_store::Store::open(&db).unwrap();
+        let refused = devmap_extract::extract_file_with_budget(
+            "slow.py",
+            "def f():\n    return 1\n",
+            std::time::Duration::ZERO,
+        );
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(std::slice::from_ref(&refused));
+        let resolution = resolver
+            .resolve_all(std::slice::from_ref(&refused))
+            .unwrap();
+        let analysis = devmap_analyze::analyze(std::slice::from_ref(&refused), &resolution);
+        store
+            .save_generation(std::slice::from_ref(&refused), &resolution, &analysis)
+            .unwrap();
+
+        let full = crate::protocol::dispatch(
+            &store,
+            IpcRequest {
+                version: crate::protocol::PROTOCOL_VERSION,
+                command: IpcCommand::Status { summary: false },
+            },
+            &devmap_query::Cancel::new(),
+            &crate::protocol::UnappliedEdits::default(),
+        )
+        .unwrap();
+        assert_eq!(full["coverage_gaps"]["parse_failed"]["total"], json!(1));
+        assert_eq!(full["coverage_gaps"]["parse_failed"]["shown"], json!(1));
+        assert_eq!(
+            full["coverage_gaps"]["parse_failed"]["paths"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let summary = crate::protocol::dispatch(
+            &store,
+            IpcRequest {
+                version: crate::protocol::PROTOCOL_VERSION,
+                command: IpcCommand::Status { summary: true },
+            },
+            &devmap_query::Cancel::new(),
+            &crate::protocol::UnappliedEdits::default(),
+        )
+        .unwrap();
+        assert_eq!(summary["coverage_gaps"]["parse_failed"]["total"], json!(1));
+        assert_eq!(summary["coverage_gaps"]["parse_failed"]["shown"], json!(0));
+        assert_eq!(
+            summary["coverage_gaps"]["parse_failed"]["truncated"],
+            json!(true)
+        );
+        assert!(summary["coverage_gaps"]["parse_failed"]["paths"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 }
