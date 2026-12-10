@@ -44,7 +44,11 @@ use super::*;
 /// held through `Arc`/`Rc`/`Box` no longer binds the operand's method for a
 /// call the wrapper answers itself (`Arc::clone`), and a local bound by a
 /// clone has the type of what it cloned.
-pub const RESOLUTION_REUSE_EPOCH: &str = "9";
+/// 10: gate Rust `receiver_type_method` lookup by crate visibility
+/// (`rust_member_hit_is_visible_from`) and external type scope (`@mod`
+/// qualifiers, qualified bindings, and `external_imports`) before the sole-hit
+/// return, with `one_cfg_identity` handling for same-file `#[cfg]` copies.
+pub const RESOLUTION_REUSE_EPOCH: &str = "10";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
