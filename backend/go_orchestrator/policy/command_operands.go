@@ -145,12 +145,12 @@ func jsonOperandCandidates(candidates []string) (out []string, complete bool) {
 	for len(queue) > 0 {
 		candidate := queue[0]
 		queue = queue[1:]
-		out = append(out, candidate)
 		strs, isJSON, ok := jsonOperandStrings(candidate)
 		if !ok {
 			return out, false
 		}
 		if !isJSON {
+			out = append(out, candidate)
 			continue
 		}
 		for _, s := range strs {

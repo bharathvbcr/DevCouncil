@@ -949,7 +949,8 @@ func malformedPath(raw string) (string, bool) {
 	// rather than about files — and nothing legitimate has one, so it is
 	// refused rather than normalised into something that looks valid.
 	cleaned := normalizeSlashes(cleanInput(raw))
-	for _, component := range strings.Split(cleaned, "/") {
+	parts := strings.Split(cleaned, "/")
+	for i, component := range parts {
 		if component == "." || component == ".." || component == "" {
 			continue
 		}
@@ -964,8 +965,40 @@ func malformedPath(raw string) (string, bool) {
 				" ends in a dot, which some filesystems strip when opening — " +
 				"it would not name the file the check examined.", true
 		}
+		if strings.ContainsRune(component, ':') && !(i == 0 && len(parts) > 1 && isWindowsDriveComponent(component)) {
+			return "Path component " + strconv.Quote(component) +
+				" contains a colon, which names an NTFS Alternate Data Stream on Windows — " +
+				"it would not name the file the check examined.", true
+		}
 	}
 	return "", false
+}
+
+// isWindowsDriveComponent reports whether component is a bare Windows drive
+// prefix such as "C:" or "d:".
+func isWindowsDriveComponent(component string) bool {
+	return len(component) == 2 && component[1] == ':' &&
+		((component[0] >= 'a' && component[0] <= 'z') || (component[0] >= 'A' && component[0] <= 'Z'))
+}
+
+// stripNTFSStreams removes any NTFS Alternate Data Stream suffix (from the
+// first ':' onward) from each non-drive path component. A valid Windows drive
+// prefix at component index 0 (e.g. "C:" in "C:/repo/.env::$DATA") is preserved.
+// Paths without ':' are returned unchanged without allocating.
+func stripNTFSStreams(p string) string {
+	if !strings.ContainsRune(p, ':') {
+		return p
+	}
+	parts := strings.Split(p, "/")
+	for i, part := range parts {
+		if i == 0 && len(parts) > 1 && isWindowsDriveComponent(part) {
+			continue
+		}
+		if colon := strings.IndexByte(part, ':'); colon >= 0 {
+			parts[i] = part[:colon]
+		}
+	}
+	return strings.Join(parts, "/")
 }
 
 // cleanInput strips the wrapping a path may arrive with — surrounding
@@ -1480,6 +1513,16 @@ func pathMatches(mt matching, pattern, path string) bool {
 // paper over that; the other seven agent-config entries were not. Trimming the
 // separator and comparing components states the rule once, for every entry.
 func matchesRestricted(mt matching, path string) bool {
+	if matchesRestrictedSingle(mt, path) {
+		return true
+	}
+	if stripped := stripNTFSStreams(path); stripped != path {
+		return matchesRestrictedSingle(mt, stripped)
+	}
+	return false
+}
+
+func matchesRestrictedSingle(mt matching, path string) bool {
 	// One question for the whole glob half: "any pattern matches" is the OR
 	// the loop below used to compute pattern by pattern, and the prefix half
 	// does not depend on it.

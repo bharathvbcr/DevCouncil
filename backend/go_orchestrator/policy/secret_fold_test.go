@@ -61,6 +61,54 @@ func TestRestrictedPrefixFoldsLongS(t *testing.T) {
 	}
 }
 
+// NTFS Alternate Data Stream suffixes must not evade restricted or secret
+// pattern matchers, while non-secret colon-bearing POSIX names and valid
+// Windows drive paths must not false-positive.
+func TestNTFSStreamsMatchRestrictedAndSecretSpellings(t *testing.T) {
+	mt := matcherOf(nil)
+	for _, p := range []string{
+		".git::$DATA",
+		".GIT::$DATA",
+		".git:ads",
+		".git:stream/config",
+		".claude:ads/settings.json",
+		".devcouncil::$DATA",
+	} {
+		if !matchesRestricted(mt, p) {
+			t.Errorf("matchesRestricted(%q) = false, want true", p)
+		}
+	}
+	for _, p := range []string{
+		"src/foo:bar.go",
+		"C:/repo/src/a.go",
+		"C:foo",
+	} {
+		if matchesRestricted(mt, p) {
+			t.Errorf("matchesRestricted(%q) = true, want false", p)
+		}
+	}
+	for _, p := range []string{
+		".env::$DATA",
+		"server.key::$DATA",
+		".env:ads",
+		"dir:stream/.env",
+		"C:/repo/.env::$DATA",
+	} {
+		if !SecretPathSpelling(p) {
+			t.Errorf("SecretPathSpelling(%q) = false, want true", p)
+		}
+	}
+	for _, p := range []string{
+		"foo:bar.txt",
+		"C:/repo/src/a.go",
+		"C:foo",
+	} {
+		if SecretPathSpelling(p) {
+			t.Errorf("SecretPathSpelling(%q) = true, want false", p)
+		}
+	}
+}
+
 // A path that exists is matched by the name the filesystem stores it under.
 // Where the volume is case-insensitive a different case is the same file, and
 // the stored spelling is what a pattern must be checked against.

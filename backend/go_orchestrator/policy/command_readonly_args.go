@@ -290,7 +290,12 @@ func readOnlyOperandViolation(word, root string) string {
 	if carriesSubstitution(word) {
 		return "it carries a command substitution, so the path it names cannot be judged."
 	}
-	pieces := []string{word}
+	var pieces []string
+	if !strings.ContainsRune(word, ':') {
+		pieces = append(pieces, word)
+	} else if SecretPathSpelling(word) {
+		return "it names a path that holds credentials, whose contents would enter the model's context."
+	}
 	for _, piece := range strings.Split(word, ":") {
 		piece = strings.TrimLeft(piece, "!^")
 		if strings.HasPrefix(piece, "(") {
