@@ -108,10 +108,12 @@ fn stamp_grammar_versions(manifest_dir: &Path) -> Result<(), Box<dyn Error>> {
 /// Compiling the C directly and declaring the entry point ourselves sidesteps
 /// it and keeps the grammar on the same runtime as every other one.
 fn build_vendored_grammars(manifest_dir: &Path) -> Result<(), Box<dyn Error>> {
+    println!("cargo::rustc-check-cfg=cfg(devmap_vendored_grammars)");
     let vendor = manifest_dir.join("../vendor/grammars");
     if !vendor.is_dir() {
         return Ok(());
     }
+    println!("cargo:rustc-cfg=devmap_vendored_grammars");
     // Watch the *root*, not just the grammar directories found on this run:
     // registering only the latter means adding a new grammar never re-triggers
     // the build script, so its C is silently never compiled and the link fails
