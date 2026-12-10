@@ -401,7 +401,7 @@ fn php_sees_through_concatenation_but_not_through_a_call() {
     assert_specifiers(
         "src/a.php",
         "<?php\nrequire __DIR__ . '/util.php';\n",
-        &["/util.php"],
+        &["./util.php"],
     );
     assert_specifiers("src/b.php", "<?php\nrequire resolve('util.php');\n", &[]);
 }

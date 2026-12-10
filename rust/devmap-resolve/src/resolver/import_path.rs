@@ -369,7 +369,29 @@ impl Resolver {
             let spec = crate::importpath::strip_dart_package_prefix(clean_spec)
                 .filter(|_| lang == "dart")
                 .unwrap_or(clean_spec);
+            // PHP `use` imports query `PhpNamespaceIndex` first so non-PSR-4
+            // layouts (WordPress, Magento, custom autoloaders) resolve directly
+            // to the declaring file and duplicate FQNs abstain cleanly. Only
+            // when the namespace index has no match do we fall back to Composer
+            // PSR-4 manifest rules and static PHP roots.
+            let php_is_use_spec = lang == "php"
+                && !crate::importpath::is_relative_specifier(spec)
+                && !spec.ends_with(".php")
+                && !spec.contains('/');
+            if php_is_use_spec {
+                match self.resolve_php_use_file(spec) {
+                    php_namespace::PhpUseFileLookup::Unique(file) => return Some(file),
+                    php_namespace::PhpUseFileLookup::Ambiguous => return None,
+                    php_namespace::PhpUseFileLookup::NotFound => {}
+                }
+            }
             let mut candidates = crate::importpath::candidates(rule, &dir, spec);
+            if php_is_use_spec {
+                let psr4 = self.composer_psr4_candidates(current_file, spec);
+                if !psr4.is_empty() {
+                    candidates.splice(0..0, psr4);
+                }
+            }
             // A Gradle module's own source roots: `core/src/main/java/com/..`.
             // The list is the settings script's `include` statements, so a
             // module nothing includes is not probed. Ahead of all of them,

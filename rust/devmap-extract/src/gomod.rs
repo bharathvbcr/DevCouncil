@@ -190,6 +190,20 @@ pub struct ProjectManifests {
     /// directories its `include` statements name. A module's sources live under
     /// `<module>/src/<set>/{java,kotlin}`, which no fixed root list can know.
     pub gradle_modules: Vec<GradleSettings>,
+    /// Composer PSR-4 autoload mappings from `composer.json` manifests, used
+    /// as a fallback when `PhpNamespaceIndex` has no direct symbol match.
+    pub composer_psr4: Vec<ComposerPsr4>,
+}
+
+/// One `composer.json` manifest's PSR-4 namespace-prefix to directory mappings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ComposerPsr4 {
+    /// Repo-relative directory holding `composer.json`; empty at the root.
+    pub dir: String,
+    /// `(namespace_prefix, repo_relative_dirs)` sorted longest-prefix first.
+    /// `namespace_prefix` is normalized with trailing `\` stripped (empty for
+    /// a root `""` fallback mapping).
+    pub mappings: Vec<(String, Vec<String>)>,
 }
 
 /// One `settings.gradle(.kts)`: the directory it sits in and the module
@@ -602,6 +616,7 @@ struct Found {
     python_roots: Vec<crate::pyproject::PythonSourceRoots>,
     swift_targets: Vec<crate::swifttargets::SwiftTarget>,
     gradle_modules: Vec<GradleSettings>,
+    composer_psr4: Vec<ComposerPsr4>,
     ts_configs: Vec<String>,
     package_manifests: Vec<(String, crate::workspaces::PackageManifest)>,
     examined: BTreeSet<String>,
@@ -620,6 +635,7 @@ pub fn is_resolution_input_name(file_name: &str) -> bool {
     file_name == "go.mod"
         || file_name == "Cargo.toml"
         || file_name == "package.json"
+        || file_name == "composer.json"
         || file_name == "pyproject.toml"
         || file_name == "setup.cfg"
         || crate::swifttargets::is_swift_manifest_name(file_name)
@@ -644,6 +660,7 @@ fn visit_manifest_entry(root: &Path, entry: &ignore::DirEntry, found: &std::sync
     let is_go_mod = file_name == "go.mod";
     let is_cargo_toml = file_name == "Cargo.toml";
     let is_package_json = file_name == "package.json";
+    let is_composer_json = file_name == "composer.json";
     let is_python_manifest = file_name == "pyproject.toml" || file_name == "setup.cfg";
     let is_swift_manifest = crate::swifttargets::is_swift_manifest_name(file_name);
     let is_gradle_settings = crate::gradle::is_gradle_settings(file_name);
@@ -754,6 +771,31 @@ fn visit_manifest_entry(root: &Path, entry: &ignore::DirEntry, found: &std::sync
                     .refusals
                     .push((rel_str, DiscoverySkipReason::Unreadable { reason })),
             },
+            ManifestRead::Absent | ManifestRead::Skipped => {}
+            ManifestRead::Refused(reason) => found
+                .refusals
+                .push((rel_str, DiscoverySkipReason::Unreadable { reason })),
+        }
+        return;
+    }
+    if is_composer_json {
+        let read = read_manifest(root, &rel_str, crate::tsconfig::MAX_CONFIG_BYTES);
+        let mut found = crate::recover_lock(found);
+        found.examined.insert(rel_str.clone());
+        match read {
+            ManifestRead::Read(source) => {
+                let dir = rel_str
+                    .rsplit_once('/')
+                    .map(|(dir, _)| dir.to_string())
+                    .unwrap_or_default();
+                match parse_composer_psr4(&dir, &source) {
+                    Ok(Some(composer)) => found.composer_psr4.push(composer),
+                    Ok(None) => {}
+                    Err(reason) => found
+                        .refusals
+                        .push((rel_str, DiscoverySkipReason::Unreadable { reason })),
+                }
+            }
             ManifestRead::Absent | ManifestRead::Skipped => {}
             ManifestRead::Refused(reason) => found
                 .refusals
@@ -1004,6 +1046,7 @@ fn collect_project_manifests_with(
         mut python_roots,
         mut swift_targets,
         mut gradle_modules,
+        mut composer_psr4,
         mut ts_configs,
         mut package_manifests,
         mut examined,
@@ -1048,6 +1091,7 @@ fn collect_project_manifests_with(
         (&left.name, &left.paths, left.package).cmp(&(&right.name, &right.paths, right.package))
     });
     gradle_modules.sort_by(|left, right| left.dir.cmp(&right.dir));
+    composer_psr4.sort_by(|left, right| left.dir.cmp(&right.dir));
     let ts = crate::tsconfig::build_ts_projects(root, &ts_configs);
     examined.extend(ts.examined);
     refusals.extend(
@@ -1066,7 +1110,69 @@ fn collect_project_manifests_with(
         python_roots,
         swift_targets,
         gradle_modules,
+        composer_psr4,
     })
+}
+
+/// Parse `autoload.psr-4` and `autoload-dev.psr-4` from a `composer.json`.
+pub fn parse_composer_psr4(dir: &str, source: &str) -> Result<Option<ComposerPsr4>, String> {
+    let value: serde_json::Value = serde_json::from_str(source)
+        .map_err(|err| format!("could not be parsed as composer.json: {err}"))?;
+    let Some(root_obj) = value.as_object() else {
+        return Ok(None);
+    };
+    let mut by_prefix: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for section in ["autoload", "autoload-dev"] {
+        let Some(psr4) = root_obj
+            .get(section)
+            .and_then(|v| v.as_object())
+            .and_then(|a| a.get("psr-4"))
+            .and_then(|v| v.as_object())
+        else {
+            continue;
+        };
+        for (raw_prefix, raw_dirs) in psr4 {
+            let prefix = raw_prefix.trim().trim_matches('\\').to_string();
+            let mut dirs_raw: Vec<&str> = Vec::new();
+            match raw_dirs {
+                serde_json::Value::String(s) => dirs_raw.push(s.as_str()),
+                serde_json::Value::Array(arr) => {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            dirs_raw.push(s);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let entry = by_prefix.entry(prefix).or_default();
+            for d in dirs_raw {
+                let norm = d.trim().replace('\\', "/");
+                let norm = norm.trim_start_matches("./").trim_matches('/');
+                let joined = if dir.is_empty() {
+                    norm.to_string()
+                } else if norm.is_empty() {
+                    dir.to_string()
+                } else {
+                    format!("{dir}/{norm}")
+                };
+                if !entry.contains(&joined) {
+                    entry.push(joined);
+                }
+            }
+        }
+    }
+    if by_prefix.is_empty() {
+        return Ok(None);
+    }
+    let mut mappings: Vec<(String, Vec<String>)> = by_prefix.into_iter().collect();
+    // Longest namespace prefix first so more specific PSR-4 rules match first.
+    mappings.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    Ok(Some(ComposerPsr4 {
+        dir: dir.to_string(),
+        mappings,
+    }))
 }
 
 /// Directories (repo-relative, `/`-separated) that hold an indexed `.go` file

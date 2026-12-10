@@ -113,6 +113,19 @@ pub(crate) fn extract_field_type(
                     file_symbol_name,
                 )?
             }
+            None if lang == "php"
+                && matches!(
+                    node.kind(),
+                    "simple_parameter" | "property_promotion_parameter"
+                ) =>
+            {
+                crate::langcalls::scope::enclosing_emitted_symbol(
+                    node,
+                    source,
+                    lang,
+                    file_symbol_name,
+                )?
+            }
             None => return None,
         }
     };
@@ -166,6 +179,24 @@ pub(crate) fn extract_field_type(
                 span: span.clone(),
                 enclosing_symbol: Some(enclosing.clone()),
                 assigned_to: Some(format!("{}{}", field.name, crate::model::RUST_UPGRADE_SLOT)),
+                receiver_expr: None,
+            });
+        }
+    }
+    // PHP 8 constructor property promotion (`public function __construct(private Client $client)`):
+    // the parameter is both a local parameter in `__construct` AND a property on
+    // the enclosing class, so emit the class-scoped field reference as well.
+    if lang == "php"
+        && (node.kind() == "property_promotion_parameter"
+            || (node.kind() == "simple_parameter" && php_is_promoted_property(node)))
+    {
+        if let Some(owner) = php_enclosing_type_name(node, source) {
+            references.push(ExtractedReference {
+                name: type_name.clone(),
+                kind: ReferenceKind::Type,
+                span: span.clone(),
+                enclosing_symbol: Some(format!("{file_symbol_name}::{owner}")),
+                assigned_to: Some(field.name.clone()),
                 receiver_expr: None,
             });
         }
@@ -256,7 +287,12 @@ fn field_node_kinds(lang: &str) -> Option<&'static [&'static str]> {
         "csharp" => &["field_declaration", "property_declaration"],
         "dart" => &["declaration"],
         "kotlin" => &["property_declaration", "class_parameter", "parameter"],
-        "php" | "swift" => &["property_declaration"],
+        "php" => &[
+            "property_declaration",
+            "simple_parameter",
+            "property_promotion_parameter",
+        ],
+        "swift" => &["property_declaration"],
         "objc" => &["struct_declaration"],
         "pascal" => &["declField"],
         // Python has no field declaration; an annotated assignment is one.
@@ -367,9 +403,16 @@ fn field_of(lang: &str, node: Node, source: &str) -> Option<FieldType> {
         // Kotlin pairs them positionally inside `variable_declaration`, and a
         // parameter pairs its name and type as two bare siblings.
         "kotlin" => kotlin_field(node, source),
-        // PHP's name is a `$`-sigil variable inside a `property_element`, and
-        // the sigil is part of how every receiver in the language is spelled.
+        // PHP's name is a `$`-sigil variable inside a `property_element` (for
+        // properties) or directly on `simple_parameter` (for parameters and
+        // promoted constructor properties).
         "php" => {
+            if matches!(kind, "simple_parameter" | "property_promotion_parameter") {
+                return plain(
+                    get_child_text(node, "name", source),
+                    node.child_by_field_name("type"),
+                );
+            }
             let element = node
                 .named_children(&mut node.walk())
                 .find(|child| child.kind() == "property_element")?;
@@ -655,7 +698,13 @@ fn nominal_type_name(node: Node, source: &str, depth: usize) -> Option<String> {
                     .and_then(recurse)
             }),
         // `std::vector<Lease>` — the scope is not the type, the name is.
-        "qualified_identifier" | "scoped_type_identifier" | "scoped_identifier" => node
+        // PHP `qualified_name` (`\Billing\Client`, `Sub\Client`) has no `name`
+        // field and falls through to `bare_leaf`, which preserves `\` so the
+        // PHP namespace resolver can disambiguate same-named classes.
+        "qualified_identifier"
+        | "scoped_type_identifier"
+        | "scoped_identifier"
+        | "qualified_name" => node
             .child_by_field_name("name")
             .and_then(recurse)
             .or_else(|| bare_leaf(node, source)),
@@ -763,6 +812,35 @@ fn owning_type_name(node: Node, source: &str) -> Option<String> {
             }
             _ => ancestor = bounded_parent(parent),
         }
+    }
+    None
+}
+
+/// Whether a PHP `simple_parameter` carries a visibility or `readonly` modifier
+/// (PHP 8 constructor property promotion, e.g. `private Client $client`).
+fn php_is_promoted_property(node: Node) -> bool {
+    let mut cursor = node.walk();
+    let promoted = node
+        .named_children(&mut cursor)
+        .any(|child| matches!(child.kind(), "visibility_modifier" | "readonly_modifier"));
+    promoted
+}
+
+/// The PHP class/trait/enum/interface enclosing `node`, walking past
+/// `method_declaration` so promoted constructor properties attach to their class.
+fn php_enclosing_type_name(node: Node, source: &str) -> Option<String> {
+    let mut ancestor = bounded_parent(node);
+    while let Some(parent) = ancestor {
+        if matches!(
+            parent.kind(),
+            "class_declaration"
+                | "interface_declaration"
+                | "trait_declaration"
+                | "enum_declaration"
+        ) {
+            return get_child_text(parent, "name", source).filter(|name| !name.is_empty());
+        }
+        ancestor = bounded_parent(parent);
     }
     None
 }

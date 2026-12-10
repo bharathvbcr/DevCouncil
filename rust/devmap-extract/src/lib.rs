@@ -139,8 +139,8 @@ use rayon::prelude::*;
 pub use gomod::{
     collect_go_modules, collect_project_manifests, collect_project_manifests_cancellable,
     git_worktree_root, go_dirs_with_unindexed_files, is_resolution_input_name, owning_rust_crate,
-    parse_cargo_crate_names, parse_go_mod, GoModule, GradleSettings, ProjectManifests,
-    RustCrateManifest, RustDependency, RustDependencyPath,
+    parse_cargo_crate_names, parse_composer_psr4, parse_go_mod, ComposerPsr4, GoModule,
+    GradleSettings, ProjectManifests, RustCrateManifest, RustDependency, RustDependencyPath,
 };
 pub use languages::{
     declared_language_ids, detect_language, is_default_index_excluded, is_ignored_path,

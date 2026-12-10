@@ -697,6 +697,36 @@ impl Resolver {
                 csharp_using::CSharpTypeRefVerdict::PassThrough => {}
             }
         }
+        // PHP namespace-qualified / aliased / same-namespace type lookup
+        // (`php_namespace.rs`, strictly `LangFamily::Php`).
+        if family == LangFamily::Php
+            && matches!(
+                reference.kind,
+                ReferenceKind::Type
+                    | ReferenceKind::Heritage
+                    | ReferenceKind::HeritageInterface
+                    | ReferenceKind::Constructor
+            )
+        {
+            match self.resolve_php_type_reference(ext, reference) {
+                php_namespace::PhpVerdict::Bind(resolution) => {
+                    let (target_file, target_symbol) = resolution.target()?;
+                    let (target_file, target_symbol) =
+                        (target_file.to_string(), target_symbol.to_string());
+                    return Some(self.reference_edge(
+                        ext,
+                        &target_file,
+                        &target_symbol,
+                        reference,
+                        resolution,
+                    ));
+                }
+                php_namespace::PhpVerdict::Ambiguous { .. } => {
+                    return None;
+                }
+                php_namespace::PhpVerdict::PassThrough => {}
+            }
+        }
         if matches!(
             reference.kind,
             ReferenceKind::Name | ReferenceKind::Call | ReferenceKind::Constructor

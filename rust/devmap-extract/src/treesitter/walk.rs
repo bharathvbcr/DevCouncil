@@ -31,6 +31,7 @@ pub(super) fn unparsed_extraction(
             body_signature: None,
             declaration_hash: None,
             return_type: None,
+            php_namespace: None,
         }],
         imports: Vec::new(),
         calls: Vec::new(),
@@ -73,6 +74,8 @@ pub(super) fn unparsed_extraction(
         csharp_usings: Vec::new(),
         csharp_namespace_scopes: Vec::new(),
         csharp_using_extracted: false,
+        php_uses: Vec::new(),
+        php_namespace_scopes: Vec::new(),
     }
 }
 
@@ -153,6 +156,7 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
         body_signature: None,
         declaration_hash: None,
         return_type: None,
+        php_namespace: None,
     });
     symbols.extend(scan.symbols);
     let mut diagnostics: Vec<String> = Vec::new();
@@ -333,6 +337,8 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
         csharp_usings: Vec::new(),
         csharp_namespace_scopes: Vec::new(),
         csharp_using_extracted: false,
+        php_uses: Vec::new(),
+        php_namespace_scopes: Vec::new(),
     }
 }
 
