@@ -80,6 +80,7 @@ fn hash_binary(
 /// differ on one point: `paths` may leave a memo behind and `doctor` may not.
 /// Stating that at the call site keeps the policy where the contract is.
 pub(crate) fn inventory_devmap_binaries(
+    root: &Path,
     digests: &mut crate::digest_cache::BinaryDigests,
 ) -> anyhow::Result<Vec<serde_json::Value>> {
     let mut rows = Vec::new();
@@ -136,7 +137,7 @@ pub(crate) fn inventory_devmap_binaries(
             }
         }
     }
-    for site in host_mcp_config_paths() {
+    for site in host_mcp_config_paths(root) {
         if let Some(command) = read_devmap_command_from_site(&site) {
             let resolved = resolve_devmap_command(&command);
             let key = resolved.display().to_string();
@@ -173,9 +174,9 @@ pub(crate) fn inventory_devmap_binaries(
 /// The host (or Claude Code profile) that loads an MCP config document.
 ///
 /// Two registrations are duplicates only when one host/profile loads both.
-/// Cursor, Antigravity, Codex, OpenCode, and distinct Claude Code profiles
-/// never share a process, so an entry in each is separate hosts served once
-/// apiece.
+/// Cursor, Antigravity, Codex, OpenCode, Warp, and distinct Claude Code
+/// profiles never share a process, so an entry in each is separate hosts
+/// served once apiece.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum McpHost {
     Cursor,
@@ -186,27 +187,41 @@ enum McpHost {
     Antigravity,
     Codex,
     OpenCode,
+    Warp,
 }
 
 impl McpHost {
+    fn from_integrate_host(host: integrate::Host) -> Self {
+        match host {
+            integrate::Host::Cursor => Self::Cursor,
+            integrate::Host::Claude => Self::ClaudeCode("claude-code".to_string()),
+            integrate::Host::Codex => Self::Codex,
+            integrate::Host::Antigravity => Self::Antigravity,
+            integrate::Host::OpenCode => Self::OpenCode,
+            integrate::Host::Warp => Self::Warp,
+        }
+    }
+
+    fn integrate_host(&self) -> integrate::Host {
+        match self {
+            Self::Cursor => integrate::Host::Cursor,
+            Self::ClaudeCode(_) => integrate::Host::Claude,
+            Self::Antigravity => integrate::Host::Antigravity,
+            Self::Codex => integrate::Host::Codex,
+            Self::OpenCode => integrate::Host::OpenCode,
+            Self::Warp => integrate::Host::Warp,
+        }
+    }
+
     fn as_str(&self) -> &str {
         match self {
-            Self::Cursor => "cursor",
             Self::ClaudeCode(label) => label.as_str(),
-            Self::Antigravity => "antigravity",
-            Self::Codex => "codex",
-            Self::OpenCode => "opencode",
+            other => other.integrate_host().as_str(),
         }
     }
 
     fn rewrite_host(&self) -> &'static str {
-        match self {
-            Self::Cursor => "cursor",
-            Self::ClaudeCode(_) => "claude",
-            Self::Antigravity => "antigravity",
-            Self::Codex => "codex",
-            Self::OpenCode => "opencode",
-        }
+        self.integrate_host().as_str()
     }
 }
 
@@ -219,6 +234,35 @@ enum McpConfigFormat {
     TomlMcpServers,
     /// OpenCode JSON `{"mcp": { "<name>": { "command": ["...", ...] } }}`.
     JsonOpenCodeMcp,
+    /// Bare root JSON server map `{ "<name>": { "command": "...", "args": [...] } }` (Warp).
+    JsonBareMap,
+}
+
+/// Map a host and its shared [`integrate::HostMcpDoc`] descriptor to the
+/// parser format used by diagnostics. Exhaustively matches [`integrate::Host`]
+/// so adding a new host requires explicit diagnostic format handling.
+fn mcp_config_format(host: integrate::Host, doc: &integrate::HostMcpDoc) -> McpConfigFormat {
+    match host {
+        integrate::Host::Cursor | integrate::Host::Claude | integrate::Host::Antigravity => {
+            debug_assert_eq!(doc.format, integrate::DocFormat::Json);
+            debug_assert_eq!(doc.container, Some("mcpServers"));
+            McpConfigFormat::JsonMcpServers
+        }
+        integrate::Host::Codex => {
+            debug_assert_eq!(doc.format, integrate::DocFormat::Toml);
+            McpConfigFormat::TomlMcpServers
+        }
+        integrate::Host::OpenCode => {
+            debug_assert_eq!(doc.format, integrate::DocFormat::Json);
+            debug_assert_eq!(doc.container, Some("mcp"));
+            McpConfigFormat::JsonOpenCodeMcp
+        }
+        integrate::Host::Warp => {
+            debug_assert_eq!(doc.format, integrate::DocFormat::Json);
+            debug_assert_eq!(doc.container, None);
+            McpConfigFormat::JsonBareMap
+        }
+    }
 }
 
 /// One MCP config document a diagnostic inspects.
@@ -255,10 +299,9 @@ const PLUGIN_BUNDLE_SOURCES: &[&str] = &[
     ".devmap/devmap-plugin/.mcp.json",
 ];
 
-fn host_mcp_config_paths() -> Vec<McpConfigSite> {
+fn host_mcp_config_paths(root: &Path) -> Vec<McpConfigSite> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    host_mcp_config_sites(home.as_deref(), &cwd)
+    host_mcp_config_sites(home.as_deref(), root)
 }
 
 /// `path` spelled `~/...` when it lives under `home`, else as is.
@@ -269,7 +312,7 @@ fn display_under_home(path: &Path, home: &Path) -> String {
     }
 }
 
-fn host_mcp_config_sites(home: Option<&Path>, cwd: &Path) -> Vec<McpConfigSite> {
+fn host_mcp_config_sites(home: Option<&Path>, root: &Path) -> Vec<McpConfigSite> {
     let site = |label: String, path: PathBuf, format: McpConfigFormat, host: Option<McpHost>| {
         McpConfigSite {
             label,
@@ -283,132 +326,161 @@ fn host_mcp_config_sites(home: Option<&Path>, cwd: &Path) -> Vec<McpConfigSite> 
     };
     let mut out = Vec::new();
     if let Some(home) = home {
-        // Cursor global
-        out.push(site(
-            "~/.cursor/mcp.json".to_string(),
-            home.join(".cursor/mcp.json"),
-            McpConfigFormat::JsonMcpServers,
-            Some(McpHost::Cursor),
-        ));
-
-        // Claude Code: scan EVERY profile (`~/.claude`, `CLAUDE_CONFIG_DIR`,
-        // and sibling `~/.claude-*` profiles such as `~/.claude-chandra`).
-        for profile in claude::claude_profiles(home) {
-            let claude_host = McpHost::ClaudeCode(profile.host_label.clone());
-            let profile_no_devmap = claude_settings_disables_embedded_devmap(&profile.config_dir);
-            out.push(McpConfigSite {
-                profile_disables_embedded_devmap: profile_no_devmap,
-                ..site(
-                    display_under_home(&profile.global_config, home),
-                    profile.global_config.clone(),
-                    McpConfigFormat::JsonMcpServers,
-                    Some(claude_host.clone()),
-                )
-            });
-            // Only the copy Claude Code loads: in place for a local-directory
-            // marketplace, else the version its install record names.
-            let install = claude::claude_plugin_install_in(&profile.config_dir);
-            let plugin_host = (install.enabled == Some(true)).then(|| claude_host.clone());
-            for plugin in &install.loaded {
-                let mcp = plugin.dir.join(".mcp.json");
-                if mcp.is_file() {
-                    out.push(McpConfigSite {
-                        plugin: plugin_host.is_some(),
-                        ..site(
-                            mcp.display().to_string(),
-                            mcp,
-                            McpConfigFormat::JsonMcpServers,
-                            plugin_host.clone(),
-                        )
-                    });
-                }
-            }
-            // Enabled non-devmap plugins in this profile (e.g. waylode@* or
-            // gitpulse@*) that may serve embedded `devmap_*` tools.
-            for (plugin_key, mcp) in
-                claude::claude_enabled_other_plugin_mcps_in(&profile.config_dir)
-            {
-                out.push(McpConfigSite {
-                    plugin: true,
-                    profile_disables_embedded_devmap: profile_no_devmap,
-                    ..site(
-                        format!("{plugin_key} ({})", display_under_home(&mcp, home)),
-                        mcp,
-                        McpConfigFormat::JsonMcpServers,
-                        Some(claude_host.clone()),
-                    )
-                });
-            }
-        }
-
-        // Antigravity global config and installed plugins under
-        // `~/.gemini/config/plugins/<plugin>/`.
-        out.push(site(
-            "~/.gemini/config/mcp_config.json".to_string(),
-            home.join(".gemini/config/mcp_config.json"),
-            McpConfigFormat::JsonMcpServers,
-            Some(McpHost::Antigravity),
-        ));
-        let agy_plugins = home.join(".gemini/config/plugins");
-        if let Ok(entries) = std::fs::read_dir(&agy_plugins) {
-            let mut plugin_dirs: Vec<(String, PathBuf)> = entries
-                .flatten()
-                .filter_map(|entry| {
-                    let path = entry.path();
-                    if !path.is_dir() {
-                        return None;
+        for &host in integrate::Host::all() {
+            match host {
+                integrate::Host::Cursor => {
+                    if let Some((path, doc)) = host.user_document(home) {
+                        out.push(site(
+                            doc.rel.to_string(),
+                            path,
+                            mcp_config_format(host, &doc),
+                            Some(McpHost::from_integrate_host(host)),
+                        ));
                     }
-                    let name = entry.file_name().to_str()?.to_string();
-                    Some((name, path))
-                })
-                .collect();
-            plugin_dirs.sort_by(|a, b| a.0.cmp(&b.0));
-            for (name, dir) in plugin_dirs {
-                // Pick at most one MCP manifest per plugin directory so a
-                // plugin shipping both `mcp.json` and `mcp_config.json` for
-                // compatibility does not self-duplicate.
-                if let Some((file_name, mcp)) = ["mcp.json", ".mcp.json", "mcp_config.json"]
-                    .into_iter()
-                    .map(|f| (f, dir.join(f)))
-                    .find(|(_, p)| p.is_file())
-                {
-                    out.push(McpConfigSite {
-                        plugin: true,
-                        ..site(
-                            format!("~/.gemini/config/plugins/{name}/{file_name}"),
-                            mcp,
-                            McpConfigFormat::JsonMcpServers,
-                            Some(McpHost::Antigravity),
-                        )
-                    });
+                }
+                integrate::Host::Claude => {
+                    // Claude Code: scan EVERY profile (`~/.claude`,
+                    // `CLAUDE_CONFIG_DIR`, and sibling `~/.claude-*` profiles
+                    // such as `~/.claude-chandra`).
+                    for profile in claude::claude_profiles(home) {
+                        let claude_host = McpHost::ClaudeCode(profile.host_label.clone());
+                        let profile_no_devmap =
+                            claude_settings_disables_embedded_devmap(&profile.config_dir);
+                        out.push(McpConfigSite {
+                            profile_disables_embedded_devmap: profile_no_devmap,
+                            ..site(
+                                display_under_home(&profile.global_config, home),
+                                profile.global_config.clone(),
+                                McpConfigFormat::JsonMcpServers,
+                                Some(claude_host.clone()),
+                            )
+                        });
+                        // Only the copy Claude Code loads: in place for a
+                        // local-directory marketplace, else the version its
+                        // install record names.
+                        let install = claude::claude_plugin_install_in(&profile.config_dir);
+                        let plugin_host =
+                            (install.enabled == Some(true)).then(|| claude_host.clone());
+                        for plugin in &install.loaded {
+                            let mcp = plugin.dir.join(".mcp.json");
+                            if mcp.is_file() {
+                                out.push(McpConfigSite {
+                                    plugin: plugin_host.is_some(),
+                                    ..site(
+                                        mcp.display().to_string(),
+                                        mcp,
+                                        McpConfigFormat::JsonMcpServers,
+                                        plugin_host.clone(),
+                                    )
+                                });
+                            }
+                        }
+                        // Enabled non-devmap plugins in this profile (e.g.
+                        // waylode@* or gitpulse@*) that may serve embedded
+                        // `devmap_*` tools.
+                        for (plugin_key, mcp) in
+                            claude::claude_enabled_other_plugin_mcps_in(&profile.config_dir)
+                        {
+                            out.push(McpConfigSite {
+                                plugin: true,
+                                profile_disables_embedded_devmap: profile_no_devmap,
+                                ..site(
+                                    format!("{plugin_key} ({})", display_under_home(&mcp, home)),
+                                    mcp,
+                                    McpConfigFormat::JsonMcpServers,
+                                    Some(claude_host.clone()),
+                                )
+                            });
+                        }
+                    }
+                }
+                integrate::Host::Antigravity => {
+                    // Antigravity global config and installed plugins under
+                    // `~/.gemini/config/plugins/<plugin>/`.
+                    if let Some((path, doc)) = host.user_document(home) {
+                        out.push(site(
+                            doc.rel.to_string(),
+                            path,
+                            mcp_config_format(host, &doc),
+                            Some(McpHost::from_integrate_host(host)),
+                        ));
+                    }
+                    let agy_plugins = home.join(".gemini/config/plugins");
+                    if let Ok(entries) = std::fs::read_dir(&agy_plugins) {
+                        let mut plugin_dirs: Vec<(String, PathBuf)> = entries
+                            .flatten()
+                            .filter_map(|entry| {
+                                let path = entry.path();
+                                if !path.is_dir() {
+                                    return None;
+                                }
+                                let name = entry.file_name().to_str()?.to_string();
+                                Some((name, path))
+                            })
+                            .collect();
+                        plugin_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+                        for (name, dir) in plugin_dirs {
+                            // Pick at most one MCP manifest per plugin
+                            // directory so a plugin shipping both `mcp.json`
+                            // and `mcp_config.json` for compatibility does not
+                            // self-duplicate.
+                            if let Some((file_name, mcp)) =
+                                ["mcp.json", ".mcp.json", "mcp_config.json"]
+                                    .into_iter()
+                                    .map(|f| (f, dir.join(f)))
+                                    .find(|(_, p)| p.is_file())
+                            {
+                                out.push(McpConfigSite {
+                                    plugin: true,
+                                    ..site(
+                                        format!("~/.gemini/config/plugins/{name}/{file_name}"),
+                                        mcp,
+                                        McpConfigFormat::JsonMcpServers,
+                                        Some(McpHost::Antigravity),
+                                    )
+                                });
+                            }
+                        }
+                    }
+                }
+                integrate::Host::Codex => {
+                    if let Some((path, doc)) = host.user_document(home) {
+                        out.push(site(
+                            doc.rel.to_string(),
+                            path,
+                            mcp_config_format(host, &doc),
+                            Some(McpHost::from_integrate_host(host)),
+                        ));
+                    }
+                }
+                integrate::Host::OpenCode => {
+                    if let Some((path, doc)) = host.user_document(home) {
+                        let format = mcp_config_format(host, &doc);
+                        out.push(site(
+                            doc.rel.to_string(),
+                            path.clone(),
+                            format,
+                            Some(McpHost::OpenCode),
+                        ));
+                        if let Some(opencode_dir) = path.parent() {
+                            let opencode_jsonc = opencode_dir.join("opencode.jsonc");
+                            if opencode_jsonc.is_file() {
+                                out.push(site(
+                                    "~/.config/opencode/opencode.jsonc".to_string(),
+                                    opencode_jsonc,
+                                    format,
+                                    Some(McpHost::OpenCode),
+                                ));
+                            }
+                        }
+                    }
+                }
+                integrate::Host::Warp => {
+                    // Warp has no user-scoped MCP config; it reads a
+                    // project-scoped bare map passed via `oz agent run --mcp`.
+                    debug_assert!(host.user_document(home).is_none());
                 }
             }
-        }
-
-        // Codex global
-        out.push(site(
-            "~/.codex/config.toml".to_string(),
-            home.join(".codex/config.toml"),
-            McpConfigFormat::TomlMcpServers,
-            Some(McpHost::Codex),
-        ));
-
-        // OpenCode global
-        let opencode_dir = home.join(".config/opencode");
-        out.push(site(
-            "~/.config/opencode/opencode.json".to_string(),
-            opencode_dir.join("opencode.json"),
-            McpConfigFormat::JsonOpenCodeMcp,
-            Some(McpHost::OpenCode),
-        ));
-        let opencode_jsonc = opencode_dir.join("opencode.jsonc");
-        if opencode_jsonc.is_file() {
-            out.push(site(
-                "~/.config/opencode/opencode.jsonc".to_string(),
-                opencode_jsonc,
-                McpConfigFormat::JsonOpenCodeMcp,
-                Some(McpHost::OpenCode),
-            ));
         }
 
         for rel in PLUGIN_BUNDLE_SOURCES {
@@ -424,46 +496,25 @@ fn host_mcp_config_sites(home: Option<&Path>, cwd: &Path) -> Vec<McpConfigSite> 
         }
     }
 
-    // Project-scoped configs
-    out.push(site(
-        ".cursor/mcp.json".to_string(),
-        cwd.join(".cursor").join("mcp.json"),
-        McpConfigFormat::JsonMcpServers,
-        Some(McpHost::Cursor),
-    ));
-    // Claude Code's project scope. A server there connects only once approved
-    // in an interactive session, but `claude -p`, Agent SDK and cloud sessions
-    // load it without asking, so an unapproved one still counts. A rejection
-    // in `disabledMcpjsonServers` blocks it in every mode.
-    out.push(McpConfigSite {
-        claude_project_mcp: true,
-        ..site(
-            ".mcp.json".to_string(),
-            cwd.join(".mcp.json"),
-            McpConfigFormat::JsonMcpServers,
-            Some(McpHost::ClaudeCode("claude-code".to_string())),
-        )
-    });
-    out.push(site(
-        ".agents/mcp_config.json".to_string(),
-        cwd.join(".agents").join("mcp_config.json"),
-        McpConfigFormat::JsonMcpServers,
-        Some(McpHost::Antigravity),
-    ));
-    out.push(site(
-        ".codex/config.toml".to_string(),
-        cwd.join(".codex").join("config.toml"),
-        McpConfigFormat::TomlMcpServers,
-        Some(McpHost::Codex),
-    ));
-    out.push(site(
-        "opencode.json".to_string(),
-        cwd.join("opencode.json"),
-        McpConfigFormat::JsonOpenCodeMcp,
-        Some(McpHost::OpenCode),
-    ));
+    // Project-scoped configs derived from the shared `integrate::Host` table.
+    // Claude Code's project scope connects only once approved in an interactive
+    // session, but `claude -p`, Agent SDK and cloud sessions load it without
+    // asking, so an unapproved one still counts; a rejection in
+    // `disabledMcpjsonServers` blocks it in every mode.
+    for &host in integrate::Host::all() {
+        let doc = host.project_document();
+        out.push(McpConfigSite {
+            claude_project_mcp: matches!(host, integrate::Host::Claude),
+            ..site(
+                doc.rel.to_string(),
+                root.join(doc.rel),
+                mcp_config_format(host, &doc),
+                Some(McpHost::from_integrate_host(host)),
+            )
+        });
+    }
     for rel in PLUGIN_BUNDLE_SOURCES {
-        let path = cwd.join(rel);
+        let path = root.join(rel);
         if path.is_file() {
             out.push(site(
                 rel.to_string(),
@@ -526,9 +577,28 @@ impl HostEntries {
     }
 }
 
+fn json_command_and_args(entry: &serde_json::Value) -> Vec<String> {
+    let mut words: Vec<String> = entry
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .into_iter()
+        .collect();
+    words.extend(
+        entry
+            .get("args")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::to_string),
+    );
+    words
+}
+
 /// Every `devmap` launch an existing host entry makes: MCP documents, Codex's
-/// `config.toml`, and the hook handlers in Cursor's `hooks.json` and Claude
-/// Code's settings files.
+/// `config.toml` and plugin hooks, OpenCode's plugin module, and the hook
+/// handlers in Cursor's `hooks.json` and Claude Code's settings files.
 fn host_devmap_entries(home: Option<&Path>, cwd: &Path) -> HostEntries {
     let mut found = HostEntries::default();
     for site in host_mcp_config_sites(home, cwd) {
@@ -547,26 +617,25 @@ fn host_devmap_entries(home: Option<&Path>, cwd: &Path) -> HostEntries {
                 let Some(entry) = value.pointer("/mcpServers/devmap") else {
                     continue;
                 };
-                let mut words: Vec<String> = entry
-                    .get("command")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string)
-                    .into_iter()
-                    .collect();
-                words.extend(
-                    entry
-                        .get("args")
-                        .and_then(serde_json::Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(serde_json::Value::as_str)
-                        .map(str::to_string),
-                );
                 found.entries.push(HostEntry {
                     at: site.path.display().to_string(),
                     rewrite,
                     hook: false,
-                    words,
+                    words: json_command_and_args(entry),
+                });
+            }
+            McpConfigFormat::JsonBareMap => {
+                let Some(value) = found.read_json(&site.path) else {
+                    continue;
+                };
+                let Some(entry) = value.pointer("/devmap") else {
+                    continue;
+                };
+                found.entries.push(HostEntry {
+                    at: site.path.display().to_string(),
+                    rewrite,
+                    hook: false,
+                    words: json_command_and_args(entry),
                 });
             }
             McpConfigFormat::TomlMcpServers => {
@@ -647,8 +716,13 @@ fn host_devmap_entries(home: Option<&Path>, cwd: &Path) -> HostEntries {
             }
         }
     }
-    let mut hook_files: Vec<(PathBuf, &'static str)> =
-        vec![(cwd.join(".cursor").join("hooks.json"), "cursor")];
+    let mut hook_files: Vec<(PathBuf, &'static str)> = vec![
+        (cwd.join(".cursor").join("hooks.json"), "cursor"),
+        (
+            cwd.join(".codex-plugin").join("hooks").join("hooks.json"),
+            "codex",
+        ),
+    ];
     for name in ["settings.json", "settings.local.json"] {
         hook_files.push((cwd.join(".claude").join(name), "claude"));
     }
@@ -677,7 +751,179 @@ fn host_devmap_entries(home: Option<&Path>, cwd: &Path) -> HostEntries {
             });
         }
     }
+    for state_rel in [".devcouncil", ".devmap"] {
+        let plugin_path = cwd
+            .join(state_rel)
+            .join("integrations")
+            .join("opencode_devmap_plugin.mjs");
+        let Some(text) = found.read(&plugin_path) else {
+            continue;
+        };
+        match extract_opencode_spawn_sync_executables(&text) {
+            Ok(executables) => {
+                for exe in executables {
+                    found.entries.push(HostEntry {
+                        at: plugin_path.display().to_string(),
+                        rewrite: "opencode",
+                        hook: false,
+                        words: vec![exe],
+                    });
+                }
+            }
+            Err(reason) => found.unchecked.push(format!(
+                "could not check {}: {reason}",
+                plugin_path.display()
+            )),
+        }
+    }
     found
+}
+
+/// Extract the executable string literal from every `spawnSync(...)` call in
+/// an OpenCode DevMap plugin module.
+///
+/// Fails closed with `Err` if no `spawnSync(...)` call is found or if any
+/// `spawnSync(...)` call passes a non-literal or malformed first argument, so
+/// unreadable or tampered plugin modules are never reported clean.
+fn extract_opencode_spawn_sync_executables(source: &str) -> Result<Vec<String>, String> {
+    let bytes = source.as_bytes();
+    let mut executables = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                let mut closed = false;
+                while i + 1 < bytes.len() {
+                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        i += 2;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return Err("unterminated block comment in OpenCode plugin".to_string());
+                }
+            }
+            b'"' | b'\'' | b'`' => {
+                let quote = bytes[i];
+                i += 1;
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return Err("unterminated string literal in OpenCode plugin".to_string());
+                }
+            }
+            b's' if source[i..].starts_with("spawnSync")
+                && (i == 0 || !is_js_ident_char(bytes[i - 1]))
+                && (i + "spawnSync".len() == bytes.len()
+                    || !is_js_ident_char(bytes[i + "spawnSync".len()])) =>
+            {
+                let mut j = i + "spawnSync".len();
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'(' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    let (exe, next) = parse_js_string_literal(source, j)?;
+                    executables.push(exe);
+                    i = next;
+                } else {
+                    i += "spawnSync".len();
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    if executables.is_empty() {
+        return Err("no spawnSync(...) call found in OpenCode plugin".to_string());
+    }
+    Ok(executables)
+}
+
+fn is_js_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn parse_js_string_literal(source: &str, start: usize) -> Result<(String, usize), String> {
+    let bytes = source.as_bytes();
+    if start >= bytes.len() {
+        return Err("unexpected end of file in spawnSync call".to_string());
+    }
+    match bytes[start] {
+        b'"' => {
+            let mut i = start + 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    let literal = &source[start..=i];
+                    let parsed: String = serde_json::from_str(literal).map_err(|error| {
+                        format!("malformed string literal in spawnSync call ({error})")
+                    })?;
+                    return Ok((parsed, i + 1));
+                }
+                i += 1;
+            }
+            Err("unterminated double-quoted string literal in spawnSync call".to_string())
+        }
+        b'\'' => {
+            let mut out = String::new();
+            let mut chars = source[start + 1..].char_indices();
+            while let Some((offset, c)) = chars.next() {
+                match c {
+                    '\'' => return Ok((out, start + 1 + offset + 1)),
+                    '\\' => {
+                        let Some((_, esc)) = chars.next() else {
+                            return Err(
+                                "unterminated escape in single-quoted spawnSync string".to_string()
+                            );
+                        };
+                        match esc {
+                            '\'' => out.push('\''),
+                            '"' => out.push('"'),
+                            '\\' => out.push('\\'),
+                            'n' => out.push('\n'),
+                            'r' => out.push('\r'),
+                            't' => out.push('\t'),
+                            other => {
+                                out.push('\\');
+                                out.push(other);
+                            }
+                        }
+                    }
+                    other => out.push(other),
+                }
+            }
+            Err("unterminated single-quoted string literal in spawnSync call".to_string())
+        }
+        _ => Err("spawnSync executable argument is not a static string literal".to_string()),
+    }
 }
 
 fn collect_hook_commands(value: &serde_json::Value, out: &mut Vec<String>) {
@@ -927,6 +1173,13 @@ fn read_devmap_command_from_site(site: &McpConfigSite) -> Option<String> {
                 .as_str()
                 .map(str::to_string)
         }
+        McpConfigFormat::JsonBareMap => {
+            let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+            value
+                .pointer("/devmap/command")?
+                .as_str()
+                .map(str::to_string)
+        }
         McpConfigFormat::TomlMcpServers => {
             let table: toml::Table = text.parse().ok()?;
             table
@@ -1165,6 +1418,42 @@ fn entry_disabled_json(entry: &serde_json::Value, is_opencode: bool) -> bool {
         || (is_opencode && entry.get("enabled").and_then(serde_json::Value::as_bool) == Some(false))
 }
 
+fn detect_json_server_map_providers(
+    servers: &serde_json::Map<String, serde_json::Value>,
+    site: &McpConfigSite,
+    found: &mut Vec<DetectedProvider>,
+) {
+    for (name, entry) in servers {
+        if entry_disabled_json(entry, false) {
+            continue;
+        }
+        let command = entry.get("command").and_then(serde_json::Value::as_str);
+        let args: Vec<&str> = entry
+            .get("args")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        if name == claude::MCP_SERVER_NAME && (args.contains(&"mcp") || command.is_some()) {
+            found.push(DetectedProvider {
+                server_name: name.clone(),
+                pinned: integrate::entry_is_pinned(entry),
+                embedded: false,
+            });
+        } else if command.is_some_and(|cmd| command_is_embedded_devmap_host(cmd, &args))
+            && !site.profile_disables_embedded_devmap
+            && !env_disables_embedded_devmap_json(entry)
+        {
+            found.push(DetectedProvider {
+                server_name: name.clone(),
+                pinned: false,
+                embedded: true,
+            });
+        }
+    }
+}
+
 fn detect_devmap_providers(site: &McpConfigSite) -> Vec<DetectedProvider> {
     let Ok(text) = integrate::read_host_config(&site.path) else {
         return Vec::new();
@@ -1181,35 +1470,16 @@ fn detect_devmap_providers(site: &McpConfigSite) -> Vec<DetectedProvider> {
             else {
                 return Vec::new();
             };
-            for (name, entry) in servers {
-                if entry_disabled_json(entry, false) {
-                    continue;
-                }
-                let command = entry.get("command").and_then(serde_json::Value::as_str);
-                let args: Vec<&str> = entry
-                    .get("args")
-                    .and_then(serde_json::Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(serde_json::Value::as_str)
-                    .collect();
-                if name == claude::MCP_SERVER_NAME && (args.contains(&"mcp") || command.is_some()) {
-                    found.push(DetectedProvider {
-                        server_name: name.clone(),
-                        pinned: integrate::entry_is_pinned(entry),
-                        embedded: false,
-                    });
-                } else if command.is_some_and(|cmd| command_is_embedded_devmap_host(cmd, &args))
-                    && !site.profile_disables_embedded_devmap
-                    && !env_disables_embedded_devmap_json(entry)
-                {
-                    found.push(DetectedProvider {
-                        server_name: name.clone(),
-                        pinned: false,
-                        embedded: true,
-                    });
-                }
-            }
+            detect_json_server_map_providers(servers, site, &mut found);
+        }
+        McpConfigFormat::JsonBareMap => {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                return Vec::new();
+            };
+            let Some(servers) = value.as_object() else {
+                return Vec::new();
+            };
+            detect_json_server_map_providers(servers, site, &mut found);
         }
         McpConfigFormat::TomlMcpServers => {
             let Ok(table) = text.parse::<toml::Table>() else {
@@ -1312,10 +1582,9 @@ fn detect_devmap_providers(site: &McpConfigSite) -> Vec<DetectedProvider> {
 /// `not_loaded` holds documents that name the server but that no host loads as
 /// they stand (a plugin bundle source, a disabled plugin, a project server
 /// rejected by `disabledMcpjsonServers`).
-pub(crate) fn mcp_registration_inventory() -> serde_json::Value {
+pub(crate) fn mcp_registration_inventory(root: &Path) -> serde_json::Value {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    mcp_registration_inventory_for(home.as_deref(), &cwd)
+    mcp_registration_inventory_for(home.as_deref(), root)
 }
 
 fn mcp_registration_inventory_for(home: Option<&Path>, cwd: &Path) -> serde_json::Value {
@@ -1367,8 +1636,8 @@ fn mcp_registration_inventory_of(
     serde_json::json!({ "global": global, "pinned": pinned, "not_loaded": not_loaded })
 }
 
-pub(crate) fn duplicate_mcp_registration_warning() -> Option<String> {
-    duplicate_registration_message(&mcp_registration_inventory())
+pub(crate) fn duplicate_mcp_registration_warning(root: &Path) -> Option<String> {
+    duplicate_registration_message(&mcp_registration_inventory(root))
 }
 
 /// A duplicate is one host/profile loading `devmap_*` tools more than once — a
@@ -1380,7 +1649,7 @@ pub(crate) fn duplicate_mcp_registration_warning() -> Option<String> {
 ///
 /// Pinned (`--root`/`--db`) entries count beside an enabled plugin or embedded
 /// provider, because neither collapses with a standalone `devmap` entry.
-fn duplicate_registration_message(inventory: &serde_json::Value) -> Option<String> {
+pub(crate) fn duplicate_registration_message(inventory: &serde_json::Value) -> Option<String> {
     let rows = |key: &str| {
         inventory
             .get(key)
@@ -2615,5 +2884,57 @@ mod tests {
             "settings.json env WAYLODE_MCP_NO_DEVMAP=1 should suppress embedded duplicate: {inv_after}"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extract_opencode_spawn_sync_handles_literals_and_fails_closed() {
+        let valid_double = r#"
+// spawnSync("ignored-in-comment")
+/* spawnSync("ignored-in-block-comment") */
+import { spawnSync } from "node:child_process";
+export const Hook = async () => ({
+  "tool.execute.after": async () => {
+    spawnSync("/usr/local/bin/devmap", ["--root", projectRoot, "hook", "post-tool-use"]);
+  },
+});
+"#;
+        assert_eq!(
+            extract_opencode_spawn_sync_executables(valid_double).unwrap(),
+            vec!["/usr/local/bin/devmap"]
+        );
+
+        let valid_single = r#"child_process.spawnSync('./devmap', ['hook']);"#;
+        assert_eq!(
+            extract_opencode_spawn_sync_executables(valid_single).unwrap(),
+            vec!["./devmap"]
+        );
+
+        assert!(extract_opencode_spawn_sync_executables("// no call here").is_err());
+        assert!(extract_opencode_spawn_sync_executables("spawnSync(cmd, [])").is_err());
+        assert!(extract_opencode_spawn_sync_executables("spawnSync(`${dir}/devmap`, [])").is_err());
+        assert!(extract_opencode_spawn_sync_executables("spawnSync(\"unterminated").is_err());
+    }
+
+    #[test]
+    fn host_mcp_config_sites_covers_every_integrate_host_including_warp() {
+        let root = Path::new("/tmp/project-root");
+        let sites = host_mcp_config_sites(None, root);
+        let warp_site = sites
+            .iter()
+            .find(|s| s.host == Some(McpHost::Warp))
+            .expect("Warp project site must be present");
+        assert_eq!(warp_site.format, McpConfigFormat::JsonBareMap);
+        assert_eq!(
+            warp_site.path,
+            root.join(".devcouncil/integrations/warp-mcp.json")
+        );
+        for &host in integrate::Host::all() {
+            let expected = McpHost::from_integrate_host(host);
+            assert!(
+                sites.iter().any(|s| s.host.as_ref() == Some(&expected)),
+                "missing project site for host {:?}",
+                host
+            );
+        }
     }
 }
