@@ -1125,3 +1125,313 @@ fn pruning_a_generation_takes_its_digests_with_it() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn explain_plan(conn: &Connection, sql: &str, params: &[&dyn rusqlite::ToSql]) -> String {
+    let mut stmt = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .unwrap_or_else(|e| panic!("EXPLAIN QUERY PLAN failed for `{sql}`: {e}"));
+    let details: Vec<String> = stmt
+        .query_map(params, |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    details.join(" | ")
+}
+
+/// EXPLAIN QUERY PLAN confirms that incremental diff queries, global live-row
+/// counts, and incremental `unresolved_texts` point lookups use indexes rather
+/// than full table scans.
+#[test]
+fn incremental_queries_use_expected_indexes_without_table_scans() {
+    let dir = tmp_dir("v31-explain-query-plan");
+    let db = dir.join("index.sqlite");
+    let store = Store::open(&db).unwrap();
+    let files = tree(0, 4);
+    let (extractions, resolution, analysis) = pipeline(&files);
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .unwrap();
+
+    let conn = Connection::open(&db).unwrap();
+
+    let edge_diff_plan = explain_plan(
+        &conn,
+        "SELECT edge_id, source_file_id, target_file_id, source_symbol,
+                target_symbol, edge_kind, confidence, resolution, candidate_total
+         FROM edge_rows
+         WHERE source_file_id IN (?1) AND valid_to IS NULL",
+        &[&1i64],
+    );
+    assert!(
+        edge_diff_plan.contains("USING INDEX idx_edge_rows_source"),
+        "expected edge diff query to use idx_edge_rows_source, got: {edge_diff_plan}"
+    );
+
+    let unresolved_diff_plan = explain_plan(
+        &conn,
+        "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
+                reason_id, classification_id, receiver
+         FROM unresolved_rows
+         WHERE source_file_id IN (?1) AND valid_to IS NULL",
+        &[&1i64],
+    );
+    assert!(
+        unresolved_diff_plan.contains("USING INDEX idx_unresolved_rows_live_source"),
+        "expected unresolved diff query to use idx_unresolved_rows_live_source, got: {unresolved_diff_plan}"
+    );
+
+    let edge_total_plan = explain_plan(&conn, "SELECT COUNT(*) FROM edge_rows", &[]);
+    assert!(
+        edge_total_plan.contains("USING COVERING INDEX"),
+        "expected edge_rows total count to use a covering index, got: {edge_total_plan}"
+    );
+
+    let edge_closed_plan = explain_plan(
+        &conn,
+        "SELECT COUNT(*) FROM edge_rows WHERE valid_to IS NOT NULL",
+        &[],
+    );
+    assert!(
+        edge_closed_plan.contains("USING COVERING INDEX idx_edge_rows_closed"),
+        "expected edge_rows closed count to use idx_edge_rows_closed, got: {edge_closed_plan}"
+    );
+
+    let unresolved_total_plan = explain_plan(&conn, "SELECT COUNT(*) FROM unresolved_rows", &[]);
+    assert!(
+        unresolved_total_plan.contains("USING COVERING INDEX"),
+        "expected unresolved_rows total count to use a covering index, got: {unresolved_total_plan}"
+    );
+
+    let unresolved_closed_plan = explain_plan(
+        &conn,
+        "SELECT COUNT(*) FROM unresolved_rows WHERE valid_to IS NOT NULL",
+        &[],
+    );
+    assert!(
+        unresolved_closed_plan.contains("USING COVERING INDEX idx_unresolved_rows_closed"),
+        "expected unresolved_rows closed count to use idx_unresolved_rows_closed, got: {unresolved_closed_plan}"
+    );
+
+    let text_lookup_plan = explain_plan(
+        &conn,
+        "SELECT id FROM unresolved_texts WHERE text = ?1",
+        &[&"unresolved"],
+    );
+    assert!(
+        text_lookup_plan.contains("SEARCH unresolved_texts USING COVERING INDEX"),
+        "expected unresolved_texts lookup to use its UNIQUE(text) autoindex, got: {text_lookup_plan}"
+    );
+
+    // Confirm v31 store maintains v30 reader compatibility floor.
+    let version: i32 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    let floor: i32 = conn
+        .query_row(
+            "SELECT min_reader_schema FROM reader_compat WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, 31);
+    assert_eq!(floor, 30);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Deleting rows from only `edge_rows` or only `unresolved_rows` independently
+/// triggers each table's global live-count mismatch fallback and restores full
+/// equivalence.
+#[test]
+fn isolated_edge_or_unresolved_deletions_trigger_mismatch_fallback() {
+    for delete_edges_only in [true, false] {
+        let label = if delete_edges_only {
+            "v31-edge-only-mismatch"
+        } else {
+            "v31-unresolved-only-mismatch"
+        };
+        let dir = tmp_dir(label);
+        let db = dir.join("index.sqlite");
+        let store = Store::open(&db).unwrap();
+        let files = tree(0, 4);
+
+        let (extractions, resolution, analysis) = pipeline(&files);
+        let g1 = store
+            .save_generation(&extractions, &resolution, &analysis)
+            .unwrap();
+        let expected = rows_at(&db, g1);
+
+        {
+            let conn = Connection::open(&db).unwrap();
+            let deleted = if delete_edges_only {
+                conn.execute(
+                    "DELETE FROM edge_rows WHERE edge_id IN (
+                       SELECT e.edge_id FROM edge_rows e
+                        JOIN paths p ON p.id = e.source_file_id
+                       WHERE e.valid_to IS NULL AND p.path <> 'mod_0.py' LIMIT 2)",
+                    [],
+                )
+                .unwrap()
+            } else {
+                conn.execute(
+                    "DELETE FROM unresolved_rows WHERE unresolved_id IN (
+                       SELECT u.unresolved_id FROM unresolved_rows u
+                         JOIN paths p ON p.id = u.source_file_id
+                        WHERE u.valid_to IS NULL AND p.path <> 'mod_0.py' LIMIT 2)",
+                    [],
+                )
+                .unwrap()
+            };
+            assert_eq!(deleted, 2);
+        }
+
+        let g2 = store
+            .save_generation_with_opts(
+                &extractions,
+                &resolution,
+                &analysis,
+                GenerationWriteOpts {
+                    affected_paths: vec!["mod_0.py".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let served = rows_at(&db, g2);
+        assert_eq!(
+            served, expected,
+            "{label}: global count mismatch fallback must restore all deleted rows"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// Large incremental batches (>500 changed files chunked into bounded `IN (...)`
+/// queries, and >50% changed files falling back to a full scan) produce the
+/// exact same store as `verify_every_row: true`.
+#[test]
+fn large_batch_chunked_in_and_majority_fallback_match_full_comparison() {
+    let dir = tmp_dir("v31-large-batch");
+    let scoped_db = dir.join("scoped.sqlite");
+    let full_db = dir.join("full.sqlite");
+    let scoped = Store::open(&scoped_db).unwrap();
+    let full = Store::open(&full_db).unwrap();
+
+    // 1,100 synthetic files: 520 changed exercises chunked `IN (...)` (>500, <=50%),
+    // then 700 changed exercises the >50% full-scan fallback.
+    let total_files = 1_100usize;
+    let base_extractions: Vec<_> = (0..total_files)
+        .map(|i| {
+            extract_file(
+                &format!("f_{i}.py"),
+                &format!("def fn_{i}():\n    return {i}\n"),
+            )
+        })
+        .collect();
+
+    let build_resolution = |mutated_count: usize, tag: &str| -> ResolutionResult {
+        let mut edges = Vec::with_capacity(total_files);
+        let mut unresolved = Vec::with_capacity(total_files);
+        for i in 0..total_files {
+            let src = format!("f_{i}.py");
+            let tgt = format!("f_{}.py", (i + 1) % total_files);
+            let suffix = if i < mutated_count { tag } else { "v0" };
+            edges.push(ResolvedEdge::resolved(
+                src.clone(),
+                tgt.clone(),
+                format!("{src}::fn_{i}"),
+                format!("{tgt}::fn_{}_{suffix}", (i + 1) % total_files),
+                EdgeKind::Calls,
+                Arc::new(Resolution::ImportScoped {
+                    target_symbol: format!("fn_{}", (i + 1) % total_files),
+                    target_file: tgt,
+                    imported_from: format!("f_{}", (i + 1) % total_files),
+                }),
+                None,
+            ));
+            unresolved.push(UnresolvedReference {
+                source_file: src.clone(),
+                source_symbol: format!("{src}::fn_{i}"),
+                callee_name: format!("missing_{i}_{suffix}"),
+                kind: UnresolvedKind::Call,
+                resolution: Resolution::Unresolved {
+                    reason: format!("no target for {i} ({suffix})"),
+                },
+                class: UnresolvedClass::Unresolved,
+                receiver: None,
+                site: None,
+            });
+        }
+        ResolutionResult {
+            edges,
+            receiver_types: Default::default(),
+            reexport_chains: Default::default(),
+            unresolved,
+        }
+    };
+
+    let r0 = build_resolution(0, "v0");
+    let a0 = analyze(&base_extractions, &r0);
+    scoped.save_generation(&base_extractions, &r0, &a0).unwrap();
+    full.save_generation(&base_extractions, &r0, &a0).unwrap();
+
+    // Batch 1: 520 of 1,100 files change (> 500 chunk size, <= 50% of files).
+    let r1 = build_resolution(520, "v1");
+    let a1 = analyze(&base_extractions, &r1);
+    let g1_scoped = scoped
+        .save_generation_with_opts(
+            &base_extractions,
+            &r1,
+            &a1,
+            GenerationWriteOpts {
+                affected_paths: vec!["f_0.py".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let g1_full = full
+        .save_generation_with_opts(
+            &base_extractions,
+            &r1,
+            &a1,
+            GenerationWriteOpts {
+                affected_paths: vec!["f_0.py".into()],
+                verify_every_row: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(rows_at(&scoped_db, g1_scoped), rows_at(&full_db, g1_full));
+    assert_eq!(ranged_rows(&scoped_db), ranged_rows(&full_db));
+
+    // Batch 2: 700 of 1,100 files change (> 50% of files -> full-scan fallback).
+    let r2 = build_resolution(700, "v2");
+    let a2 = analyze(&base_extractions, &r2);
+    let g2_scoped = scoped
+        .save_generation_with_opts(
+            &base_extractions,
+            &r2,
+            &a2,
+            GenerationWriteOpts {
+                affected_paths: vec!["f_0.py".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let g2_full = full
+        .save_generation_with_opts(
+            &base_extractions,
+            &r2,
+            &a2,
+            GenerationWriteOpts {
+                affected_paths: vec!["f_0.py".into()],
+                verify_every_row: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(rows_at(&scoped_db, g2_scoped), rows_at(&full_db, g2_full));
+    assert_eq!(ranged_rows(&scoped_db), ranged_rows(&full_db));
+
+    let _ = fs::remove_dir_all(&dir);
+}
