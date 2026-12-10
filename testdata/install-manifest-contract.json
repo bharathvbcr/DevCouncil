@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "prefix": "/home/user/.local",
+  "updated_at": "2026-12-09T20:00:00Z",
+  "binaries": {
+    "host": {
+      "binary": "devcouncil",
+      "path": "/home/user/.local/bin/devcouncil",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "version": "0.2.5",
+      "aliases": [
+        "devc",
+        "dev"
+      ],
+      "installed_at": "2026-12-09T20:00:00Z",
+      "source": "/home/user/src/DevCouncil"
+    },
+    "devmap": {
+      "binary": "devmap",
+      "path": "/home/user/.local/bin/devmap",
+      "sha256": "a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3",
+      "version": "0.2.5",
+      "aliases": [
+        "devc-map",
+        "dc-map"
+      ],
+      "installed_at": "2026-12-09T20:00:00Z",
+      "source": "https://github.com/bharathvbcr/DevCouncil.git",
+      "ref": "tag v0.2.5"
+    }
+  },
+  "disabled": [
+    "dcgrep"
+  ],
+  "workspaces": {
+    "/home/user/work/app": {
+      "path": "/home/user/work/app",
+      "hosts": [
+        "claude",
+        "cursor"
+      ],
+      "skills_hashes": {
+        ".claude/skills/devmap-explore/SKILL.md": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "agents_hashes": {
+        ".agents/devcouncil-reviewer.md": "2222222222222222222222222222222222222222222222222222222222222222"
+      },
+      "last_converged_at": "2026-12-09T20:00:00Z"
+    }
+  },
+  "host_configs": {
+    "cursor:/home/user/work/app/.cursor/mcp.json": {
+      "host": "cursor",
+      "config_path": "/home/user/work/app/.cursor/mcp.json",
+      "binary_path": "/home/user/.local/bin/devmap",
+      "workspace": "/home/user/work/app",
+      "updated_at": "2026-12-09T20:00:00Z"
+    }
+  },
+  "plugins": {
+    "claude-code:/home/user/.claude/plugins/cache/devcouncil/devmap/0.2.5": {
+      "profile": "claude-code",
+      "dir": "/home/user/.claude/plugins/cache/devcouncil/devmap/0.2.5",
+      "version": "0.2.5",
+      "content_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+      "origin": "install_record",
+      "updated_at": "2026-12-09T20:00:00Z"
+    }
+  }
+}

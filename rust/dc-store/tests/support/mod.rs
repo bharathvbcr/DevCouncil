@@ -65,7 +65,7 @@ pub fn dcstore(db: &Path, args: &[&str]) -> Reply {
 /// creates one.
 pub fn seeded(name: &str) -> PathBuf {
     let db = temp_dir(name).join("state.sqlite");
-    let reply = dcstore(&db, &["ready"]);
+    let reply = dcstore(&db, &["local-repository"]);
     assert_eq!(reply.code, 0, "seeding the store: {}", reply.stdout);
     db
 }

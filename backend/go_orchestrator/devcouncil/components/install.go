@@ -154,6 +154,8 @@ type Options struct {
 	// and returns the environment that links the host against it. Unix only;
 	// nil means rust/gusset-engine/cgo-env.sh.
 	CgoEnv func(src string) ([]string, error)
+	// SkipConverge skips post-install converge when true.
+	SkipConverge bool
 }
 
 func (o Options) runner() Runner {
@@ -462,7 +464,7 @@ func Install(cs []Component, o Options) error {
 		return err
 	}
 	src := o.source()
-	st, err := LoadState(prefix)
+	m, err := LoadManifest(prefix)
 	if err != nil {
 		return err
 	}
@@ -478,13 +480,18 @@ func Install(cs []Component, o Options) error {
 		rustFrom = Origin{Source: PublicGit, Ref: ref.String()}
 	}
 
+	hostVer := o.HostVersion
+	if hostVer == "" {
+		hostVer = version.Version
+	}
+
 	var firstErr error
 	var names []string
 	if IncludesHost(cs) {
 		if err := installHost(src, prefix, o); err != nil {
 			return err
 		}
-		st.Record("host", filepath.Join(bindir, hostBinaryName()), Origin{Source: src})
+		m.RecordBinary("host", filepath.Join(bindir, hostBinaryName()), hostVer, Origin{Source: src})
 		names = append(names, hostBinaryName())
 	}
 
@@ -493,22 +500,33 @@ func Install(cs []Component, o Options) error {
 		// A checkout install that stopped part-way still put these on disk;
 		// the receipt must say so or uninstall cannot find them.
 		for _, id := range installed {
-			st.Record(id, filepath.Join(bindir, rustBinaryName(id)), rustFrom)
+			m.RecordBinary(id, filepath.Join(bindir, rustBinaryName(id)), hostVer, rustFrom)
+			st := m.ToLegacyState()
 			st.SetDisabled(id, false)
+			m.Disabled = st.Disabled
 			names = append(names, rustBinaryName(id))
 		}
 		if err != nil {
 			firstErr = err
 		}
 	}
-	if err := SaveState(st); err != nil {
+	if err := SaveManifest(m); err != nil {
 		if firstErr != nil {
-			return fmt.Errorf("%v; also save receipt: %w", firstErr, err)
+			return fmt.Errorf("%v; also save manifest: %w", firstErr, err)
 		}
 		return err
 	}
 	for _, note := range resolutionNotes(bindir, names, o.lookPath()) {
 		console.Errorln(note)
+	}
+	if firstErr == nil && !o.SkipConverge {
+		if _, cerr := Converge(ConvergeOptions{
+			Prefix:       prefix,
+			Runner:       o.Runner,
+			SkipProfiles: o.Runner != nil,
+		}); cerr != nil {
+			console.Errorf("note: post-install converge: %v\n", cerr)
+		}
 	}
 	if firstErr == nil && IncludesHost(cs) {
 		printLocalModelHint()
@@ -534,28 +552,25 @@ func installHost(src, prefix string, o Options) error {
 				return fmt.Errorf("build host: %w", err)
 			}
 		}
-		build := out
-		if runtime.GOOS == "windows" {
-			// Windows will not let go build write over a running
-			// devcouncil.exe, and the one running this install is usually
-			// it. Build in a stage and replace through installAtomic, which
-			// moves a running copy aside.
-			stage, err := os.MkdirTemp("", "devcouncil-host-")
-			if err != nil {
-				return fmt.Errorf("build host: %w", err)
-			}
-			defer os.RemoveAll(stage)
-			build = filepath.Join(stage, hostBinaryName())
-		}
-		if err := run.Run("go", []string{"build", "-o", build, "./cmd/devcouncil"}, mod, env); err != nil {
+		// Always stage in a temporary directory on both Unix and Windows so a
+		// failed build, codesign, or healthCheck never leaves a broken or
+		// partial host binary in $PREFIX/bin.
+		stage, err := os.MkdirTemp("", "devcouncil-host-")
+		if err != nil {
 			return fmt.Errorf("build host: %w", err)
 		}
-		if build != out {
-			if err := installAtomic(build, out); err != nil {
-				return fmt.Errorf("install host: %w", err)
-			}
+		defer os.RemoveAll(stage)
+		staged := filepath.Join(stage, hostBinaryName())
+		if err := run.Run("go", []string{"build", "-o", staged, "./cmd/devcouncil"}, mod, env); err != nil {
+			return fmt.Errorf("build host: %w", err)
 		}
-		signForMacOS(out, run)
+		signForMacOS(staged, run)
+		if err := healthCheck("host", staged, o.prober()); err != nil {
+			return fmt.Errorf("health-check host: %w", err)
+		}
+		if err := installAtomic(staged, out); err != nil {
+			return fmt.Errorf("install host: %w", err)
+		}
 	} else {
 		return o.hostSourceError()
 	}
@@ -631,23 +646,59 @@ func classifyComponentLink(dest, targetBin string) (devLinkKind, error) {
 }
 
 // installRust builds from the checkout when there is one, and otherwise
-// installs from the public repository at ref with cargo. It returns the IDs it
-// put on disk, which a failure part-way through can leave non-empty.
+// installs from the public repository at ref with cargo into a staging root,
+// health-checks each binary, and swaps binaries and aliases atomically.
 func installRust(src, prefix string, ids []string, ref gitRef, o Options) ([]string, error) {
 	if src != "" {
 		return installRustFromCheckout(src, prefix, ids, o)
 	}
+	cs, err := rustComponents(ids)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(prefix, 0o755); err != nil {
+		return nil, err
+	}
+	stageRoot, err := os.MkdirTemp(prefix, ".devcouncil-cargo-stage-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(stageRoot)
+
 	run := o.runner()
-	var installed []string
-	for _, id := range ids {
-		name, args, err := cargoInstallArgs(id, prefix, ref)
+	bindir := filepath.Join(prefix, "bin")
+	stagedBins := make(map[string]string, len(cs))
+	for _, c := range cs {
+		name, args, err := cargoInstallArgs(c.ID, stageRoot, ref)
 		if err != nil {
-			return installed, err
+			return nil, err
 		}
 		if err := run.Run(name, args, "", nil); err != nil {
-			return installed, fmt.Errorf("%s: %w", id, err)
+			return nil, fmt.Errorf("%s: %w", c.ID, err)
 		}
-		installed = append(installed, id)
+		staged := filepath.Join(stageRoot, "bin", rustBinaryName(c.Binary))
+		if _, err := os.Stat(staged); err != nil {
+			return nil, fmt.Errorf("expected %s to exist after cargo install: %w", staged, err)
+		}
+		signForMacOS(staged, run)
+		if err := healthCheck(c.ID, staged, o.prober()); err != nil {
+			return nil, err
+		}
+		stagedBins[c.ID] = staged
+	}
+
+	var installed []string
+	for _, c := range cs {
+		dest := filepath.Join(bindir, rustBinaryName(c.Binary))
+		if err := installAtomic(stagedBins[c.ID], dest); err != nil {
+			return installed, fmt.Errorf("install %s: %w", c.ID, err)
+		}
+		for _, alias := range c.Aliases {
+			if err := installComponentLink(bindir, c.Binary, alias); err != nil {
+				return installed, fmt.Errorf("install %s alias %s: %w", c.ID, alias, err)
+			}
+		}
+		installed = append(installed, c.ID)
 	}
 	return installed, nil
 }

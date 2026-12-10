@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
 const shimPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "devcouncil.js");
-const { resolveBin } = require(shimPath);
+const { resolveBin, checkVersionParity, missingHint } = require(shimPath);
 
 // A fake Windows PATH: the npm layout (sh wrapper, .cmd, .ps1) ahead of the exe.
 const NPM = "C:\\Users\\u\\AppData\\Roaming\\npm";
@@ -337,4 +337,50 @@ test("win32 ~/.local/bin falls back to USERPROFILE when HOME is not win32-absolu
     "C:\\Users\\u\\.local\\bin\\devcouncil.exe",
     "C:\\Users\\u\\.local\\bin\\devcouncil.com",
   ]);
+});
+
+test("missingHint prints valid Unix build instructions instead of plain go build", () => {
+  const unixHint = missingHint(false);
+  assert.match(unixHint, /bash scripts\/install\.sh host/);
+  assert.match(unixHint, /cgo-env\.sh/);
+  assert.match(unixHint, /--root ~\/\.local/);
+  assert.doesNotMatch(unixHint, /go -C backend\/go_orchestrator build/);
+});
+
+test("checkVersionParity warns when install-manifest.json or native version diverges", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "dc-shim-manifest-"));
+  try {
+    const shareDir = path.join(dir, "share", "devcouncil");
+    mkdirSync(shareDir, { recursive: true });
+    writeFileSync(
+      path.join(shareDir, "install-manifest.json"),
+      JSON.stringify({ schema_version: 1, prefix: dir, binaries: { host: { version: "0.2.4" } } }),
+    );
+    const mismatch = checkVersionParity("/usr/local/bin/devcouncil", {
+      expectedVersion: "0.2.5",
+      prefix: dir,
+      platform: "linux",
+    });
+    assert.match(mismatch, /v0\.2\.5/);
+    assert.match(mismatch, /v0\.2\.4/);
+    assert.match(mismatch, /install-manifest\.json/);
+
+    const aligned = checkVersionParity("/usr/local/bin/devcouncil", {
+      expectedVersion: "0.2.4",
+      prefix: dir,
+      platform: "linux",
+    });
+    assert.equal(aligned, null);
+
+    // Falls back to probing native binary when manifest has no host version.
+    const probedMismatch = checkVersionParity("/fake/devcouncil", {
+      expectedVersion: "0.2.5",
+      prefix: path.join(dir, "empty"),
+      platform: "linux",
+      probeVersion: () => "0.2.3",
+    });
+    assert.match(probedMismatch, /v0\.2\.3/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -371,7 +371,7 @@ func TestTheHostIsBuiltWithTheEnginesCgoEnvironment(t *testing.T) {
 	var asked string
 	cs, _ := Resolve([]string{"host"})
 	err := Install(cs, Options{
-		Prefix: t.TempDir(), SourceRoot: src, Runner: r, LookPath: noPath,
+		Prefix: t.TempDir(), SourceRoot: src, Runner: r, Prober: healthyProber{}, LookPath: noPath,
 		CgoEnv: func(root string) ([]string, error) {
 			asked = root
 			return []string{"CGO_ENABLED=1", "CGO_LDFLAGS=-L/engine", "CGO_CFLAGS=-O2 -DDEVCOUNCIL_GUSSET_ENGINE_SHA256=ab"}, nil

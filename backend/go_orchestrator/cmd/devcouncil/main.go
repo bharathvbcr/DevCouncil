@@ -82,6 +82,7 @@ var commands = map[string]func(args []string) int{
 	"search":       runSearch,
 	"install":      components.RunInstall,
 	"uninstall":    components.RunUninstall,
+	"converge":     components.RunConverge,
 	"disable":      runDisable,
 	"enable":       runEnable,
 	"gate":         runGate,
@@ -132,6 +133,8 @@ Usage:
                                    Run the MCP stdio server (tools also accept per-call repo_path/root)
   devcouncil install [names…] [--list] [--json] [--prefix DIR] [--dry-run] [--rev COMMIT]
   devcouncil uninstall [names…] [--yes] [--prefix DIR]
+  devcouncil converge [--dry-run] [--workspace DIR] [--prefix DIR] [--json]
+                                   Reconcile binaries, aliases, workspaces, host MCP configs, skills, agents, and Claude profiles
   devcouncil disable NAME [--prefix DIR]
   devcouncil enable NAME [--prefix DIR]
   devcouncil gate status [--json] [--project-root DIR]

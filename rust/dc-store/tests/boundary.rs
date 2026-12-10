@@ -19,7 +19,7 @@ fn health_refuses_a_database_that_does_not_exist_rather_than_creating_one() {
     let real = dir.join("state.sqlite");
     let typo = dir.join("staet.sqlite");
 
-    let seeded = dcstore(&real, &["ready"]);
+    let seeded = dcstore(&real, &["local-repository"]);
     assert_eq!(seeded.code, 0, "{}", seeded.stdout);
     assert!(dcstore(&real, &["health"]).stdout.contains("\"ok\":true"));
 

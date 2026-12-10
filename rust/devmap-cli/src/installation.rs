@@ -79,6 +79,19 @@ fn hash_binary(
 /// `digests` is passed in rather than opened here because the two callers
 /// differ on one point: `paths` may leave a memo behind and `doctor` may not.
 /// Stating that at the call site keeps the policy where the contract is.
+/// Candidate binary filenames to inspect in each `PATH` directory.
+///
+/// On Windows, `devmap.exe` is the native executable name and must be checked
+/// ahead of extensionless `devmap` shims so `devmap doctor` surfaces shadowing
+/// across `~/.local/bin`, `~/.cargo/bin`, and other `PATH` directories.
+fn path_binary_candidates(dir: &Path, is_windows: bool) -> Vec<PathBuf> {
+    if is_windows {
+        vec![dir.join("devmap.exe"), dir.join("devmap")]
+    } else {
+        vec![dir.join("devmap")]
+    }
+}
+
 pub(crate) fn inventory_devmap_binaries(
     digests: &mut crate::digest_cache::BinaryDigests,
 ) -> anyhow::Result<Vec<serde_json::Value>> {
@@ -92,28 +105,29 @@ pub(crate) fn inventory_devmap_binaries(
             if dir.as_os_str().is_empty() {
                 continue;
             }
-            let candidate = dir.join("devmap");
-            let Ok(resolved) = candidate.canonicalize() else {
-                continue;
-            };
-            let key = resolved.display().to_string();
-            if !seen.insert(key.clone()) {
-                continue;
+            for candidate in path_binary_candidates(&dir, cfg!(windows)) {
+                let Ok(resolved) = candidate.canonicalize() else {
+                    continue;
+                };
+                let key = resolved.display().to_string();
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                let probe = inspect_devmap_identity(&resolved);
+                let hash = hash_binary(&resolved, resolved.is_file(), digests, &mut budget);
+                rows.push(serde_json::json!({
+                    "path": key,
+                    "source": "PATH",
+                    "version": probe.version,
+                    "build_id": probe.build_id,
+                    "probe_error": probe.error,
+                    "probe_status": probe.status,
+                    "sha256": hash.sha256,
+                    "sha256_status": hash.status,
+                    "sha256_error": hash.error,
+                    "exists": true,
+                }));
             }
-            let probe = inspect_devmap_identity(&resolved);
-            let hash = hash_binary(&resolved, resolved.is_file(), digests, &mut budget);
-            rows.push(serde_json::json!({
-                "path": key,
-                "source": "PATH",
-                "version": probe.version,
-                "build_id": probe.build_id,
-                "probe_error": probe.error,
-                "probe_status": probe.status,
-                "sha256": hash.sha256,
-                "sha256_status": hash.status,
-                "sha256_error": hash.error,
-                "exists": true,
-            }));
         }
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -1790,6 +1804,18 @@ struct PluginHealth {
 }
 
 fn plugin_health(home: &Path) -> PluginHealth {
+    let manifest = crate::manifest::default_prefix().and_then(|prefix| {
+        crate::manifest::load_manifest_readonly(&prefix)
+            .ok()
+            .flatten()
+    });
+    plugin_health_with_manifest(home, manifest.as_ref())
+}
+
+fn plugin_health_with_manifest(
+    home: &Path,
+    manifest: Option<&crate::manifest::InstallManifest>,
+) -> PluginHealth {
     let mut issues = Vec::new();
     let mut cleanup = Vec::new();
     let binary_version = env!("CARGO_PKG_VERSION");
@@ -1886,7 +1912,9 @@ fn plugin_health(home: &Path) -> PluginHealth {
             continue;
         }
         match plugin.version.as_deref() {
-            Some(version) if version == binary_version => {}
+            Some(version) if version == binary_version => {
+                check_plugin_content_digest(dir, manifest, &mut issues);
+            }
             Some(version) => issues.push(format!(
                 "{}: installed plugin version {version} does not match binary {binary_version}",
                 dir.display()
@@ -1946,6 +1974,37 @@ fn plugin_health(home: &Path) -> PluginHealth {
         }
     }
 
+    // Also inspect sibling Claude profiles (`~/.claude-*` or `~/.claude` when
+    // `CLAUDE_CONFIG_DIR` points elsewhere) so stale sibling caches are caught.
+    for profile in claude::claude_profiles(home) {
+        if profile.is_active {
+            continue;
+        }
+        let sibling_install = claude::claude_plugin_install_in(&profile.config_dir);
+        for plugin in &sibling_install.loaded {
+            let dir = &plugin.dir;
+            if !dir.is_dir() {
+                issues.push(format!(
+                    "{} ({}): plugin directory does not exist",
+                    dir.display(),
+                    profile.host_label
+                ));
+                continue;
+            }
+            match plugin.version.as_deref() {
+                Some(version) if version == binary_version => {
+                    check_plugin_content_digest(dir, manifest, &mut issues);
+                }
+                Some(version) => issues.push(format!(
+                    "{} ({}): installed plugin version {version} does not match binary {binary_version}",
+                    dir.display(),
+                    profile.host_label
+                )),
+                None => {}
+            }
+        }
+    }
+
     // Codex trust records naming a missing hooks.json.
     let codex_config = home.join(".codex").join("config.toml");
     if let Ok(text) = integrate::read_host_config(&codex_config) {
@@ -1967,6 +2026,40 @@ fn plugin_health(home: &Path) -> PluginHealth {
     }
 
     PluginHealth { issues, cleanup }
+}
+
+fn check_plugin_content_digest(
+    dir: &Path,
+    manifest: Option<&crate::manifest::InstallManifest>,
+    issues: &mut Vec<String>,
+) {
+    let Some(manifest) = manifest else {
+        return;
+    };
+    let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    for rec in manifest.plugins.values() {
+        if rec.content_sha256.is_empty() {
+            continue;
+        }
+        let rec_path = Path::new(&rec.dir);
+        let rec_canonical = rec_path
+            .canonicalize()
+            .unwrap_or_else(|_| rec_path.to_path_buf());
+        if rec_canonical == canonical {
+            if let Ok(actual) = crate::manifest::compute_plugin_content_sha256(dir) {
+                if actual != rec.content_sha256 {
+                    issues.push(format!(
+                        "{}: plugin content digest drifted from install-manifest.json \
+                         (expected {}, got {}); run `devcouncil converge` or `devmap claude plugin`",
+                        dir.display(),
+                        rec.content_sha256,
+                        actual
+                    ));
+                }
+            }
+            break;
+        }
+    }
 }
 
 /// Parse `ps` elapsed time — `[[dd-]hh:]mm:ss` — into a duration.
@@ -2613,6 +2706,95 @@ mod tests {
             duplicate_registration_message(&inv_after),
             None,
             "settings.json env WAYLODE_MCP_NO_DEVMAP=1 should suppress embedded duplicate: {inv_after}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn path_binary_candidates_checks_devmap_exe_on_windows() {
+        let dir = Path::new("/tmp/bin");
+        assert_eq!(
+            path_binary_candidates(dir, true),
+            vec![dir.join("devmap.exe"), dir.join("devmap")]
+        );
+        assert_eq!(path_binary_candidates(dir, false), vec![dir.join("devmap")]);
+    }
+
+    #[test]
+    fn plugin_health_flags_same_version_content_digest_drift() {
+        let base =
+            std::env::temp_dir().join(format!("devmap-plugin-digest-drift-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let home = base.as_path();
+        let version = env!("CARGO_PKG_VERSION");
+        let plugin_dir = home
+            .join(".claude")
+            .join("plugins")
+            .join("cache")
+            .join(claude::MARKETPLACE_NAME)
+            .join(claude::PLUGIN_NAME)
+            .join(version);
+        std::fs::create_dir_all(plugin_dir.join("hooks")).unwrap();
+        std::fs::write(plugin_dir.join("hooks/hooks.json"), r#"{"hooks":{}}"#).unwrap();
+        std::fs::write(plugin_dir.join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+        std::fs::write(
+            home.join(".claude/plugins/installed_plugins.json"),
+            serde_json::json!({
+                "version": 2,
+                "plugins": {
+                    "devmap@devcouncil": [{"scope": "user", "installPath": plugin_dir}]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let original_digest = crate::manifest::compute_plugin_content_sha256(&plugin_dir).unwrap();
+        let mut plugins = std::collections::BTreeMap::new();
+        plugins.insert(
+            format!("claude-code:{}", plugin_dir.display()),
+            crate::manifest::PluginRecord {
+                profile: "claude-code".to_string(),
+                dir: plugin_dir.display().to_string(),
+                version: version.to_string(),
+                content_sha256: original_digest,
+                origin: "install_record".to_string(),
+                updated_at: String::new(),
+            },
+        );
+        let manifest = crate::manifest::InstallManifest {
+            schema_version: crate::manifest::MANIFEST_SCHEMA_VERSION,
+            prefix: home.join(".local").display().to_string(),
+            updated_at: String::new(),
+            binaries: std::collections::BTreeMap::new(),
+            disabled: Vec::new(),
+            workspaces: std::collections::BTreeMap::new(),
+            host_configs: std::collections::BTreeMap::new(),
+            plugins,
+        };
+
+        let clean = plugin_health_with_manifest(home, Some(&manifest));
+        assert!(
+            clean.issues.is_empty(),
+            "clean plugin should have no issues, got: {:?}",
+            clean.issues
+        );
+
+        // Mutate a file inside the same-version plugin cache.
+        std::fs::write(
+            plugin_dir.join(".mcp.json"),
+            r#"{"mcpServers":{"stale":{"command":"old"}}}"#,
+        )
+        .unwrap();
+        let drifted = plugin_health_with_manifest(home, Some(&manifest));
+        assert!(
+            drifted
+                .issues
+                .iter()
+                .any(|msg| msg.contains("content digest drifted")),
+            "expected content digest drift issue, got: {:?}",
+            drifted.issues
         );
         let _ = std::fs::remove_dir_all(&base);
     }

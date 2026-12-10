@@ -43,6 +43,10 @@ fn doctor_report(
     let binaries = inventory_devmap_binaries(&mut digests)?;
     let skew = binaries_skew_warning(&binaries);
     let mismatches = doctor_edge_confidence_mismatches(db, schema_version);
+    let manifest_check = crate::manifest::validate_manifest_against_disk(
+        crate::manifest::default_prefix().as_deref(),
+        root,
+    );
     let mut report = serde_json::json!({
         // `null` when nothing was measured; the warning then says why.
         "edge_confidence_mismatches": mismatches.as_ref().ok(),
@@ -57,6 +61,10 @@ fn doctor_report(
         "binaries": binaries,
         "binary_skew_warning": skew,
         "missing_binary_warning": missing_binary_warning(&binaries),
+        "manifest_path": manifest_check.path,
+        "manifest_status": manifest_check.status,
+        "manifest_diffs": manifest_check.diffs,
+        "manifest_warning": manifest_check.warning,
         "host_command_defect_warning": host_command_defect_warning(
             &std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf()),
         ),

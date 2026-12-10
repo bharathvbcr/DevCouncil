@@ -128,6 +128,49 @@ impl Store {
         Ok(out)
     }
 
+    /// Read-only equivalent of [`Store::ready_tasks`]: observes active leases
+    /// without sweeping expired rows, so it is safe on a `SQLITE_OPEN_READ_ONLY`
+    /// handle and never mutates `.devcouncil/state.sqlite`.
+    pub fn observe_ready_tasks(&self, mode: ReadyMode) -> Result<Vec<ReadyTask>> {
+        if !items_present(&self.conn)? {
+            return Ok(Vec::new());
+        }
+        let observed = self.observe_leases()?;
+        let held: std::collections::HashSet<String> = observed
+            .into_iter()
+            .filter_map(|(lease, state)| match state {
+                crate::LeaseState::Live | crate::LeaseState::BadExpiry(_) => Some(lease.task_id),
+                crate::LeaseState::Expired => None,
+            })
+            .collect();
+        let mut stmt = self.conn.prepare(
+            "SELECT i.id, (SELECT count(*) FROM gaps g WHERE g.task_id = i.id AND g.blocking = 1) AS blocking
+             FROM work_items i
+             WHERE i.deleted = 0 AND i.archived = 0 AND i.status = 'ready'
+               AND i.primary_repository_id = ?1
+             ORDER BY blocking > 0, coalesce(json_extract(i.body, '$.priority'), 2),
+                      coalesce(i.position, 0), i.id",
+        )?;
+        let rows = stmt.query_map(params![workbench::LOCAL_REPOSITORY_ID], |r| {
+            Ok(ReadyTask {
+                id: r.get(0)?,
+                blocking_gap_count: r.get(1)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let task = row?;
+            if held.contains(&task.id) {
+                continue;
+            }
+            if mode == ReadyMode::Enforce && !task.ready_to_checkout() {
+                continue;
+            }
+            out.push(task);
+        }
+        Ok(out)
+    }
+
     /// Refuses a lease on anything that is not live, workable work of this
     /// repository: no such item, an archived one, or one whose status is not
     /// `ready` or `in_progress` (a lapsed lease on a task that was already
