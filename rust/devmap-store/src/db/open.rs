@@ -1,6 +1,6 @@
 use super::{
-    refusal, sidecar_links, GenerationChecks, LazyWalk, ReaderMemory, SidecarLinks, Store,
-    WriterLock, WriterLockWait, CONNECTION_SETUP,
+    refusal, sidecar_links, GenerationChecks, LazyWalk, ReadPool, ReaderMemory, SidecarLinks,
+    Store, WriterLock, WriterLockWait, CONNECTION_SETUP,
 };
 use crate::schema::CURRENT_SCHEMA_VERSION;
 use rusqlite::{Connection, Result, TransactionBehavior};
@@ -233,7 +233,7 @@ impl Store {
         Self::retrying_lost_races(|| Self::open_read_only_once(db_path.as_ref(), memory))
     }
 
-    fn set_reader_memory(conn: &Connection, memory: ReaderMemory) -> Result<()> {
+    pub(super) fn set_reader_memory(conn: &Connection, memory: ReaderMemory) -> Result<()> {
         conn.pragma_update(None, "cache_size", -i64::from(memory.cache_kib))?;
         if memory.mmap_bytes != 0 {
             conn.pragma_update(None, "mmap_size", memory.mmap_bytes as i64)?;
@@ -249,7 +249,12 @@ impl Store {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::set_reader_memory(&conn, memory)
+        Self::set_reader_memory(&conn, memory)?;
+        drop(conn);
+        if let Some(pool) = &self.read_pool {
+            pool.apply_reader_memory(memory)?;
+        }
+        Ok(())
     }
 
     /// The page cache and file mapping this connection is using now, read back
@@ -312,6 +317,7 @@ impl Store {
         conn.busy_timeout(Self::BUSY_TIMEOUT)?;
         let first_read = conn.query_row("PRAGMA user_version", [], |row| row.get(0));
         drop(setup);
+        let mut immutable = false;
         let stamped: i32 = match first_read {
             Ok(version) => version,
             Err(error) if path.is_file() && Self::directory_refused_the_wal(&error) => {
@@ -323,6 +329,7 @@ impl Store {
                      opened immutable, so this reader will not see later writes",
                     path.display()
                 );
+                immutable = true;
                 conn = Self::open_immutable(path)?;
                 conn.busy_timeout(Self::BUSY_TIMEOUT)?;
                 conn.query_row("PRAGMA user_version", [], |row| row.get(0))?
@@ -342,8 +349,18 @@ impl Store {
             Some(damage) if memory.tolerate_full_text_damage => Some(damage.to_string()),
             Some(damage) => return Err(damage),
         };
+        let read_pool = if immutable {
+            None
+        } else {
+            Some(ReadPool::new(
+                path.to_path_buf(),
+                memory,
+                ReadPool::default_cap(),
+            ))
+        };
         Ok(Self {
             conn: Mutex::new(conn),
+            read_pool,
             edge_index: Mutex::new(None),
             generation_counts: Mutex::new(None),
             fts_reachable: Mutex::new(None),
@@ -491,6 +508,7 @@ impl Store {
         // This can only refuse, never admit: `migrate` re-reads the version
         // itself, under the write lock, so a store migrated by another process
         // between these two reads is still handled there.
+        let mut immutable = false;
         let stamped: i32 = match conn.query_row("PRAGMA user_version", [], |row| row.get(0)) {
             Ok(stamped) => stamped,
             // A WAL-mode store in a directory this process cannot write has no
@@ -503,6 +521,7 @@ impl Store {
             // directory is a missing store, and creating one is impossible
             // rather than immutable.
             Err(error) if path.is_file() && Self::directory_refused_the_wal(&error) => {
+                immutable = true;
                 conn = Self::open_immutable(path)?;
                 conn.query_row("PRAGMA user_version", [], |row| row.get(0))?
             }
@@ -533,8 +552,18 @@ impl Store {
         } else {
             Self::validate_schema(&conn)?;
         }
+        let read_pool = if immutable {
+            None
+        } else {
+            Some(ReadPool::new(
+                path.to_path_buf(),
+                ReaderMemory::CURRENT,
+                ReadPool::default_cap(),
+            ))
+        };
         Ok(Self {
             conn: Mutex::new(conn),
+            read_pool,
             edge_index: Mutex::new(None),
             generation_counts: Mutex::new(None),
             fts_reachable: Mutex::new(None),
@@ -1439,6 +1468,7 @@ impl Store {
 
         Ok(Self {
             conn: Mutex::new(conn),
+            read_pool: None,
             edge_index: Mutex::new(None),
             generation_counts: Mutex::new(None),
             fts_reachable: Mutex::new(None),
@@ -1462,6 +1492,7 @@ impl Store {
         Self::migrate(&mut conn, ":memory:")?;
         Ok(Self {
             conn: Mutex::new(conn),
+            read_pool: None,
             edge_index: Mutex::new(None),
             generation_counts: Mutex::new(None),
             fts_reachable: Mutex::new(None),

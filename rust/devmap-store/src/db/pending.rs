@@ -194,7 +194,7 @@ impl Store {
     }
 
     pub fn pending_watermark(&self) -> Result<PendingWatermark> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         Self::pending_watermark_in(&conn)
     }
 
@@ -210,7 +210,7 @@ impl Store {
     /// Check a reader's requested worktree without changing the store.
     pub fn validate_repo_root(&self, root: &Path) -> Result<()> {
         let root = Self::normalized_repo_root(root)?;
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         Self::check_repo_root_in(&conn, &root)
     }
 
@@ -362,7 +362,7 @@ impl Store {
     /// afterwards. An owner that cannot be read is an error, not a pass.
     pub fn refuse_a_live_foreign_owner(&self, root: &Path) -> Result<()> {
         let root = Self::normalized_repo_root(root)?;
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         match Self::repo_root_owner_in(&conn, &root)? {
             RepoRootOwner::Live(owner) => Err(Self::live_owner_refusal(&owner, &root)),
             RepoRootOwner::Unbound | RepoRootOwner::Same | RepoRootOwner::Gone(_) => Ok(()),
@@ -624,7 +624,7 @@ impl Store {
     /// queued. Diagnostic and test-facing: "the queue is stuck" and "the queue
     /// is retrying" look identical from a row count.
     pub fn pending_attempts(&self, path: &str) -> Result<Option<u32>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT attempts FROM pending_paths WHERE path = ?1",
             params![path],
@@ -665,7 +665,7 @@ impl Store {
         self.bind_repo_root(root)?;
         let indexed: BTreeSet<String> = self.latest_file_hashes()?.into_keys().collect();
         let rows: Vec<(String, f64, u32, i64)> = {
-            let conn = lock_conn(&self.conn)?;
+            let conn = self.read_conn()?;
             let mut stmt = conn.prepare(
                 "SELECT path, queued_at, attempts, revision FROM pending_paths ORDER BY path",
             )?;
@@ -839,7 +839,7 @@ impl Store {
     /// `query_source_freshness` refuses to certify over, and a COUNT rather
     /// than a path listing so a deep queue is not read to ask "is it empty".
     pub fn queued_path_count(&self) -> Result<i64> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         conn.query_row("SELECT COUNT(*) FROM pending_paths", [], |row| row.get(0))
     }
 
@@ -854,7 +854,7 @@ impl Store {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT path FROM pending_paths
              WHERE attempts < ?2
@@ -881,7 +881,7 @@ impl Store {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT path, queued_at, pending_paths.revision, pending_state.epoch
              FROM pending_paths CROSS JOIN pending_state

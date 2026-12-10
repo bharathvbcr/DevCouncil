@@ -211,17 +211,15 @@ pub(crate) fn decode_value<'a>(value: ValueRef<'a>, what: &str) -> rusqlite::Res
 
 /// A stored extraction taken off the connection but not yet decoded.
 ///
-/// The cached-read path of an incremental build decodes one document per
-/// unchanged file on rayon, and the connection mutex is held for the SELECT
-/// alone. Taking the bytes under the guard and decoding after it is released
-/// keeps decompression off the mutex exactly as parsing already is.
-#[cfg(feature = "parse")]
+/// The cached-read path of an incremental build and the generation extraction
+/// readers (`latest_extractions_until`, `latest_extraction_for_path`) take the
+/// raw bytes under the connection guard and decode after releasing it, keeping
+/// decompression and JSON parsing off the connection lock and read transaction.
 pub(crate) enum StoredDocument {
     Text(String),
     Frame(Vec<u8>),
 }
 
-#[cfg(feature = "parse")]
 impl StoredDocument {
     pub(crate) fn from_value(value: ValueRef<'_>, what: &str) -> rusqlite::Result<Self> {
         match value {

@@ -274,7 +274,7 @@ impl Store {
 
     /// Most recent builds, newest first. `limit` is clamped to the retention cap.
     pub fn build_history(&self, limit: usize) -> Result<Vec<BuildHistoryRow>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT generation_id, built_at, head_sha, files, symbols, edges,
                     dead_confident, dead_ambiguous, parse_failed, languages_covered,
@@ -313,7 +313,7 @@ impl Store {
     /// rebuilt; a store seeded from a donor carries the donor's row, so it
     /// carries the donor's pair too.
     pub fn latest_generation_identity(&self) -> Result<Option<(u32, f64)>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT id, created_at FROM generations ORDER BY id DESC LIMIT 1",
             [],
@@ -323,7 +323,7 @@ impl Store {
     }
 
     pub fn latest_generation_id(&self) -> Result<Option<u32>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT id FROM generations ORDER BY id DESC LIMIT 1",
             [],
@@ -358,7 +358,7 @@ impl Store {
     /// callers is a different claim depending on whether anything failed to
     /// resolve against it.
     pub fn latest_unresolved(&self, limit: usize) -> Result<Vec<(String, String, String)>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT source_symbol, callee_name, reason
              FROM generation_unresolved
@@ -481,7 +481,7 @@ impl Store {
         unattributed_only: bool,
         limit_per_key: usize,
     ) -> Result<Option<UnresolvedSitesByName>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
             return Ok(None);
         };
@@ -546,7 +546,7 @@ impl Store {
     /// Total unresolved rows across every retained generation. Test-facing:
     /// the point is to prove the table is pruned, not just written.
     pub fn count_unresolved_rows(&self) -> Result<usize> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let count: i64 =
             conn.query_row("SELECT COUNT(*) FROM generation_unresolved", [], |row| {
                 row.get(0)
@@ -566,7 +566,7 @@ impl Store {
     /// rather than mapped to `None`, because "built outside git" and "never
     /// built" are different facts and only one of them warrants a rebuild.
     pub fn latest_generation_head_sha(&self) -> Result<Option<String>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let sha = conn
             .query_row(
                 "SELECT head_sha FROM generations WHERE id = (SELECT max(id) FROM generations)",
@@ -597,7 +597,7 @@ impl Store {
 
     pub fn latest_generation_repo_root(&self) -> Result<Option<String>> {
         if let Some(ref override_root) = self.repo_root_override {
-            let conn = lock_conn(&self.conn)?;
+            let conn = self.read_conn()?;
             return Ok(Self::has_any_generation(&conn)?
                 .then(|| (!override_root.is_empty()).then(|| override_root.clone()))
                 .flatten());
@@ -610,7 +610,7 @@ impl Store {
     /// lease's `source_repo_root`) must be checked against the stored row; the
     /// override is the caller's own opinion and would always agree with itself.
     pub fn stored_latest_generation_repo_root(&self) -> Result<Option<String>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         if let Some(seeded) = Self::seeded_repo_root_in(&conn)? {
             if Self::has_any_generation(&conn)? {
                 return Ok(Some(seeded));
@@ -733,9 +733,9 @@ impl Store {
     /// a resolver-only change (a `RESOLUTION_REUSE_EPOCH` move) defeats all
     /// three. One lock covers both questions, so they read one snapshot.
     pub fn latest_generation_payload_is_current(&self) -> Result<bool> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         // Held per (generation, stamp, age): see `Store::generation_checks`.
-        let stamp = Self::connection_stamp(&conn)?;
+        let stamp = Self::connection_stamp(&conn, conn.conn_id())?;
         let generation: Option<u32> =
             conn.query_row("SELECT max(id) FROM generations", [], |row| row.get(0))?;
         if let (Some(generation), Ok(checks)) = (generation, self.generation_checks.lock()) {
@@ -763,7 +763,7 @@ impl Store {
     /// How the resolver stamp in the latest generation relates to this
     /// binary's `RESOLUTION_REUSE_EPOCH`. Read-only; see [`ResolverStamp`].
     pub fn latest_generation_resolver_stamp(&self) -> Result<ResolverStamp> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         Self::resolver_stamp_on(&conn)
     }
 
@@ -828,7 +828,7 @@ impl Store {
     /// one running now. See [`Self::latest_generation_payload_is_current`] for
     /// the check that also asks the resolver.
     pub fn latest_generation_extraction_is_current(&self) -> Result<bool> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         Self::extraction_is_current_on(&conn)
     }
 
@@ -872,8 +872,8 @@ impl Store {
     /// call. Held per (generation, stamp, age): see
     /// `Store::generation_checks`.
     fn latest_file_hashes_shared(&self) -> Result<std::sync::Arc<BTreeMap<String, u64>>> {
-        let conn = lock_conn(&self.conn)?;
-        let stamp = Self::connection_stamp(&conn)?;
+        let conn = self.read_conn()?;
+        let stamp = Self::connection_stamp(&conn, conn.conn_id())?;
         let snapshot = conn.unchecked_transaction()?;
         let Some(generation) = Self::latest_generation_id_locked(&snapshot)? else {
             return Ok(std::sync::Arc::new(BTreeMap::new()));
@@ -911,7 +911,7 @@ impl Store {
     /// Lets a build decide, before resolving anything, whether the tree it just
     /// scanned is the one already committed.
     pub fn latest_file_hashes(&self) -> Result<BTreeMap<String, u64>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT p.path, f.content_hash
              FROM generation_files f
@@ -932,7 +932,7 @@ impl Store {
     /// bare name, so that is the granularity at which a definition moving can
     /// change another file's resolution.
     pub fn latest_symbol_names_by_file(&self) -> Result<BTreeMap<String, BTreeSet<String>>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT p.path, n.name
              FROM generation_nodes n
@@ -960,7 +960,7 @@ impl Store {
     /// [`Self::all_symbols`]. The generation's `head_sha` travels with the
     /// rows so a mismatch against the SHA the caller asked for is visible.
     pub fn latest_symbols_for_file(&self, path: &str) -> Result<Option<FileSymbolsPage>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
@@ -1009,7 +1009,7 @@ impl Store {
     /// Test-facing: proving incremental output equals cold output needs the
     /// whole edge set, not a count.
     pub fn latest_edges_for_test(&self) -> Result<Vec<String>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT source_symbol, target_symbol, edge_kind, printf('%.5f', confidence)
              FROM generation_edges
@@ -1050,7 +1050,7 @@ impl Store {
     /// for a generation written before the inventory existed, whose rows are
     /// genuinely absent.
     pub fn latest_analysis(&self) -> Result<Option<AnalysisSummary>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
@@ -1289,7 +1289,7 @@ impl Store {
     }
 
     fn search_index_damage_at(&self, whole: bool) -> Result<Option<String>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let snapshot = conn.unchecked_transaction()?;
         let Some(generation) = Self::latest_generation_id_locked(&snapshot)? else {
             return Ok(None);
@@ -1335,7 +1335,7 @@ impl Store {
     /// it per generation. Both decode `AnalysisStatus` through its own derive,
     /// so neither can drift from the writer.
     pub fn latest_analysis_status(&self) -> Result<Option<AnalysisStatus>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         // One snapshot for the generation id and the row it names, for the same
         // reason `status` takes one: resolving the newest generation and then
         // reading its analysis in two separate reads lets a prune between them
@@ -1461,7 +1461,8 @@ impl Store {
                 // The resolver stamp is the one the snapshot read, the same one
                 // every status surface names; only the extraction question is
                 // asked here, so the stamp is read once per status.
-                let extraction = match lock_conn(&self.conn)
+                let extraction = match self
+                    .read_conn()
                     .and_then(|conn| Self::extraction_is_current_on(&conn))
                 {
                     Ok(current) => Ok(current),
@@ -1809,7 +1810,7 @@ generation {latest}; run `devmap status` to re-verify",
             gate: &self.lazy_walk,
             failure: None,
         };
-        let was_poisoned = self.conn.is_poisoned();
+        let was_poisoned = self.is_poisoned();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (sender, receiver) = std::sync::mpsc::channel();
         let outcome = std::thread::scope(|scope| {
@@ -1917,6 +1918,9 @@ generation {latest}; run `devmap status` to re-verify",
         }
         drop(guard);
         self.conn.clear_poison();
+        if let Some(pool) = &self.read_pool {
+            pool.clear_poison();
+        }
     }
 
     /// Mark this store's edits as reported by a live file watcher (or not).
@@ -1944,7 +1948,7 @@ generation {latest}; run `devmap status` to re-verify",
         if self.latest_generation_payload_is_current()? {
             return Ok(None);
         }
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         if !Self::extraction_is_current_on(&conn)? {
             return Ok(Some(
                 "stored extraction payload is obsolete; rebuild with the current analyzer"
@@ -2169,7 +2173,7 @@ generation {latest}; run `devmap status` to re-verify",
     /// store holds a generation and whether edits are queued, without the
     /// counts, payload scan and tree walk [`Self::status`] does.
     pub fn generation_and_pending(&self) -> Result<(Option<u32>, usize)> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let snapshot = conn.unchecked_transaction()?;
         let latest = Self::latest_generation_id_locked(&snapshot)?;
         let pending: usize =
@@ -2182,10 +2186,10 @@ generation {latest}; run `devmap status` to re-verify",
     fn status_snapshot(&self, db_path: &str) -> Result<StoreStatus> {
         #[cfg(test)]
         STATUS_SNAPSHOTS.with(|taken| taken.set(taken.get() + 1));
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         // Read before the snapshot, so a commit by another connection after this
         // point can only make a held answer look older than it is.
-        let stamp = Self::connection_stamp(&conn)?;
+        let stamp = Self::connection_stamp(&conn, conn.conn_id())?;
         // Every number below describes one instant. `status` resolves the
         // latest generation and then counts that generation's nodes and
         // edges in separate statements: without a snapshot those are
@@ -2392,8 +2396,9 @@ generation {latest}; run `devmap status` to re-verify",
     ///
     /// Read before the rows a held answer is computed from, so a commit that
     /// lands in between can only make the answer look older than it is.
-    fn connection_stamp(conn: &rusqlite::Connection) -> Result<ConnectionStamp> {
+    fn connection_stamp(conn: &rusqlite::Connection, conn_id: u64) -> Result<ConnectionStamp> {
         Ok(ConnectionStamp {
+            conn_id,
             data_version: conn.query_row("PRAGMA data_version", [], |row| row.get(0))?,
             changes: conn.total_changes(),
         })
@@ -2573,7 +2578,7 @@ generation {latest}; run `devmap status` to re-verify",
     /// one read for both halves so a writer landing between two reads cannot
     /// pair one generation's refusals with another's over-limit rows.
     pub fn latest_discovery_inventory(&self) -> Result<crate::DiscoveryInventory> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(crate::DiscoveryInventory::default());
         };
@@ -2602,7 +2607,7 @@ generation {latest}; run `devmap status` to re-verify",
 
     /// The latest generation's paths excluded by [`devmap_extract::PathPolicy`].
     pub fn latest_excluded_by_policy(&self) -> Result<Vec<DiscoveryRefusal>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(Vec::new());
         };
@@ -2626,7 +2631,7 @@ generation {latest}; run `devmap status` to re-verify",
 
     /// The latest generation's recorded corpus-policy rule-set stamp, if any.
     pub fn latest_policy_rule_set(&self) -> Result<Option<String>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
@@ -2660,7 +2665,7 @@ generation {latest}; run `devmap status` to re-verify",
         admit: Option<&dyn Fn(&str) -> bool>,
         limit: usize,
     ) -> Result<(Vec<crate::PartialParseGap>, usize)> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok((Vec::new(), 0));
         };
@@ -2683,7 +2688,7 @@ generation {latest}; run `devmap status` to re-verify",
         admit: Option<&dyn Fn(&str) -> bool>,
         limit: usize,
     ) -> Result<Option<(Vec<crate::PartialParseGap>, usize)>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
             return Ok(None);
         };
@@ -2754,7 +2759,7 @@ generation {latest}; run `devmap status` to re-verify",
     /// them. `None` when there is no generation, or when it holds no edges —
     /// which is "nothing to say", not "reconstructed".
     pub fn latest_edge_resolution_source(&self) -> Result<Option<ResolutionSource>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
@@ -2786,7 +2791,7 @@ generation {latest}; run `devmap status` to re-verify",
     /// rate of zero — the same rule `Permille = Option` and the build readout
     /// already enforce. A malformed blob is an error, not an invented default.
     pub fn latest_resolution_rate(&self) -> Result<Option<devmap_analyze::ResolutionRate>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
@@ -2830,7 +2835,7 @@ generation {latest}; run `devmap status` to re-verify",
     /// The listing is capped at [`crate::COVERAGE_GAP_SAMPLE`] and carries its
     /// total. `None` when the store holds no generation: nothing was measured.
     pub fn latest_budget_refusals(&self) -> Result<Option<CoverageGapSample>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
@@ -2883,7 +2888,7 @@ generation {latest}; run `devmap status` to re-verify",
     /// discovery refused. At most one row per budget, so there is no cap to
     /// carry.
     pub fn latest_resolution_budget_gaps(&self) -> Result<Vec<CoverageGapRow>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(Vec::new());
         };
@@ -2911,7 +2916,7 @@ generation {latest}; run `devmap status` to re-verify",
     /// For the build, which must re-extract all of them: a capped read would
     /// leave the files past fifty refused for good. Bounded by the corpus.
     pub fn latest_budget_refused_paths(&self) -> Result<Vec<String>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(Vec::new());
         };
@@ -2946,7 +2951,7 @@ generation {latest}; run `devmap status` to re-verify",
     /// error, never that empty pair.
     pub fn latest_parse_failures(&self) -> Result<(usize, Vec<String>)> {
         const LISTED: i64 = 8;
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok((0, Vec::new()));
         };
@@ -2984,7 +2989,7 @@ generation {latest}; run `devmap status` to re-verify",
         labels: &[&str],
         limit: usize,
     ) -> Result<Option<CoverageGapRows>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
             return Ok(None);
         };
@@ -3038,7 +3043,7 @@ generation {latest}; run `devmap status` to re-verify",
         generation: u32,
         qualified_names: &[&str],
     ) -> Result<Option<bool>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
             return Ok(None);
         };
@@ -3077,8 +3082,8 @@ generation {latest}; run `devmap status` to re-verify",
     /// generation.
     pub fn edge_confidence_mismatches(&self) -> Result<Option<usize>> {
         use devmap_resolve::model::ResolutionKind;
-        let conn = lock_conn(&self.conn)?;
-        let stamp = Self::connection_stamp(&conn)?;
+        let conn = self.read_conn()?;
+        let stamp = Self::connection_stamp(&conn, conn.conn_id())?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
@@ -4088,7 +4093,14 @@ mod lazy_source_verification {
                     );
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
-                let _conn = lock_conn(&f.store.conn).expect("connection");
+                let cap = f
+                    .store
+                    .read_pool
+                    .as_ref()
+                    .map_or(1, crate::db::ReadPool::max_size);
+                let _conns: Vec<_> = (0..cap)
+                    .map(|_| f.store.read_conn().expect("read connection"))
+                    .collect();
                 held.store(true, Ordering::SeqCst);
                 let limit = std::time::Instant::now() + std::time::Duration::from_secs(3);
                 while !release.load(Ordering::SeqCst) && std::time::Instant::now() < limit {
@@ -4363,7 +4375,7 @@ mod generation_checks_memo {
         let store = seeded();
         let ask = |generation: u32| {
             let conn = lock_conn(&store.conn).expect("connection");
-            let stamp = Store::connection_stamp(&conn).expect("stamp");
+            let stamp = Store::connection_stamp(&conn, 0).expect("stamp");
             let snapshot = conn.unchecked_transaction().expect("snapshot");
             store.payload_encoding_reason_cached(&snapshot, Some(generation), stamp)
         };

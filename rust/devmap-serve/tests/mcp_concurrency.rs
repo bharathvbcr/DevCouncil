@@ -214,3 +214,121 @@ async fn one_bad_frame_does_not_cost_the_session() {
         .expect("the invalid request must be answered against its own id");
     assert_eq!(invalid["error"]["code"], -32600);
 }
+
+fn file_backed_corpus(tag: &str, file_count: usize) -> (std::path::PathBuf, Arc<Store>) {
+    let dir = std::env::temp_dir().join(format!(
+        "devmap-mcp-pool-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let mut files = Vec::with_capacity(file_count);
+    for i in 0..file_count {
+        let path = format!("mod_{i:03}.py");
+        let src = if i == 0 {
+            "def helper(rows):\n    return sum(rows)\n".to_string()
+        } else {
+            format!(
+                "from mod_000 import helper\n\ndef worker_{i:03}(rows):\n    return helper(rows) + {i}\n"
+            )
+        };
+        std::fs::write(dir.join(&path), &src).expect("write source");
+        files.push((path, src));
+    }
+    let extractions: Vec<_> = files
+        .iter()
+        .map(|(path, source)| devmap_extract::extract_file(path, source))
+        .collect();
+    let mut resolver = devmap_resolve::Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).expect("resolve");
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    let db = dir.join("devmap.sqlite");
+    let store = Store::open(&db).expect("file-backed store");
+    store
+        .save_generation_with_opts(
+            &extractions,
+            &resolution,
+            &analysis,
+            devmap_store::GenerationWriteOpts {
+                repo_root: Some(dir.canonicalize().unwrap().to_string_lossy().into_owned()),
+                ..devmap_store::GenerationWriteOpts::default()
+            },
+        )
+        .expect("save generation");
+    (dir, Arc::new(store))
+}
+
+/// Pipelined `devmap_search` calls sent right behind a `devmap_ask` call over a
+/// single MCP session must execute concurrently on pooled read connections and
+/// complete promptly without stalling behind `devmap_ask`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pipelined_mcp_searches_do_not_stall_behind_devmap_ask() {
+    let (dir, store) = file_backed_corpus("pipelined-ask", 40);
+    let db_path = dir.join("devmap.sqlite");
+    let slot = Arc::new(StoreSlot::new(&db_path));
+    // Warm the cached read-only store.
+    let _ = slot.get().expect("warm cache");
+
+    let (client, server) = tokio::io::duplex(1024 * 1024);
+    let (server_read, server_write) = tokio::io::split(server);
+    let task = tokio::spawn(devmap_serve::mcp::serve_streams(
+        Arc::clone(&slot),
+        tokio::io::BufReader::new(server_read),
+        server_write,
+    ));
+
+    let (client_read, mut client_write) = tokio::io::split(client);
+    let sent = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"devmap_ask\",\"arguments\":{\"query\":\"what calls helper\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"devmap_search\",\"arguments\":{\"query\":\"helper\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"devmap_search\",\"arguments\":{\"query\":\"worker_001\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"devmap_search\",\"arguments\":{\"query\":\"worker_002\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"devmap_search\",\"arguments\":{\"query\":\"worker_003\"}}}\n",
+    );
+
+    let started = std::time::Instant::now();
+    let pump = tokio::spawn(async move {
+        client_write.write_all(sent.as_bytes()).await.unwrap();
+        client_write.shutdown().await.unwrap();
+    });
+
+    let mut search_latencies = Vec::new();
+    let mut seen = HashSet::new();
+    let mut lines = tokio::io::BufReader::new(client_read).lines();
+    while let Some(line) = lines.next_line().await.unwrap() {
+        let frame: Value = serde_json::from_str(&line).expect("valid JSON");
+        if frame.get("id").is_none() || frame["id"].is_null() {
+            continue;
+        }
+        let id = frame["id"].as_u64().expect("numeric id");
+        assert!(seen.insert(id), "duplicate id {id}");
+        assert_eq!(
+            frame["result"]["isError"],
+            serde_json::json!(false),
+            "{frame}"
+        );
+        if (2..=5).contains(&id) {
+            search_latencies.push(started.elapsed());
+        }
+    }
+
+    pump.await.unwrap();
+    task.await.unwrap().expect("serve_streams exit");
+    assert_eq!(seen.len(), 5, "all 5 pipelined calls must complete");
+    assert_eq!(search_latencies.len(), 4);
+    for (idx, elapsed) in search_latencies.iter().enumerate() {
+        assert!(
+            *elapsed < std::time::Duration::from_secs(5),
+            "pipelined search #{} stalled for {elapsed:?}",
+            idx + 1
+        );
+    }
+
+    drop(slot);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
