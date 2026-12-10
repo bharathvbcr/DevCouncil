@@ -30,11 +30,23 @@ func SecretPathSpelling(name string) bool {
 	if fnmatch.MatchAnyFold(SecretPathPatterns, plain) {
 		return true
 	}
+	if stripped := stripNTFSStreams(plain); stripped != plain {
+		if fnmatch.MatchAnyFold(SecretPathPatterns, stripped) {
+			return true
+		}
+	}
 	settled, ok := settlePath(slashed)
 	if !ok {
 		return true
 	}
-	return fnmatch.MatchAnyFold(SecretPathPatterns, strings.TrimPrefix(settled, "./"))
+	settled = strings.TrimPrefix(settled, "./")
+	if fnmatch.MatchAnyFold(SecretPathPatterns, settled) {
+		return true
+	}
+	if stripped := stripNTFSStreams(settled); stripped != settled {
+		return fnmatch.MatchAnyFold(SecretPathPatterns, stripped)
+	}
+	return false
 }
 
 // WithheldUnreadable is the rule WithholdDiff reports for a section it removed
