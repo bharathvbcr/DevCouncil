@@ -353,6 +353,15 @@ fn kernel_capabilities() -> serde_json::Value {
             // Named for the host query kind (devmap.QueryAskEvidence), which
             // runs `ask --evidence`: a host checks this before asking.
             "ask_evidence": accepts("ask", "evidence"),
+            "blast": has_command("blast"),
+            "suspects": has_command("suspects"),
+            "skeleton": has_command("skeleton"),
+            "literals": has_command("literals"),
+            "doc_drift": has_command("doc-drift"),
+            "routes": has_command("routes"),
+            "api_impact": has_command("api-impact"),
+            "cypher": has_command("cypher"),
+            "preview": has_command("preview"),
             "html": has_command("html"),
             "seed": has_command("seed"),
             "manifest_graph_output": accepts("manifest", "graph-output"),
@@ -385,7 +394,10 @@ fn host_contract_fields(
     };
     let reader_ready = relation == "current";
     serde_json::Map::from_iter([
-        ("host_contract_version".into(), serde_json::json!(1)),
+        (
+            "host_contract_version".into(),
+            serde_json::json!(devmap_query::model::HOST_CONTRACT_VERSION),
+        ),
         (
             "binary_version".into(),
             serde_json::json!(env!("CARGO_PKG_VERSION")),

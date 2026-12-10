@@ -62,7 +62,7 @@ func TestWarmMCPHelperProcess(t *testing.T) {
 	if !isMCP {
 		appendLine("cli")
 		if len(args) >= 2 && args[1] == "status" {
-			_, _ = fmt.Fprintf(os.Stdout, `{"db_path":%q,"generation_id":3,"node_count":42,"edge_count":19,"is_fresh":true,"host_contract_version":1,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`+"\n", filepath.Join(repoRoot, "db.sqlite"))
+			_, _ = fmt.Fprintf(os.Stdout, `{"db_path":%q,"generation_id":3,"node_count":42,"edge_count":19,"is_fresh":true,"host_contract_version":2,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`+"\n", filepath.Join(repoRoot, "db.sqlite"))
 			os.Exit(0)
 		}
 		if len(args) >= 2 && args[1] == "search" {
@@ -151,6 +151,25 @@ func TestWarmMCPHelperProcess(t *testing.T) {
 				"root":          reportedRoot,
 				"store":         filepath.Join(reportedRoot, ".devcouncil/codeintel/devmap.sqlite"),
 				"resolved_from": "repo_path",
+			}
+			snapshotAttr := map[string]any{
+				"host_contract_version":   2,
+				"db_path":                 filepath.Join(reportedRoot, ".devcouncil/codeintel/devmap.sqlite"),
+				"generation_id":           3,
+				"node_count":              42,
+				"edge_count":              19,
+				"is_fresh":                true,
+				"schema_version":          19,
+				"expected_schema_version": 19,
+				"schema_relation":         "current",
+				"reader_ready":            true,
+				"query_ready":             true,
+				"capabilities": map[string]any{
+					"explore": true, "impact": true, "trace": true, "affected": true,
+					"ask_evidence": true, "blast": true, "suspects": true, "skeleton": true,
+					"literals": true, "doc_drift": true, "routes": true, "api_impact": true,
+					"cypher": true, "preview": true,
+				},
 			}
 
 			var structured map[string]any
@@ -249,6 +268,7 @@ func TestWarmMCPHelperProcess(t *testing.T) {
 					},
 					"budget":     map[string]any{},
 					"repository": repoAttr,
+					"snapshot":   snapshotAttr,
 				}
 			case "devmap_impact":
 				target, _ := toolArgs["target"].(string)
@@ -270,6 +290,7 @@ func TestWarmMCPHelperProcess(t *testing.T) {
 					"truncated":   false,
 					"tokens_used": 10,
 					"repository":  repoAttr,
+					"snapshot":    snapshotAttr,
 				}
 			case "devmap_trace":
 				from, _ := toolArgs["from"].(string)
@@ -292,6 +313,7 @@ func TestWarmMCPHelperProcess(t *testing.T) {
 					"truncated":   false,
 					"tokens_used": 10,
 					"repository":  repoAttr,
+					"snapshot":    snapshotAttr,
 				}
 			case "devmap_affected_tests":
 				targets, _ := toolArgs["targets"].([]any)
@@ -320,6 +342,7 @@ func TestWarmMCPHelperProcess(t *testing.T) {
 						},
 					},
 					"repository": repoAttr,
+					"snapshot":   snapshotAttr,
 				}
 			case "devmap_neighbors":
 				targets, _ := toolArgs["targets"].([]any)
@@ -731,9 +754,9 @@ func TestWarmMCPAdvancedQueriesUseWarmSession(t *testing.T) {
 	if counts["mcp"] != 1 {
 		t.Fatalf("expected exactly 1 warm mcp process across Explore+Impact+Trace+Affected+Neighbors+Deps, got %v", counts)
 	}
-	// Each Advanced() performs 2 CLI-only status checks (before & after snapshot qualification);
-	// Neighbors + Deps under WithCall use warm MCP status, so cli spawns must equal 8 (never query fallbacks).
-	if counts["cli"] != 8 {
-		t.Fatalf("expected 8 CLI status spawns and 0 query CLI fallbacks, got %v", counts)
+	// Under host_contract_version 2, every warm MCP query carries its atomic
+	// snapshot metadata in the single round-trip, so zero CLI spawns are needed.
+	if counts["cli"] != 0 {
+		t.Fatalf("expected 0 CLI spawns with atomic warm MCP snapshots, got %v", counts)
 	}
 }

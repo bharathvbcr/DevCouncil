@@ -1673,7 +1673,33 @@ pub(crate) fn dispatch_with_stacked(
     match request.command {
         IpcCommand::Status => {
             let status = store.status("daemon")?;
+            let query_ready = status.latest_generation.is_some();
             Ok(json!({
+                "host_contract_version": devmap_query::model::HOST_CONTRACT_VERSION,
+                "binary_version": env!("CARGO_PKG_VERSION"),
+                "schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+                "expected_schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+                "schema_relation": "current",
+                "reader_ready": true,
+                "query_ready": query_ready,
+                "capabilities": {
+                    "status": true,
+                    "search": true,
+                    "explore": true,
+                    "impact": true,
+                    "trace": true,
+                    "affected": true,
+                    "ask_evidence": true,
+                    "blast": true,
+                    "suspects": true,
+                    "skeleton": true,
+                    "literals": true,
+                    "doc_drift": true,
+                    "routes": true,
+                    "api_impact": true,
+                    "cypher": true,
+                    "preview": true
+                },
                 "generation_id": status.latest_generation,
                 "pending_count": status.pending_count,
                 "node_count": status.node_count,

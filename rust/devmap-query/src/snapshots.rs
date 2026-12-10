@@ -138,6 +138,7 @@ pub fn semantic_snapshots(
         items: resp.items,
         resolution: resp.resolution,
         walk_incomplete: None,
+        completeness: Vec::new(),
         rungs: None,
         // A snapshot re-frames one answer's counters; it does not produce a
         // dead-code answer, so it carries neither cluster field.

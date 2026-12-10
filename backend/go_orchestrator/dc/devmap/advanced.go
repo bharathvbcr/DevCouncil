@@ -6,9 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os/exec"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
 type QueryKind string
@@ -23,10 +27,26 @@ const (
 	// source, the call edges between the hits and the tests that reach them.
 	// It walks no fixed depth, so Depth must be zero for it.
 	QueryAskEvidence QueryKind = "ask_evidence"
+
+	// Extended DevMap query kinds exposed alongside the core 5 over the same
+	// warm MCP transport and versioned host contract.
+	QueryBlast     QueryKind = "blast"
+	QuerySuspects  QueryKind = "suspects"
+	QuerySkeleton  QueryKind = "skeleton"
+	QueryLiterals  QueryKind = "literals"
+	QueryDocDrift  QueryKind = "doc_drift"
+	QueryRoutes    QueryKind = "routes"
+	QueryAPIImpact QueryKind = "api_impact"
+	QueryCypher    QueryKind = "cypher"
+	QueryPreview   QueryKind = "preview"
+
+	maxPreviewContentBytes = 512 << 10
+	maxCypherLimit         = 500
 )
 
-// AdvancedQuery is the bounded, typed subset of devmap's graph API exposed to
-// embedding hosts. It deliberately cannot name an arbitrary subprocess command.
+// AdvancedQuery is the bounded, typed DevMap graph API exposed to embedding
+// hosts across all 14 query kinds. It deliberately cannot name an arbitrary
+// subprocess command.
 type AdvancedQuery struct {
 	Kind          QueryKind
 	Query         string
@@ -36,15 +56,50 @@ type AdvancedQuery struct {
 	Budget        int
 	MinConfidence float64
 	MinRung       string
+
+	// Extended query parameters:
+	Since   string
+	At      string
+	File    string
+	Content string
+	Route   string
+	Filter  string
+	Exact   bool
+	Limit   int
 }
 
 // AdvancedResult preserves the producer's complete JSON envelope and pairs it
-// with the observed post-query index/schema report. Advanced verifies matching
-// store identity and generation before and after the query; it does not claim a
-// database transaction spans the subprocess calls.
+// with the observed index/schema snapshot metadata. Over warm MCP, the
+// snapshot is captured atomically on the same store handle in a single
+// round-trip; over the legacy CLI fallback, before/after status calls verify
+// matching store identity and generation.
 type AdvancedResult struct {
 	Data  json.RawMessage `json:"data"`
 	Index *Status         `json:"index"`
+}
+
+func isExtendedQueryKind(kind QueryKind) bool {
+	switch kind {
+	case QueryBlast, QuerySuspects, QuerySkeleton, QueryLiterals,
+		QueryDocDrift, QueryRoutes, QueryAPIImpact, QueryCypher, QueryPreview:
+		return true
+	default:
+		return false
+	}
+}
+
+func validateSafeToken(name, value string, allowDash bool) error {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return nil
+	}
+	if !utf8.ValidString(trimmed) || strings.ContainsRune(trimmed, 0) {
+		return fmt.Errorf("%s contains invalid Unicode or NUL", name)
+	}
+	if !allowDash && strings.HasPrefix(trimmed, "-") {
+		return fmt.Errorf("%s must not start with '-'", name)
+	}
+	return nil
 }
 
 // ValidateAdvancedQuery validates host-controlled query fields without
@@ -52,7 +107,11 @@ type AdvancedResult struct {
 // configured default; all other bounds are complete here so every adapter can
 // classify caller errors the same way.
 func ValidateAdvancedQuery(q AdvancedQuery) error {
-	if q.Kind == QueryAskEvidence {
+	if isExtendedQueryKind(q.Kind) {
+		if q.Depth < 0 || q.Depth > 64 {
+			return fmt.Errorf("depth must be in 0..64, got %d", q.Depth)
+		}
+	} else if q.Kind == QueryAskEvidence {
 		// ask ranks by PageRank over the whole graph; it takes no depth, and
 		// a depth the producer would ignore is a bound the caller believes in
 		// and nothing enforces.
@@ -74,6 +133,10 @@ func ValidateAdvancedQuery(q AdvancedQuery) error {
 	if len(q.Query) > 4096 || len(q.To) > 4096 {
 		return fmt.Errorf("query endpoints must be at most 4096 bytes")
 	}
+	if q.Limit < 0 || q.Limit > maxCypherLimit {
+		return fmt.Errorf("limit must be in 0..%d, got %d", maxCypherLimit, q.Limit)
+	}
+
 	switch q.Kind {
 	case QueryExplore:
 		if q.Query == "" {
@@ -100,6 +163,103 @@ func ValidateAdvancedQuery(q AdvancedQuery) error {
 				return fmt.Errorf("affected targets must be 1..4096 bytes each")
 			}
 		}
+	case QueryBlast:
+		since := strings.TrimSpace(q.Since)
+		at := strings.TrimSpace(q.At)
+		if err := validateSafeToken("since", since, false); err != nil {
+			return err
+		}
+		if err := validateSafeToken("at", at, false); err != nil {
+			return err
+		}
+		if since == "" && at == "" {
+			return fmt.Errorf("blast requires since or at")
+		}
+		if since != "" && at != "" {
+			return fmt.Errorf("blast accepts either since or at, not both")
+		}
+	case QuerySuspects:
+		if err := validateSafeToken("query", q.Query, false); err != nil {
+			return err
+		}
+		if err := validateSafeToken("since", q.Since, false); err != nil {
+			return err
+		}
+		if strings.TrimSpace(q.Query) == "" || strings.TrimSpace(q.Since) == "" {
+			return fmt.Errorf("suspects requires query (symptom) and since")
+		}
+	case QuerySkeleton:
+		file := strings.TrimSpace(q.File)
+		if file == "" {
+			file = strings.TrimSpace(q.Query)
+		}
+		if err := validateSafeToken("file", file, false); err != nil {
+			return err
+		}
+		if file == "" {
+			return fmt.Errorf("skeleton requires file (or query)")
+		}
+	case QueryLiterals:
+		if err := validateSafeToken("query", q.Query, true); err != nil {
+			return err
+		}
+		if strings.TrimSpace(q.Query) == "" {
+			return fmt.Errorf("literals requires query")
+		}
+	case QueryDocDrift:
+		if len(q.Targets) > 64 {
+			return fmt.Errorf("doc_drift accepts at most 64 targets, got %d", len(q.Targets))
+		}
+		for _, target := range q.Targets {
+			if err := validateSafeToken("targets", target, false); err != nil {
+				return err
+			}
+			if len(target) > 4096 {
+				return fmt.Errorf("doc_drift targets must be at most 4096 bytes each")
+			}
+		}
+	case QueryRoutes:
+		filter := strings.TrimSpace(q.Filter)
+		if filter == "" {
+			filter = strings.TrimSpace(q.Query)
+		}
+		if err := validateSafeToken("filter", filter, false); err != nil {
+			return err
+		}
+	case QueryAPIImpact:
+		route := strings.TrimSpace(q.Route)
+		if route == "" {
+			route = strings.TrimSpace(q.Query)
+		}
+		if err := validateSafeToken("route", route, false); err != nil {
+			return err
+		}
+		if route == "" {
+			return fmt.Errorf("api_impact requires route (or query)")
+		}
+	case QueryCypher:
+		if err := validateSafeToken("query", q.Query, false); err != nil {
+			return err
+		}
+		if strings.TrimSpace(q.Query) == "" {
+			return fmt.Errorf("cypher requires query")
+		}
+	case QueryPreview:
+		if err := validateSafeToken("file", q.File, false); err != nil {
+			return err
+		}
+		if strings.TrimSpace(q.File) == "" {
+			return fmt.Errorf("preview requires file")
+		}
+		if q.Content == "" {
+			return fmt.Errorf("preview requires content")
+		}
+		if !utf8.ValidString(q.Content) || strings.ContainsRune(q.Content, 0) {
+			return fmt.Errorf("content contains invalid Unicode or NUL")
+		}
+		if len(q.Content) > maxPreviewContentBytes {
+			return fmt.Errorf("preview content exceeds %d bytes", maxPreviewContentBytes)
+		}
 	default:
 		return fmt.Errorf("unsupported advanced query %q", q.Kind)
 	}
@@ -124,34 +284,22 @@ func (c *Client) Advanced(ctx context.Context, q AdvancedQuery) (AdvancedResult,
 		return AdvancedResult{}, fmt.Errorf("budget must be in 1..1000000, got %d", budget)
 	}
 
-	args := []string{string(q.Kind), "--budget", strconv.Itoa(budget), "--depth", strconv.Itoa(q.Depth)}
-	if q.Kind == QueryAskEvidence {
-		args = []string{"ask", "--evidence", "--budget", strconv.Itoa(budget)}
+	// Single warm MCP round-trip: every MCP tool response under host contract
+	// v2 carries atomic snapshot metadata (`db_path`, `generation_id`,
+	// `is_fresh`, `host_contract_version`, schema readiness), eliminating the
+	// three-call `status` + query + `status` bracketing.
+	if res, handled, err := c.advancedWarmMCP(ctx, q, budget); handled {
+		if err != nil {
+			return AdvancedResult{}, err
+		}
+		if err := validateAdvancedEnvelope(q.Kind, res.Data); err != nil {
+			return AdvancedResult{}, err
+		}
+		return res, nil
 	}
-	switch q.Kind {
-	case QueryExplore:
-		args = append(args, "--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64), "--", q.Query)
-	case QueryImpact:
-		if q.MinRung != "" {
-			args = append(args, "--min-rung", q.MinRung)
-		}
-		args = append(args, "--", q.Query)
-	case QueryTrace:
-		if q.MinRung != "" {
-			args = append(args, "--min-rung", q.MinRung)
-		}
-		args = append(args, "--", q.Query, q.To)
-	case QueryAffected:
-		args = append(args, "--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64), "--")
-		args = append(args, q.Targets...)
-	case QueryAskEvidence:
-		// MinConfidence zero means the producer's default (the deterministic
-		// rung), not "every speculative edge": an unset float is not a choice.
-		if q.MinConfidence > 0 {
-			args = append(args, "--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64))
-		}
-		args = append(args, "--", q.Query)
-	}
+
+	// CLI fallback for non-warm clients (or binaries without MCP support).
+	args, stdinContent := buildAdvancedCLIArgs(q, budget)
 
 	statusCtx := withCLIStatus(ctx)
 	before, err := c.Status(statusCtx)
@@ -163,7 +311,12 @@ func (c *Client) Advanced(ctx context.Context, q AdvancedQuery) (AdvancedResult,
 	}
 
 	var data json.RawMessage
-	if _, err := c.decode(ctx, &data, c.Timeout, args...); err != nil {
+	if q.Kind == QueryPreview {
+		data, err = c.runCLIWithStdin(ctx, timeout, stdinContent, args...)
+	} else {
+		_, err = c.decode(ctx, &data, c.Timeout, args...)
+	}
+	if err != nil {
 		return AdvancedResult{}, err
 	}
 	if err := validateAdvancedEnvelope(q.Kind, data); err != nil {
@@ -181,6 +334,152 @@ func (c *Client) Advanced(ctx context.Context, q AdvancedQuery) (AdvancedResult,
 			q.Kind, before.DBPath, before.GenerationID, status.DBPath, status.GenerationID)
 	}
 	return AdvancedResult{Data: data, Index: status}, nil
+}
+
+func buildAdvancedCLIArgs(q AdvancedQuery, budget int) (args []string, stdinContent string) {
+	switch q.Kind {
+	case QueryExplore:
+		return []string{
+			"explore", "--budget", strconv.Itoa(budget), "--depth", strconv.Itoa(q.Depth),
+			"--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64), "--", q.Query,
+		}, ""
+	case QueryImpact:
+		out := []string{"impact", "--budget", strconv.Itoa(budget), "--depth", strconv.Itoa(q.Depth)}
+		if q.MinRung != "" {
+			out = append(out, "--min-rung", q.MinRung)
+		}
+		return append(out, "--", q.Query), ""
+	case QueryTrace:
+		out := []string{"trace", "--budget", strconv.Itoa(budget), "--depth", strconv.Itoa(q.Depth)}
+		if q.MinRung != "" {
+			out = append(out, "--min-rung", q.MinRung)
+		}
+		return append(out, "--", q.Query, q.To), ""
+	case QueryAffected:
+		out := []string{
+			"affected", "--budget", strconv.Itoa(budget), "--depth", strconv.Itoa(q.Depth),
+			"--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64), "--",
+		}
+		return append(out, q.Targets...), ""
+	case QueryAskEvidence:
+		out := []string{"ask", "--evidence", "--budget", strconv.Itoa(budget)}
+		if q.MinConfidence > 0 {
+			out = append(out, "--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64))
+		}
+		return append(out, "--", q.Query), ""
+	case QueryBlast:
+		out := []string{"blast"}
+		if since := strings.TrimSpace(q.Since); since != "" {
+			out = append(out, "--since", since)
+		}
+		if at := strings.TrimSpace(q.At); at != "" {
+			out = append(out, "--at", at)
+		}
+		if q.Depth > 0 {
+			out = append(out, "--depth", strconv.Itoa(q.Depth))
+		}
+		return out, ""
+	case QuerySuspects:
+		out := []string{"suspects", "--since", strings.TrimSpace(q.Since)}
+		if q.Depth > 0 {
+			out = append(out, "--depth", strconv.Itoa(q.Depth))
+		}
+		return append(out, strings.TrimSpace(q.Query)), ""
+	case QuerySkeleton:
+		file := strings.TrimSpace(q.File)
+		if file == "" {
+			file = strings.TrimSpace(q.Query)
+		}
+		return []string{"skeleton", "--budget", strconv.Itoa(budget), file}, ""
+	case QueryLiterals:
+		out := []string{"literals"}
+		if q.Exact {
+			out = append(out, "--exact")
+		}
+		return append(out, "--budget", strconv.Itoa(budget), "--", strings.TrimSpace(q.Query)), ""
+	case QueryDocDrift:
+		out := []string{"doc-drift", "--budget", strconv.Itoa(budget)}
+		return append(out, q.Targets...), ""
+	case QueryRoutes:
+		filter := strings.TrimSpace(q.Filter)
+		if filter == "" {
+			filter = strings.TrimSpace(q.Query)
+		}
+		out := []string{"routes"}
+		if filter != "" {
+			out = append(out, "--filter", filter)
+		}
+		return out, ""
+	case QueryAPIImpact:
+		route := strings.TrimSpace(q.Route)
+		if route == "" {
+			route = strings.TrimSpace(q.Query)
+		}
+		return []string{"api-impact", route}, ""
+	case QueryCypher:
+		out := []string{"cypher"}
+		if q.Limit > 0 {
+			out = append(out, "--limit", strconv.Itoa(q.Limit))
+		}
+		return append(out, strings.TrimSpace(q.Query)), ""
+	case QueryPreview:
+		out := []string{"preview", "--file", strings.TrimSpace(q.File), "--content", "-", "--budget", strconv.Itoa(budget)}
+		if q.MinConfidence > 0 {
+			out = append(out, "--min-confidence", strconv.FormatFloat(q.MinConfidence, 'f', -1, 64))
+		}
+		return out, q.Content
+	default:
+		return nil, ""
+	}
+}
+
+func (c *Client) runCLIWithStdin(ctx context.Context, timeout time.Duration, stdinContent string, args ...string) (json.RawMessage, error) {
+	if c.Binary == "" {
+		return nil, fmt.Errorf("no devmap binary configured")
+	}
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	fullArgs := append([]string{"--json"}, args...)
+	// #nosec G204 -- c.Binary is the operator-configured devmap binary; args are validated above.
+	cmd := exec.CommandContext(runCtx, c.Binary, fullArgs...)
+	proc.ConfigureGroup(cmd)
+	cmd.Dir = c.Root
+	cmd.WaitDelay = 2 * time.Second
+	cmd.Stdin = strings.NewReader(stdinContent)
+	outLimit := c.maxOutput
+	if outLimit <= 0 {
+		outLimit = defaultMaxOutput
+	}
+	errLimit := c.maxStderr
+	if errLimit <= 0 {
+		errLimit = defaultMaxStderr
+	}
+	stdout := &proc.CappedBuffer{Limit: outLimit}
+	stderr := &proc.CappedBuffer{Limit: errLimit}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	if err := cmd.Run(); err != nil {
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			detail = strings.TrimSpace(stdout.String())
+		}
+		if detail != "" {
+			return nil, fmt.Errorf("devmap %s failed: %w: %s", args[0], err, detail)
+		}
+		return nil, fmt.Errorf("devmap %s failed: %w", args[0], err)
+	}
+	if stdout.Overflowed() {
+		return nil, fmt.Errorf("devmap %s failed: %w", args[0], errCapped)
+	}
+	raw := bytes.TrimSpace(stdout.Bytes())
+	if !json.Valid(raw) {
+		return nil, fmt.Errorf("devmap %s returned invalid JSON", args[0])
+	}
+	return json.RawMessage(append([]byte(nil), raw...)), nil
 }
 
 // ValidateAdvancedResult checks an interchangeable adapter's success value at
@@ -201,6 +500,9 @@ func validateAdvancedEnvelope(kind QueryKind, data json.RawMessage) error {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(trimmed, &top); err != nil || top == nil {
 		return fmt.Errorf("devmap %s did not return a JSON object", kind)
+	}
+	if isExtendedQueryKind(kind) {
+		return nil
 	}
 	var envelope json.RawMessage
 	switch kind {
@@ -339,12 +641,13 @@ func validateAdvancedStatus(status *Status, kind QueryKind) error {
 	if status == nil {
 		return fmt.Errorf("devmap status is missing")
 	}
-	if status.HostContractVersion != 1 {
-		return fmt.Errorf("devmap host contract %d is unsupported; this build requires 1", status.HostContractVersion)
+	if status.HostContractVersion != HostContractVersion {
+		return fmt.Errorf("devmap host contract %d is unsupported; this build requires %d (upgrade the devmap binary)",
+			status.HostContractVersion, HostContractVersion)
 	}
 	// The versioned host contract owns compatibility. Schema numbers and the
 	// relation string are diagnostics; treating exact equality as the contract
-	// would reject a future v1 producer that explicitly advertises a compatible
+	// would reject a future v2 producer that explicitly advertises a compatible
 	// additive reader.
 	if !status.ReaderReady || !status.QueryReady {
 		return fmt.Errorf("devmap query is not ready (schema_relation=%q reader_ready=%t query_ready=%t)",
