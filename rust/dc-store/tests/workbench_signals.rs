@@ -912,3 +912,85 @@ fn gitlab_and_bitbucket_sources_are_accepted_and_deduplicated_independently() {
     let gl_again = call(&s, "signals.record", &gitlab_repeat);
     assert_eq!(num(&s, &gl_again, "$.recorded"), 0);
 }
+
+#[test]
+fn gitlab_bitbucket_and_autofix_signal_kinds_are_recorded_as_inbox_notices() {
+    let (s, _) = fixture();
+    ended(&s, "run", "t");
+    let base = signal("gl-1", "run", "t", "");
+    let gitlab = replace(&base, "source", "\"gitlab\"");
+    let out = call(&s, "signals.record", &gitlab);
+    assert_eq!(text(&s, &out, "$.item.signal.source"), "gitlab");
+    assert_eq!(text(&s, &out, "$.item.kind"), "run_ci_failed");
+
+    let bb = replace(
+        &replace(&base, "request_id", "\"bb-1\""),
+        "source",
+        "\"bitbucket\"",
+    );
+    let out = call(&s, "signals.record", &bb);
+    assert_eq!(text(&s, &out, "$.item.signal.source"), "bitbucket");
+
+    for (req, kind, expected_notice_kind) in [
+        ("af-1", "ci_autofix_dispatched", "run_ci_autofix_dispatched"),
+        ("af-2", "ci_autofix_skipped", "run_ci_autofix_skipped"),
+        ("af-3", "ci_autofix_exhausted", "run_ci_autofix_exhausted"),
+    ] {
+        let payload = replace(
+            &replace(
+                &replace(&base, "request_id", &format!("\"{req}\"")),
+                "external_id",
+                &format!("\"{req}\""),
+            ),
+            "kind",
+            &format!("\"{kind}\""),
+        );
+        let out = call(&s, "signals.record", &payload);
+        assert_eq!(text(&s, &out, "$.item.kind"), expected_notice_kind);
+    }
+}
+
+#[test]
+fn ci_playbook_retries_persist_across_store_reopen() {
+    let db_path = std::env::temp_dir().join(format!(
+        "dc-store-ci-retry-test-{}.sqlite",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&db_path);
+    {
+        let store = dc_store::Store::open(&db_path).unwrap();
+        store
+            .upsert_ci_playbook_retry(&dc_store::CiPlaybookRetryRow {
+                history_key: "gitlab.com/acme/app\0gitpulse/fix-1\0rust-fix\0cargo test".into(),
+                repo_key: "gitlab.com/acme/app".into(),
+                branch: "gitpulse/fix-1".into(),
+                playbook_id: "rust-fix".into(),
+                check_name: "cargo test".into(),
+                attempts: 2,
+                last_triggered_at_secs: Some(1_700_000_500),
+                last_head_sha: Some("a".repeat(40)),
+                last_run_id: Some(42),
+                updated_at: 1_700_000_500,
+            })
+            .unwrap();
+    }
+    let reopened = dc_store::Store::open(&db_path).unwrap();
+    let rows = reopened.load_ci_playbook_retries().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].repo_key, "gitlab.com/acme/app");
+    assert_eq!(rows[0].attempts, 2);
+    assert_eq!(rows[0].last_triggered_at_secs, Some(1_700_000_500));
+    assert_eq!(
+        rows[0].last_head_sha.as_deref(),
+        Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+    assert_eq!(rows[0].last_run_id, Some(42));
+    assert!(
+        reopened
+            .delete_ci_playbook_retry(&rows[0].history_key)
+            .unwrap()
+    );
+    assert!(reopened.load_ci_playbook_retries().unwrap().is_empty());
+    drop(reopened);
+    let _ = std::fs::remove_file(&db_path);
+}

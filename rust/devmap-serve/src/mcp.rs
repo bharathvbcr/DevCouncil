@@ -3060,6 +3060,94 @@ pub fn tool_specs() -> Vec<Value> {
     tool_specs_in(ToolSet::All)
 }
 
+/// The canonical DevMap MCP wire contract published to
+/// `backend/contracts/devmap.mcp.schema.json`.
+///
+/// Generated directly from [`TOOLS`], [`describe`], and the 28-field
+/// [`IpcCommand::Status`] response shape so consumers (such as Waylode) verify
+/// their advertised schemas and status payloads against the owner's live code.
+pub fn mcp_contract_json() -> Value {
+    let tools: Vec<Value> = TOOLS
+        .iter()
+        .map(|(name, cmd)| {
+            let (_description, schema) = describe(cmd);
+            json!({
+                "name": name,
+                "inputSchema": schema,
+            })
+        })
+        .collect();
+    json!({
+        "schema_version": 1,
+        "owner": "rust/devmap-serve/src/mcp.rs",
+        "status_owner": "rust/devmap-serve/src/protocol.rs",
+        "tools": tools,
+        "status_output": {
+            "type": "object",
+            "required": [
+                "generation_id",
+                "pending_count",
+                "node_count",
+                "edge_count",
+                "is_fresh",
+                "query_ready",
+                "rebuild_required",
+                "rebuild_reason",
+                "schema_outdated",
+                "schema_version",
+                "expected_schema_version",
+                "host_contract_version",
+                "source_freshness",
+                "source_freshness_verified",
+                "analyzer_freshness",
+                "degraded_reason",
+                "head_sha",
+                "search_index_damaged",
+                "delta",
+                "quarantined_count",
+                "quarantined_paths",
+                "coverage_gaps",
+                "policy_rule_set",
+                "policy_stamp_current",
+                "budget_refused",
+                "edge_resolution_source",
+                "edge_confidence_mismatches",
+                "resolution_rate"
+            ],
+            "properties": {
+                "generation_id": {"type": ["integer", "null"]},
+                "pending_count": {"type": "integer"},
+                "node_count": {"type": "integer"},
+                "edge_count": {"type": "integer"},
+                "is_fresh": {"type": "boolean"},
+                "query_ready": {"type": "boolean"},
+                "rebuild_required": {"type": "boolean"},
+                "rebuild_reason": {"type": ["string", "null"]},
+                "schema_outdated": {"type": "boolean"},
+                "schema_version": {"type": "integer"},
+                "expected_schema_version": {"type": "integer"},
+                "host_contract_version": {"type": "integer"},
+                "source_freshness": {"type": "object"},
+                "source_freshness_verified": {"type": ["boolean", "null"]},
+                "analyzer_freshness": {"type": ["boolean", "null"]},
+                "degraded_reason": {"type": ["string", "null"]},
+                "head_sha": {"type": ["string", "null"]},
+                "search_index_damaged": {"type": "boolean"},
+                "delta": {"type": ["object", "null"]},
+                "quarantined_count": {"type": "integer"},
+                "quarantined_paths": {"type": "array"},
+                "coverage_gaps": {"type": "object"},
+                "policy_rule_set": {"type": ["string", "null"]},
+                "policy_stamp_current": {"type": ["boolean", "null"]},
+                "budget_refused": {"type": ["object", "null"]},
+                "edge_resolution_source": {"type": ["string", "null"]},
+                "edge_confidence_mismatches": {"type": ["integer", "null"]},
+                "resolution_rate": {"type": ["object", "null"]}
+            }
+        }
+    })
+}
+
 /// The specs of the tools `tool_set` serves, in [`TOOLS`] order.
 pub fn tool_specs_in(tool_set: ToolSet) -> Vec<Value> {
     TOOLS
@@ -7152,5 +7240,74 @@ mod cache_open_stat_and_poison_tests {
             json!(-32602),
             "truly unknown tool must still return -32602: {unknown_reply}"
         );
+    }
+
+    #[test]
+    fn devmap_mcp_contract_matches_live_schemas_and_status() {
+        let contract = super::mcp_contract_json();
+        let rendered = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&contract).expect("serialize contract")
+        );
+        let contract_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../backend/contracts/devmap.mcp.schema.json");
+
+        if std::env::var_os("DEVMAP_UPDATE_MCP_CONTRACT").is_some() {
+            std::fs::write(&contract_path, &rendered)
+                .unwrap_or_else(|e| panic!("writing {}: {e}", contract_path.display()));
+        }
+
+        let on_disk = std::fs::read_to_string(&contract_path).unwrap_or_else(|e| {
+            panic!(
+                "reading {}: {e}\nRun with DEVMAP_UPDATE_MCP_CONTRACT=1 to generate it.",
+                contract_path.display()
+            )
+        });
+        assert_eq!(
+            on_disk,
+            rendered,
+            "{} drifted from live devmap-serve describe() output; run \
+             `DEVMAP_UPDATE_MCP_CONTRACT=1 cargo test -p devmap-serve --lib \
+             devmap_mcp_contract_matches_live_schemas_and_status` and update backend/contracts/CHECKSUMS.",
+            contract_path.display()
+        );
+
+        // Verify the 28-field status_output contract matches live IpcCommand::Status output.
+        let scratch_dir = scratch("mcp-contract-status");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = build_generations(&root, 1);
+        let store = devmap_store::Store::open(&db).expect("open store");
+        let live_status = crate::protocol::dispatch(
+            &store,
+            crate::protocol::IpcRequest {
+                version: crate::protocol::PROTOCOL_VERSION,
+                command: crate::protocol::IpcCommand::Status { summary: false },
+            },
+            &devmap_query::Cancel::new(),
+            &crate::protocol::UnappliedEdits::default(),
+        )
+        .expect("dispatch status");
+
+        let mut live_keys: Vec<String> = live_status
+            .as_object()
+            .expect("status object")
+            .keys()
+            .cloned()
+            .collect();
+        live_keys.sort();
+
+        let mut contract_keys: Vec<String> = contract["status_output"]["required"]
+            .as_array()
+            .expect("status_output.required")
+            .iter()
+            .map(|v| v.as_str().expect("string key").to_string())
+            .collect();
+        contract_keys.sort();
+
+        assert_eq!(
+            live_keys, contract_keys,
+            "IpcCommand::Status keys must match devmap.mcp.schema.json status_output.required 1-to-1"
+        );
+        assert_eq!(contract_keys.len(), 28);
     }
 }
