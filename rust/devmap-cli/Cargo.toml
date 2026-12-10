@@ -43,6 +43,7 @@ name = "test_time_scale"
 
 [dependencies]
 dc-evidence = { path = "../dc-evidence" }
+dc-proc = { path = "../dc-proc" }
 # The credential table the durable log redacts through. Already in this
 # crate's tree via devmap-extract; dependency-free itself.
 dc-redact = { path = "../dc-redact" }

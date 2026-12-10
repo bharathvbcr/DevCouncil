@@ -49,10 +49,13 @@ fn main() -> ExitCode {
     // before run() rather than from inside dispatch(). A parse that fails here
     // is deliberately dropped and left to run() to report, so that every
     // argument error keeps the single wording it has always had.
-    if let Ok(parsed) = parse(&args)
-        && parsed.command.as_deref() == Some("serve")
-    {
-        return serve(&parsed);
+    if let Ok(parsed) = parse(&args) {
+        if parsed.command.as_deref() == Some("serve") {
+            return serve(&parsed);
+        }
+        if parsed.command.as_deref() == Some("serve-rpc") {
+            return serve_rpc(&parsed);
+        }
     }
     match run(&args) {
         Ok(json) => {
@@ -1323,7 +1326,7 @@ fn serve_one(store: &mut Option<Store>, db: &str, args: &[String]) -> (&'static 
     let Some(command) = parsed.command else {
         return ("err", fatal_object("a command is required"));
     };
-    if command == "serve" {
+    if command == "serve" || command == "serve-rpc" {
         return ("err", fatal_object("serve cannot be nested"));
     }
     if store.is_none() {
@@ -1337,6 +1340,91 @@ fn serve_one(store: &mut Option<Store>, db: &str, args: &[String]) -> (&'static 
         Ok(json) => ("ok", json),
         Err(failure) => failure_reply(failure),
     }
+}
+
+/// Answers versioned framed stdio-rpc (`dc-stdio-rpc/1`) requests until EOF.
+fn serve_rpc(parsed: &Parsed) -> ExitCode {
+    dc_proc::stdio_rpc::install_secret_safe_panic_hook("dcstore");
+    let Some(db) = parsed.db.as_deref() else {
+        dc_proc::respond!("{}", fatal_object("--db is required"));
+        return ExitCode::from(2);
+    };
+    let info = dc_proc::stdio_rpc::ServerInfo {
+        component: "dcstore",
+        component_version: env!("CARGO_PKG_VERSION"),
+        capabilities: &["framed-rpc", "persistent-store", "lazy-open"],
+        methods: &[
+            "health",
+            "version",
+            "work",
+            "acquire",
+            "diagnose",
+            "release",
+            "renew",
+            "scope-append",
+            "active",
+            "task",
+            "ready",
+            "local-repository",
+            "list",
+            "evidence-append",
+            "evidence-list",
+            "review-append",
+            "reviews",
+            "requirements",
+            "gaps",
+            "gap-history",
+            "gaps-clear",
+            "gaps-replace",
+            "gap-upsert",
+            "run-record",
+            "handoff",
+            "runs",
+            "run-get",
+            "handoff-get",
+        ],
+    };
+    let mut store: Option<Store> = None;
+    dc_proc::stdio_rpc::serve_stdio(&info, MAX_SERVE_REQUEST_BYTES, |req| {
+        if is_version_arg(&req.method) {
+            return dc_proc::stdio_rpc::RpcOutcome::Ok(version_object());
+        }
+        let mut argv = Vec::with_capacity(req.args.len() + 1);
+        argv.push(req.method.clone());
+        argv.extend(req.args.iter().cloned());
+        let (status, body) = serve_one(&mut store, db, &argv);
+        if status == "ok" {
+            dc_proc::stdio_rpc::RpcOutcome::Ok(body)
+        } else {
+            // Preserve the exact error message without double-wrapping if body
+            // is a fatal_object; otherwise pass body through safely.
+            let msg = extract_fatal_error(&body).unwrap_or(body);
+            dc_proc::stdio_rpc::RpcOutcome::err("command_failed", msg)
+        }
+    })
+}
+
+fn extract_fatal_error(body: &str) -> Option<String> {
+    let prefix = "{\"ok\":false,\"error\":\"";
+    let rest = body.strip_prefix(prefix)?;
+    let raw = rest.strip_suffix("\"}")?;
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
 }
 
 /// Answers framed requests on stdin until the caller closes it.

@@ -41,8 +41,8 @@ package store
 
 import (
 	"bufio"
-	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -54,6 +54,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/stdiorpc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
@@ -128,9 +129,10 @@ type servedChild struct {
 	// clients each lease the same task, one on each file.
 	dbID os.FileInfo
 
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout *bufio.Reader
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	stdout     *bufio.Reader
+	negotiated bool
 
 	mu     sync.Mutex
 	stderr proc.CappedBuffer
@@ -168,7 +170,7 @@ func startChild(lifetime context.Context, binary, db string) (*servedChild, erro
 	dbID, _ := os.Stat(db)
 	// #nosec G204 -- the store binary this harness was configured with and the
 	// database path it was configured with; neither reaches here from a model.
-	cmd := exec.CommandContext(lifetime, binary, "--db", db, "serve")
+	cmd := exec.CommandContext(lifetime, binary, "--db", db, "serve-rpc")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("store: creating stdin pipe: %w", err)
@@ -270,83 +272,137 @@ func (c *servedChild) close() {
 	})
 }
 
-// writeRequest frames one argument vector.
-//
-// Lengths rather than delimiters: a task's appended scope is JSON carried
-// through this boundary raw, and it may legally contain newlines. A wire that
-// split on them would cut such a request in half and run its front half as a
-// command.
-func writeRequest(w io.Writer, args []string) error {
-	var frame bytes.Buffer
-	frame.WriteString(strconv.Itoa(len(args)))
-	frame.WriteByte('\n')
-	for _, arg := range args {
-		frame.WriteString(strconv.Itoa(len(arg)))
-		frame.WriteByte('\n')
-		frame.WriteString(arg)
-	}
-	_, err := w.Write(frame.Bytes())
-	return err
-}
-
-// readHeader reads one bounded, newline-terminated header.
-func readHeader(r *bufio.Reader) (string, error) {
-	var buf []byte
-	for {
-		b, err := r.ReadByte()
-		if err != nil {
-			return "", err
-		}
-		if b == '\n' {
-			return string(buf), nil
-		}
-		buf = append(buf, b)
-		if len(buf) > serveHeaderLimit {
-			return "", fmt.Errorf("header exceeded %d bytes without a newline", serveHeaderLimit)
-		}
-	}
-}
-
-// exchange sends one request and reads one reply.
+// exchange sends one request and reads one reply over the unified versioned
+// framed stdio RPC protocol (`dc-stdio-rpc/1`), negotiating the startup
+// handshake on the first call of a child session.
 //
 // It attempts the read even when the write failed, because the one write
-// failure that is not a fault is a binary predating serve: it refuses the
-// command from argv, prints its refusal, and exits without reading, so the
-// write lands on a closed pipe and the explanation is already waiting on
-// stdout.
+// failure that is not a fault is a binary predating serve-rpc: it refuses the
+// command from argv, prints its refusal as JSON, and exits without reading.
 func (c *servedChild) exchange(args []string) serveResult {
-	writeErr := writeRequest(c.stdin, args)
+	if !c.negotiated {
+		if res, handled := c.negotiate(); handled {
+			return res
+		}
+	}
 
-	// A binary that predates serve answers argv rather than the protocol: it
-	// refuses the command, prints the refusal as a JSON object, and exits
-	// without ever reading. That is recognised here by its first byte, before
-	// any header bound could apply to it — checking the parsed header instead
-	// missed it, because a refusal is longer than a header is allowed to be and
-	// so failed as an oversized header rather than as the fallback signal it
-	// is. Getting that wrong reports a working store as a broken one.
+	if len(args) == 0 {
+		return serveResult{transport: errors.New("store: empty request")}
+	}
+	reqBody, err := json.Marshal(stdiorpc.Request{
+		Method: args[0],
+		Args:   args[1:],
+	})
+	if err != nil {
+		return serveResult{transport: fmt.Errorf("store: encoding rpc request: %w", err)}
+	}
+	if err := stdiorpc.WriteFrame(c.stdin, stdiorpc.ProtocolVersion, "REQ", reqBody); err != nil {
+		return serveResult{transport: c.streamError("writing rpc request", err)}
+	}
+
+	hdr, payload, err := stdiorpc.ReadFrame(c.stdout, maxOutput)
+	if err != nil {
+		if errors.Is(err, stdiorpc.ErrFrameOverflow) {
+			return serveResult{overflow: true, transport: nil}
+		}
+		return serveResult{transport: c.streamError("reading rpc reply", err)}
+	}
+	var env stdiorpc.Response
+	if err := json.Unmarshal(payload, &env); err != nil {
+		return serveResult{transport: fmt.Errorf("store: decoding rpc reply envelope: %w", err)}
+	}
+	if hdr.Kind == "ERR" || !env.OK {
+		fatalBody, _ := json.Marshal(struct {
+			OK    bool   `json:"ok"`
+			Error string `json:"error"`
+		}{
+			OK:    false,
+			Error: env.Error,
+		})
+		return serveResult{body: fatalBody, fatal: true, stderr: []byte(c.diagnostics())}
+	}
+	return serveResult{body: env.Result, fatal: false, stderr: []byte(c.diagnostics())}
+}
+
+// negotiate sends the mandatory `DC-RPC/1 HELLO` handshake and verifies the
+// component's `DC-RPC/1 READY` reply. If the child is an older binary that
+// writes a one-shot JSON object (`{`) or a legacy `ok`/`err` frame, it handles
+// that compatibility path cleanly.
+func (c *servedChild) negotiate() (serveResult, bool) {
+	helloBody, err := json.Marshal(struct {
+		Protocol string `json:"protocol"`
+		Version  int    `json:"version"`
+		Client   string `json:"client"`
+	}{
+		Protocol: stdiorpc.ProtocolName,
+		Version:  stdiorpc.ProtocolVersion,
+		Client:   "devcouncil-store",
+	})
+	if err != nil {
+		return serveResult{transport: fmt.Errorf("store: encoding handshake: %w", err)}, true
+	}
+	writeErr := stdiorpc.WriteFrame(c.stdin, stdiorpc.ProtocolVersion, "HELLO", helloBody)
+
 	first, err := c.stdout.Peek(1)
 	if err != nil {
 		if writeErr != nil {
-			return serveResult{transport: fmt.Errorf("store: writing request: %w", writeErr)}
+			return serveResult{transport: fmt.Errorf("store: writing handshake: %w", writeErr)}, true
 		}
-		return serveResult{transport: c.streamError("reading the reply", err)}
+		return serveResult{transport: c.streamError("reading handshake reply", err)}, true
 	}
 	if first[0] == '{' {
-		return serveResult{transport: errServeUnsupported}
+		return serveResult{transport: errServeUnsupported}, true
 	}
 
-	status, err := readHeader(c.stdout)
+	headerLine, err := stdiorpc.ReadBoundedLine(c.stdout)
 	if err != nil {
-		return serveResult{transport: c.streamError("reading the reply status", err)}
-	}
-	switch status {
-	case "ok", "err":
-	default:
-		return serveResult{transport: fmt.Errorf(
-			"store: the served reply opened with %q, which is not a status", status)}
+		return serveResult{transport: c.streamError("reading handshake header", err)}, true
 	}
 
-	lengthHeader, err := readHeader(c.stdout)
+	// Legacy unversioned serve frame compatibility (e.g. older dcstore or
+	// shell fakes emitting `ok\n<len>\n<body>` or `err\n<len>\n<body>`).
+	if headerLine == "ok" || headerLine == "err" {
+		return c.readLegacyBody(headerLine), true
+	}
+
+	hdr, err := stdiorpc.ParseFrameHeader(headerLine)
+	if err != nil {
+		return serveResult{transport: fmt.Errorf("store: %w", err)}, true
+	}
+	lenLine, err := stdiorpc.ReadBoundedLine(c.stdout)
+	if err != nil {
+		return serveResult{transport: c.streamError("reading handshake length", err)}, true
+	}
+	length, err := strconv.Atoi(strings.TrimSpace(lenLine))
+	if err != nil || length < 0 {
+		return serveResult{transport: fmt.Errorf(
+			"store: handshake declared invalid length %q", lenLine)}, true
+	}
+	if length > maxOutput {
+		return serveResult{overflow: true, transport: nil}, true
+	}
+	payload := make([]byte, length)
+	if _, err := io.ReadFull(c.stdout, payload); err != nil {
+		return serveResult{transport: c.streamError("reading handshake payload", err)}, true
+	}
+	if hdr.Kind == "ERR" {
+		var env stdiorpc.Response
+		_ = json.Unmarshal(payload, &env)
+		return serveResult{transport: fmt.Errorf("store: handshake rejected (%s): %s", env.Code, env.Error)}, true
+	}
+	if hdr.Kind != "READY" {
+		return serveResult{transport: fmt.Errorf("store: expected READY handshake frame, got %q", hdr.Kind)}, true
+	}
+	var ready stdiorpc.ReadyInfo
+	if err := json.Unmarshal(payload, &ready); err != nil || !ready.OK {
+		return serveResult{transport: fmt.Errorf("store: invalid READY handshake payload")}, true
+	}
+	c.negotiated = true
+	return serveResult{}, false
+}
+
+func (c *servedChild) readLegacyBody(status string) serveResult {
+	lengthHeader, err := stdiorpc.ReadBoundedLine(c.stdout)
 	if err != nil {
 		return serveResult{transport: c.streamError("reading the reply length", err)}
 	}
@@ -356,12 +412,8 @@ func (c *servedChild) exchange(args []string) serveResult {
 			"store: the served reply declared a length of %q, which is not a byte count", lengthHeader)}
 	}
 	if length > maxOutput {
-		// Reported the way an over-cap one-shot reply is reported, and the
-		// child is not read past: the stream position is now unknown, so this
-		// connection is retired by the caller rather than reused.
 		return serveResult{overflow: true, transport: nil}
 	}
-
 	body := make([]byte, length)
 	if _, err := io.ReadFull(c.stdout, body); err != nil {
 		return serveResult{transport: c.streamError("reading the reply body", err)}

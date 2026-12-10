@@ -17,6 +17,11 @@ use dc_grep::{IDENTITY, IndexRequest, ListRequest, RankedRequest, Request, SCHEM
 use dc_proc::cli::{collect_args, is_version_arg, version_object};
 
 fn main() -> ExitCode {
+    if let Ok(args) = collect_args()
+        && args.first().map(String::as_str) == Some("serve-rpc")
+    {
+        return serve_rpc();
+    }
     match run() {
         Ok(json) => {
             dc_proc::respond!("{json}");
@@ -37,6 +42,77 @@ fn main() -> ExitCode {
 
 const COMPONENT_ID: &str = "dcgrep";
 
+fn health_json() -> Result<String, String> {
+    Ok(format!(
+        "{{\"ok\":true,\"id\":\"{COMPONENT_ID}\",\"component\":\"{IDENTITY}\",\"version\":\"{}\",\"searcher\":\"{IDENTITY}\",\"schema_version\":{SCHEMA_VERSION},\
+         \"engine\":\"ripgrep\",\"index_engine\":\"tgrep-core\",\
+         \"ranked_engines\":{},\"ranked_vocabularies\":{},\
+         \"limits\":{{\"max_results\":{},\"max_list_results\":{}}},\
+         \"capabilities\":{{\"fixed_strings\":true,\"include_hidden\":true,\"preserve_whitespace\":true,\"include_oversized\":true,\"include_symlinks\":true,\"precompose_unicode\":true,\"include_devcouncil\":true,\"ignore_dot_ignore\":true,\"include_git_tracked\":true}}}}",
+        env!("CARGO_PKG_VERSION"),
+        render(&dc_grep::ranked_engines())?,
+        render(&dc_grep::ranked_vocabularies())?,
+        dc_grep::MAX_MAX_RESULTS,
+        dc_grep::MAX_LIST_RESULTS,
+    ))
+}
+
+fn serve_rpc() -> ExitCode {
+    dc_proc::stdio_rpc::install_secret_safe_panic_hook("dcgrep");
+    let info = dc_proc::stdio_rpc::ServerInfo {
+        component: COMPONENT_ID,
+        component_version: env!("CARGO_PKG_VERSION"),
+        capabilities: &["framed-rpc", "ripgrep", "tgrep-core"],
+        methods: &["health", "version", "search", "files", "index", "rank"],
+    };
+    let max_bytes = usize::try_from(dc_grep::MAX_REQUEST_BYTES).unwrap_or(1024 * 1024) + 64 * 1024;
+    dc_proc::stdio_rpc::serve_stdio(&info, max_bytes, |req| {
+        if is_version_arg(&req.method) {
+            return dc_proc::stdio_rpc::RpcOutcome::Ok(version_object(
+                COMPONENT_ID,
+                IDENTITY,
+                env!("CARGO_PKG_VERSION"),
+                &[],
+            ));
+        }
+        let payload = || -> Result<&str, String> {
+            let raw = req
+                .stdin
+                .as_deref()
+                .ok_or_else(|| "no request payload in stdin field".to_string())?;
+            if raw.trim().is_empty() {
+                return Err("no request on stdin".to_string());
+            }
+            if raw.len() as u64 > dc_grep::MAX_REQUEST_BYTES {
+                return Err(format!(
+                    "request is larger than the {}-byte limit",
+                    dc_grep::MAX_REQUEST_BYTES
+                ));
+            }
+            Ok(raw)
+        };
+        let outcome = match req.method.as_str() {
+            "health" => health_json(),
+            "search" => payload().and_then(search_raw),
+            "files" => payload().and_then(list_raw),
+            "index" => payload().and_then(index_raw),
+            "rank" => payload().and_then(rank_raw),
+            other => {
+                return dc_proc::stdio_rpc::RpcOutcome::err(
+                    "unknown_method",
+                    format!(
+                        "unknown command {other:?} (search, files, index, rank, health, version)"
+                    ),
+                );
+            }
+        };
+        match outcome {
+            Ok(json) => dc_proc::stdio_rpc::RpcOutcome::Ok(json),
+            Err(msg) => dc_proc::stdio_rpc::RpcOutcome::err("command_failed", msg),
+        }
+    })
+}
+
 fn run() -> Result<String, String> {
     let args = collect_args()?;
     if args.iter().any(|arg| is_version_arg(arg)) {
@@ -48,34 +124,13 @@ fn run() -> Result<String, String> {
         ));
     }
     match args.first().map(String::as_str) {
-        // The ranked fields are what this build *can* read, taken from the one
-        // list next to the enum rather than written out here. They were single
-        // literals saying "bm25" and "code-v1", which stopped being true the
-        // moment a learned index could be published: health would have denied
-        // a capability the same binary was exercising.
-        // `limits` is reported because the other side of this boundary keeps
-        // its own copies of these numbers, and a copy that drifts low is
-        // invisible: the caller asks for everything, receives a prefix under a
-        // flag it is not obliged to read, and believes it has the whole tree.
-        // Reporting them lets that be asserted rather than assumed.
-        Some("health") => Ok(format!(
-            "{{\"ok\":true,\"id\":\"{COMPONENT_ID}\",\"component\":\"{IDENTITY}\",\"version\":\"{}\",\"searcher\":\"{IDENTITY}\",\"schema_version\":{SCHEMA_VERSION},\
-             \"engine\":\"ripgrep\",\"index_engine\":\"tgrep-core\",\
-             \"ranked_engines\":{},\"ranked_vocabularies\":{},\
-             \"limits\":{{\"max_results\":{},\"max_list_results\":{}}},\
-             \"capabilities\":{{\"fixed_strings\":true,\"include_hidden\":true,\"preserve_whitespace\":true,\"include_oversized\":true,\"include_symlinks\":true,\"precompose_unicode\":true,\"include_devcouncil\":true,\"ignore_dot_ignore\":true,\"include_git_tracked\":true}}}}",
-            env!("CARGO_PKG_VERSION"),
-            render(&dc_grep::ranked_engines())?,
-            render(&dc_grep::ranked_vocabularies())?,
-            dc_grep::MAX_MAX_RESULTS,
-            dc_grep::MAX_LIST_RESULTS,
-        )),
+        Some("health") => health_json(),
         Some("search") | None => search(),
         Some("files") => list(),
         Some("index") => index(),
         Some("rank") => rank(),
         Some(other) => Err(format!(
-            "unknown command {other:?} (search, files, index, rank, health, --version, -V, -v, version)"
+            "unknown command {other:?} (search, files, index, rank, health, serve-rpc, --version, -V, -v, version)"
         )),
     }
 }
@@ -111,7 +166,11 @@ fn read_request() -> Result<String, String> {
 
 fn search() -> Result<String, String> {
     let raw = read_request()?;
-    let request: Request = serde_json::from_str(&raw)
+    search_raw(&raw)
+}
+
+fn search_raw(raw: &str) -> Result<String, String> {
+    let request: Request = serde_json::from_str(raw)
         .map_err(|err| format!("request is not valid JSON for this schema: {err}"))?;
     let response = dc_grep::search(&request)?;
     serde_json::to_string(&response)
@@ -125,7 +184,11 @@ fn search() -> Result<String, String> {
 /// eventually be missing.
 fn list() -> Result<String, String> {
     let raw = read_request()?;
-    let request: ListRequest = serde_json::from_str(&raw)
+    list_raw(&raw)
+}
+
+fn list_raw(raw: &str) -> Result<String, String> {
+    let request: ListRequest = serde_json::from_str(raw)
         .map_err(|err| format!("request is not valid JSON for this schema: {err}"))?;
     let response = dc_grep::list_files(&request)?;
     serde_json::to_string(&response)
@@ -144,7 +207,11 @@ fn list() -> Result<String, String> {
 /// produced it.
 fn rank() -> Result<String, String> {
     let raw = read_request()?;
-    let request: RankedRequest = serde_json::from_str(&raw)
+    rank_raw(&raw)
+}
+
+fn rank_raw(raw: &str) -> Result<String, String> {
+    let request: RankedRequest = serde_json::from_str(raw)
         .map_err(|err| format!("request is not valid JSON for this schema: {err}"))?;
     let response = dc_grep::ranked_search(&request)?;
     serde_json::to_string(&response)
@@ -160,7 +227,11 @@ fn render<T: serde::Serialize>(value: &T) -> Result<String, String> {
 
 fn index() -> Result<String, String> {
     let raw = read_request()?;
-    let request: IndexRequest = serde_json::from_str(&raw)
+    index_raw(&raw)
+}
+
+fn index_raw(raw: &str) -> Result<String, String> {
+    let request: IndexRequest = serde_json::from_str(raw)
         .map_err(|err| format!("request is not valid JSON for this schema: {err}"))?;
     let response = dc_grep::build_index(&request)?;
     serde_json::to_string(&response)

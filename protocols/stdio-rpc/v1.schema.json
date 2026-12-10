@@ -1,0 +1,521 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://devcouncil.vbcr.dev/protocols/stdio-rpc/v1.schema.json",
+  "title": "DevCouncil Versioned Framed Stdio RPC Protocol v1",
+  "description": "Canonical specification for the unified versioned framed stdio RPC protocol shared by devmap, dcstore, dcverify, and dcgrep. Every component speaks length-prefixed framing with a mandatory startup version handshake and unified ok/error response envelopes while keeping existing one-shot CLI entrypoints supported.",
+  "protocol": "dc-stdio-rpc",
+  "version": 1,
+  "framing": {
+    "format": "<HEADER>\\n<DECIMAL_BYTE_LENGTH>\\n<UTF8_JSON_PAYLOAD>",
+    "header_prefix": "DC-RPC/",
+    "version_header": "DC-RPC/1",
+    "max_header_bytes": 64,
+    "default_max_frame_bytes": 33554432,
+    "frame_kinds": ["HELLO", "READY", "REQ", "OK", "ERR"],
+    "bounded_reads": true,
+    "secret_safe_errors": true
+  },
+  "handshake": {
+    "mandatory": true,
+    "client_frame_kind": "HELLO",
+    "server_ready_kind": "READY",
+    "server_error_kind": "ERR",
+    "hello": {
+      "required": {
+        "protocol": "string",
+        "version": "number"
+      },
+      "optional": {
+        "client": "string"
+      }
+    },
+    "ready": {
+      "required": {
+        "ok": "boolean",
+        "protocol": "string",
+        "version": "number",
+        "component": "string",
+        "component_version": "string",
+        "capabilities": "array",
+        "methods": "array"
+      }
+    },
+    "version_mismatch": {
+      "code": "unsupported_version",
+      "required": {
+        "ok": "boolean",
+        "code": "string",
+        "error": "string",
+        "supported_versions": "array"
+      }
+    }
+  },
+  "envelopes": {
+    "request": {
+      "frame_kind": "REQ",
+      "required": {
+        "method": "string"
+      },
+      "optional": {
+        "id": "string",
+        "args": "array",
+        "stdin": "string",
+        "stdin_base64": "string",
+        "cwd": "string"
+      }
+    },
+    "ok_response": {
+      "frame_kind": "OK",
+      "required": {
+        "ok": "boolean",
+        "status": "string",
+        "result": "object"
+      },
+      "optional": {
+        "id": "string"
+      }
+    },
+    "error_response": {
+      "frame_kind": "ERR",
+      "required": {
+        "ok": "boolean",
+        "status": "string",
+        "code": "string",
+        "error": "string"
+      },
+      "optional": {
+        "id": "string"
+      },
+      "absent": ["result"]
+    }
+  },
+  "components": {
+    "devmap": {
+      "binary": "devmap",
+      "serve_args": ["serve-rpc"],
+      "methods": {
+        "build": {
+          "description": "Cold or incremental build of the code-intelligence graph (unchanged build_result contract)",
+          "required": {
+            "generation_id": "number",
+            "files_indexed": "number",
+            "symbols": "number",
+            "edges": "number",
+            "discovery_refused_files": "number",
+            "discovery_refusals": "object",
+            "over_limit_files": "array"
+          },
+          "nested": {
+            "discovery_refusals": {
+              "total": "number",
+              "shown": "number",
+              "items": "array"
+            }
+          }
+        },
+        "status": {
+          "description": "Index health and generation metadata",
+          "required": {}
+        },
+        "search": {
+          "description": "Symbol search over the indexed graph",
+          "required": {}
+        },
+        "ask": {
+          "description": "Plain-language query over symbol names, docstrings, and call graph",
+          "required": {}
+        },
+        "deps": {
+          "description": "Outbound and inbound dependency edges for a file or symbol",
+          "required": {}
+        },
+        "impact": {
+          "description": "Transitive inbound impact analysis for target symbols",
+          "required": {}
+        },
+        "neighbors": {
+          "description": "Callers and callees for multiple targets in one call",
+          "required": {}
+        },
+        "trace": {
+          "description": "Call path trace between symbols",
+          "required": {}
+        },
+        "dead": {
+          "description": "Dead-symbol candidates with confidence scores",
+          "required": {}
+        },
+        "skeleton": {
+          "description": "File symbol signatures and spans without bodies",
+          "required": {}
+        },
+        "suspects": {
+          "description": "Commits since a ref touching the dependency cone of a symbol",
+          "required": {}
+        },
+        "blast": {
+          "description": "Downstream symbols, files, modules, and tests affected by a change",
+          "required": {}
+        },
+        "explore": {
+          "description": "Symbol definitions, callers, callees, and blast radius neighborhood",
+          "required": {}
+        },
+        "literals": {
+          "description": "Locations where a string literal constant is written",
+          "required": {}
+        },
+        "doc-drift": {
+          "description": "Markdown references to code that is missing or moved",
+          "required": {}
+        },
+        "affected": {
+          "description": "Test files reachable through inbound blast radius",
+          "required": {}
+        },
+        "preview": {
+          "description": "Speculative graph impact of an unsaved edit",
+          "required": {}
+        },
+        "clones": {
+          "description": "Near-duplicate symbol clones",
+          "required": {}
+        },
+        "manifest": {
+          "description": "Generate repo_map and code_graph artifacts",
+          "required": {}
+        },
+        "freshness": {
+          "description": "Check index freshness against working tree",
+          "required": {}
+        },
+        "paths": {
+          "description": "Resolve database and repo_map paths for a repository",
+          "required": {}
+        },
+        "history": {
+          "description": "Indexed generation history",
+          "required": {}
+        },
+        "snapshots": {
+          "description": "Manage index snapshots",
+          "required": {}
+        },
+        "integrate": {
+          "description": "Install, check, or remove host MCP/hook/skill integrations",
+          "required": {
+            "host": "string",
+            "notes": "array",
+            "dry_run": "boolean",
+            "check": "boolean",
+            "check_ok": "boolean"
+          }
+        },
+        "skills": {
+          "description": "Install or inspect skill libraries",
+          "required": {}
+        },
+        "agents": {
+          "description": "Install or inspect agent definitions",
+          "required": {}
+        },
+        "version": {
+          "description": "Binary version and schema compatibility metadata",
+          "required": {}
+        }
+      }
+    },
+    "dcstore": {
+      "binary": "dcstore",
+      "serve_args": ["--db", "<db>", "serve-rpc"],
+      "methods": {
+        "health": {
+          "description": "Verify store schema and exclusion index without creating a missing database",
+          "required": {
+            "ok": "boolean",
+            "id": "string",
+            "component": "string",
+            "version": "string",
+            "store": "string",
+            "schema_version": "number"
+          }
+        },
+        "version": {
+          "description": "Binary version and workbench schema metadata",
+          "required": {
+            "ok": "boolean",
+            "id": "string",
+            "component": "string",
+            "version": "string"
+          }
+        },
+        "work": {
+          "description": "Workbench JSON method dispatch",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "acquire": {
+          "description": "Acquire a task lease",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "diagnose": {
+          "description": "Validate a lease token against a task",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "release": {
+          "description": "Release an active task lease",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "renew": {
+          "description": "Extend an active task lease",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "scope-append": {
+          "description": "Append planned files to a task scope",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "active": {
+          "description": "Inspect the active lease for a task",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "task": {
+          "description": "Fetch task details by ID",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "ready": {
+          "description": "List tasks ready for execution",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "local-repository": {
+          "description": "Register or inspect local repository metadata",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "list": {
+          "description": "List leases in the store",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "evidence-append": {
+          "description": "Append a verification evidence record",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "evidence-list": {
+          "description": "List evidence records for a task",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "review-append": {
+          "description": "Append a review record",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "reviews": {
+          "description": "List review records for a task",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "requirements": {
+          "description": "Query task requirements",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "gaps": {
+          "description": "List recorded gaps",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "gap-history": {
+          "description": "List historical gap transitions",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "gaps-clear": {
+          "description": "Clear recorded gaps",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "gaps-replace": {
+          "description": "Replace gap set atomically",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "gap-upsert": {
+          "description": "Insert or update a gap record",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "run-record": {
+          "description": "Record a run execution",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "handoff": {
+          "description": "Record a session handoff",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "runs": {
+          "description": "List recorded runs",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "run-get": {
+          "description": "Fetch a recorded run by ID",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "handoff-get": {
+          "description": "Fetch a handoff record by ID",
+          "required": {
+            "ok": "boolean"
+          }
+        }
+      }
+    },
+    "dcverify": {
+      "binary": "dcverify",
+      "serve_args": ["serve-rpc"],
+      "methods": {
+        "health": {
+          "description": "Verifier identity and schema version",
+          "required": {
+            "ok": "boolean",
+            "id": "string",
+            "component": "string",
+            "version": "string",
+            "verifier": "string",
+            "schema_version": "number"
+          }
+        },
+        "version": {
+          "description": "Binary build version",
+          "required": {
+            "ok": "boolean",
+            "id": "string",
+            "component": "string",
+            "version": "string"
+          }
+        },
+        "check": {
+          "description": "Run deterministic diff verification gates (scope, secrets, stubs, runner hijack, Lean TCB, coverage, substance)",
+          "required": {
+            "ok": "boolean",
+            "files": "number",
+            "stub_ast_parsed_files": "number",
+            "runner_hijack_checked": "boolean",
+            "lean_tcb_checked": "boolean",
+            "in_scope": "array",
+            "orphans": "array",
+            "untouched_planned": "array",
+            "findings": "array",
+            "coverage_unmeasured": "array",
+            "coverage_gaps": "array",
+            "coverage_skipped_by_type": "array",
+            "substance": "object",
+            "stub_ast_degraded": "array"
+          }
+        },
+        "evidence-check": {
+          "description": "Verify an evidence bundle against an independent contract",
+          "required": {
+            "ok": "boolean"
+          }
+        }
+      }
+    },
+    "dcgrep": {
+      "binary": "dcgrep",
+      "serve_args": ["serve-rpc"],
+      "methods": {
+        "health": {
+          "description": "Searcher identity, engines, limits, and capabilities",
+          "required": {
+            "ok": "boolean",
+            "id": "string",
+            "component": "string",
+            "version": "string",
+            "searcher": "string",
+            "schema_version": "number",
+            "engine": "string",
+            "index_engine": "string",
+            "limits": "object",
+            "capabilities": "object"
+          }
+        },
+        "version": {
+          "description": "Binary build version",
+          "required": {
+            "ok": "boolean",
+            "id": "string",
+            "component": "string",
+            "version": "string"
+          }
+        },
+        "search": {
+          "description": "Ripgrep-backed repository content search",
+          "required": {
+            "ok": "boolean",
+            "matches": "array"
+          }
+        },
+        "files": {
+          "description": "Enumerate searchable repository files",
+          "required": {
+            "ok": "boolean",
+            "count": "number",
+            "paths": "array",
+            "skipped": "object",
+            "ignore_rules_applied": "boolean"
+          }
+        },
+        "index": {
+          "description": "Build tgrep candidate index",
+          "required": {
+            "ok": "boolean"
+          }
+        },
+        "rank": {
+          "description": "Rank files by relevance to query",
+          "required": {
+            "ok": "boolean"
+          }
+        }
+      }
+    }
+  }
+}

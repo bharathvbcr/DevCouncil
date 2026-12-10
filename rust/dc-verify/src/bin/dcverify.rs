@@ -64,6 +64,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if args.first().is_some_and(|arg| arg == "serve-rpc") {
+        return serve_rpc();
+    }
     match run(&args) {
         Ok(json) => {
             dc_proc::respond!("{json}");
@@ -81,18 +84,68 @@ const IDENTITY: &str = "dc-verify";
 const COMPONENT_ID: &str = "dcverify";
 const SCHEMA_VERSION: u32 = 1;
 
-fn run(args: &[String]) -> Result<String, String> {
-    if wants_version(args) {
-        return Ok(version_object(
-            COMPONENT_ID,
-            IDENTITY,
-            env!("CARGO_PKG_VERSION"),
-            &[],
-        ));
-    }
-    if args.first().is_some_and(|arg| arg == "evidence-check") {
-        return evidence_cli::run(&args[1..]);
-    }
+fn serve_rpc() -> ExitCode {
+    let info = dc_proc::stdio_rpc::ServerInfo {
+        component: COMPONENT_ID,
+        component_version: env!("CARGO_PKG_VERSION"),
+        capabilities: &["framed-rpc", "bounded-reads", "secret-safe-errors"],
+        methods: &["health", "version", "check", "evidence-check"],
+    };
+    dc_proc::stdio_rpc::serve_stdio(&info, MAX_CHECK_BYTES, |req| {
+        if dc_proc::cli::is_version_arg(&req.method) {
+            return dc_proc::stdio_rpc::RpcOutcome::Ok(version_object(
+                COMPONENT_ID,
+                IDENTITY,
+                env!("CARGO_PKG_VERSION"),
+                &[],
+            ));
+        }
+        match req.method.as_str() {
+            "health" => dc_proc::stdio_rpc::RpcOutcome::Ok(health_json()),
+            "evidence-check" => match evidence_cli::run(&req.args) {
+                Ok(json) => dc_proc::stdio_rpc::RpcOutcome::Ok(json),
+                Err(msg) => dc_proc::stdio_rpc::RpcOutcome::err("command_failed", msg),
+            },
+            "check" => {
+                let raw = match req.stdin_bytes() {
+                    Ok(bytes) => bytes,
+                    Err(msg) => {
+                        return dc_proc::stdio_rpc::RpcOutcome::err("invalid_request", msg);
+                    }
+                };
+                if raw.len() > MAX_CHECK_BYTES {
+                    return dc_proc::stdio_rpc::RpcOutcome::err(
+                        "command_failed",
+                        format!("the diff exceeds {MAX_CHECK_BYTES} bytes"),
+                    );
+                }
+                match run_check_args(&req.args, &raw) {
+                    Ok(json) => dc_proc::stdio_rpc::RpcOutcome::Ok(json),
+                    Err(msg) => dc_proc::stdio_rpc::RpcOutcome::err("command_failed", msg),
+                }
+            }
+            other => dc_proc::stdio_rpc::RpcOutcome::err(
+                "unknown_method",
+                format!("unknown command {other:?} (check, health, evidence-check, version)"),
+            ),
+        }
+    })
+}
+
+fn health_json() -> String {
+    format!(
+        "{{\"ok\":true,\"id\":{},\"component\":{},\"version\":{},\"verifier\":{},\"schema_version\":{},\"evidence_schema_versions\":[1]}}",
+        quote(COMPONENT_ID),
+        quote(IDENTITY),
+        quote(env!("CARGO_PKG_VERSION")),
+        quote(IDENTITY),
+        SCHEMA_VERSION
+    )
+}
+
+type ParsedCheckFlags<'a> = (Vec<String>, Option<String>, Option<String>, Vec<&'a str>);
+
+fn parse_check_flags(args: &[String]) -> Result<ParsedCheckFlags<'_>, String> {
     let mut planned: Vec<String> = Vec::new();
     let mut coverage_path: Option<String> = None;
     let mut root: Option<String> = None;
@@ -134,23 +187,45 @@ fn run(args: &[String]) -> Result<String, String> {
             i += 1;
         }
     }
+    Ok((planned, coverage_path, root, positional))
+}
+
+fn run_check_args(args: &[String], raw: &[u8]) -> Result<String, String> {
+    let (planned, coverage_path, root, positional) = parse_check_flags(args)?;
+    if let Some(unexpected) = positional.first() {
+        return Err(format!("unexpected positional argument {unexpected:?}"));
+    }
+    check_bytes(
+        raw,
+        &planned,
+        coverage_path.as_deref(),
+        root.as_deref().map(std::path::Path::new),
+    )
+}
+
+fn run(args: &[String]) -> Result<String, String> {
+    if wants_version(args) {
+        return Ok(version_object(
+            COMPONENT_ID,
+            IDENTITY,
+            env!("CARGO_PKG_VERSION"),
+            &[],
+        ));
+    }
+    if args.first().is_some_and(|arg| arg == "evidence-check") {
+        return evidence_cli::run(&args[1..]);
+    }
+    let (planned, coverage_path, root, positional) = parse_check_flags(args)?;
 
     match positional.first().copied() {
-        Some("health") => Ok(format!(
-            "{{\"ok\":true,\"id\":{},\"component\":{},\"version\":{},\"verifier\":{},\"schema_version\":{},\"evidence_schema_versions\":[1]}}",
-            quote(COMPONENT_ID),
-            quote(IDENTITY),
-            quote(env!("CARGO_PKG_VERSION")),
-            quote(IDENTITY),
-            SCHEMA_VERSION
-        )),
+        Some("health") => Ok(health_json()),
         Some("check") | None => check(
             &planned,
             coverage_path.as_deref(),
             root.as_deref().map(std::path::Path::new),
         ),
         Some(other) => Err(format!(
-            "unknown command {other:?} (check, health, evidence-check, --version, -V, -v, version)"
+            "unknown command {other:?} (check, health, evidence-check, serve-rpc, --version, -V, -v, version)"
         )),
     }
 }
@@ -160,29 +235,17 @@ fn check(
     coverage_path: Option<&str>,
     root: Option<&std::path::Path>,
 ) -> Result<String, String> {
-    // Read as bytes and decode lossily, rather than requiring UTF-8.
-    //
-    // `read_to_string` refuses a stream that is not valid UTF-8, and git will
-    // hand this one raw bytes whenever a changed file is text by git's rule —
-    // no NUL in the first 8000 bytes — but not Unicode, which is every latin-1
-    // source file and every file carrying one stray byte. The refusal
-    // propagated as "the rigor gates did not run", the caller recorded that as
-    // a degradation, and a degradation produces no blocking finding: the
-    // secret scanner, the stub detector and the coverage gate were all skipped
-    // for the whole change while the report still said passed.
-    //
-    // That made a single byte a way to switch the credential scanner off, which
-    // is the opposite of what a scanner is for. Decoding lossily keeps the
-    // check running. Nothing it looks for is lost in the substitution: the
-    // secrets it matches are ASCII, and U+FFFD replaces the offending bytes
-    // in place without adding or removing a line, so both the patterns and the
-    // line numbers survive.
-    //
-    // The read stops at MAX_CHECK_BYTES (32 MiB, the host's git diff cap).
-    // One byte over is `exceeds N bytes` and is not parsed. Valid UTF-8 is
-    // borrowed; only a lossy decode allocates a second copy.
     let raw = read_bounded(std::io::stdin(), "the diff")?;
-    let diff = decode_lossy(&raw);
+    check_bytes(&raw, planned, coverage_path, root)
+}
+
+fn check_bytes(
+    raw: &[u8],
+    planned: &[String],
+    coverage_path: Option<&str>,
+    root: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let diff = decode_lossy(raw);
 
     let files = parse_unified(&diff).map_err(|e| {
         format!(

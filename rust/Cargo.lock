@@ -393,6 +393,7 @@ dependencies = [
  "anyhow",
  "clap",
  "dc-evidence",
+ "dc-proc",
  "dc-redact",
  "dc-regress",
  "dc-regress-store",
