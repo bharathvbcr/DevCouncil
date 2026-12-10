@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/console"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gatescfg"
 )
@@ -79,6 +81,7 @@ func runDoctor(args []string) int {
 		return 2
 	}
 	report := inspectStore(root)
+	inspectDevmapIntegration(console.Context(), root, &report)
 	if probeMCP {
 		report.MCP = probeMCPServers(console.Context(), root)
 		for _, p := range report.MCP {
@@ -156,6 +159,28 @@ func inspectStore(root string) doctorReport {
 	}
 	report.OK = len(report.Problems) == 0
 	return report
+}
+
+// inspectDevmapIntegration runs `devmap --json doctor` read-only when a devmap
+// binary is resolvable outside the repository, surfacing duplicate Claude MCP
+// registrations and duplicate Claude project skills in `devcouncil doctor`.
+func inspectDevmapIntegration(ctx context.Context, root string, report *doctorReport) {
+	bin, err := resolveDevmap(root)
+	if err != nil {
+		return
+	}
+	doc, err := devmap.New(bin, root).Doctor(ctx)
+	if err != nil {
+		return
+	}
+	if doc.DuplicateMCPRegistrationWarning != nil && *doc.DuplicateMCPRegistrationWarning != "" {
+		report.Problems = append(report.Problems, *doc.DuplicateMCPRegistrationWarning)
+		report.OK = false
+	}
+	if doc.DuplicateSkillsWarning != nil && *doc.DuplicateSkillsWarning != "" {
+		report.Problems = append(report.Problems, *doc.DuplicateSkillsWarning)
+		report.OK = false
+	}
 }
 
 func printDoctor(r doctorReport) {

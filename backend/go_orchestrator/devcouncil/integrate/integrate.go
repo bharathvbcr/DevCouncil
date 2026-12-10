@@ -307,21 +307,44 @@ func foldReport(receipt *Receipt, root string, mode Mode, report *devmap.Integra
 			receipt.Files[rel(guide.Path)] = "unknown:" + guide.Disposition
 		}
 	}
+	retireAction := func() string {
+		switch mode {
+		case ModeApply:
+			return "removed"
+		case ModeDryRun:
+			return "would_remove"
+		}
+		return "drift"
+	}
 	for _, written := range report.SkillsWritten {
 		receipt.Files[rel(written)] = action(true)
 	}
 	for _, differing := range report.SkillsDiffering {
 		receipt.Files[rel(differing)] = action(true)
 	}
+	for _, retired := range report.SkillsRetired {
+		receipt.Files[rel(retired)] = retireAction()
+	}
+	for _, retained := range report.SkillsRetained {
+		receipt.Files[rel(retained)] = "needs_attention"
+	}
+	var attention []string
 	for _, group := range [][]devmap.Asset{report.GlobalMCP, report.ProjectMCP, report.Hooks, report.Servers} {
 		for _, asset := range group {
 			key := rel(asset.Path)
+			if asset.NeedsAttention {
+				attention = append(attention, key)
+				continue
+			}
 			// One file can carry two entries (DevMap's and ours); a change to
 			// either is a change to the file.
 			if receipt.Files[key] == "" || asset.Changed {
 				receipt.Files[key] = action(asset.Changed)
 			}
 		}
+	}
+	for _, key := range attention {
+		receipt.Files[key] = "needs_attention"
 	}
 	// A foreign file devmap kept is not current: the asset it would write is
 	// missing, which an "unchanged" record (Changed is false) would hide.

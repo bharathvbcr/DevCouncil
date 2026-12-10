@@ -61,6 +61,7 @@ fn doctor_report(
             &std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf()),
         ),
         "duplicate_mcp_registration_warning": duplicate_mcp_registration_warning(),
+        "duplicate_skills_warning": duplicate_skills_warning(root),
         "stray_state_warning": stray_state_warning(),
         "skills_receipt_warning": skills_receipt_warning(root),
         "plugin_warning": plugin_warning(),
@@ -79,6 +80,30 @@ fn doctor_report(
     Ok(report)
 }
 
+/// Whether `.claude/skills/<name>/SKILL.md` copies of the five DevMap plugin
+/// skills exist under `root` beside an enabled Dev Map Claude plugin that
+/// already ships them. Strictly read-only.
+fn duplicate_skills_warning(root: &Path) -> Option<String> {
+    let plugin_skills = crate::integrate::active_claude_plugin_skills()?;
+    let duplicates: Vec<String> = crate::claude::PLUGIN_SKILLS
+        .iter()
+        .map(|(name, _)| root.join(".claude/skills").join(name).join("SKILL.md"))
+        .filter(|path| path.is_file())
+        .map(|path| path.display().to_string())
+        .collect();
+    if duplicates.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} duplicate Claude project skill file(s) exist beside the enabled Dev Map plugin at {}: {}. \
+         Run `devmap integrate claude` (or `devcouncil integrate claude --apply`) to retire unmodified \
+         copies, or remove locally modified copies by hand",
+        duplicates.len(),
+        plugin_skills.display(),
+        duplicates.join(", ")
+    ))
+}
+
 /// Whether the skill files `devmap skills install` wrote under `root` still
 /// match the five skills this binary embeds (`skills install --check`, read
 /// only). `None` when the repository has no `.devcouncil-skills.json` receipt,
@@ -90,11 +115,16 @@ fn skills_receipt_warning(root: &Path) -> Option<String> {
     if !root.join(".devcouncil-skills.json").is_file() {
         return None;
     }
+    let claude_plugin_ships_skills = crate::integrate::active_claude_plugin_skills().is_some();
     let destinations: Vec<&str> = crate::skills::DEFAULT_DESTINATIONS
         .iter()
         .copied()
+        .filter(|dest| !(*dest == ".claude/skills" && claude_plugin_ships_skills))
         .filter(|dest| root.join(dest).is_dir())
         .collect();
+    if destinations.is_empty() {
+        return None;
+    }
     match crate::skills::install_devmap_skills(root, &destinations, false, true) {
         Ok(report) if report.check_ok => None,
         Ok(report) => Some(format!(

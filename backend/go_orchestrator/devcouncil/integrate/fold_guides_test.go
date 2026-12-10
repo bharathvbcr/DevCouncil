@@ -57,3 +57,41 @@ func TestAKeptForeignAssetIsNotCurrent(t *testing.T) {
 		}
 	}
 }
+
+func TestSkillRetirementAndAttentionFoldToDrifted(t *testing.T) {
+	for mode, wantRetired := range map[Mode]string{
+		ModeCheck:  "drift",
+		ModeDryRun: "would_remove",
+		ModeApply:  "removed",
+	} {
+		receipt := &Receipt{Files: map[string]string{}}
+		foldReport(receipt, "/repo", mode, &devmap.IntegrateReport{
+			SkillsRetired:  []string{"/repo/.claude/skills/devmap/SKILL.md"},
+			SkillsRetained: []string{"/repo/.claude/skills/devmap-impact/SKILL.md"},
+			ProjectMCP: []devmap.Asset{{
+				Path:           "/repo/.mcp.json",
+				Changed:        false,
+				NeedsAttention: true,
+				Note:           "pinned (--root/--db) devmap entry left unchanged",
+			}},
+			// Sibling devcouncil entry in the same file with Changed=false must not mask needs_attention.
+			Servers: []devmap.Asset{{
+				Path:    "/repo/.mcp.json",
+				Changed: false,
+				Note:    ".mcp.json already current",
+			}},
+		})
+		if got := receipt.Files[".claude/skills/devmap/SKILL.md"]; got != wantRetired {
+			t.Errorf("%v retired: %q, want %q", mode, got, wantRetired)
+		}
+		if got := receipt.Files[".claude/skills/devmap-impact/SKILL.md"]; got != "needs_attention" {
+			t.Errorf("%v retained: %q, want needs_attention", mode, got)
+		}
+		if got := receipt.Files[".mcp.json"]; got != "needs_attention" {
+			t.Errorf("%v project_mcp: %q, want needs_attention", mode, got)
+		}
+		if len(receipt.Drifted()) != 3 {
+			t.Errorf("%v drifted=%v, want 3 entries", mode, receipt.Drifted())
+		}
+	}
+}

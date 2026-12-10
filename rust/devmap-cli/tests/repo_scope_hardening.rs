@@ -588,6 +588,36 @@ fn an_unresolved_marketplace_source_is_reported_not_assumed() {
     );
 }
 
+fn integrate_claude_raw(home: &Path, project: &Path, extra: &[&str]) -> (bool, Value) {
+    let project_arg = project.display().to_string();
+    let mut args = vec![
+        "--json",
+        "integrate",
+        "claude",
+        "--project-root",
+        &project_arg,
+    ];
+    args.extend_from_slice(extra);
+    let out = run_in(project, &args, Some(home));
+    let first = serde_json::Deserializer::from_slice(&out.stdout)
+        .into_iter::<Value>()
+        .next()
+        .unwrap_or_else(|| {
+            panic!(
+                "integrate claude {extra:?} produced no JSON:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            )
+        })
+        .unwrap_or_else(|err| {
+            panic!(
+                "integrate claude {extra:?} invalid JSON ({err}):\nstdout={}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        });
+    (out.status.success(), first)
+}
+
 fn integrate_claude(home: &Path, project: &Path, extra: &[&str]) -> Value {
     let project_arg = project.display().to_string();
     let mut args = vec![
@@ -726,8 +756,9 @@ fn integrate_claude_withholds_project_skills_the_enabled_plugin_ships() {
     assert!(checked["skills_withheld"].is_string(), "{checked}");
 }
 
-/// Copies an earlier install wrote are reported, not removed: integrate never
-/// removes skills.
+/// Unowned or locally modified project skill copies beside an enabled plugin
+/// are preserved, flagged in `skills_retained`, and fail `--check`, whereas
+/// receipt-verified copies from an earlier install are automatically retired.
 #[test]
 fn integrate_claude_names_earlier_project_skills_beside_the_plugin() {
     let home = scratch("int-skills-old-home");
@@ -742,16 +773,144 @@ fn integrate_claude_names_earlier_project_skills_beside_the_plugin() {
     std::fs::write(&earlier, "earlier").unwrap();
     let report = integrate_claude(&home, &project, &[]);
     assert_eq!(std::fs::read_to_string(&earlier).unwrap(), "earlier");
+    let retained = report["skills_retained"]
+        .as_array()
+        .expect("skills_retained array");
+    assert!(
+        retained
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|p| names(p, &earlier)),
+        "{report}"
+    );
     // Each note as text, since serialized, a Windows path's separators are
     // escaped; and through `names`, since the report names the canonical
     // `\\?\` path where the test holds the short 8.3 one.
     let named = report["notes"].as_array().is_some_and(|notes| {
-        notes
-            .iter()
-            .filter_map(|note| note.as_str())
-            .any(|note| note.contains("delete them by hand") && names(note, &earlier))
+        notes.iter().filter_map(|note| note.as_str()).any(|note| {
+            note.contains("left unchanged beside the enabled plugin") && names(note, &earlier)
+        })
     });
     assert!(named, "{report}");
+
+    // `--check` fails non-zero while the unowned duplicate skill remains.
+    let (ok, checked) = integrate_claude_raw(&home, &project, &["--check"]);
+    assert!(
+        !ok,
+        "check must fail on retained duplicate skill: {checked}"
+    );
+    assert_eq!(checked["check_ok"], false, "{checked}");
+}
+
+/// Full migration from project integration to an enabled Claude plugin:
+/// `--check` fails before cleanup, re-running `integrate claude` retires the
+/// self-owned `--root <this_root>` `.mcp.json` entry and all five
+/// receipt-verified `.claude/skills/` copies while keeping sibling servers and
+/// custom skills intact, and `--check` + `doctor` are clean afterward.
+#[test]
+fn integrate_claude_retires_self_owned_project_artifacts_beside_enabled_plugin() {
+    let home = scratch("int-migrate-home");
+    let project = scratch("int-migrate-project");
+    // Step 1: integrate before plugin is enabled (writes --root <project> and 5 skills).
+    let plugin = install_plugin(&home, env!("CARGO_PKG_VERSION"), false);
+    ship_plugin_skills(&plugin);
+    let initial = integrate_claude(&home, &project, &[]);
+    assert_eq!(initial["skills_written"].as_array().unwrap().len(), 5);
+    let mcp = project.join(".mcp.json");
+    assert!(devmap_entry(&mcp).is_some(), "{initial}");
+
+    // Add a sibling `devcouncil` server to `.mcp.json` and a custom skill that must survive.
+    let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&mcp).unwrap()).unwrap();
+    doc["mcpServers"]["devcouncil"] =
+        serde_json::json!({"command": "/opt/bin/devcouncil", "args": ["mcp"]});
+    std::fs::write(&mcp, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+    let custom_skill = project.join(".claude/skills/my-team-skill/SKILL.md");
+    std::fs::create_dir_all(custom_skill.parent().unwrap()).unwrap();
+    std::fs::write(&custom_skill, "# Custom\n").unwrap();
+
+    // Step 2: enable the plugin.
+    install_plugin(&home, env!("CARGO_PKG_VERSION"), true);
+
+    // Before cleanup: doctor warns on both duplicate MCP and duplicate skills.
+    let doc_before = doctor_payload(&home, &project);
+    let mcp_warn = doc_before["duplicate_mcp_registration_warning"]
+        .as_str()
+        .unwrap_or("");
+    assert!(names(mcp_warn, &mcp), "{doc_before}");
+    let skills_warn = doc_before["duplicate_skills_warning"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        skills_warn.contains("devmap") && skills_warn.contains("devmap integrate claude"),
+        "{doc_before}"
+    );
+
+    // Before cleanup: `--check` exits non-zero and names `.mcp.json` and all 5 skills.
+    let (check_ok_before, check_before) = integrate_claude_raw(&home, &project, &["--check"]);
+    assert!(
+        !check_ok_before,
+        "check before cleanup must fail: {check_before}"
+    );
+    assert_eq!(check_before["check_ok"], false, "{check_before}");
+    assert_eq!(
+        project_mcp_outcome(&check_before, &mcp)["changed"],
+        true,
+        "{check_before}"
+    );
+    assert_eq!(
+        check_before["skills_retired"].as_array().unwrap().len(),
+        5,
+        "{check_before}"
+    );
+
+    // Step 3: re-run `integrate claude` to retire self-owned duplicates.
+    let migrated = integrate_claude(&home, &project, &[]);
+    assert!(devmap_entry(&mcp).is_none(), "{migrated}");
+    let after_mcp: Value = serde_json::from_str(&std::fs::read_to_string(&mcp).unwrap()).unwrap();
+    assert_eq!(
+        after_mcp["mcpServers"]["devcouncil"]["command"],
+        "/opt/bin/devcouncil"
+    );
+    assert_eq!(
+        migrated["skills_retired"].as_array().unwrap().len(),
+        5,
+        "{migrated}"
+    );
+    assert_eq!(
+        migrated["skills_retained"].as_array().unwrap().len(),
+        0,
+        "{migrated}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&custom_skill).unwrap(),
+        "# Custom\n"
+    );
+    let receipt: Value = serde_json::from_str(
+        &std::fs::read_to_string(project.join(".devcouncil-skills.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        receipt["files"].as_object().unwrap().is_empty(),
+        "pruned receipt should have no remaining Claude skill entries: {receipt}"
+    );
+
+    // Step 4: after cleanup, `--check` exits 0 and doctor reports clean.
+    let (check_ok_after, check_after) = integrate_claude_raw(&home, &project, &["--check"]);
+    assert!(
+        check_ok_after,
+        "check after cleanup must pass: {check_after}"
+    );
+    assert_eq!(check_after["check_ok"], true, "{check_after}");
+    let doc_after = doctor_payload(&home, &project);
+    assert!(
+        doc_after["duplicate_mcp_registration_warning"].is_null(),
+        "{doc_after}"
+    );
+    assert!(
+        doc_after["duplicate_skills_warning"].is_null(),
+        "{doc_after}"
+    );
+    assert!(doc_after["skills_receipt_warning"].is_null(), "{doc_after}");
 }
 
 /// Without the skills in the plugin, or without an enabled plugin, the project
@@ -946,28 +1105,49 @@ fn integrate_claude_removes_an_owned_project_entry_beside_an_enabled_plugin() {
     );
 }
 
-/// A pinned project entry beside the plugin is left, but the note says Claude
-/// Code can load it as a second server rather than calling it harmless.
+/// A custom-pinned project entry (`--root /some/repo` or `--db /custom.sqlite`)
+/// beside the plugin is preserved on disk, marked `needs_attention`, and fails
+/// `--check`, while the note says Claude Code can load it as a second server.
 #[test]
 fn integrate_claude_leaves_a_pinned_project_entry_and_says_it_duplicates() {
-    let home = scratch("int-proj-pin-home");
-    let project = scratch("int-proj-pin-project");
-    install_plugin(&home, env!("CARGO_PKG_VERSION"), true);
-    let mcp = project.join(".mcp.json");
-    let pinned = serde_json::json!({"mcpServers": {"devmap": {
-        "type": "stdio", "command": "devmap", "args": ["--root", "/some/repo", "mcp"]
-    }}})
-    .to_string();
-    std::fs::write(&mcp, &pinned).unwrap();
-    let report = integrate_claude(&home, &project, &[]);
-    assert_eq!(std::fs::read_to_string(&mcp).unwrap(), pinned);
-    let outcome = project_mcp_outcome(&report, &mcp);
-    assert_eq!(outcome["changed"], false, "{report}");
-    let note = outcome["note"].as_str().unwrap_or("");
-    assert!(
-        note.contains("pinned") && note.contains("second server"),
-        "{report}"
-    );
+    for (label, args) in [
+        (
+            "foreign-root",
+            serde_json::json!(["--root", "/some/repo", "mcp"]),
+        ),
+        (
+            "custom-db",
+            serde_json::json!(["--db", "/custom.sqlite", "mcp"]),
+        ),
+    ] {
+        let home = scratch(&format!("int-proj-pin-{label}-home"));
+        let project = scratch(&format!("int-proj-pin-{label}-project"));
+        install_plugin(&home, env!("CARGO_PKG_VERSION"), true);
+        let mcp = project.join(".mcp.json");
+        let pinned = serde_json::json!({"mcpServers": {"devmap": {
+            "type": "stdio", "command": "devmap", "args": args
+        }}})
+        .to_string();
+        std::fs::write(&mcp, &pinned).unwrap();
+        let report = integrate_claude(&home, &project, &[]);
+        assert_eq!(std::fs::read_to_string(&mcp).unwrap(), pinned, "{label}");
+        let outcome = project_mcp_outcome(&report, &mcp);
+        assert_eq!(outcome["changed"], false, "{label}: {report}");
+        assert_eq!(outcome["needs_attention"], true, "{label}: {report}");
+        let note = outcome["note"].as_str().unwrap_or("");
+        assert!(
+            note.contains("pinned") && note.contains("second server"),
+            "{label}: {report}"
+        );
+        let (ok, checked) = integrate_claude_raw(&home, &project, &["--check"]);
+        assert!(!ok, "{label}: check must fail on custom pin: {checked}");
+        assert_eq!(checked["check_ok"], false, "{label}: {checked}");
+        assert_eq!(
+            project_mcp_outcome(&checked, &mcp)["needs_attention"],
+            true,
+            "{label}: {checked}"
+        );
+    }
 }
 
 /// Without the plugin the project entry is still offered, but only in the

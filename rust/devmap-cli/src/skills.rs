@@ -49,6 +49,24 @@ pub struct SkillInstallReport {
     pub check_ok: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SkillRetireStep {
+    target: PathBuf,
+    relative: String,
+    previous: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SkillRetireReport {
+    /// Receipt-verified skill files removed (apply) or pending removal (dry-run / check).
+    pub retired: Vec<PathBuf>,
+    /// Duplicate skill files left untouched because they are locally modified or
+    /// not recorded in `.devcouncil-skills.json`.
+    pub retained: Vec<PathBuf>,
+    pub receipt: PathBuf,
+    pub check_ok: bool,
+}
+
 /// Bound on a `--library-stdin` document: the 8 MiB batch bound plus room for
 /// JSON escaping.
 pub const MAX_LIBRARY_BYTES: usize = 2 * MAX_BATCH_BYTES;
@@ -128,6 +146,99 @@ pub fn install_devmap_skills(
         })
         .collect();
     install_skills(project_root, destinations, &skills, dry_run, check)
+}
+
+/// Safely retire receipt-verified copies of the five embedded DevMap skills
+/// under `destinations` (e.g. `.claude/skills`) when an enabled plugin already
+/// ships them.
+///
+/// Only files whose on-disk SHA-256 digest matches `.devcouncil-skills.json`
+/// are removed, and empty parent directories up to each destination are pruned.
+/// Locally modified or unowned files are left untouched and returned in
+/// `retained` with `check_ok = false`. Symlinks are rejected via
+/// `validate_relative` and `read_bounded`.
+pub fn retire_devmap_skills(
+    project_root: &Path,
+    destinations: &[&str],
+    dry_run: bool,
+    check: bool,
+) -> anyhow::Result<SkillRetireReport> {
+    let root = project_root
+        .canonicalize()
+        .with_context(|| format!("skill destination root {}", project_root.display()))?;
+    if !root.is_dir() {
+        bail!(
+            "{}: skill destination root is not a directory",
+            root.display()
+        );
+    }
+    if destinations.is_empty() || destinations.len() > MAX_DESTINATIONS {
+        bail!("Skill install limit: 1–{MAX_DESTINATIONS} destinations");
+    }
+    for rel in destinations {
+        validate_relative(&root, rel)?;
+    }
+
+    let receipt = validate_relative(&root, RECEIPT_REL)?;
+    let (plan, retained, _hashes, _receipt_existed) = retire_plan(&root, destinations, &receipt)?;
+    let planned_paths: Vec<PathBuf> = plan.iter().map(|step| step.target.clone()).collect();
+
+    if dry_run || check || plan.is_empty() {
+        return Ok(SkillRetireReport {
+            check_ok: planned_paths.is_empty() && retained.is_empty(),
+            retired: planned_paths,
+            retained,
+            receipt,
+        });
+    }
+
+    let lock = root.join(LOCK_REL);
+    acquire_lock(&lock)?;
+    let result = (|| -> anyhow::Result<SkillRetireReport> {
+        let (plan, retained, mut hashes, receipt_existed) =
+            retire_plan(&root, destinations, &receipt)?;
+        let mut retired = Vec::with_capacity(plan.len());
+        for step in &plan {
+            validate_relative(&root, &step.relative)?;
+            if read_bounded(&step.target, SKILL_FILE_LIMIT)?.as_deref()
+                != Some(step.previous.as_slice())
+            {
+                bail!("{}: modified while retiring skills", step.target.display());
+            }
+            fs::remove_file(&step.target)?;
+            // Prune empty `<dest>/<name>` and `<dest>` directories, never walking
+            // above the destination root (e.g. keep `.claude/` itself).
+            if let Some(skill_dir) = step.target.parent() {
+                let _ = fs::remove_dir(skill_dir);
+                if let Some(dest_dir) = skill_dir.parent() {
+                    if dest_dir != root {
+                        let _ = fs::remove_dir(dest_dir);
+                    }
+                }
+            }
+            hashes.remove(&step.relative);
+            retired.push(step.target.clone());
+        }
+        if receipt_existed && !retired.is_empty() {
+            let document = json!({"schema": 1, "files": hashes});
+            let encoded = serde_json::to_vec_pretty(&document)?;
+            let prior = read_bounded(&receipt, SKILL_RECEIPT_LIMIT)?;
+            if prior.as_deref() != Some(encoded.as_slice()) {
+                if let Some(parent) = receipt.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                write_atomic_bytes(&receipt, &encoded)?;
+            }
+        }
+        Ok(SkillRetireReport {
+            check_ok: retained.is_empty(),
+            retired,
+            retained,
+            receipt,
+        })
+    })();
+    let _ = fs::remove_dir(&lock);
+    result
 }
 
 /// Install `skills` under each destination, all or nothing.
@@ -307,17 +418,15 @@ fn validate_relative(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
-fn scaffold_plan(
-    root: &Path,
-    rendered: &BTreeMap<PathBuf, Vec<u8>>,
-    receipt: &Path,
-    check_only: bool,
-) -> anyhow::Result<(Vec<SkillInstallPlan>, BTreeMap<String, String>)> {
-    let _ = validate_relative(root, RECEIPT_REL)?;
-    let saved = match read_bounded(receipt, SKILL_RECEIPT_LIMIT)? {
-        None => json!({"schema": 1, "files": {}}),
-        Some(raw) => serde_json::from_slice(&raw)
-            .map_err(|_| anyhow!("{}: invalid skill installation receipt", receipt.display()))?,
+fn read_receipt_hashes(receipt: &Path) -> anyhow::Result<(bool, BTreeMap<String, String>)> {
+    let (existed, saved) = match read_bounded(receipt, SKILL_RECEIPT_LIMIT)? {
+        None => (false, json!({"schema": 1, "files": {}})),
+        Some(raw) => (
+            true,
+            serde_json::from_slice(&raw).map_err(|_| {
+                anyhow!("{}: invalid skill installation receipt", receipt.display())
+            })?,
+        ),
     };
     let schema = saved
         .get("schema")
@@ -347,6 +456,56 @@ fn scaffold_plan(
             receipt.display()
         );
     }
+    Ok((existed, hashes))
+}
+
+#[allow(clippy::type_complexity)]
+fn retire_plan(
+    root: &Path,
+    destinations: &[&str],
+    receipt: &Path,
+) -> anyhow::Result<(
+    Vec<SkillRetireStep>,
+    Vec<PathBuf>,
+    BTreeMap<String, String>,
+    bool,
+)> {
+    let _ = validate_relative(root, RECEIPT_REL)?;
+    let (receipt_existed, hashes) = read_receipt_hashes(receipt)?;
+    let mut plan = Vec::new();
+    let mut retained = Vec::new();
+    for rel in destinations {
+        for (name, _) in PLUGIN_SKILLS {
+            validate_skill_name(name)?;
+            let relative = format!("{rel}/{name}/SKILL.md");
+            let target = validate_relative(root, &relative)?;
+            let Some(current) = read_bounded(&target, SKILL_FILE_LIMIT)? else {
+                continue;
+            };
+            let prior = hashes.get(&relative).map(String::as_str);
+            let actual = sha256_hex(&current);
+            if prior == Some(actual.as_str()) {
+                plan.push(SkillRetireStep {
+                    target,
+                    relative,
+                    previous: current,
+                });
+            } else {
+                retained.push(target);
+            }
+        }
+    }
+    Ok((plan, retained, hashes, receipt_existed))
+}
+
+fn scaffold_plan(
+    root: &Path,
+    rendered: &BTreeMap<PathBuf, Vec<u8>>,
+    receipt: &Path,
+    check_only: bool,
+) -> anyhow::Result<(Vec<SkillInstallPlan>, BTreeMap<String, String>)> {
+    let _ = validate_relative(root, RECEIPT_REL)?;
+    let (_existed, mut hashes) = read_receipt_hashes(receipt)?;
 
     let mut plan = Vec::new();
     for (target, content) in rendered {
@@ -1058,5 +1217,103 @@ mod tests {
             serde_json::from_slice(&fs::read(root.join(RECEIPT_REL)).unwrap()).unwrap();
         assert_eq!(receipt["files"][".claude/skills/other/SKILL.md"], other);
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn retire_devmap_skills_removes_receipt_verified_copies_and_prunes_receipt() {
+        let root = scratch("retire-verified");
+        install_devmap_skills(&root, &[".claude/skills", ".cursor/skills"], false, false).unwrap();
+        // Check mode reports all 5 pending removals without touching disk.
+        let check = retire_devmap_skills(&root, &[".claude/skills"], false, true).unwrap();
+        assert!(!check.check_ok);
+        assert_eq!(check.retired.len(), PLUGIN_SKILLS.len());
+        assert!(check.retained.is_empty());
+        assert!(root.join(".claude/skills/devmap/SKILL.md").is_file());
+
+        // Apply removes the 5 Claude skills and prunes their receipt entries,
+        // leaving `.cursor/skills` and its receipt entries intact.
+        let apply = retire_devmap_skills(&root, &[".claude/skills"], false, false).unwrap();
+        assert!(apply.check_ok);
+        assert_eq!(apply.retired.len(), PLUGIN_SKILLS.len());
+        assert!(apply.retained.is_empty());
+        for (name, _) in PLUGIN_SKILLS {
+            assert!(!root.join(".claude/skills").join(name).exists());
+            assert!(root
+                .join(".cursor/skills")
+                .join(name)
+                .join("SKILL.md")
+                .is_file());
+        }
+        assert!(!root.join(".claude/skills").exists());
+        assert!(root.join(".claude").is_dir());
+        let receipt: Value =
+            serde_json::from_slice(&fs::read(root.join(RECEIPT_REL)).unwrap()).unwrap();
+        let files = receipt["files"].as_object().unwrap();
+        assert_eq!(files.len(), PLUGIN_SKILLS.len());
+        assert!(files.keys().all(|k| k.starts_with(".cursor/skills/")));
+
+        // Re-checking after retirement is clean.
+        let after = retire_devmap_skills(&root, &[".claude/skills"], false, true).unwrap();
+        assert!(after.check_ok);
+        assert!(after.retired.is_empty());
+        assert!(after.retained.is_empty());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn retire_devmap_skills_preserves_modified_and_unowned_skills() {
+        let root = scratch("retire-preserve");
+        install_devmap_skills(&root, &[".claude/skills"], false, false).unwrap();
+        let modified = root.join(".claude/skills/devmap/SKILL.md");
+        fs::write(&modified, "locally edited skill\n").unwrap();
+        // Also place a sibling user skill that must not be touched.
+        let custom = root.join(".claude/skills/my-custom/SKILL.md");
+        fs::create_dir_all(custom.parent().unwrap()).unwrap();
+        fs::write(&custom, "custom\n").unwrap();
+
+        let apply = retire_devmap_skills(&root, &[".claude/skills"], false, false).unwrap();
+        assert!(!apply.check_ok);
+        assert_eq!(apply.retired.len(), PLUGIN_SKILLS.len() - 1);
+        assert_eq!(apply.retained, [modified.canonicalize().unwrap()]);
+        assert_eq!(
+            fs::read_to_string(&modified).unwrap(),
+            "locally edited skill\n"
+        );
+        assert_eq!(fs::read_to_string(&custom).unwrap(), "custom\n");
+
+        // Unowned skill with no receipt at all is also preserved and flagged.
+        let unowned_root = scratch("retire-unowned");
+        let unowned = unowned_root.join(".claude/skills/devmap-impact/SKILL.md");
+        fs::create_dir_all(unowned.parent().unwrap()).unwrap();
+        fs::write(&unowned, "hand authored\n").unwrap();
+        let report =
+            retire_devmap_skills(&unowned_root, &[".claude/skills"], false, false).unwrap();
+        assert!(!report.check_ok);
+        assert!(report.retired.is_empty());
+        assert_eq!(report.retained, [unowned.canonicalize().unwrap()]);
+        assert_eq!(fs::read_to_string(&unowned).unwrap(), "hand authored\n");
+        assert!(!unowned_root.join(RECEIPT_REL).exists());
+
+        fs::remove_dir_all(&root).ok();
+        fs::remove_dir_all(&unowned_root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retire_devmap_skills_rejects_symlinks() {
+        let root = scratch("retire-symlink");
+        let outside = scratch("retire-outside");
+        let target = outside.join("SKILL.md");
+        fs::write(&target, "secret\n").unwrap();
+        let link = root.join(".claude/skills/devmap/SKILL.md");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = retire_devmap_skills(&root, &[".claude/skills"], false, false).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err:#}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "secret\n");
+
+        fs::remove_dir_all(&root).ok();
+        fs::remove_dir_all(&outside).ok();
     }
 }

@@ -286,27 +286,33 @@ fn run_integrate(
                 })).collect::<Vec<_>>(),
                 "skills_written": report.skills_written.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
                 "skills_differing": report.skills_differing.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                "skills_retired": report.skills_retired.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                "skills_retained": report.skills_retained.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
                 "skills_withheld": report.skills_withheld.as_ref().map(|p| p.display().to_string()),
                 "global_mcp": report.global_mcp.iter().map(|m| serde_json::json!({
                     "path": m.path.display().to_string(),
                     "changed": m.changed,
                     "removed_stale_db": m.removed_stale_db,
+                    "needs_attention": m.needs_attention,
                     "note": m.note,
                 })).collect::<Vec<_>>(),
                 "project_mcp": report.project_mcp.iter().map(|m| serde_json::json!({
                     "path": m.path.display().to_string(),
                     "changed": m.changed,
                     "removed_stale_db": m.removed_stale_db,
+                    "needs_attention": m.needs_attention,
                     "note": m.note,
                 })).collect::<Vec<_>>(),
                 "hooks": report.hooks.iter().map(|m| serde_json::json!({
                     "path": m.path.display().to_string(),
                     "changed": m.changed,
+                    "needs_attention": m.needs_attention,
                     "note": m.note,
                 })).collect::<Vec<_>>(),
                 "servers": report.servers.iter().map(|m| serde_json::json!({
                     "path": m.path.display().to_string(),
                     "changed": m.changed,
+                    "needs_attention": m.needs_attention,
                     "note": m.note,
                 })).collect::<Vec<_>>(),
                 "notes": report.notes,
@@ -347,6 +353,23 @@ fn run_integrate(
                 "  skills withheld: the enabled plugin ships them at {}",
                 plugin_skills.display()
             );
+            if !report.skills_retired.is_empty() {
+                outln!(
+                    "  skills {} {}",
+                    if dry_run || check {
+                        "would retire"
+                    } else {
+                        "retired"
+                    },
+                    report.skills_retired.len()
+                );
+            }
+            if !report.skills_retained.is_empty() {
+                outln!(
+                    "  skills retained (needs attention) {}",
+                    report.skills_retained.len()
+                );
+            }
         }
         for mcp in report
             .global_mcp

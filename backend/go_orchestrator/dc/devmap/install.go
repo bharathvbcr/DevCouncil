@@ -51,9 +51,10 @@ type Server struct {
 
 // Asset is one host file an install examined.
 type Asset struct {
-	Path    string `json:"path"`
-	Changed bool   `json:"changed"`
-	Note    string `json:"note"`
+	Path           string `json:"path"`
+	Changed        bool   `json:"changed"`
+	NeedsAttention bool   `json:"needs_attention,omitempty"`
+	Note           string `json:"note"`
 }
 
 // Guide is one agent guide an install examined.
@@ -68,6 +69,8 @@ type IntegrateReport struct {
 	Guides          []Guide  `json:"guides"`
 	SkillsWritten   []string `json:"skills_written"`
 	SkillsDiffering []string `json:"skills_differing"`
+	SkillsRetired   []string `json:"skills_retired"`
+	SkillsRetained  []string `json:"skills_retained"`
 	GlobalMCP       []Asset  `json:"global_mcp"`
 	ProjectMCP      []Asset  `json:"project_mcp"`
 	Hooks           []Asset  `json:"hooks"`
@@ -77,6 +80,13 @@ type IntegrateReport struct {
 	// them: its own asset is not installed there, whatever Changed says.
 	KeptForeign []string `json:"kept_foreign"`
 	CheckOK     bool     `json:"check_ok"`
+}
+
+// DoctorReport is the subset of `devmap --json doctor` that host diagnostics
+// inspect for duplicate Claude registrations and project skills.
+type DoctorReport struct {
+	DuplicateMCPRegistrationWarning *string `json:"duplicate_mcp_registration_warning"`
+	DuplicateSkillsWarning          *string `json:"duplicate_skills_warning"`
 }
 
 // RemovedDocument is one host document `devmap integrate --remove` examined.
@@ -239,6 +249,23 @@ func (c *Client) InstallAgents(ctx context.Context, agents, rules []AgentFile, m
 	var report AgentsReport
 	if err := c.install(ctx, &report, mode, encoded, args...); err != nil {
 		return nil, err
+	}
+	return &report, nil
+}
+
+// Doctor runs `devmap --json doctor` read-only in the repository root and
+// returns its integration duplication warnings.
+func (c *Client) Doctor(ctx context.Context) (*DoctorReport, error) {
+	out, err := c.invoke(ctx, 15*time.Second, nil, "doctor")
+	if err != nil {
+		return nil, err
+	}
+	if out.runErr != nil {
+		return nil, out.failure("doctor")
+	}
+	var report DoctorReport
+	if err := json.NewDecoder(bytes.NewReader(out.stdout)).Decode(&report); err != nil {
+		return nil, fmt.Errorf("devmap doctor returned unparseable output: %w", err)
 	}
 	return &report, nil
 }
