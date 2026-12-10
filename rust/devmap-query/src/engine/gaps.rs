@@ -1765,6 +1765,41 @@ pub(super) fn empty_ask_gap(query: &str) -> Option<String> {
     })
 }
 
+/// Recovery note for a single-term zero-result keyword search on a healthy index.
+///
+/// Carried on `Response::note` rather than `walk_incomplete` so a completed
+/// single-term check never claims the corpus had holes, while still telling
+/// the caller that file bodies were not read and pointing to `devmap_literals`.
+pub(super) fn empty_single_term_search_note(total: u32, query: &str) -> Option<String> {
+    (total == 0 && query.split_whitespace().count() == 1).then(|| {
+        format!(
+            "no symbol matched this term; {SEARCH_SCOPE_NOTE}. \
+             To search string literals or body text, try devmap_literals."
+        )
+    })
+}
+
+/// [`empty_single_term_search_note`] for the semantic surface.
+pub(super) fn empty_single_term_semantic_note(total: u32, query: &str) -> Option<String> {
+    (total == 0 && query.split_whitespace().count() == 1).then(|| {
+        format!(
+            "no symbol name or qualified name scored against this term; {SEARCH_SCOPE_NOTE}. \
+             To search string literals or body text, try devmap_literals."
+        )
+    })
+}
+
+/// [`empty_single_term_search_note`] for [`StoreQueryEngine::ask`].
+pub(super) fn empty_single_term_ask_note(query: &str) -> Option<String> {
+    (query.split_whitespace().count() == 1).then(|| {
+        "no name or docstring shared this term; ask seeds on names and \
+         docstrings then re-ranks over call edges, and does not read file bodies — \
+         zero here is not evidence of absence. \
+         To search string literals or body text, try devmap_literals."
+            .to_string()
+    })
+}
+
 pub(super) fn ranking_coverage_gap(total: u32, pool: usize) -> Option<String> {
     (total as usize > pool).then(|| format!(
         "ranked the first {pool} of {total} matches, in the store's relevance order; a closer match may sit outside that page"

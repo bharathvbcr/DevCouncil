@@ -1241,6 +1241,105 @@ pub fn shape_check_over(mapped: &Value, route_filter: Option<&str>) -> Value {
     })
 }
 
+fn strip_http_verb(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some((first, rest)) = trimmed.split_once(char::is_whitespace) {
+        if matches!(
+            first.to_ascii_uppercase().as_str(),
+            "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "ANY"
+        ) {
+            return rest.trim();
+        }
+    }
+    trimmed
+}
+
+fn close_route_names(mapped: &Value, target: &str) -> Vec<String> {
+    let target_trimmed = target.trim();
+    if target_trimmed.is_empty() {
+        return Vec::new();
+    }
+    let target_norm = normalize_route_path(strip_http_verb(target_trimmed)).to_lowercase();
+    let target_segs: Vec<&str> = target_norm.split('/').filter(|s| !s.is_empty()).collect();
+    let target_last = target_segs.last().copied().unwrap_or("");
+    let target_lower = target_trimmed.to_lowercase();
+
+    let mut best: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+    for route in mapped["routes"].as_array().into_iter().flatten() {
+        let label = route["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| route["path"].as_str().filter(|s| !s.is_empty()));
+        let Some(label) = label else {
+            continue;
+        };
+        let path_norm = route["normalized_path"]
+            .as_str()
+            .map(str::to_lowercase)
+            .unwrap_or_else(|| {
+                normalize_route_path(route["path"].as_str().unwrap_or("")).to_lowercase()
+            });
+        let label_lower = label.to_lowercase();
+        let cand_segs: Vec<&str> = path_norm.split('/').filter(|s| !s.is_empty()).collect();
+        let cand_last = cand_segs.last().copied().unwrap_or("");
+
+        let mut score = 0u32;
+        if !target_norm.is_empty() && path_norm == target_norm {
+            score = 1000;
+        } else if !target_norm.is_empty()
+            && (path_norm.starts_with(&target_norm)
+                || target_norm.starts_with(&path_norm)
+                || label_lower.contains(&target_lower))
+        {
+            score = 800;
+        } else if !target_norm.is_empty()
+            && (path_norm.contains(&target_norm) || target_norm.contains(&path_norm))
+        {
+            score = 650;
+        } else {
+            if !target_last.is_empty() && !cand_last.is_empty() {
+                if cand_last == target_last {
+                    score = score.max(600);
+                } else if cand_last.starts_with(target_last) || target_last.starts_with(cand_last) {
+                    score = score.max(500);
+                } else if let Some(d) = crate::engine::traversal::bounded_levenshtein(
+                    cand_last,
+                    target_last,
+                    (target_last.chars().count() / 3).clamp(1, 3),
+                ) {
+                    score = score.max(450u32.saturating_sub((d as u32) * 80));
+                }
+            }
+            if let Some(d) = crate::engine::traversal::bounded_levenshtein(
+                &path_norm,
+                &target_norm,
+                (target_norm.chars().count() / 3).clamp(1, 3),
+            ) {
+                score = score.max(550u32.saturating_sub((d as u32) * 80));
+            }
+            let shared = target_segs
+                .iter()
+                .filter(|seg| cand_segs.contains(seg))
+                .count();
+            if shared > 0 {
+                score = score.max(200 + (shared as u32).min(5) * 60);
+            }
+        }
+        if score > 0 {
+            let penalty =
+                u32::try_from(path_norm.len().abs_diff(target_norm.len()).min(40)).unwrap_or(40);
+            let final_score = score.saturating_sub(penalty);
+            best.entry(label.to_string())
+                .and_modify(|s| *s = (*s).max(final_score))
+                .or_insert(final_score);
+        }
+    }
+
+    let mut ranked: Vec<(u32, String)> = best.into_iter().map(|(k, v)| (v, k)).collect();
+    ranked.sort_by(|(sa, la), (sb, lb)| sb.cmp(sa).then_with(|| la.cmp(lb)));
+    ranked.into_iter().take(3).map(|(_, l)| l).collect()
+}
+
 /// What one route change reaches: its callers, its shape, and a risk band.
 pub fn api_impact(root: &Path, graph: &Value, budget: &ScanBudget, target: &str) -> Value {
     // One tree scan, not the Python's four.
@@ -1257,6 +1356,15 @@ pub fn api_impact(root: &Path, graph: &Value, budget: &ScanBudget, target: &str)
         .find(|r| r["path"].as_str() == Some(target) || r["id"].as_str() == Some(target))
         .or(matched.first())
     else {
+        let close = close_route_names(&mapped, target);
+        let risk_reason = if close.is_empty() {
+            format!("no route matched {target:?}. Run devmap_routes to list indexed routes.")
+        } else {
+            format!(
+                "no route matched {target:?}. Close routes: {}. Run devmap_routes to list indexed routes.",
+                close.join(", ")
+            )
+        };
         return json!({
             "route": target,
             "found": false,
@@ -1265,7 +1373,7 @@ pub fn api_impact(root: &Path, graph: &Value, budget: &ScanBudget, target: &str)
             "risk": "unknown",
             // Not "none": the kernel knows of no route by this name, which is a
             // different fact from a route that nothing calls.
-            "risk_reason": "no route matched this name",
+            "risk_reason": risk_reason,
             "scan": mapped["scan"],
         });
     };
@@ -2300,6 +2408,59 @@ async function load() {
         let mapped = route_map(&root, &g, &budget);
         assert_eq!(mapped["scan"]["files_over_size"], 1);
         assert_eq!(mapped["scan"]["files_read"], 0);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn missed_route_lists_up_to_three_close_routes_and_recommends_devmap_routes() {
+        let root = tempdir("miss_route_hints");
+        let g = graph(
+            json!([
+                {"id": "h1", "name": "h1", "path": "a.ts", "line": 1, "kind": "function"},
+                {"id": "h2", "name": "h2", "path": "a.ts", "line": 2, "kind": "function"},
+                {"id": "h3", "name": "h3", "path": "a.ts", "line": 3, "kind": "function"},
+                {"id": "h4", "name": "h4", "path": "a.ts", "line": 4, "kind": "function"}
+            ]),
+            json!([
+                {"kind": "routes_to", "source": "GET /api/users", "target": "h1"},
+                {"kind": "routes_to", "source": "POST /api/users", "target": "h2"},
+                {"kind": "routes_to", "source": "GET /api/user_roles", "target": "h3"},
+                {"kind": "routes_to", "source": "GET /api/user_profile", "target": "h4"}
+            ]),
+        );
+
+        let impact = api_impact(&root, &g, &ScanBudget::default(), "/api/usrs");
+        assert_eq!(impact["found"], json!(false));
+        assert_eq!(impact["risk"], json!("unknown"));
+        let reason = impact["risk_reason"].as_str().expect("risk_reason");
+        assert!(reason.contains("Close routes:"), "{reason}");
+        assert!(reason.contains("GET /api/users"), "{reason}");
+        assert!(reason.contains("devmap_routes"), "{reason}");
+        let listed = reason
+            .split("Close routes: ")
+            .nth(1)
+            .unwrap()
+            .split(". Run devmap_routes")
+            .next()
+            .unwrap()
+            .split(", ")
+            .count();
+        assert!(
+            listed <= 3,
+            "expected at most 3 close routes, got {listed}: {reason}"
+        );
+
+        // Empty route map still recommends devmap_routes.
+        let empty = api_impact(
+            &root,
+            &graph(json!([]), json!([])),
+            &ScanBudget::default(),
+            "/api/usrs",
+        );
+        let empty_reason = empty["risk_reason"].as_str().expect("risk_reason");
+        assert!(empty_reason.contains("devmap_routes"), "{empty_reason}");
+        assert!(!empty_reason.contains("Close routes:"), "{empty_reason}");
+
         std::fs::remove_dir_all(&root).ok();
     }
 }

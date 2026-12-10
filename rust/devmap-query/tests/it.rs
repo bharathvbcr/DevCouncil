@@ -107,6 +107,8 @@ mod literal_sites;
 #[cfg(feature = "parse")]
 mod manifest_truncation_counts;
 #[cfg(feature = "parse")]
+mod miss_prose_and_recovery_hints;
+#[cfg(feature = "parse")]
 mod name_query_filters;
 #[cfg(feature = "parse")]
 mod neighbors_adversarial;

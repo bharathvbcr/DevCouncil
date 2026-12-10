@@ -233,7 +233,7 @@ fn trace(store: &Store, from: &str, to: &str, max_depth: usize) -> String {
 fn a_stopped_trace_gives_its_reason_on_one_line() {
     let reason = trace(&chain(), "a", "e", 1);
     assert!(
-        reason.contains("stopped at depth 1") && reason.contains("--depth"),
+        reason.contains("stopped at depth 1") && reason.contains("max_depth"),
         "the reason must name the limit and the remedy: {reason}"
     );
     assert!(

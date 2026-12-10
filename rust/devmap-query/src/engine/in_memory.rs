@@ -1,10 +1,11 @@
 use super::dependencies::{
     dependency_note, dependency_order, shadowed_symbol_count, DependencyFacts, InboundTarget,
 };
-use super::gaps::CallBlindStarts;
+use super::gaps::{empty_single_term_search_note, CallBlindStarts};
+use super::traversal::{near_edge_symbol_candidates, symbol_not_indexed_reason};
 use super::{
-    attribution_coverage_gap, budget_take, byte_span_to_line_range, cap_source_span,
-    empty_result_gap, file_edge_coverage_gap, reached_by, search_coverage_gap,
+    attach_component_note, attribution_coverage_gap, budget_take, byte_span_to_line_range,
+    cap_source_span, empty_result_gap, file_edge_coverage_gap, reached_by, search_coverage_gap,
     traversed_resolution_edges, unavailable_response, QueryEngine, RadiusSide, MAX_TRAVERSAL_DEPTH,
 };
 use crate::model::{Request, ResolutionAvailability, Response, SymbolHit};
@@ -168,6 +169,8 @@ impl<'a> QueryEngine<'a> {
                 empty_result_gap(response.total, &req.query),
             ),
         );
+        let note = empty_single_term_search_note(response.total, &req.query);
+        attach_component_note(&mut response, note);
         response
     }
 
@@ -251,8 +254,14 @@ impl<'a> QueryEngine<'a> {
                     }
                 }
                 if named.is_empty() {
+                    let candidates = near_edge_symbol_candidates(&self.resolution.edges, target);
+                    let label = if target.is_empty() {
+                        query.as_str()
+                    } else {
+                        target
+                    };
                     return unavailable_response(ResolutionAvailability::Unavailable {
-                        reason: format!("{query} is not indexed"),
+                        reason: symbol_not_indexed_reason(label, &candidates),
                     });
                 }
                 let files: BTreeSet<&str> = named.iter().map(|(_, file)| file.as_str()).collect();

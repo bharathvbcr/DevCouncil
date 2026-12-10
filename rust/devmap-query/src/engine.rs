@@ -37,9 +37,10 @@ use self::dependencies::{
 };
 use self::gaps::{
     analysis_coverage_gap, analysis_status_gap, attribution_coverage_gap, empty_ask_gap,
-    empty_result_gap, empty_semantic_gap, failed_parse_note, file_edge_coverage_gap,
-    qualify_response, query_file, rank_symbol_rows, ranking_coverage_gap, search_coverage_gap,
-    CallBlindStarts, RadiusSide, MAX_CALL_BLIND_FILES_CHECKED,
+    empty_result_gap, empty_semantic_gap, empty_single_term_ask_note,
+    empty_single_term_search_note, empty_single_term_semantic_note, failed_parse_note,
+    file_edge_coverage_gap, qualify_response, query_file, rank_symbol_rows, ranking_coverage_gap,
+    search_coverage_gap, CallBlindStarts, RadiusSide, MAX_CALL_BLIND_FILES_CHECKED,
 };
 pub(crate) use self::hits::search_hit_tokens;
 use self::hits::{
@@ -55,9 +56,10 @@ pub(crate) use self::trace::PathSearch;
 pub use self::traversal::EDGE_TOKENS;
 use self::traversal::{
     bare_callee_name, blast_radius_from_edges, component_note, family_of_path,
-    indexed_traversal_starts, indexed_traversed_edges, node_id_of, reached_by, BlastBand,
-    BlastWalk, NamesakeRead, AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS,
-    EXPLORE_DEFINITION_OVERHEAD_TOKENS, NO_TARGET_MATCHED_REASON, TRAVERSAL_MAX_NODES,
+    indexed_traversal_starts, indexed_traversed_edges, near_indexed_symbol_candidates, node_id_of,
+    reached_by, symbol_not_indexed_reason, BlastBand, BlastWalk, NamesakeRead,
+    AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS, EXPLORE_DEFINITION_OVERHEAD_TOKENS,
+    NO_TARGET_MATCHED_REASON, TRAVERSAL_MAX_NODES,
 };
 pub use self::traversal::{traversal_starts, traversed_resolution_edges};
 
@@ -492,6 +494,11 @@ impl<'a> StoreQueryEngine<'a> {
                 }
                 if let Some(reason) = outside.reason {
                     response.resolution = ResolutionAvailability::Unavailable { reason };
+                } else {
+                    attach_component_note(
+                        &mut response,
+                        empty_single_term_search_note(total, &req.query),
+                    );
                 }
             }
             response.scope = scope;
@@ -695,11 +702,6 @@ impl<'a> StoreQueryEngine<'a> {
         if self.require_built_generation()?.is_none() {
             return Ok(unbuilt_response(self.index_recovery_action()));
         }
-        let not_indexed = || {
-            unavailable_response(ResolutionAvailability::Unavailable {
-                reason: format!("{} is not indexed", req.query),
-            })
-        };
         let Some(index) = self.generation_edges()? else {
             return Ok(unbuilt_response(self.index_recovery_action()));
         };
@@ -731,7 +733,15 @@ impl<'a> StoreQueryEngine<'a> {
             traversal::refuse_ambiguous(target, &named.iter().cloned().collect::<Vec<_>>())?;
         }
         if named.is_empty() {
-            return Ok(not_indexed());
+            let candidates = near_indexed_symbol_candidates(&index, target, &self.cancel)?;
+            let label = if target.is_empty() {
+                req.query.as_str()
+            } else {
+                target
+            };
+            return Ok(unavailable_response(ResolutionAvailability::Unavailable {
+                reason: symbol_not_indexed_reason(label, &candidates),
+            }));
         }
         self.cancel.check()?;
         let call_blind = self.call_blind_starts(named.iter().map(|(_, file)| file.as_str()))?;
@@ -1413,15 +1423,77 @@ impl<'a> StoreQueryEngine<'a> {
             };
             let path = match search {
                 PathSearch::Found(path) => path,
-                // The only outcome that is a claim about the graph.
+                // The only outcome that is a claim about the graph — unless one
+                // or both endpoints are not in the index at all.
                 PathSearch::NoPath => {
-                    return Ok(unavailable(format!(
-                        "no indexed path from {from:?} to {to:?}"
-                    )))
+                    let from_indexed = !indexed_traversal_starts(
+                        &index,
+                        from,
+                        false,
+                        0.0,
+                        &self.cancel,
+                    )?
+                    .is_empty()
+                        || !indexed_traversal_starts(&index, from, true, 0.0, &self.cancel)?
+                            .is_empty();
+                    let to_indexed =
+                        !indexed_traversal_starts(&index, to, false, 0.0, &self.cancel)?
+                            .is_empty()
+                            || !indexed_traversal_starts(&index, to, true, 0.0, &self.cancel)?
+                                .is_empty();
+                    let reason = match (from_indexed, to_indexed) {
+                        (true, true) => format!("no indexed path from {from:?} to {to:?}"),
+                        (false, true) => {
+                            let candidates =
+                                near_indexed_symbol_candidates(&index, from, &self.cancel)?;
+                            format!(
+                                "source endpoint {}",
+                                symbol_not_indexed_reason(from, &candidates)
+                            )
+                        }
+                        (true, false) => {
+                            let candidates =
+                                near_indexed_symbol_candidates(&index, to, &self.cancel)?;
+                            format!(
+                                "target endpoint {}",
+                                symbol_not_indexed_reason(to, &candidates)
+                            )
+                        }
+                        (false, false) => {
+                            let from_candidates =
+                                near_indexed_symbol_candidates(&index, from, &self.cancel)?;
+                            let to_candidates =
+                                near_indexed_symbol_candidates(&index, to, &self.cancel)?;
+                            let mut parts = Vec::new();
+                            if !from_candidates.is_empty() {
+                                parts.push(format!(
+                                    "Close matches for {from:?}: {}.",
+                                    from_candidates.join(", ")
+                                ));
+                            }
+                            if !to_candidates.is_empty() {
+                                parts.push(format!(
+                                    "Close matches for {to:?}: {}.",
+                                    to_candidates.join(", ")
+                                ));
+                            }
+                            if parts.is_empty() {
+                                format!(
+                                    "neither {from:?} nor {to:?} is indexed. Try devmap_search to find matching symbols."
+                                )
+                            } else {
+                                format!(
+                                    "neither {from:?} nor {to:?} is indexed. {} Try devmap_search to find matching symbols.",
+                                    parts.join(" ")
+                                )
+                            }
+                        }
+                    };
+                    return Ok(unavailable(reason));
                 }
                 // A limit stopped the walk, so the graph was never asked. Saying
                 // "no path" here is how an agent concludes two symbols are
-                // unrelated when the path is merely longer than `--depth`.
+                // unrelated when the path is merely longer than `max_depth`.
                 PathSearch::Exhausted {
                     depth_capped,
                     node_capped,
@@ -1444,7 +1516,7 @@ impl<'a> StoreQueryEngine<'a> {
                     return Ok(unavailable(format!(
                         "search from {from:?} to {to:?} stopped at {limits} after visiting \
                          {visited} nodes without reaching the target; whether a path exists \
-                         is unknown — retry with a larger --depth"
+                         is unknown — retry with a larger max_depth"
                     )));
                 }
             };
@@ -2028,8 +2100,11 @@ impl<'a> StoreQueryEngine<'a> {
                 return Ok((response, bands, deferred_start));
             }
             let reason = match call_blind.reason() {
-                Some(blind) => format!("{target} has no indexed traversal start: {blind}"),
-                None => format!("{target} has no indexed traversal start"),
+                Some(blind) => format!("{target} has no indexed call edges: {blind}"),
+                None => {
+                    let candidates = near_indexed_symbol_candidates(index, target, &self.cancel)?;
+                    symbol_not_indexed_reason(target, &candidates)
+                }
             };
             let coverage_gap = unscoped_gap;
             let mut response = unavailable_response(ResolutionAvailability::Unavailable {
@@ -3563,6 +3638,8 @@ impl<'a> StoreQueryEngine<'a> {
                     message: gap,
                 });
             }
+            let note = empty_single_term_semantic_note(response.total, query);
+            attach_component_note(&mut response, note);
             return Ok(response);
         }
         // Both names, so a query can match either the bare symbol or the path
@@ -3636,6 +3713,8 @@ impl<'a> StoreQueryEngine<'a> {
                 ));
             }
         }
+        let note = empty_single_term_semantic_note(response.total, query);
+        attach_component_note(&mut response, note);
         Ok(response)
     }
 
@@ -3993,6 +4072,7 @@ impl<'a> StoreQueryEngine<'a> {
                     gap,
                 ));
             }
+            attach_component_note(&mut response, empty_single_term_ask_note(query));
             return Ok((response, Vec::new()));
         }
 
@@ -4013,6 +4093,7 @@ impl<'a> StoreQueryEngine<'a> {
                     gap,
                 ));
             }
+            attach_component_note(&mut response, empty_single_term_ask_note(query));
             return Ok((response, Vec::new()));
         }
 
