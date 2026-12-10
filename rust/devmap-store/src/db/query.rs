@@ -1,10 +1,10 @@
 use super::{
     append_kinds, append_languages, append_narrowing, append_paths, checked_min_confidence,
     checked_span, decode_stored_outcome, distinct_kinds, fts_match_query, literal_predicate,
-    lock_conn, refusal, sqlite_limit, stored_symbol_from_row, CallersPage, DeadPage, EdgeSide,
-    FileEdges, IndexedFiles, KeywordNarrowing, LiteralPage, PathRanks, SearchNarrowing, SearchPage,
-    Store, StoredEdge, StoredFile, StoredLiteral, StoredSymbol, FTS_ORD_SQL, FTS_PAYLOAD_SQL,
-    LITERAL_SITES,
+    lock_conn, refusal, sqlite_limit, stored_symbol_from_row, CallersPage, CypherNodeRow, DeadPage,
+    EdgeSide, ExportSymbolRow, FileEdges, IndexedFiles, KeywordNarrowing, LatestRoutes,
+    LiteralPage, PathRanks, SearchNarrowing, SearchPage, Store, StoredEdge, StoredFile,
+    StoredFileRoutes, StoredLiteral, StoredSymbol, FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
 };
 use crate::edge_index::{EdgeOrder, GenerationEdges, GenerationEdgesBuilder};
 use devmap_analyze::clones::CloneCandidate;
@@ -168,6 +168,218 @@ impl Store {
             })
         })?;
         rows.collect()
+    }
+
+    /// Minimal node rows for indexed Cypher queries, read directly from `payload_nodes`
+    /// without decoding `file_payloads` or reading source files from disk.
+    ///
+    /// Ordered by `(path, qualified_name, span_start, span_end)` to match `code_graph.rs`.
+    pub fn all_cypher_nodes(&self) -> Result<Option<Vec<CypherNodeRow>>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(None);
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT n.qualified_name, n.name, p.path, n.kind
+             FROM generations g
+             JOIN file_rows r
+               ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+             JOIN payload_nodes n ON n.payload_id = r.payload_id
+             JOIN paths p ON p.id = r.file_id
+             WHERE g.id = ?1
+             ORDER BY p.path, n.qualified_name, n.span_start, n.span_end",
+        )?;
+        let rows = stmt.query_map(params![gen], |row| {
+            Ok(CypherNodeRow {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                path: row.get(2)?,
+                kind: row.get(3)?,
+            })
+        })?;
+        Ok(Some(rows.collect::<Result<Vec<_>>>()?))
+    }
+
+    /// Typed symbol rows for streaming GraphML export, read from `payload_nodes` +
+    /// `file_payloads` (`language` and `content_hash` only; `extraction_json` is untouched).
+    ///
+    /// Ordered by `(path, qualified_name, span_start, span_end)` to match `code_graph.rs`.
+    pub fn all_export_symbols(&self) -> Result<Option<Vec<ExportSymbolRow>>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(None);
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT n.name, n.qualified_name, n.kind, p.path,
+                    n.span_start, n.span_end, f.content_hash, f.language
+             FROM generations g
+             JOIN file_rows r
+               ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+             JOIN payload_nodes n ON n.payload_id = r.payload_id
+             JOIN file_payloads f ON f.payload_id = r.payload_id
+             JOIN paths p ON p.id = r.file_id
+             WHERE g.id = ?1
+             ORDER BY p.path, n.qualified_name, n.span_start, n.span_end",
+        )?;
+        let rows = stmt.query_map(params![gen], |row| {
+            let name: String = row.get(0)?;
+            let path: String = row.get(3)?;
+            let (span_start, span_end) = checked_span(&path, &name, row.get(4)?, row.get(5)?)?;
+            Ok(ExportSymbolRow {
+                name,
+                qualified_name: row.get(1)?,
+                kind: row.get(2)?,
+                path,
+                span_start,
+                span_end,
+                content_hash: row.get::<_, i64>(6)? as u64,
+                language: row.get(7)?,
+            })
+        })?;
+        Ok(Some(rows.collect::<Result<Vec<_>>>()?))
+    }
+
+    /// Extract only route declarations (plus the sorted list of all indexed file paths)
+    /// from the latest generation without deserializing symbols, imports, or calls.
+    ///
+    /// Consults `stop` before decoding each payload row so cancelled MCP requests release
+    /// the connection promptly.
+    pub fn latest_routes_until(&self, stop: &mut dyn FnMut() -> bool) -> Result<LatestRoutes> {
+        #[derive(serde::Deserialize)]
+        struct RoutesOnlyPayload {
+            #[serde(default)]
+            routes: Vec<devmap_extract::model::ExtractedRoute>,
+        }
+
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(LatestRoutes::NoGeneration);
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT p.path, f.content_hash, f.extraction_json
+             FROM file_rows r
+             JOIN file_payloads f ON f.payload_id = r.payload_id
+             JOIN paths p ON p.id = r.file_id
+             WHERE ?1 >= r.valid_from AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+             ORDER BY p.path",
+        )?;
+        let mut rows = stmt.query(params![gen])?;
+        let mut files = Vec::new();
+        let mut file_routes = Vec::new();
+        while let Some(row) = rows.next()? {
+            if stop() {
+                return Ok(LatestRoutes::Cancelled);
+            }
+            let path: String = row.get(0)?;
+            let content_hash = row.get::<_, i64>(1)? as u64;
+            let decoded = crate::payload_codec::decode_value(row.get_ref(2)?, &path)?;
+            files.push(path.clone());
+            // Fast path: every serialized `ExtractedRoute` contains `"path_pattern"`.
+            // Skip full JSON parsing for files that declare no routes.
+            if !decoded.contains("\"path_pattern\"") {
+                continue;
+            }
+            let parsed: RoutesOnlyPayload = serde_json::from_str(&decoded).map_err(|error| {
+                refusal(format!("stored extraction for {path} is invalid: {error}"))
+            })?;
+            if !parsed.routes.is_empty() {
+                file_routes.push(StoredFileRoutes {
+                    file_path: path,
+                    content_hash,
+                    routes: parsed.routes,
+                });
+            }
+        }
+        Ok(LatestRoutes::Loaded { files, file_routes })
+    }
+
+    /// Resolve a targeted set of symbols by `qualified_name` (`ids`) or bare `name` (`names`)
+    /// from `payload_nodes` in the latest generation.
+    pub fn lookup_symbols_by_ids_or_names(
+        &self,
+        ids: &[&str],
+        names: &[&str],
+    ) -> Result<Vec<StoredSymbol>> {
+        if ids.is_empty() && names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(Vec::new());
+        };
+        let mut out: Vec<StoredSymbol> = Vec::new();
+        let mut seen: std::collections::BTreeSet<(String, String, usize, usize)> =
+            std::collections::BTreeSet::new();
+
+        const CHUNK: usize = 400;
+        let mut run_chunk = |col: &str, values: &[&str]| -> Result<()> {
+            for chunk in values.chunks(CHUNK) {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let placeholders = (0..chunk.len())
+                    .map(|idx| format!("?{}", idx + 2))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT n.name, n.qualified_name, n.kind, p.path,
+                            n.span_start, n.span_end, n.is_exported, f.content_hash
+                     FROM generations g
+                     JOIN file_rows r
+                       ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                     JOIN payload_nodes n ON n.payload_id = r.payload_id
+                     JOIN file_payloads f ON f.payload_id = r.payload_id
+                     JOIN paths p ON p.id = r.file_id
+                     WHERE g.id = ?1 AND n.{col} IN ({placeholders})
+                     ORDER BY p.path, n.qualified_name, n.span_start, n.span_end"
+                );
+                let mut stmt = snapshot.prepare(&sql)?;
+                let mut bound: Vec<&dyn ToSql> = Vec::with_capacity(chunk.len() + 1);
+                bound.push(&gen);
+                for value in chunk {
+                    bound.push(value);
+                }
+                let rows = stmt.query_map(params_from_iter(bound), |row| {
+                    let name: String = row.get(0)?;
+                    let path: String = row.get(3)?;
+                    let (span_start, span_end) =
+                        checked_span(&path, &name, row.get(4)?, row.get(5)?)?;
+                    Ok(StoredSymbol {
+                        name,
+                        qualified_name: row.get(1)?,
+                        kind: row.get(2)?,
+                        path,
+                        span_start,
+                        span_end,
+                        is_exported: row.get::<_, i64>(6)? != 0,
+                        content_hash: row.get::<_, i64>(7)? as u64,
+                    })
+                })?;
+                for row in rows {
+                    let sym = row?;
+                    if seen.insert((
+                        sym.path.clone(),
+                        sym.qualified_name.clone(),
+                        sym.span_start,
+                        sym.span_end,
+                    )) {
+                        out.push(sym);
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        run_chunk("qualified_name", ids)?;
+        run_chunk("name", names)?;
+        out.sort_by(|left, right| {
+            left.path
+                .cmp(&right.path)
+                .then_with(|| left.qualified_name.cmp(&right.qualified_name))
+                .then_with(|| left.span_start.cmp(&right.span_start))
+                .then_with(|| left.span_end.cmp(&right.span_end))
+        });
+        Ok(out)
     }
 
     pub fn search_symbols(&self, query: &str, limit: usize) -> Result<Vec<StoredSymbol>> {

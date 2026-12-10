@@ -127,6 +127,28 @@ const PYTHON_NODE_KINDS: &[&str] = &[
     "rationale",
 ];
 
+/// Stored `payload_nodes.kind` (`SymbolKind::as_str()`) as its Python `NodeKind` value.
+pub(crate) fn node_kind_label_from_stored(kind: &str) -> &'static str {
+    match kind {
+        "File" => "file",
+        "Module" => "module",
+        "Class" => "class",
+        "Struct" => "struct",
+        "Enum" => "enum",
+        "Interface" => "interface",
+        "Trait" => "trait",
+        "Function" | "Macro" => "function",
+        "Method" => "method",
+        "Field" | "MarkupAnchor" | "StyleRule" => "property",
+        "Variable" => "variable",
+        "Route" | "Endpoint" => "route",
+        "EventSubscriber" => "event",
+        "Dependency" => "package",
+        "Subsystem" | "Community" => "namespace",
+        _ => "variable",
+    }
+}
+
 /// Every `SymbolKind` the extractor can emit, as its Python `NodeKind` value.
 fn node_kind_label(kind: SymbolKind) -> &'static str {
     match kind {
@@ -197,7 +219,7 @@ pub const EDGE_KIND_LABELS: &[&str] = &[
 /// `GraphEdge.kind` is a free `str`, so this is not validated on import — which
 /// makes it easier to get silently wrong. `Extends` becoming `inherits` is the
 /// one non-identity rename and it is the name the Python resolver emits.
-fn edge_kind_label(kind: EdgeKind) -> &'static str {
+pub(crate) fn edge_kind_label(kind: EdgeKind) -> &'static str {
     match kind {
         EdgeKind::Imports => "imports",
         EdgeKind::Calls => "calls",
@@ -258,7 +280,7 @@ fn relative_qualname(symbol: &ExtractedSymbol, file_path: &str) -> String {
 /// `CommunityReport::members` is derived from clustering and a file can appear
 /// in more than one report; picking by sorted name rather than by iteration
 /// order is what keeps two cold builds byte-identical.
-fn community_by_file(analysis: &AnalysisSummary) -> BTreeMap<&str, &str> {
+pub(crate) fn community_by_file(analysis: &AnalysisSummary) -> BTreeMap<&str, &str> {
     let mut ordered: Vec<&_> = analysis.communities.iter().collect();
     ordered.sort_by(|left, right| {
         left.name

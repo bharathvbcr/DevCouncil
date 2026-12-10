@@ -159,6 +159,8 @@ mod stat_memo_spawns_are_test_only;
 #[cfg(feature = "parse")]
 mod stateful_stacked_store;
 #[cfg(feature = "parse")]
+mod store_backed_parity;
+#[cfg(feature = "parse")]
 mod stored_edge_resolution_is_read_not_guessed;
 #[cfg(feature = "parse")]
 mod stored_edges_keep_the_confidence_their_evidence_earned;

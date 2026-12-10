@@ -16,8 +16,8 @@ pub(crate) struct Args {
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let Args { query, limit } = args;
     let store = open_for_read(cli)?.require_plain()?;
-    let graph = devmap_query::graph_core_for_store(&store)?;
-    let result = devmap_query::cypher::run(&graph, query, *limit);
+    let cancel = devmap_query::cancel::Cancel::new();
+    let result = devmap_query::cypher::run_store(&store, query, *limit, &cancel)?;
     if cli.json {
         emit_store_answer(cli, &store, result)?;
     } else if result["ok"].as_bool() == Some(true) {

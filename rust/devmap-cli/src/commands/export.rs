@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::PathBuf;
 
 use devmap_query::{resolved_edge_from_stored, FreshnessInfo, StampedFreshness};
@@ -5,7 +6,6 @@ use devmap_store::Store;
 
 use crate::cli::{default_root_hint, root_parser, Cli};
 use crate::output::{emit_json, open_for_read};
-use crate::write_stdout;
 
 #[derive(clap::Args)]
 #[group(id = "Export")]
@@ -23,20 +23,38 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         anyhow::bail!("--json cannot be combined with --out -: choose a JSON receipt with an output file, or raw GraphML on stdout");
     }
     let store = open_for_read(cli)?.require_plain()?;
-    let graph = graph_value_for_read(&store, &cli.db())?;
-    let gen_id = store.latest_generation_id()?.unwrap_or(0);
-    let (xml, report) = devmap_query::export::export_graphml(&graph);
+    let gen_id = store
+        .latest_generation_id()?
+        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
 
     let to_stdout = out.as_deref() == Some(std::path::Path::new("-"));
     let destination = out
         .clone()
         .filter(|_| !to_stdout)
         .unwrap_or_else(|| devmap_extract::paths::state_dir(path).join("graph.graphml"));
-    if to_stdout {
-        write_stdout(format_args!("{xml}"));
+    let (report, bytes) = if to_stdout {
+        let stdout = std::io::stdout();
+        let mut writer = std::io::BufWriter::new(stdout.lock());
+        match devmap_query::export::export_graphml_from_store(&store, &mut writer) {
+            Ok((report, bytes)) => {
+                if let Err(err) = writer.flush() {
+                    crate::stdout_failed(&err);
+                }
+                (report, bytes)
+            }
+            Err(err) => {
+                if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+                    crate::stdout_failed(io_err);
+                }
+                return Err(err);
+            }
+        }
     } else {
-        devmap_query::write_atomic(&destination, xml.as_bytes())?;
-    }
+        let mut buf = Vec::new();
+        let (report, bytes) = devmap_query::export::export_graphml_from_store(&store, &mut buf)?;
+        devmap_query::write_atomic(&destination, &buf)?;
+        (report, bytes)
+    };
 
     if cli.json {
         emit_json(
@@ -57,7 +75,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 // twice, so those nodes are written as `<id>~<n>`.
                 "id_collisions": report.id_collisions,
                 "duplicate_nodes": report.duplicate_nodes,
-                "bytes": xml.len(),
+                "bytes": bytes,
             }),
         )?;
     } else if !to_stdout {

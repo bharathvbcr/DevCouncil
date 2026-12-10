@@ -162,10 +162,32 @@ fn the_read_arms_never_run_git_log_and_export_still_does() {
         "export writes the artifact: {}",
         &export[..export.len().min(200)]
     );
+    let export_calls = git_log_calls(&log);
+    assert!(
+        export_calls.is_empty(),
+        "streaming export reads the store directly and must not run git log: {export_calls:?}"
+    );
+
+    // Positive control proving GIT_TRACE is active: symbol-level HTML still
+    // builds the full code graph (including the git churn panel).
+    let _ = std::fs::remove_file(&log);
+    let html_out = dir.join("graph.html");
+    let _ = run(
+        &db,
+        &root,
+        &log,
+        &[
+            "html",
+            "--level",
+            "symbols",
+            "-o",
+            html_out.to_str().unwrap(),
+        ],
+    );
     let calls = git_log_calls(&log);
     assert_eq!(
         calls.len(),
         1,
-        "export writes the churn panel and must reach Git exactly once: {calls:?}"
+        "symbol-level html writes the churn panel and must reach Git exactly once: {calls:?}"
     );
 }

@@ -22,16 +22,19 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Visibility classification shared by file/symbol and subsystem payloads.
 /// Directory names alone do not make source code into a note.
 pub(crate) fn is_documentation(node: &Value) -> bool {
-    let kind = node["kind"]
+    let kind = node["kind"].as_str().unwrap_or("");
+    let language = node["language"].as_str().unwrap_or("");
+    let path = node["path"]
         .as_str()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let language = node["language"]
-        .as_str()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+        .filter(|p| !p.is_empty())
+        .or_else(|| node["id"].as_str())
+        .unwrap_or("");
+    is_documentation_fields(kind, language, path)
+}
+
+fn is_documentation_fields(kind: &str, language: &str, path: &str) -> bool {
+    let kind = kind.trim().to_ascii_lowercase();
+    let language = language.trim().to_ascii_lowercase();
     if matches!(
         kind.as_str(),
         "doc" | "document" | "documentation" | "note" | "notes"
@@ -41,11 +44,6 @@ pub(crate) fn is_documentation(node: &Value) -> bool {
     ) {
         return true;
     }
-    let path = node["path"]
-        .as_str()
-        .filter(|p| !p.is_empty())
-        .or_else(|| node["id"].as_str())
-        .unwrap_or("");
     let path = path
         .split("::")
         .next()
@@ -541,9 +539,232 @@ fn collect_unresolved_handoffs(
     crate::map_preview::summarize_unresolved_handoffs(raw_unresolved)
 }
 
+/// Build the file-level drawing payload directly from the store's indexed file
+/// list and `GenerationEdges` index, skipping `file_payloads` decoding and symbol
+/// nodes.
+pub fn build_file_payload_from_store(
+    store: &devmap_store::Store,
+    options: &VizOptions,
+) -> anyhow::Result<Value> {
+    let (gen_id, _repo_root, files) = store
+        .latest_scope_inputs()?
+        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
+    let analysis = store
+        .latest_analysis()?
+        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
+    let edges = store
+        .generation_edges()?
+        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
+
+    let communities_by_file = crate::code_graph::community_by_file(&analysis);
+    let file_set: BTreeSet<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
+
+    #[derive(Clone)]
+    struct Evidence<'a> {
+        resolution: &'a str,
+        count: usize,
+    }
+    let merge = |previous: &mut Evidence<'_>, next: &Evidence<'_>| {
+        if previous.resolution != next.resolution {
+            previous.resolution = "mixed";
+        }
+    };
+
+    // Deduplicate raw `(source_symbol, target_symbol, kind)` edges first, then
+    // project onto `(source_file, target_file, kind)` — matching `build_payload`.
+    let mut raw: BTreeMap<(&str, &str, &str), (&str, &str, Evidence<'_>)> = BTreeMap::new();
+    let mut invalid_edges = 0usize;
+    let mut duplicate_edges = 0usize;
+    for id in 0..edges.len() as u32 {
+        let kind = crate::code_graph::edge_kind_label(edges.kind(id));
+        if !FILE_EDGE_KINDS.contains(&kind) && !SYMBOL_EDGE_KINDS.contains(&kind) {
+            continue;
+        }
+        let source_file = edges.source_file(id);
+        let target_file = edges.target_file(id);
+        if !file_set.contains(source_file) || !file_set.contains(target_file) {
+            invalid_edges += 1;
+            continue;
+        }
+        let source_sym = edges.source_symbol(id);
+        let target_sym = edges.target_symbol(id);
+        let resolution = edges.resolution(id).kind.label();
+        let evidence = Evidence {
+            resolution,
+            count: 1,
+        };
+        match raw.entry((source_sym, target_sym, kind)) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert((source_file, target_file, evidence));
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                merge(&mut entry.get_mut().2, &evidence);
+                duplicate_edges += 1;
+            }
+        }
+    }
+
+    let mut projected: BTreeMap<(&str, &str, &str), Evidence<'_>> = BTreeMap::new();
+    let mut internal_edges = 0usize;
+    for ((_, _, kind), (source_file, target_file, evidence)) in raw {
+        if source_file == target_file {
+            internal_edges += 1;
+            continue;
+        }
+        match projected.entry((source_file, target_file, kind)) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(evidence);
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let previous = entry.get_mut();
+                merge(previous, &evidence);
+                previous.count += evidence.count;
+            }
+        }
+    }
+
+    let mut degree: BTreeMap<&str, usize> = BTreeMap::new();
+    for &(source, target, _) in projected.keys() {
+        *degree.entry(source).or_default() += 1;
+        *degree.entry(target).or_default() += 1;
+    }
+
+    let mut candidates: Vec<&(String, String)> = files.iter().collect();
+    let total_nodes = candidates.len();
+    candidates.sort_by(|a, b| {
+        degree
+            .get(b.0.as_str())
+            .unwrap_or(&0)
+            .cmp(degree.get(a.0.as_str()).unwrap_or(&0))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    candidates.truncate(options.max_nodes);
+
+    let shown: BTreeSet<&str> = candidates.iter().map(|(path, _)| path.as_str()).collect();
+
+    let nodes: Vec<Value> = candidates
+        .iter()
+        .map(|(path, language)| {
+            let path_str = path.as_str();
+            let area = crate::artifacts::file_area(path_str);
+            let community = communities_by_file.get(path_str).copied().unwrap_or("");
+            let name = path_str.rsplit('/').next().unwrap_or(path_str);
+            let (liveness, liveness_reason) =
+                if let Some(reason) = devmap_extract::languages::non_code_path_reason(path_str) {
+                    ("not_applicable", reason.to_string())
+                } else {
+                    match devmap_extract::languages::liveness_unit_for_language(language) {
+                        devmap_extract::languages::LivenessUnit::Data => (
+                            "not_applicable",
+                            devmap_extract::languages::LivenessUnit::Data
+                                .not_code_reason()
+                                .unwrap_or("data file")
+                                .to_string(),
+                        ),
+                        devmap_extract::languages::LivenessUnit::Directory => (
+                            "exempt",
+                            format!(
+                                "DirectoryUnit: `{}` is the unit of use for {}, and no statement names one file in it",
+                                path_str
+                                    .replace('\\', "/")
+                                    .rsplit_once('/')
+                                    .map(|(directory, _)| directory)
+                                    .unwrap_or("."),
+                                language
+                            ),
+                        ),
+                        devmap_extract::languages::LivenessUnit::Module => {
+                            ("candidate", String::new())
+                        }
+                    }
+                };
+            json!({
+                "id": path_str,
+                "name": name,
+                "kind": "file",
+                "path": path_str,
+                "area": area,
+                "community": community,
+                "language": language,
+                "liveness": liveness,
+                "liveness_reason": liveness_reason,
+                "documentation": is_documentation_fields("file", language, path_str),
+                "line": 0u64,
+                "degree": degree.get(path_str).copied().unwrap_or(0),
+                "flags": [],
+            })
+        })
+        .collect();
+
+    let total_links = projected.len();
+    const MAX_LINKS: usize = 50_000;
+    let mut visible: Vec<_> = projected
+        .into_iter()
+        .filter(|((a, b, _), _)| shown.contains(a) && shown.contains(b))
+        .collect();
+    visible.sort_by(|(a_key, a), (b_key, b)| b.count.cmp(&a.count).then_with(|| a_key.cmp(b_key)));
+    visible.truncate(MAX_LINKS);
+    let links: Vec<Value> = visible
+        .into_iter()
+        .map(|((source, target, kind), evidence)| {
+            json!({
+                "source": source,
+                "target": target,
+                "kind": kind,
+                "confidence": Value::Null,
+                "resolution": evidence.resolution,
+                "evidence_count": evidence.count,
+            })
+        })
+        .collect();
+
+    let mut communities: Map<String, Value> = Map::new();
+    for node in &nodes {
+        if let Some(name) = node.get("community").and_then(Value::as_str) {
+            if name.is_empty() {
+                continue;
+            }
+            let entry = communities.entry(name.to_string()).or_insert(json!(0));
+            *entry = json!(entry.as_u64().unwrap_or(0) + 1);
+        }
+    }
+
+    Ok(json!({
+        "level": "file",
+        "nodes": nodes,
+        "links": links,
+        "counts": {
+            "nodes_shown": nodes.len(),
+            "nodes_total": total_nodes,
+            "nodes_truncated": total_nodes > nodes.len(),
+            "links_shown": links.len(),
+            "links_total": total_links,
+            "max_nodes": options.max_nodes,
+        },
+        "communities": communities,
+        "unresolved_handoffs": [],
+        "unresolved_handoffs_total": 0,
+        "unresolved_handoffs_by_subsystem": [],
+        "meta": {"projection": {
+            "scope": "cross-file dependencies",
+            "invalid_nodes": 0,
+            "invalid_edges": invalid_edges,
+            "internal_edges_omitted": internal_edges,
+            "duplicate_edges_merged": duplicate_edges,
+            "max_links": MAX_LINKS,
+        }},
+        "generation_id": gen_id,
+    }))
+}
+
 /// Render the code graph: one HTML file, no network.
 pub fn render_html(graph: &Value, options: &VizOptions) -> String {
-    let mut payload = build_payload(graph, options);
+    let payload = build_payload(graph, options);
+    render_html_from_payload(payload, options)
+}
+
+/// Render the code graph HTML from an already-built drawing payload.
+pub fn render_html_from_payload(mut payload: Value, options: &VizOptions) -> String {
     let truncated = payload["counts"]["nodes_truncated"]
         .as_bool()
         .unwrap_or(false);

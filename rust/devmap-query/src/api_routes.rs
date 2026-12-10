@@ -352,8 +352,16 @@ fn scan_sites(
     graph: &Value,
     budget: &ScanBudget,
 ) -> (Vec<Site>, ScanReport, BTreeMap<String, String>) {
-    let pat = patterns();
     let files = graph_files(graph);
+    scan_sites_over_files(root, &files, budget)
+}
+
+fn scan_sites_over_files(
+    root: &Path,
+    files: &[String],
+    budget: &ScanBudget,
+) -> (Vec<Site>, ScanReport, BTreeMap<String, String>) {
+    let pat = patterns();
     let mut report = ScanReport {
         files_eligible: files.len(),
         ..Default::default()
@@ -957,20 +965,76 @@ fn handler_return_keys(text: &str, handler: &Value) -> Option<Vec<String>> {
     Some(keys.into_iter().collect())
 }
 
+impl RouteRow {
+    fn id(&self) -> String {
+        match &self.node_id {
+            Some(id) => id.clone(),
+            None => format!("{} {}", self.verb, self.path).trim().to_string(),
+        }
+    }
+
+    fn matches_filter(&self, filter: &str) -> bool {
+        let query = filter.trim();
+        if query.is_empty() {
+            return true;
+        }
+        let id = self.id();
+        if self.path.contains(query) || id.contains(query) {
+            return true;
+        }
+        if normalize_route_path(&self.path) == normalize_route_path(query) {
+            return true;
+        }
+        paths_match(&self.path, query)
+    }
+}
+
 /// Routes, their handlers and the clients that call them.
 pub fn route_map(root: &Path, graph: &Value, budget: &ScanBudget) -> Value {
-    let (by_id, by_name) = node_index(graph);
-    let (sites, mut report, sources) = scan_sites(root, graph, budget);
+    route_map_filtered(root, graph, budget, None)
+}
+
+fn route_capabilities(total_rows: usize, provenance: RouteProvenance) -> Value {
+    json!({
+        // Both numbers, not one flag. A graph can hold route nodes and
+        // still carry edge-only routes beside them, and a reader looking
+        // at a null `framework` has to be able to tell which of the two it
+        // is looking at.
+        "framework_available": provenance.route_nodes > 0,
+        "route_nodes": provenance.route_nodes,
+        "routes_without_a_route_node": provenance.routes_without_a_node,
+        // True only when a producer ran for at least one route here, and
+        // never a global claim: `routes_with_middleware` says how many,
+        // and every other route's `middleware` is null.
+        "middleware_available": provenance.routes_with_middleware_producer > 0,
+        "routes_with_middleware": provenance.routes_with_middleware_producer,
+        "routes_without_middleware_producer": total_rows
+            - provenance.routes_with_middleware_producer,
+        "reason": "framework is read from the route node the graph carries; a route \
+    recovered from a routes_to edge with no such node has none, and every store carries \
+    those until its next build. middleware is read from the route node too, and only Express \
+    and Go routers have a producer: a Flask, FastAPI, Django or Axum route reports null \
+    middleware, which means not examined, never none. A named entry binds through a \
+    `registers` edge; `symbol.resolution` says when it did not",
+    })
+}
+
+fn build_route_entries(
+    active_rows: &[&RouteRow],
+    by_id: &BTreeMap<String, Value>,
+    by_name: &BTreeMap<String, Vec<Value>>,
+    sites: &[Site],
+    sources: &BTreeMap<String, String>,
+    report: &mut ScanReport,
+) -> Vec<Value> {
     let mut handler_bytes_remaining = HANDLER_BYTES_LIMIT;
     let mut handler_cache = BTreeMap::new();
-    let (rows, provenance) = routes_from_graph(graph);
-
-    let mut routes = Vec::new();
-    for row in &rows {
+    let mut routes = Vec::with_capacity(active_rows.len());
+    for row in active_rows {
         let handlers: Vec<Value> = row
             .handlers
             .iter()
-            .map(|h| resolve_handler(h, &by_id, &by_name))
+            .map(|h| resolve_handler(h, by_id, by_name))
             .collect();
         let mut handler_keys: BTreeSet<String> = BTreeSet::new();
         let mut handler_keys_available = !handlers.is_empty();
@@ -1007,10 +1071,7 @@ pub fn route_map(root: &Path, graph: &Value, budget: &ScanBudget) -> Value {
             // serving the same verb and path are two identifiable rows rather
             // than one id naming both. `indexing/graph/api_routes.py` writes
             // the same id.
-            "id": match &row.node_id {
-                Some(id) => id.clone(),
-                None => format!("{} {}", row.verb, row.path).trim().to_string(),
-            },
+            "id": row.id(),
             "path": row.path,
             "normalized_path": normalize_route_path(&row.path),
             "verb": if row.verb.is_empty() { "ANY" } else { &row.verb },
@@ -1041,41 +1102,66 @@ pub fn route_map(root: &Path, graph: &Value, budget: &ScanBudget) -> Value {
                 Some(entries) => Value::Array(
                     entries
                         .iter()
-                        .map(|entry| resolve_middleware(entry, &row.registered, &by_id))
+                        .map(|entry| resolve_middleware(entry, &row.registered, by_id))
                         .collect(),
                 ),
                 None => Value::Null,
             },
         }));
     }
+    routes
+}
 
-    json!({
+fn route_map_filtered(
+    root: &Path,
+    graph: &Value,
+    budget: &ScanBudget,
+    filter: Option<&str>,
+) -> Value {
+    let (rows, provenance) = routes_from_graph(graph);
+    let active_rows: Vec<&RouteRow> = match filter {
+        Some(f) => rows.iter().filter(|row| row.matches_filter(f)).collect(),
+        None => rows.iter().collect(),
+    };
+
+    if active_rows.is_empty() {
+        let report = ScanReport {
+            files_eligible: graph_files(graph).len(),
+            ..Default::default()
+        };
+        let mut out = json!({
+            "routes": [],
+            "count": rows.len(),
+            "scan": report.to_json(),
+            "capabilities": route_capabilities(rows.len(), provenance),
+        });
+        if filter.is_some() {
+            out["shown"] = json!(0);
+        }
+        return out;
+    }
+
+    let (by_id, by_name) = node_index(graph);
+    let (sites, mut report, sources) = scan_sites(root, graph, budget);
+    let routes = build_route_entries(
+        &active_rows,
+        &by_id,
+        &by_name,
+        &sites,
+        &sources,
+        &mut report,
+    );
+
+    let mut out = json!({
         "routes": routes,
         "count": rows.len(),
         "scan": report.to_json(),
-        "capabilities": {
-            // Both numbers, not one flag. A graph can hold route nodes and
-            // still carry edge-only routes beside them, and a reader looking
-            // at a null `framework` has to be able to tell which of the two it
-            // is looking at.
-            "framework_available": provenance.route_nodes > 0,
-            "route_nodes": provenance.route_nodes,
-            "routes_without_a_route_node": provenance.routes_without_a_node,
-            // True only when a producer ran for at least one route here, and
-            // never a global claim: `routes_with_middleware` says how many,
-            // and every other route's `middleware` is null.
-            "middleware_available": provenance.routes_with_middleware_producer > 0,
-            "routes_with_middleware": provenance.routes_with_middleware_producer,
-            "routes_without_middleware_producer": rows.len()
-                - provenance.routes_with_middleware_producer,
-            "reason": "framework is read from the route node the graph carries; a route \
-    recovered from a routes_to edge with no such node has none, and every store carries \
-    those until its next build. middleware is read from the route node too, and only Express \
-    and Go routers have a producer: a Flask, FastAPI, Django or Axum route reports null \
-    middleware, which means not examined, never none. A named entry binds through a \
-    `registers` edge; `symbol.resolution` says when it did not",
-        },
-    })
+        "capabilities": route_capabilities(rows.len(), provenance),
+    });
+    if filter.is_some() {
+        out["shown"] = json!(out["routes"].as_array().map(Vec::len).unwrap_or(0));
+    }
+    out
 }
 
 /// Keep only routes matching `filter`, leaving the scan report intact.
@@ -1151,7 +1237,7 @@ pub fn shape_check(
     budget: &ScanBudget,
     route_filter: Option<&str>,
 ) -> Value {
-    let mapped = route_map(root, graph, budget);
+    let mapped = route_map_filtered(root, graph, budget, route_filter);
     shape_check_over(&mapped, route_filter)
 }
 
@@ -1243,8 +1329,13 @@ pub fn shape_check_over(mapped: &Value, route_filter: Option<&str>) -> Value {
 
 /// What one route change reaches: its callers, its shape, and a risk band.
 pub fn api_impact(root: &Path, graph: &Value, budget: &ScanBudget, target: &str) -> Value {
-    // One tree scan, not the Python's four.
-    let mapped = route_map(root, graph, budget);
+    // Load and filter routes before scanning client files so a non-matching
+    // target never pays for `scan_sites`.
+    let mapped = route_map_filtered(root, graph, budget, Some(target));
+    api_impact_from_mapped(&mapped, target)
+}
+
+fn api_impact_from_mapped(mapped: &Value, target: &str) -> Value {
     let matched: Vec<&Value> = mapped["routes"]
         .as_array()
         .into_iter()
@@ -1270,7 +1361,7 @@ pub fn api_impact(root: &Path, graph: &Value, budget: &ScanBudget, target: &str)
         });
     };
 
-    let shape = shape_check_over(&mapped, route["path"].as_str().or(Some(target)));
+    let shape = shape_check_over(mapped, route["path"].as_str().or(Some(target)));
     let route_shape = shape["checks"]
         .as_array()
         .into_iter()
@@ -1309,6 +1400,349 @@ pub fn api_impact(root: &Path, graph: &Value, budget: &ScanBudget, target: &str)
         "risk_reason": reason,
         "scan": mapped["scan"],
     })
+}
+
+struct StoreRoutes {
+    files: Vec<String>,
+    rows: Vec<RouteRow>,
+    provenance: RouteProvenance,
+    route_spans: BTreeMap<String, (String, u64, usize, usize)>,
+}
+
+fn load_store_routes(store: &devmap_store::Store, cancel: &Cancel) -> anyhow::Result<StoreRoutes> {
+    cancel.check()?;
+    let (files, file_routes) = match store.latest_routes_until(&mut || cancel.check().is_err())? {
+        devmap_store::LatestRoutes::NoGeneration => {
+            anyhow::bail!("no committed generation: run `devmap build` first")
+        }
+        devmap_store::LatestRoutes::Cancelled => {
+            return Err(anyhow::Error::new(crate::cancel::QueryCancelled));
+        }
+        devmap_store::LatestRoutes::Loaded { files, file_routes } => (files, file_routes),
+    };
+    cancel.check()?;
+
+    let edges = store
+        .generation_edges()?
+        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
+    cancel.check()?;
+
+    #[derive(Default)]
+    struct Accum {
+        handlers: BTreeSet<String>,
+        file: Option<String>,
+        line: Option<u64>,
+        framework: Option<String>,
+        middleware: Option<Vec<Value>>,
+        registered: BTreeSet<String>,
+    }
+    type Key = (String, String, Option<String>);
+    let mut by_route: BTreeMap<Key, Accum> = BTreeMap::new();
+    let mut provenance = RouteProvenance::default();
+    let mut keyed_by_node: BTreeMap<String, Key> = BTreeMap::new();
+    let mut route_spans: BTreeMap<String, (String, u64, usize, usize)> = BTreeMap::new();
+
+    for file in file_routes {
+        for route in file.routes {
+            let id = route.node_id(&file.file_path);
+            if keyed_by_node.contains_key(&id) {
+                continue;
+            }
+            provenance.route_nodes += 1;
+            let (id_verb, id_path) = split_route_source(&id);
+            let path = if !route.path_pattern.is_empty() {
+                route.path_pattern.clone()
+            } else {
+                id_path
+            };
+            let verb = if !route.http_method.is_empty() {
+                route.http_method.to_ascii_uppercase()
+            } else {
+                id_verb
+            };
+            let key: Key = (path, verb, Some(id.clone()));
+            let entry = by_route.entry(key.clone()).or_default();
+            entry.file = Some(file.file_path.clone());
+            entry.line = Some(0);
+            entry.framework = (!route.framework.is_empty()).then(|| route.framework.clone());
+            entry.middleware = route.middleware.map(|middleware| {
+                middleware
+                    .into_iter()
+                    .map(|entry| {
+                        json!({
+                            "name": entry.name,
+                            "qualifier": entry.qualifier,
+                            "expression": entry.expression,
+                            "scope": entry.scope.label(),
+                        })
+                    })
+                    .collect()
+            });
+            if entry.middleware.is_some() {
+                provenance.routes_with_middleware_producer += 1;
+            }
+            route_spans.insert(
+                id.clone(),
+                (
+                    file.file_path.clone(),
+                    file.content_hash,
+                    route.span.start_byte,
+                    route.span.end_byte,
+                ),
+            );
+            keyed_by_node.insert(id, key);
+        }
+    }
+
+    for edge_id in 0..edges.len() as u32 {
+        cancel.check_every(edge_id as usize + 1)?;
+        let kind = edges.kind(edge_id);
+        match kind {
+            devmap_extract::model::EdgeKind::HandlesRoute => {
+                let source = edges.source_symbol(edge_id);
+                let target = edges.target_symbol(edge_id);
+                let key = match keyed_by_node.get(source) {
+                    Some(key) => key.clone(),
+                    None => {
+                        let (verb, path) = split_route_source(source);
+                        let key: Key = (path, verb, None);
+                        if !by_route.contains_key(&key) {
+                            provenance.routes_without_a_node += 1;
+                        }
+                        key
+                    }
+                };
+                by_route
+                    .entry(key)
+                    .or_default()
+                    .handlers
+                    .insert(target.to_string());
+            }
+            devmap_extract::model::EdgeKind::Registers => {
+                let source = edges.source_symbol(edge_id);
+                let target = edges.target_symbol(edge_id);
+                if let Some(key) = keyed_by_node.get(source) {
+                    if let Some(entry) = by_route.get_mut(key) {
+                        entry.registered.insert(target.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let rows = by_route
+        .into_iter()
+        .map(|((path, verb, node_id), accum)| RouteRow {
+            verb,
+            path,
+            handlers: accum.handlers.into_iter().collect(),
+            node_id,
+            file: accum.file,
+            line: accum.line,
+            framework: accum.framework,
+            middleware: accum.middleware,
+            registered: accum.registered.into_iter().collect(),
+        })
+        .collect();
+
+    Ok(StoreRoutes {
+        files,
+        rows,
+        provenance,
+        route_spans,
+    })
+}
+
+fn line_index_for_file<'a>(
+    cache: &'a mut BTreeMap<String, Option<devmap_extract::model::LineIndex>>,
+    repo_root: Option<&Path>,
+    path: &str,
+    content_hash: u64,
+) -> Option<&'a devmap_extract::model::LineIndex> {
+    if !cache.contains_key(path) {
+        let lines = devmap_extract::safe_fs::read_repo_source(
+            repo_root,
+            path,
+            devmap_extract::MAX_SOURCE_BYTES,
+        )
+        .ok()
+        .filter(|text| devmap_extract::source_identity(text) == content_hash)
+        .map(|text| devmap_extract::model::LineIndex::new(&text));
+        cache.insert(path.to_string(), lines);
+    }
+    cache.get(path).and_then(Option::as_ref)
+}
+
+/// Store-backed `route_map`: extracts only route declarations, evaluates `filter`
+/// before calling `scan_sites`, and resolves only referenced handler and
+/// middleware symbols from `payload_nodes` (computing `LineIndex` only for those
+/// files).
+pub fn route_map_for_store(
+    store: &devmap_store::Store,
+    root: &Path,
+    budget: &ScanBudget,
+    filter: Option<&str>,
+    cancel: &Cancel,
+) -> anyhow::Result<Value> {
+    let mut loaded = load_store_routes(store, cancel)?;
+    let total_rows = loaded.rows.len();
+    let active_indices: Vec<usize> = match filter {
+        Some(f) => loaded
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.matches_filter(f))
+            .map(|(idx, _)| idx)
+            .collect(),
+        None => (0..loaded.rows.len()).collect(),
+    };
+
+    if active_indices.is_empty() {
+        let report = ScanReport {
+            files_eligible: loaded.files.len(),
+            ..Default::default()
+        };
+        let mut out = json!({
+            "routes": [],
+            "count": total_rows,
+            "scan": report.to_json(),
+            "capabilities": route_capabilities(total_rows, loaded.provenance),
+        });
+        if filter.is_some() {
+            out["shown"] = json!(0);
+        }
+        cancel.check()?;
+        return Ok(out);
+    }
+
+    let repo_root = store.latest_repo_root()?;
+    let repo_root_path = repo_root.as_deref().map(Path::new);
+    let mut line_cache: BTreeMap<String, Option<devmap_extract::model::LineIndex>> =
+        BTreeMap::new();
+
+    // Compute 1-based declaration line only for the matched routes' declaring files.
+    for &idx in &active_indices {
+        if let Some(node_id) = loaded.rows[idx].node_id.as_deref() {
+            if let Some((file_path, content_hash, start_byte, end_byte)) =
+                loaded.route_spans.get(node_id)
+            {
+                let line = match line_index_for_file(
+                    &mut line_cache,
+                    repo_root_path,
+                    file_path,
+                    *content_hash,
+                ) {
+                    Some(lines) => {
+                        let span = devmap_extract::model::Span {
+                            start_byte: *start_byte,
+                            end_byte: *end_byte,
+                        };
+                        u64::from(crate::engine::byte_span_to_line_range_in(lines, &span).0)
+                    }
+                    None => 0,
+                };
+                loaded.rows[idx].line = Some(line);
+            }
+        }
+    }
+
+    // Resolve ONLY the referenced handler and middleware symbols from `payload_nodes`.
+    let mut lookup_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut lookup_names: BTreeSet<&str> = BTreeSet::new();
+    for &idx in &active_indices {
+        let row = &loaded.rows[idx];
+        for h in &row.handlers {
+            lookup_ids.insert(h.as_str());
+            lookup_names.insert(h.as_str());
+        }
+        for reg in &row.registered {
+            lookup_ids.insert(reg.as_str());
+        }
+    }
+    let id_list: Vec<&str> = lookup_ids.into_iter().collect();
+    let name_list: Vec<&str> = lookup_names.into_iter().collect();
+    let resolved_symbols = store.lookup_symbols_by_ids_or_names(&id_list, &name_list)?;
+    cancel.check()?;
+
+    let mut by_id: BTreeMap<String, Value> = BTreeMap::new();
+    let mut by_name: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for sym in resolved_symbols {
+        if by_id.contains_key(&sym.qualified_name) {
+            continue;
+        }
+        let (line, end_line) = if sym.kind == "File" {
+            (0u32, 0u32)
+        } else {
+            match line_index_for_file(&mut line_cache, repo_root_path, &sym.path, sym.content_hash)
+            {
+                Some(lines) => {
+                    let span = devmap_extract::model::Span {
+                        start_byte: sym.span_start,
+                        end_byte: sym.span_end,
+                    };
+                    crate::engine::byte_span_to_line_range_in(lines, &span)
+                }
+                None => (0, 0),
+            }
+        };
+        let node = json!({
+            "id": sym.qualified_name,
+            "path": sym.path,
+            "name": sym.name,
+            "line": line,
+            "end_line": end_line,
+            "kind": crate::code_graph::node_kind_label_from_stored(&sym.kind),
+        });
+        by_name.entry(sym.name).or_default().push(node.clone());
+        by_id.insert(sym.qualified_name, node);
+    }
+
+    let (sites, mut report, sources) = scan_sites_over_files(root, &loaded.files, budget);
+    let active_rows: Vec<&RouteRow> = active_indices.iter().map(|&i| &loaded.rows[i]).collect();
+    let routes = build_route_entries(
+        &active_rows,
+        &by_id,
+        &by_name,
+        &sites,
+        &sources,
+        &mut report,
+    );
+
+    let mut out = json!({
+        "routes": routes,
+        "count": total_rows,
+        "scan": report.to_json(),
+        "capabilities": route_capabilities(total_rows, loaded.provenance),
+    });
+    if filter.is_some() {
+        out["shown"] = json!(out["routes"].as_array().map(Vec::len).unwrap_or(0));
+    }
+    Ok(out)
+}
+
+/// Store-backed `shape_check`.
+pub fn shape_check_for_store(
+    store: &devmap_store::Store,
+    root: &Path,
+    budget: &ScanBudget,
+    route_filter: Option<&str>,
+    cancel: &Cancel,
+) -> anyhow::Result<Value> {
+    let mapped = route_map_for_store(store, root, budget, route_filter, cancel)?;
+    Ok(shape_check_over(&mapped, route_filter))
+}
+
+/// Store-backed `api_impact`.
+pub fn api_impact_for_store(
+    store: &devmap_store::Store,
+    root: &Path,
+    budget: &ScanBudget,
+    target: &str,
+    cancel: &Cancel,
+) -> anyhow::Result<Value> {
+    let mapped = route_map_for_store(store, root, budget, Some(target), cancel)?;
+    Ok(api_impact_from_mapped(&mapped, target))
 }
 
 /// Risk, and why.
@@ -2290,8 +2724,11 @@ async function load() {
             &format!("fetch('/api/x');{}", " ".repeat(4096)),
         );
         let g = graph(
-            json!([{"id": "big.js", "name": "big", "path": "big.js", "line": 0, "kind": "file"}]),
-            json!([]),
+            json!([
+                {"id": "big.js", "name": "big", "path": "big.js", "line": 0, "kind": "file"},
+                {"id": "h", "name": "h", "path": "big.js", "line": 1, "kind": "function"}
+            ]),
+            json!([{"kind": "routes_to", "source": "GET /api/x", "target": "h"}]),
         );
         let budget = ScanBudget {
             max_file_bytes: 128,

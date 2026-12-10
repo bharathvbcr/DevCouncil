@@ -613,6 +613,189 @@ pub fn run(graph: &Value, query: &str, default_limit: usize) -> Value {
     Value::Object(result)
 }
 
+/// Run a Cypher query directly against the store's indexed `payload_nodes` table
+/// and cached `GenerationEdges` index without decoding `file_payloads` or reading
+/// source files from disk.
+pub fn run_store(
+    store: &devmap_store::Store,
+    query: &str,
+    default_limit: usize,
+    cancel: &crate::cancel::Cancel,
+) -> anyhow::Result<Value> {
+    let pattern = match parse_query(query, default_limit) {
+        Ok(pattern) => pattern,
+        Err(error) => return Ok(error),
+    };
+
+    if !pattern.where_clause.unparsed.is_empty() {
+        return Ok(json!({
+            "ok": false,
+            "code": "unsupported_where",
+            "error": format!(
+                "Unsupported WHERE term(s): {}. Supported: contains(a.name, '…') and \
+        starts with(b.path, '…'), joined by AND. Refusing rather than returning unfiltered rows.",
+                pattern.where_clause.unparsed.join("; ")
+            ),
+            "unparsed_where": pattern.where_clause.unparsed,
+        }));
+    }
+
+    cancel.check()?;
+    let limit = pattern.limit_requested.clamp(1, MAX_ROW_LIMIT);
+    let name_filter = pattern
+        .where_clause
+        .name_filter
+        .as_deref()
+        .map(str::to_lowercase);
+    let path_prefix = pattern.where_clause.path_prefix.as_deref();
+
+    let raw_nodes = store
+        .all_cypher_nodes()?
+        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
+    cancel.check()?;
+
+    let mut rows: Vec<Value> = Vec::new();
+    let mut total = 0usize;
+
+    if pattern.relationships.is_empty() {
+        let mut seen: std::collections::HashSet<&str> =
+            std::collections::HashSet::with_capacity(raw_nodes.len());
+        for (idx, node) in raw_nodes.iter().enumerate() {
+            cancel.check_every(idx + 1)?;
+            if !seen.insert(node.id.as_str()) {
+                continue;
+            }
+            if let Some(needle) = &name_filter {
+                if !node.name.to_lowercase().contains(needle) {
+                    continue;
+                }
+            }
+            total += 1;
+            if rows.len() < limit {
+                rows.push(json!({
+                    "a_id": node.id,
+                    "a_name": node.name,
+                    "a_path": node.path,
+                    "a_kind": crate::code_graph::node_kind_label_from_stored(&node.kind),
+                }));
+            }
+        }
+    } else {
+        let edges = store
+            .generation_edges()?
+            .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
+        cancel.check()?;
+
+        // Collect only edges whose kind matches `pattern.relationships`, then
+        // sort and deduplicate by `(source, target, kind, confidence_label)` to
+        // match `code_graph.rs` exact deterministic ordering and multiplicity.
+        let mut edge_keys: Vec<(&str, &str, &'static str, &'static str)> = Vec::new();
+        let mut route_files: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        let needs_routes = pattern
+            .relationships
+            .iter()
+            .any(|kind| kind == "routes_to" || kind == "registers");
+
+        for id in 0..edges.len() as u32 {
+            cancel.check_every(id as usize + 1)?;
+            let kind = crate::code_graph::edge_kind_label(edges.kind(id));
+            if !pattern.relationships.iter().any(|wanted| wanted == kind) {
+                continue;
+            }
+            if needs_routes && (kind == "routes_to" || kind == "registers") {
+                route_files.insert(edges.source_file(id));
+            }
+            edge_keys.push((
+                edges.source_symbol(id),
+                edges.target_symbol(id),
+                kind,
+                crate::code_graph::confidence_label(edges.confidence(id)),
+            ));
+        }
+        edge_keys.sort_unstable();
+        edge_keys.dedup();
+        cancel.check()?;
+
+        struct NodeInfo {
+            name: String,
+            path: String,
+            kind: &'static str,
+        }
+        let mut by_id: std::collections::HashMap<String, NodeInfo> =
+            std::collections::HashMap::with_capacity(raw_nodes.len());
+        for node in raw_nodes {
+            by_id.entry(node.id).or_insert(NodeInfo {
+                name: node.name,
+                path: node.path,
+                kind: crate::code_graph::node_kind_label_from_stored(&node.kind),
+            });
+        }
+
+        // Route nodes live in `file_payloads` rather than `payload_nodes`. Only
+        // when the query asks for `routes_to` or `registers` (and such edges
+        // exist) do we read those few declaring files' extractions.
+        for file in route_files {
+            cancel.check()?;
+            if let Some(ext) = store.latest_extraction_for_path(file)? {
+                for route in &ext.routes {
+                    let id = route.node_id(&ext.file_path);
+                    by_id.entry(id).or_insert_with(|| NodeInfo {
+                        name: format!("{} {}", route.http_method, route.path_pattern),
+                        path: ext.file_path.clone(),
+                        kind: "route",
+                    });
+                }
+            }
+        }
+
+        for (idx, (source, target, kind, _confidence)) in edge_keys.into_iter().enumerate() {
+            cancel.check_every(idx + 1)?;
+            let (Some(a), Some(b)) = (by_id.get(source), by_id.get(target)) else {
+                continue;
+            };
+            if let Some(needle) = &name_filter {
+                if !a.name.to_lowercase().contains(needle) {
+                    continue;
+                }
+            }
+            if let Some(prefix) = path_prefix {
+                if !b.path.starts_with(prefix) {
+                    continue;
+                }
+            }
+            total += 1;
+            if rows.len() < limit {
+                rows.push(json!({
+                    "a_id": source,
+                    "a_name": a.name,
+                    "a_path": a.path,
+                    "a_kind": a.kind,
+                    "rel": kind,
+                    "b_id": target,
+                    "b_name": b.name,
+                    "b_path": b.path,
+                    "b_kind": b.kind,
+                }));
+            }
+        }
+    }
+
+    let mut result = Map::new();
+    result.insert("ok".into(), json!(true));
+    result.insert("shown".into(), json!(rows.len()));
+    result.insert("total".into(), json!(total));
+    result.insert("truncated".into(), json!(rows.len() < total));
+    result.insert("limit_requested".into(), json!(pattern.limit_requested));
+    result.insert("limit_applied".into(), json!(limit));
+    result.insert(
+        "limit_capped".into(),
+        json!(limit != pattern.limit_requested),
+    );
+    result.insert("relationships".into(), json!(pattern.relationships));
+    result.insert("rows".into(), json!(rows));
+    Ok(Value::Object(result))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

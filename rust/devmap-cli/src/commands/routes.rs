@@ -29,13 +29,16 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         max_file_bytes,
     } = args;
     let store = open_for_read(cli)?.require_plain()?;
-    let graph = devmap_query::graph_core_for_store(&store)?;
     let budget = scan_budget(*max_files, *max_file_bytes);
     let root = repo_root_for(&store, path)?;
-    let mut mapped = devmap_query::api_routes::route_map(&root, &graph, &budget);
-    if let Some(filter) = filter {
-        devmap_query::api_routes::retain_matching_routes(&mut mapped, filter);
-    }
+    let cancel = devmap_query::cancel::Cancel::new();
+    let mapped = devmap_query::api_routes::route_map_for_store(
+        &store,
+        &root,
+        &budget,
+        filter.as_deref(),
+        &cancel,
+    )?;
     if cli.json {
         emit_store_answer(cli, &store, mapped)?;
     } else {

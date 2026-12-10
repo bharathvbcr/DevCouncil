@@ -1551,6 +1551,47 @@ pub struct StoredSymbol {
     pub content_hash: u64,
 }
 
+/// Minimal node projection read directly from `payload_nodes` for indexed Cypher queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CypherNodeRow {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub kind: String,
+}
+
+/// Typed symbol projection read from `payload_nodes` + `file_payloads.language` for streaming GraphML export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportSymbolRow {
+    pub name: String,
+    pub qualified_name: String,
+    pub kind: String,
+    pub path: String,
+    pub span_start: usize,
+    pub span_end: usize,
+    pub content_hash: u64,
+    pub language: String,
+}
+
+/// Route declarations extracted from one file's payload without deserializing its symbols or edges.
+#[derive(Debug, Clone)]
+pub struct StoredFileRoutes {
+    pub file_path: String,
+    pub content_hash: u64,
+    pub routes: Vec<devmap_extract::model::ExtractedRoute>,
+}
+
+/// Outcome of reading route declarations from the latest committed generation.
+#[derive(Debug, Clone)]
+pub enum LatestRoutes {
+    NoGeneration,
+    Cancelled,
+    Loaded {
+        files: Vec<String>,
+        file_routes: Vec<StoredFileRoutes>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredEdge {
     pub source_file: String,
