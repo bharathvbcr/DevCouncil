@@ -734,6 +734,28 @@ mod tests {
         );
     }
 
+    /// A search coverage caveat formats as a single-line warning in default
+    /// mode and preserves the full text under `--verbose`.
+    #[test]
+    fn a_search_walk_incomplete_reason_formats_compact_and_verbose() {
+        let reason = "the corpus behind this answer is not a complete read of the repository, \
+                      so a name that matches nothing here may still be declared in a file that \
+                      was never indexed: the analysis is partial: 1 file(s) partially parsed \
+                      (ERROR/MISSING in syntax tree); 2 file(s) failed to parse";
+        let compact = walk_incomplete_line(reason, false);
+        assert!(compact.starts_with("warning: "), "{compact}");
+        assert!(!compact.contains('\n'), "{compact:?}");
+        // Rendered through `honesty_lines` (#173): one clipped caveat line
+        // rather than a `+N more caveats` count of `;`-split clauses.
+        assert!(compact.contains('…'), "{compact}");
+        assert!(
+            compact.contains("--verbose") && compact.contains("--json"),
+            "{compact}"
+        );
+        let full = walk_incomplete_line(reason, true);
+        assert_eq!(full, format!("warning: {reason}"));
+    }
+
     /// `ensure_parent` actually creates the directory it promises.
     ///
     /// It was replaceable with `Ok(())`, which defers the failure to whatever

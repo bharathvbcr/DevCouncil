@@ -4,8 +4,7 @@ use crate::cli::Cli;
 use crate::daemon_client::{try_query, DaemonQueryOutcome};
 use crate::output::{
     emit_blast_radius, emit_daemon_answer, emit_scope, emit_source_freshness, emit_truncation,
-    emit_unavailable, emit_walk_incomplete, open_for_read, walk_incomplete_line,
-    WIDEN_LIMIT_OR_BUDGET,
+    emit_unavailable, emit_walk_incomplete, open_for_read, WIDEN_LIMIT_OR_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -92,6 +91,52 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn edge_count_summary(resp: &devmap_query::Response<devmap_resolve::ResolvedEdge>) -> String {
+    match &resp.resolution {
+        ResolutionAvailability::Unavailable { reason } => format!("unavailable ({reason})"),
+        ResolutionAvailability::Available => format!(
+            "{} of {}{}",
+            resp.shown,
+            resp.total,
+            if resp.truncated { " (truncated)" } else { "" }
+        ),
+    }
+}
+
+/// Drop clauses from a per-direction edge `walk_incomplete` reason that are
+/// already stated verbatim in `definitions.walk_incomplete`, so corpus-level
+/// coverage caveats are not repeated for every definition's callers and callees.
+fn dedup_edge_walk_incomplete(
+    edge_reason: &str,
+    definitions_reason: Option<&str>,
+) -> Option<String> {
+    let Some(def_reason) = definitions_reason else {
+        return (!edge_reason.trim().is_empty()).then(|| edge_reason.to_string());
+    };
+    let kept: Vec<&str> = edge_reason
+        .split(';')
+        .map(str::trim)
+        .filter(|clause| !clause.is_empty() && !def_reason.contains(*clause))
+        .collect();
+    (!kept.is_empty()).then(|| kept.join("; "))
+}
+
+fn emit_edge_walk_incomplete(
+    direction: &str,
+    edge_reason: Option<&str>,
+    definitions_reason: Option<&str>,
+    verbose: bool,
+) {
+    if let Some(reason) =
+        edge_reason.and_then(|r| dedup_edge_walk_incomplete(r, definitions_reason))
+    {
+        // Prefixing with `callers:` / `callees:` identifies the direction and
+        // ensures `walk_incomplete_line` does not rewrite a depth-1 stop into a
+        // suggestion to raise `--depth` (which only affects the blast radius).
+        emit_walk_incomplete(&format!("{direction}: {reason}"), verbose);
+    }
+}
+
 fn emit_explore(report: &devmap_query::ExploreReport, verbose: bool) {
     if let ResolutionAvailability::Unavailable { reason } = &report.definitions.resolution {
         emit_unavailable(reason);
@@ -101,6 +146,7 @@ fn emit_explore(report: &devmap_query::ExploreReport, verbose: bool) {
     if report.definitions.items.is_empty() {
         outln!("(no definitions)");
     }
+    let definitions_warning = report.definitions.walk_incomplete.as_deref();
     for definition in &report.definitions.items {
         outln!(
             "{}:{}-{}  {}  {}",
@@ -125,28 +171,22 @@ fn emit_explore(report: &devmap_query::ExploreReport, verbose: bool) {
             }
         }
         outln!(
-            "  callers: {} of {}{}   callees: {} of {}{}",
-            definition.callers.shown,
-            definition.callers.total,
-            if definition.callers.truncated {
-                " (truncated)"
-            } else {
-                ""
-            },
-            definition.callees.shown,
-            definition.callees.total,
-            if definition.callees.truncated {
-                " (truncated)"
-            } else {
-                ""
-            },
+            "  callers: {}   callees: {}",
+            edge_count_summary(&definition.callers),
+            edge_count_summary(&definition.callees),
         );
-        if let Some(reason) = &definition.callers.walk_incomplete {
-            outln!("  callers: {}", walk_incomplete_line(reason, verbose));
-        }
-        if let Some(reason) = &definition.callees.walk_incomplete {
-            outln!("  callees: {}", walk_incomplete_line(reason, verbose));
-        }
+        emit_edge_walk_incomplete(
+            "callers",
+            definition.callers.walk_incomplete.as_deref(),
+            definitions_warning,
+            verbose,
+        );
+        emit_edge_walk_incomplete(
+            "callees",
+            definition.callees.walk_incomplete.as_deref(),
+            definitions_warning,
+            verbose,
+        );
     }
     emit_truncation(
         report.definitions.shown,
@@ -167,4 +207,89 @@ fn emit_explore(report: &devmap_query::ExploreReport, verbose: bool) {
         report.budget.blast_radius
     );
     emit_blast_radius(&report.blast_radius, verbose);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::walk_incomplete_line;
+
+    fn empty_edge_response() -> devmap_query::Response<devmap_resolve::ResolvedEdge> {
+        devmap_query::Response {
+            source_freshness: devmap_query::SourceFreshness::unverified(
+                "whole-tree source freshness was not checked for this answer",
+            ),
+            items: Vec::new(),
+            shown: 0,
+            hidden: 0,
+            total: 0,
+            truncated: false,
+            tokens_used: 0,
+            resolution: ResolutionAvailability::Available,
+            walk_incomplete: None,
+            honesty: devmap_query::HonestySummary::default(),
+            rungs: None,
+            dead_clusters: None,
+            dead_clusters_truncated: 0,
+            dead_clusters_incomplete: None,
+            excluded: None,
+            unresolved_namesakes: None,
+            note: None,
+            scope: None,
+        }
+    }
+
+    #[test]
+    fn edge_count_summary_reports_unavailable_instead_of_zero_of_zero() {
+        let mut resp = empty_edge_response();
+        assert_eq!(edge_count_summary(&resp), "0 of 0");
+
+        resp.shown = 2;
+        resp.total = 5;
+        resp.truncated = true;
+        assert_eq!(edge_count_summary(&resp), "2 of 5 (truncated)");
+
+        resp.resolution = ResolutionAvailability::Unavailable {
+            reason: "a.tf::x has no indexed traversal start".to_string(),
+        };
+        assert_eq!(
+            edge_count_summary(&resp),
+            "unavailable (a.tf::x has no indexed traversal start)"
+        );
+    }
+
+    #[test]
+    fn dedup_edge_walk_incomplete_skips_corpus_gap_already_in_definitions() {
+        let corpus =
+            "the analysis is partial: 1 file(s) partially parsed (ERROR/MISSING in syntax tree)";
+        let def_reason = format!(
+            "the corpus behind this answer is not a complete read of the repository, \
+             so a name that matches nothing here may still be declared in a file that \
+             was never indexed: {corpus}"
+        );
+        assert_eq!(dedup_edge_walk_incomplete(corpus, Some(&def_reason)), None);
+
+        let mixed = format!(
+            "the walk did not complete: stopped at depth 1; the result is a lower bound, \
+             not the full blast radius; {corpus}"
+        );
+        let kept = dedup_edge_walk_incomplete(&mixed, Some(&def_reason)).expect("depth stop kept");
+        assert!(kept.contains("stopped at depth 1"), "{kept}");
+        assert!(!kept.contains("partially parsed"), "{kept}");
+
+        let without_def = dedup_edge_walk_incomplete(&mixed, None).expect("kept when no def gap");
+        assert_eq!(without_def, mixed);
+    }
+
+    #[test]
+    fn prefixed_depth_one_edge_warning_does_not_suggest_raising_depth() {
+        let reason = "the walk did not complete: stopped at depth 1; the result is a lower bound, \
+                      not the full blast radius";
+        let line = walk_incomplete_line(&format!("callers: {reason}"), false);
+        assert!(line.starts_with("warning: callers: "), "{line}");
+        assert!(
+            !line.contains("--depth"),
+            "depth-1 edge summary must not tell users to raise --depth: {line}"
+        );
+    }
 }
