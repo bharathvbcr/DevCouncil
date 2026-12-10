@@ -1639,6 +1639,39 @@ fn route_scan_budget(cancel: &devmap_query::Cancel) -> devmap_query::api_routes:
     }
 }
 
+/// Stable compatibility fields for process hosts such as Manvi and GitPulse.
+///
+/// Both the CLI (`devmap status`) and the daemon / MCP server (`devmap_status`)
+/// call this helper so readiness and schema negotiation have a single owner.
+pub fn host_contract_fields(
+    stored_schema: Option<i32>,
+    generation_id: Option<i64>,
+    search_index_damaged: bool,
+) -> serde_json::Map<String, Value> {
+    let relation = match stored_schema {
+        None => "missing",
+        Some(version) if version == devmap_store::CURRENT_SCHEMA_VERSION => "current",
+        Some(version) if version == devmap_store::PYTHON_INDEX_SCHEMA_VERSION => "foreign",
+        Some(version) if version > devmap_store::CURRENT_SCHEMA_VERSION => "newer",
+        Some(version) if Store::schema_is_migratable(version) => "upgradeable",
+        Some(_) => "unsupported",
+    };
+    let reader_ready = relation == "current";
+    serde_json::Map::from_iter([
+        ("host_contract_version".into(), json!(1)),
+        ("binary_version".into(), json!(env!("CARGO_PKG_VERSION"))),
+        ("schema_relation".into(), json!(relation)),
+        ("reader_ready".into(), json!(reader_ready)),
+        (
+            "query_ready".into(),
+            // A store whose search index is unreadable or incomplete answers
+            // `search` with an error or a silent subset, so it is not ready to be
+            // queried however current its schema; `degraded_reason` says why.
+            json!(reader_ready && generation_id.is_some() && !search_index_damaged),
+        ),
+    ])
+}
+
 pub(crate) fn dispatch(
     store: &Store,
     request: IpcRequest,
@@ -1673,7 +1706,8 @@ pub(crate) fn dispatch_with_stacked(
     match request.command {
         IpcCommand::Status => {
             let status = store.status("daemon")?;
-            Ok(json!({
+            let search_index_damaged = store.search_index_damage()?.is_some();
+            let Value::Object(mut payload) = json!({
                 "generation_id": status.latest_generation,
                 "pending_count": status.pending_count,
                 "node_count": status.node_count,
@@ -1708,7 +1742,18 @@ pub(crate) fn dispatch_with_stacked(
                 // Same persisted object `devmap build` prints. `null` when
                 // absent — unexplained is not zero. Shared owner with the CLI.
                 "resolution_rate": store.latest_resolution_rate()?,
-            }))
+                "schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+                "expected_schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+                "capabilities": json!({}),
+            }) else {
+                unreachable!("json object literal must produce Value::Object");
+            };
+            payload.extend(host_contract_fields(
+                Some(devmap_store::CURRENT_SCHEMA_VERSION),
+                status.latest_generation.map(i64::from),
+                search_index_damaged,
+            ));
+            Ok(Value::Object(payload))
         }
         IpcCommand::Search {
             query,
@@ -5168,6 +5213,71 @@ mod hardening_limit_tests {
             ipc["resolution_rate"]["by_language"]["python"].is_object(),
             "by_language must be on the status payload: {ipc}"
         );
+        assert_eq!(ipc["host_contract_version"], serde_json::json!(1));
+        assert_eq!(
+            ipc["binary_version"],
+            serde_json::json!(env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(ipc["schema_relation"], serde_json::json!("current"));
+        assert_eq!(ipc["reader_ready"], serde_json::json!(true));
+        assert_eq!(ipc["query_ready"], serde_json::json!(true));
+        assert_eq!(
+            ipc["schema_version"],
+            serde_json::json!(devmap_store::CURRENT_SCHEMA_VERSION)
+        );
+        assert_eq!(
+            ipc["expected_schema_version"],
+            serde_json::json!(devmap_store::CURRENT_SCHEMA_VERSION)
+        );
+        assert!(ipc["capabilities"].is_object());
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ipc_status_reports_query_not_ready_without_generation_or_when_fts_damaged() {
+        let root = std::env::temp_dir().join(format!(
+            "devmap-ipc-host-contract-readiness-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("index.sqlite");
+        let store = Store::open(&db).unwrap();
+        let empty = dispatch(
+            &store,
+            IpcRequest {
+                version: PROTOCOL_VERSION,
+                command: IpcCommand::Status,
+            },
+            &devmap_query::Cancel::new(),
+            &UnappliedEdits::default(),
+        )
+        .unwrap();
+        assert_eq!(empty["host_contract_version"], serde_json::json!(1));
+        assert_eq!(empty["reader_ready"], serde_json::json!(true));
+        assert_eq!(empty["query_ready"], serde_json::json!(false));
+        assert_eq!(empty["schema_relation"], serde_json::json!("current"));
+        assert_eq!(
+            empty["schema_version"],
+            serde_json::json!(devmap_store::CURRENT_SCHEMA_VERSION)
+        );
+        assert_eq!(
+            empty["expected_schema_version"],
+            serde_json::json!(devmap_store::CURRENT_SCHEMA_VERSION)
+        );
+        assert!(empty["capabilities"].is_object());
+
+        // Host contract helper marks damaged search index as query_ready: false.
+        let damaged =
+            host_contract_fields(Some(devmap_store::CURRENT_SCHEMA_VERSION), Some(1), true);
+        assert_eq!(damaged["reader_ready"], serde_json::json!(true));
+        assert_eq!(damaged["query_ready"], serde_json::json!(false));
+
         drop(store);
         let _ = std::fs::remove_dir_all(&root);
     }

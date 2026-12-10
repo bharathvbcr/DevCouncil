@@ -49,7 +49,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                     );
                     payload.insert("capabilities".into(), kernel_capabilities());
                     attach_rebuild_fields(&mut payload, false);
-                    payload.extend(host_contract_fields(
+                    payload.extend(devmap_serve::host_contract_fields(
                         Some(devmap_store::CURRENT_SCHEMA_VERSION),
                         payload
                             .get("generation_id")
@@ -282,7 +282,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             }
         }
     }
-    payload.extend(host_contract_fields(
+    payload.extend(devmap_serve::host_contract_fields(
         Some(stored_schema),
         payload
             .get("generation_id")
@@ -318,7 +318,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
 /// declare a flag the binary does not actually accept. A kernel too old to carry
 /// this key declares nothing, and the seam falls back to the `--help` probe —
 /// "no evidence" must not read as "does not support it".
-fn kernel_capabilities() -> serde_json::Value {
+pub(crate) fn kernel_capabilities() -> serde_json::Value {
     on_command_stack(|| {
         use clap::CommandFactory;
         let command = Cli::command();
@@ -364,51 +364,17 @@ fn kernel_capabilities() -> serde_json::Value {
     })
 }
 
-/// Stable compatibility fields for process hosts such as Manvi and GitPulse.
-///
-/// `status` intentionally exits successfully for incompatible stores so a host
-/// can inspect this contract before deciding whether to invoke a query. These
-/// fields therefore carry readiness explicitly rather than making exit status
-/// stand in for schema negotiation.
-fn host_contract_fields(
-    stored_schema: Option<i32>,
-    generation_id: Option<i64>,
-    search_index_damaged: bool,
-) -> serde_json::Map<String, serde_json::Value> {
-    let relation = match stored_schema {
-        None => "missing",
-        Some(version) if version == devmap_store::CURRENT_SCHEMA_VERSION => "current",
-        Some(version) if version == devmap_store::PYTHON_INDEX_SCHEMA_VERSION => "foreign",
-        Some(version) if version > devmap_store::CURRENT_SCHEMA_VERSION => "newer",
-        Some(version) if Store::schema_is_migratable(version) => "upgradeable",
-        Some(_) => "unsupported",
-    };
-    let reader_ready = relation == "current";
-    serde_json::Map::from_iter([
-        ("host_contract_version".into(), serde_json::json!(1)),
-        (
-            "binary_version".into(),
-            serde_json::json!(env!("CARGO_PKG_VERSION")),
-        ),
-        ("schema_relation".into(), serde_json::json!(relation)),
-        ("reader_ready".into(), serde_json::json!(reader_ready)),
-        (
-            "query_ready".into(),
-            // A store whose search index is unreadable or incomplete answers
-            // `search` with an error or a silent subset, so it is not ready to be
-            // queried however current its schema; `degraded_reason` says why.
-            serde_json::json!(reader_ready && generation_id.is_some() && !search_index_damaged),
-        ),
-    ])
-}
-
 fn extend_host_contract(
     value: &mut serde_json::Value,
     stored_schema: Option<i32>,
     generation_id: Option<i64>,
 ) {
     if let Some(fields) = value.as_object_mut() {
-        fields.extend(host_contract_fields(stored_schema, generation_id, false));
+        fields.extend(devmap_serve::host_contract_fields(
+            stored_schema,
+            generation_id,
+            false,
+        ));
     }
 }
 

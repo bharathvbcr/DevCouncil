@@ -137,6 +137,10 @@ pub struct StoreSlot {
     /// repository its registry lists. `devmap mcp --workspace-tools` opts in.
     /// An unpinned server is not affected.
     workspace_tools_on_pin: bool,
+    /// Binary capabilities injected by the CLI at startup so `devmap_status`
+    /// reports the exact same capability map as `devmap status` without
+    /// `devmap-serve` depending on `clap`.
+    capabilities: Value,
     #[cfg(test)]
     stat_probes: AtomicUsize,
 }
@@ -148,6 +152,18 @@ impl StoreSlot {
     pub fn with_workspace_tools(mut self, enabled: bool) -> Self {
         self.workspace_tools_on_pin = enabled;
         self
+    }
+
+    /// Inject CLI-derived binary capabilities to emit in `devmap_status`.
+    pub fn with_capabilities(mut self, capabilities: Value) -> Self {
+        if capabilities.is_object() {
+            self.capabilities = capabilities;
+        }
+        self
+    }
+
+    pub(crate) fn capabilities(&self) -> &Value {
+        &self.capabilities
     }
 
     /// Why this server refuses the workspace tools, when it does: it is pinned
@@ -183,6 +199,7 @@ untracked registry lists, or call through an unpinned server.",
             started_as: crate::binary_identity::executable_identity(),
             tool_set: ToolSet::All,
             workspace_tools_on_pin: false,
+            capabilities: json!({}),
             #[cfg(test)]
             stat_probes: AtomicUsize::new(0),
         }
@@ -221,6 +238,7 @@ untracked registry lists, or call through an unpinned server.",
             started_as: crate::binary_identity::executable_identity(),
             tool_set: ToolSet::All,
             workspace_tools_on_pin: false,
+            capabilities: json!({}),
             #[cfg(test)]
             stat_probes: AtomicUsize::new(0),
         }
@@ -250,6 +268,7 @@ untracked registry lists, or call through an unpinned server.",
             started_as: crate::binary_identity::executable_identity(),
             tool_set: ToolSet::All,
             workspace_tools_on_pin: false,
+            capabilities: json!({}),
             #[cfg(test)]
             stat_probes: AtomicUsize::new(0),
         }
@@ -2208,10 +2227,29 @@ fn describe_output(cmd: &str) -> Value {
         shared process can name every repository it could have answered from."},
                 "ambiguous": {"type": "boolean",
                     "description": "True when more than one repository has a store and this call \
-        did not name repo_path. False when repo_path was provided — that path is authoritative."}
+        did not name repo_path. False when repo_path was provided — that path is authoritative."},
+                "host_contract_version": {"type": "integer",
+                    "description": "Host compatibility contract version emitted by this binary."},
+                "binary_version": {"type": "string",
+                    "description": "Semantic version of the devmap binary answering this call."},
+                "schema_relation": {"type": "string",
+                    "description": "Relationship between the stored schema and this binary's expected schema (e.g. current, upgradeable, newer, foreign, unsupported, missing)."},
+                "reader_ready": {"type": "boolean",
+                    "description": "True when this binary can read the store's schema directly."},
+                "query_ready": {"type": "boolean",
+                    "description": "True when the store is reader-ready, has a persisted generation, and its full-text search index is undamaged."},
+                "schema_version": {"type": ["integer", "null"],
+                    "description": "Schema version stored in the database, or null when no store exists."},
+                "expected_schema_version": {"type": "integer",
+                    "description": "Schema version expected by this devmap binary."},
+                "capabilities": {"type": "object",
+                    "description": "Feature and subcommand capability flags supported by this devmap binary."}
             },
             "required": ["generation_id", "pending_count", "node_count", "edge_count",
-                "is_fresh", "degraded_reason", "quarantined_count", "coverage_gaps"],
+                "is_fresh", "degraded_reason", "quarantined_count", "coverage_gaps",
+                "host_contract_version", "binary_version", "schema_relation",
+                "reader_ready", "query_ready", "schema_version",
+                "expected_schema_version", "capabilities"],
             "additionalProperties": true
         }),
         "search" => with_scope_output(budgeted_envelope(
@@ -3659,6 +3697,7 @@ async fn call_tool(
                 &attribution,
                 &candidates,
                 repo_path.is_some(),
+                store.capabilities(),
             ))
         }
         Ok(Ok(Err(err))) => {
@@ -4123,10 +4162,12 @@ fn tool_success(
     attribution: &RepositoryRef,
     candidates: &[PathBuf],
     repo_path_provided: bool,
+    capabilities: &Value,
 ) -> Value {
     if let Some(object) = value.as_object_mut() {
         object.insert("repository".into(), attribution.to_json());
         if name == "devmap_status" {
+            object.insert("capabilities".into(), capabilities.clone());
             object.insert(
                 "candidate_roots".into(),
                 json!(candidates
@@ -6079,5 +6120,47 @@ mod cache_open_stat_and_poison_tests {
         let after_mid = slot.get().expect("fresh store after recover_from_poison");
         assert!(!Arc::ptr_eq(&before_mid, &after_mid));
         assert!(!after_mid.is_poisoned());
+    }
+
+    #[tokio::test]
+    async fn devmap_status_emits_host_contract_and_injected_capabilities() {
+        let scratch_dir = scratch("status-host-contract");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = build_generations(&root, 1);
+        let injected = json!({
+            "status": true,
+            "explore": true,
+            "ask_evidence": true
+        });
+        let slot = Arc::new(StoreSlot::new(&db).with_capabilities(injected.clone()));
+
+        let reply = call_status(&slot).await.expect("status reply");
+        assert_eq!(reply["result"]["isError"], json!(false), "{reply}");
+        let sc = &reply["result"]["structuredContent"];
+        assert_eq!(sc["host_contract_version"], json!(1), "{sc}");
+        assert_eq!(
+            sc["binary_version"],
+            json!(env!("CARGO_PKG_VERSION")),
+            "{sc}"
+        );
+        assert_eq!(sc["schema_relation"], json!("current"), "{sc}");
+        assert_eq!(sc["reader_ready"], json!(true), "{sc}");
+        assert_eq!(sc["query_ready"], json!(true), "{sc}");
+        assert_eq!(
+            sc["schema_version"],
+            json!(devmap_store::CURRENT_SCHEMA_VERSION),
+            "{sc}"
+        );
+        assert_eq!(
+            sc["expected_schema_version"],
+            json!(devmap_store::CURRENT_SCHEMA_VERSION),
+            "{sc}"
+        );
+        assert_eq!(sc["capabilities"], injected, "{sc}");
+        assert_eq!(
+            super::structured_content_violation("devmap_status", sc),
+            None,
+            "devmap_status structuredContent must satisfy outputSchema"
+        );
     }
 }

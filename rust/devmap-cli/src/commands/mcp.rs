@@ -125,7 +125,8 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let slot = std::sync::Arc::new(
         devmap_serve::StoreSlot::resolving(cli.db.clone(), cwd, cli.root.clone())
             .with_tool_set((*tools).into())
-            .with_workspace_tools(*workspace_tools),
+            .with_workspace_tools(*workspace_tools)
+            .with_capabilities(crate::commands::status::kernel_capabilities()),
     );
     match http {
         Some(address) => {

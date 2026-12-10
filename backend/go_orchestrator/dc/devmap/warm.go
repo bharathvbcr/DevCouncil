@@ -1001,7 +1001,7 @@ func (c *Client) callWarmTool(
 		if strings.Contains(msg, "binary_replaced:") {
 			return true, fmt.Errorf("devmap %s detected binary replacement: %s", cliCmd, msg)
 		}
-		if cliCmd == "status" && strings.Contains(msg, "no DevMap store found") {
+		if cliCmd == "status" && isMissingStoreError(msg) {
 			return false, errWarmFallbackCLI
 		}
 		return false, fmt.Errorf("devmap %s failed: %s", cliCmd, msg)
@@ -1041,4 +1041,11 @@ func (c *Client) callWarmTool(
 		st.DBPath = attribution.Repository.Store
 	}
 	return false, nil
+}
+
+func isMissingStoreError(msg string) bool {
+	return strings.Contains(msg, "no DevMap store found") ||
+		strings.Contains(msg, "no readable DevMap store at") ||
+		strings.Contains(msg, "could not resolve a DevMap store") ||
+		strings.Contains(msg, "no devmap index at")
 }
