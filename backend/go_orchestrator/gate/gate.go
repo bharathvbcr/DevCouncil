@@ -298,6 +298,30 @@ func (g *Gate) EvaluateCommand(command string, task *dc.Task) (policy.Decision, 
 	return g.settle(decision, mode, modeOrigin, flags.PolicyCommandMode), nil
 }
 
+// EvaluateCapability runs the unified capability policy engine for structured
+// external capability operations (MCP tools, MCP resources, Open Plugins)
+// without shell command-chain parsing.
+//
+// It composes the same three seams as EvaluateWrite and EvaluateCommand:
+// policy ladder, grant ledger, and gate mode posture, recording every verdict
+// in the run report.
+func (g *Gate) EvaluateCapability(req policy.CapabilityRequest, task *dc.Task) (policy.Decision, error) {
+	mode, modeOrigin, err := flags.EffectiveGateMode(g.Flags, flags.PolicyCommandMode)
+	if err != nil {
+		return policy.Decision{}, err
+	}
+	hardRules, _, err := flags.EffectiveHardRules(g.Flags)
+	if err != nil {
+		return policy.Decision{}, err
+	}
+	decision := policy.CapabilityGate{
+		GlobalAllowedCapabilities: g.GlobalAllowedCommands,
+		HardRules:                 hardRules,
+		Matcher:                   g.Matcher,
+	}.EvaluateCapability(req, task)
+	return g.settle(decision, mode, modeOrigin, flags.PolicyCommandMode), nil
+}
+
 // WriteEvaluator judges one file the command would write — a redirection
 // target or a file a command writes through its arguments — as the write it
 // actually is. Every such file is judged as a write (dc.OpWrite in the gate's
@@ -785,7 +809,10 @@ func grantPolicyFrom(reg *flags.Registry) (grants.Policy, error) {
 		return p, err
 	}
 	if allowCommands {
-		p.AgentGrantableExtra = map[policy.RuleID]bool{policy.RuleCommandNotAllowed: true}
+		p.AgentGrantableExtra = map[policy.RuleID]bool{
+			policy.RuleCommandNotAllowed:    true,
+			policy.RuleCapabilityNotAllowed: true,
+		}
 	}
 	return p, nil
 }
