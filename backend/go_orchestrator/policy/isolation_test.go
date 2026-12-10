@@ -376,6 +376,48 @@ func TestEnterpriseFloorEnforcement(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects root writable paths colliding with MandatoryDenyRead", func(t *testing.T) {
+		floor := EnterprisePostureFloor{
+			MinPosture:        PostureContained,
+			MandatoryDenyRead: []string{"/Users/alice/.ssh"},
+		}
+		req := IsolationPolicy{
+			Posture:       PostureContained,
+			Egress:        EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+			WritableRoots: []string{"/", "/.", "/workspace"},
+		}
+		got, violations := EnforceFloor(req, floor)
+		if !slices.Equal(got.WritableRoots, []string{"/workspace"}) {
+			t.Fatalf("WritableRoots = %v, want [/workspace]", got.WritableRoots)
+		}
+		if len(violations) != 2 {
+			t.Fatalf("expected 2 violations for / and /., got %+v", violations)
+		}
+		for _, v := range violations {
+			if v.Rule != "enterprise.writable_root_conflicts_mandatory_deny_read" {
+				t.Fatalf("unexpected violation rule: %+v", v)
+			}
+		}
+
+		// Root in MandatoryDenyRead conflicts with any non-empty writable root.
+		rootDenyFloor := EnterprisePostureFloor{
+			MinPosture:        PostureContained,
+			MandatoryDenyRead: []string{"/"},
+		}
+		reqWorkspace := IsolationPolicy{
+			Posture:       PostureContained,
+			Egress:        EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+			WritableRoots: []string{"/workspace"},
+		}
+		gotRootDeny, violRootDeny := EnforceFloor(reqWorkspace, rootDenyFloor)
+		if len(gotRootDeny.WritableRoots) != 0 {
+			t.Fatalf("WritableRoots = %v, want empty when MandatoryDenyRead contains /", gotRootDeny.WritableRoots)
+		}
+		if len(violRootDeny) != 1 || violRootDeny[0].Rule != "enterprise.writable_root_conflicts_mandatory_deny_read" {
+			t.Fatalf("violRootDeny = %+v", violRootDeny)
+		}
+	})
+
 	t.Run("compliant request produces zero violations", func(t *testing.T) {
 		floor := EnterprisePostureFloor{
 			MinPosture:                  PostureContained,
@@ -611,6 +653,116 @@ func TestDevcontainerEvaluation(t *testing.T) {
 			},
 			wantRule: "devcontainer.host_network",
 		},
+		{
+			name:     "runArgs attached -v docker.sock",
+			spec:     DevcontainerSpec{Image: "ubuntu", RunArgs: []string{"-v/var/run/docker.sock:/var/run/docker.sock"}},
+			wantRule: "devcontainer.docker_sock_mount",
+		},
+		{
+			name:     "runArgs attached -v outside workspace",
+			spec:     DevcontainerSpec{Image: "ubuntu", RunArgs: []string{"-v/etc:/host-etc"}},
+			wantRule: "devcontainer.host_bind_outside_workspace",
+		},
+		{
+			name:     "runArgs attached -v ~/.ssh",
+			spec:     DevcontainerSpec{Image: "ubuntu", RunArgs: []string{"-v~/.ssh:/ssh"}},
+			wantRule: "devcontainer.sensitive_home_mount",
+		},
+		{
+			name:     "runArgs --privileged=t",
+			spec:     DevcontainerSpec{Image: "ubuntu", RunArgs: []string{"--privileged=t"}},
+			wantRule: "devcontainer.privileged",
+		},
+		{
+			name:     "runArgs --privileged=TRUE",
+			spec:     DevcontainerSpec{Image: "ubuntu", RunArgs: []string{"--privileged=TRUE"}},
+			wantRule: "devcontainer.privileged",
+		},
+		{
+			name:     "runArgs --privileged=invalid fails closed",
+			spec:     DevcontainerSpec{Image: "ubuntu", RunArgs: []string{"--privileged=invalid"}},
+			wantRule: "devcontainer.privileged",
+		},
+		{
+			name:     "runArgs --privileged= empty fails closed",
+			spec:     DevcontainerSpec{Image: "ubuntu", RunArgs: []string{"--privileged="}},
+			wantRule: "devcontainer.privileged",
+		},
+		{
+			name:     "runArgs --device=",
+			spec:     DevcontainerSpec{Image: "ubuntu", RunArgs: []string{"--device=/dev/sda"}},
+			wantRule: "devcontainer.host_device",
+		},
+		{
+			name:     "runArgs --device space-separated",
+			spec:     DevcontainerSpec{Image: "ubuntu", RunArgs: []string{"--device", "/dev/kvm:/dev/kvm"}},
+			wantRule: "devcontainer.host_device",
+		},
+		{
+			name:     "runArgs --device-cgroup-rule",
+			spec:     DevcontainerSpec{Image: "ubuntu", RunArgs: []string{"--device-cgroup-rule=c 1:* rmw"}},
+			wantRule: "devcontainer.device_cgroup_rule",
+		},
+		{
+			name:     "runArgs --cgroupns=host",
+			spec:     DevcontainerSpec{Image: "ubuntu", RunArgs: []string{"--cgroupns=host"}},
+			wantRule: "devcontainer.host_namespace",
+		},
+		{
+			name:     "runArgs --cgroupns host",
+			spec:     DevcontainerSpec{Image: "ubuntu", RunArgs: []string{"--cgroupns", "host"}},
+			wantRule: "devcontainer.host_namespace",
+		},
+		{
+			name:     "runArgs --pid=container:<id>",
+			spec:     DevcontainerSpec{Image: "ubuntu", RunArgs: []string{"--pid=container:sibling"}},
+			wantRule: "devcontainer.host_pid",
+		},
+		{
+			name:     "runArgs --pid container:<id>",
+			spec:     DevcontainerSpec{Image: "ubuntu", RunArgs: []string{"--pid", "container:sibling"}},
+			wantRule: "devcontainer.host_pid",
+		},
+		{
+			name:     "runArgs --ipc=container:<id>",
+			spec:     DevcontainerSpec{Image: "ubuntu", RunArgs: []string{"--ipc=container:sibling"}},
+			wantRule: "devcontainer.host_namespace",
+		},
+		{
+			name:     "runArgs --ipc container:<id>",
+			spec:     DevcontainerSpec{Image: "ubuntu", RunArgs: []string{"--ipc", "container:sibling"}},
+			wantRule: "devcontainer.host_namespace",
+		},
+		{
+			name:     "runArgs --volumes-from=",
+			spec:     DevcontainerSpec{Image: "ubuntu", RunArgs: []string{"--volumes-from=other"}},
+			wantRule: "devcontainer.volumes_from",
+		},
+		{
+			name:     "runArgs --volumes-from space-separated",
+			spec:     DevcontainerSpec{Image: "ubuntu", RunArgs: []string{"--volumes-from", "other"}},
+			wantRule: "devcontainer.volumes_from",
+		},
+		{
+			name:     "runArgs Windows -v sensitive home mount",
+			spec:     DevcontainerSpec{Image: "ubuntu", RunArgs: []string{"-v", `C:\Users\alice\.ssh:/ssh`}},
+			wantRule: "devcontainer.sensitive_home_mount",
+		},
+		{
+			name:     "runArgs Windows attached -v sensitive home mount",
+			spec:     DevcontainerSpec{Image: "ubuntu", RunArgs: []string{`-vC:\Users\alice\.ssh:/ssh`}},
+			wantRule: "devcontainer.sensitive_home_mount",
+		},
+		{
+			name:     "runArgs Windows -v outside workspace with options",
+			spec:     DevcontainerSpec{Image: "ubuntu", RunArgs: []string{"-v", `C:\src:/dst:ro`}},
+			wantRule: "devcontainer.host_bind_outside_workspace",
+		},
+		{
+			name:     "runArgs Windows -v Windows target",
+			spec:     DevcontainerSpec{Image: "ubuntu", RunArgs: []string{"-v", `C:\src:C:\dst`}},
+			wantRule: "devcontainer.host_bind_outside_workspace",
+		},
 	}
 
 	for _, tc := range hardBlockedCases {
@@ -677,4 +829,93 @@ func TestDevcontainerEvaluation(t *testing.T) {
 			t.Fatalf("mount touching ~/.claude.json must be hard-blocked: %+v", audit)
 		}
 	})
+
+	t.Run("privileged=false and privileged=0 warn in relaxed mode and block in strict mode", func(t *testing.T) {
+		for _, flag := range []string{"--privileged=false", "--privileged=0"} {
+			spec := DevcontainerSpec{Image: "ubuntu", RunArgs: []string{flag}}
+
+			strictAudit := EvaluateDevcontainer(spec, true)
+			if strictAudit.Allowed || strictAudit.Verdict != DevcontainerBlock {
+				t.Fatalf("%s strict=true: expected block, got %+v", flag, strictAudit)
+			}
+
+			relaxedAudit := EvaluateDevcontainer(spec, false)
+			if !relaxedAudit.Allowed || relaxedAudit.Verdict != DevcontainerWarn {
+				t.Fatalf("%s strict=false: expected warn, got %+v", flag, relaxedAudit)
+			}
+		}
+	})
+
+	t.Run("named Docker volumes warn in relaxed mode and block in strict mode", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"-v", "go-cache:/go/pkg"},
+			{"-vgo-cache:/go/pkg"},
+		} {
+			spec := DevcontainerSpec{Image: "ubuntu", RunArgs: args}
+
+			strictAudit := EvaluateDevcontainer(spec, true)
+			if strictAudit.Allowed || strictAudit.Verdict != DevcontainerBlock {
+				t.Fatalf("%v strict=true: expected block, got %+v", args, strictAudit)
+			}
+
+			relaxedAudit := EvaluateDevcontainer(spec, false)
+			if !relaxedAudit.Allowed || relaxedAudit.Verdict != DevcontainerWarn {
+				t.Fatalf("%v strict=false: expected warn, got %+v", args, relaxedAudit)
+			}
+		}
+	})
+}
+
+func TestParseVolumeFlag(t *testing.T) {
+	cases := []struct {
+		spec       string
+		wantType   string
+		wantSource string
+		wantTarget string
+	}{
+		{
+			spec:       `C:\Users\alice\.ssh:/ssh`,
+			wantType:   "bind",
+			wantSource: `C:\Users\alice\.ssh`,
+			wantTarget: "/ssh",
+		},
+		{
+			spec:       `C:\src:/dst:ro`,
+			wantType:   "bind",
+			wantSource: `C:\src`,
+			wantTarget: "/dst",
+		},
+		{
+			spec:       `C:\src:C:\dst`,
+			wantType:   "bind",
+			wantSource: `C:\src`,
+			wantTarget: `C:\dst`,
+		},
+		{
+			spec:       `C:\src:C:\dst:ro`,
+			wantType:   "bind",
+			wantSource: `C:\src`,
+			wantTarget: `C:\dst`,
+		},
+		{
+			spec:       "go-cache:/go/pkg",
+			wantType:   "volume",
+			wantSource: "go-cache",
+			wantTarget: "/go/pkg",
+		},
+		{
+			spec:       `go-cache:C:\go\pkg`,
+			wantType:   "volume",
+			wantSource: "go-cache",
+			wantTarget: `C:\go\pkg`,
+		},
+	}
+
+	for _, tc := range cases {
+		got := parseVolumeFlag(tc.spec)
+		if got.Type != tc.wantType || got.Source != tc.wantSource || got.Target != tc.wantTarget {
+			t.Errorf("parseVolumeFlag(%q) = {Type:%q Source:%q Target:%q}, want {Type:%q Source:%q Target:%q}",
+				tc.spec, got.Type, got.Source, got.Target, tc.wantType, tc.wantSource, tc.wantTarget)
+		}
+	}
 }
