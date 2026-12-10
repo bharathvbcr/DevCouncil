@@ -2037,7 +2037,28 @@ fn measure_corpus(
     if !check.refusals.is_empty() {
         return Ok(Outcome::Refused(check.refusals));
     }
-    let structure = structure(&built, &pin.languages);
+    let mut structure = structure(&built, &pin.languages);
+    let enriched_run = if std::env::var_os("DEVMAP_ACCURACY_LSP").is_some()
+        && pin.languages.iter().any(|lang| lang == "rust")
+    {
+        let (enriched_built, lsp_report) =
+            common::build_with_lsp(dir, &devmap_resolve::lsp::LspEnrichmentConfig::default());
+        let enriched_struct = crate::structure(&enriched_built, &["rust".to_string()]);
+        if let Some(rust_row) = structure.get_mut("rust").and_then(Value::as_object_mut) {
+            rust_row.insert(
+                "enriched".into(),
+                json!({
+                    "structure": enriched_struct.get("rust").cloned().unwrap_or(Value::Null),
+                    "lsp_edges_added": lsp_report.edges_added,
+                    "lsp_sites_resolved": lsp_report.sites_resolved,
+                    "lsp_ran": lsp_report.servers.iter().any(|s| s.binary == "rust-analyzer" && s.ran),
+                }),
+            );
+        }
+        Some(enriched_built)
+    } else {
+        None
+    };
     let date = today();
     let commit = devmap_commit();
     let measurement = json!({
@@ -2056,11 +2077,22 @@ fn measure_corpus(
         return Ok(Outcome::Measured(measurement, None));
     };
     let scored = score_labels(&pin.name, &built, &labels, &pin.languages)?;
+    let enriched_scored = enriched_run
+        .as_ref()
+        .map(|enriched_built| {
+            score_labels(&pin.name, enriched_built, &labels, &["rust".to_string()])
+        })
+        .transpose()?;
     let languages: Map<String, Value> = scored
         .into_iter()
         .map(|(lang, mut row)| {
             row["date"] = json!(date);
             row["devmap_commit"] = json!(commit);
+            if lang == "rust" {
+                if let Some(enr) = enriched_scored.as_ref().and_then(|m| m.get("rust")) {
+                    row["enriched"] = enr.clone();
+                }
+            }
             (lang, row)
         })
         .collect();
@@ -3100,6 +3132,126 @@ fn the_rust_oracle_labels_name_the_fixture_build_and_score_it() {
     }
     assert_eq!(rust["recall"]["present"], rust["recall"]["total"], "{rust}");
     assert_eq!(rust["honest_miss"]["absent"], 0, "{rust}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// End-to-end verification of optional `rust-analyzer` enrichment on the Rust
+/// accuracy fixture:
+/// - When `rust-analyzer` + `rust-src` are available, enrichment resolves
+///   known static limits (`rs.g6a` argument-driven `From` impl, renamed Cargo
+///   dependencies, macro-generated imports), reduces `uninferred_receiver`
+///   counts, tags every enriched edge with `lsp:rust-analyzer@...`, rejects
+///   stdlib targets outside the repo, and achieves full recall on both
+///   `free_self` and `non_self`.
+/// - When `rust-analyzer` is absent, enrichment skips cleanly and preserves
+///   the exact static graph.
+#[test]
+fn the_rust_fixture_enrichment_resolves_rs_g6a_and_preserves_static_fallback() {
+    let (dir, _) = fixture_checkout("rust", "rust-enrichment");
+    let static_built = common::build(&dir);
+    let has_rs_g6a = |built: &Built| {
+        built.resolution.edges.iter().any(|edge| {
+            edge.source_symbol == "callers/src/g6use.rs::conv_g6"
+                && edge.target_symbol == "callers/src/g6src.rs::CmdErr.from"
+        })
+    };
+    assert!(
+        !has_rs_g6a(&static_built),
+        "rs.g6a should remain an honest static miss without enrichment"
+    );
+
+    let config = devmap_resolve::lsp::LspEnrichmentConfig {
+        pass_budget: std::time::Duration::from_secs(120),
+        load_budget: std::time::Duration::from_secs(60),
+        ..devmap_resolve::lsp::LspEnrichmentConfig::default()
+    };
+    let (enriched_built, report) = common::build_with_lsp(&dir, &config);
+    let ra_row = report
+        .servers
+        .iter()
+        .find(|s| s.binary == "rust-analyzer")
+        .expect("rust-analyzer server status row must be present");
+    eprintln!("rust-analyzer enrichment status: {ra_row:?}");
+
+    if ra_row.ran {
+        assert!(
+            report.edges_added > 0,
+            "expected rust-analyzer to add edges on accuracy/rust: {ra_row:?}"
+        );
+        assert!(
+            has_rs_g6a(&enriched_built),
+            "rs.g6a (CmdErr::from) must resolve under rust-analyzer enrichment"
+        );
+        assert!(
+            enriched_built.resolution.edges.iter().any(|edge| {
+                edge.source_symbol == "renames/src/c1.rs::aliased_bail"
+                    && edge.target_symbol == "renames/src/rda.rs::Dup.mk16"
+            }),
+            "renamed Cargo dependency call must resolve under rust-analyzer enrichment"
+        );
+
+        let static_uninferred = static_built
+            .resolution
+            .unresolved
+            .iter()
+            .filter(|u| u.class == devmap_resolve::UnresolvedClass::UninferredReceiver)
+            .count();
+        let enriched_uninferred = enriched_built
+            .resolution
+            .unresolved
+            .iter()
+            .filter(|u| u.class == devmap_resolve::UnresolvedClass::UninferredReceiver)
+            .count();
+        assert!(
+            enriched_uninferred < static_uninferred,
+            "uninferred_receiver should drop under enrichment ({static_uninferred} -> {enriched_uninferred})"
+        );
+
+        for edge in &enriched_built.resolution.edges {
+            if matches!(
+                edge.resolution.as_ref().map(|r| r.kind()),
+                Some(
+                    devmap_resolve::ResolutionKind::LanguageServer
+                        | devmap_resolve::ResolutionKind::LanguageServerDispatch
+                )
+            ) {
+                assert!(
+                    edge.details
+                        .as_deref()
+                        .is_some_and(|d| d.starts_with("lsp:rust-analyzer@")),
+                    "every enriched edge must carry rust-analyzer provenance: {edge:?}"
+                );
+                assert!(
+                    !std::path::Path::new(&edge.target_file).is_absolute()
+                        && !edge.target_file.starts_with(".."),
+                    "enriched target must stay inside repository root: {edge:?}"
+                );
+            }
+        }
+
+        let path = accuracy_root().join("rust.labels.json");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let labels = parse_labels(&raw).unwrap();
+        let scored = score_labels(
+            "FixtureEnriched",
+            &enriched_built,
+            &labels,
+            &["rust".to_string()],
+        )
+        .unwrap();
+        let rust = &scored["rust"];
+        for class in ["free_self", "non_self"] {
+            let counts = &rust["recall"]["by_construct"][class];
+            assert_eq!(counts["correct"], counts["total"], "{class}: {rust}");
+        }
+    } else {
+        // Zero-toolchain environment: static graph must be preserved intact.
+        assert_eq!(report.edges_added, 0);
+        assert_eq!(
+            enriched_built.resolution.edges.len(),
+            static_built.resolution.edges.len()
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
