@@ -1819,7 +1819,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS ask_fts USING fts5(
 );
 "#;
 
-
 /// Exact `WHERE` predicate shared by `idx_file_payloads_unconverted` and
 /// `Store::payload_encoding_reason_cached` so SQLite answers the clean check
 /// in O(1) from the empty partial index on healthy stores.
