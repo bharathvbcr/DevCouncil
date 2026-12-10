@@ -165,3 +165,57 @@ func TestInspectHostConfigBoundsSlowDevmapWithTimeout(t *testing.T) {
 		t.Errorf("inspectHostConfig took %s; timeout did not bound subprocess", elapsed)
 	}
 }
+
+func TestInspectHostConfigRejectsNullJSON(t *testing.T) {
+	root := t.TempDir()
+	binDir := t.TempDir()
+	nullDevmap := writeExecutableScript(t, binDir, "devmap", "#!/bin/sh\nprintf 'null\\n'\n")
+	t.Setenv("DEVMAP_BIN", nullDevmap)
+
+	_, _, err := inspectHostConfig(t.Context(), root, 5*time.Second)
+	if err == nil {
+		t.Fatal("expected error when devmap doctor prints JSON null")
+	}
+	if !strings.Contains(err.Error(), "expected object, got null") {
+		t.Errorf("error = %q, want mention of expected object, got null", err.Error())
+	}
+}
+
+func TestInspectHostConfigRejectsOversizedStdout(t *testing.T) {
+	root := t.TempDir()
+	binDir := t.TempDir()
+	// Emit > 1 MiB of spaces followed by "{}" so the cap triggers cleanly.
+	loudDevmap := writeExecutableScript(t, binDir, "devmap", "#!/bin/sh\nhead -c 1100000 /dev/zero | tr '\\0' ' '\nprintf '{}'\n")
+	t.Setenv("DEVMAP_BIN", loudDevmap)
+
+	_, _, err := inspectHostConfig(t.Context(), root, 5*time.Second)
+	if err == nil {
+		t.Fatal("expected error when devmap doctor exceeds stdout cap")
+	}
+	if !strings.Contains(err.Error(), "exceeded") {
+		t.Errorf("error = %q, want mention of exceeded", err.Error())
+	}
+}
+
+func TestDoctorSanitizesTerminalControlsInTextOutput(t *testing.T) {
+	root := t.TempDir()
+	binDir := t.TempDir()
+	escDevmap := writeExecutableScript(t, binDir, "devmap", `#!/bin/sh
+cat <<'EOF'
+{
+  "missing_binary_warning": "bad path: \u001b[31mSPOOF\u001b[0m\nspoofed-line"
+}
+EOF
+`)
+	t.Setenv("DEVMAP_BIN", escDevmap)
+
+	_, textOut := captureStdout(t, func() int {
+		return runDoctor([]string{"--project-root", root})
+	})
+	if strings.Contains(textOut, "\x1b") {
+		t.Errorf("text output contains raw ESC control byte:\n%q", textOut)
+	}
+	if !strings.Contains(textOut, `\x1b[31mSPOOF\x1b[0m spoofed-line`) {
+		t.Errorf("text output did not sanitize control characters as expected:\n%q", textOut)
+	}
+}

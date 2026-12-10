@@ -139,7 +139,8 @@ pub(crate) fn inventory_devmap_binaries(
     }
     for site in host_mcp_config_paths(root) {
         if let Some(command) = read_devmap_command_from_site(&site) {
-            let resolved = resolve_devmap_command(&command);
+            let base_dir = site.project_scoped.then_some(root);
+            let resolved = resolve_devmap_command_in(&command, base_dir);
             let key = resolved.display().to_string();
             let label = site.label;
             if seen.insert(key.clone()) {
@@ -288,6 +289,10 @@ struct McpConfigSite {
     /// tools for plugins loaded by that profile even when the upstream plugin
     /// `.mcp.json` does not set `env`.
     profile_disables_embedded_devmap: bool,
+    /// True when this config document belongs to the inspected project root
+    /// (rather than a user-home config), so relative commands resolve against
+    /// `root` instead of the caller's process working directory.
+    project_scoped: bool,
 }
 
 /// Marketplace-root `.mcp.json` files from the bundle layout before the plugin
@@ -322,6 +327,7 @@ fn host_mcp_config_sites(home: Option<&Path>, root: &Path) -> Vec<McpConfigSite>
             plugin: false,
             claude_project_mcp: false,
             profile_disables_embedded_devmap: false,
+            project_scoped: false,
         }
     };
     let mut out = Vec::new();
@@ -505,6 +511,7 @@ fn host_mcp_config_sites(home: Option<&Path>, root: &Path) -> Vec<McpConfigSite>
         let doc = host.project_document();
         out.push(McpConfigSite {
             claude_project_mcp: matches!(host, integrate::Host::Claude),
+            project_scoped: true,
             ..site(
                 doc.rel.to_string(),
                 root.join(doc.rel),
@@ -516,12 +523,10 @@ fn host_mcp_config_sites(home: Option<&Path>, root: &Path) -> Vec<McpConfigSite>
     for rel in PLUGIN_BUNDLE_SOURCES {
         let path = root.join(rel);
         if path.is_file() {
-            out.push(site(
-                rel.to_string(),
-                path,
-                McpConfigFormat::JsonMcpServers,
-                None,
-            ));
+            out.push(McpConfigSite {
+                project_scoped: true,
+                ..site(rel.to_string(), path, McpConfigFormat::JsonMcpServers, None)
+            });
         }
     }
     out
@@ -786,86 +791,232 @@ fn host_devmap_entries(home: Option<&Path>, cwd: &Path) -> HostEntries {
 /// `spawnSync(...)` call passes a non-literal or malformed first argument, so
 /// unreadable or tampered plugin modules are never reported clean.
 fn extract_opencode_spawn_sync_executables(source: &str) -> Result<Vec<String>, String> {
-    let bytes = source.as_bytes();
     let mut executables = Vec::new();
     let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                i += 2;
-                let mut closed = false;
-                while i + 1 < bytes.len() {
-                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        i += 2;
-                        closed = true;
-                        break;
-                    }
-                    i += 1;
-                }
-                if !closed {
-                    return Err("unterminated block comment in OpenCode plugin".to_string());
-                }
-            }
-            b'"' | b'\'' | b'`' => {
-                let quote = bytes[i];
-                i += 1;
-                let mut closed = false;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == quote {
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                    i += 1;
-                }
-                if !closed {
-                    return Err("unterminated string literal in OpenCode plugin".to_string());
-                }
-            }
-            b's' if source[i..].starts_with("spawnSync")
-                && (i == 0 || !is_js_ident_char(bytes[i - 1]))
-                && (i + "spawnSync".len() == bytes.len()
-                    || !is_js_ident_char(bytes[i + "spawnSync".len()])) =>
-            {
-                let mut j = i + "spawnSync".len();
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b'(' {
-                    j += 1;
-                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
-                    let (exe, next) = parse_js_string_literal(source, j)?;
-                    executables.push(exe);
-                    i = next;
-                } else {
-                    i += "spawnSync".len();
-                }
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
+    scan_js_for_spawn_sync(source, &mut i, false, &mut executables)?;
     if executables.is_empty() {
         return Err("no spawnSync(...) call found in OpenCode plugin".to_string());
     }
     Ok(executables)
 }
 
+fn scan_js_for_spawn_sync(
+    source: &str,
+    i: &mut usize,
+    stop_at_brace: bool,
+    executables: &mut Vec<String>,
+) -> Result<(), String> {
+    let bytes = source.as_bytes();
+    let mut can_start_regex = true;
+    let mut brace_depth: usize = 0;
+    while *i < bytes.len() {
+        match bytes[*i] {
+            b if b.is_ascii_whitespace() => {
+                *i += 1;
+            }
+            b'/' if *i + 1 < bytes.len() && bytes[*i + 1] == b'/' => {
+                *i += 2;
+                while *i < bytes.len() && bytes[*i] != b'\n' {
+                    *i += 1;
+                }
+            }
+            b'/' if *i + 1 < bytes.len() && bytes[*i + 1] == b'*' => {
+                *i += 2;
+                let mut closed = false;
+                while *i + 1 < bytes.len() {
+                    if bytes[*i] == b'*' && bytes[*i + 1] == b'/' {
+                        *i += 2;
+                        closed = true;
+                        break;
+                    }
+                    *i += 1;
+                }
+                if !closed {
+                    return Err("unterminated block comment in OpenCode plugin".to_string());
+                }
+            }
+            b'/' if can_start_regex => {
+                skip_js_regex_literal(bytes, i)?;
+                can_start_regex = false;
+            }
+            b'"' | b'\'' => {
+                let quote = bytes[*i];
+                *i += 1;
+                let mut closed = false;
+                while *i < bytes.len() {
+                    if bytes[*i] == b'\\' {
+                        *i += 2;
+                        continue;
+                    }
+                    if bytes[*i] == quote {
+                        *i += 1;
+                        closed = true;
+                        break;
+                    }
+                    *i += 1;
+                }
+                if !closed {
+                    return Err("unterminated string literal in OpenCode plugin".to_string());
+                }
+                can_start_regex = false;
+            }
+            b'`' => {
+                skip_js_template_literal(source, i, executables)?;
+                can_start_regex = false;
+            }
+            b'{' => {
+                if stop_at_brace {
+                    brace_depth += 1;
+                }
+                *i += 1;
+                can_start_regex = true;
+            }
+            b'}' => {
+                *i += 1;
+                if stop_at_brace {
+                    if brace_depth == 0 {
+                        return Ok(());
+                    }
+                    brace_depth -= 1;
+                }
+                can_start_regex = true;
+            }
+            b')' | b']' => {
+                *i += 1;
+                can_start_regex = false;
+            }
+            b'(' | b'[' | b',' | b';' | b':' | b'=' | b'!' | b'?' | b'&' | b'|' | b'^' | b'~'
+            | b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' => {
+                *i += 1;
+                can_start_regex = true;
+            }
+            b if is_js_ident_start(b) => {
+                let start = *i;
+                *i += 1;
+                while *i < bytes.len() && is_js_ident_char(bytes[*i]) {
+                    *i += 1;
+                }
+                let ident = &source[start..*i];
+                if ident == "spawnSync" {
+                    let mut j = *i;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'(' {
+                        j += 1;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        let (exe, next) = parse_js_string_literal(source, j)?;
+                        executables.push(exe);
+                        *i = next;
+                        can_start_regex = false;
+                        continue;
+                    }
+                }
+                can_start_regex = is_js_regex_preceding_keyword(ident);
+            }
+            _ => {
+                *i += 1;
+                can_start_regex = false;
+            }
+        }
+    }
+    if stop_at_brace {
+        return Err("unterminated template interpolation in OpenCode plugin".to_string());
+    }
+    Ok(())
+}
+
+fn skip_js_template_literal(
+    source: &str,
+    i: &mut usize,
+    executables: &mut Vec<String>,
+) -> Result<(), String> {
+    let bytes = source.as_bytes();
+    debug_assert_eq!(bytes[*i], b'`');
+    *i += 1;
+    while *i < bytes.len() {
+        match bytes[*i] {
+            b'\\' => {
+                *i += 2;
+            }
+            b'`' => {
+                *i += 1;
+                return Ok(());
+            }
+            b'$' if *i + 1 < bytes.len() && bytes[*i + 1] == b'{' => {
+                *i += 2;
+                scan_js_for_spawn_sync(source, i, true, executables)?;
+            }
+            _ => {
+                *i += 1;
+            }
+        }
+    }
+    Err("unterminated template literal in OpenCode plugin".to_string())
+}
+
+fn skip_js_regex_literal(bytes: &[u8], i: &mut usize) -> Result<(), String> {
+    debug_assert_eq!(bytes[*i], b'/');
+    *i += 1;
+    let mut in_class = false;
+    while *i < bytes.len() {
+        match bytes[*i] {
+            b'\\' => {
+                *i += 2;
+            }
+            b'[' => {
+                in_class = true;
+                *i += 1;
+            }
+            b']' => {
+                in_class = false;
+                *i += 1;
+            }
+            b'/' if !in_class => {
+                *i += 1;
+                while *i < bytes.len() && is_js_ident_char(bytes[*i]) {
+                    *i += 1;
+                }
+                return Ok(());
+            }
+            b'\n' | b'\r' => {
+                return Err("unterminated regex literal in OpenCode plugin".to_string());
+            }
+            _ => {
+                *i += 1;
+            }
+        }
+    }
+    Err("unterminated regex literal in OpenCode plugin".to_string())
+}
+
+fn is_js_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+}
+
 fn is_js_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn is_js_regex_preceding_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "return"
+            | "case"
+            | "throw"
+            | "in"
+            | "of"
+            | "typeof"
+            | "void"
+            | "delete"
+            | "new"
+            | "yield"
+            | "await"
+            | "else"
+            | "do"
+    )
 }
 
 fn parse_js_string_literal(source: &str, start: usize) -> Result<(String, usize), String> {
@@ -873,57 +1024,135 @@ fn parse_js_string_literal(source: &str, start: usize) -> Result<(String, usize)
     if start >= bytes.len() {
         return Err("unexpected end of file in spawnSync call".to_string());
     }
-    match bytes[start] {
-        b'"' => {
-            let mut i = start + 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    let literal = &source[start..=i];
-                    let parsed: String = serde_json::from_str(literal).map_err(|error| {
-                        format!("malformed string literal in spawnSync call ({error})")
-                    })?;
-                    return Ok((parsed, i + 1));
-                }
-                i += 1;
-            }
-            Err("unterminated double-quoted string literal in spawnSync call".to_string())
+    let quote = match bytes[start] {
+        b'"' => '"',
+        b'\'' => '\'',
+        _ => {
+            return Err("spawnSync executable argument is not a static string literal".to_string())
         }
-        b'\'' => {
-            let mut out = String::new();
-            let mut chars = source[start + 1..].char_indices();
-            while let Some((offset, c)) = chars.next() {
-                match c {
-                    '\'' => return Ok((out, start + 1 + offset + 1)),
-                    '\\' => {
-                        let Some((_, esc)) = chars.next() else {
-                            return Err(
-                                "unterminated escape in single-quoted spawnSync string".to_string()
-                            );
-                        };
-                        match esc {
-                            '\'' => out.push('\''),
-                            '"' => out.push('"'),
-                            '\\' => out.push('\\'),
-                            'n' => out.push('\n'),
-                            'r' => out.push('\r'),
-                            't' => out.push('\t'),
-                            other => {
-                                out.push('\\');
-                                out.push(other);
-                            }
+    };
+    let mut out = String::new();
+    let mut chars = source[start + 1..].char_indices().peekable();
+    while let Some((offset, c)) = chars.next() {
+        if c == quote {
+            return Ok((out, start + 1 + offset + 1));
+        }
+        if c == '\n' || c == '\r' {
+            return Err("unterminated string literal in spawnSync call".to_string());
+        }
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let Some((_, esc)) = chars.next() else {
+            return Err("unterminated escape in spawnSync string literal".to_string());
+        };
+        match esc {
+            '\'' => out.push('\''),
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'b' => out.push('\u{0008}'),
+            'f' => out.push('\u{000c}'),
+            'v' => out.push('\u{000b}'),
+            '0' => out.push('\0'),
+            '\n' => {}
+            '\r' => {
+                if matches!(chars.peek(), Some((_, '\n'))) {
+                    chars.next();
+                }
+            }
+            'x' => {
+                let code = parse_fixed_hex(&mut chars, 2, "\\x")?;
+                out.push(char::from(code as u8));
+            }
+            'u' => {
+                if matches!(chars.peek(), Some((_, '{'))) {
+                    chars.next();
+                    let mut value: u32 = 0;
+                    let mut digits = 0;
+                    let mut closed = false;
+                    for (_, h) in chars.by_ref() {
+                        if h == '}' {
+                            closed = true;
+                            break;
                         }
+                        let Some(d) = h.to_digit(16) else {
+                            return Err("invalid hex digit in \\u{...} escape in spawnSync string"
+                                .to_string());
+                        };
+                        digits += 1;
+                        if digits > 6 {
+                            return Err(
+                                "overflow in \\u{...} escape in spawnSync string".to_string()
+                            );
+                        }
+                        value = (value << 4) | d;
                     }
-                    other => out.push(other),
+                    if !closed || digits == 0 {
+                        return Err("malformed \\u{...} escape in spawnSync string".to_string());
+                    }
+                    let ch = char::from_u32(value).ok_or_else(|| {
+                        "invalid Unicode scalar value in \\u{...} escape in spawnSync string"
+                            .to_string()
+                    })?;
+                    out.push(ch);
+                } else {
+                    let code = parse_fixed_hex(&mut chars, 4, "\\u")?;
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        // High surrogate: must be followed by \uXXXX low surrogate.
+                        let is_low = matches!(chars.next(), Some((_, '\\')))
+                            && matches!(chars.next(), Some((_, 'u')));
+                        if !is_low {
+                            return Err(
+                                "unpaired high surrogate in \\u escape in spawnSync string"
+                                    .to_string(),
+                            );
+                        }
+                        let low = parse_fixed_hex(&mut chars, 4, "\\u")?;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return Err("invalid low surrogate in \\u escape in spawnSync string"
+                                .to_string());
+                        }
+                        let scalar = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                        let ch = char::from_u32(scalar).ok_or_else(|| {
+                            "invalid surrogate pair in spawnSync string".to_string()
+                        })?;
+                        out.push(ch);
+                    } else {
+                        let ch = char::from_u32(code).ok_or_else(|| {
+                            "invalid Unicode escape in spawnSync string".to_string()
+                        })?;
+                        out.push(ch);
+                    }
                 }
             }
-            Err("unterminated single-quoted string literal in spawnSync call".to_string())
+            other => out.push(other),
         }
-        _ => Err("spawnSync executable argument is not a static string literal".to_string()),
     }
+    Err("unterminated string literal in spawnSync call".to_string())
+}
+
+fn parse_fixed_hex(
+    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+    count: usize,
+    label: &str,
+) -> Result<u32, String> {
+    let mut value: u32 = 0;
+    for _ in 0..count {
+        let Some((_, h)) = chars.next() else {
+            return Err(format!("truncated {label} escape in spawnSync string"));
+        };
+        let Some(d) = h.to_digit(16) else {
+            return Err(format!(
+                "invalid hex digit in {label} escape in spawnSync string"
+            ));
+        };
+        value = (value << 4) | d;
+    }
+    Ok(value)
 }
 
 fn collect_hook_commands(value: &serde_json::Value, out: &mut Vec<String>) {
@@ -1138,10 +1367,19 @@ fn command_defects(
     (!parts.is_empty()).then(|| parts.join("; "))
 }
 
-fn resolve_devmap_command(command: &str) -> PathBuf {
+fn resolve_devmap_command_in(command: &str, base_dir: Option<&Path>) -> PathBuf {
     let path = PathBuf::from(command);
     if command.contains('/') || command.contains('\\') {
-        return path.canonicalize().unwrap_or(path);
+        let candidate = if path.is_relative() {
+            if let Some(base) = base_dir {
+                base.join(&path)
+            } else {
+                path
+            }
+        } else {
+            path
+        };
+        return candidate.canonicalize().unwrap_or(candidate);
     }
     if let Some(found) = resolve_on_path(command) {
         return found;

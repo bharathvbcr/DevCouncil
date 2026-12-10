@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	json "encoding/json/v2"
 	"errors"
@@ -20,6 +19,10 @@ import (
 // devmapDoctorBudget bounds the read-only `devmap --root <root> doctor --json`
 // subprocess that supplies host configuration diagnostics.
 const devmapDoctorBudget = 20 * time.Second
+
+// devmapDoctorMaxStdout caps the JSON output buffered from `devmap doctor --json`
+// so a misbehaving subprocess cannot exhaust memory before the timeout fires.
+const devmapDoctorMaxStdout = 1 << 20 // 1 MiB
 
 const doctorHelp = `devcouncil doctor — which store next_task reads, and what it holds
 
@@ -147,24 +150,31 @@ func inspectHostConfig(parent context.Context, root string, budget time.Duration
 	}
 	ctx, cancel := context.WithTimeout(parent, budget)
 	defer cancel()
+	// bin is resolved by resolveDevmap (proc.ResolveComponent), which refuses
+	// repository-local binaries and invokes devmap directly without a shell.
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command
 	cmd := exec.CommandContext(ctx, bin, "--root", root, "doctor", "--json")
 	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = 2 * time.Second
-	var stdout bytes.Buffer
+	stdout := &proc.CappedBuffer{Limit: devmapDoctorMaxStdout}
 	stderr := &tailBuffer{max: 2048}
-	cmd.Stdout = &stdout
+	cmd.Stdout = stdout
 	cmd.Stderr = stderr
-	if err := cmd.Run(); err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return nil, nil, fmt.Errorf("devmap doctor timed out after %s", budget)
-		}
+	runErr, timedOut := proc.RunBoundedWithCleanup(ctx, cmd.Run)
+	if timedOut || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return nil, nil, fmt.Errorf("devmap doctor timed out after %s", budget)
+	}
+	if runErr != nil {
 		tail := strings.TrimSpace(stderr.String())
 		if tail != "" {
-			return nil, nil, fmt.Errorf("devmap doctor failed: %v (%s)", err, tail)
+			return nil, nil, fmt.Errorf("devmap doctor failed: %v (%s)", runErr, tail)
 		}
-		return nil, nil, fmt.Errorf("devmap doctor failed: %v", err)
+		return nil, nil, fmt.Errorf("devmap doctor failed: %v", runErr)
 	}
-	var payload struct {
+	if stdout.Overflowed() {
+		return nil, nil, fmt.Errorf("devmap doctor output exceeded %d bytes", devmapDoctorMaxStdout)
+	}
+	var payload *struct {
 		MissingBinaryWarning            *string `json:"missing_binary_warning"`
 		BinarySkewWarning               *string `json:"binary_skew_warning"`
 		HostCommandDefectWarning        *string `json:"host_command_defect_warning"`
@@ -172,6 +182,9 @@ func inspectHostConfig(parent context.Context, root string, budget time.Duration
 	}
 	if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
 		return nil, nil, fmt.Errorf("devmap doctor returned invalid JSON: %w", err)
+	}
+	if payload == nil {
+		return nil, nil, fmt.Errorf("devmap doctor returned invalid JSON: expected object, got null")
 	}
 	cfg := &hostConfigReport{}
 	var warnings []string
@@ -273,9 +286,28 @@ func printDoctor(r doctorReport) {
 		}
 	}
 	for _, w := range r.HostWarnings {
-		console.Printf("host warning: %s\n", w)
+		console.Printf("host warning: %s\n", sanitizeTerminalText(w))
 	}
 	for _, p := range r.Problems {
-		console.Printf("problem:      %s\n", p)
+		console.Printf("problem:      %s\n", sanitizeTerminalText(p))
 	}
+}
+
+// sanitizeTerminalText replaces ASCII/C1 control characters (including ESC and
+// line breaks) so untrusted paths echoed in diagnostics cannot inject terminal
+// escape sequences or spoof output lines in text mode.
+func sanitizeTerminalText(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t':
+			b.WriteByte(' ')
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+			fmt.Fprintf(&b, "\\x%02x", r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }

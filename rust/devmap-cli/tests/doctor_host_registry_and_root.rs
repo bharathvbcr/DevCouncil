@@ -370,3 +370,98 @@ spawnSync({}, ["hook", "post-tool-use"]);
         "{warn_legacy}"
     );
 }
+
+#[test]
+fn doctor_resolves_project_relative_commands_against_root_not_cwd() {
+    let home = scratch("rel-cmd-home");
+    let repo_a = scratch("rel-cmd-a");
+    let repo_b = scratch("rel-cmd-b");
+    std::fs::create_dir_all(repo_a.join(".git")).unwrap();
+    std::fs::create_dir_all(repo_b.join(".git")).unwrap();
+
+    // repo_b has a `./devmap` binary, repo_a does NOT; repo_a/.mcp.json points to `./devmap`.
+    place_binary(&repo_b.join("devmap"));
+    put(
+        &repo_a.join(".mcp.json"),
+        r#"{"mcpServers":{"devmap":{"command":"./devmap","args":["mcp"]}}}"#,
+    );
+
+    let root_a = repo_a.to_str().unwrap();
+    let doc = doctor_json(&["--root", root_a, "--json", "doctor"], &repo_b, &home);
+    let bins = doc["binaries"].as_array().expect("binaries array");
+    let repo_b_bin = repo_b.join("devmap").canonicalize().unwrap();
+    let repo_b_str = repo_b_bin.to_str().unwrap();
+    assert!(
+        !bins.iter().any(|b| b["path"].as_str() == Some(repo_b_str)),
+        "inventory must not resolve repo_a's ./devmap against cwd repo_b: {bins:?}"
+    );
+    let repo_a_entry = bins
+        .iter()
+        .find(|b| b["source"].as_str() == Some(".mcp.json"))
+        .expect("expected .mcp.json entry in binaries");
+    assert_eq!(repo_a_entry["exists"], serde_json::json!(false));
+    assert!(
+        doc["missing_binary_warning"].is_string(),
+        "expected missing_binary_warning for repo_a's nonexistent ./devmap: {doc}"
+    );
+}
+
+#[test]
+fn doctor_opencode_plugin_handles_templates_escapes_and_regex_literals() {
+    let home = scratch("opencode-edge-home");
+    let repo = scratch("opencode-edge-repo");
+    let installed_dir = scratch("opencode-edge-bin");
+    let installed = installed_dir.join("devmap");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    place_binary(&installed);
+    let installed = installed.canonicalize().unwrap();
+    let installed_json = serde_json::to_string(installed.to_str().unwrap()).unwrap();
+
+    let plugin = repo.join(".devcouncil/integrations/opencode_devmap_plugin.mjs");
+
+    // 1. Defective spawnSync inside a template-literal interpolation must be caught.
+    put(
+        &plugin,
+        &format!(
+            r#"import {{ spawnSync }} from "node:child_process";
+spawnSync({installed_json}, ["hook", "post-tool-use"]);
+const msg = `result: ${{spawnSync("./devmap", ["hook", "post-tool-use"])}}`;
+"#
+        ),
+    );
+    let doc_tpl = doctor_json(&["--json", "doctor"], &repo, &home);
+    let warn_tpl = doc_tpl["host_command_defect_warning"]
+        .as_str()
+        .expect("spawnSync inside template interpolation must be checked");
+    assert!(warn_tpl.contains("relative"), "{warn_tpl}");
+
+    // 2. Unicode/hex-escaped `devmap` in single- and double-quoted strings must be decoded and caught.
+    put(
+        &plugin,
+        r#"import { spawnSync } from "node:child_process";
+spawnSync('./\u0064evmap', ["hook", "post-tool-use"]);
+spawnSync("./\x64\u{65}vmap", ["hook", "post-tool-use"]);
+"#,
+    );
+    let doc_esc = doctor_json(&["--json", "doctor"], &repo, &home);
+    let warn_esc = doc_esc["host_command_defect_warning"]
+        .as_str()
+        .expect("escaped devmap executable must trigger defect warning");
+    assert!(warn_esc.contains("relative"), "{warn_esc}");
+
+    // 3. Regex literal containing spawnSync("./devmap") must not cause a false warning.
+    put(
+        &plugin,
+        &format!(
+            r#"import {{ spawnSync }} from "node:child_process";
+const pattern = /spawnSync\("\.\/devmap"\)/g;
+spawnSync({installed_json}, ["hook", "post-tool-use"]);
+"#
+        ),
+    );
+    let doc_regex = doctor_json(&["--json", "doctor"], &repo, &home);
+    assert!(
+        doc_regex["host_command_defect_warning"].is_null(),
+        "regex literal must not produce a false host_command_defect_warning: {doc_regex}"
+    );
+}
