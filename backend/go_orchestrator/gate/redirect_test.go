@@ -287,6 +287,78 @@ func TestThrowawayTreeSeesABackgroundedWrite(t *testing.T) {
 	}
 }
 
+// TestAmpRedirectWritesDeniedUnleased pins that bash/zsh >&<file> redirections
+// on unleased allowlisted commands (like `echo *`) are routed through
+// EvaluateRedirectsOpsInRoot and refused by the write gate, while standard
+// descriptor duplications and closes remain allowed.
+func TestAmpRedirectWritesDeniedUnleased(t *testing.T) {
+	denied := []struct {
+		command  string
+		wantRule policy.RuleID
+	}{
+		{"echo data >&.env", policy.RuleSecretPath},
+		{"echo data >&.git/hooks/pre-commit", policy.RuleRestrictedPath},
+	}
+	for _, tc := range denied {
+		t.Run("EvaluateRedirectsOpsInRoot/"+tc.command, func(t *testing.T) {
+			g := newGate(t, map[string]string{flags.HarnessPosture: flags.PostureStrict})
+			refusal, err := EvaluateRedirectsOpsInRoot(tc.command, g.Root, "", false, func(target string, op dc.Operation) (policy.Decision, error) {
+				return g.EvaluateWrite(target, nil, op)
+			}, nil)
+			if err != nil {
+				t.Fatalf("EvaluateRedirectsOpsInRoot(%q): %v", tc.command, err)
+			}
+			if !refusal.Refused || !refusal.Decision.Blocked() {
+				t.Fatalf("EvaluateRedirectsOpsInRoot(%q) allowed write; want refusal (%s)", tc.command, tc.wantRule)
+			}
+			if refusal.Decision.Rule != tc.wantRule {
+				t.Fatalf("EvaluateRedirectsOpsInRoot(%q) rule = %q, want %q", tc.command, refusal.Decision.Rule, tc.wantRule)
+			}
+		})
+		t.Run("EvaluateCommand/"+tc.command, func(t *testing.T) {
+			g := newGate(t, map[string]string{flags.HarnessPosture: flags.PostureStrict})
+			d, err := g.EvaluateCommand(tc.command, nil)
+			if err != nil {
+				t.Fatalf("EvaluateCommand(%q, nil): %v", tc.command, err)
+			}
+			if !d.Blocked() {
+				t.Fatalf("EvaluateCommand(%q, nil) allowed unleased >& write; want %s", tc.command, tc.wantRule)
+			}
+			if d.Rule != tc.wantRule {
+				t.Fatalf("EvaluateCommand(%q, nil) rule = %q, want %q", tc.command, d.Rule, tc.wantRule)
+			}
+		})
+	}
+
+	allowed := []string{
+		"echo data 2>&1",
+		"echo data >&2",
+		"echo data 2>&-",
+		"echo data 2>&1-",
+	}
+	for _, cmd := range allowed {
+		t.Run("descriptor/"+cmd, func(t *testing.T) {
+			g := newGate(t, map[string]string{flags.HarnessPosture: flags.PostureStrict})
+			refusal, err := EvaluateRedirectsOpsInRoot(cmd, g.Root, "", false, func(target string, op dc.Operation) (policy.Decision, error) {
+				return g.EvaluateWrite(target, nil, op)
+			}, nil)
+			if err != nil {
+				t.Fatalf("EvaluateRedirectsOpsInRoot(%q): %v", cmd, err)
+			}
+			if refusal.Refused {
+				t.Fatalf("EvaluateRedirectsOpsInRoot(%q) unexpectedly refused: %+v", cmd, refusal.Decision)
+			}
+			d, err := g.EvaluateCommand(cmd, nil)
+			if err != nil {
+				t.Fatalf("EvaluateCommand(%q, nil): %v", cmd, err)
+			}
+			if d.Blocked() {
+				t.Fatalf("EvaluateCommand(%q, nil) unexpectedly blocked descriptor redirect: %+v", cmd, d)
+			}
+		})
+	}
+}
+
 func treeSnapshot(root string) map[string]string {
 	out := map[string]string{}
 	_ = filepath.Walk(root, func(p string, info os.FileInfo, err error) error {

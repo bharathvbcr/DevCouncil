@@ -620,7 +620,8 @@ func (s *redirectScan) outputRedirection(i int) (int, error) {
 		s.masked.WriteString(string(runes[fdStart:i]))
 	}
 	s.masked.WriteRune(' ')
-	i++                           // consume '>'
+	i++ // consume '>'
+	isAmp := false
 	if i < n && runes[i] == '>' { // append form >>
 		i++
 	} else if i < n && runes[i] == '|' {
@@ -630,16 +631,20 @@ func (s *redirectScan) outputRedirection(i int) (int, error) {
 		// — because the refusal never reached the write gate — let the
 		// path itself go unjudged.
 		i++
-	} else if i < n && runes[i] == '&' { // >&N duplicates descriptors
+	} else if i < n && runes[i] == '&' {
+		// >& duplicates or closes a descriptor when the target word is a
+		// descriptor operand (N, -, N-), and redirects stdout+stderr to a
+		// file otherwise in bash/zsh. Read the full target word first so
+		// non-descriptor targets (e.g. >&.env, >&1foo) reach the write gate.
+		isAmp = true
 		i++
-		for i < n && runes[i] >= '0' && runes[i] <= '9' {
-			i++
-		}
-		return i, nil
 	}
 	target, raw, next, err := readRedirectTarget(runes, i)
 	if err != nil {
 		return 0, err
+	}
+	if isAmp && isDescriptorTarget(target) {
+		return next, nil
 	}
 	if unresolvableWord(target) {
 		s.opaque = true
@@ -654,11 +659,34 @@ func (s *redirectScan) outputRedirection(i int) (int, error) {
 	return next, nil
 }
 
+// isDescriptorTarget reports whether target is a shell file-descriptor
+// duplication or close operand for >&: one or more ASCII digits (1, 2), a
+// single dash (-), or one or more ASCII digits followed by a dash (1-).
+func isDescriptorTarget(target string) bool {
+	if target == "" {
+		return false
+	}
+	if target == "-" {
+		return true
+	}
+	if strings.HasSuffix(target, "-") {
+		target = target[:len(target)-1]
+	}
+	if target == "" {
+		return false
+	}
+	for i := 0; i < len(target); i++ {
+		if target[i] < '0' || target[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // readRedirectTarget reads the word an output redirection names, starting at
 // start (leading spaces skipped). It returns the dequoted target, the word as
 // written (quotes kept, for the question of what the shell expands in it) and
-// the index one past it; an empty target with no error is a dup to a descriptor (>&N,
-// &N), which names no path.
+// the index one past it.
 func readRedirectTarget(runes []rune, start int) (target, raw string, next int, err error) {
 	n := len(runes)
 	j := start
@@ -667,13 +695,6 @@ func readRedirectTarget(runes []rune, start int) (target, raw string, next int, 
 	}
 	if j >= n {
 		return "", "", 0, fmt.Errorf("redirection with no target")
-	}
-	if runes[j] == '&' || (runes[j] >= '0' && runes[j] <= '9') && j+1 < n && runes[j+1] == '&' {
-		// >&N / &N — dup to a descriptor, not a path.
-		for j < n && runes[j] != ' ' {
-			j++
-		}
-		return "", "", j, nil
 	}
 	wordStart := j
 	var b strings.Builder

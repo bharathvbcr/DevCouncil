@@ -247,6 +247,22 @@ func TestRedirectTargetsExtraction(t *testing.T) {
 		// An unbounded span is refused rather than scanned past.
 		{"echo $(echo hi > .env", nil, false, true},
 		{"echo `echo hi > .env", nil, false, true},
+		// >& writes to a file in bash/zsh whenever the target is not a
+		// descriptor duplication or close operand.
+		{"prog >&.env", []string{".env"}, false, false},
+		{"prog >& .env", []string{".env"}, false, false},
+		{`prog >&".env"`, []string{".env"}, false, false},
+		{"prog >&1foo", []string{"1foo"}, false, false},
+		{"prog >&/tmp/out", []string{"/tmp/out"}, false, false},
+		{"prog >&$HOME/x", []string{"/home/agent/x"}, false, false},
+		{"prog >&$(pick)", nil, true, false},
+		{"prog >&", nil, false, true},
+		// Valid descriptor duplications and closes remain exempt.
+		{"prog 2>&1", nil, false, false},
+		{"prog >&2", nil, false, false},
+		{"prog 2>&-", nil, false, false},
+		{"prog 2>&1-", nil, false, false},
+		{"prog 2>&1&& echo hi", nil, false, false},
 	}
 	t.Setenv("HOME", "/home/agent")
 	t.Setenv("USERPROFILE", "/home/agent") // what os.UserHomeDir reads on Windows
