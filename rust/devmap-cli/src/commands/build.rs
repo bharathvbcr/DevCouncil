@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 
 use devmap_extract::collect_project_manifests;
-use devmap_resolve::resolver::{
-    resolution_reuse_dir_name, ResolutionBudgetUsage, ResolveReuse, ReuseBudgetReceipt,
-    ReusedFileResolution,
+use devmap_resolve::{ResolutionLimits, Resolver, UnresolvedClass};
+use devmap_store::reuse_cache::{
+    changed_file_state, load_resolution_reuse, persist_resolution_reuse,
+    previous_resolution_disabled_rung, reuse_must_fall_back, unbind_reuse_cache, LoadedReuse,
 };
-use devmap_resolve::{LimitPolicy, ResolutionLimits, Resolver, UnresolvedClass};
 use devmap_store::{current_git_head, GenerationWriteOpts, Store, GENERATION_RETENTION};
 
 use crate::cli::{
@@ -932,15 +932,17 @@ fn run_build(
             changed_file_state(&store, &extractions)
         })?)
     };
+    drop(manifests);
     progress.stage(
         2,
         format_args!("resolving {}", progress::count(extractions.len(), "file")),
     );
     let limits: ResolutionLimits = (*resolve_limits).into();
-    let disabled_rung = resolver
-        .degraded_reason()
+    let resolver_degraded_reason = resolver.degraded_reason();
+    let disabled_rung = resolver_degraded_reason
+        .as_deref()
         .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
-    let mut loaded = load_resolution_reuse(
+    let loaded = load_resolution_reuse(
         path,
         &store,
         &resolver,
@@ -951,12 +953,19 @@ fn run_build(
         disabled_rung,
         &limits,
     )?;
-    for line in &loaded.diagnostics {
+    let LoadedReuse {
+        files: reused_files,
+        usage: saved_usage,
+        diagnostics: reuse_diagnostics,
+    } = loaded;
+    for line in &reuse_diagnostics {
         progress.display.diagnostic(format_args!("{line}"));
     }
+    drop(reuse_diagnostics);
+    let mut reused_any = !reused_files.is_empty();
     let mut outcome =
-        resolver.resolve_all_with_limits_reusing(&extractions, limits, &loaded.files)?;
-    if reuse_must_fall_back(&loaded.files, loaded.usage.as_ref(), &outcome, &limits) {
+        resolver.resolve_all_with_limits_reusing(&extractions, limits, reused_files)?;
+    if reuse_must_fall_back(reused_any, saved_usage.as_ref(), &outcome, &limits) {
         let why = if outcome.result.budget_gaps().is_empty() {
             "reused files were not charged against the budget, and the last full \
              resolve plus this edit can exceed it"
@@ -966,12 +975,22 @@ fn run_build(
         progress.display.diagnostic(format_args!(
             "resolution reuse: {why}, so every file is resolved again"
         ));
-        loaded.files.clear();
-        outcome = resolver.resolve_all_with_limits_reusing(&extractions, limits, &loaded.files)?;
+        drop(outcome);
+        reused_any = false;
+        outcome = resolver.resolve_all_with_limits_reusing(
+            &extractions,
+            limits,
+            std::collections::BTreeMap::new(),
+        )?;
     }
+    // `reused_files` was consumed by `resolve_all_with_limits_reusing`, and
+    // `resolver` is dead once resolution completes (its `degraded_reason` was
+    // captured above). Dropping `resolver` before analysis and persistence
+    // releases its 60+ BTreeMap symbol/type indexes ahead of the peak stages.
+    drop(resolver);
     let files_resolved = outcome.produced.len();
     let produced = outcome.produced;
-    let full_resolve = loaded.files.is_empty();
+    let full_resolve = !reused_any;
     let usage = outcome.budget;
     let mut resolution = outcome.result;
     // A budget that degraded candidate lists is said out loud, here and in the
@@ -1045,7 +1064,7 @@ fn run_build(
     // rung switched off (`DEVMAP_DISABLE_RUNG`) makes a measurement, not a map,
     // and Rust files that carry payloads from before the scope facts abstain.
     // The persisted status says so, so neither can pass as a complete store.
-    if let Some(reason) = resolver.degraded_reason() {
+    if let Some(reason) = resolver_degraded_reason {
         progress.display.diagnostic(format_args!("{reason}"));
         analysis.qualify(&reason);
     }
@@ -1148,13 +1167,10 @@ fn run_build(
         // Never write or bind degraded blobs from a `DEVMAP_DISABLE_RUNG` run
         // into the reuse cache; unbind any prior binding so the next build
         // resolves every file cleanly.
-        let binding = reuse_binding_path(&reuse_dir(path));
-        if let Err(error) = std::fs::remove_file(&binding) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                progress.display.diagnostic(format_args!(
-                    "resolution reuse: could not unbind reuse cache during degraded build: {error}"
-                ));
-            }
+        if let Err(error) = unbind_reuse_cache(path) {
+            progress.display.diagnostic(format_args!(
+                "resolution reuse: could not unbind reuse cache during degraded build: {error}"
+            ));
         }
     } else if let Err(error) = progress.timed("persist:reuse_cache", || {
         persist_resolution_reuse(
@@ -1172,6 +1188,7 @@ fn run_build(
             "resolution reuse: the generation was committed but the reuse cache was not updated: {error}"
         ));
     }
+    drop(produced);
 
     // Every generation carries a full carry-forward copy of the
     // repository. Without this the store grows by O(repository size)
@@ -1458,7 +1475,7 @@ fn run_build(
     // `Drop` with an effect — so the OS reclaims them at exit instead.
     // The store still drops normally: closing it releases its locks and
     // checkpoints the WAL. A/B and probe in docs/archive/devmap/BENCHMARK_HARDENING_AUDIT.md.
-    std::mem::forget((resolution, resolver, extractions, analysis));
+    std::mem::forget((resolution, extractions, analysis));
     Ok(())
 }
 
@@ -1663,507 +1680,6 @@ fn build_manifest_payload(
     }))
 }
 
-const REUSE_BLOB_MAX_BYTES: u64 = 32 * 1024 * 1024;
-
-struct LoadedReuse {
-    files: std::collections::BTreeMap<String, ReusedFileResolution>,
-    usage: Option<ResolutionBudgetUsage>,
-    diagnostics: Vec<String>,
-}
-
-fn reuse_dir(repo: &std::path::Path) -> std::path::PathBuf {
-    devmap_extract::paths::state_dir(repo).join(resolution_reuse_dir_name())
-}
-
-fn reuse_blob_stem(file_path: &str) -> String {
-    crate::sha256::sha256_hex(file_path.as_bytes())
-}
-
-/// A reuse blob's file name: its JSON in a checksummed zstd frame.
-const REUSE_BLOB_SUFFIX: &str = ".json.zst";
-
-fn reuse_blob_path(dir: &std::path::Path, file_path: &str) -> std::path::PathBuf {
-    dir.join(format!("{}{REUSE_BLOB_SUFFIX}", reuse_blob_stem(file_path)))
-}
-
-fn limits_match(receipt: &ReuseBudgetReceipt, limits: &ResolutionLimits) -> bool {
-    receipt.candidate_visits == limits.candidate_visits
-        && receipt.retained_candidate_bytes == limits.retained_candidate_bytes
-        && receipt.ambiguity_evidence_bytes == limits.ambiguity_evidence_bytes
-        && receipt.degraded_candidates == limits.degraded_candidates
-        && receipt.refuse == matches!(limits.on_exceed, LimitPolicy::Refuse)
-}
-
-fn previous_resolution_was_capped(status: &devmap_analyze::AnalysisStatus) -> bool {
-    match status {
-        devmap_analyze::AnalysisStatus::Partial { reason } => {
-            reason.contains("resolution was capped by a budget")
-        }
-        _ => false,
-    }
-}
-
-fn previous_resolution_disabled_rung(status: &devmap_analyze::AnalysisStatus) -> bool {
-    match status {
-        devmap_analyze::AnalysisStatus::Partial { reason } => {
-            reason.contains("DEVMAP_DISABLE_RUNG")
-        }
-        _ => false,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn load_resolution_reuse(
-    repo: &std::path::Path,
-    store: &Store,
-    resolver: &Resolver,
-    extractions: &[devmap_extract::model::Extraction],
-    change_state: Option<&ChangedFileState>,
-    full: bool,
-    lsp: bool,
-    disabled_rung: bool,
-    limits: &ResolutionLimits,
-) -> anyhow::Result<LoadedReuse> {
-    let mut loaded = LoadedReuse {
-        files: std::collections::BTreeMap::new(),
-        usage: None,
-        diagnostics: Vec::new(),
-    };
-    // `--full`, `--lsp`, a cold build, and an extractor-upgrade build all
-    // resolve every file.
-    let Some(state) = change_state.filter(|state| state.can_reuse && !full && !lsp) else {
-        return Ok(loaded);
-    };
-    if disabled_rung {
-        loaded.diagnostics.push(
-            "resolution reuse: build runs with DEVMAP_DISABLE_RUNG, so every file is resolved"
-                .to_string(),
-        );
-        return Ok(loaded);
-    }
-    if store.latest_analysis_status()?.is_some_and(|status| {
-        previous_resolution_was_capped(&status) || previous_resolution_disabled_rung(&status)
-    }) {
-        loaded.diagnostics.push(
-            "resolution reuse: previous generation was capped or degraded, so every file is resolved"
-                .to_string(),
-        );
-        return Ok(loaded);
-    }
-    let dir = reuse_dir(repo);
-    if let Err(why) = check_reuse_binding(&dir, store) {
-        loaded.diagnostics.push(format!(
-            "resolution reuse: the cache is not bound to the store's latest generation ({why}), so every file is resolved"
-        ));
-        return Ok(loaded);
-    }
-    let receipt_path = dir.join("budget.json");
-    let receipt_bytes = match std::fs::read(&receipt_path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            loaded.diagnostics.push(format!(
-                "resolution reuse: could not read {}: {error}",
-                receipt_path.display()
-            ));
-            return Ok(loaded);
-        }
-    };
-    if receipt_bytes.len() as u64 > REUSE_BLOB_MAX_BYTES {
-        loaded.diagnostics.push(format!(
-            "resolution reuse: {} is {} bytes, over the {} byte cap, so every file is resolved",
-            receipt_path.display(),
-            receipt_bytes.len(),
-            REUSE_BLOB_MAX_BYTES
-        ));
-        return Ok(loaded);
-    }
-    let receipt: ReuseBudgetReceipt = match serde_json::from_slice(&receipt_bytes) {
-        Ok(receipt) => receipt,
-        Err(error) => {
-            loaded.diagnostics.push(format!(
-                "resolution reuse: {} is not a budget receipt: {error}",
-                receipt_path.display()
-            ));
-            return Ok(loaded);
-        }
-    };
-    if !limits_match(&receipt, limits) {
-        loaded.diagnostics.push(format!(
-            "resolution reuse: budget receipt at {} was written under different limits, so every file is resolved",
-            receipt_path.display()
-        ));
-        return Ok(loaded);
-    }
-    loaded.usage = Some(receipt.usage);
-    for extraction in extractions {
-        if state.changed.contains(&extraction.file_path) {
-            continue;
-        }
-        match read_reuse_blob(&dir, &extraction.file_path, extraction.content_hash) {
-            Ok(file) => {
-                if resolver.dependencies_match(&file.index_deps) {
-                    loaded.files.insert(extraction.file_path.clone(), file);
-                }
-            }
-            Err(error) => loaded.diagnostics.push(format!(
-                "resolution reuse: {} is a miss: {error}",
-                extraction.file_path
-            )),
-        }
-    }
-    Ok(loaded)
-}
-
-/// Which generation row the blobs in a reuse directory were resolved for, as
-/// `(generation_id, created_at)`. The blobs are keyed by content hash alone, so
-/// nothing else says that the resolutions they hold still describe the store's
-/// latest generation: another writer (the daemon's drain) may have committed a
-/// generation since, and a blob for a file that did not change then is stale
-/// whenever that generation added or removed a definition the file mentions.
-///
-/// The pair names a row, not a path. A store seeded from a donor carries the
-/// donor's row, so a donor's binding stays valid in the copy (and in a copy of
-/// the reuse directory), while a drain (new id) or a replaced store (another
-/// `created_at` under a recycled id) is refused.
-fn reuse_binding_path(dir: &std::path::Path) -> std::path::PathBuf {
-    dir.join(devmap_store::seed::REUSE_BINDING_FILE)
-}
-
-/// `Ok` only when the binding is present, readable, and names the store's
-/// latest generation row. Every other state is an `Err` carrying the reason:
-/// the cache is then not read at all.
-fn check_reuse_binding(dir: &std::path::Path, store: &Store) -> Result<(), String> {
-    let path = reuse_binding_path(dir);
-    let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-    if bytes.len() as u64 > REUSE_BLOB_MAX_BYTES {
-        return Err(format!(
-            "{} is over the {REUSE_BLOB_MAX_BYTES} byte cap",
-            path.display()
-        ));
-    }
-    let value: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("{} is not a binding: {error}", path.display()))?;
-    let bound_generation = value["generation_id"]
-        .as_u64()
-        .ok_or_else(|| format!("{} names no generation", path.display()))?;
-    // Compared as bits: a decimal float read back through serde_json can land
-    // one ULP away from the value written, which would refuse a valid binding.
-    let bound_bits = value["created_at_bits"]
-        .as_u64()
-        .ok_or_else(|| format!("{} names no creation time", path.display()))?;
-    let latest = store
-        .latest_generation_identity()
-        .map_err(|error| format!("could not read the latest generation: {error}"))?;
-    match latest {
-        Some((id, created))
-            if u64::from(id) == bound_generation && created.to_bits() == bound_bits =>
-        {
-            Ok(())
-        }
-        Some((id, created)) => Err(format!(
-            "written for generation {bound_generation} created at {} (bits {bound_bits:#x}), the store is at generation {id} created at {created} (bits {:#x})",
-            f64::from_bits(bound_bits),
-            created.to_bits()
-        )),
-        None => Err(format!(
-            "written for generation {bound_generation}, the store has none"
-        )),
-    }
-}
-
-/// Bind the directory to `generation_id`, but only while that is still the
-/// store's latest generation. A writer that committed after this build's own
-/// commit leaves the blobs describing a generation that is no longer latest, so
-/// the binding is removed rather than written and the reason is returned: a
-/// missing binding is a refusal to reuse, never a pass.
-fn bind_reuse_cache(
-    dir: &std::path::Path,
-    store: &Store,
-    generation_id: u32,
-) -> Result<(), String> {
-    let path = reuse_binding_path(dir);
-    let latest = store
-        .latest_generation_identity()
-        .map_err(|error| format!("could not read the latest generation: {error}"));
-    let withdrawn = match latest {
-        Ok(Some((id, created_at))) if id == generation_id => {
-            let bytes = serde_json::to_vec(&serde_json::json!({
-                "generation_id": id,
-                "created_at_bits": created_at.to_bits(),
-                // Human-readable only; never compared.
-                "created_at": created_at,
-            }))
-            .map_err(|error| format!("could not encode the binding: {error}"))?;
-            return write_atomic(&path, &bytes)
-                .map_err(|error| format!("could not write the binding: {error}"));
-        }
-        Ok(Some((id, _))) => format!(
-            "the store is at generation {id}, not this build's generation {generation_id}, so the reuse cache is left unbound"
-        ),
-        Ok(None) => "the store has no generation, so the reuse cache is left unbound".to_string(),
-        Err(error) => format!("{error}, so the reuse cache is left unbound"),
-    };
-    match std::fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(format!(
-                "{withdrawn}; the stale binding could not be removed: {error}"
-            ))
-        }
-    }
-    Err(withdrawn)
-}
-
-fn read_reuse_blob(
-    dir: &std::path::Path,
-    file_path: &str,
-    content_hash: u64,
-) -> Result<ReusedFileResolution, String> {
-    let path = reuse_blob_path(dir, file_path);
-    let meta = std::fs::metadata(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("{} is not a file", path.display()));
-    }
-    if meta.len() > REUSE_BLOB_MAX_BYTES {
-        return Err(format!(
-            "{} is {} bytes, over the {} byte cap",
-            path.display(),
-            meta.len(),
-            REUSE_BLOB_MAX_BYTES
-        ));
-    }
-    let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-    if bytes.len() as u64 > REUSE_BLOB_MAX_BYTES {
-        return Err(format!(
-            "{} is {} bytes, over the {} byte cap",
-            path.display(),
-            bytes.len(),
-            REUSE_BLOB_MAX_BYTES
-        ));
-    }
-    // The frame declares its size and the codec refuses one over its own cap
-    // before allocating; the reuse cap is the tighter bound, checked on what
-    // the frame actually held.
-    let json = devmap_store::inflate_json_frame(&bytes, &path.display().to_string())?;
-    if json.len() as u64 > REUSE_BLOB_MAX_BYTES {
-        return Err(format!(
-            "{} decompresses to {} bytes, over the {} byte cap",
-            path.display(),
-            json.len(),
-            REUSE_BLOB_MAX_BYTES
-        ));
-    }
-    let parsed: ReusedFileResolution =
-        serde_json::from_str(&json).map_err(|error| format!("{}: {error}", path.display()))?;
-    if parsed.content_hash != content_hash {
-        return Err(format!(
-            "{} content hash {:x} does not match the file {:x}",
-            path.display(),
-            parsed.content_hash,
-            content_hash
-        ));
-    }
-    Ok(parsed)
-}
-
-fn reuse_must_fall_back(
-    reused: &std::collections::BTreeMap<String, ReusedFileResolution>,
-    saved: Option<&ResolutionBudgetUsage>,
-    outcome: &ResolveReuse,
-    limits: &ResolutionLimits,
-) -> bool {
-    if reused.is_empty() {
-        return false;
-    }
-    // A gap on the subset, or no record of what the last full resolve charged,
-    // is not comparable to a cold resolve. The same is true when the sum of
-    // the two can exceed a budget: reused files were not charged this pass.
-    let Some(saved) = saved else {
-        return true;
-    };
-    if !outcome.result.budget_gaps().is_empty() {
-        return true;
-    }
-    saved.visits.saturating_add(outcome.budget.visits) > limits.candidate_visits
-        || saved
-            .retained_bytes
-            .saturating_add(outcome.budget.retained_bytes)
-            > limits.retained_candidate_bytes
-        || saved
-            .evidence_bytes
-            .saturating_add(outcome.budget.evidence_bytes)
-            > limits.ambiguity_evidence_bytes
-}
-
-#[allow(clippy::too_many_arguments)]
-fn persist_resolution_reuse(
-    repo: &std::path::Path,
-    store: &Store,
-    generation_id: u32,
-    extractions: &[devmap_extract::model::Extraction],
-    produced: &std::collections::BTreeMap<String, ReusedFileResolution>,
-    full_resolve: bool,
-    limits: &ResolutionLimits,
-    usage: ResolutionBudgetUsage,
-) -> Result<(), String> {
-    let dir = reuse_dir(repo);
-    std::fs::create_dir_all(&dir)
-        .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
-    // The blobs below are about to describe `generation_id`; until the binding
-    // says so again they describe nothing the next build may trust.
-    match std::fs::remove_file(reuse_binding_path(&dir)) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("could not unbind the reuse cache: {error}")),
-    }
-    let mut failures = Vec::new();
-    for (file_path, file) in produced {
-        if let Err(error) = write_reuse_blob(&dir, file_path, file) {
-            failures.push(error);
-        }
-    }
-    if !failures.is_empty() {
-        return Err(failures.join("; "));
-    }
-    if full_resolve {
-        let receipt = ReuseBudgetReceipt {
-            candidate_visits: limits.candidate_visits,
-            retained_candidate_bytes: limits.retained_candidate_bytes,
-            ambiguity_evidence_bytes: limits.ambiguity_evidence_bytes,
-            degraded_candidates: limits.degraded_candidates,
-            refuse: matches!(limits.on_exceed, LimitPolicy::Refuse),
-            usage,
-        };
-        let bytes = serde_json::to_vec(&receipt)
-            .map_err(|error| format!("could not encode the budget receipt: {error}"))?;
-        write_atomic(&dir.join("budget.json"), &bytes)
-            .map_err(|error| format!("could not write the budget receipt: {error}"))?;
-    }
-    prune_reuse_blobs(&dir, extractions)
-        .map_err(|error| format!("could not prune stale reuse blobs: {error}"))?;
-    bind_reuse_cache(&dir, store, generation_id)?;
-    remove_old_reuse_epochs(repo).map_err(|error| {
-        format!(
-            "the current reuse cache was written, but an older epoch could not be removed: {error}"
-        )
-    })?;
-    Ok(())
-}
-
-fn write_reuse_blob(
-    dir: &std::path::Path,
-    file_path: &str,
-    file: &ReusedFileResolution,
-) -> Result<(), String> {
-    let json = serde_json::to_string(file)
-        .map_err(|error| format!("{file_path}: could not encode the resolution: {error}"))?;
-    // The cap is on the JSON, the size a reader will allocate, not the frame.
-    if json.len() as u64 > REUSE_BLOB_MAX_BYTES {
-        return Err(format!(
-            "{file_path}: encoded resolution is {} bytes, over the {} byte cap",
-            json.len(),
-            REUSE_BLOB_MAX_BYTES
-        ));
-    }
-    let frame = devmap_store::compress_json_frame(&json)
-        .map_err(|error| format!("{file_path}: could not compress the resolution: {error}"))?;
-    write_atomic(&reuse_blob_path(dir, file_path), &frame)
-        .map_err(|error| format!("{file_path}: {error}"))
-}
-
-/// Write `bytes` to `dest` by renaming a sibling temp file over it.
-///
-/// The destination is removed first. Windows `rename` cannot replace a file
-/// that already exists; the remove-then-rename is the portability measure.
-/// This host is macOS, so that Windows path is unexecuted here.
-fn write_atomic(dest: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut tmp_name = dest.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".tmp");
-    let tmp = dest.with_file_name(tmp_name);
-    std::fs::write(&tmp, bytes)?;
-    match std::fs::remove_file(dest) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            let remove_tmp = std::fs::remove_file(&tmp).err();
-            return Err(match remove_tmp {
-                Some(tmp_error) => std::io::Error::new(
-                    error.kind(),
-                    format!("{error}; and the temp file could not be removed: {tmp_error}"),
-                ),
-                None => error,
-            });
-        }
-    }
-    if let Err(error) = std::fs::rename(&tmp, dest) {
-        let remove_tmp = std::fs::remove_file(&tmp).err();
-        return Err(match remove_tmp {
-            Some(tmp_error) => std::io::Error::new(
-                error.kind(),
-                format!("{error}; and the temp file could not be removed: {tmp_error}"),
-            ),
-            None => error,
-        });
-    }
-    Ok(())
-}
-
-fn prune_reuse_blobs(
-    dir: &std::path::Path,
-    extractions: &[devmap_extract::model::Extraction],
-) -> std::io::Result<()> {
-    let keep: std::collections::BTreeSet<String> = extractions
-        .iter()
-        .map(|extraction| reuse_blob_stem(&extraction.file_path))
-        .collect();
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        let Some(stem) = name.strip_suffix(REUSE_BLOB_SUFFIX) else {
-            continue;
-        };
-        if stem.len() == 64
-            && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && !keep.contains(stem)
-        {
-            std::fs::remove_file(entry.path())?;
-        }
-    }
-    Ok(())
-}
-
-fn remove_old_reuse_epochs(repo: &std::path::Path) -> std::io::Result<()> {
-    let state = devmap_extract::paths::state_dir(repo);
-    // Every other `resolution-reuse-*` directory goes: another epoch's, and
-    // another encoding's (the plain-JSON `resolution-reuse-<epoch>` included).
-    let current = resolution_reuse_dir_name();
-    let entries = match std::fs::read_dir(&state) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if name.starts_with("resolution-reuse-") && name != current && entry.path().is_dir() {
-            std::fs::remove_dir_all(entry.path())?;
-        }
-    }
-    Ok(())
-}
-
 fn split_csv(raw: &Option<String>) -> Vec<String> {
     raw.as_ref()
         .map(|s| {
@@ -2173,74 +1689,6 @@ fn split_csv(raw: &Option<String>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-/// Comparison of the current extraction set against the store's latest
-/// generation: which files changed content hash (or were previously refused
-/// for the parse budget), whether per-file reuse blobs may be consulted, and
-/// whether differential SQLite writes are eligible.
-struct ChangedFileState {
-    changed: std::collections::BTreeSet<String>,
-    can_reuse: bool,
-    can_narrow_write: bool,
-}
-
-fn changed_file_state(
-    store: &Store,
-    extractions: &[devmap_extract::model::Extraction],
-) -> anyhow::Result<ChangedFileState> {
-    use std::collections::BTreeSet;
-
-    let previous_hashes = store.latest_file_hashes()?;
-    if previous_hashes.is_empty() {
-        return Ok(ChangedFileState {
-            changed: BTreeSet::new(),
-            can_reuse: false,
-            can_narrow_write: false,
-        });
-    }
-    // Nothing stored may be reused when the kernel that stored it is not the
-    // kernel running now. Content hashes are unchanged across an extractor
-    // upgrade — that is exactly the case this catches — so asking them first
-    // would report "nothing changed" over payloads that are entirely stale.
-    if !store.latest_generation_payload_is_current()? {
-        return Ok(ChangedFileState {
-            changed: BTreeSet::new(),
-            can_reuse: false,
-            can_narrow_write: false,
-        });
-    }
-
-    let mut same_file_set = previous_hashes.len() == extractions.len();
-    let mut changed: BTreeSet<String> = BTreeSet::new();
-    for extraction in extractions {
-        match previous_hashes.get(&extraction.file_path) {
-            Some(hash) if *hash == extraction.content_hash => {}
-            Some(_) => {
-                changed.insert(extraction.file_path.clone());
-            }
-            // A path present now but not before is an addition.
-            None => {
-                same_file_set = false;
-                changed.insert(extraction.file_path.clone());
-            }
-        }
-    }
-    // A file the previous generation refused for the parse budget has an
-    // unchanged hash and a payload describing nothing. Left out of `changed`,
-    // the writer would carry that refused row forward and discard the
-    // extraction this build just made of it, so the refusal could never heal.
-    for path in store.latest_budget_refused_paths()? {
-        if previous_hashes.contains_key(&path) {
-            changed.insert(path);
-        }
-    }
-
-    Ok(ChangedFileState {
-        changed,
-        can_reuse: true,
-        can_narrow_write: same_file_set,
-    })
 }
 
 /// The summary rows for calls the resolver could not tie to a definition.
@@ -2403,6 +1851,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("devmap-bind-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        use devmap_store::reuse_cache::{
+            bind_reuse_cache, check_reuse_binding, reuse_binding_path,
+        };
         let store = Store::open(dir.join("devmap.sqlite")).unwrap();
         let binding = reuse_binding_path(&dir);
         std::fs::write(&binding, b"{\"generation_id\":7,\"store\":\"x\"}").unwrap();
@@ -2655,159 +2106,6 @@ mod tests {
             split_csv(&Some("only.py".to_string())),
             vec!["only.py".to_string()],
             "a single entry with no comma must survive"
-        );
-    }
-
-    #[test]
-    fn reuse_falls_back_when_the_subset_cannot_stand_in_for_a_cold_resolve() {
-        use std::sync::Arc;
-
-        use devmap_resolve::{
-            LangFamily, Resolution, ResolutionResult, UnresolvedClass, UnresolvedKind,
-            UnresolvedReference,
-        };
-
-        let limits = ResolutionLimits::default();
-        let mut reused = std::collections::BTreeMap::new();
-        reused.insert(
-            "kept.py".to_string(),
-            ReusedFileResolution {
-                content_hash: 1,
-                edges: Vec::new(),
-                unresolved: Vec::new(),
-                package_groups: std::collections::BTreeMap::new(),
-                index_deps: Vec::new(),
-            },
-        );
-        let outcome = |visits| ResolveReuse {
-            result: ResolutionResult {
-                edges: Vec::new(),
-                receiver_types: std::collections::BTreeMap::new(),
-                reexport_chains: std::collections::BTreeMap::new(),
-                unresolved: Vec::new(),
-            },
-            produced: std::collections::BTreeMap::new(),
-            budget: ResolutionBudgetUsage {
-                visits,
-                retained_bytes: 0,
-                evidence_bytes: 0,
-            },
-        };
-        assert!(
-            !reuse_must_fall_back(
-                &std::collections::BTreeMap::new(),
-                None,
-                &outcome(1),
-                &limits
-            ),
-            "an empty reuse map is a full resolve"
-        );
-        assert!(
-            reuse_must_fall_back(&reused, None, &outcome(0), &limits),
-            "reuse without the last full resolve's charges is not comparable"
-        );
-        let saved = ResolutionBudgetUsage {
-            visits: limits.candidate_visits - 10,
-            retained_bytes: 0,
-            evidence_bytes: 0,
-        };
-        assert!(
-            reuse_must_fall_back(&reused, Some(&saved), &outcome(11), &limits),
-            "the sum of the last full resolve and this edit exceeding the budget falls back"
-        );
-        assert!(
-            !reuse_must_fall_back(&reused, Some(&saved), &outcome(10), &limits),
-            "a sum that stays inside the budget keeps the reused files"
-        );
-        let mut gapped = outcome(0);
-        gapped.result.unresolved.push(UnresolvedReference {
-            source_file: "fresh.py".into(),
-            source_symbol: "fresh.py".into(),
-            callee_name: "name".into(),
-            kind: UnresolvedKind::Call,
-            resolution: Resolution::CappedGlobal {
-                candidates: Arc::<[(String, String)]>::from(vec![]),
-                total: Some(4),
-                limit: Arc::<str>::from("candidate visits"),
-                family: LangFamily::Python,
-            },
-            class: UnresolvedClass::Unresolved,
-            receiver: None,
-            site: None,
-        });
-        assert!(
-            reuse_must_fall_back(&reused, Some(&saved), &gapped, &limits),
-            "a budget gap while files were reused resolves every file again"
-        );
-    }
-
-    #[test]
-    fn reuse_deps_invalidate_rust_mod_and_path_targets_without_symbol_changes() {
-        let ext_sub = devmap_extract::extract_file(
-            "src/sub.rs",
-            "pub(super) fn f() {}\npub fn call_root() { crate::root_helper(); }\n",
-        );
-        let ext_alt = devmap_extract::extract_file(
-            "src/alt.rs",
-            "pub(super) fn f() {}\npub fn call_root() { crate::root_helper(); }\n",
-        );
-        let ext_lib_v1 =
-            devmap_extract::extract_file("src/lib.rs", "mod sub;\npub fn root_helper() {}\n");
-        let mut exts_v1 = vec![ext_lib_v1, ext_sub.clone(), ext_alt.clone()];
-        let mut exts_v2_rest = vec![ext_sub, ext_alt];
-        for i in 0..6 {
-            let filler = devmap_extract::extract_file(
-                &format!("src/u{i}.rs"),
-                &format!("pub fn unused_{i}() {{}}\n"),
-            );
-            exts_v1.push(filler.clone());
-            exts_v2_rest.push(filler);
-        }
-        let mut resolver_v1 = devmap_resolve::Resolver::new();
-        resolver_v1.index_extractions(&exts_v1);
-        let outcome_v1 = resolver_v1
-            .resolve_all_with_limits_reusing(
-                &exts_v1,
-                ResolutionLimits::default(),
-                &std::collections::BTreeMap::new(),
-            )
-            .unwrap();
-
-        let ext_lib_v2 = devmap_extract::extract_file(
-            "src/lib.rs",
-            "#[path = \"alt.rs\"] mod sub;\npub fn root_helper() {}\n",
-        );
-        let mut exts_v2 = vec![ext_lib_v2];
-        exts_v2.extend(exts_v2_rest);
-        let mut resolver_v2 = devmap_resolve::Resolver::new();
-        resolver_v2.index_extractions(&exts_v2);
-        let outcome_v2 = resolver_v2
-            .resolve_all_with_limits_reusing(
-                &exts_v2,
-                ResolutionLimits::default(),
-                &outcome_v1.produced,
-            )
-            .unwrap();
-        let full_v2 = resolver_v2.resolve_all(&exts_v2).unwrap();
-
-        assert!(
-            outcome_v2.produced.contains_key("src/lib.rs"),
-            "changed file must be re-resolved"
-        );
-        assert!(
-            outcome_v2.produced.contains_key("src/sub.rs"),
-            "previous mod target must be invalidated: {:?}",
-            outcome_v2.produced.keys().collect::<Vec<_>>()
-        );
-        assert!(
-            outcome_v2.produced.contains_key("src/alt.rs"),
-            "new #[path] mod target must be invalidated: {:?}",
-            outcome_v2.produced.keys().collect::<Vec<_>>()
-        );
-        assert_eq!(
-            serde_json::to_value(&outcome_v2.result.edges).unwrap(),
-            serde_json::to_value(&full_v2.edges).unwrap(),
-            "incremental resolution must match full resolution after #[path] retarget"
         );
     }
 }

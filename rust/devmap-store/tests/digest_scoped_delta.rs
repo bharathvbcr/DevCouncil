@@ -510,9 +510,9 @@ fn one_file_resolution(
         source_symbol: "hub.py::hub".into(),
         callee_name: "mystery".into(),
         kind: UnresolvedKind::Call,
-        resolution: Resolution::Unresolved {
+        resolution: std::sync::Arc::new(Resolution::Unresolved {
             reason: "no candidate".into(),
-        },
+        }),
         class: UnresolvedClass::Unresolved,
         receiver: Some("obj".into()),
         site: None,
@@ -678,9 +678,9 @@ fn every_identity_column_moves_the_digest() {
             "unresolved_rows.reason_id",
             unchanged(),
             Box::new(|_: &mut ResolvedEdge, row: &mut UnresolvedReference| {
-                row.resolution = Resolution::Unresolved {
+                row.resolution = std::sync::Arc::new(Resolution::Unresolved {
                     reason: "a different reason".into(),
-                };
+                });
             }),
         ),
         (
@@ -1354,9 +1354,9 @@ fn large_batch_chunked_in_and_majority_fallback_match_full_comparison() {
                 source_symbol: format!("{src}::fn_{i}"),
                 callee_name: format!("missing_{i}_{suffix}"),
                 kind: UnresolvedKind::Call,
-                resolution: Resolution::Unresolved {
+                resolution: Arc::new(Resolution::Unresolved {
                     reason: format!("no target for {i} ({suffix})"),
-                },
+                }),
                 class: UnresolvedClass::Unresolved,
                 receiver: None,
                 site: None,

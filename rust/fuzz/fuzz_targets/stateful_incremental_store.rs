@@ -325,7 +325,7 @@ impl FuzzState {
             match resolver.resolve_all_with_limits_reusing(
                 &all_extractions,
                 ResolutionLimits::default(),
-                &self.reuse_cache,
+                self.reuse_cache.clone(),
             ) {
                 Ok(reused) => {
                     for (path, entry) in reused.produced {
@@ -346,7 +346,7 @@ impl FuzzState {
             match resolver.resolve_all_with_limits_reusing(
                 &all_extractions,
                 ResolutionLimits::default(),
-                &BTreeMap::new(),
+                BTreeMap::new(),
             ) {
                 Ok(fresh) => {
                     self.reuse_cache = fresh.produced;

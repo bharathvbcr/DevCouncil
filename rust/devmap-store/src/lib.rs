@@ -3,11 +3,14 @@ pub mod csr;
 pub mod db;
 pub mod delta;
 pub mod edge_index;
-// The extraction cache belongs to the *build* path: it needs the parsing
-// frontend to produce what it caches. A read-only consumer never touches it.
+// The extraction and resolution-reuse caches belong to the *build* path: they
+// need the parsing frontend to produce what they cache. A read-only consumer
+// never touches them.
 #[cfg(feature = "parse")]
 pub mod extract_cache;
 pub(crate) mod payload_codec;
+#[cfg(feature = "parse")]
+pub mod reuse_cache;
 pub mod schema;
 pub mod seed;
 

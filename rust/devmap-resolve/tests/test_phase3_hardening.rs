@@ -22,8 +22,7 @@ fn test_g5_no_multicandidate_extracted() {
         .iter()
         .find(|row| row.callee_name == "process")
         .expect("ambiguous call candidates must remain visible");
-    assert!(matches!(
-        &row.resolution,
+    assert!(matches!(row.resolution.as_ref(),
         Resolution::AmbiguousGlobal { candidates, .. } if candidates.len() == 2
     ));
     assert_eq!(row.resolution.confidence(), Confidence::SPECULATIVE);
@@ -264,7 +263,7 @@ fn test_g5_ambiguous_global_resolution_preserves_all_candidates() {
         .iter()
         .find(|row| row.source_file == "main.py" && row.callee_name == "helper")
         .expect("the site is in the ledger");
-    let Resolution::AmbiguousGlobal { candidates, .. } = &row.resolution else {
+    let Resolution::AmbiguousGlobal { candidates, .. } = row.resolution.as_ref() else {
         panic!("expected AmbiguousGlobal, got {:?}", row.resolution);
     };
     let files: std::collections::BTreeSet<_> =
@@ -501,7 +500,7 @@ fn unresolvable_calls_are_recorded_rather_than_silently_dropped() {
         "the ledger must attribute the call to its calling symbol"
     );
     assert!(
-        matches!(&entry.resolution, Resolution::Unresolved { reason } if !reason.is_empty()),
+        matches!(entry.resolution.as_ref(), Resolution::Unresolved { reason } if !reason.is_empty()),
         "the ledger entry must carry a non-empty reason: {:?}",
         entry.resolution
     );

@@ -2298,7 +2298,7 @@ impl Store {
                         continue;
                     }
                     use std::fmt::Write as _;
-                    let reason_slot = match &unresolved.resolution {
+                    let reason_slot = match unresolved.resolution.as_ref() {
                         devmap_resolve::model::Resolution::Unresolved { reason } => {
                             if let Some(slot) = by_reason.get(reason.as_str()) {
                                 *slot

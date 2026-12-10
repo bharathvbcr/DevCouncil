@@ -453,7 +453,7 @@ fn a_route_whose_handler_did_not_bind_is_recorded() {
         "the record must name the route it came from, got {:?}",
         record.source_symbol
     );
-    let Resolution::Unresolved { reason } = &record.resolution else {
+    let Resolution::Unresolved { reason } = record.resolution.as_ref() else {
         panic!("a route record carries an Unresolved resolution");
     };
     assert!(
@@ -673,7 +673,7 @@ fn an_ambiguous_site_is_ledger_only_and_says_so() {
         .iter()
         .find(|u| u.callee_name == "spread" && u.source_symbol == "caller.py::go")
         .expect("the site must still be in the ledger");
-    let Resolution::AmbiguousGlobal { candidates, .. } = &entry.resolution else {
+    let Resolution::AmbiguousGlobal { candidates, .. } = entry.resolution.as_ref() else {
         panic!(
             "ledger row must keep AmbiguousGlobal, got {:?}",
             entry.resolution
@@ -703,8 +703,7 @@ fn an_ambiguous_site_is_ledger_only_and_says_so() {
         .iter()
         .find(|u| u.callee_name == "few")
         .expect("the narrow site is in the ledger");
-    assert!(matches!(
-        &row.resolution,
+    assert!(matches!(row.resolution.as_ref(),
         Resolution::AmbiguousGlobal { candidates, .. } if candidates.len() == 2
     ));
 }
@@ -730,7 +729,7 @@ fn ambiguous_candidates_do_not_depend_on_input_order() {
             .unwrap()
             .unresolved
             .iter()
-            .filter_map(|row| match &row.resolution {
+            .filter_map(|row| match row.resolution.as_ref() {
                 Resolution::AmbiguousGlobal { candidates, .. } => Some(candidates.to_vec()),
                 _ => None,
             })

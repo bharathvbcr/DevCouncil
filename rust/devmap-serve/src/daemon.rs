@@ -8,7 +8,11 @@ use devmap_extract::{
     collect_project_manifests, collect_sources_with_report, extract_file, source_identity,
     DiscoverySkipReason, PathPolicy, MAX_SOURCE_BYTES,
 };
-use devmap_resolve::Resolver;
+use devmap_resolve::{ResolutionLimits, Resolver};
+use devmap_store::reuse_cache::{
+    changed_file_state, load_resolution_reuse, persist_resolution_reuse, reuse_must_fall_back,
+    unbind_reuse_cache, LoadedReuse,
+};
 use devmap_store::{current_git_head, GenerationWriteOpts, Store, GENERATION_RETENTION};
 
 use crate::binary_identity::{executable_identity, should_retire_for_new_binary};
@@ -1894,6 +1898,12 @@ impl Daemon {
         }
         let discovery = inventory.coverage();
         extractions.sort_by(|left, right| left.file_path.cmp(&right.file_path));
+        let full_resolve_scope = matches!(write_scope, DrainWriteScope::Full);
+        let reuse_change_state = if full_resolve_scope {
+            None
+        } else {
+            Some(changed_file_state(&self.store, &extractions)?)
+        };
         let mut resolver = Resolver::new();
         resolver.index_project_manifests(&manifests);
         resolver.index_extractions(&extractions);
@@ -1902,12 +1912,55 @@ impl Daemon {
             &self.root,
             extractions.iter().map(|ext| ext.file_path.as_str()),
         ));
-        let resolution = resolver.resolve_all(&extractions)?;
+        drop(manifests);
+        let limits = ResolutionLimits::default();
+        let resolver_degraded_reason = resolver.degraded_reason();
+        let disabled_rung = resolver_degraded_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
+        let loaded = load_resolution_reuse(
+            &self.root,
+            &self.store,
+            &resolver,
+            &extractions,
+            reuse_change_state.as_ref(),
+            full_resolve_scope,
+            false,
+            disabled_rung,
+            &limits,
+        )?;
+        let LoadedReuse {
+            files: reused_files,
+            usage: saved_usage,
+            diagnostics: reuse_diagnostics,
+        } = loaded;
+        for line in &reuse_diagnostics {
+            debug!("{line}");
+        }
+        drop(reuse_diagnostics);
+        let mut reused_any = !reused_files.is_empty();
+        let mut outcome =
+            resolver.resolve_all_with_limits_reusing(&extractions, limits, reused_files)?;
+        if reuse_must_fall_back(reused_any, saved_usage.as_ref(), &outcome, &limits) {
+            debug!("resolution reuse: daemon drain falling back to full resolve");
+            drop(outcome);
+            reused_any = false;
+            outcome = resolver.resolve_all_with_limits_reusing(
+                &extractions,
+                limits,
+                std::collections::BTreeMap::new(),
+            )?;
+        }
+        drop(resolver);
+        let produced = outcome.produced;
+        let full_resolve = !reused_any;
+        let usage = outcome.budget;
+        let resolution = outcome.result;
         let mut analysis = analyze_with_discovery(&extractions, &resolution, discovery);
         // What `devmap build` records about its own resolver run, recorded the
         // same way: this resolver read `DEVMAP_DISABLE_RUNG` too, and meets the
         // same old payloads.
-        if let Some(reason) = resolver.degraded_reason() {
+        if let Some(reason) = resolver_degraded_reason {
             analysis.qualify(&reason);
         }
         // The reading the carry-forward decision was made against, not a fresh
@@ -1966,6 +2019,30 @@ impl Daemon {
             excluded_by_policy.as_deref(),
             Some(&policy_rule_set),
         )?;
+
+        // Update the shared resolution-reuse cache so subsequent CLI builds and
+        // daemon drains reuse unchanged files instead of seeing an unbound cache.
+        // The generation is already committed; a cache failure is logged and
+        // must not fail the drain.
+        if disabled_rung {
+            if let Err(error) = unbind_reuse_cache(&self.root) {
+                warn!(
+                    "resolution reuse: could not unbind reuse cache during degraded drain: {error}"
+                );
+            }
+        } else if let Err(error) = persist_resolution_reuse(
+            &self.root,
+            &self.store,
+            generation_id,
+            &extractions,
+            &produced,
+            full_resolve,
+            &limits,
+            usage,
+        ) {
+            warn!("resolution reuse: generation {generation_id} committed but reuse cache update failed: {error}");
+        }
+        drop(produced);
 
         // Bound retention on the write path that runs most often. An always-on
         // watcher commits a generation per edit batch, and each one carries a

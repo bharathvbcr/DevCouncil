@@ -810,7 +810,7 @@ impl HarnessState {
                 let outcome = match resolver.resolve_all_with_limits_reusing(
                     &extractions,
                     ResolutionLimits::default(),
-                    &reusable,
+                    reusable,
                 ) {
                     Ok(o) => o,
                     Err(e) => {
@@ -856,7 +856,7 @@ impl HarnessState {
                 };
 
                 // Update reuse cache to reflect the newly committed generation.
-                if reusable.is_empty() {
+                if reused_count == 0 {
                     self.reuse_cache = outcome.produced;
                 } else {
                     self.reuse_cache

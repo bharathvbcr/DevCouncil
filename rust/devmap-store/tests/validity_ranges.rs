@@ -856,9 +856,9 @@ fn an_unresolved_call_that_goes_away_leaves_the_generation_that_had_it_intact() 
             source_symbol: "hub.py::hub".into(),
             callee_name: "mystery".into(),
             kind: UnresolvedKind::Call,
-            resolution: Resolution::Unresolved {
+            resolution: std::sync::Arc::new(Resolution::Unresolved {
                 reason: "no candidate".into(),
-            },
+            }),
             class: UnresolvedClass::Unresolved,
             receiver: Some("obj".into()),
             site: None,
