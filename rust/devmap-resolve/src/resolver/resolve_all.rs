@@ -2266,7 +2266,13 @@ impl Resolver {
                                     target_f,
                                     target_identity,
                                 );
+                            // Python has no implicit cross-file globals: an
+                            // unimported bare name never reaches a declaration
+                            // in another file, so UniqueGlobal must abstain.
+                            let python_cross_file =
+                                family == LangFamily::Python && target_f != &ext.file_path;
                             if !out_of_scope
+                                && !python_cross_file
                                 && !self.plain_c_caller_declines_method(
                                     family,
                                     devmap_extract::model::code_language_of(

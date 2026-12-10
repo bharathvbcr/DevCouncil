@@ -410,20 +410,11 @@ fn zero_budgets_degrade_everything_without_panicking_or_inventing_edges() {
 fn a_zero_budget_loses_the_unique_name_edge_and_the_gap_names_it() {
     use devmap_extract::model::EdgeKind;
     let mut inputs = fixture(40, 3);
-    inputs.push(extract_file("solo.py", "def solo(): pass\n"));
-    let caller = inputs
-        .iter_mut()
-        .find(|ext| ext.file_path == "caller_a.py")
-        .unwrap();
-    caller.calls.push(ExtractedCall {
-        caller_symbol: Some("caller_a.py::run".into()),
-        callee_name: "solo".into(),
-        receiver_expr: None,
-        span: Span {
-            start_byte: 99,
-            end_byte: 100,
-        },
-    });
+    inputs.push(extract_file("solo.js", "function solo() {}\n"));
+    inputs.push(extract_file(
+        "caller_solo.js",
+        "function run() { solo(); }\n",
+    ));
     let mut resolver = Resolver::new();
     resolver.index_extractions(&inputs);
     let solo_edges = |result: &devmap_resolve::model::ResolutionResult| {
@@ -431,7 +422,7 @@ fn a_zero_budget_loses_the_unique_name_edge_and_the_gap_names_it() {
             .edges
             .iter()
             .filter(|edge| {
-                edge.edge_kind == EdgeKind::Calls && edge.target_symbol == "solo.py::solo"
+                edge.edge_kind == EdgeKind::Calls && edge.target_symbol == "solo.js::solo"
             })
             .count()
     };

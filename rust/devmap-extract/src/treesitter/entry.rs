@@ -1403,6 +1403,7 @@ pub(super) fn extract_treesitter_before_deadline(
                     deadline,
                 );
                 let py_facts = crate::pyfacts::collect(root, source, lang, &symbols, deadline);
+                diagnostics.extend(py_facts.diagnostics);
                 // Bound rather than returned: the embedded-script merge below
                 // still has to run, and it mutates this value in place.
                 let mut extraction = Extraction {
@@ -1485,6 +1486,7 @@ pub(super) fn extract_treesitter_before_deadline(
                     csharp_usings: csharp_using_extraction.usings,
                     csharp_namespace_scopes: csharp_using_extraction.namespace_scopes,
                     csharp_using_extracted,
+                    py_facts: py_facts.py_facts,
                 };
                 if lang == "java" {
                     extraction.java_facts =
