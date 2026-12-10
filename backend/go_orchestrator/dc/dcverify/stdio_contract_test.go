@@ -11,7 +11,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
-var dcverifyContractPath = filepath.Join("..", "..", "..", "..", "protocols", "dcverify", "stdio.v1.json")
+var dcverifyContractPath = filepath.Join("..", "..", "..", "..", "protocols", "dcverify", "stdio.v2.json")
 
 type dcverifyContractDoc struct {
 	Required map[string]string            `json:"required"`
@@ -33,7 +33,7 @@ func loadDCVerifyContract(t *testing.T) (int, map[string]dcverifyContractDoc) {
 		t.Fatal(err)
 	}
 	if len(contract.Documents) == 0 {
-		t.Fatal("protocols/dcverify/stdio.v1.json names no documents")
+		t.Fatal("protocols/dcverify/stdio.v2.json names no documents")
 	}
 	return contract.SchemaVersion, contract.Documents
 }
@@ -111,7 +111,7 @@ func TestDCVerifyStdioContractConformsDetectsDrift(t *testing.T) {
 }
 
 // TestTheLiveDCVerifyStdioContractReplay replays every document declared in
-// protocols/dcverify/stdio.v1.json against the compiled dcverify binary.
+// protocols/dcverify/stdio.v2.json against the compiled dcverify binary.
 func TestTheLiveDCVerifyStdioContractReplay(t *testing.T) {
 	bin := testsupport.DCVerify(t)
 	wantSchema, contract := loadDCVerifyContract(t)
@@ -121,14 +121,14 @@ func TestTheLiveDCVerifyStdioContractReplay(t *testing.T) {
 		t.Helper()
 		want, ok := contract[name]
 		if !ok {
-			t.Fatalf("protocols/dcverify/stdio.v1.json has no %q document", name)
+			t.Fatalf("protocols/dcverify/stdio.v2.json has no %q document", name)
 		}
 		replayed[name] = true
 		if exit != wantExit {
 			t.Errorf("%s exited %d, want %d: %v", name, exit, wantExit, doc)
 		}
 		if problems := dcverifyConforms(doc, want); len(problems) > 0 {
-			t.Errorf("%s departs from protocols/dcverify/stdio.v1.json: %v\n%v", name, problems, doc)
+			t.Errorf("%s departs from protocols/dcverify/stdio.v2.json: %v\n%v", name, problems, doc)
 		}
 	}
 
@@ -137,8 +137,8 @@ func TestTheLiveDCVerifyStdioContractReplay(t *testing.T) {
 
 	doc, exit = runDCVerify(t, bin, "", "health")
 	check("health", doc, exit, 0)
-	if got := int(doc["schema_version"].(float64)); got != wantSchema {
-		t.Errorf("health.schema_version = %d, contract declares %d", got, wantSchema)
+	if got, ok := doc["schema_version"].(float64); !ok || int(got) != wantSchema {
+		t.Errorf("health.schema_version = %v, contract declares %d", doc["schema_version"], wantSchema)
 	}
 
 	// check with valid unified diff
@@ -159,6 +159,9 @@ func TestTheLiveDCVerifyStdioContractReplay(t *testing.T) {
 		"+func hello() string { return \"hello\" }\n"
 	doc, exit = runDCVerify(t, bin, diff, "check", "--root", root, "--planned", "src/main.go")
 	check("check", doc, exit, 0)
+	if got, ok := doc["schema_version"].(float64); !ok || int(got) != wantSchema {
+		t.Errorf("check.schema_version = %v, contract declares %d", doc["schema_version"], wantSchema)
+	}
 
 	// evidence-check against the canonical v1 fixture in rust/dc-evidence/fixtures/v1/.
 	fixtureSrc := filepath.Join("..", "..", "..", "..", "rust", "dc-evidence", "fixtures", "v1")
@@ -211,7 +214,7 @@ func TestTheLiveDCVerifyStdioContractReplay(t *testing.T) {
 
 	for name := range contract {
 		if !replayed[name] {
-			t.Errorf("protocols/dcverify/stdio.v1.json defines %q, but TestTheLiveDCVerifyStdioContractReplay did not replay it", name)
+			t.Errorf("protocols/dcverify/stdio.v2.json defines %q, but TestTheLiveDCVerifyStdioContractReplay did not replay it", name)
 		}
 	}
 }
