@@ -9,6 +9,7 @@ package gate
 import (
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
@@ -537,6 +538,16 @@ func EvaluateRedirectsOpsInRoot(command, root, taskID string, scopeBound bool, e
 			deleted[target] = true
 		}
 		for _, target := range paths {
+			// A target that is an unjudgeable word, or is built from one (cp's
+			// DIR/basename), is refused by unjudgeableRefusal and not judged by
+			// its text: resolving that text lexically is the error, and a hard
+			// verdict on the unexpanded spelling (path.malformed for the colon
+			// in ${zz:-.}) would otherwise outrank the refusal that names what
+			// is wrong. Redirection targets never reach here; argument writes
+			// are kept in Targets for the operand rung and are skipped here.
+			if builtFromUnjudgeable(target, set.Unjudgeable) {
+				continue
+			}
 			op := dc.OpWrite
 			if deleted[target] {
 				op = dc.OpDelete
@@ -633,6 +644,19 @@ func EvaluateRedirectsOpsInRoot(command, root, taskID string, scopeBound bool, e
 		}, nil
 	}
 	return RedirectRefusal{}, nil
+}
+
+// builtFromUnjudgeable reports whether target is one of the unjudgeable words
+// or is built from one (the DIR/basename of cp, the backup name of sed -i), by
+// the same rule policy uses to tie an unjudgeable word to the targets it names.
+func builtFromUnjudgeable(target string, unjudgeable []string) bool {
+	for _, word := range unjudgeable {
+		dir := strings.TrimRight(word, "/") + "/"
+		if target == word || strings.HasPrefix(target, word) || strings.HasPrefix(target, dir) {
+			return true
+		}
+	}
+	return false
 }
 
 func taskIDOf(task *dc.Task) string {
