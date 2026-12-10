@@ -1239,6 +1239,24 @@ pub fn tool_for_command(tag: &str) -> Option<&'static str> {
         .find_map(|(name, command)| (*command == tag).then_some(*name))
 }
 
+/// The `devmap` CLI command corresponding to a declared MCP tool name.
+///
+/// Built from [`TOOLS`] so every tool in the full surface has a CLI fallback
+/// name without maintaining a second list that can drift.
+fn cli_command_for_tool(name: &str) -> Option<String> {
+    let (_, tag) = TOOLS.iter().find(|(tool_name, _)| *tool_name == name)?;
+    let command = match *tag {
+        "ask_evidence" => "devmap ask --evidence".to_string(),
+        "doc_drift" => "devmap doc-drift".to_string(),
+        "api_impact" => "devmap api-impact".to_string(),
+        "workspace_search" => "devmap workspace search".to_string(),
+        "workspace_links" => "devmap workspace links".to_string(),
+        "federate_impact" => "devmap federate impact".to_string(),
+        other => format!("devmap {other}"),
+    };
+    Some(command)
+}
+
 /// The declared tool surface, as `(mcp tool name, ipc cmd tag)`.
 ///
 /// A single array so the two lists cannot fall out of step: `tool_specs` builds
@@ -3489,16 +3507,19 @@ async fn call_tool(
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::new(codes::INVALID_PARAMS, "tools/call requires a string 'name'"))?
         .to_string();
-    // Listing and answering agree: a tool this server did not list is a tool
-    // it does not have, so the same request fault an unknown name gets.
-    if TOOL_NAMES.contains(&name.as_str()) && !store.tool_set().serves(&name) {
-        return Err(RpcError::new(
-            codes::INVALID_PARAMS,
-            format!(
-                "unknown tool '{name}': this server serves the core tool set \
-(DEVMAP_MCP_TOOLS=core); the `devmap` CLI answers the same question"
-            ),
-        ));
+    // A tool that exists in the full surface (`TOOLS`) but is omitted in
+    // `ToolSet::Core` is reported as an in-band tool error (`isError: true`)
+    // naming the matching `devmap` CLI subcommand so the model can recover on
+    // the next turn. Truly unknown tool names fall through to `to_ipc_command`
+    // and still return JSON-RPC -32602 (`INVALID_PARAMS`).
+    if !store.tool_set().serves(&name) {
+        if let Some(cli_command) = cli_command_for_tool(&name) {
+            return Ok(tool_error(format!(
+                "tool '{name}' is not served by this server because it is running in core mode \
+(DEVMAP_MCP_TOOLS=core). Run `{cli_command}` via the `devmap` CLI instead, or use standalone \
+`devmap mcp` with the full tool set."
+            )));
+        }
     }
 
     let started = Instant::now();
@@ -6079,5 +6100,67 @@ mod cache_open_stat_and_poison_tests {
         let after_mid = slot.get().expect("fresh store after recover_from_poison");
         assert!(!Arc::ptr_eq(&before_mid, &after_mid));
         assert!(!after_mid.is_poisoned());
+    }
+
+    #[tokio::test]
+    async fn core_mode_returns_in_band_tool_error_with_cli_hint_for_all_non_core_tools() {
+        let scratch_dir = scratch("core-fallback");
+        let db = scratch_dir.0.join("devmap.sqlite");
+        let slot = Arc::new(StoreSlot::new(&db).with_tool_set(super::ToolSet::Core));
+
+        let non_core: Vec<&str> = super::TOOL_NAMES
+            .iter()
+            .copied()
+            .filter(|name| !super::CORE_TOOL_NAMES.contains(name))
+            .collect();
+        assert_eq!(non_core.len(), 17, "expected 17 non-core tools");
+
+        for tool_name in non_core {
+            let expected_cli = super::cli_command_for_tool(tool_name)
+                .expect("every declared tool must map to a CLI command");
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": {}}
+            })
+            .to_string();
+            let reply = handle_line(&slot, &frame)
+                .await
+                .expect("response frame for non-core tool");
+            assert!(
+                reply.get("error").is_none(),
+                "{tool_name} should return in-band tool error, not JSON-RPC error: {reply}"
+            );
+            assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+            let text = reply["result"]["content"][0]["text"]
+                .as_str()
+                .expect("error text");
+            assert!(
+                text.contains(&expected_cli),
+                "{tool_name} error must name `{expected_cli}`: {text}"
+            );
+            assert!(
+                text.contains("DEVMAP_MCP_TOOLS=core"),
+                "{tool_name} error must mention DEVMAP_MCP_TOOLS=core: {text}"
+            );
+        }
+
+        // Arbitrary unknown tool names still return JSON-RPC -32602.
+        let unknown_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "devmap_not_a_real_tool", "arguments": {}}
+        })
+        .to_string();
+        let unknown_reply = handle_line(&slot, &unknown_frame)
+            .await
+            .expect("response frame for unknown tool");
+        assert_eq!(
+            unknown_reply["error"]["code"],
+            json!(-32602),
+            "truly unknown tool must still return -32602: {unknown_reply}"
+        );
     }
 }
