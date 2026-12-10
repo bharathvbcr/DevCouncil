@@ -31,6 +31,7 @@ import (
 	"math"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
@@ -106,6 +107,10 @@ type Client struct {
 	maxOutput     int
 	maxListOutput int
 	maxStderr     int
+
+	healthMu        sync.Mutex
+	cachedHealth    *Health
+	cachedHealthBin string
 }
 
 // New builds a client with defaults.
@@ -118,7 +123,8 @@ func New(binary, root string) *Client {
 
 // Request is one search.
 type Request struct {
-	// Pattern is the regular expression to find.
+	// Pattern is the regular expression (or literal string when FixedStrings
+	// is true) to find.
 	Pattern string `json:"pattern"`
 	// Root is the repository. Set by Search from the client.
 	Root string `json:"root"`
@@ -130,6 +136,33 @@ type Request struct {
 	IncludeIgnored bool `json:"include_ignored,omitempty"`
 	// CaseInsensitive matches without regard to case.
 	CaseInsensitive bool `json:"case_insensitive,omitempty"`
+	// FixedStrings treats Pattern as a literal string instead of a regex.
+	FixedStrings bool `json:"fixed_strings,omitempty"`
+	// IncludeHidden searches non-ignored dotfiles and dot-directories.
+	IncludeHidden bool `json:"include_hidden,omitempty"`
+	// PreserveWhitespace preserves leading and interior line whitespace.
+	PreserveWhitespace bool `json:"preserve_whitespace,omitempty"`
+	// PrecomposeUnicode normalizes repository-relative paths to Unicode NFC.
+	PrecomposeUnicode bool `json:"precompose_unicode,omitempty"`
+	// MaxFileBytes skips files at or above this size. Zero means the default.
+	MaxFileBytes uint64 `json:"max_file_bytes,omitempty"`
+	// MaxLineBytes bounds rendered line length. Zero means the default.
+	MaxLineBytes int `json:"max_line_bytes,omitempty"`
+	// IncludeDevCouncil includes un-ignored .devcouncil/* project files.
+	IncludeDevCouncil bool `json:"include_devcouncil,omitempty"`
+	// IgnoreDotIgnore ignores .ignore files so they cannot override .gitignore.
+	IgnoreDotIgnore bool `json:"ignore_dot_ignore,omitempty"`
+	// IncludeGitTracked also searches regular files tracked in .git/index.
+	IncludeGitTracked bool `json:"include_git_tracked,omitempty"`
+}
+
+// SearchIndex describes candidate-index usage for a search reply.
+type SearchIndex struct {
+	Status        string `json:"status"`
+	Reason        string `json:"reason"`
+	FilesIndexed  int    `json:"files_indexed"`
+	FilesFiltered int    `json:"files_filtered"`
+	FilesStale    int    `json:"files_stale"`
 }
 
 // Match is one matching line.
@@ -166,11 +199,12 @@ func (s Skipped) Total() int {
 
 // Result is what the searcher returned.
 type Result struct {
-	OK      bool    `json:"ok"`
-	Error   string  `json:"error"`
-	Pattern string  `json:"pattern"`
-	Count   int     `json:"count"`
-	Matches []Match `json:"matches"`
+	OK            bool    `json:"ok"`
+	Error         string  `json:"error"`
+	SchemaVersion int     `json:"schema_version"`
+	Pattern       string  `json:"pattern"`
+	Count         int     `json:"count"`
+	Matches       []Match `json:"matches"`
 	// Truncated reports that the match limit stopped the walk early.
 	Truncated bool `json:"truncated"`
 	// Limit is the bound that did the stopping, present when Truncated is.
@@ -184,9 +218,10 @@ type Result struct {
 	// into either number would make a caller report missing coverage that was
 	// proved absent, and leaving it out entirely would make FilesSearched look
 	// like the searcher had gone blind over most of the tree.
-	FilesPruned        int     `json:"files_pruned"`
-	Skipped            Skipped `json:"skipped"`
-	IgnoreRulesApplied bool    `json:"ignore_rules_applied"`
+	FilesPruned        int         `json:"files_pruned"`
+	Index              SearchIndex `json:"index"`
+	Skipped            Skipped     `json:"skipped"`
+	IgnoreRulesApplied bool        `json:"ignore_rules_applied"`
 }
 
 // ErrNoBinary is returned when no searcher is configured or none can be found.
@@ -217,6 +252,12 @@ func call[Req, Resp any](
 // Every error here names a fault, and none of them is reachable by a search
 // that simply found nothing: that is a Result with Count zero.
 func (c *Client) Search(ctx context.Context, req Request) (*Result, error) {
+	if c == nil || c.Binary == "" {
+		return nil, ErrNoBinary
+	}
+	if err := c.checkSearchHealth(ctx, req); err != nil {
+		return nil, err
+	}
 	return call[Request, Result](ctx, c, "search", req, func(r *Request, root string) {
 		r.Root = root
 	})
@@ -318,6 +359,9 @@ func (c *Client) run(ctx context.Context, command string, req any, out any) erro
 func validate(out any) error {
 	switch reply := out.(type) {
 	case *Result:
+		if err := validSchemaVersion(reply.SchemaVersion); err != nil {
+			return err
+		}
 		if reply.Count != len(reply.Matches) {
 			return fmt.Errorf("searcher reported %d matches and sent %d", reply.Count, len(reply.Matches))
 		}
@@ -333,8 +377,20 @@ func validate(out any) error {
 		if reply.Truncated && reply.Limit < 1 {
 			return errors.New("searcher reported truncation without the limit that caused it")
 		}
+		for name, count := range map[string]int{
+			"index.files_indexed":  reply.Index.FilesIndexed,
+			"index.files_filtered": reply.Index.FilesFiltered,
+			"index.files_stale":    reply.Index.FilesStale,
+		} {
+			if count < 0 {
+				return fmt.Errorf("searcher reported %s = %d, which is not a count", name, count)
+			}
+		}
 		return validSkipped(reply.Skipped, reply.FilesSearched)
 	case *RankedResult:
+		if err := validSchemaVersion(reply.SchemaVersion); err != nil {
+			return err
+		}
 		if reply.Count != len(reply.Files) {
 			return fmt.Errorf("searcher reported %d ranked files and sent %d",
 				reply.Count, len(reply.Files))
@@ -388,6 +444,7 @@ func validate(out any) error {
 			"files_seen":        reply.FilesSeen,
 			"walk_errors":       reply.WalkErrors,
 			"lexical_unindexed": reply.LexicalUnindexed,
+			"index_postings":    reply.IndexPostings,
 		} {
 			if count < 0 {
 				return fmt.Errorf("ranking reported %s = %d, which is not a count", name, count)
@@ -429,6 +486,9 @@ func validate(out any) error {
 		}
 		return nil
 	case *IndexResult:
+		if err := validSchemaVersion(reply.SchemaVersion); err != nil {
+			return err
+		}
 		if reply.FilesIndexed > reply.FilesSeen {
 			return fmt.Errorf("index reported %d files indexed of %d seen",
 				reply.FilesIndexed, reply.FilesSeen)
@@ -489,6 +549,9 @@ func validate(out any) error {
 		}
 		return validLeftOut(reply.LexicalUnindexed, reply.LexicalUnindexedByClass)
 	case *ListResult:
+		if err := validSchemaVersion(reply.SchemaVersion); err != nil {
+			return err
+		}
 		if reply.Count != len(reply.Paths) {
 			return fmt.Errorf("searcher reported %d paths and sent %d", reply.Count, len(reply.Paths))
 		}
@@ -683,12 +746,27 @@ type ListRequest struct {
 	MaxResults int `json:"max_results,omitempty"`
 	// IncludeIgnored lists files the ignore rules would exclude.
 	IncludeIgnored bool `json:"include_ignored,omitempty"`
+	// IncludeHidden lists non-ignored dotfiles and dot-directories.
+	IncludeHidden bool `json:"include_hidden,omitempty"`
+	// IncludeOversized includes regular files regardless of MaxFileBytes.
+	IncludeOversized bool `json:"include_oversized,omitempty"`
+	// IncludeSymlinks includes symbolic links without following them.
+	IncludeSymlinks bool `json:"include_symlinks,omitempty"`
+	// PrecomposeUnicode normalizes repository-relative paths to Unicode NFC.
+	PrecomposeUnicode bool `json:"precompose_unicode,omitempty"`
+	// MaxFileBytes skips files at or above this size. Zero means the default.
+	MaxFileBytes uint64 `json:"max_file_bytes,omitempty"`
+	// IncludeDevCouncil includes un-ignored .devcouncil/* project files.
+	IncludeDevCouncil bool `json:"include_devcouncil,omitempty"`
+	// IgnoreDotIgnore ignores .ignore files so they cannot override .gitignore.
+	IgnoreDotIgnore bool `json:"ignore_dot_ignore,omitempty"`
 }
 
 // ListResult is the set of files a search would open.
 type ListResult struct {
 	OK                 bool     `json:"ok"`
 	Error              string   `json:"error"`
+	SchemaVersion      int      `json:"schema_version"`
 	Count              int      `json:"count"`
 	Paths              []string `json:"paths"`
 	Truncated          bool     `json:"truncated"`
@@ -705,6 +783,12 @@ type ListResult struct {
 // two readers of one repository, disagreeing, with no way for the agent
 // holding both answers to tell which was about the tree it was editing.
 func (c *Client) List(ctx context.Context, req ListRequest) (*ListResult, error) {
+	if c == nil || c.Binary == "" {
+		return nil, ErrNoBinary
+	}
+	if err := c.checkListHealth(ctx, req); err != nil {
+		return nil, err
+	}
 	return call[ListRequest, ListResult](ctx, c, "files", req, func(r *ListRequest, root string) {
 		r.Root = root
 	})
@@ -735,6 +819,7 @@ type IndexRequest struct {
 type IndexResult struct {
 	OK                 bool   `json:"ok"`
 	Error              string `json:"error"`
+	SchemaVersion      int    `json:"schema_version"`
 	Engine             string `json:"engine"`
 	FilesSeen          int    `json:"files_seen"`
 	FilesIndexed       int    `json:"files_indexed"`
@@ -796,13 +881,14 @@ type RankedFile struct {
 
 // RankedResult is one ranking.
 type RankedResult struct {
-	OK        bool         `json:"ok"`
-	Error     string       `json:"error"`
-	Query     string       `json:"query"`
-	Count     int          `json:"count"`
-	Files     []RankedFile `json:"files"`
-	Truncated bool         `json:"truncated"`
-	Limit     int          `json:"limit"`
+	OK            bool         `json:"ok"`
+	Error         string       `json:"error"`
+	SchemaVersion int          `json:"schema_version"`
+	Query         string       `json:"query"`
+	Count         int          `json:"count"`
+	Files         []RankedFile `json:"files"`
+	Truncated     bool         `json:"truncated"`
+	Limit         int          `json:"limit"`
 	// Vocabulary names the term space the ranking used, so a caller can tell
 	// a BM25 ranking from a learned one without asking a second question.
 	Vocabulary string `json:"vocabulary"`
@@ -831,10 +917,12 @@ type RankedResult struct {
 	// does not contain: unreadable, over the read bound, changed mid-read, over
 	// the per-document term cap, or missing from an imported encoding.
 	LexicalUnindexed int `json:"lexical_unindexed"`
-	TermsUnknown     int `json:"terms_unknown"`
-	TermsTotal       int `json:"terms_total"`
-	TermsDropped     int `json:"terms_dropped"`
-	StaleFiles       int `json:"stale_files"`
+	// IndexPostings is the number of postings in the ranked index.
+	IndexPostings int `json:"index_postings"`
+	TermsUnknown  int `json:"terms_unknown"`
+	TermsTotal    int `json:"terms_total"`
+	TermsDropped  int `json:"terms_dropped"`
+	StaleFiles    int `json:"stale_files"`
 }
 
 // Partial says, in a sentence a caller can put in front of a reader, that the
@@ -898,11 +986,46 @@ func (c *Client) Rank(ctx context.Context, req RankedRequest) (*RankedResult, er
 	})
 }
 
-// Available reports whether the searcher can be reached, by asking it to
-// identify itself rather than by the absence of an error.
-func (c *Client) Available(ctx context.Context) error {
+// HealthLimits reports the ceilings the searcher enforces on requests.
+type HealthLimits struct {
+	MaxResults     int `json:"max_results"`
+	MaxListResults int `json:"max_list_results"`
+}
+
+// HealthCapabilities reports the optional request flags this dcgrep build supports.
+type HealthCapabilities struct {
+	FixedStrings       bool `json:"fixed_strings"`
+	IncludeHidden      bool `json:"include_hidden"`
+	PreserveWhitespace bool `json:"preserve_whitespace"`
+	IncludeOversized   bool `json:"include_oversized"`
+	IncludeSymlinks    bool `json:"include_symlinks"`
+	PrecomposeUnicode  bool `json:"precompose_unicode"`
+	IncludeDevCouncil  bool `json:"include_devcouncil"`
+	IgnoreDotIgnore    bool `json:"ignore_dot_ignore"`
+	IncludeGitTracked  bool `json:"include_git_tracked"`
+}
+
+// Health is the full reply from `dcgrep health`.
+type Health struct {
+	OK                 bool               `json:"ok"`
+	ID                 string             `json:"id"`
+	Component          string             `json:"component"`
+	Version            string             `json:"version"`
+	Searcher           string             `json:"searcher"`
+	SchemaVersion      int                `json:"schema_version"`
+	Engine             string             `json:"engine"`
+	IndexEngine        string             `json:"index_engine"`
+	RankedEngines      []string           `json:"ranked_engines"`
+	RankedVocabularies []string           `json:"ranked_vocabularies"`
+	Limits             HealthLimits       `json:"limits"`
+	Capabilities       HealthCapabilities `json:"capabilities"`
+}
+
+// Health probes `dcgrep health`, validates the identity and schema version,
+// and caches the result on the client for runtime limit and capability checks.
+func (c *Client) Health(ctx context.Context) (*Health, error) {
 	if c == nil || c.Binary == "" {
-		return ErrNoBinary
+		return nil, ErrNoBinary
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -914,25 +1037,128 @@ func (c *Client) Available(ctx context.Context) error {
 	cmd.Stdout = stdout
 	cmd.WaitDelay = waitDelay
 	if runErr, timedOut := proc.RunBounded(ctx, cmd.Run); timedOut {
-		return errors.New("health probe timed out")
+		return nil, errors.New("health probe timed out")
 	} else if runErr != nil {
-		return runErr
+		return nil, runErr
 	}
 
-	var health struct {
-		OK            bool   `json:"ok"`
-		Searcher      string `json:"searcher"`
-		SchemaVersion int    `json:"schema_version"`
-	}
+	var health Health
 	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &health); err != nil {
-		return fmt.Errorf("unparseable health reply: %w", err)
+		return nil, fmt.Errorf("unparseable health reply: %w", err)
 	}
 	if !health.OK || health.Searcher != identity {
-		return fmt.Errorf("%s identified itself as %q, not %q", c.Binary, health.Searcher, identity)
+		return nil, fmt.Errorf("%s identified itself as %q, not %q", c.Binary, health.Searcher, identity)
 	}
 	if health.SchemaVersion != SchemaVersion {
-		return fmt.Errorf("%s speaks schema %d, this harness speaks %d",
+		return nil, fmt.Errorf("%s speaks schema %d, this harness speaks %d",
 			c.Binary, health.SchemaVersion, SchemaVersion)
+	}
+
+	c.healthMu.Lock()
+	c.cachedHealth = &health
+	c.cachedHealthBin = c.Binary
+	c.healthMu.Unlock()
+	return &health, nil
+}
+
+// Available reports whether the searcher can be reached, by asking it to
+// identify itself rather than by the absence of an error.
+func (c *Client) Available(ctx context.Context) error {
+	_, err := c.Health(ctx)
+	return err
+}
+
+func (c *Client) getCachedHealth() *Health {
+	c.healthMu.Lock()
+	defer c.healthMu.Unlock()
+	if c.cachedHealth != nil && c.cachedHealthBin == c.Binary {
+		return c.cachedHealth
+	}
+	return nil
+}
+
+func (c *Client) checkSearchHealth(ctx context.Context, req Request) error {
+	needsCap := req.FixedStrings || req.IncludeHidden || req.PreserveWhitespace ||
+		req.PrecomposeUnicode || req.IncludeDevCouncil || req.IgnoreDotIgnore ||
+		req.IncludeGitTracked
+	health := c.getCachedHealth()
+	if health == nil && needsCap {
+		var err error
+		health, err = c.Health(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	if health == nil {
+		return nil
+	}
+	if health.Limits.MaxResults > 0 && req.MaxResults > health.Limits.MaxResults {
+		return fmt.Errorf("search max_results %d exceeds searcher limit %d",
+			req.MaxResults, health.Limits.MaxResults)
+	}
+	checks := []struct {
+		requested bool
+		supported bool
+		name      string
+	}{
+		{req.FixedStrings, health.Capabilities.FixedStrings, "fixed_strings"},
+		{req.IncludeHidden, health.Capabilities.IncludeHidden, "include_hidden"},
+		{req.PreserveWhitespace, health.Capabilities.PreserveWhitespace, "preserve_whitespace"},
+		{req.PrecomposeUnicode, health.Capabilities.PrecomposeUnicode, "precompose_unicode"},
+		{req.IncludeDevCouncil, health.Capabilities.IncludeDevCouncil, "include_devcouncil"},
+		{req.IgnoreDotIgnore, health.Capabilities.IgnoreDotIgnore, "ignore_dot_ignore"},
+		{req.IncludeGitTracked, health.Capabilities.IncludeGitTracked, "include_git_tracked"},
+	}
+	for _, check := range checks {
+		if check.requested && !check.supported {
+			return fmt.Errorf("%s does not support search capability %q", c.Binary, check.name)
+		}
+	}
+	return nil
+}
+
+func (c *Client) checkListHealth(ctx context.Context, req ListRequest) error {
+	needsCap := req.IncludeHidden || req.IncludeOversized || req.IncludeSymlinks ||
+		req.PrecomposeUnicode || req.IncludeDevCouncil || req.IgnoreDotIgnore
+	health := c.getCachedHealth()
+	if health == nil && needsCap {
+		var err error
+		health, err = c.Health(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	if health == nil {
+		return nil
+	}
+	if health.Limits.MaxListResults > 0 && req.MaxResults > health.Limits.MaxListResults {
+		return fmt.Errorf("list max_results %d exceeds searcher limit %d",
+			req.MaxResults, health.Limits.MaxListResults)
+	}
+	checks := []struct {
+		requested bool
+		supported bool
+		name      string
+	}{
+		{req.IncludeHidden, health.Capabilities.IncludeHidden, "include_hidden"},
+		{req.IncludeOversized, health.Capabilities.IncludeOversized, "include_oversized"},
+		{req.IncludeSymlinks, health.Capabilities.IncludeSymlinks, "include_symlinks"},
+		{req.PrecomposeUnicode, health.Capabilities.PrecomposeUnicode, "precompose_unicode"},
+		{req.IncludeDevCouncil, health.Capabilities.IncludeDevCouncil, "include_devcouncil"},
+		{req.IgnoreDotIgnore, health.Capabilities.IgnoreDotIgnore, "ignore_dot_ignore"},
+	}
+	for _, check := range checks {
+		if check.requested && !check.supported {
+			return fmt.Errorf("%s does not support files capability %q", c.Binary, check.name)
+		}
+	}
+	return nil
+}
+
+func validSchemaVersion(version int) error {
+	if version != 0 && version != SchemaVersion {
+		return fmt.Errorf("searcher replied with schema %d, this harness speaks %d",
+			version, SchemaVersion)
 	}
 	return nil
 }

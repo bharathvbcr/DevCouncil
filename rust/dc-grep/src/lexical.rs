@@ -150,6 +150,8 @@ pub struct RankedHit {
 #[derive(Debug, Serialize)]
 pub struct RankedResponse {
     pub ok: bool,
+    /// Wire schema version, matching `dcgrep health`.
+    pub schema_version: u32,
     pub query: String,
     pub count: usize,
     pub files: Vec<RankedHit>,
@@ -398,6 +400,7 @@ pub fn ranked_search(request: &RankedRequest) -> Result<RankedResponse, String> 
 
     Ok(RankedResponse {
         ok: true,
+        schema_version: crate::SCHEMA_VERSION,
         query: request.query.clone(),
         count: files.len(),
         files,

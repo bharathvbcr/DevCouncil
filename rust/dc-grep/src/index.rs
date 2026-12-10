@@ -126,6 +126,8 @@ pub struct IndexRequest {
 #[derive(Debug, Serialize)]
 pub struct IndexResponse {
     pub ok: bool,
+    /// Wire schema version, matching `dcgrep health`.
+    pub schema_version: u32,
     pub engine: &'static str,
     /// Files the walk reached. The trigram index's ceiling does not end the
     /// walk — the ranked index goes on — so this counts past it; only the
@@ -623,6 +625,7 @@ fn build_with_limits(
     let mut evidence = FileEvidence::default();
     let mut response = IndexResponse {
         ok: true,
+        schema_version: crate::SCHEMA_VERSION,
         engine: "tgrep-core",
         files_seen: 0,
         files_indexed: 0,

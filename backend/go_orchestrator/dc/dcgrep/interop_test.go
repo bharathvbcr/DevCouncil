@@ -1,6 +1,7 @@
 package dcgrep
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -259,6 +260,217 @@ func TestTheLearnedTierWorksEndToEndAcrossTheBoundary(t *testing.T) {
 	}
 	if len(again.Files) != 2 || again.Files[0].Path != "src/alpha.go" {
 		t.Fatalf("a refused build disturbed the published index: %+v", again.Files)
+	}
+}
+
+func strictDecode(t *testing.T, label string, raw []byte, dst any) {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		t.Fatalf("%s strict decode failed (wire drift): %v\nraw: %s", label, err, string(raw))
+	}
+}
+
+func injectUnknownField(t *testing.T, raw []byte) []byte {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("unmarshal for unknown-field injection: %v", err)
+	}
+	m["unmodeled_wire_field"] = true
+	mutated, err := json.Marshal(m)
+	if err != nil {
+		t.Fatalf("marshal mutated payload: %v", err)
+	}
+	return mutated
+}
+
+func runLiveRaw(t *testing.T, subcommand string, req any) []byte {
+	t.Helper()
+	cmd := exec.Command(testsupport.DCGrep(t), subcommand)
+	if req != nil {
+		body, err := json.Marshal(req)
+		if err != nil {
+			t.Fatalf("marshal %s request: %v", subcommand, err)
+		}
+		cmd.Stdin = bytes.NewReader(body)
+	}
+	raw, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("dcgrep %s failed: %v", subcommand, err)
+	}
+	return bytes.TrimSpace(raw)
+}
+
+// TestStrictWireRoundTripAgainstLiveBinary verifies that every field emitted by
+// the live `dcgrep` binary on health, search, files, index, and rank decodes
+// cleanly under DisallowUnknownFields, and that any unmodeled field is rejected.
+func TestStrictWireRoundTripAgainstLiveBinary(t *testing.T) {
+	root := scratchRepo(t, map[string]string{
+		"src/alpha.go": "package alpha\n// needle_alpha\n",
+		"src/beta.go":  "package beta\n// needle_beta\n",
+		".hidden.txt":  "needle_hidden\n",
+	})
+
+	// 1. health
+	healthRaw := runLiveRaw(t, "health", nil)
+	var health Health
+	strictDecode(t, "health", healthRaw, &health)
+	if !health.OK || health.SchemaVersion != SchemaVersion || health.Searcher != identity {
+		t.Fatalf("unexpected health reply: %+v", health)
+	}
+	if dec := json.NewDecoder(bytes.NewReader(injectUnknownField(t, healthRaw))); func() error {
+		dec.DisallowUnknownFields()
+		var h Health
+		return dec.Decode(&h)
+	}() == nil {
+		t.Fatal("health strict decoder must reject unknown fields")
+	}
+
+	// 2. index
+	indexRaw := runLiveRaw(t, "index", IndexRequest{Root: root})
+	var idx IndexResult
+	strictDecode(t, "index", indexRaw, &idx)
+	if !idx.OK || idx.SchemaVersion != SchemaVersion || idx.FilesIndexed < 2 {
+		t.Fatalf("unexpected index reply: %+v", idx)
+	}
+	if dec := json.NewDecoder(bytes.NewReader(injectUnknownField(t, indexRaw))); func() error {
+		dec.DisallowUnknownFields()
+		var out IndexResult
+		return dec.Decode(&out)
+	}() == nil {
+		t.Fatal("index strict decoder must reject unknown fields")
+	}
+
+	// 3. search (both non-truncated and truncated)
+	for _, maxResults := range []int{0, 1} {
+		searchRaw := runLiveRaw(t, "search", Request{
+			Root:               root,
+			Pattern:            "needle_",
+			MaxResults:         maxResults,
+			FixedStrings:       true,
+			IncludeHidden:      true,
+			PreserveWhitespace: true,
+		})
+		var res Result
+		strictDecode(t, "search", searchRaw, &res)
+		if !res.OK || res.SchemaVersion != SchemaVersion || res.Index.Status == "" {
+			t.Fatalf("unexpected search reply (max_results=%d): %+v", maxResults, res)
+		}
+		if dec := json.NewDecoder(bytes.NewReader(injectUnknownField(t, searchRaw))); func() error {
+			dec.DisallowUnknownFields()
+			var out Result
+			return dec.Decode(&out)
+		}() == nil {
+			t.Fatal("search strict decoder must reject unknown fields")
+		}
+	}
+
+	// 4. files (both non-truncated and truncated)
+	for _, maxResults := range []int{0, 1} {
+		listRaw := runLiveRaw(t, "files", ListRequest{
+			Root:             root,
+			MaxResults:       maxResults,
+			IncludeHidden:    true,
+			IncludeOversized: true,
+			IncludeSymlinks:  true,
+		})
+		var list ListResult
+		strictDecode(t, "files", listRaw, &list)
+		if !list.OK || list.SchemaVersion != SchemaVersion {
+			t.Fatalf("unexpected files reply (max_results=%d): %+v", maxResults, list)
+		}
+		if dec := json.NewDecoder(bytes.NewReader(injectUnknownField(t, listRaw))); func() error {
+			dec.DisallowUnknownFields()
+			var out ListResult
+			return dec.Decode(&out)
+		}() == nil {
+			t.Fatal("files strict decoder must reject unknown fields")
+		}
+	}
+
+	// 5. rank (both non-truncated and truncated)
+	for _, maxResults := range []int{0, 1} {
+		rankRaw := runLiveRaw(t, "rank", RankedRequest{
+			Root:       root,
+			Query:      "needle alpha beta",
+			MaxResults: maxResults,
+		})
+		var ranked RankedResult
+		strictDecode(t, "rank", rankRaw, &ranked)
+		if !ranked.OK || ranked.SchemaVersion != SchemaVersion || ranked.IndexPostings <= 0 {
+			t.Fatalf("unexpected rank reply (max_results=%d): %+v", maxResults, ranked)
+		}
+		if dec := json.NewDecoder(bytes.NewReader(injectUnknownField(t, rankRaw))); func() error {
+			dec.DisallowUnknownFields()
+			var out RankedResult
+			return dec.Decode(&out)
+		}() == nil {
+			t.Fatal("rank strict decoder must reject unknown fields")
+		}
+	}
+}
+
+// TestRuntimeHealthLimitsAndCapabilitiesEnforcement verifies that Search and
+// List enforce health-reported limits and capabilities at runtime.
+func TestRuntimeHealthLimitsAndCapabilitiesEnforcement(t *testing.T) {
+	ctx := context.Background()
+	root := scratchRepo(t, map[string]string{
+		"a.txt":       "needle (a+)+\n",
+		".hidden.txt": "needle hidden\n",
+	})
+
+	// Live binary: limits enforced after Health(), and new options work.
+	client := realClient(t, root)
+	health, err := client.Health(ctx)
+	if err != nil {
+		t.Fatalf("health: %v", err)
+	}
+	if _, err := client.Search(ctx, Request{
+		Pattern:    "needle",
+		MaxResults: health.Limits.MaxResults + 1,
+	}); err == nil || !strings.Contains(err.Error(), "exceeds searcher limit") {
+		t.Fatalf("expected search limit error, got %v", err)
+	}
+	if _, err := client.List(ctx, ListRequest{
+		MaxResults: health.Limits.MaxListResults + 1,
+	}); err == nil || !strings.Contains(err.Error(), "exceeds searcher limit") {
+		t.Fatalf("expected list limit error, got %v", err)
+	}
+
+	res, err := client.Search(ctx, Request{
+		Pattern:       "(a+)+",
+		FixedStrings:  true,
+		IncludeHidden: true,
+	})
+	if err != nil {
+		t.Fatalf("search with fixed_strings+include_hidden: %v", err)
+	}
+	if res.Count != 1 || res.Index.Status == "" || res.SchemaVersion != SchemaVersion {
+		t.Fatalf("unexpected search result: %+v", res)
+	}
+
+	// Fake binary missing capabilities must refuse capability-gated requests.
+	limitedBin := fake(t, "limited.sh", `#!/bin/sh
+if [ "$1" = "health" ]; then
+  echo '{"ok":true,"searcher":"dc-grep","schema_version":1,"limits":{"max_results":10,"max_list_results":20},"capabilities":{"fixed_strings":false,"include_hidden":false,"include_oversized":false}}'
+  exit 0
+fi
+echo '{"ok":true,"count":0,"matches":[],"paths":[]}'
+`)
+	limited := New(limitedBin, root)
+	if _, err := limited.Search(ctx, Request{Pattern: "x", FixedStrings: true}); err == nil ||
+		!strings.Contains(err.Error(), "fixed_strings") {
+		t.Fatalf("expected unsupported fixed_strings error, got %v", err)
+	}
+	if _, err := limited.List(ctx, ListRequest{IncludeOversized: true}); err == nil ||
+		!strings.Contains(err.Error(), "include_oversized") {
+		t.Fatalf("expected unsupported include_oversized error, got %v", err)
+	}
+	if _, err := limited.Search(ctx, Request{Pattern: "x", MaxResults: 11}); err == nil ||
+		!strings.Contains(err.Error(), "exceeds searcher limit") {
+		t.Fatalf("expected search limit error on limited binary, got %v", err)
 	}
 }
 

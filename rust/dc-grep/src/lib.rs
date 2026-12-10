@@ -305,6 +305,8 @@ pub struct Response {
     /// `{"ok":false,"error":...}` — so no caller can read a zero count out of
     /// a search that never ran.
     pub ok: bool,
+    /// Wire schema version, matching `dcgrep health`.
+    pub schema_version: u32,
     pub pattern: String,
     pub count: usize,
     pub matches: Vec<Hit>,
@@ -674,6 +676,7 @@ pub fn search(request: &Request) -> Result<Response, String> {
 
     Ok(Response {
         ok: true,
+        schema_version: SCHEMA_VERSION,
         pattern: request.pattern.clone(),
         count: matches.len(),
         matches,
@@ -733,6 +736,8 @@ pub struct ListRequest {
 #[derive(Debug, Serialize)]
 pub struct ListResponse {
     pub ok: bool,
+    /// Wire schema version, matching `dcgrep health`.
+    pub schema_version: u32,
     pub count: usize,
     pub paths: Vec<String>,
     #[serde(skip_serializing_if = "is_false")]
@@ -791,6 +796,7 @@ pub fn list_files(request: &ListRequest) -> Result<ListResponse, String> {
     if apply_ignore_rules && has_git_root && target_inside_nested_git(&root, &target) {
         return Ok(ListResponse {
             ok: true,
+            schema_version: SCHEMA_VERSION,
             count: 0,
             paths: Vec::new(),
             truncated: false,
@@ -868,6 +874,7 @@ pub fn list_files(request: &ListRequest) -> Result<ListResponse, String> {
 
     Ok(ListResponse {
         ok: true,
+        schema_version: SCHEMA_VERSION,
         count: paths.len(),
         paths,
         truncated,
