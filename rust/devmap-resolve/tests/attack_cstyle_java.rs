@@ -1135,6 +1135,7 @@ fn a_synthetic_bare_call_named_like_a_class_is_not_a_constructor() {
         caller_symbol: Some("q/Use.java::Use.f".into()),
         callee_name: "Thing".into(),
         receiver_expr: None,
+        receiver_chain: None,
         span: Span {
             start_byte: at,
             end_byte: at + 1,

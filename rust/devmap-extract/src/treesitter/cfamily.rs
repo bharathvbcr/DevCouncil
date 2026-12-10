@@ -1852,6 +1852,7 @@ pub(super) fn extract_c_family_call(
         caller_symbol: enclosing_callable_qualified(node, source, file_symbol_name),
         callee_name,
         receiver_expr,
+        receiver_chain: None,
         span,
     });
 }
@@ -1976,6 +1977,7 @@ pub(super) fn extract_c_macro_body_calls(
             caller_symbol: Some(caller.clone()),
             callee_name: callee,
             receiver_expr: receiver,
+            receiver_chain: None,
             span: span.clone(),
         });
     }

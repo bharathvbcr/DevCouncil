@@ -503,6 +503,9 @@ pub struct Resolver {
     /// (or a base) uniquely declares — if so, a `ReceiverType` edge would claim
     /// a runtime target the subtype can steal.
     subtypes: BTreeMap<(LangFamily, String), BTreeSet<String>>,
+    /// Ruby module inclusion edges (`include M` / `prepend M` from `heritage.rs`):
+    /// `module name` → indexed classes/modules that include or prepend it.
+    ruby_mixin_includers: BTreeMap<String, BTreeSet<String>>,
     /// Per-file local import name → (target file, exported symbol) for import-scoped calls (G6).
     import_bindings: BTreeMap<String, BTreeMap<String, (String, String)>>,
     /// Indexed files each C-family file directly `#include`s / `#import`s.
@@ -1015,6 +1018,7 @@ impl Resolver {
             python_scoped_import_bindings: BTreeMap::new(),
             python_ambiguous_scoped_imports: BTreeSet::new(),
             subtypes: BTreeMap::new(),
+            ruby_mixin_includers: BTreeMap::new(),
             import_bindings: BTreeMap::new(),
             cstyle_included_files: BTreeMap::new(),
             value_imports: BTreeMap::new(),

@@ -44,7 +44,12 @@ use super::*;
 /// held through `Arc`/`Rc`/`Box` no longer binds the operand's method for a
 /// call the wrapper answers itself (`Arc::clone`), and a local bound by a
 /// clone has the type of what it cloned.
-pub const RESOLUTION_REUSE_EPOCH: &str = "9";
+/// 10: interface-only dispatch (`protocol_dispatch`) for Java, C#, CStyle, and
+/// PHP, dedicated Ruby mixin dispatch (`ruby_mixin_dispatch`) over module
+/// inclusion edges with test-only implementer filtering, structured Java/C#
+/// receiver chains (`ValueChain` vs `TypeQualifier`), and cross-file
+/// `field_type_through` across all five languages.
+pub const RESOLUTION_REUSE_EPOCH: &str = "10";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -743,14 +748,29 @@ impl Resolver {
                                     inner,
                                 )
                             });
-                        if let Some(class_type) = match call_result {
-                            Some(result_type) => result_type,
-                            None => self.receiver_type_for(
+                        let receiver_chain = call.receiver_chain.as_ref();
+                        let is_type_qualifier_chain = receiver_chain.is_some_and(|chain| {
+                            chain.kind == devmap_extract::model::ReceiverChainKind::TypeQualifier
+                        });
+                        if let Some(class_type) = if is_type_qualifier_chain {
+                            None
+                        } else if let Some(chain) = receiver_chain {
+                            self.resolve_structured_receiver_chain(
                                 &ext.file_path,
                                 call.caller_symbol.as_deref(),
-                                recv,
+                                chain,
                                 site_binding,
-                            ),
+                            )
+                        } else {
+                            match call_result {
+                                Some(result_type) => result_type,
+                                None => self.receiver_type_for(
+                                    &ext.file_path,
+                                    call.caller_symbol.as_deref(),
+                                    recv,
+                                    site_binding,
+                                ),
+                            }
                         }
                             .filter(|_| family.admits(family))
                             .and_then(|ty| {
@@ -856,12 +876,34 @@ impl Resolver {
                                     // fanning out from that text would reach a
                                     // namesake protocol's conformer (SwiftUI's
                                     // `View`): the chain gets the direct edge only.
-                                    LangFamily::Swift | LangFamily::Rust | LangFamily::JsTs => (!(family
+                                    LangFamily::Swift
+                                    | LangFamily::Rust
+                                    | LangFamily::JsTs
+                                    | LangFamily::Java
+                                    | LangFamily::CSharp
+                                    | LangFamily::CStyle
+                                    | LangFamily::Php => (!(family
                                         == LangFamily::Swift
                                         && Self::swift_call_chain_split(recv).is_some()))
                                     .then(|| self.protocol_dispatch(family, &ext.file_path, &class_type, &call.callee_name))
                                     .flatten()
                                     .map(|(direct, targets)| {
+                                            self.dispatch_through_interface(
+                                                ext,
+                                                call,
+                                                &mut edges,
+                                                &class_type,
+                                                direct,
+                                                targets,
+                                            )
+                                        }),
+                                    LangFamily::Ruby => self
+                                        .ruby_mixin_dispatch(
+                                            &ext.file_path,
+                                            &class_type,
+                                            &call.callee_name,
+                                        )
+                                        .map(|(direct, targets)| {
                                             self.dispatch_through_interface(
                                                 ext,
                                                 call,
@@ -1216,7 +1258,18 @@ impl Resolver {
                     // typed-receiver map cannot join them; the package headers
                     // and the member's own declaration can.
                     if resolution.is_none() && (family == LangFamily::Kotlin || ext.language == "java") {
-                        if let Some(recv) = call.receiver_expr.as_deref() {
+                        let qualified_recv = call
+                            .receiver_chain
+                            .as_ref()
+                            .filter(|chain| {
+                                chain.kind
+                                    == devmap_extract::model::ReceiverChainKind::TypeQualifier
+                            })
+                            .map(|chain| chain.segments.join("."));
+                        if let Some(recv) = qualified_recv
+                            .as_deref()
+                            .or(call.receiver_expr.as_deref())
+                        {
                             if let Some((target_file, target_symbol)) =
                                 self.jvm_qualified_member(&ext.file_path, recv, &call.callee_name)
                             {
@@ -1689,7 +1742,18 @@ impl Resolver {
                     // run before Rung 2d so aliases and namespace-qualified receivers
                     // bind cleanly instead of falling through to bare type lookup.
                     if resolution.is_none() && family == LangFamily::CSharp {
-                        if let Some(recv) = call.receiver_expr.as_deref() {
+                        let qualified_recv = call
+                            .receiver_chain
+                            .as_ref()
+                            .filter(|chain| {
+                                chain.kind
+                                    == devmap_extract::model::ReceiverChainKind::TypeQualifier
+                            })
+                            .map(|chain| chain.segments.join("."));
+                        if let Some(recv) = qualified_recv
+                            .as_deref()
+                            .or(call.receiver_expr.as_deref())
+                        {
                             match self.resolve_csharp_qualified_call(ext, call, recv) {
                                 csharp_using::CSharpQualifiedVerdict::Bind(found) => {
                                     resolution = Some(Arc::new(found));

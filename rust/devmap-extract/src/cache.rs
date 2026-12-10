@@ -957,7 +957,12 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// them are removed. The grammar identity in the cache key already moves
 /// with the crate; the number moves too because the repair pass a v108 row
 /// went through no longer exists.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "109";
+/// v110 adds optional structured receiver chain metadata (`ReceiverChain`) on
+/// `ExtractedCall` so Java `field_access` and C# `member_access_expression`
+/// record nested value/field chains separately from package or namespace
+/// qualifiers, and captures Ruby instance-variable constructor assignments
+/// (`@field = Type.new`) for cross-file field resolution.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "110";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

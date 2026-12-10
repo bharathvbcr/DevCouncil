@@ -517,6 +517,7 @@ pub(super) fn rust_collect_implicit_calls(
                 caller_symbol: enclosing_callable_qualified(node, source, file_symbol_name),
                 callee_name: callee.to_string(),
                 receiver_expr: Some(receiver),
+                receiver_chain: None,
                 span: node_span(node),
             });
         }
@@ -667,6 +668,7 @@ pub(super) fn rust_collect_try_conversions(
                             ),
                             callee_name: "from".to_string(),
                             receiver_expr: Some(error.clone()),
+                            receiver_chain: None,
                             span: node_span(node),
                         });
                     }
@@ -784,6 +786,7 @@ pub(super) fn rust_calls_through_fn_pointer_items(
                 caller_symbol: call.caller_symbol.clone(),
                 callee_name,
                 receiver_expr,
+                receiver_chain: None,
                 span: call.span.clone(),
             })
         })
@@ -938,6 +941,7 @@ pub(super) fn rust_expand_local_macros(
                 caller_symbol: caller.clone(),
                 callee_name: callee_name.clone(),
                 receiver_expr,
+                receiver_chain: None,
                 span,
             });
         }
