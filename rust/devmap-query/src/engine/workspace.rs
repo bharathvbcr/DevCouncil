@@ -663,6 +663,39 @@ impl ImportProviders {
         }
         out
     }
+
+    /// Prefix patterns that could match an import from `from_repo` into any
+    /// repository matching `target_repo_filter`, for indexed SQL range scans.
+    pub(crate) fn prefix_filter_for(
+        &self,
+        from_repo: &str,
+        target_repo_filter: impl Fn(&str) -> bool,
+    ) -> crate::workspace_index::ImportPrefixFilter {
+        let mut module_prefixes: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        for (repo, decl) in &self.declared {
+            if repo != from_repo && target_repo_filter(repo) && !decl.prefix.is_empty() {
+                module_prefixes.insert(decl.prefix.clone());
+            }
+        }
+        let mut rust_spellings: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        if let Some((_, links)) = self.rust.get(from_repo) {
+            for link in links {
+                if link.to_repo != from_repo && target_repo_filter(&link.to_repo) {
+                    for spelling in &link.spellings {
+                        if !spelling.is_empty() {
+                            rust_spellings.insert(spelling.clone());
+                        }
+                    }
+                }
+            }
+        }
+        crate::workspace_index::ImportPrefixFilter {
+            module_prefixes: module_prefixes.into_iter().collect(),
+            rust_spellings: rust_spellings.into_iter().collect(),
+        }
+    }
 }
 
 /// Whether `specifier` is satisfied by a module named `prefix`.
@@ -718,6 +751,12 @@ pub fn link_candidates(
     // entry point.
     let mut entry_names: Vec<(String, String, String, Option<String>)> = Vec::new();
 
+    // Open the materialized workspace index cache strictly read-only if present
+    // and valid; any missing, refused, or stale repo falls back to live reads.
+    let cache_reader =
+        crate::workspace_index::WorkspaceIndexReader::open_read_only(workspace.manifest_path());
+    let mut cached_repos: Vec<String> = Vec::new();
+
     for entry in &workspace.entries {
         let repo_name = entry.spec.name.as_str();
         // A repository whose store is missing, refused or will not open
@@ -745,6 +784,63 @@ pub fn link_candidates(
                 reason: reason.clone(),
             });
         }
+
+        // Cache-hit fast path: verify the cached stamp matches this admitted
+        // repository's live (root, db, generation_id, pending_count) and query
+        // only matching cross-repo imports + Metal entry points from SQLite
+        // without opening or decompressing `file_payloads` in the sibling store.
+        let cache_hit = cache_reader.as_ref().and_then(|reader| {
+            reader
+                .repo_stamp_matches(
+                    repo_name,
+                    &opened.resolved_root,
+                    &opened.db_path,
+                    opened.latest_generation,
+                    opened.pending_count,
+                )
+                .map(|_| reader)
+        });
+        if let Some(reader) = cache_hit {
+            let prefix_filter = providers.prefix_filter_for(repo_name, |_| true);
+            if let (Ok(cached_eps), Ok(cached_imports)) = (
+                reader.metal_entry_points(repo_name),
+                reader.imports_matching_prefixes(repo_name, &prefix_filter),
+            ) {
+                for (file_path, name, qualified_name) in cached_eps {
+                    entry_points.entry(name).or_default().push((
+                        repo_name.to_string(),
+                        file_path,
+                        qualified_name,
+                    ));
+                }
+                for item in cached_imports {
+                    let specifier = item.import.module_specifier.trim();
+                    if specifier.is_empty() || specifier.starts_with('.') {
+                        continue;
+                    }
+                    for Provision {
+                        repo: to_repo,
+                        evidence,
+                        ..
+                    } in providers.providers_of(repo_name, &item.file_path, specifier)
+                    {
+                        candidates.push(LinkCandidate {
+                            kind: LinkKind::Import,
+                            from_repo: repo_name.to_string(),
+                            from_file: item.file_path.clone(),
+                            module_specifier: specifier.to_string(),
+                            to_repo: to_repo.to_string(),
+                            evidence: evidence.to_string(),
+                            from_symbol: None,
+                            to_symbol: None,
+                        });
+                    }
+                }
+                cached_repos.push(repo_name.to_string());
+                continue;
+            }
+        }
+
         // A store that opens but whose extractions will not decode is the same
         // kind of hole as one that will not open. `?` here failed the whole
         // workspace answer for one damaged repository, discarding the links
@@ -822,6 +918,30 @@ pub fn link_candidates(
                         from_symbol: None,
                         to_symbol: None,
                     });
+                }
+            }
+        }
+    }
+
+    // For cache-backed repositories, only query `entry_name_refs` for Metal
+    // entry points that actually exist uniquely in the workspace.
+    if !entry_points.is_empty() {
+        if let Some(reader) = &cache_reader {
+            for (ep_name, declarers) in &entry_points {
+                if declarers.len() != 1 {
+                    continue;
+                }
+                for repo_name in &cached_repos {
+                    if let Ok(refs) = reader.entry_name_refs_for(repo_name, ep_name) {
+                        for (from_file, from_symbol) in refs {
+                            entry_names.push((
+                                repo_name.clone(),
+                                from_file,
+                                ep_name.clone(),
+                                from_symbol,
+                            ));
+                        }
+                    }
                 }
             }
         }

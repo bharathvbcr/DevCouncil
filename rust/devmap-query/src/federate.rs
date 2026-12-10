@@ -534,6 +534,7 @@ pub(crate) struct OpenedRepo {
     /// The full status, under [`Freshness::WalkTree`].
     pub(crate) status: Option<devmap_store::StoreStatus>,
     pub(crate) latest_generation: u32,
+    pub(crate) pending_count: usize,
     pub(crate) staleness_reason: Option<String>,
 }
 
@@ -959,6 +960,7 @@ fn open_repo_readonly(
         store,
         status,
         latest_generation,
+        pending_count: pending,
         staleness_reason,
     })
 }
@@ -974,6 +976,12 @@ pub fn federate_status_with_opts(
     opts: FederateOptions,
 ) -> Result<FederatedStatusReport> {
     let workspace = OpenedWorkspace::from_manifest(workspace_path, &opts, Freshness::WalkTree)?;
+    Ok(federate_status_in(&workspace))
+}
+
+/// [`federate_status_with_opts`] over a workspace the caller already opened —
+/// with the freshness and [`WorkspaceBound`] it chose.
+pub fn federate_status_in(workspace: &OpenedWorkspace) -> FederatedStatusReport {
     let repos = workspace.status_rows();
     let degraded: Vec<FederatedDegradedRepo> = repos
         .iter()
@@ -989,15 +997,15 @@ pub fn federate_status_with_opts(
     // queried *and* degraded.
     let queried = repos.iter().filter(|row| row.generation.is_some()).count();
     let walk_incomplete = !degraded.is_empty() || queried == 0;
-    Ok(FederatedStatusReport {
-        workspace_path: workspace_path.display().to_string(),
+    FederatedStatusReport {
+        workspace_path: workspace.manifest_path().display().to_string(),
         root_confinement: workspace.root_confinement.clone(),
         repos_total: workspace.repos_total(),
         repos_queried: queried,
         repos_degraded: degraded,
         walk_incomplete,
         repos,
-    })
+    }
 }
 
 fn bare_symbol_name(target: &str) -> &str {
@@ -1024,7 +1032,7 @@ fn bare_symbol_name(target: &str) -> &str {
 /// found no Python definition at all, so every Python caller, however well its
 /// import was proven, was reported as a namesake. A leading underscore is the
 /// language's own "not for importers" mark, and is honoured.
-fn importable(
+pub(crate) fn importable(
     ext: &devmap_extract::model::Extraction,
     sym: &devmap_extract::model::ExtractedSymbol,
 ) -> bool {
@@ -1177,6 +1185,140 @@ fn target_aliases(
     aliases
 }
 
+/// Reconstruct only the [`ScanFile`] entries needed by step 2 of
+/// [`federate_impact_in`] for one cache-backed repository using indexed SQLite
+/// lookups on `.devmap/workspace_index.sqlite`.
+fn load_cached_scan_files(
+    reader: &crate::workspace_index::WorkspaceIndexReader,
+    repo_name: &str,
+    target: &str,
+    bare: &str,
+    providers: &crate::engine::ImportProviders,
+    defining_repo_names: &BTreeSet<String>,
+) -> Result<Vec<ScanFile>> {
+    use crate::workspace_index::{index_bare_key, CachedSymbolRef};
+
+    let mut files: BTreeMap<String, ScanFile> = BTreeMap::new();
+    let mut seen_import_ids: BTreeSet<i64> = BTreeSet::new();
+
+    // 1. Imports that explicitly name `bare` (or have `bare` as module tail).
+    let named_imports = reader.imports_naming_bare(repo_name, bare)?;
+    for item in named_imports {
+        if !seen_import_ids.insert(item.id) {
+            continue;
+        }
+        let entry = files
+            .entry(item.file_path.clone())
+            .or_insert_with(|| ScanFile {
+                file_path: item.file_path,
+                language: item.language,
+                imports: Vec::new(),
+                calls: Vec::new(),
+                references: Vec::new(),
+                reexports: 0,
+            });
+        entry.imports.push(item.import);
+    }
+
+    // 2. Imports whose module specifier can reach any defining repository.
+    if !defining_repo_names.is_empty() {
+        let filter = providers.prefix_filter_for(repo_name, |r| defining_repo_names.contains(r));
+        let provider_imports = reader.imports_matching_prefixes(repo_name, &filter)?;
+        for item in provider_imports {
+            if !seen_import_ids.insert(item.id) {
+                continue;
+            }
+            let entry = files
+                .entry(item.file_path.clone())
+                .or_insert_with(|| ScanFile {
+                    file_path: item.file_path,
+                    language: item.language,
+                    imports: Vec::new(),
+                    calls: Vec::new(),
+                    references: Vec::new(),
+                    reexports: 0,
+                });
+            entry.imports.push(item.import);
+        }
+    }
+
+    // Collect local aliases per file and the distinct bare keys to query in `symbol_refs`.
+    let mut file_aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut ref_bare_keys: BTreeSet<String> = BTreeSet::new();
+    ref_bare_keys.insert(bare.to_string());
+    for (file_path, scan_file) in &files {
+        let aliases = target_aliases(&scan_file.imports, target, bare);
+        if !aliases.is_empty() {
+            for alias in &aliases {
+                let k = index_bare_key(alias);
+                if !k.is_empty() {
+                    ref_bare_keys.insert(k.to_string());
+                }
+            }
+            file_aliases.insert(file_path.clone(), aliases);
+        }
+    }
+
+    // 3. Calls and non-call references matching `bare` or any discovered alias.
+    for key in &ref_bare_keys {
+        let refs = reader.symbol_refs_by_bare(repo_name, key)?;
+        for item in refs {
+            match item {
+                CachedSymbolRef::Call {
+                    file_path,
+                    language,
+                    call,
+                } => {
+                    let wanted = name_matches_target(&call.callee_name, target, bare)
+                        || file_aliases.get(&file_path).is_some_and(|aliases| {
+                            aliases
+                                .iter()
+                                .any(|a| name_matches_target(&call.callee_name, a, a))
+                        });
+                    if !wanted {
+                        continue;
+                    }
+                    let entry = files.entry(file_path.clone()).or_insert_with(|| ScanFile {
+                        file_path,
+                        language,
+                        imports: Vec::new(),
+                        calls: Vec::new(),
+                        references: Vec::new(),
+                        reexports: 0,
+                    });
+                    entry.calls.push(call);
+                }
+                CachedSymbolRef::Reference {
+                    file_path,
+                    language,
+                    reference,
+                } => {
+                    let wanted = name_matches_target(&reference.name, target, bare)
+                        || file_aliases.get(&file_path).is_some_and(|aliases| {
+                            aliases
+                                .iter()
+                                .any(|a| name_matches_target(&reference.name, a, a))
+                        });
+                    if !wanted {
+                        continue;
+                    }
+                    let entry = files.entry(file_path.clone()).or_insert_with(|| ScanFile {
+                        file_path,
+                        language,
+                        imports: Vec::new(),
+                        calls: Vec::new(),
+                        references: Vec::new(),
+                        reexports: 0,
+                    });
+                    entry.references.push(reference);
+                }
+            }
+        }
+    }
+
+    Ok(files.into_values().collect())
+}
+
 /// Find cross-repo references, imports, and namesakes matching `target` across
 /// sibling repositories declared in `workspace_path` with explicit root-confinement options.
 pub fn federate_impact_with_opts(
@@ -1214,10 +1356,34 @@ pub fn federate_impact_in(
 
     let mut repos_degraded: Vec<FederatedDegradedRepo> = Vec::new();
     let mut repos_unexamined: Vec<String> = Vec::new();
+
+    // Open the materialized workspace index cache strictly read-only if present
+    // and valid. Unusual targets whose `bare` name contains a path/member
+    // delimiter fall back to live reads so indexed `bare_name` lookups stay exact.
+    let cache_eligible = !bare.contains([':', '.', '/']);
+    let cache_reader = if cache_eligible {
+        crate::workspace_index::WorkspaceIndexReader::open_read_only(workspace.manifest_path())
+    } else {
+        None
+    };
+
+    enum QueriedRepo<'a> {
+        Live {
+            entry: &'a WorkspaceEntry,
+            resolved_root: PathBuf,
+            files: Vec<ScanFile>,
+        },
+        Cached {
+            entry: &'a WorkspaceEntry,
+            resolved_root: PathBuf,
+            dynamic_import_count: usize,
+        },
+    }
+
     // Step 1, one repository at a time with full freshness, keeping only what
     // defines the target. Holding every repository's extractions at once peaked
     // at 5 GB over a 21-repository registry.
-    let mut queried: Vec<(&WorkspaceEntry, PathBuf, Vec<ScanFile>)> = Vec::new();
+    let mut queried: Vec<QueriedRepo<'_>> = Vec::new();
     let mut defining_repos: Vec<FederatedDefinition> = Vec::new();
     let mut defining_repo_names: BTreeSet<String> = BTreeSet::new();
 
@@ -1238,6 +1404,54 @@ pub fn federate_impact_in(
                 degraded_reason: stale_reason.clone(),
             });
         }
+
+        let spec = &entry.spec;
+        // Only the named --source-repo is searched for definitions; every
+        // repository is still scanned for uses in step 2.
+        let finds_definitions = source_repo.is_none_or(|src| spec.name == src);
+
+        // Cache-hit fast path: verify the cached stamp matches this admitted
+        // repository's live (root, db, generation_id, pending_count) and query
+        // exported definitions from SQLite without touching `file_payloads`.
+        let cached_dynamic_imports = cache_reader.as_ref().and_then(|reader| {
+            reader.repo_stamp_matches(
+                &spec.name,
+                &opened.resolved_root,
+                &opened.db_path,
+                opened.latest_generation,
+                opened.pending_count,
+            )
+        });
+        if let (Some(reader), Some(dynamic_import_count)) =
+            (cache_reader.as_ref(), cached_dynamic_imports)
+        {
+            let defs_result = if finds_definitions {
+                reader.exported_definitions(&spec.name, bare)
+            } else {
+                Ok(Vec::new())
+            };
+            if let Ok(cached_defs) = defs_result {
+                let mut repo_defines = false;
+                for def in cached_defs {
+                    if name_matches_target(&def.symbol_name, target, bare)
+                        || name_matches_target(&def.qualified_name, target, bare)
+                    {
+                        repo_defines = true;
+                        defining_repos.push(def);
+                    }
+                }
+                if repo_defines {
+                    defining_repo_names.insert(spec.name.clone());
+                }
+                queried.push(QueriedRepo::Cached {
+                    entry,
+                    resolved_root: opened.resolved_root.clone(),
+                    dynamic_import_count,
+                });
+                continue;
+            }
+        }
+
         let extractions = match workspace.read_extractions(&opened) {
             Ok(extractions) => extractions,
             Err(unread) => {
@@ -1259,10 +1473,6 @@ pub fn federate_impact_in(
                 continue;
             }
         };
-        let spec = &entry.spec;
-        // Only the named --source-repo is searched for definitions; every
-        // repository is still scanned for uses in step 2.
-        let finds_definitions = source_repo.is_none_or(|src| spec.name == src);
         let mut repo_defines = false;
         for ext in extractions.iter().filter(|_| finds_definitions) {
             let mut seen_def_names: BTreeSet<String> = BTreeSet::new();
@@ -1310,18 +1520,29 @@ pub fn federate_impact_in(
             .into_iter()
             .map(|ext| ScanFile::keep(ext, target, bare))
             .collect();
-        queried.push((entry, opened.resolved_root.clone(), files));
+        queried.push(QueriedRepo::Live {
+            entry,
+            resolved_root: opened.resolved_root.clone(),
+            files,
+        });
     }
 
     let repos_queried = queried.len();
     // Which repository an import reaches is answered once, by the owner
     // `devmap workspace links` asks too. What it could not read is part of
     // this answer's incompleteness, never silently nothing.
-    let providers = crate::engine::ImportProviders::collect(
-        queried
-            .iter()
-            .map(|(entry, root, _)| (entry.spec.name.as_str(), root.as_path())),
-    );
+    let providers = crate::engine::ImportProviders::collect(queried.iter().map(|q| match q {
+        QueriedRepo::Live {
+            entry,
+            resolved_root,
+            ..
+        }
+        | QueriedRepo::Cached {
+            entry,
+            resolved_root,
+            ..
+        } => (entry.spec.name.as_str(), resolved_root.as_path()),
+    }));
     // The files that hold a definition, per defining repository: an import
     // proves a call only when it reaches one of them.
     let mut defining_files: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -1338,7 +1559,10 @@ pub fn federate_impact_in(
     let mut skipped_reexports: usize = 0;
     let mut suppressed_multi_definer_files: usize = 0;
 
-    for (entry, _, files) in &queried {
+    for repo_item in &queried {
+        let entry = match repo_item {
+            QueriedRepo::Live { entry, .. } | QueriedRepo::Cached { entry, .. } => *entry,
+        };
         let spec = &entry.spec;
         let is_defining_repo = defining_repo_names.contains(&spec.name);
         // Skip the explicit --source-repo or the sole defining repository.
@@ -1351,6 +1575,36 @@ pub fn federate_impact_in(
         } else if defining_repo_names.len() == 1 && is_defining_repo {
             continue;
         }
+
+        let cached_files_storage: Vec<ScanFile>;
+        let files: &[ScanFile] = match repo_item {
+            QueriedRepo::Live { files, .. } => files.as_slice(),
+            QueriedRepo::Cached {
+                dynamic_import_count,
+                ..
+            } => {
+                skipped_dynamic_imports += *dynamic_import_count;
+                let reader = cache_reader
+                    .as_ref()
+                    .expect("cached repo requires an open cache reader");
+                if let Ok(reexp_names) = reader.reexport_names(&spec.name, bare) {
+                    skipped_reexports += reexp_names
+                        .iter()
+                        .filter(|name| name_matches_target(name, target, bare) || *name == "*")
+                        .count();
+                }
+                cached_files_storage = load_cached_scan_files(
+                    reader,
+                    &spec.name,
+                    target,
+                    bare,
+                    &providers,
+                    &defining_repo_names,
+                )?;
+                cached_files_storage.as_slice()
+            }
+        };
+
         for ext in files {
             // Re-exports referencing another module (not transitively followed).
             skipped_reexports += ext.reexports;
