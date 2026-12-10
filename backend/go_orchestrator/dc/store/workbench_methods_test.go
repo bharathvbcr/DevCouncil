@@ -1,8 +1,12 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 )
@@ -50,3 +54,47 @@ func TestWorkbenchRefusesSignalsRecordBeforeSpawn(t *testing.T) {
 		t.Fatalf("refusal code = %q, want unknown_method", refusal.Code)
 	}
 }
+
+func TestWorkbenchMethodSchemasParity(t *testing.T) {
+	methods := WorkbenchMethods()
+	schemas := WorkbenchMethodSchemas()
+	if len(schemas) != len(methods) {
+		t.Fatalf("WorkbenchMethodSchemas has %d entries, want %d (WorkbenchMethods)", len(schemas), len(methods))
+	}
+	for _, method := range methods {
+		s, ok := schemas[method]
+		if !ok {
+			t.Errorf("WorkbenchMethodSchemas is missing %q", method)
+			continue
+		}
+		if s.Method != method {
+			t.Errorf("schema for %q has Method=%q", method, s.Method)
+		}
+		if !json.Valid(s.ParamsSchema) {
+			t.Errorf("schema for %q has invalid ParamsSchema JSON", method)
+		}
+		if !json.Valid(s.ResultSchema) {
+			t.Errorf("schema for %q has invalid ResultSchema JSON", method)
+		}
+		if len(s.Errors) == 0 {
+			t.Errorf("schema for %q declares no errors", method)
+		}
+	}
+	for method := range schemas {
+		if !slices.Contains(methods, method) {
+			t.Errorf("WorkbenchMethodSchemas declares %q which is not in WorkbenchMethods()", method)
+		}
+	}
+}
+
+func TestWorkbenchSchemasMatchRustSource(t *testing.T) {
+	rustPath := filepath.Join("..", "..", "..", "..", "rust", "dc-store", "src", "workbench", "schemas.json")
+	rustBytes, err := os.ReadFile(rustPath)
+	if err != nil {
+		t.Fatalf("read canonical dc-store schemas at %s: %v", rustPath, err)
+	}
+	if !bytes.Equal(bytes.TrimSpace(workbenchSchemasJSON), bytes.TrimSpace(rustBytes)) {
+		t.Fatalf("workbench_schemas.json drifted from %s; copy rust/dc-store/src/workbench/schemas.json", rustPath)
+	}
+}
+
