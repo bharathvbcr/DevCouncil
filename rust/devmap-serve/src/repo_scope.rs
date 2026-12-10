@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use devmap_store::Store;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::root_resolve::validate_repo_path;
 
@@ -99,11 +99,12 @@ impl RepositoryRef {
     }
 
     pub fn to_json(&self) -> Value {
-        json!({
-            "root": self.root.display().to_string(),
-            "store": self.store.display().to_string(),
-            "resolved_from": self.resolved_from,
-        })
+        devmap_query::contract::RepositoryAttribution::new(
+            self.root.display().to_string(),
+            self.store.display().to_string(),
+            self.resolved_from,
+        )
+        .to_json()
     }
 }
 

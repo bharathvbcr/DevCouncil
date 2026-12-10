@@ -64,14 +64,21 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                     return Ok(());
                 }
                 Err(err) => {
+                    let err_reason = format!("stacked worktree store unreadable: {err:#}");
                     let mut payload = serde_json::json!({
                         "generation_id": serde_json::Value::Null,
                         "pending_count": 0,
                         "node_count": 0,
                         "edge_count": 0,
                         "is_fresh": false,
+                        "source_freshness": devmap_query::contract::status_source_freshness(
+                            None,
+                            None,
+                            Some(err_reason.clone()),
+                        ),
+                        "source_freshness_verified": serde_json::Value::Null,
                         "db_path": cli.db().display().to_string(),
-                        "degraded_reason": format!("stacked worktree store unreadable: {err:#}"),
+                        "degraded_reason": err_reason,
                         "quarantined_count": 0,
                         "quarantined_paths": Vec::<String>::new(),
                         "coverage_gaps": serde_json::Value::Null,
@@ -93,14 +100,21 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 }
             }
         }
+        let missing_reason = "no devmap store at this path (run `devmap build`)";
         let mut payload = serde_json::json!({
             "generation_id": serde_json::Value::Null,
             "pending_count": 0,
             "node_count": 0,
             "edge_count": 0,
             "is_fresh": false,
+            "source_freshness": devmap_query::contract::status_source_freshness(
+                None,
+                None,
+                Some(missing_reason.to_string()),
+            ),
+            "source_freshness_verified": serde_json::Value::Null,
             "db_path": cli.db().display().to_string(),
-            "degraded_reason": "no devmap store at this path (run `devmap build`)",
+            "degraded_reason": missing_reason,
             "quarantined_count": 0,
             "quarantined_paths": Vec::<String>::new(),
             // `null`, never three empty lists. Nothing was measured
@@ -130,44 +144,51 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     if stored_schema != devmap_store::CURRENT_SCHEMA_VERSION {
         let version = stored_schema;
         let migratable = Store::schema_is_migratable(version);
+        let schema_reason = if version == devmap_store::PYTHON_INDEX_SCHEMA_VERSION {
+            format!(
+                "store schema is {version}: this is the Python engine's database \
+                 (`.devcouncil/codeintel/index.sqlite`), not a devmap store, and \
+                 this kernel cannot convert it — point `--db` at `devmap.sqlite` \
+                 (this binary speaks {})",
+                devmap_store::CURRENT_SCHEMA_VERSION
+            )
+        } else if version > devmap_store::CURRENT_SCHEMA_VERSION {
+            format!(
+                "store schema is {version}, newer than the {} this binary speaks; \
+                 install a matching or newer devmap binary",
+                devmap_store::CURRENT_SCHEMA_VERSION
+            )
+        } else if migratable {
+            format!(
+                "store schema is {version}, this binary speaks {}; \
+                 run `devmap build` to migrate it",
+                devmap_store::CURRENT_SCHEMA_VERSION
+            )
+        } else {
+            format!(
+                "store schema is {version}, unsupported by this binary (which speaks {})",
+                devmap_store::CURRENT_SCHEMA_VERSION
+            )
+        };
         let mut payload = serde_json::json!({
             "generation_id": serde_json::Value::Null,
             "pending_count": 0,
             "node_count": 0,
             "edge_count": 0,
             "is_fresh": false,
+            "source_freshness": devmap_query::contract::status_source_freshness(
+                None,
+                None,
+                Some(schema_reason.clone()),
+            ),
+            "source_freshness_verified": serde_json::Value::Null,
             "db_path": cli.db().display().to_string(),
             // `user_version = 2` is the Python engine's `index.sqlite`, a
             // schema this kernel has no migration for. `devmap build`
             // against it already refuses by name (the store's own
             // message); telling `status` readers to run it is advice
             // that cannot work, for a file the other command names.
-            "degraded_reason": if version == devmap_store::PYTHON_INDEX_SCHEMA_VERSION {
-                format!(
-                    "store schema is {version}: this is the Python engine's database \
-                     (`.devcouncil/codeintel/index.sqlite`), not a devmap store, and \
-                     this kernel cannot convert it — point `--db` at `devmap.sqlite` \
-                     (this binary speaks {})",
-                    devmap_store::CURRENT_SCHEMA_VERSION
-                )
-            } else if version > devmap_store::CURRENT_SCHEMA_VERSION {
-                format!(
-                    "store schema is {version}, newer than the {} this binary speaks; \
-                     install a matching or newer devmap binary",
-                    devmap_store::CURRENT_SCHEMA_VERSION
-                )
-            } else if migratable {
-                format!(
-                    "store schema is {version}, this binary speaks {}; \
-                     run `devmap build` to migrate it",
-                    devmap_store::CURRENT_SCHEMA_VERSION
-                )
-            } else {
-                format!(
-                    "store schema is {version}, unsupported by this binary (which speaks {})",
-                    devmap_store::CURRENT_SCHEMA_VERSION
-                )
-            },
+            "degraded_reason": schema_reason,
             "quarantined_count": 0,
             "quarantined_paths": Vec::<String>::new(),
             // Same reason as the no-store case: this binary refused to
@@ -385,7 +406,10 @@ fn host_contract_fields(
     };
     let reader_ready = relation == "current";
     serde_json::Map::from_iter([
-        ("host_contract_version".into(), serde_json::json!(1)),
+        (
+            "host_contract_version".into(),
+            serde_json::json!(devmap_query::contract::HOST_CONTRACT_VERSION),
+        ),
         (
             "binary_version".into(),
             serde_json::json!(env!("CARGO_PKG_VERSION")),
@@ -455,7 +479,12 @@ pub(crate) fn store_status_fields(
         // Computing it here as `pending_count == 0` is what let a store with no
         // generation at all report as current.
         "is_fresh": devmap_serve::index_is_fresh(&status),
-        "source_freshness": status.source_freshness,
+        "source_freshness": devmap_query::contract::status_source_freshness(
+            status.source_freshness,
+            status.latest_generation,
+            degraded_reason.clone(),
+        ),
+        "source_freshness_verified": status.source_freshness,
         "analyzer_freshness": status.analyzer_freshness,
         "db_path": status.db_path,
         "degraded_reason": degraded_reason,
