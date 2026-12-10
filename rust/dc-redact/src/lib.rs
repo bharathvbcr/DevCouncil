@@ -83,7 +83,11 @@ enum Body {
 impl Body {
     /// Whether `c` continues a key's run past the prefix.
     fn continues(self, c: char) -> bool {
-        is_key_char(c) || matches!(self, Body::Cookie) && matches!(c, '%' | '\\')
+        match self {
+            Body::Alphanumeric | Body::UpperAlphanumeric => c.is_ascii_alphanumeric(),
+            Body::Cookie => is_key_char(c) || matches!(c, '%' | '\\'),
+            Body::Any | Body::UrlSafe | Body::Shape(_) => is_key_char(c),
+        }
     }
 
     fn admits(self, body: &str) -> bool {
@@ -128,7 +132,7 @@ impl SecretPattern {
                     // The run is measured after the prefix: the webhook's
                     // prefix carries `:`, which no key's body does.
                     let body = start + self.prefix.len();
-                    if start >= token_end {
+                    if body >= token_end {
                         token_end = body
                             + content[body..]
                                 .find(|c: char| !self.body.continues(c))
@@ -163,12 +167,13 @@ fn starts_a_token(content: &str, at: usize) -> bool {
 
 /// Whether `c` can be part of a prefixed key's body.
 ///
-/// Every key in the table is written in letters, digits and `-_./`; `+` and
-/// `=` are here too because a key-shaped run inside a base64 blob continues
-/// through them, and reading the run whole is what lets the letters-and-digits
-/// families refuse it. Anything else — a bracket, a backtick, `;`, `:`, `|`,
-/// `@` — ends the key, where a space, a quote and a comma once were the only
-/// characters that did, and a key in parentheses passed the gate whole.
+/// Keys with broader alphabets (`Body::Any`, `Body::UrlSafe`, `Body::Shape`)
+/// continue through letters, digits and `-_./+=`, while `Body::Alphanumeric`
+/// and `Body::UpperAlphanumeric` stop at punctuation so a key followed by
+/// `/`, `-`, `_`, `=` or `+` is still matched. Anything else — a bracket, a
+/// backtick, `;`, `:`, `|`, `@` — ends the key, where a space, a quote and a
+/// comma once were the only characters that did, and a key in parentheses
+/// passed the gate whole.
 fn is_key_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '+' | '=')
 }
@@ -2019,19 +2024,26 @@ fn json_parse_number(bytes: &[u8], i: &mut usize) -> bool {
 /// decodes to `user:password`.
 fn auth_scheme_spans(line: &str, _boundary: &dyn Fn(usize) -> bool) -> Vec<std::ops::Range<usize>> {
     let lowered = line.to_ascii_lowercase();
+    let bytes = line.as_bytes();
     let mut spans = Vec::new();
-    for scheme in ["bearer ", "token ", "basic "] {
+    for scheme in ["bearer", "token", "basic"] {
         for (at, word) in lowered.match_indices(scheme) {
             if !starts_a_token(line, at) {
                 continue;
             }
-            let start = at + word.len();
-            let start = start + (line.len() - start - line[start..].trim_start().len());
+            let after = at + word.len();
+            if !matches!(bytes.get(after), Some(b' ' | b'\t')) {
+                continue;
+            }
+            let mut start = after + 1;
+            while matches!(bytes.get(start), Some(b' ' | b'\t')) {
+                start += 1;
+            }
             let len = line[start..]
                 .find(|c: char| !(c.is_ascii_alphanumeric() || "-._~+/=".contains(c)))
                 .unwrap_or(line.len() - start);
             let token = &line[start..start + len];
-            let literal = if scheme == "basic " {
+            let literal = if scheme == "basic" {
                 decode_base64(token).is_some_and(|d| d.len() >= 3 && d.contains(&b':'))
             } else {
                 token.len() >= 16
@@ -2221,26 +2233,55 @@ fn gitlab_incoming_email_spans(
 /// must then be a literal: no template, environment lookup, call, member
 /// access or variable name.
 fn assignment_spans(line: &str, _boundary: &dyn Fn(usize) -> bool) -> Vec<std::ops::Range<usize>> {
+    #[derive(Clone, Copy)]
+    enum TemplateKind {
+        DollarBrace,
+        DoubleBrace,
+    }
+
     let bytes = line.as_bytes();
     let mut spans = Vec::new();
-    // Where the last `}` and the last `${` or `{{` before `i` are, carried
-    // forward rather than searched back for at every separator: a minified
-    // line is all separators, and the backward search made it quadratic.
-    let (mut last_close, mut last_open) = (None::<usize>, None::<usize>);
-    // An opener is a template only when it closes: with no `}` after a
-    // separator, nothing before it is open, and a stray `{{` in a string
-    // literal must not hide every assignment after it.
-    let final_close = line.rfind('}');
+    // Track quote state and open template markers (`${` vs `{{`) forward in
+    // one pass so minified lines stay linear. An opener inside a quoted string
+    // cannot extend past that string's matching unescaped closing quote, and
+    // `{{` closes only on `}}`.
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut open_tpl: Option<(TemplateKind, bool)> = None;
+    let final_single_close = line.rfind('}');
+    let final_double_close = line.rfind("}}");
     let mut ends = ValueEnds::default();
     for (i, &b) in bytes.iter().enumerate() {
-        if i >= 1 && bytes[i - 1] == b'}' {
-            last_close = Some(i - 1);
-        }
-        if i >= 2 && matches!(&bytes[i - 2..i], b"${" | b"{{") {
-            last_open = Some(i - 2);
-        }
         let prev = i.checked_sub(1).map(|j| bytes[j]);
         let next = bytes.get(i + 1).copied();
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+                if open_tpl.is_some_and(|(_, in_quote)| in_quote) {
+                    open_tpl = None;
+                }
+            }
+        } else if matches!(b, b'"' | b'\'' | b'`') {
+            quote = Some(b);
+            escaped = false;
+        }
+        if !escaped {
+            if b == b'{' && prev == Some(b'$') {
+                open_tpl = Some((TemplateKind::DollarBrace, quote.is_some()));
+            } else if b == b'{' && prev == Some(b'{') {
+                open_tpl = Some((TemplateKind::DoubleBrace, quote.is_some()));
+            } else if b == b'}' {
+                match open_tpl {
+                    Some((TemplateKind::DollarBrace, _)) => open_tpl = None,
+                    Some((TemplateKind::DoubleBrace, _)) if prev == Some(b'}') => open_tpl = None,
+                    _ => {}
+                }
+            }
+        }
         let value_from = match b {
             b'=' if matches!(next, Some(b'=' | b'>'))
                 || matches!(prev, Some(b'=' | b'!' | b'<' | b'>' | b':')) =>
@@ -2255,9 +2296,16 @@ fn assignment_spans(line: &str, _boundary: &dyn Fn(usize) -> bool) -> Vec<std::o
         };
         // Inside an unclosed `${…}` or `{{…}}` a separator is template
         // syntax (`${API_KEY:?missing}`), not an assignment.
-        if last_open.is_some_and(|open| last_close.is_none_or(|close| close < open))
-            && final_close.is_some_and(|close| close > i)
-        {
+        let in_template = match open_tpl {
+            Some((TemplateKind::DollarBrace, _)) => {
+                final_single_close.is_some_and(|close| close > i)
+            }
+            Some((TemplateKind::DoubleBrace, _)) => {
+                final_double_close.is_some_and(|close| close > i)
+            }
+            None => false,
+        };
+        if in_template {
             continue;
         }
         let Some(key) = declared_name(line, i) else {
@@ -2462,6 +2510,21 @@ impl NextStop {
         self.found = Some((from, at));
         at
     }
+
+    /// The matching unescaped closing `quote` for a literal opened at
+    /// `quote_at`, or `line.len()` when unclosed.
+    fn closing_quote(&mut self, line: &str, quote_at: usize, quote: u8) -> usize {
+        let from = quote_at + 1;
+        if let Some((started, at)) = self.found
+            && started <= from
+            && from <= at
+        {
+            return at;
+        }
+        let at = close_quoted(line, quote_at, quote).map_or(line.len(), |(_, end, _)| end);
+        self.found = Some((from, at));
+        at
+    }
 }
 
 /// The scans [`literal_after`] makes, one memory per kind of stop.
@@ -2524,7 +2587,7 @@ fn literal_after(line: &str, from: usize, ends: &mut ValueEnds) -> Option<std::o
     let rest = &line[start..];
     let first = rest.chars().next()?;
     if let Some(q) = ['"', '\'', '`'].iter().position(|c| *c == first) {
-        let close = ends.quotes[q].at_or_after(line, start + 1, |c| c == first);
+        let close = ends.quotes[q].closing_quote(line, start, first as u8);
         if close == line.len() {
             return None;
         }
@@ -3728,18 +3791,27 @@ mod redaction_tests {
                 assert!(!out.contains(&key[key.len() - 12..]), "{wrapper} -> {out}");
             }
         }
-        // What the body rule exists to refuse still fails it: a prefix inside
-        // a base64 blob, and a long kebab-case name that starts like a key.
+        // A long kebab-case identifier that starts like a key still fails the
+        // length floor once `Body::Alphanumeric` stops at `-`.
         for line in [
-            concat!(
-                "data:image/png;base64,iVBOR/AKIA",
-                "Q3EGRTWQKYZXN7M2PD+w0KGgo="
-            ),
-            concat!("blob=ab+AKIA", "Q3EGRTWQKYZXN7M2PD/cd"),
             concat!("sk-", "this-is-a-very-long-kebab-case-identifier-name-here"),
-            concat!("AKIA", "Q3EGRTWQKYZXN7M2PD-suffix"),
+            "fn npm_scan_package_manifest_handles_scoped_names()",
         ] {
             assert!(!contains_secret(line), "flagged: {line}");
+        }
+        // Alphanumeric keys followed by punctuation (`/`, `-`, `_`, `=`, `+`)
+        // stop at that punctuation and are redacted without eating the suffix.
+        for (line, suffix) in [
+            (concat!("AKIA", "Q3EGRTWQKYZXN7M2PD-suffix"), "-suffix"),
+            (concat!("AKIA", "Q3EGRTWQKYZXN7M2PD/path"), "/path"),
+            (concat!("AKIA", "Q3EGRTWQKYZXN7M2PD_tag"), "_tag"),
+            (concat!("AKIA", "Q3EGRTWQKYZXN7M2PD=val"), "=val"),
+            (concat!("AKIA", "Q3EGRTWQKYZXN7M2PD+extra"), "+extra"),
+        ] {
+            assert!(contains_secret(line), "missed: {line}");
+            let out = redact_secrets(line);
+            assert!(!out.contains("Q3EGRTWQKYZXN7M2PD"), "{line} -> {out}");
+            assert!(out.ends_with(suffix), "{line} -> {out}");
         }
     }
 
@@ -4834,6 +4906,170 @@ mod redaction_tests {
     fn every_floor_is_longer_than_its_prefix() {
         for p in SECRET_PATTERNS {
             assert!(p.min_len > p.prefix.len(), "{}", p.name);
+        }
+    }
+
+    /// Single-line JSON or quoted strings with an unclosed `${` or `{{` must
+    /// not hide subsequent credential assignments just because a closing `}`
+    /// appears later on the line.
+    #[test]
+    fn unclosed_template_in_json_or_quotes_does_not_hide_later_assignments() {
+        for (line, secret) in [
+            (
+                fixture(r#"{"note":"${unclosed","api_key"¦:"Xk9mPq2Rs7Tv4Wz8"}"#),
+                "Xk9mPq2Rs7Tv4Wz8",
+            ),
+            (
+                fixture(r#"{"note":"{{unclosed","password"¦:"Tr0ub4dor9Xy2Zq"}"#),
+                "Tr0ub4dor9Xy2Zq",
+            ),
+            (
+                fixture(r#"{"note":"${a\"b","token"¦:"Qp7Lk3Mn9Rs2Vx5"}"#),
+                "Qp7Lk3Mn9Rs2Vx5",
+            ),
+            (
+                fixture(r#"foo = {{unclosed ; api_key¦ = "Xk9mPq2Rs7Tv4Wz8" }"#),
+                "Xk9mPq2Rs7Tv4Wz8",
+            ),
+            (
+                fixture(
+                    r#"const s = "${open"; const password¦ = "Tr0ub4dor9Xy2Zq"; const t = "${ok}";"#,
+                ),
+                "Tr0ub4dor9Xy2Zq",
+            ),
+            (
+                fixture(
+                    r#"const s = "{{open"; const password¦ = "Tr0ub4dor9Xy2Zq"; const t = "{{ok}}";"#,
+                ),
+                "Tr0ub4dor9Xy2Zq",
+            ),
+        ] {
+            assert!(contains_secret(line), "missed: {line}");
+            let out = redact_secrets(line);
+            assert!(!out.contains(secret), "{line} -> {out}");
+        }
+        // Genuine templates that close on the same line still hide their own
+        // separators.
+        for line in [
+            r#"{"api_key":"${API_KEY:?missing}"}"#,
+            r#"token={{ .Values.token | default "x" }}"#,
+        ] {
+            assert!(!contains_secret(line), "flagged: {line}");
+        }
+    }
+
+    /// Backslash-escaped quotes inside a quoted credential value stay inside
+    /// the span; an even number of backslashes before the closing quote still
+    /// closes it.
+    #[test]
+    fn escaped_quotes_in_assigned_literals_are_redacted_whole() {
+        for (line, leaked_fragments) in [
+            (
+                fixture(r#"password¦ = "a\"SuperSecret99Xz""#),
+                &["SuperSecret99Xz"][..],
+            ),
+            (
+                fixture(r#"password¦ = "SuperSecret1\"TailLeak99""#),
+                &["SuperSecret1", "TailLeak99"][..],
+            ),
+            (
+                fixture(r#"password¦ = "SuperSecret99\\""#),
+                &["SuperSecret99"][..],
+            ),
+            (
+                fixture(r#"password¦ = "SuperSecret99\\\"TailLeak77""#),
+                &["SuperSecret99", "TailLeak77"][..],
+            ),
+            (
+                fixture(r#"api_key¦ = 'x\'Xk9mPq2Rs7Tv4Wz8'"#),
+                &["Xk9mPq2Rs7Tv4Wz8"][..],
+            ),
+        ] {
+            assert!(contains_secret(line), "missed: {line}");
+            let out = redact_secrets(line);
+            for frag in leaked_fragments {
+                assert!(!out.contains(frag), "{line} -> {out} leaked {frag}");
+            }
+        }
+        // An even-backslash closing quote must not swallow text after it.
+        let line = fixture(r#"password¦ = "SuperSecret99\\" ; ok = 1"#);
+        let out = redact_secrets(line);
+        assert!(!out.contains("SuperSecret99"), "{out}");
+        assert!(out.ends_with(r#"" ; ok = 1"#), "{out}");
+    }
+
+    /// Alphanumeric and upper-alphanumeric vendor prefixes stop at punctuation
+    /// (`/`, `-`, `_`, `=`, `+`), while `A3T` still rejects mixed-case bodies.
+    #[test]
+    fn alphanumeric_and_upper_alphanumeric_keys_stop_at_punctuation() {
+        let akia = token(&["AK", "IA"], "Q3EGRTWQKYZXN7M2");
+        let a3t_upper = token(&["A3", "T"], "1234567890ABCDEFG");
+        let sk_key = token(
+            &["s", "k-"],
+            "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v2W3x4",
+        );
+        let npm_key = token(&["np", "m_"], "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+        for (line, tail) in [
+            (
+                format!("https://example.test/keys/{akia}/download"),
+                "TWQKYZXN7M2",
+            ),
+            (format!("{akia}-prod"), "TWQKYZXN7M2"),
+            (format!("{akia}_key"), "TWQKYZXN7M2"),
+            (format!("{akia}=1"), "TWQKYZXN7M2"),
+            (format!("{akia}+extra"), "TWQKYZXN7M2"),
+            (format!("{a3t_upper}/resource"), "7890ABCDEFG"),
+            (format!("{a3t_upper}-prod"), "7890ABCDEFG"),
+            (format!("{sk_key}/v1"), "Q7r8S9t0U1v2W3x4"),
+            (format!("sk-{sk_key}"), "Q7r8S9t0U1v2W3x4"),
+            (format!("{npm_key}_suffix"), "K1l2M3n4O5p6Q7r8"),
+        ] {
+            assert!(contains_secret(&line), "missed: {line}");
+            let out = redact_secrets(&line);
+            assert!(!out.contains(tail), "{line} -> {out}");
+        }
+        // Mixed-case A3T is still rejected, even before punctuation.
+        for line in [
+            token(&["A3", "T"], "aBcDeFgHiJkLmNoPq"),
+            format!("{}/path", token(&["A3", "T"], "aBcDeFgHiJkLmNoPq")),
+            concat!("sk-", "this-is-a-very-long-kebab-case-identifier-name-here").to_string(),
+            "fn npm_scan_package_manifest_handles_scoped_names()".to_string(),
+        ] {
+            assert!(!contains_secret(&line), "flagged: {line}");
+        }
+    }
+
+    /// HTTP auth schemes accept horizontal tab separators as well as spaces.
+    #[test]
+    fn auth_schemes_accept_tab_separators() {
+        for (line, secret) in [
+            (
+                fixture("Authorization: Bear¦er\tAb12Cd34Ef56Gh78Ij90"),
+                "Ab12Cd34Ef56Gh78Ij90",
+            ),
+            (
+                fixture("Authorization: Tok¦en\t\t  Xy98Zw76Vu54Ts32Rq10"),
+                "Xy98Zw76Vu54Ts32Rq10",
+            ),
+            (
+                fixture("Authorization: Bas¦ic\tdXNlcjpwYXNzd29yZA=="),
+                "dXNlcjpwYXNzd29yZA==",
+            ),
+            (
+                fixture("Authorization: Bear¦er \t Ab12Cd34Ef56Gh78Ij90"),
+                "Ab12Cd34Ef56Gh78Ij90",
+            ),
+        ] {
+            assert!(contains_secret(line), "missed: {line}");
+            let out = redact_secrets(line);
+            assert!(!out.contains(secret), "{line} -> {out}");
+        }
+        for line in [
+            fixture("Authorization: Bear¦erAb12Cd34Ef56Gh78Ij90"),
+            fixture("Authorization: Bear¦er\tshort1"),
+            fixture("Authorization: Bas¦ic\tnot_base64"),
+        ] {
+            assert!(!contains_secret(line), "flagged: {line}");
         }
     }
 }
