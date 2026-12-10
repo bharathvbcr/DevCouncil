@@ -1,5 +1,9 @@
+class Widget {
+    [string]$Name
+}
+
 function Get-Widget {
-    param([string]$Name)
+    param([Widget]$Item, [string]$Name)
     return $Name
 }
 

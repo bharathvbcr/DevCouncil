@@ -617,7 +617,7 @@ pub static LANGUAGE_SPECS: &[LanguageSpec] = &[
         extractor_id: ExtractorId::Cfml,
         lsp_id: "cfls",
         viz_color: "#224f80",
-        capabilities: Capabilities::new(IMPORTS),
+        capabilities: Capabilities::new(CALLS | IMPORTS | REFERENCES),
         liveness_unit: LivenessUnit::Module,
     },
     LanguageSpec {
@@ -661,7 +661,7 @@ pub static LANGUAGE_SPECS: &[LanguageSpec] = &[
         extractor_id: ExtractorId::Terraform,
         lsp_id: "terraform-ls",
         viz_color: "#5C4EE5",
-        capabilities: Capabilities::new(IMPORTS | REFERENCES),
+        capabilities: Capabilities::new(CALLS | IMPORTS | REFERENCES),
         // A Terraform *directory* is the module. `terraform apply` reads every
         // `.tf` in one folder as one body, and there is no statement an author
         // could write that names a single file in it — so "nothing imports
@@ -844,11 +844,20 @@ pub const NON_REGISTRY_CAPABILITIES: &[(&str, Capabilities, LivenessUnit)] = &[
         Capabilities::new(CALLS | REFERENCES),
         LivenessUnit::Module,
     ),
-    // No linked grammar. Both reach `crate::fallback`, which recovers
-    // declarations by line pattern and by construction extracts nothing else —
-    // already charged to coverage as `PatternRecovered`.
-    ("protobuf", Capabilities::NONE, LivenessUnit::Module),
-    ("powershell", Capabilities::NONE, LivenessUnit::Module),
+    // Dedicated lexical Tier-2 readers (`crate::fallback`), no linked
+    // tree-sitter grammar. Recover declarations plus type and call references
+    // on `Extraction::references` (`REFERENCES`); `Extraction::calls` remains
+    // empty so fallback files never publish unverified call edges.
+    (
+        "protobuf",
+        Capabilities::new(REFERENCES),
+        LivenessUnit::Module,
+    ),
+    (
+        "powershell",
+        Capabilities::new(REFERENCES),
+        LivenessUnit::Module,
+    ),
     // Dedicated reader (`crate::lean`), no linked tree-sitter grammar. Recovers
     // declarations, `extends` supertypes (`HERITAGE`), and type/identifier/call
     // uses on `Extraction::references` (`REFERENCES`).

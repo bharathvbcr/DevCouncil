@@ -106,6 +106,16 @@ const CALL_SNIPPETS: &[(&str, &str, &str)] = &[
         "contract D { function g(H r) public { r.zzuniq(); } }",
     ),
     ("nix", "a.nix", "{ zzmod }: zzmod.zzuniq 1\n"),
+    (
+        "cfml",
+        "a.cfm",
+        "<cfscript>\n  function g(r) {\n    r.zzuniq();\n  }\n</cfscript>\n",
+    ),
+    (
+        "hcl",
+        "a.tf",
+        "resource \"aws_s3_bucket\" \"b\" {\n  bucket = zzuniq(var.name)\n}\n",
+    ),
     ("bash", "a.sh", "#!/bin/bash\ng() {\n  zzuniq \"$1\"\n}\n"),
     ("sequel", "a.sql", "SELECT zzuniq(id) FROM t;\n"),
 ];

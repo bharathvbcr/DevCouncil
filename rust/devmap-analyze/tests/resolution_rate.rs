@@ -315,14 +315,25 @@ fn every_capability_bit_reaches_the_per_language_readout() {
         "the corpus must produce per-language rows"
     );
 
+    // Every reported language in the corpus now extracts `references` (after
+    // CFML, Protobuf, and PowerShell gained reference/call readers), so verify
+    // that `blind_to` still discloses every capability bit missing from at
+    // least one language in the readout.
+    let expected_missing: std::collections::BTreeSet<&str> = extractions
+        .iter()
+        .filter(|ext| {
+            let key = devmap_extract::languages::report_language(&ext.file_path, &ext.language);
+            rate.by_language.contains_key(key)
+        })
+        .flat_map(|ext| ext.capabilities().missing().map(Capability::label))
+        .collect();
     let disclosed: std::collections::BTreeSet<&str> = rate
         .by_language
         .values()
         .flat_map(|row| row.blind_to.iter().map(String::as_str))
         .collect();
-    let unread: Vec<&str> = Capability::ALL
-        .iter()
-        .map(|capability| capability.label())
+    let unread: Vec<&str> = expected_missing
+        .into_iter()
         .filter(|label| !disclosed.contains(label))
         .collect();
     assert!(

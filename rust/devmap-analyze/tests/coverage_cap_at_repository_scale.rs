@@ -278,18 +278,18 @@ fn call_blind_file(path: &str) -> Extraction {
         "module \"unreferenced\" {\n  source = \"./x\"\n}\n\n\
          module \"also_unreferenced\" {\n  source = \"./y\"\n}\n",
     );
-    assert_eq!(
-        ext.language, "hcl",
-        "fixture assumption: {path} parses as HCL"
-    );
     assert!(
         matches!(ext.parse_outcome, ParseOutcome::Clean),
         "fixture assumption: HCL parses cleanly — {:?}",
         ext.parse_outcome
     );
+    // Synthesise a clean-parsed call-blind file (`vb` declares no `CALLS`
+    // capability) now that HCL and CFML both extract calls.
+    ext.language = "vb".to_string();
+    ext.calls.clear();
     assert!(
-        ext.calls.is_empty(),
-        "fixture assumption: this build extracts no HCL calls"
+        ext.is_call_blind(),
+        "fixture assumption: synthetic vb file must be call-blind"
     );
     for symbol in ext.symbols.iter_mut() {
         if symbol.kind != SymbolKind::File {

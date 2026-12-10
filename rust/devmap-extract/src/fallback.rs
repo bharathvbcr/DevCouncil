@@ -33,7 +33,15 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::model::{ExtractedReference, ExtractedSymbol, Span, SymbolKind};
+use crate::model::{
+    ExtractedCall, ExtractedReference, ExtractedSymbol, ReferenceKind, Span, SymbolKind,
+};
+
+/// Maximum non-call references emitted by a lexical Tier-2 reader per file.
+pub const MAX_FALLBACK_REFERENCES: usize = 4_000;
+
+/// Maximum call-shaped sites emitted by a lexical Tier-2 reader per file.
+pub const MAX_FALLBACK_CALLS: usize = 4_000;
 
 /// Most declarations this can find in one file.
 ///
@@ -271,6 +279,8 @@ pub fn has_dedicated_reader(language: &str) -> bool {
 pub fn scan_declarations_in(language: &str, file_path: &str, source: &str) -> FallbackScan {
     match language {
         "lean" => return crate::lean::scan_lean(file_path, source),
+        "protobuf" => return scan_protobuf(file_path, source),
+        "powershell" => return scan_powershell(file_path, source),
         "css" => {
             return from_markup(
                 crate::markup::scan_stylesheet(file_path, source),
@@ -406,6 +416,1110 @@ fn from_markup(scan: crate::markup::MarkupScan, file_path: &str, source: &str) -
         unread_bytes,
         calls: scan.calls,
         truncated_calls: scan.truncated_calls,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated lexical Tier-2 reader: Protobuf (`.proto`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProtoTokKind {
+    Ident,
+    Punct,
+}
+
+#[derive(Debug, Clone)]
+struct ProtoTok<'a> {
+    kind: ProtoTokKind,
+    text: &'a str,
+    start: usize,
+    end: usize,
+    line_start: usize,
+    line_end: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProtoScopeKind {
+    Service,
+    Message,
+    Enum,
+    Other,
+}
+
+fn is_protobuf_scalar(name: &str) -> bool {
+    matches!(
+        name,
+        "double"
+            | "float"
+            | "int32"
+            | "int64"
+            | "uint32"
+            | "uint64"
+            | "sint32"
+            | "sint64"
+            | "fixed32"
+            | "fixed64"
+            | "sfixed32"
+            | "sfixed64"
+            | "bool"
+            | "string"
+            | "bytes"
+    )
+}
+
+fn is_protobuf_statement_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "syntax"
+            | "edition"
+            | "package"
+            | "import"
+            | "option"
+            | "message"
+            | "service"
+            | "enum"
+            | "rpc"
+            | "returns"
+            | "stream"
+            | "oneof"
+            | "map"
+            | "reserved"
+            | "extensions"
+            | "extend"
+            | "repeated"
+            | "optional"
+            | "required"
+            | "public"
+            | "weak"
+            | "to"
+            | "max"
+            | "true"
+            | "false"
+    )
+}
+
+fn tokenize_protobuf(source: &str) -> (Vec<ProtoTok<'_>>, usize) {
+    let mut tokens = Vec::new();
+    let mut skipped_long_lines = 0usize;
+    let mut in_block_comment = false;
+    let mut offset = 0usize;
+
+    for line in source.split_inclusive('\n') {
+        let line_start = offset;
+        offset += line.len();
+        let trimmed_len = line.trim_end_matches(['\n', '\r']).len();
+        if trimmed_len > MAX_LINE_BYTES {
+            skipped_long_lines += 1;
+            continue;
+        }
+        let line_end = line_start + trimmed_len;
+        let text = &line[..trimmed_len];
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+
+        while i < bytes.len() {
+            if in_block_comment {
+                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i].is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                break;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if matches!(
+                bytes[i],
+                b'{' | b'}' | b'(' | b')' | b'<' | b'>' | b',' | b';' | b'='
+            ) {
+                tokens.push(ProtoTok {
+                    kind: ProtoTokKind::Punct,
+                    text: &text[i..i + 1],
+                    start: line_start + i,
+                    end: line_start + i + 1,
+                    line_start,
+                    line_end,
+                });
+                i += 1;
+                continue;
+            }
+            let ch = text[i..].chars().next().unwrap();
+            if ch.is_alphabetic() || ch == '_' || ch == '.' {
+                let start = i;
+                i += ch.len_utf8();
+                while i < text.len() {
+                    let next = text[i..].chars().next().unwrap();
+                    if next.is_alphanumeric() || next == '_' || next == '.' {
+                        i += next.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let slice = &text[start..i];
+                if slice.chars().any(|c| c.is_alphabetic() || c == '_') {
+                    tokens.push(ProtoTok {
+                        kind: ProtoTokKind::Ident,
+                        text: slice,
+                        start: line_start + start,
+                        end: line_start + i,
+                        line_start,
+                        line_end,
+                    });
+                }
+                continue;
+            }
+            i += ch.len_utf8();
+        }
+    }
+
+    (tokens, skipped_long_lines)
+}
+
+fn push_proto_type_ref(
+    tok: &ProtoTok<'_>,
+    enclosing_symbol: &Option<String>,
+    references: &mut Vec<ExtractedReference>,
+) {
+    let cleaned = tok.text.trim_matches('.');
+    if cleaned.is_empty() || is_protobuf_scalar(cleaned) || is_protobuf_statement_keyword(cleaned) {
+        return;
+    }
+    let (receiver_expr, leaf) = match cleaned.rsplit_once('.') {
+        Some((pkg, ty)) if !ty.is_empty() => (Some(pkg.to_string()), ty.to_string()),
+        _ => (None, cleaned.to_string()),
+    };
+    if is_protobuf_scalar(&leaf) || leaf.len() < 2 {
+        return;
+    }
+    if references.len() < MAX_FALLBACK_REFERENCES {
+        references.push(ExtractedReference {
+            name: leaf,
+            kind: ReferenceKind::Type,
+            span: Span {
+                start_byte: tok.start,
+                end_byte: tok.end,
+            },
+            enclosing_symbol: enclosing_symbol.clone(),
+            assigned_to: None,
+            receiver_expr,
+        });
+    }
+}
+
+fn scan_protobuf(file_path: &str, source: &str) -> FallbackScan {
+    let (tokens, skipped_long_lines) = tokenize_protobuf(source);
+    let mut symbols: Vec<ExtractedSymbol> = Vec::new();
+    let mut references: Vec<ExtractedReference> = Vec::new();
+    let mut calls: Vec<ExtractedCall> = Vec::new();
+    let mut truncated = 0usize;
+    let mut truncated_calls = 0usize;
+
+    let mut brace_depth = 0usize;
+    let mut scope_stack: Vec<(usize, Option<String>, ProtoScopeKind)> = Vec::new();
+    let mut pending_scope: Option<(Option<String>, ProtoScopeKind)> = None;
+
+    let current_enclosing = |stack: &[(usize, Option<String>, ProtoScopeKind)]| -> Option<String> {
+        stack.iter().rev().find_map(|(_, sym, _)| sym.clone())
+    };
+    let current_kind = |stack: &[(usize, Option<String>, ProtoScopeKind)]| -> ProtoScopeKind {
+        stack
+            .last()
+            .map(|(_, _, kind)| *kind)
+            .unwrap_or(ProtoScopeKind::Other)
+    };
+
+    let emit_symbol = |name: &str,
+                       kind: SymbolKind,
+                       line_start: usize,
+                       line_end: usize,
+                       symbols: &mut Vec<ExtractedSymbol>,
+                       truncated: &mut usize|
+     -> Option<String> {
+        if !is_plausible_name(name) {
+            return None;
+        }
+        let qualified = format!("{file_path}::{name}");
+        if symbols.len() >= MAX_FALLBACK_SYMBOLS {
+            *truncated += 1;
+            return None;
+        }
+        let sig = source
+            .get(line_start..line_end)
+            .map(|s| s.trim().to_string());
+        symbols.push(ExtractedSymbol {
+            name: name.to_string(),
+            qualified_name: qualified.clone(),
+            kind,
+            span: Span {
+                start_byte: line_start,
+                end_byte: line_end,
+            },
+            is_exported: false,
+            docstring: None,
+            signature: sig,
+            parent_symbol: None,
+            body_signature: None,
+            declaration_hash: None,
+            return_type: None,
+        });
+        Some(qualified)
+    };
+
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+
+        if tok.kind == ProtoTokKind::Punct && tok.text == "{" {
+            brace_depth += 1;
+            if let Some((sym, kind)) = pending_scope.take() {
+                scope_stack.push((brace_depth, sym, kind));
+            }
+            idx += 1;
+            continue;
+        }
+        if tok.kind == ProtoTokKind::Punct && tok.text == "}" {
+            while scope_stack
+                .last()
+                .is_some_and(|(depth, _, _)| *depth == brace_depth)
+            {
+                scope_stack.pop();
+            }
+            brace_depth = brace_depth.saturating_sub(1);
+            pending_scope = None;
+            idx += 1;
+            continue;
+        }
+
+        if tok.kind == ProtoTokKind::Ident {
+            match tok.text {
+                "package" => {
+                    if let Some(name_tok) = tokens
+                        .get(idx + 1)
+                        .filter(|t| t.kind == ProtoTokKind::Ident)
+                    {
+                        let _ = emit_symbol(
+                            name_tok.text.trim_matches('.'),
+                            SymbolKind::Module,
+                            tok.line_start,
+                            tok.line_end,
+                            &mut symbols,
+                            &mut truncated,
+                        );
+                        idx += 2;
+                        continue;
+                    }
+                }
+                "message" => {
+                    if let Some(name_tok) = tokens
+                        .get(idx + 1)
+                        .filter(|t| t.kind == ProtoTokKind::Ident)
+                    {
+                        let qname = emit_symbol(
+                            name_tok.text,
+                            SymbolKind::Class,
+                            tok.line_start,
+                            tok.line_end,
+                            &mut symbols,
+                            &mut truncated,
+                        );
+                        pending_scope = Some((qname, ProtoScopeKind::Message));
+                        idx += 2;
+                        continue;
+                    }
+                }
+                "service" => {
+                    if let Some(name_tok) = tokens
+                        .get(idx + 1)
+                        .filter(|t| t.kind == ProtoTokKind::Ident)
+                    {
+                        let qname = emit_symbol(
+                            name_tok.text,
+                            SymbolKind::Class,
+                            tok.line_start,
+                            tok.line_end,
+                            &mut symbols,
+                            &mut truncated,
+                        );
+                        pending_scope = Some((qname, ProtoScopeKind::Service));
+                        idx += 2;
+                        continue;
+                    }
+                }
+                "enum" => {
+                    if let Some(name_tok) = tokens
+                        .get(idx + 1)
+                        .filter(|t| t.kind == ProtoTokKind::Ident)
+                    {
+                        let qname = emit_symbol(
+                            name_tok.text,
+                            SymbolKind::Enum,
+                            tok.line_start,
+                            tok.line_end,
+                            &mut symbols,
+                            &mut truncated,
+                        );
+                        pending_scope = Some((qname, ProtoScopeKind::Enum));
+                        idx += 2;
+                        continue;
+                    }
+                }
+                "rpc" => {
+                    if let Some(name_tok) = tokens
+                        .get(idx + 1)
+                        .filter(|t| t.kind == ProtoTokKind::Ident)
+                    {
+                        let service_scope = current_enclosing(&scope_stack);
+                        let rpc_qname = emit_symbol(
+                            name_tok.text,
+                            SymbolKind::Function,
+                            tok.line_start,
+                            tok.line_end,
+                            &mut symbols,
+                            &mut truncated,
+                        );
+                        if calls.len() < MAX_FALLBACK_CALLS {
+                            calls.push(ExtractedCall {
+                                caller_symbol: service_scope.clone(),
+                                callee_name: name_tok.text.to_string(),
+                                receiver_expr: None,
+                                span: Span {
+                                    start_byte: name_tok.start,
+                                    end_byte: name_tok.end,
+                                },
+                            });
+                        } else {
+                            truncated_calls += 1;
+                        }
+                        let ref_enclosing = rpc_qname.or(service_scope);
+                        // Parse `( [stream] ReqType ) returns ( [stream] RespType )`
+                        let mut scan = idx + 2;
+                        if tokens.get(scan).is_some_and(|t| t.text == "(") {
+                            scan += 1;
+                            if tokens.get(scan).is_some_and(|t| t.text == "stream") {
+                                scan += 1;
+                            }
+                            if let Some(req_tok) =
+                                tokens.get(scan).filter(|t| t.kind == ProtoTokKind::Ident)
+                            {
+                                push_proto_type_ref(req_tok, &ref_enclosing, &mut references);
+                                scan += 1;
+                            }
+                            if tokens.get(scan).is_some_and(|t| t.text == ")") {
+                                scan += 1;
+                            }
+                        }
+                        if tokens.get(scan).is_some_and(|t| t.text == "returns") {
+                            scan += 1;
+                            if tokens.get(scan).is_some_and(|t| t.text == "(") {
+                                scan += 1;
+                                if tokens.get(scan).is_some_and(|t| t.text == "stream") {
+                                    scan += 1;
+                                }
+                                if let Some(resp_tok) =
+                                    tokens.get(scan).filter(|t| t.kind == ProtoTokKind::Ident)
+                                {
+                                    push_proto_type_ref(resp_tok, &ref_enclosing, &mut references);
+                                    scan += 1;
+                                }
+                                if tokens.get(scan).is_some_and(|t| t.text == ")") {
+                                    scan += 1;
+                                }
+                            }
+                        }
+                        idx = scan;
+                        continue;
+                    }
+                }
+                "map" if current_kind(&scope_stack) == ProtoScopeKind::Message => {
+                    let enclosing = current_enclosing(&scope_stack);
+                    if tokens.get(idx + 1).is_some_and(|t| t.text == "<") {
+                        let mut scan = idx + 2;
+                        while scan < tokens.len() && tokens[scan].text != ">" {
+                            if tokens[scan].kind == ProtoTokKind::Ident {
+                                push_proto_type_ref(&tokens[scan], &enclosing, &mut references);
+                            }
+                            scan += 1;
+                        }
+                        idx = (scan + 1).min(tokens.len());
+                        continue;
+                    }
+                }
+                _ if current_kind(&scope_stack) == ProtoScopeKind::Message => {
+                    // Message field: `[repeated|optional|required] TypeName field_name = N;`
+                    let type_idx = if matches!(tok.text, "repeated" | "optional" | "required") {
+                        idx + 1
+                    } else {
+                        idx
+                    };
+                    if let (Some(type_tok), Some(field_tok), Some(eq_tok)) = (
+                        tokens.get(type_idx),
+                        tokens.get(type_idx + 1),
+                        tokens.get(type_idx + 2),
+                    ) {
+                        if type_tok.kind == ProtoTokKind::Ident
+                            && field_tok.kind == ProtoTokKind::Ident
+                            && eq_tok.text == "="
+                            && !is_protobuf_statement_keyword(type_tok.text)
+                        {
+                            let enclosing = current_enclosing(&scope_stack);
+                            push_proto_type_ref(type_tok, &enclosing, &mut references);
+                            idx = type_idx + 3;
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        idx += 1;
+    }
+
+    FallbackScan {
+        symbols,
+        references,
+        truncated,
+        skipped_long_lines,
+        unread_bytes: 0,
+        calls,
+        truncated_calls,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated lexical Tier-2 reader: PowerShell (`.ps1`, `.psm1`, `.psd1`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PsTokKind {
+    Ident,
+    Var,
+    TypeBracket,
+    Punct,
+}
+
+#[derive(Debug, Clone)]
+struct PsTok<'a> {
+    kind: PsTokKind,
+    text: &'a str,
+    start: usize,
+    end: usize,
+    line_start: usize,
+    line_end: usize,
+    line_first: bool,
+}
+
+fn is_powershell_keyword(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "if" | "else"
+            | "elseif"
+            | "switch"
+            | "for"
+            | "foreach"
+            | "while"
+            | "do"
+            | "until"
+            | "try"
+            | "catch"
+            | "finally"
+            | "return"
+            | "throw"
+            | "break"
+            | "continue"
+            | "param"
+            | "begin"
+            | "process"
+            | "end"
+            | "function"
+            | "filter"
+            | "workflow"
+            | "class"
+            | "enum"
+            | "using"
+            | "exit"
+            | "trap"
+            | "data"
+            | "in"
+            | "hidden"
+            | "static"
+            | "dynamicparam"
+            | "true"
+            | "false"
+            | "null"
+    )
+}
+
+fn is_powershell_scalar_type(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "string"
+            | "int"
+            | "int32"
+            | "int64"
+            | "uint32"
+            | "uint64"
+            | "long"
+            | "short"
+            | "byte"
+            | "sbyte"
+            | "char"
+            | "bool"
+            | "boolean"
+            | "void"
+            | "object"
+            | "double"
+            | "float"
+            | "single"
+            | "decimal"
+            | "array"
+            | "hashtable"
+            | "psobject"
+            | "pscustomobject"
+            | "scriptblock"
+            | "switch"
+            | "switchparameter"
+            | "regex"
+            | "datetime"
+            | "timespan"
+            | "guid"
+            | "uri"
+            | "xml"
+            | "type"
+            | "ref"
+    )
+}
+
+fn tokenize_powershell(source: &str) -> (Vec<PsTok<'_>>, usize) {
+    let mut tokens = Vec::new();
+    let mut skipped_long_lines = 0usize;
+    let mut in_block_comment = false;
+    let mut in_here_string: Option<u8> = None; // b'"' or b'\''
+    let mut offset = 0usize;
+
+    for line in source.split_inclusive('\n') {
+        let line_start = offset;
+        offset += line.len();
+        let trimmed_len = line.trim_end_matches(['\n', '\r']).len();
+        if trimmed_len > MAX_LINE_BYTES {
+            skipped_long_lines += 1;
+            continue;
+        }
+        let line_end = line_start + trimmed_len;
+        let text = &line[..trimmed_len];
+        let bytes = text.as_bytes();
+
+        if let Some(quote) = in_here_string {
+            if bytes.len() >= 2 && bytes[0] == quote && bytes[1] == b'@' {
+                in_here_string = None;
+            }
+            continue;
+        }
+
+        let mut i = 0usize;
+        let mut line_has_token = false;
+
+        while i < bytes.len() {
+            if in_block_comment {
+                if i + 1 < bytes.len() && bytes[i] == b'#' && bytes[i + 1] == b'>' {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i].is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'<' && bytes[i + 1] == b'#' {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'#' {
+                break;
+            }
+            // Here-strings `@"` or `@'` at end of line
+            if i + 1 < bytes.len()
+                && bytes[i] == b'@'
+                && (bytes[i + 1] == b'"' || bytes[i + 1] == b'\'')
+                && text[i + 2..].trim().is_empty()
+            {
+                in_here_string = Some(bytes[i + 1]);
+                break;
+            }
+            // Quoted string literals
+            if bytes[i] == b'"' {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'`' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                line_has_token = true;
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                line_has_token = true;
+                continue;
+            }
+            // Static member operator `::`
+            if i + 1 < bytes.len() && bytes[i] == b':' && bytes[i + 1] == b':' {
+                tokens.push(PsTok {
+                    kind: PsTokKind::Punct,
+                    text: &text[i..i + 2],
+                    start: line_start + i,
+                    end: line_start + i + 2,
+                    line_start,
+                    line_end,
+                    line_first: !line_has_token,
+                });
+                line_has_token = true;
+                i += 2;
+                continue;
+            }
+            // Type literal `[TypeName]` or `[System.IO.FileInfo]` or `[Widget[]]`
+            if bytes[i] == b'[' {
+                let start = i + 1;
+                let mut j = start;
+                while j < bytes.len() && bytes[j] != b']' {
+                    if bytes[j] == b'[' && j + 1 < bytes.len() && bytes[j + 1] == b']' {
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                }
+                if j < bytes.len() && bytes[j] == b']' && j > start {
+                    let inner = &text[start..j];
+                    let looks_like_type = inner
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '[' | ']'))
+                        && inner
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_alphabetic() || c == '_');
+                    if looks_like_type {
+                        tokens.push(PsTok {
+                            kind: PsTokKind::TypeBracket,
+                            text: inner,
+                            start: line_start + start,
+                            end: line_start + j,
+                            line_start,
+                            line_end,
+                            line_first: !line_has_token,
+                        });
+                        line_has_token = true;
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+            // Variable `$Name`
+            if bytes[i] == b'$' {
+                let start = i;
+                i += 1;
+                while i < text.len() {
+                    let next = text[i..].chars().next().unwrap();
+                    if next.is_alphanumeric() || next == '_' || next == ':' {
+                        i += next.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push(PsTok {
+                    kind: PsTokKind::Var,
+                    text: &text[start..i],
+                    start: line_start + start,
+                    end: line_start + i,
+                    line_start,
+                    line_end,
+                    line_first: !line_has_token,
+                });
+                line_has_token = true;
+                continue;
+            }
+            // Named parameter `-Name` (skip as non-ident punctuation/arg so it isn't mistaken for a command)
+            if bytes[i] == b'-' {
+                i += 1;
+                while i < text.len() {
+                    let next = text[i..].chars().next().unwrap();
+                    if next.is_alphanumeric() || next == '_' {
+                        i += next.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                line_has_token = true;
+                continue;
+            }
+            if matches!(
+                bytes[i],
+                b'{' | b'}' | b'(' | b')' | b';' | b'|' | b'.' | b'=' | b'&' | b',' | b':'
+            ) {
+                tokens.push(PsTok {
+                    kind: PsTokKind::Punct,
+                    text: &text[i..i + 1],
+                    start: line_start + i,
+                    end: line_start + i + 1,
+                    line_start,
+                    line_end,
+                    line_first: !line_has_token,
+                });
+                line_has_token = true;
+                i += 1;
+                continue;
+            }
+            let ch = text[i..].chars().next().unwrap();
+            if ch.is_alphabetic() || ch == '_' {
+                let start = i;
+                i += ch.len_utf8();
+                while i < text.len() {
+                    let next = text[i..].chars().next().unwrap();
+                    if next.is_alphanumeric() || next == '_' || next == '-' || next == ':' {
+                        i += next.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push(PsTok {
+                    kind: PsTokKind::Ident,
+                    text: &text[start..i],
+                    start: line_start + start,
+                    end: line_start + i,
+                    line_start,
+                    line_end,
+                    line_first: !line_has_token,
+                });
+                line_has_token = true;
+                continue;
+            }
+            i += ch.len_utf8();
+            line_has_token = true;
+        }
+    }
+
+    (tokens, skipped_long_lines)
+}
+
+fn push_ps_type_ref(
+    tok: &PsTok<'_>,
+    enclosing_symbol: &Option<String>,
+    references: &mut Vec<ExtractedReference>,
+) -> Option<String> {
+    let base = tok.text.trim_end_matches("[]");
+    if base.is_empty() {
+        return None;
+    }
+    let (receiver_expr, leaf) = match base.rsplit_once('.') {
+        Some((ns, ty)) if !ty.is_empty() => (Some(ns.to_string()), ty.to_string()),
+        _ => (None, base.to_string()),
+    };
+    if is_powershell_scalar_type(&leaf) || leaf.len() < 2 {
+        return Some(leaf);
+    }
+    if references.len() < MAX_FALLBACK_REFERENCES {
+        references.push(ExtractedReference {
+            name: leaf.clone(),
+            kind: ReferenceKind::Type,
+            span: Span {
+                start_byte: tok.start,
+                end_byte: tok.end,
+            },
+            enclosing_symbol: enclosing_symbol.clone(),
+            assigned_to: None,
+            receiver_expr,
+        });
+    }
+    Some(leaf)
+}
+
+fn scan_powershell(file_path: &str, source: &str) -> FallbackScan {
+    let (tokens, skipped_long_lines) = tokenize_powershell(source);
+    let mut symbols: Vec<ExtractedSymbol> = Vec::new();
+    let mut references: Vec<ExtractedReference> = Vec::new();
+    let mut calls: Vec<ExtractedCall> = Vec::new();
+    let mut truncated = 0usize;
+    let mut truncated_calls = 0usize;
+
+    let mut brace_depth = 0usize;
+    let mut scope_stack: Vec<(usize, Option<String>)> = Vec::new();
+    let mut pending_scope: Option<Option<String>> = None;
+
+    let current_enclosing = |stack: &[(usize, Option<String>)]| -> Option<String> {
+        stack.iter().rev().find_map(|(_, sym)| sym.clone())
+    };
+
+    let emit_symbol = |raw_name: &str,
+                       kind: SymbolKind,
+                       line_start: usize,
+                       line_end: usize,
+                       symbols: &mut Vec<ExtractedSymbol>,
+                       truncated: &mut usize|
+     -> Option<String> {
+        // Strip optional PowerShell scope prefix (`global:Get-Widget` -> `Get-Widget`).
+        let name = raw_name.rsplit(':').next().unwrap_or(raw_name);
+        if !is_plausible_name(name) {
+            return None;
+        }
+        let qualified = format!("{file_path}::{name}");
+        if symbols.len() >= MAX_FALLBACK_SYMBOLS {
+            *truncated += 1;
+            return None;
+        }
+        let sig = source
+            .get(line_start..line_end)
+            .map(|s| s.trim().to_string());
+        symbols.push(ExtractedSymbol {
+            name: name.to_string(),
+            qualified_name: qualified.clone(),
+            kind,
+            span: Span {
+                start_byte: line_start,
+                end_byte: line_end,
+            },
+            is_exported: false,
+            docstring: None,
+            signature: sig,
+            parent_symbol: None,
+            body_signature: None,
+            declaration_hash: None,
+            return_type: None,
+        });
+        Some(qualified)
+    };
+
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+
+        if tok.kind == PsTokKind::Punct && tok.text == "{" {
+            brace_depth += 1;
+            if let Some(sym) = pending_scope.take() {
+                scope_stack.push((brace_depth, sym));
+            }
+            idx += 1;
+            continue;
+        }
+        if tok.kind == PsTokKind::Punct && tok.text == "}" {
+            while scope_stack
+                .last()
+                .is_some_and(|(depth, _)| *depth == brace_depth)
+            {
+                scope_stack.pop();
+            }
+            brace_depth = brace_depth.saturating_sub(1);
+            pending_scope = None;
+            idx += 1;
+            continue;
+        }
+
+        // Type literal `[Widget]` and optional static call `[Widget]::Create(...)`
+        if tok.kind == PsTokKind::TypeBracket {
+            let enclosing = current_enclosing(&scope_stack);
+            let leaf = push_ps_type_ref(tok, &enclosing, &mut references);
+            if tokens.get(idx + 1).is_some_and(|t| t.text == "::")
+                && tokens
+                    .get(idx + 2)
+                    .is_some_and(|t| t.kind == PsTokKind::Ident)
+                && tokens.get(idx + 3).is_some_and(|t| t.text == "(")
+            {
+                let method = &tokens[idx + 2];
+                if calls.len() < MAX_FALLBACK_CALLS {
+                    calls.push(ExtractedCall {
+                        caller_symbol: enclosing,
+                        callee_name: method.text.to_string(),
+                        receiver_expr: leaf,
+                        span: Span {
+                            start_byte: method.start,
+                            end_byte: method.end,
+                        },
+                    });
+                } else {
+                    truncated_calls += 1;
+                }
+                idx += 3;
+                continue;
+            }
+            idx += 1;
+            continue;
+        }
+
+        // Instance method call `$obj.Method(...)`
+        if tok.kind == PsTokKind::Var
+            && tokens.get(idx + 1).is_some_and(|t| t.text == ".")
+            && tokens
+                .get(idx + 2)
+                .is_some_and(|t| t.kind == PsTokKind::Ident)
+            && tokens.get(idx + 3).is_some_and(|t| t.text == "(")
+        {
+            let method = &tokens[idx + 2];
+            let receiver = tok.text.trim_start_matches('$');
+            let enclosing = current_enclosing(&scope_stack);
+            if calls.len() < MAX_FALLBACK_CALLS {
+                calls.push(ExtractedCall {
+                    caller_symbol: enclosing,
+                    callee_name: method.text.to_string(),
+                    receiver_expr: (!receiver.is_empty()).then(|| receiver.to_string()),
+                    span: Span {
+                        start_byte: method.start,
+                        end_byte: method.end,
+                    },
+                });
+            } else {
+                truncated_calls += 1;
+            }
+            idx += 3;
+            continue;
+        }
+
+        if tok.kind == PsTokKind::Ident {
+            let lowered = tok.text.to_ascii_lowercase();
+            match lowered.as_str() {
+                "function" | "filter" | "workflow" => {
+                    if let Some(name_tok) =
+                        tokens.get(idx + 1).filter(|t| t.kind == PsTokKind::Ident)
+                    {
+                        let qname = emit_symbol(
+                            name_tok.text,
+                            SymbolKind::Function,
+                            tok.line_start,
+                            tok.line_end,
+                            &mut symbols,
+                            &mut truncated,
+                        );
+                        pending_scope = Some(qname);
+                        idx += 2;
+                        continue;
+                    }
+                }
+                "class" => {
+                    if let Some(name_tok) =
+                        tokens.get(idx + 1).filter(|t| t.kind == PsTokKind::Ident)
+                    {
+                        let qname = emit_symbol(
+                            name_tok.text,
+                            SymbolKind::Class,
+                            tok.line_start,
+                            tok.line_end,
+                            &mut symbols,
+                            &mut truncated,
+                        );
+                        pending_scope = Some(qname);
+                        idx += 2;
+                        continue;
+                    }
+                }
+                "enum" => {
+                    if let Some(name_tok) =
+                        tokens.get(idx + 1).filter(|t| t.kind == PsTokKind::Ident)
+                    {
+                        let qname = emit_symbol(
+                            name_tok.text,
+                            SymbolKind::Enum,
+                            tok.line_start,
+                            tok.line_end,
+                            &mut symbols,
+                            &mut truncated,
+                        );
+                        pending_scope = Some(qname);
+                        idx += 2;
+                        continue;
+                    }
+                }
+                _ => {
+                    let at_command_head = tok.line_first
+                        || idx > 0
+                            && tokens[idx - 1].kind == PsTokKind::Punct
+                            && matches!(tokens[idx - 1].text, ";" | "|" | "{" | "(" | "=" | "&");
+                    let followed_by_assignment = tokens
+                        .get(idx + 1)
+                        .is_some_and(|next| matches!(next.text, "=" | ":"));
+                    if at_command_head
+                        && !followed_by_assignment
+                        && !is_powershell_keyword(tok.text)
+                        && tok.text.len() >= 2
+                    {
+                        let callee = tok.text.rsplit(':').next().unwrap_or(tok.text);
+                        if callee.len() >= 2 && !is_powershell_keyword(callee) {
+                            let enclosing = current_enclosing(&scope_stack);
+                            if calls.len() < MAX_FALLBACK_CALLS {
+                                calls.push(ExtractedCall {
+                                    caller_symbol: enclosing,
+                                    callee_name: callee.to_string(),
+                                    receiver_expr: None,
+                                    span: Span {
+                                        start_byte: tok.start,
+                                        end_byte: tok.end,
+                                    },
+                                });
+                            } else {
+                                truncated_calls += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        idx += 1;
+    }
+
+    FallbackScan {
+        symbols,
+        references,
+        truncated,
+        skipped_long_lines,
+        unread_bytes: 0,
+        calls,
+        truncated_calls,
     }
 }
 
@@ -643,6 +1757,173 @@ mod applicability_tests {
         assert!(
             !applies_to("markdown"),
             "so markdown must be excluded before it ever reaches the scanner"
+        );
+    }
+
+    #[test]
+    fn protobuf_reader_emits_rpc_calls_and_type_refs_while_skipping_comments_strings_and_long_lines(
+    ) {
+        let long_line = format!(
+            "message SkippedMessage {{ {} }}\n",
+            "x".repeat(MAX_LINE_BYTES + 20)
+        );
+        let source = format!(
+            "syntax = \"proto3\";\n\
+             package api.v1;\n\
+             // rpc FakeCommentRpc(GhostReq) returns (GhostResp);\n\
+             /*\n\
+              * message FakeBlockComment {{\n\
+              *   GhostField f = 1;\n\
+              * }}\n\
+              */\n\
+             {long_line}\
+             message GetUserRequest {{\n\
+               string id = 1;\n\
+               repeated common.Tag tags = 2;\n\
+               map<string, Profile> profiles = 3;\n\
+               option (note) = \"rpc NotARpc(FakeType) returns (FakeResp);\";\n\
+             }}\n\
+             service UserService {{\n\
+               rpc GetUser(stream GetUserRequest) returns (api.v1.User);\n\
+             }}\n"
+        );
+
+        let scan = scan_declarations_in("protobuf", "api.proto", &source);
+        assert_eq!(scan.skipped_long_lines, 1);
+
+        let symbol_names: Vec<&str> = scan.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(symbol_names.contains(&"api.v1"), "{symbol_names:?}");
+        assert!(symbol_names.contains(&"GetUserRequest"), "{symbol_names:?}");
+        assert!(symbol_names.contains(&"UserService"), "{symbol_names:?}");
+        assert!(symbol_names.contains(&"GetUser"), "{symbol_names:?}");
+        assert!(
+            !symbol_names.contains(&"FakeCommentRpc"),
+            "{symbol_names:?}"
+        );
+        assert!(
+            !symbol_names.contains(&"FakeBlockComment"),
+            "{symbol_names:?}"
+        );
+        assert!(
+            !symbol_names.contains(&"SkippedMessage"),
+            "{symbol_names:?}"
+        );
+        assert!(!symbol_names.contains(&"NotARpc"), "{symbol_names:?}");
+
+        assert!(
+            scan.calls.iter().any(|c| c.callee_name == "GetUser"
+                && c.caller_symbol.as_deref() == Some("api.proto::UserService")),
+            "expected RPC call for GetUser: {:?}",
+            scan.calls
+        );
+        assert!(
+            !scan
+                .calls
+                .iter()
+                .any(|c| c.callee_name == "FakeCommentRpc" || c.callee_name == "NotARpc"),
+            "comments and strings must not produce RPC calls: {:?}",
+            scan.calls
+        );
+
+        let type_refs: Vec<(&str, Option<&str>)> = scan
+            .references
+            .iter()
+            .filter(|r| r.kind == ReferenceKind::Type)
+            .map(|r| (r.name.as_str(), r.receiver_expr.as_deref()))
+            .collect();
+        assert!(
+            type_refs.contains(&("Tag", Some("common"))),
+            "{type_refs:?}"
+        );
+        assert!(type_refs.contains(&("Profile", None)), "{type_refs:?}");
+        assert!(
+            type_refs.contains(&("GetUserRequest", None)),
+            "{type_refs:?}"
+        );
+        assert!(
+            type_refs.contains(&("User", Some("api.v1"))),
+            "{type_refs:?}"
+        );
+        assert!(
+            !type_refs.iter().any(|(name, _)| matches!(
+                *name,
+                "string" | "GhostReq" | "GhostField" | "FakeType"
+            )),
+            "scalars, comments, and strings must not emit type refs: {type_refs:?}"
+        );
+    }
+
+    #[test]
+    fn powershell_reader_emits_command_calls_and_type_refs_while_skipping_comments_strings_and_long_lines(
+    ) {
+        let long_line = format!(
+            "function Skipped-Func {{ {} }}\n",
+            "x".repeat(MAX_LINE_BYTES + 20)
+        );
+        let source = format!(
+            "# Fake-CommentCmd -Arg 1\n\
+             <#\n\
+             function Ghost-BlockFunc {{ Invoke-Ghost }}\n\
+             [GhostType]::Run()\n\
+             #>\n\
+             {long_line}\
+             class Widget {{\n\
+               [string]$Name\n\
+             }}\n\
+             function Get-Widget {{\n\
+               param([Widget]$Item, [System.IO.FileInfo]$Path)\n\
+               $msg = \"Invoke-StringFake -Name x\"\n\
+               $Item.Render()\n\
+               [Widget]::Create()\n\
+               return $msg\n\
+             }}\n\
+             function Invoke-Probe {{\n\
+               Get-Widget -Name 'x' | Write-Output\n\
+             }}\n"
+        );
+
+        let scan = scan_declarations_in("powershell", "probe.ps1", &source);
+        assert_eq!(scan.skipped_long_lines, 1);
+
+        let symbol_names: Vec<&str> = scan.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(symbol_names.contains(&"Widget"), "{symbol_names:?}");
+        assert!(symbol_names.contains(&"Get-Widget"), "{symbol_names:?}");
+        assert!(symbol_names.contains(&"Invoke-Probe"), "{symbol_names:?}");
+        assert!(
+            !symbol_names.contains(&"Ghost-BlockFunc"),
+            "{symbol_names:?}"
+        );
+        assert!(!symbol_names.contains(&"Skipped-Func"), "{symbol_names:?}");
+
+        let callees: Vec<&str> = scan.calls.iter().map(|c| c.callee_name.as_str()).collect();
+        assert!(callees.contains(&"Get-Widget"), "{callees:?}");
+        assert!(callees.contains(&"Write-Output"), "{callees:?}");
+        assert!(callees.contains(&"Render"), "{callees:?}");
+        assert!(callees.contains(&"Create"), "{callees:?}");
+        assert!(
+            !callees.iter().any(|name| matches!(
+                *name,
+                "Fake-CommentCmd" | "Invoke-Ghost" | "Run" | "Invoke-StringFake" | "return"
+            )),
+            "comments, strings, and keywords must not emit calls: {callees:?}"
+        );
+
+        let type_refs: Vec<(&str, Option<&str>)> = scan
+            .references
+            .iter()
+            .filter(|r| r.kind == ReferenceKind::Type)
+            .map(|r| (r.name.as_str(), r.receiver_expr.as_deref()))
+            .collect();
+        assert!(type_refs.contains(&("Widget", None)), "{type_refs:?}");
+        assert!(
+            type_refs.contains(&("FileInfo", Some("System.IO"))),
+            "{type_refs:?}"
+        );
+        assert!(
+            !type_refs
+                .iter()
+                .any(|(name, _)| *name == "string" || *name == "GhostType"),
+            "scalars and block comments must not emit type refs: {type_refs:?}"
         );
     }
 }

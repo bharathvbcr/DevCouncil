@@ -18,9 +18,11 @@
 use crate::model::{ExtractedCall, ExtractedReference};
 use tree_sitter::Node;
 
+pub mod cfml;
 pub(crate) mod csharp;
 pub(crate) mod dart;
 pub mod erlang;
+pub mod hcl;
 pub(crate) mod java;
 pub(crate) mod jvm_dotnet;
 pub(crate) mod kotlin;
@@ -61,9 +63,11 @@ pub(crate) fn extract_calls(
     references: &mut Vec<ExtractedReference>,
 ) {
     match lang {
+        "cfml" => cfml::extract_cfml_call(node, source, file_symbol_name, calls, references),
         "csharp" => csharp::extract_csharp_call(node, source, file_symbol_name, calls, references),
         "dart" => dart::extract_dart_call(node, source, file_symbol_name, calls, references),
         "erlang" => erlang::extract_erlang_call(node, source, file_symbol_name, calls, references),
+        "hcl" => hcl::extract_hcl_call(node, source, file_symbol_name, calls, references),
         "java" => java::extract_java_call(node, source, file_symbol_name, calls, references),
         "kotlin" => kotlin::extract_kotlin_call(node, source, file_symbol_name, calls, references),
         // Luau is a Lua superset and shares its node kinds; verified identical

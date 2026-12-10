@@ -247,23 +247,15 @@ fn no_nix_edge_is_dangling() {
 
 /// HCL records built-in call sites and does not grow a call graph.
 ///
-/// Terraform and OpenTofu have no user-defined function syntax: every
-/// `function_call` node in a `.tf` file names a language built-in (`lower`,
-/// `merge`, `templatefile`, `file`), which is declared nowhere in any corpus,
-/// so a Calls edge could never resolve. The sites are still recorded, because
-/// an unresolved ledger that omitted them would report the file as calling
-/// nothing. The capability bit stays clear so consumers do not score the
-/// language as measured. The real dependency graph in HCL is the reference
-/// graph between blocks — `local.name`, `var.env` — which is a reference
-/// edge, not a call.
-///
-/// `locals` has no labels, so `hcl_block_address` declines it and `lower`
-/// stays attributed to the file. `merge` sits in a labelled resource.
-/// Re-argue this pin when that spelling changes. Do not clear the calls, and
-/// do not set [`Capability::Calls`].
+/// Terraform and OpenTofu extract both `function_call` expressions and
+/// `module "<label>"` invocations via `langcalls::hcl` and declare
+/// [`Capability::Calls`].
 #[test]
-fn hcl_is_deliberately_left_without_a_call_graph() {
+fn hcl_extracts_function_and_module_calls() {
     let source = r#"variable "env" { type = string }
+module "network" {
+  source = "./modules/network"
+}
 locals {
   name = lower("App-${var.env}")
 }
@@ -273,21 +265,18 @@ resource "aws_instance" "web" {
 "#;
     let extraction = extract_file("main.tf", source);
     assert!(
-        !capabilities_for_language("hcl").contains(Capability::Calls),
-        "HCL has no user-defined function syntax; every callee would be a \
-         built-in that resolves to nothing"
+        capabilities_for_language("hcl").contains(Capability::Calls),
+        "HCL now extracts function and module calls via langcalls::hcl"
     );
     assert_eq!(
         edges(&extraction),
         vec![
             "main.tf -> lower".to_string(),
+            "main.tf -> network".to_string(),
             "main.tf::resource.aws_instance.web -> merge".to_string(),
         ],
-        "the recorded sites are the two built-ins, attributed to the file and \
-         the resource; a third call or a cleared list is a different decision"
+        "expected module call plus the two function calls attributed to file and resource"
     );
-    // The blocks are still symbols and the cross-block dependencies are still
-    // references, so nothing is lost by declining the call graph.
     assert!(
         qualified_names(&extraction).contains(&"main.tf::variable.env".to_string()),
         "{:?}",
@@ -302,43 +291,42 @@ resource "aws_instance" "web" {
     );
 }
 
-/// CFML is **not** closed, and the reason is in the grammar, not in the
-/// language.
-///
-/// `tree-sitter-cfml` parses the *tag* dialect and treats every script region
-/// as one opaque token: a script-syntax `component { … }` is
-/// `(program (component_file (cf_component_content)))` and a `<cfscript>` block
-/// is `(cf_script_tag (cf_script_content))`. Script syntax is the dominant
-/// modern dialect, so a CFML call extractor would report coverage while seeing
-/// nothing at all in most real files — a check that could not run reporting
-/// what a check that ran and passed reports.
+/// CFML extracts calls from tag expressions (`<cfset>`) and embedded
+/// `<cfscript>` / script-syntax `.cfc` regions via `tree_sitter_cfml::LANGUAGE_CFSCRIPT`.
 #[test]
-fn cfml_is_deliberately_left_without_a_call_graph() {
+fn cfml_extracts_tag_and_cfscript_calls() {
     assert!(
-        !capabilities_for_language("cfml").contains(Capability::Calls),
-        "the grammar cannot see inside a script-syntax component"
+        capabilities_for_language("cfml").contains(Capability::Calls),
+        "CFML now extracts calls via langcalls::cfml"
     );
-    for (path, source) in [
-        (
-            "Worker.cfc",
-            "component {\n  function f() { return 1; }\n}\n",
-        ),
-        (
-            "page.cfm",
-            "<cfscript>\n  function f(a) { return a; }\n  x = f(1);\n</cfscript>\n",
-        ),
-    ] {
-        let extraction = extract_file(path, source);
+    let cfc = extract_file(
+        "Worker.cfc",
+        "component {\n  function f() { return helper(1); }\n}\n",
+    );
+    assert!(
+        cfc.calls.iter().any(|call| call.callee_name == "helper"),
+        "script-syntax .cfc should extract calls: {:?}",
+        cfc.calls
+    );
+
+    let cfm = extract_file(
+        "page.cfm",
+        "<cfscript>\n  function f(a) { return a; }\n  w = new Widget();\n  x = f(1);\n  w.render();\n</cfscript>\n",
+    );
+    let callees: Vec<&str> = cfm.calls.iter().map(|c| c.callee_name.as_str()).collect();
+    for expected in ["Widget", "f", "render"] {
         assert!(
-            extraction
-                .symbols
-                .iter()
-                .all(|symbol| symbol.qualified_name == path),
-            "{path}: the grammar yields an opaque body, so there is no \
-             declaration to attribute a call to: {:?}",
-            qualified_names(&extraction)
+            callees.contains(&expected),
+            "expected `{expected}` in CFML `<cfscript>` calls: {callees:?}"
         );
     }
+    assert!(
+        cfm.calls
+            .iter()
+            .any(|c| c.callee_name == "render" && c.receiver_expr.as_deref() == Some("w")),
+        "expected method call receiver `w` on `w.render()`: {:?}",
+        cfm.calls
+    );
 }
 
 /// The coverage list must never claim a language the dispatcher does not route,
@@ -352,25 +340,13 @@ fn the_coverage_list_and_the_dispatcher_agree_for_nix_hcl_and_cfml() {
     ] {
         let listed = capabilities_for_language(language).contains(Capability::Calls);
         let extracted = !extract_file(path, source).calls.is_empty();
-        // HCL is the deliberate under-claim: the dispatcher records `lower`
-        // and the registry leaves Calls clear. Nix and CFML must still agree
-        // in both directions. Do not blanket-exempt a language to silence a
-        // drift.
-        if language == "hcl" {
-            assert!(
-                !listed,
-                "HCL stays call-blind in the registry; setting the bit would \
-                 score built-ins as measured calls"
-            );
-            assert!(
-                extracted,
-                "HCL still records lower() so the unresolved ledger can name it"
-            );
-            continue;
-        }
         assert_eq!(
             listed, extracted,
             "{language}: coverage list says {listed}, extraction says {extracted}"
+        );
+        assert!(
+            listed,
+            "{language}: should declare Capability::Calls and extract calls"
         );
     }
 }

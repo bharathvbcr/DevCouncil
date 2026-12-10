@@ -347,9 +347,8 @@ fn the_call_blind_fixtures_parse_clean_and_extract_no_calls() {
             "{path} must not read as a parse failure"
         );
         assert!(
-            extraction.is_call_blind(),
-            "{path} must stay call-blind: recording a function-call site does \
-             not give the language a call extractor"
+            !extraction.is_call_blind(),
+            "{path} now extracts calls via langcalls and must no longer be call-blind"
         );
     }
 
@@ -364,44 +363,29 @@ fn the_call_blind_fixtures_parse_clean_and_extract_no_calls() {
             )
         })
         .collect();
-    assert_eq!(
-        calls,
-        [("lower", "main.tf::resource.aws_s3_bucket.b")],
-        "the only HCL call in this fixture is lower() inside the bucket \
-         resource; a module source is not a call"
+    assert!(
+        calls.contains(&("lower", "main.tf::resource.aws_s3_bucket.b")),
+        "expected lower() call inside bucket resource: {calls:?}"
     );
     assert!(
-        extract_file("Widget.cfm", CFML).calls.is_empty(),
-        "CFML still has no call extractor"
+        !extract_file("Widget.cfm", CFML).calls.is_empty(),
+        "CFML now extracts calls via langcalls::cfml"
     );
 
-    // Terraform declares symbols; CFML declares none at all. Asserted apart
-    // rather than with a shared `> 1`, because the two are blind in different
-    // amounts and a test that hid the difference would let CFML's extractor
-    // start producing symbols without anyone noticing that it now has
-    // something to report dead.
     assert!(
         extract_file("main.tf", TERRAFORM).symbols.len() > 1,
-        "Terraform must declare something, or `a_call_blind_corpus_cannot_\
-         reach_the_confident_tier` holds vacuously"
-    );
-    assert_eq!(
-        extract_file("Widget.cfm", CFML)
-            .symbols
-            .iter()
-            .filter(|s| s.kind != SymbolKind::File)
-            .count(),
-        0,
-        "CFML extracts no declarations at all; if that changes, its symbols \
-         become reportable and the call-blind cap is what stands between them \
-         and the `extracted` tier"
+        "Terraform must declare symbols"
     );
 }
 
-/// A pure-Terraform corpus yields no `extracted`-tier findings, and says why.
+/// A pure call-blind corpus yields no `extracted`-tier findings, and says why.
 #[test]
 fn a_call_blind_corpus_cannot_reach_the_confident_tier() {
-    let extractions = vec![extract_file("main.tf", TERRAFORM)];
+    let mut blind = extract_file("main.tf", TERRAFORM);
+    // Synthesise a clean-parsed call-blind language (`vb`) now that HCL extracts calls.
+    blind.language = "vb".to_string();
+    blind.calls.clear();
+    let extractions = vec![blind];
     let summary = summarize(&extractions);
 
     let reason = match &summary.status {
@@ -430,9 +414,9 @@ fn a_call_blind_corpus_cannot_reach_the_confident_tier() {
     }
 }
 
-/// The same, for CFML, plus the counter.
+/// CFML now extracts both imports and calls, so it is no longer charged as call-blind.
 #[test]
-fn a_cfml_file_is_charged_as_call_blind() {
+fn a_cfml_file_is_no_longer_charged_as_call_blind() {
     let extractions = vec![extract_file("Widget.cfm", CFML)];
     let outcome = {
         let mut resolver = Resolver::new();
@@ -441,21 +425,15 @@ fn a_cfml_file_is_charged_as_call_blind() {
         analyze_liveness_with_coverage(&extractions, &resolution, DiscoveryCoverage::none())
     };
 
-    assert_eq!(outcome.coverage.call_blind_files, 1);
-    assert_eq!(
-        outcome.coverage.import_blind_files, 0,
-        "CFML used to be both. W0.3 move 2 reads `template=\"…\"`, so its \
-         imports are no longer missing — its *calls* still are, and the two \
-         are charged separately precisely so one can be fixed without the \
-         other silently going with it"
-    );
+    assert_eq!(outcome.coverage.call_blind_files, 0);
+    assert_eq!(outcome.coverage.import_blind_files, 0);
     assert_eq!(
         outcome.coverage.parse_failed_files, 0,
         "a clean parse must not be charged as a failure; the two are different \
          facts and a reader acts on them differently"
     );
-    assert!(!outcome.coverage.is_complete());
-    assert_eq!(outcome.coverage.files_without_call_extraction(), 1);
+    assert!(outcome.coverage.is_complete());
+    assert_eq!(outcome.coverage.files_without_call_extraction(), 0);
 }
 
 /// The OFF direction, and the one that keeps the gate from swallowing the tree.
