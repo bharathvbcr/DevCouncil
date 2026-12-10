@@ -10,12 +10,12 @@ use super::{
     bounded_parent, get_node_text, in_charged_region, walk_deadline_passed, walk_overran,
     DEADLINE_CHECK_STRIDE,
 };
+use crate::ast_arena::AstNodeRef as Node;
 use crate::model::{
     ExtractedSymbol, JavaAnonymousSubclass, JavaCtorTypeSpan, JavaFacts, JavaQualifiedType,
     JavaTypeParam, MAX_JAVA_FACTS_PER_FILE,
 };
 use std::collections::{HashMap, HashSet};
-use tree_sitter::Node;
 
 const MAX_QUALIFIER_SEGMENTS: usize = 64;
 
@@ -89,8 +89,7 @@ pub(super) fn collect_java_facts(
             _ => {}
         }
 
-        let mut cursor = node.walk();
-        let children: Vec<Node> = node.named_children(&mut cursor).collect();
+        let children: Vec<Node> = node.named_children().collect();
         for child in children.into_iter().rev() {
             worklist.push(child);
         }
@@ -220,8 +219,7 @@ fn type_segments(node: Node, source: &str, out: &mut Vec<(usize, usize, String)>
                 }
             }
             "annotated_type" => {
-                let mut cursor = current.walk();
-                let inner = current.named_children(&mut cursor).find(|child| {
+                let inner = current.named_children().find(|child| {
                     !matches!(
                         child.kind(),
                         "annotation"
@@ -236,9 +234,8 @@ fn type_segments(node: Node, source: &str, out: &mut Vec<(usize, usize, String)>
                 }
             }
             "scoped_type_identifier" => {
-                let mut cursor = current.walk();
                 let parts: Vec<Node> = current
-                    .named_children(&mut cursor)
+                    .named_children()
                     .filter(|child| {
                         !matches!(
                             child.kind(),
@@ -291,14 +288,12 @@ fn collect_scoped_type_parameters(node: Node, source: &str, out: &mut Vec<JavaTy
     };
     let scope_start = scope_node.start_byte();
     let scope_end = scope_node.end_byte();
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
+    for child in node.named_children() {
         if child.kind() != "type_parameter" {
             continue;
         }
-        let mut inner = child.walk();
         let param_name = child
-            .named_children(&mut inner)
+            .named_children()
             .find(|grand| grand.kind() == "type_identifier")
             .map(|grand| get_node_text(grand, source));
         if let Some(name) = param_name.filter(|name| !name.is_empty()) {
@@ -337,9 +332,8 @@ fn collect_ctor_and_anonymous_subclass(
         type_end,
     });
 
-    let mut cursor = node.walk();
     let Some(body) = node
-        .named_children(&mut cursor)
+        .named_children()
         .find(|child| child.kind() == "class_body")
     else {
         return;
@@ -363,13 +357,11 @@ fn collect_ctor_and_anonymous_subclass(
 /// Whether a Java declaration node carries an explicit modifier keyword
 /// (`private`, `static`, etc.).
 fn has_modifier(node: Node, keyword: &str) -> bool {
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
+    for child in node.named_children() {
         if child.kind() != "modifiers" {
             continue;
         }
-        let mut mod_cursor = child.walk();
-        for tok in child.children(&mut mod_cursor) {
+        for tok in child.children() {
             if tok.kind() == keyword {
                 return true;
             }

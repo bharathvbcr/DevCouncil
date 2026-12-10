@@ -47,7 +47,7 @@ pub(super) fn split_rust_cfg_copies(extraction: &mut Extraction) -> bool {
 pub(super) fn split_cfg_copies(
     extraction: &mut Extraction,
     effective_lang: &str,
-    root: Option<tree_sitter::Node<'_>>,
+    root: Option<crate::ast_arena::AstNodeRef<'_>>,
     tu_private_static_spans: &mut [(String, crate::model::Span)],
 ) -> bool {
     let is_c_family = super::is_c_family_grammar(effective_lang);
@@ -184,10 +184,11 @@ struct BranchScope {
     node_id: usize,
 }
 
-fn collect_c_family_branch_scopes(root: tree_sitter::Node<'_>) -> Option<Vec<BranchScope>> {
+fn collect_c_family_branch_scopes(
+    root: crate::ast_arena::AstNodeRef<'_>,
+) -> Option<Vec<BranchScope>> {
     let mut scopes = Vec::new();
     let mut stack = vec![root];
-    let mut cursor = root.walk();
     let mut visited = 0usize;
     while let Some(node) = stack.pop() {
         if visited.is_multiple_of(DEADLINE_CHECK_STRIDE as usize) && walk_deadline_passed() {
@@ -210,19 +211,9 @@ fn collect_c_family_branch_scopes(root: tree_sitter::Node<'_>) -> Option<Vec<Bra
                 node_id: node.id(),
             });
         }
-        cursor.reset(node);
-        if cursor.goto_first_child() {
-            let mut children = Vec::new();
-            loop {
-                children.push(cursor.node());
-                if !cursor.goto_next_sibling() {
-                    break;
-                }
-            }
-            for child in children.into_iter().rev() {
-                stack.push(child);
-            }
-        }
+        let mark = stack.len();
+        stack.extend(node.children());
+        stack[mark..].reverse();
     }
     Some(scopes)
 }

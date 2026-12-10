@@ -5,7 +5,7 @@
 //! this module's rule. One clause names several units, so each is emitted
 //! separately rather than collapsed into the clause text.
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use super::file_import;
 use crate::model::ExtractedImport;
@@ -16,9 +16,8 @@ pub(crate) fn extract_uses(node: Node, source: &str, imports: &mut Vec<Extracted
         return;
     }
     let raw = get_node_text(node, source);
-    let mut cursor = node.walk();
     let mut emitted = false;
-    for child in node.named_children(&mut cursor) {
+    for child in node.named_children() {
         if !matches!(child.kind(), "moduleName" | "identifier" | "unit_name") {
             continue;
         }

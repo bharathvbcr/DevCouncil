@@ -31,7 +31,7 @@
 //! That is the reference-only-use shape that makes dead-code analysis propose
 //! deleting working code.
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
 use crate::treesitter::{node_span, split_call_target};

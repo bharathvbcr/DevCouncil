@@ -3,6 +3,9 @@
 // go.mod parsing, the ignore rules — does not, and is what a *query* consumer
 // actually uses.
 pub mod androidmanifest;
+#[cfg(feature = "parse")]
+#[forbid(unsafe_code)]
+pub mod ast_arena;
 pub mod cache;
 pub mod clonesig;
 #[cfg(feature = "parse")]
@@ -69,8 +72,6 @@ pub use git_metadata::{git_metadata, GitMetadata};
 // the real extractor, so this module is only meaningful with `parse` on.
 #[cfg(feature = "parse")]
 pub mod notebook;
-#[cfg(feature = "parse")]
-mod parent_index;
 // Python modules loaded by file path. Walks a parse tree, and its one caller is
 // `treesitter::extract_treesitter`.
 #[cfg(feature = "parse")]

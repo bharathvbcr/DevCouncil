@@ -336,8 +336,8 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
     }
 }
 
-// The explicit worklist avoids stack overflow on adversarially deep syntax
-// while preserving tree-sitter's deterministic pre-order traversal.
+// Flat pre-order scan over `AstArena` avoids both stack overflow and heap
+// worklist allocation while preserving tree-sitter's deterministic pre-order.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn walk_tree(
     root: Node,
@@ -350,12 +350,14 @@ pub(super) fn walk_tree(
     exports: &mut Vec<ExtractedExport>,
     references: &mut Vec<ExtractedReference>,
     wiring: &mut Vec<WiringAnnotation>,
+    site_nodes: &mut SiteNodes,
     deadline: std::time::Instant,
 ) -> bool {
-    let mut worklist = vec![root];
+    let arena = root.arena();
+    let total = arena.len();
     let mut since_check = 0u32;
     let mut visited: usize = 0;
-    while let Some(node) = worklist.pop() {
+    for idx in 0..total {
         visited += 1;
         if visited > MAX_WALK_NODES {
             WALK_OVERRAN.with(|slot| slot.set(true));
@@ -380,6 +382,10 @@ pub(super) fn walk_tree(
                 return false;
             }
         }
+        let node_id = NodeId(idx as u32);
+        let node = arena.node(node_id);
+        let calls_before = calls.len();
+        let refs_before = references.len();
         extract_node(
             node,
             source,
@@ -396,9 +402,50 @@ pub(super) fn walk_tree(
         // that fifteen languages spell differently, and putting it in the
         // per-language match would scatter it across every arm.
         crate::heritage::push_heritage_references(node, source, lang, file_symbol_name, references);
-        push_children_reversed(node, &mut worklist);
+        record_emitted_site_nodes(
+            node,
+            &calls[calls_before..],
+            &references[refs_before..],
+            site_nodes,
+        );
     }
     true
+}
+
+#[inline]
+fn record_emitted_site_nodes(
+    node: Node<'_>,
+    new_calls: &[ExtractedCall],
+    new_refs: &[ExtractedReference],
+    site_nodes: &mut SiteNodes,
+) {
+    if new_calls.is_empty() && new_refs.is_empty() {
+        return;
+    }
+    let arena = node.arena();
+    let n_start = node.start_byte();
+    let n_end = node.end_byte();
+    let mut record = |span: &Span| {
+        let key = (span.start_byte as u32, span.end_byte as u32);
+        if span.start_byte == n_start && span.end_byte == n_end {
+            site_nodes.insert(key, arena.deepest_same_span(node.node_id()));
+        } else if span.start_byte >= n_start && span.end_byte <= n_end {
+            if let Some(found) = node.descendant_for_byte_range(span.start_byte, span.end_byte) {
+                site_nodes.insert(key, found.node_id());
+            }
+        }
+    };
+    for call in new_calls {
+        record(&call.span);
+    }
+    for r in new_refs {
+        if matches!(
+            r.kind,
+            ReferenceKind::Name | ReferenceKind::Call | ReferenceKind::Constructor
+        ) {
+            record(&r.span);
+        }
+    }
 }
 
 /// Nodes walked between deadline checks. See `walk_tree`.
@@ -428,13 +475,11 @@ pub(crate) const MAX_WALK_NODES: usize = 1_000_000;
 /// neither binds no names. Both are direct or once-nested children, so this
 /// looks no deeper and cannot mistake a nested object literal for a clause.
 pub(super) fn js_binding_clause(node: Node<'_>) -> Option<Node<'_>> {
-    let mut cursor = node.walk();
-    let mut inner_cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
+    for child in node.named_children() {
         match child.kind() {
             "export_clause" | "named_imports" => return Some(child),
             "import_clause" => {
-                for inner in child.named_children(&mut inner_cursor) {
+                for inner in child.named_children() {
                     if inner.kind() == "named_imports" {
                         return Some(inner);
                     }
@@ -450,12 +495,10 @@ pub(super) fn js_binding_clause(node: Node<'_>) -> Option<Node<'_>> {
 /// `Card` in `import Card, { memo } from './x'`. The grammar puts the default
 /// as the first identifier of the `import_clause`.
 pub(super) fn js_default_import_local(node: Node<'_>, source: &str) -> Option<String> {
-    let mut cursor = node.walk();
     let clause = node
-        .named_children(&mut cursor)
+        .named_children()
         .find(|child| child.kind() == "import_clause")?;
-    let mut inner = clause.walk();
-    let first = clause.named_children(&mut inner).next()?;
+    let first = clause.named_children().next()?;
     (first.kind() == "identifier").then(|| get_node_text(first, source))
 }
 
@@ -472,10 +515,7 @@ pub(super) fn js_default_export_local(statement: Node<'_>, source: &str) -> Opti
     if statement.kind() != "export_statement" {
         return None;
     }
-    let mut cursor = statement.walk();
-    let is_default = statement
-        .children(&mut cursor)
-        .any(|child| child.kind() == "default");
+    let is_default = statement.children().any(|child| child.kind() == "default");
     if !is_default {
         return None;
     }
@@ -508,8 +548,7 @@ pub(super) fn find_string_child(node: Node, source: &str) -> Option<String> {
                 .to_string(),
         );
     }
-    let mut cursor = node.walk();
-    for c in node.children(&mut cursor) {
+    for c in node.children() {
         if c.kind() == "string" {
             return Some(
                 get_node_text(c, source)

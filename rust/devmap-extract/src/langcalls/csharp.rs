@@ -16,9 +16,9 @@
 
 use super::jvm_dotnet::{receiver_of, record, CallSite};
 use super::scope::receiver_from;
+use crate::ast_arena::AstNodeRef as Node;
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
 use crate::treesitter::get_node_text;
-use tree_sitter::Node;
 
 pub(crate) fn extract_csharp_call(
     node: Node,

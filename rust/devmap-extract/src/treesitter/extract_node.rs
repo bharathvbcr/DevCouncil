@@ -166,8 +166,7 @@ pub(super) fn extract_node(
             // aliased `a.b` to `c, d` and lost `d`.
             "import_statement" => {
                 let text = get_node_text(node, source);
-                let mut cursor = node.walk();
-                for target in node.children_by_field_name("name", &mut cursor) {
+                for target in node.children_by_field_name("name") {
                     let (module_node, alias) = match target.kind() {
                         "aliased_import" => (
                             target.child_by_field_name("name"),
@@ -206,9 +205,8 @@ pub(super) fn extract_node(
                 // the alias `*` instead, as a Go dot-import is by `.`: the
                 // marker for "binds whatever this module exports", and still
                 // evidence about every bare name the file uses.
-                let mut cursor = node.walk();
                 let wildcard = node
-                    .children(&mut cursor)
+                    .children()
                     .any(|child| child.kind() == "wildcard_import");
                 imports.push(ExtractedImport {
                     raw_import: get_node_text(node, source),
@@ -733,8 +731,7 @@ pub(super) fn extract_node(
                         // member that names a binding. A computed, spread or
                         // method member names none and is passed over.
                         (None, None) if value.kind() == "object" => {
-                            let mut cursor = value.walk();
-                            for member in value.named_children(&mut cursor) {
+                            for member in value.named_children() {
                                 let (exported_name, local) = match member.kind() {
                                     "shorthand_property_identifier" => {
                                         let name = get_node_text(member, source);
@@ -1292,7 +1289,7 @@ pub(super) fn extract_node(
                     }
                     // The directive comments directly above the declaration:
                     // cgo's `//export` and `//go:linkname`.
-                    let mut above = crate::parent_index::prev_sibling_of(node);
+                    let mut above = node.prev_sibling();
                     while let Some(comment) = above.filter(|sibling| sibling.kind() == "comment") {
                         let text = &source[comment.start_byte()..comment.end_byte()];
                         if let Some(reason) = crate::wiring::go_directive_entry_reason(text, &n) {
@@ -1303,7 +1300,7 @@ pub(super) fn extract_node(
                             });
                             break;
                         }
-                        above = crate::parent_index::prev_sibling_of(comment);
+                        above = comment.prev_sibling();
                     }
                     // Bind each parameter name to its declared type, scoped
                     // to this function so two functions using the same
@@ -1452,8 +1449,7 @@ pub(super) fn extract_node(
                         return_type: None,
                     });
                     if let Some(interface) = interface {
-                        let mut cursor = interface.walk();
-                        for member in interface.named_children(&mut cursor) {
+                        for member in interface.named_children() {
                             if member.kind() != "method_elem" {
                                 continue;
                             }
@@ -1490,9 +1486,8 @@ pub(super) fn extract_node(
             // field (its siblings include the `,` tokens), and reading only the
             // first dropped every later name.
             "const_spec" | "var_spec" => {
-                let mut cursor = node.walk();
                 let names: Vec<String> = node
-                    .children_by_field_name("name", &mut cursor)
+                    .children_by_field_name("name")
                     .filter(|name| name.kind() == "identifier")
                     .map(|name| get_node_text(name, source))
                     .collect();
@@ -1622,8 +1617,7 @@ pub(super) fn extract_node(
         // the one `terraform plan` prints.
         "hcl" => {
             if kind == "function_call" {
-                let mut cursor = node.walk();
-                let callee_name = node.named_children(&mut cursor).find_map(|child| {
+                let callee_name = node.named_children().find_map(|child| {
                     (child.kind() == "identifier").then(|| get_node_text(child, source))
                 });
                 if let Some(callee_name) = callee_name.filter(|name| !name.is_empty()) {

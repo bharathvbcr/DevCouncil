@@ -25,7 +25,7 @@
 //! of its own. It is also what the declaration *means*: `mod foo;` inside a
 //! module declares `self::foo`.
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use super::{file_import, unquote};
 use crate::model::ExtractedImport;
@@ -97,7 +97,7 @@ pub(crate) fn extract_mod(node: Node, source: &str, imports: &mut Vec<ExtractedI
 /// separate children, so `#[ path  =  "x.rs" ]` and `#[path="x.rs"]` are the
 /// same tree and only one of them survives text surgery.
 fn path_attribute(node: Node, source: &str) -> Option<String> {
-    let mut sibling = crate::parent_index::prev_sibling_of(node);
+    let mut sibling = node.prev_sibling();
     while let Some(current) = sibling {
         match current.kind() {
             "attribute_item" => {
@@ -112,18 +112,16 @@ fn path_attribute(node: Node, source: &str) -> Option<String> {
             // Anything else ends the attribute run — the previous item.
             _ => return None,
         }
-        sibling = crate::parent_index::prev_sibling_of(current);
+        sibling = current.prev_sibling();
     }
     None
 }
 
 fn path_from_attribute_item(item: Node, source: &str) -> Option<String> {
-    let mut item_cursor = item.walk();
     let attribute = item
-        .named_children(&mut item_cursor)
+        .named_children()
         .find(|child| child.kind() == "attribute")?;
-    let mut attr_cursor = attribute.walk();
-    let children: Vec<Node> = attribute.named_children(&mut attr_cursor).collect();
+    let children: Vec<Node> = attribute.named_children().collect();
     let names_path = children
         .iter()
         .any(|child| child.kind() == "identifier" && get_node_text(*child, source) == "path");

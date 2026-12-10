@@ -47,9 +47,9 @@
 //!   requires a call on the right, so inventing an edge there would describe
 //!   code that cannot run.
 
+use crate::ast_arena::AstNodeRef as Node;
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
 use crate::treesitter::{get_child_text, get_node_text, node_span, split_call_target};
-use tree_sitter::Node;
 
 /// magrittr operators whose right operand is a function that gets applied, so a
 /// bare name on the right is an invocation. Kept sorted; searched linearly
@@ -194,21 +194,15 @@ mod tests {
     const NESTED: &str = "outer <- function() {\n  inner <- function() { deep(1) }\n  inner()\n}\n";
 
     fn calls_of(source: &str) -> Vec<ExtractedCall> {
+        let lang: tree_sitter::Language = tree_sitter_r::LANGUAGE.into();
         let mut parser = Parser::new();
-        parser
-            .set_language(&tree_sitter_r::LANGUAGE.into())
-            .unwrap();
+        parser.set_language(&lang).unwrap();
         let tree = parser.parse(source, None).unwrap();
+        let arena = crate::ast_arena::AstArena::lower_unbounded(&tree, "r", &lang);
         let mut calls = Vec::new();
         let mut references = Vec::new();
-        let mut worklist = vec![tree.root_node()];
-        while let Some(node) = worklist.pop() {
+        for node in arena.iter() {
             extract_r_call(node, source, "u.r", &mut calls, &mut references);
-            for index in (0..node.child_count()).rev() {
-                if let Some(child) = node.child(index) {
-                    worklist.push(child);
-                }
-            }
         }
         assert_eq!(references.len(), calls.len());
         calls
@@ -252,23 +246,17 @@ mod tests {
     /// string, and the shared `enclosing_callable_qualified` is not.
     #[test]
     fn the_shared_scope_builder_would_orphan_a_nested_r_call() {
+        let lang: tree_sitter::Language = tree_sitter_r::LANGUAGE.into();
         let mut parser = Parser::new();
-        parser
-            .set_language(&tree_sitter_r::LANGUAGE.into())
-            .unwrap();
+        parser.set_language(&lang).unwrap();
         let tree = parser.parse(NESTED, None).unwrap();
+        let arena = crate::ast_arena::AstArena::lower_unbounded(&tree, "r", &lang);
 
-        let mut worklist = vec![tree.root_node()];
         let mut probe = None;
-        while let Some(node) = worklist.pop() {
+        for node in arena.iter() {
             if node.kind() == "call" && &NESTED[node.start_byte()..node.end_byte()] == "deep(1)" {
                 probe = Some(node);
                 break;
-            }
-            for index in (0..node.child_count()).rev() {
-                if let Some(child) = node.child(index) {
-                    worklist.push(child);
-                }
             }
         }
         let probe = probe.expect("`deep(1)` is in the tree");

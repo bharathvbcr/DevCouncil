@@ -59,7 +59,7 @@
 //! a wrong `DETERMINISTIC` edge is worse than the missing one it replaces.
 //! Both original arms already abstained here; the rule is theirs, made explicit.
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use crate::model::{ExtractedReference, ReferenceKind};
 use crate::treesitter::{
@@ -333,10 +333,10 @@ fn field_of(lang: &str, node: Node, source: &str) -> Option<FieldType> {
                 );
             }
             let declaration = node
-                .named_children(&mut node.walk())
+                .named_children()
                 .find(|child| child.kind() == "variable_declaration")?;
             let declarator = declaration
-                .named_children(&mut declaration.walk())
+                .named_children()
                 .find(|child| child.kind() == "variable_declarator")?;
             plain(
                 get_child_text(declarator, "name", source),
@@ -351,7 +351,7 @@ fn field_of(lang: &str, node: Node, source: &str) -> Option<FieldType> {
                 .child_by_field_name("name")
                 .and_then(|pattern| declarator_name(pattern, source, 0));
             let annotation = node
-                .named_children(&mut node.walk())
+                .named_children()
                 .find(|child| child.kind() == "type_annotation");
             let type_name = if let Some(annotation) = annotation {
                 nominal_type_name(annotation, source, 0)
@@ -371,7 +371,7 @@ fn field_of(lang: &str, node: Node, source: &str) -> Option<FieldType> {
         // the sigil is part of how every receiver in the language is spelled.
         "php" => {
             let element = node
-                .named_children(&mut node.walk())
+                .named_children()
                 .find(|child| child.kind() == "property_element")?;
             plain(
                 get_child_text(element, "name", source),
@@ -389,25 +389,24 @@ fn field_of(lang: &str, node: Node, source: &str) -> Option<FieldType> {
         // Dart lists the names a single type declares.
         "dart" => {
             let list = node
-                .named_children(&mut node.walk())
+                .named_children()
                 .find(|child| child.kind() == "initialized_identifier_list")?;
             let first = list
-                .named_children(&mut list.walk())
+                .named_children()
                 .find(|child| child.kind() == "initialized_identifier")?;
             plain(
                 get_child_text(first, "name", source),
-                node.named_children(&mut node.walk())
-                    .find(|child| child.kind() == "type"),
+                node.named_children().find(|child| child.kind() == "type"),
             )
         }
         // Objective-C states the type and the declarator as bare siblings.
         "objc" => {
             let declarator = node
-                .named_children(&mut node.walk())
+                .named_children()
                 .find(|child| child.kind() == "struct_declarator")?;
             plain(
                 declarator_name(declarator, source, 0),
-                node.named_children(&mut node.walk())
+                node.named_children()
                     .find(|child| is_type_bearing(child.kind())),
             )
         }
@@ -467,8 +466,7 @@ fn java_field(node: Node, source: &str) -> Option<FieldType> {
         ),
         // `case Circle c ->`: the type and the binding are two bare children.
         "type_pattern" => {
-            let mut cursor = node.walk();
-            let mut named = node.named_children(&mut cursor);
+            let mut named = node.named_children();
             let type_node = named.next()?;
             let binding = named.next().filter(|name| name.kind() == "identifier")?;
             typed(Some(get_node_text(binding, source)), Some(type_node))
@@ -525,10 +523,9 @@ fn kotlin_field(node: Node, source: &str) -> Option<FieldType> {
     match node.kind() {
         "property_declaration" => {
             let declaration = node
-                .named_children(&mut node.walk())
+                .named_children()
                 .find(|child| child.kind() == "variable_declaration")?;
-            let mut cursor = declaration.walk();
-            let mut children = declaration.named_children(&mut cursor);
+            let mut children = declaration.named_children();
             let name_node = children.next()?;
             plain(
                 name_node,
@@ -538,14 +535,13 @@ fn kotlin_field(node: Node, source: &str) -> Option<FieldType> {
         "class_parameter" | "parameter" => {
             if node.kind() == "class_parameter"
                 && !node
-                    .children(&mut node.walk())
+                    .children()
                     .any(|child| matches!(child.kind(), "val" | "var"))
             {
                 return None;
             }
-            let mut cursor = node.walk();
             let mut children = node
-                .named_children(&mut cursor)
+                .named_children()
                 .filter(|child| child.kind() != "modifiers");
             let name_node = children
                 .next()
@@ -593,7 +589,7 @@ fn declarator_name(node: Node, source: &str, depth: usize) -> Option<String> {
             (!text.is_empty()).then_some(text)
         }
         _ => node
-            .named_children(&mut node.walk())
+            .named_children()
             .find_map(|child| declarator_name(child, source, depth + 1)),
     }
 }
@@ -624,10 +620,10 @@ fn nominal_type_name(node: Node, source: &str, depth: usize) -> Option<String> {
         // `android.content.SharedPreferences.Editor` — and the last names it.
         "user_type"
             if node
-                .named_children(&mut node.walk())
+                .named_children()
                 .any(|child| child.kind() == "identifier") =>
         {
-            node.named_children(&mut node.walk())
+            node.named_children()
                 .filter(|child| child.kind() == "identifier")
                 .last()
                 .and_then(recurse)
@@ -641,14 +637,14 @@ fn nominal_type_name(node: Node, source: &str, depth: usize) -> Option<String> {
             .or_else(|| node.child_by_field_name("name"))
             .or_else(|| node.child_by_field_name("wrapped"))
             .and_then(recurse)
-            .or_else(|| node.named_children(&mut node.walk()).find_map(recurse)),
+            .or_else(|| node.named_children().find_map(recurse)),
         // A generic is its head: `Box<Lease>` is a `Box`.
         "generic_type" | "template_type" => node
             .child_by_field_name("type")
             .or_else(|| node.child_by_field_name("name"))
             .and_then(recurse)
             .or_else(|| {
-                node.named_children(&mut node.walk())
+                node.named_children()
                     .find(|child| {
                         !matches!(child.kind(), "type_arguments" | "template_argument_list")
                     })
@@ -717,7 +713,7 @@ fn owning_type_name(node: Node, source: &str) -> Option<String> {
             // `name:` field, and its second identifier is the superclass.
             "class_interface" | "class_implementation" => {
                 return parent
-                    .named_children(&mut parent.walk())
+                    .named_children()
                     .find(|child| child.kind() == "identifier")
                     .map(|child| get_node_text(child, source))
                     .filter(|name| !name.is_empty());

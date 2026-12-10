@@ -241,7 +241,6 @@ pub(super) fn charged_error_score_of_c_tree(root: Node, source: &str) -> (usize,
     let mut first: Option<(usize, usize)> = None;
     let mut intervals: Vec<(usize, usize)> = Vec::new();
     let mut stack = vec![root];
-    let mut cursor = root.walk();
     let mut since_check = 0u32;
     while let Some(node) = stack.pop() {
         since_check += 1;
@@ -274,16 +273,9 @@ pub(super) fn charged_error_score_of_c_tree(root: Node, source: &str) -> (usize,
                 }
             }
         }
-        cursor.reset(node);
-        if cursor.goto_first_child() {
-            loop {
-                let child = cursor.node();
-                if child.has_error() {
-                    stack.push(child);
-                }
-                if !cursor.goto_next_sibling() {
-                    break;
-                }
+        for child in node.children() {
+            if child.has_error() {
+                stack.push(child);
             }
         }
     }
@@ -310,7 +302,6 @@ pub(super) fn c_header_parse_outcome_and_score(
     let mut nameless_ranges = Vec::new();
     let mut charged: Vec<(usize, usize)> = Vec::new();
     let mut stack = vec![root];
-    let mut cursor = root.walk();
     let mut since_check = 0u32;
     while let Some(node) = stack.pop() {
         since_check += 1;
@@ -340,16 +331,9 @@ pub(super) fn c_header_parse_outcome_and_score(
             }
             error_ranges.push(range);
         }
-        cursor.reset(node);
-        if cursor.goto_first_child() {
-            loop {
-                let child = cursor.node();
-                if child.has_error() {
-                    stack.push(child);
-                }
-                if !cursor.goto_next_sibling() {
-                    break;
-                }
+        for child in node.children() {
+            if child.has_error() {
+                stack.push(child);
             }
         }
     }
@@ -528,8 +512,7 @@ pub(crate) fn c_function_has_internal_linkage(
     if node.kind() != "function_definition" || owner.is_some() || is_c_header_path(path) {
         return false;
     }
-    let mut cursor = node.walk();
-    let has_static = node.named_children(&mut cursor).any(|child| {
+    let has_static = node.named_children().any(|child| {
         child.kind() == "storage_class_specifier" && get_node_text(child, source) == "static"
     });
     has_static
@@ -776,9 +759,7 @@ pub(super) fn collect_cpp_usings_and_namespaces(root: Node, source: &str) -> Cpp
                 "namespace_definition" => {
                     if let Some(body) = node.child_by_field_name("body") {
                         let (path, is_anonymous) = c_enclosing_namespace_segments(body, source);
-                        let mut cursor = node.walk();
-                        let has_inline_kw =
-                            node.children(&mut cursor).any(|c| c.kind() == "inline");
+                        let has_inline_kw = node.children().any(|c| c.kind() == "inline");
                         let name_has_inline =
                             get_child_text(node, "name", source).is_some_and(|raw| {
                                 raw.split("::").any(|s| s.trim().starts_with("inline "))
@@ -795,11 +776,10 @@ pub(super) fn collect_cpp_usings_and_namespaces(root: Node, source: &str) -> Cpp
                     }
                 }
                 "using_declaration" => {
-                    let mut cursor = node.walk();
                     let mut is_directive = false;
                     let mut is_enum = false;
                     let mut target: Option<Node> = None;
-                    for child in node.children(&mut cursor) {
+                    for child in node.children() {
                         match child.kind() {
                             "namespace" => is_directive = true,
                             "enum" => is_enum = true,
@@ -840,8 +820,7 @@ pub(super) fn collect_cpp_usings_and_namespaces(root: Node, source: &str) -> Cpp
                     let alias_name = name_node
                         .map(|n| get_node_text(n, source).trim().to_string())
                         .filter(|s| !s.is_empty());
-                    let mut cursor = node.walk();
-                    let target_node = node.named_children(&mut cursor).find(|child| {
+                    let target_node = node.named_children().find(|child| {
                         name_node.is_none_or(|n| n.id() != child.id())
                             && matches!(
                                 child.kind(),
@@ -943,8 +922,7 @@ pub(super) fn objc_category_name(node: Node, source: &str) -> Option<String> {
 /// and `-a:c:` are different methods. The call site is built by the matching
 /// rule in `objc_message_selector`, so definition and call join.
 pub(super) fn objc_selector(node: Node, source: &str) -> Option<String> {
-    let mut cursor = node.walk();
-    let children: Vec<Node> = node.named_children(&mut cursor).collect();
+    let children: Vec<Node> = node.named_children().collect();
     let mut selector = String::new();
     for (index, child) in children.iter().enumerate() {
         if child.kind() != "identifier" {
@@ -974,24 +952,16 @@ pub(super) fn objc_selector(node: Node, source: &str) -> Option<String> {
 pub(super) fn objc_message_selector(node: Node, source: &str) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     let mut argument_count = 0usize;
-    let mut cursor = node.walk();
-    if cursor.goto_first_child() {
-        loop {
-            let field = cursor.field_name();
-            let child = cursor.node();
-            match field {
-                Some("method") => parts.push(get_node_text(child, source)),
-                Some("receiver") => {}
-                _ => {
-                    // Anything else named, once a selector part has been seen,
-                    // is an argument to it.
-                    if child.is_named() && !parts.is_empty() {
-                        argument_count += 1;
-                    }
+    for child in node.children() {
+        match child.field_name() {
+            Some("method") => parts.push(get_node_text(child, source)),
+            Some("receiver") => {}
+            _ => {
+                // Anything else named, once a selector part has been seen,
+                // is an argument to it.
+                if child.is_named() && !parts.is_empty() {
+                    argument_count += 1;
                 }
-            }
-            if !cursor.goto_next_sibling() {
-                break;
             }
         }
     }
@@ -1016,9 +986,8 @@ pub(super) fn objc_container_name(node: Node, source: &str) -> Option<String> {
     get_child_text(node, "name", source)
         .filter(|name| !name.is_empty())
         .or_else(|| {
-            let mut cursor = node.walk();
             let found = node
-                .named_children(&mut cursor)
+                .named_children()
                 .find(|child| child.kind() == "identifier")
                 .map(|child| get_node_text(child, source))
                 .filter(|name| !name.is_empty());
@@ -1048,8 +1017,7 @@ pub(super) fn objc_interface_is_implemented_here(node: Node, source: &str) -> bo
     while let Some(parent) = bounded_parent(root) {
         root = parent;
     }
-    let mut cursor = root.walk();
-    let found = root.named_children(&mut cursor).any(|sibling| {
+    let found = root.named_children().any(|sibling| {
         sibling.kind() == implementation_kind
             && objc_container_name(sibling, source).as_deref() == Some(name.as_str())
             && objc_category_name(sibling, source) == category
@@ -1099,9 +1067,8 @@ pub(super) fn is_objc_declaring_identifier(node: Node) -> bool {
         | "category_interface"
         | "category_implementation"
         | "protocol_declaration" => {
-            let mut cursor = parent.walk();
             let first = parent
-                .named_children(&mut cursor)
+                .named_children()
                 .find(|child| child.kind() == "identifier")
                 .map(|child| child.id());
             first == Some(node.id())
@@ -1239,8 +1206,7 @@ pub(super) fn c_typedef_declarator_names(node: Node, source: &str) -> Vec<String
         .filter(|name| !name.is_empty());
 
     let mut names = Vec::new();
-    let mut cursor = node.walk();
-    for declarator in node.children_by_field_name("declarator", &mut cursor) {
+    for declarator in node.children_by_field_name("declarator") {
         let Some(name_node) = c_declarator_name_node(declarator) else {
             continue;
         };
@@ -1875,9 +1841,9 @@ pub(crate) const C_MACRO_BODY_MAX_BYTES: usize = 64 * 1024;
 /// Parse a C-family fragment that exists only in memory — a macro body, or a
 /// macro invocation's expansion — with `lang`'s grammar, on this thread's
 /// reused probe parser, against the file's deadline ([`parse_probe`]).
-pub(crate) fn parse_c_probe(lang: &str, text: &str) -> Option<tree_sitter::Tree> {
+pub(crate) fn parse_c_probe(lang: &str, text: &str) -> Option<AstArena> {
     let (grammar, language) = grammar_for(lang)?;
-    C_MACRO_PROBE_PARSER.with(|cell| {
+    let tree = C_MACRO_PROBE_PARSER.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.as_ref().is_none_or(|(held, _)| *held != grammar) {
             let mut parser = Parser::new();
@@ -1888,7 +1854,13 @@ pub(crate) fn parse_c_probe(lang: &str, text: &str) -> Option<tree_sitter::Tree>
         }
         slot.as_mut()
             .and_then(|(_, parser)| parse_probe(parser, text))
-    })
+    })?;
+    let deadline = WALK_DEADLINE
+        .with(|slot| slot.get())
+        .unwrap_or_else(|| std::time::Instant::now() + DEFAULT_PARSE_BUDGET);
+    let arena = AstArena::lower(&tree, grammar, &language, deadline).ok()?;
+    drop(tree);
+    Some(arena)
 }
 
 /// Most probe-tree nodes one macro body is walked for.
@@ -1940,8 +1912,7 @@ pub(super) fn extract_c_macro_body_calls(
     }
     let mut parameters = BTreeSet::new();
     if let Some(params) = node.child_by_field_name("parameters") {
-        let mut cursor = params.walk();
-        for child in params.named_children(&mut cursor) {
+        for child in params.named_children() {
             if child.kind() == "identifier" {
                 parameters.insert(get_node_text(child, source));
             }
@@ -1959,7 +1930,7 @@ pub(super) fn extract_c_macro_body_calls(
         let Some(tree) = parse_c_probe(lang, &probe) else {
             continue;
         };
-        collect_c_probe_calls(tree.root_node(), &probe, &parameters, &mut found);
+        collect_c_probe_calls(tree.root(), &probe, &parameters, &mut found);
     }
     let caller = format!("{file_symbol_name}::{name}");
     let span = node_span(value);
@@ -2185,7 +2156,7 @@ pub(super) fn recover_objcpp_cpp_fragments(
             continue;
         };
         let cpp_outcome = parse_outcome_of(
-            cpp_tree.root_node(),
+            cpp_tree.root(),
             slice,
             false,
             false,
@@ -2243,9 +2214,11 @@ pub(super) fn recover_objcpp_cpp_fragments(
         let mut sub_statics = Vec::new();
         let mut sub_cpp_facts = CppUsingExtraction::default();
 
-        let ok = crate::parent_index::with_index(&cpp_tree, deadline, || {
+        let mut sub_site_nodes = SiteNodes::default();
+        let cpp_root = cpp_tree.root();
+        let ok = {
             let completed = walk_tree(
-                cpp_tree.root_node(),
+                cpp_root,
                 slice,
                 "cpp",
                 file_symbol_name,
@@ -2255,19 +2228,15 @@ pub(super) fn recover_objcpp_cpp_fragments(
                 &mut sub_exports,
                 &mut sub_references,
                 &mut sub_wiring,
+                &mut sub_site_nodes,
                 deadline,
             );
             if completed {
-                sub_statics = collect_c_tu_private_statics(
-                    cpp_tree.root_node(),
-                    slice,
-                    path,
-                    file_symbol_name,
-                );
-                sub_cpp_facts = collect_cpp_usings_and_namespaces(cpp_tree.root_node(), slice);
+                sub_statics = collect_c_tu_private_statics(cpp_root, slice, path, file_symbol_name);
+                sub_cpp_facts = collect_cpp_usings_and_namespaces(cpp_root, slice);
             }
             completed
-        });
+        };
         SCOPE_LOCALS.with(|cache| cache.borrow_mut().clear());
         if !ok {
             continue;

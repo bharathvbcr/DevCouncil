@@ -93,9 +93,8 @@ pub(super) fn module_binding_is_symbol(node: Node, source: &str) -> bool {
                     && (js_symbol_is_exported(parent, source) || js_owns_member_symbols(parent));
             }
             "const_spec" | "var_spec" => {
-                let mut cursor = parent.walk();
                 return parent
-                    .children_by_field_name("name", &mut cursor)
+                    .children_by_field_name("name")
                     .any(|name| name.id() == node.id())
                     && !go_name_is_unexported(&get_node_text(node, source))
                     && is_module_level(parent);
@@ -115,8 +114,7 @@ pub(super) fn module_binding_is_symbol(node: Node, source: &str) -> bool {
 
 /// Whether a Rust item carries a `pub` visibility of any reach.
 pub(super) fn rust_item_is_pub(node: Node, source: &str) -> bool {
-    let mut cursor = node.walk();
-    let is_pub = node.children(&mut cursor).any(|child| {
+    let is_pub = node.children().any(|child| {
         child.kind() == "visibility_modifier" && get_node_text(child, source).starts_with("pub")
     });
     is_pub
@@ -263,8 +261,7 @@ pub(super) fn js_owns_member_symbols(declarator: Node) -> bool {
     if value.kind() != "object" || !is_module_level(declarator) {
         return false;
     }
-    let mut cursor = value.walk();
-    let found = value.named_children(&mut cursor).any(|member| {
+    let found = value.named_children().any(|member| {
         member.kind() == "method_definition"
             || (member.kind() == "pair"
                 && member
@@ -490,8 +487,7 @@ fn collect_destructured_call_members(
                 .filter(|pattern| pattern.kind() == "object_pattern")
             {
                 let receiver = js_destructured_call_receiver(node, source);
-                let mut cursor = pattern.walk();
-                for property in pattern.named_children(&mut cursor) {
+                for property in pattern.named_children() {
                     match property.kind() {
                         "shorthand_property_identifier_pattern" => {
                             let local = get_node_text(property, source);
@@ -613,9 +609,8 @@ pub(super) fn python_fixture_names(
         return BTreeSet::new();
     }
     let mut fixtures = BTreeSet::new();
-    let mut cursor = root.walk();
     for decorated in root
-        .named_children(&mut cursor)
+        .named_children()
         .filter(|node| node.kind() == "decorated_definition")
     {
         if walk_deadline_passed() {
@@ -627,9 +622,8 @@ pub(super) fn python_fixture_names(
         else {
             continue;
         };
-        let mut cursor = decorated.walk();
         let registered = decorated
-            .named_children(&mut cursor)
+            .named_children()
             .filter(|node| node.kind() == "decorator")
             .any(|node| {
                 let text = get_node_text(node, source);
@@ -653,6 +647,7 @@ pub(super) fn python_fixture_names(
 
 /// Establish binding facts while the syntax tree still exists. A named graph
 /// caller may own many anonymous scopes; it cannot stand in for lexical scope.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn collect_site_bindings(
     root: Node,
     source: &str,
@@ -661,6 +656,7 @@ pub(super) fn collect_site_bindings(
     calls: &[ExtractedCall],
     references: &[ExtractedReference],
     imports: &[ExtractedImport],
+    site_nodes: &SiteNodes,
 ) -> Vec<LocalBinding> {
     let fixtures = python_fixture_names(root, source, imports);
     let mut declared_types = binding_declared_types(references);
@@ -703,7 +699,11 @@ pub(super) fn collect_site_bindings(
         if walk_deadline_passed() {
             break;
         }
-        let Some(node) = root.descendant_for_byte_range(span.start_byte, span.end_byte) else {
+        let Some(node) = site_nodes
+            .get(&(span.start_byte as u32, span.end_byte as u32))
+            .map(|&id| root.arena().node(id))
+            .or_else(|| root.descendant_for_byte_range(span.start_byte, span.end_byte))
+        else {
             continue;
         };
         let mut ancestor = bounded_parent(node);
@@ -884,8 +884,12 @@ pub(super) fn collect_site_bindings(
             if !on_this {
                 continue;
             }
-            let Some(node) =
-                root.descendant_for_byte_range(call.span.start_byte, call.span.end_byte)
+            let Some(node) = site_nodes
+                .get(&(call.span.start_byte as u32, call.span.end_byte as u32))
+                .map(|&id| root.arena().node(id))
+                .or_else(|| {
+                    root.descendant_for_byte_range(call.span.start_byte, call.span.end_byte)
+                })
             else {
                 continue;
             };
@@ -1363,7 +1367,6 @@ pub(super) fn collect_swift_kotlin_parameter_names(
             out.insert(name);
         }
     };
-    let mut cursor = callable.walk();
     match callable.kind() {
         // Swift `func` / `init`: `parameter` children hang off the declaration;
         // the type is also a `name` field, so the kind picks the binding.
@@ -1372,13 +1375,9 @@ pub(super) fn collect_swift_kotlin_parameter_names(
                 .child_by_field_name("body")
                 .is_some_and(|b| b.kind() == "function_body") =>
         {
-            for parameter in callable
-                .children(&mut cursor)
-                .filter(|c| c.kind() == "parameter")
-            {
-                let mut inner = parameter.walk();
+            for parameter in callable.children().filter(|c| c.kind() == "parameter") {
                 let name = parameter
-                    .children_by_field_name("name", &mut inner)
+                    .children_by_field_name("name")
                     .find(|n| n.kind() == "simple_identifier");
                 if let Some(name) = name {
                     insert(name);
@@ -1390,14 +1389,12 @@ pub(super) fn collect_swift_kotlin_parameter_names(
             let mut declared = false;
             let mut stack = vec![callable];
             while let Some(node) = stack.pop() {
-                let mut inner = node.walk();
-                for child in node.children(&mut inner) {
+                for child in node.children() {
                     match child.kind() {
                         // Swift: `{ (a: Int, b) in … }` / `{ s in … }`.
                         "lambda_parameter" => {
-                            let mut c = child.walk();
                             let name = child
-                                .children_by_field_name("name", &mut c)
+                                .children_by_field_name("name")
                                 .find(|n| n.kind() == "simple_identifier");
                             if let Some(name) = name {
                                 insert(name);
@@ -1430,16 +1427,12 @@ pub(super) fn collect_swift_kotlin_parameter_names(
         // Kotlin `fun`: `function_value_parameters > parameter > identifier`.
         "function_declaration" => {
             let Some(list) = callable
-                .children(&mut cursor)
+                .children()
                 .find(|c| c.kind() == "function_value_parameters")
             else {
                 return false;
             };
-            let mut inner = list.walk();
-            for parameter in list
-                .children(&mut inner)
-                .filter(|c| c.kind() == "parameter")
-            {
+            for parameter in list.children().filter(|c| c.kind() == "parameter") {
                 if let Some(name) = parameter
                     .named_child(0)
                     .filter(|n| n.kind() == "identifier")
@@ -1471,9 +1464,8 @@ pub(super) fn collect_parameter_names(callable: Node, source: &str, out: &mut BT
     if collect_swift_kotlin_parameter_names(callable, source, out) {
         return;
     }
-    let mut params_cursor = callable.walk();
     let Some(params) = callable
-        .children(&mut params_cursor)
+        .children()
         .find(|child| PARAMETER_LIST_KINDS.contains(&child.kind()))
     else {
         return;
@@ -1495,8 +1487,7 @@ pub(super) fn collect_parameter_names(callable: Node, source: &str, out: &mut BT
                 out.insert(name);
             }
         }
-        let mut cursor = node.walk();
-        for (index, child) in node.children(&mut cursor).enumerate() {
+        for (index, child) in node.children().enumerate() {
             let field = node.field_name_for_child(index as u32);
             // A destructured rename, `{ poll: pollFn }`, is a `pair_pattern`
             // whose `value` is the binding and whose `key` is the property it
@@ -1548,9 +1539,8 @@ pub(super) fn collect_type_parameter_names(
     source: &str,
     out: &mut BTreeSet<String>,
 ) {
-    let mut cursor = callable.walk();
     let Some(params) = callable
-        .children(&mut cursor)
+        .children()
         .find(|child| child.kind() == "type_parameters")
     else {
         return;
@@ -1580,8 +1570,7 @@ pub(super) fn collect_type_parameter_names(
             }
             continue;
         }
-        let mut children = node.walk();
-        for child in node.named_children(&mut children) {
+        for child in node.named_children() {
             worklist.push(child);
         }
     }
@@ -1591,8 +1580,7 @@ pub(super) fn collect_type_parameter_names(
 /// destructuring included, whether or not the declaration is exported.
 pub(super) fn js_module_scope_names(root: Node, source: &str) -> Vec<String> {
     let mut names = Vec::new();
-    let mut cursor = root.walk();
-    for statement in root.named_children(&mut cursor) {
+    for statement in root.named_children() {
         let declaration = match statement.kind() {
             "export_statement" => statement.child_by_field_name("declaration"),
             _ => Some(statement),
@@ -1605,8 +1593,7 @@ pub(super) fn js_module_scope_names(root: Node, source: &str) -> Vec<String> {
         }) else {
             continue;
         };
-        let mut inner = declaration.walk();
-        for declarator in declaration.named_children(&mut inner) {
+        for declarator in declaration.named_children() {
             if declarator.kind() != "variable_declarator" {
                 continue;
             }
@@ -1829,18 +1816,8 @@ pub(super) fn is_call_callee(node: Node) -> bool {
     // An Objective-C keyword message has one `method` field per selector part,
     // so the single-field lookup below would only ever recognise the first.
     // Each part is the callee's name, never a use of some same-named symbol.
-    if parent.kind() == "message_expression" {
-        let mut cursor = parent.walk();
-        if cursor.goto_first_child() {
-            loop {
-                if cursor.field_name() == Some("method") && cursor.node().id() == node.id() {
-                    return true;
-                }
-                if !cursor.goto_next_sibling() {
-                    break;
-                }
-            }
-        }
+    if parent.kind() == "message_expression" && node.field_name() == Some("method") {
+        return true;
     }
     if matches!(
         parent.kind(),
@@ -2025,10 +2002,9 @@ pub(super) fn python_names_the_builtins_module(
             let named_import = object
                 .child_by_field_name("function")
                 .is_some_and(|function| get_node_text(function, source) == "__import__");
-            let mut cursor = object.walk();
             let argument = object
                 .child_by_field_name("arguments")
-                .and_then(|arguments| arguments.named_children(&mut cursor).next());
+                .and_then(|arguments| arguments.named_children().next());
             named_import
                 && argument.is_some_and(|argument| {
                     argument.kind() == "string"
@@ -2055,9 +2031,8 @@ pub(super) fn python_names_the_builtins_module(
 /// expression. The module's names come from [`python_file_facts`], read once
 /// per file.
 pub(super) fn python_decorator_drops_instance(decorator: Node, source: &str) -> bool {
-    let mut cursor = decorator.walk();
     let expression = decorator
-        .named_children(&mut cursor)
+        .named_children()
         .find(|child| child.kind() != "comment");
     let is_builtin_name = |name: &str| matches!(name, "staticmethod" | "classmethod");
     let Some(expression) = expression.filter(|e| matches!(e.kind(), "identifier" | "attribute"))
@@ -2103,9 +2078,8 @@ pub(super) fn python_self_names_an_instance(assignment: Node, source: &str) -> b
                         .child_by_field_name("parameters")
                         .into_iter()
                         .flat_map(|parameters| {
-                            let mut cursor = parameters.walk();
                             parameters
-                                .named_children(&mut cursor)
+                                .named_children()
                                 .filter_map(|p| python_parameter_name(p, source))
                                 .collect::<Vec<_>>()
                         })
@@ -2131,8 +2105,7 @@ pub(super) fn python_self_names_an_instance(assignment: Node, source: &str) -> b
                 let decorated = bounded_parent(method)
                     .filter(|wrapper| wrapper.kind() == "decorated_definition");
                 return !decorated.is_some_and(|wrapper| {
-                    let mut cursor = wrapper.walk();
-                    let mut decorators = wrapper.named_children(&mut cursor);
+                    let mut decorators = wrapper.named_children();
                     decorators.any(|decorator| {
                         decorator.kind() == "decorator"
                             && python_decorator_drops_instance(decorator, source)
@@ -2169,8 +2142,7 @@ pub(super) fn assignment_binding(mut node: Node, source: &str) -> Option<String>
             // names to two values; nothing here says which value is whose, so
             // only the single-name spec binds.
             "var_spec" | "const_spec" => {
-                let mut cursor = node.walk();
-                let mut names = node.children_by_field_name("name", &mut cursor);
+                let mut names = node.children_by_field_name("name");
                 match (names.next(), names.next()) {
                     (Some(only), None) => Some(only),
                     _ => return None,
@@ -2242,23 +2214,15 @@ pub(super) fn swift_parameter_bound_from_type(node: Node, source: &str) -> Optio
     for _ in 0..8 {
         let parent = bounded_parent(current)?;
         if parent.kind() == "parameter" {
-            let mut cursor = parent.walk();
-            if !cursor.goto_first_child() {
-                return None;
-            }
-            loop {
-                if cursor.field_name() == Some("name")
-                    && cursor.node().kind() == "simple_identifier"
-                {
-                    let name = get_node_text(cursor.node(), source);
+            for child in parent.children_by_field_name("name") {
+                if child.kind() == "simple_identifier" {
+                    let name = get_node_text(child, source);
                     if is_user_ident(&name) && name != "_" {
                         return Some(name);
                     }
                 }
-                if !cursor.goto_next_sibling() {
-                    return None;
-                }
             }
+            return None;
         }
         if matches!(
             parent.kind(),
@@ -2327,9 +2291,8 @@ pub(super) fn go_var_bound_from_type(node: Node, source: &str) -> Option<String>
                 {
                     return None;
                 }
-                let mut cursor = parent.walk();
                 let mut names = parent
-                    .children_by_field_name("name", &mut cursor)
+                    .children_by_field_name("name")
                     .filter(|name| name.kind() == "identifier");
                 let only = names.next()?;
                 if names.next().is_some() {
@@ -2467,9 +2430,8 @@ pub(super) fn python_isinstance_type_argument(node: Node, source: &str) -> bool 
                 return false;
             }
             // Skip the value (first positional). Everything after is a type.
-            let mut cursor = parent.walk();
             let mut index = 0usize;
-            for child in parent.named_children(&mut cursor) {
+            for child in parent.named_children() {
                 if child.kind() == "keyword_argument" {
                     continue;
                 }
@@ -2590,14 +2552,14 @@ pub(super) fn kotlin_use_is_in_same_name_initializer(node: Node, source: &str, n
         }
         if parent.kind() == "property_declaration" {
             let declares = parent
-                .named_children(&mut parent.walk())
+                .named_children()
                 .find(|child| child.kind() == "variable_declaration")
                 .and_then(|declaration| declaration.named_child(0))
                 .is_some_and(|declared| get_node_text(declared, source) == name);
             // A use inside the declaration's own name or type is not an
             // initializer use; only what follows the `variable_declaration` is.
             let in_declaration = parent
-                .named_children(&mut parent.walk())
+                .named_children()
                 .find(|child| child.kind() == "variable_declaration")
                 .is_some_and(|declaration| {
                     declaration.start_byte() <= node.start_byte()

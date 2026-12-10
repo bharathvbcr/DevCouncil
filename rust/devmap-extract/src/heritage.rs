@@ -19,8 +19,8 @@
 //! an actual parse of the language in question; the fixtures that produced them
 //! are in `tests/heritage.rs`, which fails if a grammar renames one.
 
+use crate::ast_arena::AstNodeRef as Node;
 use crate::model::{ExtractedReference, ReferenceKind, Span, OPAQUE_BASE};
-use tree_sitter::Node;
 
 /// Whether a supertype was stated as an interface the type implements.
 ///
@@ -79,10 +79,7 @@ fn python_base_expression(base: Node) -> Node {
 /// parameter list (`Array[float, 3]`, `Annotated[int, 3]`): an index
 /// expression takes exactly one.
 fn python_subscript_is_parameterised(subscript: Node) -> bool {
-    let mut cursor = subscript.walk();
-    let indices: Vec<Node> = subscript
-        .children_by_field_name("subscript", &mut cursor)
-        .collect();
+    let indices: Vec<Node> = subscript.children_by_field_name("subscript").collect();
     match indices.as_slice() {
         [only] => !matches!(
             only.kind(),
@@ -102,9 +99,8 @@ fn python_is_dotted_base(node: Node) -> bool {
         match current.kind() {
             "identifier" => return true,
             "parenthesized_expression" => {
-                let mut cursor = current.walk();
                 let mut inner = current
-                    .named_children(&mut cursor)
+                    .named_children()
                     .filter(|child| child.kind() != "comment");
                 match (inner.next(), inner.next()) {
                     (Some(only), None) => current = only,
@@ -144,9 +140,8 @@ fn python_dotted_segments(node: Node, source: &str) -> Option<Vec<String>> {
                 current = current.child_by_field_name("object")?;
             }
             "parenthesized_expression" => {
-                let mut cursor = current.walk();
                 let inner = current
-                    .named_children(&mut cursor)
+                    .named_children()
                     .find(|child| child.kind() != "comment")?;
                 current = inner;
             }
@@ -382,8 +377,7 @@ fn names_under(node: Node, source: &str, out: &mut Vec<String>) {
             continue;
         }
         let start = pending.len();
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
+        for child in node.named_children() {
             if crate::treesitter::walk_deadline_passed() {
                 return;
             }
@@ -408,8 +402,7 @@ fn declared_type_name<'a>(node: Node, source: &'a str) -> Option<&'a str> {
         return Some(text(name, source));
     }
     // Grammars without a `name` field: take the first identifier-ish child.
-    let mut cursor = node.walk();
-    let found = node.named_children(&mut cursor).find(|child| {
+    let found = node.named_children().find(|child| {
         matches!(
             child.kind(),
             "identifier" | "type_identifier" | "constant" | "name" | "simple_identifier"
@@ -466,8 +459,7 @@ fn heritage_clauses<'a>(
     }
 
     let mut clauses = Vec::new();
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
+    for child in node.named_children() {
         // Kinds verified against a real parse of each language; see
         // `tests/heritage.rs`.
         let relation = match (lang, child.kind()) {
@@ -489,8 +481,7 @@ fn heritage_clauses<'a>(
             // it stands and `push_heritage_references` records the
             // [`OPAQUE_BASE`] marker for it.
             ("python", "argument_list") => {
-                let mut inner = child.walk();
-                for base in child.named_children(&mut inner) {
+                for base in child.named_children() {
                     if matches!(
                         base.kind(),
                         "comment" | "keyword_argument" | "dictionary_splat"
@@ -582,24 +573,17 @@ fn collect_go_heritage<'a>(node: Node<'a>, clauses: &mut Vec<(Relation, Node<'a>
     };
     match body.kind() {
         "struct_type" => {
-            let mut cursor = body.walk();
             let Some(list) = body
-                .named_children(&mut cursor)
+                .named_children()
                 .find(|child| child.kind() == "field_declaration_list")
             else {
                 return;
             };
-            let mut fields = list.walk();
-            for decl in list.named_children(&mut fields) {
+            for decl in list.named_children() {
                 if decl.kind() != "field_declaration" {
                     continue;
                 }
-                let mut names = decl.walk();
-                if decl
-                    .children_by_field_name("name", &mut names)
-                    .next()
-                    .is_some()
-                {
+                if decl.children_by_field_name("name").next().is_some() {
                     continue;
                 }
                 let Some(ty) = decl.child_by_field_name("type") else {
@@ -611,8 +595,7 @@ fn collect_go_heritage<'a>(node: Node<'a>, clauses: &mut Vec<(Relation, Node<'a>
             }
         }
         "interface_type" => {
-            let mut cursor = body.walk();
-            for child in body.named_children(&mut cursor) {
+            for child in body.named_children() {
                 if child.kind() != "type_elem" || child.named_child_count() != 1 {
                     continue;
                 }
@@ -642,16 +625,14 @@ fn collect_go_heritage<'a>(node: Node<'a>, clauses: &mut Vec<(Relation, Node<'a>
 /// a method, a conditional or a block is a runtime decision this does not claim.
 fn collect_ruby_mixins<'a>(node: Node<'a>, source: &str, clauses: &mut Vec<(Relation, Node<'a>)>) {
     let Some(body) = node.child_by_field_name("body").or_else(|| {
-        let mut cursor = node.walk();
         let found = node
-            .named_children(&mut cursor)
+            .named_children()
             .find(|child| child.kind() == "body_statement");
         found
     }) else {
         return;
     };
-    let mut cursor = body.walk();
-    for statement in body.named_children(&mut cursor) {
+    for statement in body.named_children() {
         if statement.kind() != "call" || statement.child_by_field_name("receiver").is_some() {
             continue;
         }
@@ -669,9 +650,8 @@ fn collect_ruby_mixins<'a>(node: Node<'a>, source: &str, clauses: &mut Vec<(Rela
 
 /// TypeScript separates the two clauses; JavaScript has only the base.
 fn collect_ts_heritage<'a>(heritage: Node<'a>, clauses: &mut Vec<(Relation, Node<'a>)>) {
-    let mut cursor = heritage.walk();
     let mut saw_clause = false;
-    for child in heritage.named_children(&mut cursor) {
+    for child in heritage.named_children() {
         match child.kind() {
             "extends_clause" => {
                 saw_clause = true;
@@ -707,16 +687,14 @@ fn collect_rust_impl<'a>(node: Node<'a>, clauses: &mut Vec<(Relation, Node<'a>)>
 /// The first identifier is the class being declared, so taking every identifier
 /// would make every class its own supertype.
 fn collect_objc_heritage<'a>(node: Node<'a>, clauses: &mut Vec<(Relation, Node<'a>)>) {
-    let mut cursor = node.walk();
     let mut identifiers = node
-        .named_children(&mut cursor)
+        .named_children()
         .filter(|child| child.kind() == "identifier");
     let _declared = identifiers.next();
     if let Some(superclass) = identifiers.next() {
         clauses.push((Relation::Extends, superclass));
     }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
+    for child in node.named_children() {
         if child.kind() == "parameterized_arguments" || child.kind() == "protocol_qualifiers" {
             clauses.push((Relation::Implements, child));
         }

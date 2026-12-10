@@ -5,7 +5,7 @@
 //! a directory path matching its package — which is what puts Java inside this
 //! module's rule and C# outside it.
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use super::{jvm_dotted_specifier, named_import};
 use crate::model::ExtractedImport;
@@ -45,8 +45,7 @@ pub(crate) fn extract_import(node: Node, source: &str, imports: &mut Vec<Extract
 /// it. A member that is not an identifier (a grammar quirk) also yields the
 /// empty list rather than a guess.
 fn static_import_names(node: Node, source: &str) -> Vec<String> {
-    let mut cursor = node.walk();
-    let children: Vec<Node> = node.children(&mut cursor).collect();
+    let children: Vec<Node> = node.children().collect();
     if !children.iter().any(|child| child.kind() == "static") {
         return Vec::new();
     }
@@ -56,9 +55,8 @@ fn static_import_names(node: Node, source: &str) -> Vec<String> {
     {
         return vec!["*".to_string()];
     }
-    let mut named = node.walk();
     let Some(dotted) = node
-        .named_children(&mut named)
+        .named_children()
         .find(|child| matches!(child.kind(), "scoped_identifier" | "identifier"))
         .map(|child| get_node_text(child, source))
     else {

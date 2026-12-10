@@ -23,7 +23,7 @@
 //! baseline does not record them either — its regex requires a `(` — so this
 //! costs no measured parity.
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
 use crate::treesitter::{
@@ -102,8 +102,7 @@ fn scala_call_identity<'tree>(node: Node<'tree>, source: &str) -> Option<ScalaCa
 
 /// `new Service()`, `new pkg.Other(1)`, `new Box[Int]()`.
 fn scala_instance_call<'tree>(node: Node<'tree>, source: &str) -> Option<ScalaCall<'tree>> {
-    let mut cursor = node.walk();
-    let type_node = scala_constructed_type(node, &mut cursor)?;
+    let type_node = scala_constructed_type(node)?;
     let (callee_name, receiver_expr) = scala_type_identity(type_node, source)?;
     Some(ScalaCall {
         callee_name,
@@ -115,11 +114,8 @@ fn scala_instance_call<'tree>(node: Node<'tree>, source: &str) -> Option<ScalaCa
 
 /// The type subtree of an `instance_expression`, which the grammar leaves
 /// unnamed alongside the `arguments` field.
-fn scala_constructed_type<'tree>(
-    node: Node<'tree>,
-    cursor: &mut tree_sitter::TreeCursor<'tree>,
-) -> Option<Node<'tree>> {
-    for child in node.named_children(cursor) {
+fn scala_constructed_type<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
+    for child in node.named_children() {
         if !matches!(child.kind(), "arguments" | "comment" | "block_comment") {
             return Some(child);
         }
@@ -139,8 +135,7 @@ fn scala_type_identity(node: Node, source: &str) -> Option<(String, Option<Strin
         // before it qualifies the type, exactly as a receiver does.
         "stable_type_identifier" => {
             let mut names: Vec<String> = Vec::new();
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
+            for child in node.named_children() {
                 if matches!(child.kind(), "type_identifier" | "identifier") {
                     names.push(get_node_text(child, source));
                 }

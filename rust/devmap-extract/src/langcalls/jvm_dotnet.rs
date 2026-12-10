@@ -29,9 +29,9 @@
 //! and C# put methods inside all of the former.
 
 use super::scope::{enclosing_emitted_symbol, receiver_from};
+use crate::ast_arena::AstNodeRef as Node;
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
 use crate::treesitter::{get_node_text, node_span, split_call_target};
-use tree_sitter::Node;
 
 /// The single local name this expression's value is bound to, when the grammar
 /// proves an assignment.
@@ -80,7 +80,7 @@ pub(super) fn assigned_binding(mut node: Node, source: &str) -> Option<String> {
             // fields and hangs the name off a `variable_declaration` child.
             // `private val w = Widget()` has a `modifiers` child first.
             "property_declaration" => node
-                .named_children(&mut node.walk())
+                .named_children()
                 .find(|child| child.kind() == "variable_declaration")
                 .and_then(|child| child.named_child(0)),
             _ => None,

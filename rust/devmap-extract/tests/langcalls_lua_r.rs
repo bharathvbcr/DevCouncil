@@ -24,30 +24,33 @@ use tree_sitter::{Language, Parser};
 /// Run one language module over every node of `source`, exactly as
 /// `walk_tree` does, so the tests exercise the traversal contract too.
 fn drive(
+    grammar_key: &str,
     language: Language,
     path: &str,
     source: &str,
-    each: fn(tree_sitter::Node, &str, &str, &mut Vec<ExtractedCall>, &mut Vec<ExtractedReference>),
+    each: fn(
+        devmap_extract::ast_arena::AstNodeRef<'_>,
+        &str,
+        &str,
+        &mut Vec<ExtractedCall>,
+        &mut Vec<ExtractedReference>,
+    ),
 ) -> (Vec<ExtractedCall>, Vec<ExtractedReference>) {
     let mut parser = Parser::new();
     parser.set_language(&language).expect("grammar loads");
     let tree = parser.parse(source, None).expect("source parses");
+    let arena = devmap_extract::ast_arena::AstArena::lower_unbounded(&tree, grammar_key, &language);
     let mut calls = Vec::new();
     let mut references = Vec::new();
-    let mut worklist = vec![tree.root_node()];
-    while let Some(node) = worklist.pop() {
+    for node in arena.iter() {
         each(node, source, path, &mut calls, &mut references);
-        for index in (0..node.child_count()).rev() {
-            if let Some(child) = node.child(index) {
-                worklist.push(child);
-            }
-        }
     }
     (calls, references)
 }
 
 fn lua_calls(path: &str, source: &str) -> Vec<ExtractedCall> {
     drive(
+        "lua",
         tree_sitter_lua::LANGUAGE.into(),
         path,
         source,
@@ -58,6 +61,7 @@ fn lua_calls(path: &str, source: &str) -> Vec<ExtractedCall> {
 
 fn luau_calls(path: &str, source: &str) -> Vec<ExtractedCall> {
     drive(
+        "luau",
         tree_sitter_luau::LANGUAGE.into(),
         path,
         source,
@@ -68,6 +72,7 @@ fn luau_calls(path: &str, source: &str) -> Vec<ExtractedCall> {
 
 fn r_calls(path: &str, source: &str) -> Vec<ExtractedCall> {
     drive(
+        "r",
         tree_sitter_r::LANGUAGE.into(),
         path,
         source,
@@ -426,6 +431,7 @@ fn no_call_or_reference_is_orphaned() {
         ("comment.lua", "-- nothing here\n"),
     ] {
         let (calls, refs) = drive(
+            "lua",
             tree_sitter_lua::LANGUAGE.into(),
             path,
             source,
@@ -448,6 +454,7 @@ fn no_call_or_reference_is_orphaned() {
         ),
     ] {
         let (calls, refs) = drive(
+            "r",
             tree_sitter_r::LANGUAGE.into(),
             path,
             source,
@@ -461,14 +468,15 @@ fn no_call_or_reference_is_orphaned() {
 /// cannot disagree about who made a call.
 #[test]
 fn every_call_is_mirrored_by_a_reference_in_the_same_scope() {
-    for (language, path, source, each) in [
+    for (grammar_key, language, path, source, each) in [
         (
+            "lua",
             Language::from(tree_sitter_lua::LANGUAGE),
             "m.lua",
             LUA_SHAPES,
             lua::extract_lua_call
                 as fn(
-                    tree_sitter::Node,
+                    devmap_extract::ast_arena::AstNodeRef<'_>,
                     &str,
                     &str,
                     &mut Vec<ExtractedCall>,
@@ -476,13 +484,14 @@ fn every_call_is_mirrored_by_a_reference_in_the_same_scope() {
                 ),
         ),
         (
+            "r",
             Language::from(tree_sitter_r::LANGUAGE),
             "m.R",
             R_SHAPES,
             r::extract_r_call,
         ),
     ] {
-        let (calls, refs) = drive(language, path, source, each);
+        let (calls, refs) = drive(grammar_key, language, path, source, each);
         assert_eq!(calls.len(), refs.len(), "{path}");
         for (call, reference) in calls.iter().zip(refs.iter()) {
             assert_eq!(call.callee_name, reference.name, "{path}");

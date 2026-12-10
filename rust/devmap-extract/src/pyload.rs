@@ -48,10 +48,10 @@
 //! the extraction cache keys on `(path, source)` alone, so nothing that
 //! depends on the rest of the corpus can be baked into an extraction.
 
+use crate::ast_arena::AstNodeRef as Node;
 use crate::model::{ExtractedImport, PathLoad, PathLoadKind, Span};
 use crate::treesitter::{enclosing_callable_qualified, walk_deadline_passed};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use tree_sitter::Node;
 
 /// The longest literal path accepted. A real path is a few dozen bytes; past
 /// this the literal is data, not a location, and is refused rather than
@@ -299,8 +299,7 @@ fn target_names(node: Node, source: &str, out: &mut Vec<String>) {
             | "tuple"
             | "list"
             | "expression_list" => {
-                let mut cursor = current.walk();
-                for child in current.named_children(&mut cursor) {
+                for child in current.named_children() {
                     stack.push(child);
                 }
             }
@@ -311,10 +310,9 @@ fn target_names(node: Node, source: &str, out: &mut Vec<String>) {
 
 /// Names an import statement binds in its scope.
 fn import_names(node: Node, source: &str, out: &mut Vec<String>) {
-    let mut cursor = node.walk();
     let from = node.kind() == "import_from_statement";
     let module = node.child_by_field_name("module_name").map(|m| m.id());
-    for child in node.named_children(&mut cursor) {
+    for child in node.named_children() {
         if Some(child.id()) == module {
             continue;
         }
@@ -388,11 +386,10 @@ fn collect_events<'tree>(
                     .and_then(|body| enclosing_callable_qualified(body, source, file_symbol_name));
                 let mut params = Vec::new();
                 if let Some(list) = function.child_by_field_name("parameters") {
-                    let mut walker = list.walk();
                     // Positional indices stop at `*`, `*args` or `**kw`: a
                     // parameter after one of those is keyword-only.
                     let mut position = Some(0usize);
-                    for parameter in list.named_children(&mut walker) {
+                    for parameter in list.named_children() {
                         let splat = matches!(
                             parameter.kind(),
                             "list_splat_pattern" | "dictionary_splat_pattern" | "keyword_separator"
@@ -477,8 +474,7 @@ fn collect_events<'tree>(
                         let scope = scope_of(&context);
                         match right.filter(|_| prepend) {
                             Some(list) => {
-                                let mut cursor = list.walk();
-                                for element in list.named_children(&mut cursor) {
+                                for element in list.named_children() {
                                     events.push(Event::SysPath {
                                         node,
                                         directory: Some(element),
@@ -541,16 +537,14 @@ fn collect_events<'tree>(
                 let mut names = Vec::new();
                 if let Some(target) = target {
                     if node.kind() == "delete_statement" {
-                        let mut cursor = target.walk();
-                        for child in target.named_children(&mut cursor) {
+                        for child in target.named_children() {
                             target_names(child, source, &mut names);
                         }
                     } else {
                         target_names(target, source, &mut names);
                         // `as_pattern_target` wraps the bound name.
                         if names.is_empty() {
-                            let mut cursor = target.walk();
-                            for child in target.named_children(&mut cursor) {
+                            for child in target.named_children() {
                                 target_names(child, source, &mut names);
                             }
                         }
@@ -620,8 +614,7 @@ fn collect_events<'tree>(
                 }
             }
             "global_statement" | "nonlocal_statement" => {
-                let mut cursor = node.walk();
-                for name in node.named_children(&mut cursor) {
+                for name in node.named_children() {
                     if name.kind() == "identifier" {
                         globals.insert(text(name, source).to_string());
                     }
@@ -635,30 +628,22 @@ fn collect_events<'tree>(
             .flatten()
             .map(|body| body.id());
         let mark = stack.len();
-        let mut cursor = node.walk();
-        if cursor.goto_first_child() {
-            loop {
-                let child = cursor.node();
-                let mut inner = Context {
-                    function: context.function,
-                    in_class: context.in_class,
-                    parent_is_module: node.kind() == "module",
-                    module_statement: node.kind() == "expression_statement"
-                        && context.parent_is_module,
-                };
-                if Some(child.id()) == body {
-                    if node.kind() == "function_definition" {
-                        inner.function = Some(node);
-                        inner.in_class = false;
-                    } else {
-                        inner.in_class = true;
-                    }
-                }
-                stack.push((child, inner));
-                if !cursor.goto_next_sibling() {
-                    break;
+        for child in node.children() {
+            let mut inner = Context {
+                function: context.function,
+                in_class: context.in_class,
+                parent_is_module: node.kind() == "module",
+                module_statement: node.kind() == "expression_statement" && context.parent_is_module,
+            };
+            if Some(child.id()) == body {
+                if node.kind() == "function_definition" {
+                    inner.function = Some(node);
+                    inner.in_class = false;
+                } else {
+                    inner.in_class = true;
                 }
             }
+            stack.push((child, inner));
         }
         stack[mark..].reverse();
     }
@@ -819,8 +804,7 @@ impl<'a, 'tree> Pass<'a, 'tree> {
                 let arguments = call.child_by_field_name("arguments")?;
                 let mut positional = Vec::new();
                 let mut by_keyword = None;
-                let mut cursor = arguments.walk();
-                for argument in arguments.named_children(&mut cursor) {
+                for argument in arguments.named_children() {
                     match argument.kind() {
                         "comment" => {}
                         "list_splat" | "dictionary_splat" => return None,
@@ -1046,8 +1030,7 @@ impl<'a, 'tree> Pass<'a, 'tree> {
         }
         let mut positional = Vec::new();
         let mut by_keyword = None;
-        let mut cursor = arguments.walk();
-        for argument in arguments.named_children(&mut cursor) {
+        for argument in arguments.named_children() {
             match argument.kind() {
                 "comment" => {}
                 // A splat moves every later positional argument somewhere
@@ -1195,8 +1178,7 @@ impl<'a, 'tree> Pass<'a, 'tree> {
         let function = node.child_by_field_name("function").ok_or(Abstain)?;
         let arguments = node.child_by_field_name("arguments").ok_or(Abstain)?;
         let mut positional = Vec::new();
-        let mut cursor = arguments.walk();
-        for argument in arguments.named_children(&mut cursor) {
+        for argument in arguments.named_children() {
             match argument.kind() {
                 "comment" => {}
                 "keyword_argument" | "list_splat" | "dictionary_splat" => {
@@ -1641,9 +1623,8 @@ fn module_name_of_call(call: Node, source: &str) -> Option<String> {
     if arguments.kind() != "argument_list" {
         return None;
     }
-    let mut cursor = arguments.walk();
     let written: Vec<Node> = arguments
-        .named_children(&mut cursor)
+        .named_children()
         .filter(|argument| argument.kind() != "comment")
         .collect();
     let [literal] = written.as_slice() else {
@@ -1677,9 +1658,8 @@ fn positional_arguments(call: Node) -> Vec<Node> {
     let Some(arguments) = call.child_by_field_name("arguments") else {
         return Vec::new();
     };
-    let mut cursor = arguments.walk();
     arguments
-        .named_children(&mut cursor)
+        .named_children()
         .filter(|argument| !matches!(argument.kind(), "comment" | "keyword_argument"))
         .take(MAX_SEGMENTS)
         .collect()
@@ -1693,8 +1673,7 @@ fn string_literal(node: Node, source: &str) -> Result<String, Abstain> {
     }
     let mut start = None;
     let mut end = None;
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
+    for child in node.children() {
         match child.kind() {
             "string_start" => {
                 let prefix = text(child, source);
@@ -1791,12 +1770,12 @@ mod tests {
     use super::python_path_loads;
     use std::time::{Duration, Instant};
 
-    fn parse(source: &str) -> tree_sitter::Tree {
+    fn parse(source: &str) -> crate::ast_arena::AstArena {
+        let lang: tree_sitter::Language = tree_sitter_python::LANGUAGE.into();
         let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&tree_sitter_python::LANGUAGE.into())
-            .expect("python grammar");
-        parser.parse(source, None).expect("parse")
+        parser.set_language(&lang).expect("python grammar");
+        let tree = parser.parse(source, None).expect("parse");
+        crate::ast_arena::AstArena::lower_unbounded(&tree, "python", &lang)
     }
 
     /// The loader-function shape, which exercises everything the pass does
@@ -1828,10 +1807,10 @@ mod tests {
         let mut large_best = Duration::MAX;
         for _ in 0..3 {
             let start = Instant::now();
-            let small_loads = python_path_loads(small_tree.root_node(), &small, "lib/s.py");
+            let small_loads = python_path_loads(small_tree.root(), &small, "lib/s.py");
             small_best = small_best.min(start.elapsed());
             let start = Instant::now();
-            let large_loads = python_path_loads(large_tree.root_node(), &large, "lib/l.py");
+            let large_loads = python_path_loads(large_tree.root(), &large, "lib/l.py");
             large_best = large_best.min(start.elapsed());
             // Per load: the function-local handle, the loader function, and
             // the module-level `h{i}` bound through it.
@@ -1879,10 +1858,10 @@ mod tests {
         let mut large_best = Duration::MAX;
         for _ in 0..3 {
             let start = Instant::now();
-            let small_loads = python_path_loads(small_tree.root_node(), &small, "scripts/s.py");
+            let small_loads = python_path_loads(small_tree.root(), &small, "scripts/s.py");
             small_best = small_best.min(start.elapsed());
             let start = Instant::now();
-            let large_loads = python_path_loads(large_tree.root_node(), &large, "scripts/l.py");
+            let large_loads = python_path_loads(large_tree.root(), &large, "scripts/l.py");
             large_best = large_best.min(start.elapsed());
             // One bound handle per call.
             assert_eq!(small_loads.len(), 400);
@@ -1927,12 +1906,7 @@ mod tests {
         let at_cap = file(super::MAX_SEARCH_DIRECTORIES);
         let at_cap_tree = parse(&at_cap);
         assert_eq!(
-            search_directories(&python_path_loads(
-                at_cap_tree.root_node(),
-                &at_cap,
-                "s/a.py"
-            ))
-            .len(),
+            search_directories(&python_path_loads(at_cap_tree.root(), &at_cap, "s/a.py")).len(),
             super::MAX_SEARCH_DIRECTORIES
         );
         let small = file(400);
@@ -1943,10 +1917,10 @@ mod tests {
         let mut large_best = Duration::MAX;
         for _ in 0..3 {
             let start = Instant::now();
-            let small_loads = python_path_loads(small_tree.root_node(), &small, "s/a.py");
+            let small_loads = python_path_loads(small_tree.root(), &small, "s/a.py");
             small_best = small_best.min(start.elapsed());
             let start = Instant::now();
-            let large_loads = python_path_loads(large_tree.root_node(), &large, "s/a.py");
+            let large_loads = python_path_loads(large_tree.root(), &large, "s/a.py");
             large_best = large_best.min(start.elapsed());
             assert!(search_directories(&small_loads).is_empty());
             assert!(search_directories(&large_loads).is_empty());
@@ -1975,13 +1949,13 @@ mod tests {
         };
         let under = file(super::MAX_SEARCH_DIRECTORIES - 1);
         let under_tree = parse(&under);
-        let under_loads = python_path_loads(under_tree.root_node(), &under, "s/a.py");
+        let under_loads = python_path_loads(under_tree.root(), &under, "s/a.py");
         let rows = search_directories(&under_loads);
         assert_eq!(rows.len(), super::MAX_SEARCH_DIRECTORIES);
         assert_eq!(rows.iter().filter(|tail| tail.is_empty()).count(), 1);
         let over = file(super::MAX_SEARCH_DIRECTORIES);
         let over_tree = parse(&over);
-        let over_loads = python_path_loads(over_tree.root_node(), &over, "s/a.py");
+        let over_loads = python_path_loads(over_tree.root(), &over, "s/a.py");
         assert!(search_directories(&over_loads).is_empty());
     }
 
@@ -1991,6 +1965,6 @@ mod tests {
     fn a_file_without_loaders_is_skipped() {
         let source = "import os\nx = os.path.join('a', 'b.py')\n";
         let tree = parse(source);
-        assert!(python_path_loads(tree.root_node(), source, "a.py").is_empty());
+        assert!(python_path_loads(tree.root(), source, "a.py").is_empty());
     }
 }

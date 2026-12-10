@@ -267,7 +267,7 @@ pub(super) fn rust_macro_member_name(node: Node, lang: &str) -> bool {
     lang == "rust"
         && node.kind() == "identifier"
         && bounded_parent(node).is_some_and(|parent| parent.kind() == "token_tree")
-        && crate::parent_index::prev_sibling_of(node).is_some_and(|prev| prev.kind() == ".")
+        && node.prev_sibling().is_some_and(|prev| prev.kind() == ".")
 }
 
 /// Grammar keys with a language-specific arm in `extract_node`.
@@ -397,9 +397,8 @@ pub(super) fn node_contains(haystack: Node, needle: Node) -> bool {
         if node.id() == needle.id() {
             return true;
         }
-        let mut cursor = node.walk();
         stack.extend(
-            node.children(&mut cursor)
+            node.children()
                 .filter(|child| child.start_byte() <= start && end <= child.end_byte()),
         );
     }
@@ -579,16 +578,14 @@ pub(super) fn swift_leading_dot_context(node: Node, source: &str) -> Option<Stri
                         .is_some_and(|last| last.id() == current.id()) => {}
             "function_body" | "computed_property" | "computed_getter" => {}
             "function_declaration" => {
-                let mut cursor = parent.walk();
                 let returns = parent
-                    .named_children(&mut cursor)
+                    .named_children()
                     .find(|child| child.kind() == "user_type");
                 return returns.and_then(simple_type);
             }
             "property_declaration" => {
-                let mut cursor = parent.walk();
                 let annotation = parent
-                    .named_children(&mut cursor)
+                    .named_children()
                     .find(|child| child.kind() == "type_annotation")?;
                 return annotation.child_by_field_name("name").and_then(simple_type);
             }
@@ -691,7 +688,9 @@ pub(super) fn is_defining_name(node: Node) -> bool {
     // are not local variable declarations; treating their `qualified_identifier`
     // `name` child as a local binding causes `scope_locals` / `local_bindings`
     // to shadow the `using` as `LocalBinding`.
-    {
+    // Gated by the precomputed grammar table so non-C++ languages (Rust, TS,
+    // Python, Go, etc.) never climb to the AST root on every identifier.
+    if node.arena().lang_table().has_cpp_using_nodes {
         let mut anc = bounded_parent(node);
         while let Some(parent) = anc {
             match parent.kind() {
@@ -921,9 +920,8 @@ fn java_type_segment_is_qualifier(node: Node) -> bool {
     while let Some(parent) = bounded_parent(current) {
         match parent.kind() {
             "scoped_type_identifier" => {
-                let mut cursor = parent.walk();
                 let last_type_child = parent
-                    .named_children(&mut cursor)
+                    .named_children()
                     .filter(|child| {
                         !matches!(
                             child.kind(),

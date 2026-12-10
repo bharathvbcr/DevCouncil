@@ -71,7 +71,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::time::Instant;
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use crate::languages::{is_svelte_rune, LANGUAGE_SPECS};
 use crate::model::{
@@ -332,8 +332,7 @@ fn collect_regions(root: Node, source: &str) -> Located {
         }
 
         // Reverse so the pop order is document order.
-        let mut cursor = node.walk();
-        let children: Vec<Node> = node.children(&mut cursor).collect();
+        let children: Vec<Node> = node.children().collect();
         stack.extend(children.into_iter().rev());
     }
 
@@ -365,10 +364,7 @@ fn collect_regions(root: Node, source: &str) -> Located {
 }
 
 pub(crate) fn child_of_kind<'tree>(node: Node<'tree>, kind: &str) -> Option<Node<'tree>> {
-    let mut cursor = node.walk();
-    let found = node
-        .children(&mut cursor)
-        .find(|child| child.kind() == kind);
+    let found = node.children().find(|child| child.kind() == kind);
     found
 }
 
@@ -796,8 +792,7 @@ impl TemplateWalk<'_> {
 
 /// The children of `node`, in order.
 fn children_of<'tree>(node: Node<'tree>) -> Vec<Node<'tree>> {
-    let mut cursor = node.walk();
-    node.children(&mut cursor).collect()
+    node.children().collect()
 }
 
 /// A node that opens or closes a block, or a tag, and is read in the scope
@@ -1413,13 +1408,11 @@ fn rebase_parenthesized_expression(inner: &mut Extraction, body_len: usize) {
 /// The JavaScript text of a Vue directive (`@click="..."`, `:title="..."`),
 /// without the quotes. `None` when the directive has no value.
 fn vue_directive_value(node: Node) -> Option<Node> {
-    let mut cursor = node.walk();
-    let children: Vec<Node> = node.children(&mut cursor).collect();
+    let children: Vec<Node> = node.children().collect();
     for child in &children {
         if child.kind() == "quoted_attribute_value" {
-            let mut inner = child.walk();
             return child
-                .children(&mut inner)
+                .children()
                 .find(|grand| grand.kind() == "attribute_value");
         }
     }
@@ -1677,16 +1670,18 @@ fn binds_the_name(node: Node) -> bool {
 }
 
 /// `program` parsed as TypeScript, or `None` when the deadline passed first.
-fn parse_typescript(program: &str, deadline: Instant) -> Option<tree_sitter::Tree> {
+fn parse_typescript(program: &str, deadline: Instant) -> Option<crate::ast_arena::AstArena> {
+    let ts_lang: tree_sitter::Language = tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into();
     let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
-        .ok()?;
+    parser.set_language(&ts_lang).ok()?;
     let (tree, cancelled) = crate::treesitter::parse_until(&mut parser, program, deadline);
     if cancelled {
         return None;
     }
-    tree
+    let tree = tree?;
+    let arena = crate::ast_arena::AstArena::lower(&tree, "typescript", &ts_lang, deadline).ok()?;
+    drop(tree);
+    Some(arena)
 }
 
 fn is_identifier(text: &str) -> bool {
@@ -1965,7 +1960,7 @@ fn binding_names(list: &str, deadline: Instant) -> Option<Bindings> {
         names: Vec::new(),
         defaults: Vec::new(),
     };
-    let mut stack = vec![tree.root_node()];
+    let mut stack = vec![tree.root()];
     while let Some(node) = stack.pop() {
         if node.kind() == "formal_parameters" {
             for parameter in children_of(node) {
@@ -2000,8 +1995,7 @@ fn pattern_names(pattern: Node, program: &str, out: &mut Bindings) {
                 out.names.push(text_slice(node, program).to_string());
             }
             "object_pattern" | "array_pattern" | "rest_pattern" => {
-                let mut cursor = node.walk();
-                stack.extend(node.named_children(&mut cursor));
+                stack.extend(node.named_children());
             }
             "pair_pattern" => stack.extend(node.child_by_field_name("value")),
             "assignment_pattern" | "object_assignment_pattern" => {
@@ -2040,7 +2034,7 @@ fn store_reads(program: &str, deadline: Instant) -> Option<Vec<(String, usize, u
         .push(program.to_string());
     let tree = parse_typescript(program, deadline)?;
     let mut found = Vec::new();
-    let mut stack = vec![tree.root_node()];
+    let mut stack = vec![tree.root()];
     while let Some(node) = stack.pop() {
         if matches!(node.kind(), "identifier" | "shorthand_property_identifier") {
             if let Some(store) = program
@@ -2053,8 +2047,7 @@ fn store_reads(program: &str, deadline: Instant) -> Option<Vec<(String, usize, u
             }
             continue;
         }
-        let mut cursor = node.walk();
-        stack.extend(node.children(&mut cursor));
+        stack.extend(node.children());
     }
     found.sort_by_key(|(_, start, _)| *start);
     Some(found)
@@ -3042,17 +3035,19 @@ mod tests {
         extraction.calls.clear();
         extraction.diagnostics.clear();
 
+        let svelte_lang: tree_sitter::Language = tree_sitter_svelte_ng::LANGUAGE.into();
         let mut parser = tree_sitter::Parser::new();
         parser
-            .set_language(&tree_sitter_svelte_ng::LANGUAGE.into())
+            .set_language(&svelte_lang)
             .expect("the svelte grammar loads");
         let tree = parser.parse(source, None).expect("the template parses");
+        let arena = crate::ast_arena::AstArena::lower_unbounded(&tree, "svelte", &svelte_lang);
         let deadline = Instant::now()
             .checked_sub(Duration::from_millis(1))
             .expect("a deadline already in the past");
         absorb_template_expressions(
             &mut extraction,
-            tree.root_node(),
+            arena.root(),
             source,
             "typescript",
             deadline,
@@ -3106,15 +3101,17 @@ mod tests {
         extraction.calls.clear();
         extraction.diagnostics.clear();
 
+        let svelte_lang: tree_sitter::Language = tree_sitter_svelte_ng::LANGUAGE.into();
         let mut parser = tree_sitter::Parser::new();
         parser
-            .set_language(&tree_sitter_svelte_ng::LANGUAGE.into())
+            .set_language(&svelte_lang)
             .expect("the svelte grammar loads");
         let tree = parser.parse(&source, None).expect("the template parses");
+        let arena = crate::ast_arena::AstArena::lower_unbounded(&tree, "svelte", &svelte_lang);
         let deadline = Instant::now() + Duration::from_secs(180);
         absorb_template_expressions(
             &mut extraction,
-            tree.root_node(),
+            arena.root(),
             &source,
             "typescript",
             deadline,
@@ -3167,14 +3164,16 @@ mod tests {
             crate::treesitter::extract_treesitter("Cap.svelte", "svelte", "<p>hi</p>\n");
         extraction.parse_outcome = ParseOutcome::Clean;
         extraction.calls.clear();
+        let svelte_lang: tree_sitter::Language = tree_sitter_svelte_ng::LANGUAGE.into();
         let mut parser = tree_sitter::Parser::new();
         parser
-            .set_language(&tree_sitter_svelte_ng::LANGUAGE.into())
+            .set_language(&svelte_lang)
             .expect("the svelte grammar loads");
         let tree = parser.parse(&source, None).expect("the template parses");
+        let arena = crate::ast_arena::AstArena::lower_unbounded(&tree, "svelte", &svelte_lang);
         absorb_template_expressions(
             &mut extraction,
-            tree.root_node(),
+            arena.root(),
             &source,
             "typescript",
             Instant::now() + Duration::from_secs(180),

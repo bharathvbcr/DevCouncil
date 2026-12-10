@@ -13,7 +13,7 @@
 //! `App.swift::Person` and `Main.kt::Runner`, both of which then became
 //! dead-code candidates on no evidence about themselves at all.
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use crate::model::{SymbolKind, WiringKind};
 use crate::treesitter::{get_child_text, get_node_text};
@@ -173,14 +173,7 @@ fn self_identity(node: Node, source: &str) -> Option<(SymbolKind, String)> {
 /// the type that getter belongs to.
 pub(crate) fn property_declaration_of(node: Node) -> Option<Node> {
     match name_role(node) {
-        Role::Property(raw) => {
-            // SAFETY: the same argument `parent_index::parent` makes. `raw` was
-            // taken from a live `Node` of the tree `node` belongs to (checked by
-            // the tree identity stored beside it in `ROLES`), the cache is
-            // emptied by `reset_roles` before the next file's tree exists, and
-            // no pointer is cast or fabricated.
-            Some(unsafe { Node::from_raw(raw) })
-        }
+        Role::Property(prop_id) => Some(node.arena().node(prop_id)),
         Role::EnumCase | Role::Other => None,
     }
 }
@@ -189,29 +182,19 @@ pub(crate) fn property_declaration_of(node: Node) -> Option<Node> {
 #[derive(Clone, Copy)]
 enum Role {
     /// A bound name of a member property; carries its declaration.
-    Property(tree_sitter::ffi::TSNode),
+    Property(crate::ast_arena::NodeId),
     /// A name an `enum_entry` declares.
     EnumCase,
     Other,
 }
 
 thread_local! {
-    /// `(tree, role)` by node id, for the file being extracted.
-    ///
-    /// Every rule that asks "is this a property name" asks it of the same
-    /// identifier several times — the declaration, its owner, its visibility,
-    /// its exemption, its signature, the locals pass — and each answer walks
-    /// up the tree. tree-sitter's own `parent` costs time proportional to the
-    /// siblings it passes, and a type with tens of thousands of members is one
-    /// body of that many children, so the repeated walks were quadratic: 30,000
-    /// properties retired 3.2x the instructions of the same file with no
-    /// property symbols. One answer per identifier makes it a single walk.
-    static ROLES: std::cell::RefCell<std::collections::HashMap<usize, (*const tree_sitter::ffi::TSTree, Role)>> =
+    /// Role by unique arena node id, for the file being extracted.
+    static ROLES: std::cell::RefCell<std::collections::HashMap<u64, Role>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// Forget every cached role. Node ids are arena addresses, reused once a tree
-/// is dropped, so the cache must not outlive its file.
+/// Forget every cached role between files.
 pub(crate) fn reset_roles() {
     ROLES.with(|roles| roles.borrow_mut().clear());
 }
@@ -220,19 +203,12 @@ fn name_role(node: Node) -> Role {
     if node.kind() != "simple_identifier" {
         return Role::Other;
     }
-    let tree = node.into_raw().tree;
-    let key = node.id();
-    if let Some(known) = ROLES.with(|roles| {
-        roles
-            .borrow()
-            .get(&key)
-            .filter(|(cached_tree, _)| *cached_tree == tree)
-            .map(|(_, role)| *role)
-    }) {
+    let key = node.unique_id();
+    if let Some(known) = ROLES.with(|roles| roles.borrow().get(&key).copied()) {
         return known;
     }
     let role = compute_role(node);
-    ROLES.with(|roles| roles.borrow_mut().insert(key, (tree, role)));
+    ROLES.with(|roles| roles.borrow_mut().insert(key, role));
     role
 }
 
@@ -250,7 +226,7 @@ fn compute_role(node: Node) -> Role {
         };
     }
     match member_property_declaration(node, parent) {
-        Some(declaration) => Role::Property(declaration.into_raw()),
+        Some(declaration) => Role::Property(declaration.node_id()),
         None => Role::Other,
     }
 }
@@ -320,15 +296,13 @@ pub(crate) fn extension_property_symbol<'tree>(
     if inside.start_byte() < value.start_byte() || inside.end_byte() > value.end_byte() {
         return None;
     }
-    let mut cursor = parent.walk();
     let mut pattern = parent
-        .named_children(&mut cursor)
+        .named_children()
         .find(|child| child.kind() == "pattern")?;
     // `let (a, b) = …` binds several names; the first stands for the declaration.
     while pattern.child_by_field_name("bound_identifier").is_none() {
-        let mut inner = pattern.walk();
         let next = pattern
-            .named_children(&mut inner)
+            .named_children()
             .find(|child| child.kind() == "pattern")?;
         pattern = next;
     }
@@ -350,21 +324,7 @@ pub(crate) fn property_signature(node: Node) -> Option<&'static str> {
 
 /// Whether `node` occupies `field` on its own parent.
 fn is_named_child(node: Node, field: &str) -> bool {
-    let Some(parent) = crate::treesitter::bounded_parent(node) else {
-        return false;
-    };
-    let mut cursor = parent.walk();
-    if !cursor.goto_first_child() {
-        return false;
-    }
-    loop {
-        if cursor.node().id() == node.id() {
-            return cursor.field_name() == Some(field);
-        }
-        if !cursor.goto_next_sibling() {
-            return false;
-        }
-    }
+    node.field_name() == Some(field)
 }
 
 /// What `node` owns, for the ancestor walk.
@@ -448,15 +408,13 @@ fn modifier_nodes(node: Node<'_>) -> Vec<Node<'_>> {
     // A property's modifiers hang off its `property_declaration`, not off the
     // name node that is the symbol.
     let node = property_declaration_of(node).unwrap_or(node);
-    let mut cursor = node.walk();
     let modifiers = node
-        .named_children(&mut cursor)
+        .named_children()
         .find(|child| child.kind() == "modifiers");
     let Some(modifiers) = modifiers else {
         return Vec::new();
     };
-    let mut inner = modifiers.walk();
-    modifiers.named_children(&mut inner).collect()
+    modifiers.named_children().collect()
 }
 
 /// The bare names of the `@`-attributes written on the declaration.
@@ -469,9 +427,8 @@ fn attribute_names(node: Node, source: &str) -> Vec<String> {
         // `attribute -> user_type -> type_identifier` is the name;
         // `@_cdecl("entry")` adds an argument list after it that is not part of
         // the attribute's identity.
-        let mut cursor = modifier.walk();
         let user_type = modifier
-            .named_children(&mut cursor)
+            .named_children()
             .find(|child| child.kind() == "user_type");
         if let Some(user_type) = user_type {
             let name = get_node_text(user_type, source);
@@ -494,8 +451,7 @@ fn has_member_modifier(node: Node, source: &str, word: &str) -> bool {
 /// inherits from or conforms to.
 fn inherited_types(node: Node, source: &str) -> Vec<String> {
     let mut names = Vec::new();
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
+    for child in node.named_children() {
         if child.kind() != "inheritance_specifier" {
             continue;
         }
@@ -759,9 +715,8 @@ fn property_exemption(
 
 /// Whether a `property_declaration` computes its value rather than storing it.
 fn property_is_computed(property: Node) -> bool {
-    let mut cursor = property.walk();
     let computed = property
-        .named_children(&mut cursor)
+        .named_children()
         .any(|child| child.kind() == "computed_property");
     computed
 }

@@ -20,10 +20,10 @@
 //! conditional source — is recorded as [`JsObjectPart::Unknown`], never
 //! skipped, so a reader cannot take its absence for "nothing else was written".
 
+use crate::ast_arena::AstNodeRef as Node;
 use crate::model::{JsObjectFact, JsObjectPart};
 use crate::treesitter::{is_module_level, push_named_children, walk_deadline_passed};
 use std::collections::HashSet;
-use tree_sitter::Node;
 
 /// How deep object literals may nest inside a spread or `Object.assign` source
 /// before the rest is read as unknown. A real spread chain is one or two deep.
@@ -320,8 +320,7 @@ fn occurrence_fact(ident: Node, source: &str) -> Option<JsObjectFact> {
                     return None;
                 }
                 let mut parts = Vec::new();
-                let mut cursor = parent.walk();
-                for argument in parent.named_children(&mut cursor).skip(1) {
+                for argument in parent.named_children().skip(1) {
                     parts.extend(source_parts(argument, source, 0));
                 }
                 return write(parts);
@@ -349,9 +348,8 @@ fn occurrence_fact(ident: Node, source: &str) -> Option<JsObjectFact> {
                         .map(unwrap)
                         .filter(|descriptors| descriptors.kind() == "object")
                         .map(|descriptors| {
-                            let mut cursor = descriptors.walk();
                             descriptors
-                                .named_children(&mut cursor)
+                                .named_children()
                                 .map(|member| match member.kind() {
                                     "pair" => key_write(
                                         member
@@ -404,7 +402,7 @@ fn reference_text(node: Node, source: &str) -> Option<String> {
             let object = node.child_by_field_name("object")?;
             let property = node.child_by_field_name("property")?;
             let optional = node
-                .children(&mut node.walk())
+                .children()
                 .any(|child| child.kind() == "optional_chain");
             (object.kind() == "identifier" && property.kind() == "property_identifier" && !optional)
                 .then(|| format!("{}.{}", text(object, source), text(property, source)))
@@ -483,8 +481,7 @@ fn assign_parts(call: Node, source: &str, depth: usize) -> Option<Vec<JsObjectPa
     }
     let arguments = call.child_by_field_name("arguments")?;
     let mut parts = Vec::new();
-    let mut cursor = arguments.walk();
-    for argument in arguments.named_children(&mut cursor) {
+    for argument in arguments.named_children() {
         parts.extend(source_parts(argument, source, depth));
     }
     if parts.is_empty() {
@@ -524,8 +521,7 @@ fn source_parts(argument: Node, source: &str, depth: usize) -> Vec<JsObjectPart>
 
 fn object_parts(object: Node, source: &str, owned: bool, depth: usize) -> Vec<JsObjectPart> {
     let mut parts = Vec::new();
-    let mut cursor = object.walk();
-    for member in object.named_children(&mut cursor) {
+    for member in object.named_children() {
         match member.kind() {
             "comment" => {}
             "spread_element" => parts.extend(source_parts(member, source, depth)),
@@ -544,7 +540,7 @@ fn object_parts(object: Node, source: &str, owned: bool, depth: usize) -> Vec<Js
                 // the getter *returns*, never the accessor itself.
                 Some(key)
                     if member
-                        .children(&mut member.walk())
+                        .children()
                         .any(|child| matches!(child.kind(), "get" | "set")) =>
                 {
                     parts.push(JsObjectPart::Opaque(key))
@@ -707,16 +703,14 @@ fn factory_body_parts(body: Node, source: &str) -> Option<Vec<JsObjectPart>> {
     }
     let local_name = text(ret_expr, source);
     // Find a unique direct `const <local_name> = { ... }` in `unwrapped`.
-    let mut cursor = unwrapped.walk();
     let mut matching_decls = Vec::new();
-    for stmt in unwrapped.named_children(&mut cursor) {
+    for stmt in unwrapped.named_children() {
         if stmt.kind() != "lexical_declaration"
             || !stmt.child(0).is_some_and(|kw| kw.kind() == "const")
         {
             continue;
         }
-        let mut dcursor = stmt.walk();
-        for child in stmt.named_children(&mut dcursor) {
+        for child in stmt.named_children() {
             if child.kind() != "variable_declarator" {
                 continue;
             }
@@ -832,17 +826,15 @@ fn rewrite_local_factory_spreads(
         }
         // Find all direct declarations of `local_ref` in `block`; require one
         // `const <local_ref> = <callee>(...)` before `before_byte`.
-        let mut cursor = block.walk();
         let mut decls = Vec::new();
         let mut has_non_const = false;
-        for stmt in block.named_children(&mut cursor) {
+        for stmt in block.named_children() {
             if !matches!(stmt.kind(), "lexical_declaration" | "variable_declaration") {
                 continue;
             }
             let is_const = stmt.kind() == "lexical_declaration"
                 && stmt.child(0).is_some_and(|kw| kw.kind() == "const");
-            let mut dcursor = stmt.walk();
-            for child in stmt.named_children(&mut dcursor) {
+            for child in stmt.named_children() {
                 if child.kind() != "variable_declarator" {
                     continue;
                 }

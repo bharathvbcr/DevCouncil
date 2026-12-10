@@ -238,7 +238,7 @@ pub struct GoFacts {
 #[cfg(feature = "parse")]
 mod build {
     use super::*;
-    use tree_sitter::Node;
+    use crate::ast_arena::AstNodeRef as Node;
 
     /// Deepest expression or type nesting recorded; deeper becomes `Unknown`.
     const MAX_DEPTH: usize = 24;
@@ -292,16 +292,14 @@ mod build {
                     in_func = true;
                 }
                 "type_declaration" if !in_func => {
-                    let mut cursor = node.walk();
-                    for spec in node.named_children(&mut cursor) {
+                    for spec in node.named_children() {
                         if matches!(spec.kind(), "type_spec" | "type_alias") {
                             self.type_decl(spec);
                         }
                     }
                 }
                 "type_declaration" => {
-                    let mut cursor = node.walk();
-                    for spec in node.named_children(&mut cursor) {
+                    for spec in node.named_children() {
                         if matches!(spec.kind(), "type_spec" | "type_alias") {
                             if let Some(name) = spec.child_by_field_name("name") {
                                 self.facts.local_types.push(GoLocalType {
@@ -314,8 +312,7 @@ mod build {
                     }
                 }
                 "var_declaration" | "const_declaration" if !in_func => {
-                    let mut cursor = node.walk();
-                    for spec in node.named_children(&mut cursor) {
+                    for spec in node.named_children() {
                         if matches!(spec.kind(), "var_spec" | "const_spec") {
                             self.package_var(spec);
                         }
@@ -329,8 +326,7 @@ mod build {
                 "call_expression" => self.call_site(node),
                 _ => {}
             }
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
+            for child in node.children() {
                 self.visit(child, depth + 1, in_func);
             }
         }
@@ -366,8 +362,7 @@ mod build {
                     let mut base = self.ty(inner, depth + 1);
                     let mut collected = Vec::new();
                     if let Some(arguments) = node.child_by_field_name("type_arguments") {
-                        let mut cursor = arguments.walk();
-                        for argument in arguments.named_children(&mut cursor) {
+                        for argument in arguments.named_children() {
                             collected.push(self.ty(argument, depth + 1));
                         }
                     }
@@ -429,8 +424,7 @@ mod build {
 
         fn params(&self, list: Node, depth: usize) -> Vec<(Option<String>, GoType)> {
             let mut out = Vec::new();
-            let mut cursor = list.walk();
-            for decl in list.named_children(&mut cursor) {
+            for decl in list.named_children() {
                 let variadic = match decl.kind() {
                     "parameter_declaration" => false,
                     "variadic_parameter_declaration" => true,
@@ -443,9 +437,8 @@ mod build {
                 if variadic {
                     ty = GoType::Slice(Box::new(ty));
                 }
-                let mut names = decl.walk();
                 let named: Vec<String> = decl
-                    .children_by_field_name("name", &mut names)
+                    .children_by_field_name("name")
                     .map(|name| self.text(name).to_string())
                     .collect();
                 if named.is_empty() {
@@ -474,10 +467,8 @@ mod build {
                 return Vec::new();
             };
             let mut out = Vec::new();
-            let mut cursor = list.walk();
-            for decl in list.named_children(&mut cursor) {
-                let mut names = decl.walk();
-                for name in decl.children_by_field_name("name", &mut names) {
+            for decl in list.named_children() {
+                for name in decl.children_by_field_name("name") {
                     out.push(self.text(name).to_string());
                 }
             }
@@ -509,15 +500,13 @@ mod build {
 
         fn struct_fields(&self, struct_type: Node) -> Vec<GoField> {
             let mut out = Vec::new();
-            let mut cursor = struct_type.walk();
             let Some(list) = struct_type
-                .named_children(&mut cursor)
+                .named_children()
                 .find(|child| child.kind() == "field_declaration_list")
             else {
                 return out;
             };
-            let mut cursor = list.walk();
-            for decl in list.named_children(&mut cursor) {
+            for decl in list.named_children() {
                 if decl.kind() != "field_declaration" {
                     continue;
                 }
@@ -525,9 +514,8 @@ mod build {
                     continue;
                 };
                 let ty = self.ty(ty_node, 0);
-                let mut names = decl.walk();
                 let named: Vec<String> = decl
-                    .children_by_field_name("name", &mut names)
+                    .children_by_field_name("name")
                     .map(|name| self.text(name).to_string())
                     .collect();
                 if named.is_empty() {
@@ -560,8 +548,7 @@ mod build {
         fn interface_body(&self, interface_type: Node) -> GoTypeBody {
             let mut methods = Vec::new();
             let mut embeds = Vec::new();
-            let mut cursor = interface_type.walk();
-            for child in interface_type.named_children(&mut cursor) {
+            for child in interface_type.named_children() {
                 match child.kind() {
                     "method_elem" => {
                         let Some(name) = child.child_by_field_name("name") else {
@@ -627,9 +614,8 @@ mod build {
         /// The receiver's binding name (empty when unnamed) and base type.
         fn receiver(&self, method: Node) -> Option<(String, GoRecv)> {
             let list = method.child_by_field_name("receiver")?;
-            let mut cursor = list.walk();
             let decl = list
-                .named_children(&mut cursor)
+                .named_children()
                 .find(|child| child.kind() == "parameter_declaration")?;
             let ty_node = decl.child_by_field_name("type")?;
             let name = decl
@@ -672,8 +658,7 @@ mod build {
         /// locals scoped to `[from, to)`.
         fn params_scope(&mut self, callable: Node, from: usize, to: usize) {
             if let Some(list) = callable.child_by_field_name("receiver") {
-                let mut cursor = list.walk();
-                for decl in list.named_children(&mut cursor) {
+                for decl in list.named_children() {
                     if decl.kind() != "parameter_declaration" {
                         continue;
                     }
@@ -721,9 +706,8 @@ mod build {
 
         /// `var a, b T`, `var a, b = f()`, `const c = e`: each name and how it is typed.
         fn spec_bindings(&self, spec: Node) -> Vec<(String, GoBinding)> {
-            let mut cursor = spec.walk();
             let names: Vec<String> = spec
-                .children_by_field_name("name", &mut cursor)
+                .children_by_field_name("name")
                 .filter(|name| name.kind() == "identifier")
                 .map(|name| self.text(name).to_string())
                 .collect();
@@ -745,8 +729,7 @@ mod build {
             if list.kind() != "expression_list" {
                 return vec![self.expr(list, 0)];
             }
-            let mut cursor = list.walk();
-            list.named_children(&mut cursor)
+            list.named_children()
                 .map(|item| self.expr(item, 0))
                 .collect()
         }
@@ -803,9 +786,8 @@ mod build {
         /// Names of an `expression_list` of plain identifiers; a position that is
         /// not one (or is `_`) keeps its slot as an empty name so tuple indexes line up.
         fn identifier_names(&self, list: Node) -> Vec<String> {
-            let mut cursor = list.walk();
             let items: Vec<Node> = if list.kind() == "expression_list" {
-                list.named_children(&mut cursor).collect()
+                list.named_children().collect()
             } else {
                 vec![list]
             };
@@ -830,8 +812,7 @@ mod build {
             };
             // `for i, v = range xs` assigns existing variables; only `:=` declares.
             let declares = {
-                let mut cursor = node.walk();
-                let declares = node.children(&mut cursor).any(|child| child.kind() == ":=");
+                let declares = node.children().any(|child| child.kind() == ":=");
                 declares
             };
             if !declares {
@@ -875,14 +856,12 @@ mod build {
                 return;
             };
             let subject = self.expr(value, 0);
-            let mut cursor = node.walk();
-            for clause in node.named_children(&mut cursor) {
+            for clause in node.named_children() {
                 if !matches!(clause.kind(), "type_case" | "default_case") {
                     continue;
                 }
-                let mut types_cursor = clause.walk();
                 let types: Vec<Node> = clause
-                    .children_by_field_name("type", &mut types_cursor)
+                    .children_by_field_name("type")
                     .filter(|ty| ty.is_named())
                     .collect();
                 // One type fixes the variable's type; several, or `default`, leave
@@ -1102,8 +1081,7 @@ mod build {
             };
             let mut targs = Vec::new();
             if let Some(arguments) = node.child_by_field_name("type_arguments") {
-                let mut cursor = arguments.walk();
-                for argument in arguments.named_children(&mut cursor) {
+                for argument in arguments.named_children() {
                     targs.push(self.ty(argument, depth + 1));
                 }
             }
@@ -1139,8 +1117,7 @@ mod build {
                     };
                     let mut targs = Vec::new();
                     if let Some(arguments) = node.child_by_field_name("type_arguments") {
-                        let mut cursor = arguments.walk();
-                        for argument in arguments.named_children(&mut cursor) {
+                        for argument in arguments.named_children() {
                             targs.push(self.ty(argument, depth + 1));
                         }
                     }
@@ -1171,9 +1148,8 @@ mod build {
                 "qualified_type" | "generic_type" | "pointer_type" | "slice_type" | "map_type"
                 | "array_type" | "channel_type" | "type_elem" => vec![self.ty(index, depth)],
                 "expression_list" => {
-                    let mut cursor = index.walk();
                     let all: Vec<Vec<GoType>> = index
-                        .named_children(&mut cursor)
+                        .named_children()
                         .map(|item| self.index_as_types(item, depth + 1))
                         .collect();
                     if all.iter().any(Vec::is_empty) {

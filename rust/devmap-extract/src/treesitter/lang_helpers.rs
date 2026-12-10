@@ -211,7 +211,7 @@ pub(super) fn js_is_literal_value(node: Node, depth: usize) -> bool {
     match node.kind() {
         "string" | "number" | "true" | "false" | "null" | "regex" => true,
         "template_string" => !node
-            .named_children(&mut node.walk())
+            .named_children()
             .any(|child| child.kind() == "template_substitution"),
         "parenthesized_expression"
         | "as_expression"
@@ -229,9 +229,9 @@ pub(super) fn js_is_literal_value(node: Node, depth: usize) -> bool {
                 && node.child_by_field_name("right").is_some_and(literal)
         }
         "array" => node
-            .named_children(&mut node.walk())
+            .named_children()
             .all(|element| element.kind() == "comment" || literal(element)),
-        "object" => node.named_children(&mut node.walk()).all(|member| {
+        "object" => node.named_children().all(|member| {
             member.kind() == "comment"
                 || (member.kind() == "pair"
                     && member.child_by_field_name("key").is_some_and(|key| {
@@ -402,8 +402,7 @@ fn cjs_facts_of(root: Node, source: &str) -> CjsFacts {
                 }
             }
         }
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
+        for child in node.named_children() {
             worklist.push(child);
         }
     }
@@ -460,8 +459,7 @@ pub(super) fn cjs_withheld_names(root: Node, source: &str) -> std::collections::
                 withheld.insert(exported.unwrap_or_else(|| "default".to_string()));
             }
         }
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
+        for child in node.named_children() {
             worklist.push(child);
         }
     }
@@ -547,9 +545,7 @@ pub(super) fn js_default_export_object_member(node: Node) -> bool {
     };
     parent.kind() == "export_statement"
         && is_module_level(parent)
-        && parent
-            .children(&mut parent.walk())
-            .any(|token| token.kind() == "default")
+        && parent.children().any(|token| token.kind() == "default")
 }
 
 /// Whether `callable` is a module-level named factory or a named class method
@@ -631,8 +627,7 @@ pub(super) fn js_factory_returned_object<'tree>(
             if !is_named_factory_callable(factory, source) {
                 return None;
             }
-            let mut cursor = block.walk();
-            let returned = block.named_children(&mut cursor).any(|stmt| {
+            let returned = block.named_children().any(|stmt| {
                 stmt.kind() == "return_statement"
                     && stmt
                         .named_child(0)
@@ -855,9 +850,8 @@ pub(super) fn member_access_receiver(node: Node, source: &str) -> Option<String>
         // A key path names its member through the root type written after the
         // backslash: `\S.secret` reads `S.secret`, and `\.secret` names no root.
         if target.kind() == "key_path_expression" {
-            let mut cursor = target.walk();
             let root = target
-                .named_children(&mut cursor)
+                .named_children()
                 .find(|child| matches!(child.kind(), "type_identifier" | "user_type"))
                 .map(|child| get_node_text(child, source));
             return root.filter(|root| !root.is_empty());
@@ -897,8 +891,7 @@ pub(super) fn member_access_receiver(node: Node, source: &str) -> Option<String>
     // receiver. (`template::m`, a bound reference on a value, parses as the
     // fieldless `navigation_expression` below.)
     if parent.kind() == "callable_reference" {
-        let mut cursor = parent.walk();
-        let named: Vec<Node> = parent.named_children(&mut cursor).collect();
+        let named: Vec<Node> = parent.named_children().collect();
         let [receiver @ .., member] = named.as_slice() else {
             return None;
         };
@@ -1054,9 +1047,8 @@ pub(super) fn python_enclosing_superclasses(node: Node, source: &str) -> Vec<Str
             let Some(bases) = parent.child_by_field_name("superclasses") else {
                 return Vec::new();
             };
-            let mut cursor = bases.walk();
             return bases
-                .named_children(&mut cursor)
+                .named_children()
                 .map(|base| get_node_text(base, source))
                 .filter(|text| !text.is_empty())
                 .collect();
@@ -1221,8 +1213,7 @@ pub(super) fn rust_function_local_type(item: Node, source: &str, bare: &str) -> 
     while let Some(parent) = ancestor {
         match parent.kind() {
             "block" => {
-                let mut cursor = parent.walk();
-                let declared = parent.named_children(&mut cursor).any(|child| {
+                let declared = parent.named_children().any(|child| {
                     matches!(
                         child.kind(),
                         "struct_item" | "enum_item" | "union_item" | "trait_item"
@@ -1253,7 +1244,7 @@ pub(super) fn rust_function_local_type(item: Node, source: &str, bare: &str) -> 
 /// to every attribute, including `#[test]` and `#[no_mangle]`.
 pub(super) fn rust_attribute_paths(node: Node, source: &str) -> Vec<String> {
     let mut paths = Vec::new();
-    let mut sibling = crate::parent_index::prev_sibling_of(node);
+    let mut sibling = node.prev_sibling();
     while let Some(candidate) = sibling {
         match candidate.kind() {
             "line_comment" | "block_comment" => {}
@@ -1266,7 +1257,7 @@ pub(super) fn rust_attribute_paths(node: Node, source: &str) -> Vec<String> {
             }
             _ => break,
         }
-        sibling = crate::parent_index::prev_sibling_of(candidate);
+        sibling = candidate.prev_sibling();
     }
     paths
 }
@@ -1304,8 +1295,7 @@ pub(super) fn rust_attribute_callback_refs(
     let mut stack = vec![node];
     while let Some(current) = stack.pop() {
         if current.kind() == "token_tree" {
-            let mut cursor = current.walk();
-            let children: Vec<Node> = current.children(&mut cursor).collect();
+            let children: Vec<Node> = current.children().collect();
             let mut index = 0;
             while index < children.len() {
                 let key_name = get_node_text(children[index], source);
@@ -1373,8 +1363,7 @@ pub(super) fn rust_push_attr_callback(
 }
 
 pub(super) fn rust_string_literal_content(node: Node, source: &str) -> Option<String> {
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
+    for child in node.named_children() {
         if child.kind() == "string_content" {
             let text = get_node_text(child, source);
             if !text.is_empty() {
@@ -1553,20 +1542,15 @@ pub(super) fn js_target_is_global(left: Node, source: &str) -> bool {
 /// (`m(int)` is one). Counting `parameter_list` children would get both wrong,
 /// so count the `name` fields and fall back to one for an unnamed declaration.
 pub(super) fn go_param_count(parameters: Node) -> usize {
-    let mut cursor = parameters.walk();
     let mut total = 0;
-    let mut param_cursor = parameters.walk();
-    for declaration in parameters.named_children(&mut param_cursor) {
+    for declaration in parameters.named_children() {
         if !matches!(
             declaration.kind(),
             "parameter_declaration" | "variadic_parameter_declaration"
         ) {
             continue;
         }
-        total += declaration
-            .children_by_field_name("name", &mut cursor)
-            .count()
-            .max(1);
+        total += declaration.children_by_field_name("name").count().max(1);
     }
     total
 }
@@ -1616,8 +1600,7 @@ pub(super) fn go_method_sets(
         }
         match node.kind() {
             "interface_type" => {
-                let mut member_cursor = node.walk();
-                for member in node.named_children(&mut member_cursor) {
+                for member in node.named_children() {
                     if matches!(member.kind(), "method_elem" | "method_spec") {
                         if let Some(method) = member.child_by_field_name("name") {
                             record_member(get_node_text(method, source).as_str());
@@ -1626,9 +1609,8 @@ pub(super) fn go_method_sets(
                 }
             }
             "field_declaration" => {
-                let mut name_cursor = node.walk();
                 let mut named = false;
-                for name in node.children_by_field_name("name", &mut name_cursor) {
+                for name in node.children_by_field_name("name") {
                     named = true;
                     record_member(get_node_text(name, source).as_str());
                 }
@@ -1650,8 +1632,7 @@ pub(super) fn go_method_sets(
                 ) {
                     if declared.kind() == "interface_type" {
                         let interface_name = get_node_text(name, source);
-                        let mut member_cursor = declared.walk();
-                        for member in declared.named_children(&mut member_cursor) {
+                        for member in declared.named_children() {
                             if !matches!(member.kind(), "method_elem" | "method_spec") {
                                 continue;
                             }
@@ -1854,8 +1835,7 @@ pub(super) fn rust_crate_private_scopes(
         if walk_deadline_passed() {
             break;
         }
-        let mut cursor = node.walk();
-        if node.children(&mut cursor).any(|child| {
+        if node.children().any(|child| {
             child.kind() == "visibility_modifier"
                 && get_node_text(child, source).starts_with("pub(")
         }) {
@@ -2026,8 +2006,7 @@ pub(super) fn generic_declaration_name(node: Node, source: &str) -> Option<Strin
     // `object_reference` child, which itself has a required `name` field —
     // taking that rather than the reference's whole text keeps a
     // schema-qualified `analytics.events` from becoming part of the identity.
-    let mut ref_cursor = node.walk();
-    for child in node.named_children(&mut ref_cursor) {
+    for child in node.named_children() {
         if child.kind() == "object_reference" {
             if let Some(name) = get_child_text(child, "name", source).filter(|n| !n.is_empty()) {
                 return Some(name);
@@ -2041,8 +2020,7 @@ pub(super) fn generic_declaration_name(node: Node, source: &str) -> Option<Strin
     {
         return Some(name);
     }
-    let mut declarator_cursor = declarator.walk();
-    for child in declarator.named_children(&mut declarator_cursor) {
+    for child in declarator.named_children() {
         if matches!(
             child.kind(),
             "identifier" | "field_identifier" | "type_identifier"
@@ -2323,9 +2301,8 @@ fn previous_leaf(node: Node) -> Option<Node> {
 pub(super) fn python_injected_decorator(node: Node, source: &str) -> Option<(String, String)> {
     let decorated =
         bounded_parent(node).filter(|parent| parent.kind() == "decorated_definition")?;
-    let mut cursor = decorated.walk();
     let decorators: Vec<String> = decorated
-        .named_children(&mut cursor)
+        .named_children()
         .filter(|child| child.kind() == "decorator")
         .map(|decorator| get_node_text(decorator, source))
         .collect();
@@ -2391,9 +2368,8 @@ pub(super) fn declaration_header<'a>(node: Node, source: &'a str) -> &'a str {
         .child_by_field_name("body")
         .map(|body| body.start_byte())
         .or_else(|| {
-            let mut cursor = node.walk();
             let found = node
-                .children(&mut cursor)
+                .children()
                 .find(|child| {
                     let kind = child.kind();
                     kind.ends_with("_body")

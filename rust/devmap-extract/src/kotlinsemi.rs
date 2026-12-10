@@ -66,7 +66,7 @@ use std::time::Instant;
 use tree_sitter::{Node, Parser, Tree};
 
 use crate::model::TextRange;
-use crate::treesitter::{bounded_parent, parse_until, walk_deadline_passed, DEADLINE_CHECK_STRIDE};
+use crate::treesitter::{parse_until, walk_deadline_passed, DEADLINE_CHECK_STRIDE};
 
 /// Separators written per file. A file that wants more is not rewritten.
 pub(crate) const MAX_EDITS: usize = 512;
@@ -446,7 +446,7 @@ fn candidates(root: Node, text: &[u8], done: &[usize], mode: Mode) -> Result<Vec
         }
         if !node.is_named() && kind == "}" {
             let at = node.start_byte();
-            let closes_a_body = bounded_parent(node).is_some_and(|parent| {
+            let closes_a_body = node.parent().is_some_and(|parent| {
                 parent.is_error() || matches!(parent.kind(), "class_body" | "enum_class_body")
             });
             if closes_a_body && at > 0 && matches!(text.get(at - 1), Some(b' ' | b'\t')) {
@@ -509,7 +509,7 @@ fn touched(tree: &Tree, edits: &[usize]) -> Vec<TextRange> {
         let Some(mut node) = root.descendant_for_byte_range(at, at + 1) else {
             continue;
         };
-        while let Some(parent) = bounded_parent(node) {
+        while let Some(parent) = node.parent() {
             if parent.id() == root.id() {
                 break;
             }

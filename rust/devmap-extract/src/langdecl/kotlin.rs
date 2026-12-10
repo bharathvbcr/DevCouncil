@@ -17,7 +17,7 @@
 //! * A property is a `Field` keyed on its **name node**, not on the
 //!   `property_declaration`: see [`property_declaring_node`].
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use crate::model::{ExtractedSymbol, SymbolKind, WiringKind};
 use crate::treesitter::{bounded_parent, get_child_text, get_node_text};
@@ -93,7 +93,7 @@ fn self_identity(node: Node, source: &str) -> Option<(SymbolKind, String)> {
         "property_declaration" => {
             let _ = extension_property_receiver(node)?;
             let declaration = node
-                .named_children(&mut node.walk())
+                .named_children()
                 .find(|child| child.kind() == "variable_declaration")?;
             let name = declaration.named_child(0)?;
             Some((SymbolKind::Function, get_node_text(name, source)))
@@ -102,9 +102,8 @@ fn self_identity(node: Node, source: &str) -> Option<(SymbolKind, String)> {
         // reason as the Swift case: a `Mode.FAST` reference is already recorded
         // and had no node it could resolve to.
         "enum_entry" => {
-            let mut cursor = node.walk();
             let name = node
-                .named_children(&mut cursor)
+                .named_children()
                 .find(|child| child.kind() == "identifier")
                 .map(|child| get_node_text(child, source))?;
             Some((SymbolKind::Field, name))
@@ -134,9 +133,8 @@ pub(crate) fn property_declaring_node<'t>(name: Node<'t>, source: &str) -> Optio
     }
     let parent = bounded_parent(name)?;
     let first_identifier = |of: Node<'_>| {
-        let mut cursor = of.walk();
         let first = of
-            .named_children(&mut cursor)
+            .named_children()
             .find(|child| child.kind() == "identifier");
         first.is_some_and(|first| first.id() == name.id())
     };
@@ -151,7 +149,7 @@ pub(crate) fn property_declaring_node<'t>(name: Node<'t>, source: &str) -> Optio
         }
         "class_parameter" => {
             let stored = parent
-                .children(&mut parent.walk())
+                .children()
                 .any(|child| matches!(child.kind(), "val" | "var"));
             let parameters = bounded_parent(parent)?;
             let constructor = bounded_parent(parameters)?;
@@ -300,8 +298,7 @@ fn is_property_symbol(source: &str, symbol: &ExtractedSymbol) -> bool {
 /// `class`, `interface` or `enum class`, read from the tokens the grammar keeps
 /// outside the `name` field.
 fn class_kind(node: Node, source: &str) -> SymbolKind {
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
+    for child in node.children() {
         if child.kind() == "interface" {
             return SymbolKind::Interface;
         }
@@ -323,9 +320,8 @@ fn extension_receiver(node: Node, source: &str) -> Option<String> {
         extension_property_receiver(node)
     } else if node.kind() == "function_declaration" {
         let name = node.child_by_field_name("name")?;
-        let mut cursor = node.walk();
         let mut receiver = None;
-        for child in node.children(&mut cursor) {
+        for child in node.children() {
             if child.id() == name.id() {
                 break;
             }
@@ -356,8 +352,7 @@ fn extension_receiver(node: Node, source: &str) -> Option<String> {
 /// The receiver `user_type` of an extension property: the type written before
 /// the `variable_declaration` that names it.
 fn extension_property_receiver(node: Node) -> Option<Node> {
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
+    for child in node.named_children() {
         match child.kind() {
             "user_type" => return Some(child),
             "variable_declaration" => return None,
@@ -420,15 +415,13 @@ fn has_modifier(node: Node, source: &str, modifier_kind: &str, word: &str) -> bo
 /// Only the declaration's own list. `generic_is_exported` read the node's whole
 /// source text, so one `private` member marked its enclosing class private.
 fn modifier_nodes(node: Node<'_>) -> Vec<Node<'_>> {
-    let mut cursor = node.walk();
     let modifiers = node
-        .named_children(&mut cursor)
+        .named_children()
         .find(|child| child.kind() == "modifiers");
     let Some(modifiers) = modifiers else {
         return Vec::new();
     };
-    let mut inner = modifiers.walk();
-    modifiers.named_children(&mut inner).collect()
+    modifiers.named_children().collect()
 }
 
 /// The bare names of the annotations written on the declaration.
@@ -438,8 +431,7 @@ fn annotation_names(node: Node, source: &str) -> Vec<String> {
         if modifier.kind() != "annotation" {
             continue;
         }
-        let mut cursor = modifier.walk();
-        for child in modifier.named_children(&mut cursor) {
+        for child in modifier.named_children() {
             if child.kind() != "user_type" {
                 continue;
             }
@@ -507,16 +499,14 @@ pub(crate) fn exemption(
 /// `class BootReceiver : BroadcastReceiver()` gives `BroadcastReceiver`.
 fn supertype_names(node: Node, source: &str) -> Vec<String> {
     let mut names = Vec::new();
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
+    for child in node.named_children() {
         if !child.kind().starts_with("delegation_specifier") {
             continue;
         }
         let mut specifiers = vec![child];
         if child.kind() == "delegation_specifiers" {
-            let mut inner = child.walk();
             specifiers = child
-                .named_children(&mut inner)
+                .named_children()
                 .filter(|specifier| specifier.kind() == "delegation_specifier")
                 .collect();
         }

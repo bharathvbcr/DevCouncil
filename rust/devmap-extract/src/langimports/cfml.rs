@@ -19,7 +19,7 @@
 //! an `include` from any other text. That is a real residual gap, stated rather
 //! than papered over with a regex.
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use super::file_import;
 use crate::model::ExtractedImport;
@@ -33,8 +33,7 @@ pub(crate) fn extract_template_attribute(
     if node.kind() != "cf_attribute" {
         return;
     }
-    let mut cursor = node.walk();
-    let children: Vec<Node> = node.named_children(&mut cursor).collect();
+    let children: Vec<Node> = node.named_children().collect();
     let is_template = children
         .iter()
         .find(|child| child.kind() == "cf_attribute_name")
@@ -52,9 +51,8 @@ pub(crate) fn extract_template_attribute(
     else {
         return;
     };
-    let mut value_cursor = quoted.walk();
     let Some(specifier) = quoted
-        .named_children(&mut value_cursor)
+        .named_children()
         .find(|child| child.kind() == "attribute_value")
         .map(|value| get_node_text(value, source).trim().to_string())
         .filter(|specifier| !specifier.is_empty())

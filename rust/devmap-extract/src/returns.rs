@@ -9,7 +9,7 @@
 //! and not a generic, a tuple, a union or an optional — is the resolver's
 //! decision (`Resolver::admissible_nominal_type`), so the rule has one home.
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use crate::model::{ExtractedSymbol, SymbolKind};
 
@@ -90,9 +90,8 @@ fn kotlin_return(callable: Node) -> Option<Node> {
     if callable.kind() != "function_declaration" {
         return None;
     }
-    let mut cursor = callable.walk();
     let mut after_parameters = false;
-    for child in callable.named_children(&mut cursor) {
+    for child in callable.named_children() {
         if child.kind() == "function_value_parameters" {
             after_parameters = true;
         } else if after_parameters {
@@ -121,9 +120,8 @@ fn written_return(callable: Node, source: &str) -> Option<String> {
         // Go's parenthesised result list. One unnamed result is a type in
         // parentheses; anything more — `(T, error)` — is a tuple the caller
         // destructures, which names no single value.
-        let mut cursor = node.walk();
         let declarations: Vec<Node> = node
-            .named_children(&mut cursor)
+            .named_children()
             .filter(|child| child.kind() == "parameter_declaration")
             .collect();
         // A named single result, `(r *Registry)`, is still one value.
@@ -154,8 +152,7 @@ fn swift_return(callable: Node) -> Option<Node> {
     if callable.kind() != "function_declaration" {
         return None;
     }
-    let mut cursor = callable.walk();
-    let found = callable.named_children(&mut cursor).find(|child| {
+    let found = callable.named_children().find(|child| {
         matches!(
             child.kind(),
             "user_type" | "optional_type" | "array_type" | "tuple_type" | "function_type"

@@ -28,9 +28,9 @@
 //!   is not part of the callee's identity. Both therefore yield the same
 //!   `(callee, receiver)` pair.
 
+use crate::ast_arena::AstNodeRef as Node;
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
 use crate::treesitter::{get_child_text, node_span, split_call_target};
-use tree_sitter::Node;
 
 /// Record the call `node` makes, if it makes one.
 ///
@@ -161,20 +161,20 @@ mod tests {
     const NESTED: &str =
         "function outer()\n  local function inner() return 1 end\n  return inner()\nend\n";
 
-    fn calls_of(lang: tree_sitter::Language, path: &str, source: &str) -> Vec<ExtractedCall> {
+    fn calls_of(
+        grammar_key: &str,
+        lang: tree_sitter::Language,
+        path: &str,
+        source: &str,
+    ) -> Vec<ExtractedCall> {
         let mut parser = Parser::new();
         parser.set_language(&lang).expect("grammar loads");
         let tree = parser.parse(source, None).expect("source parses");
+        let arena = crate::ast_arena::AstArena::lower_unbounded(&tree, grammar_key, &lang);
         let mut calls = Vec::new();
         let mut references = Vec::new();
-        let mut worklist = vec![tree.root_node()];
-        while let Some(node) = worklist.pop() {
+        for node in arena.iter() {
             extract_lua_call(node, source, path, &mut calls, &mut references);
-            for index in (0..node.child_count()).rev() {
-                if let Some(child) = node.child(index) {
-                    worklist.push(child);
-                }
-            }
         }
         assert_eq!(
             references.len(),
@@ -190,26 +190,20 @@ mod tests {
     /// an orphaned call edge.
     #[test]
     fn the_shared_scope_builder_would_orphan_a_nested_lua_call() {
+        let lang: tree_sitter::Language = tree_sitter_lua::LANGUAGE.into();
         let mut parser = Parser::new();
-        parser
-            .set_language(&tree_sitter_lua::LANGUAGE.into())
-            .unwrap();
+        parser.set_language(&lang).unwrap();
         let tree = parser.parse(NESTED, None).unwrap();
+        let arena = crate::ast_arena::AstArena::lower_unbounded(&tree, "lua", &lang);
 
         // A node inside `inner`, which is itself inside `outer`.
-        let mut worklist = vec![tree.root_node()];
         let mut probe = None;
-        while let Some(node) = worklist.pop() {
+        for node in arena.iter() {
             if node.kind() == "return_statement"
                 && &NESTED[node.start_byte()..node.end_byte()] == "return 1"
             {
                 probe = Some(node);
                 break;
-            }
-            for index in (0..node.child_count()).rev() {
-                if let Some(child) = node.child(index) {
-                    worklist.push(child);
-                }
             }
         }
         let probe = probe.expect("`return 1` is in the tree");
@@ -244,8 +238,8 @@ mod tests {
     #[test]
     fn lua_and_luau_agree_on_every_call_shape() {
         let source = "local M = {}\nfunction M.mfun(c) return c end\nfunction main()\n  helper(1)\n  M.mfun(2)\n  M:mcolon(3)\n  require \"socket\"\n  f{a = 1}\nend\n";
-        let lua = calls_of(tree_sitter_lua::LANGUAGE.into(), "u.lua", source);
-        let luau = calls_of(tree_sitter_luau::LANGUAGE.into(), "u.lua", source);
+        let lua = calls_of("lua", tree_sitter_lua::LANGUAGE.into(), "u.lua", source);
+        let luau = calls_of("luau", tree_sitter_luau::LANGUAGE.into(), "u.lua", source);
         let names = |calls: &[ExtractedCall]| -> Vec<String> {
             let mut out: Vec<String> = calls
                 .iter()

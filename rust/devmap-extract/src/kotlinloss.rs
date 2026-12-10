@@ -40,7 +40,7 @@
 use std::cell::Cell;
 use std::time::Instant;
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use crate::model::{
     ExtractedCall, ExtractedReference, ExtractedSymbol, Extraction, JvmDeclFact, LocalBinding,
@@ -129,12 +129,11 @@ pub(crate) fn detect(root: Node, source: &str) -> LostScan {
 pub(crate) fn detect_capped(root: Node, source: &str, cap: usize) -> LostScan {
     let mut scan = LostScan::default();
     let bytes = source.as_bytes();
-    let mut cursor = root.walk();
+    let mut stack = vec![root];
     let mut visited = 0usize;
     let mut since_check = 0u32;
     let mut found: Vec<LostRegion> = Vec::new();
-    'walk: loop {
-        let node = cursor.node();
+    while let Some(node) = stack.pop() {
         visited += 1;
         if visited > cap {
             scan.capped = true;
@@ -166,16 +165,12 @@ pub(crate) fn detect_capped(root: Node, source: &str, cap: usize) -> LostScan {
                 }
             }
         }
-        if descend && cursor.goto_first_child() {
-            continue;
-        }
-        loop {
-            if cursor.goto_next_sibling() {
-                break;
+        if descend {
+            let mark = stack.len();
+            for child in node.children() {
+                stack.push(child);
             }
-            if !cursor.goto_parent() {
-                break 'walk;
-            }
+            stack[mark..].reverse();
         }
     }
     found.sort_by_key(|region| (region.range.start_byte, region.range.end_byte));
@@ -199,12 +194,12 @@ pub(crate) fn detect_capped(root: Node, source: &str, cap: usize) -> LostScan {
 fn follows_double_colon(node: Node) -> bool {
     // A comment between the colons and the word (`String:: /* c */ class`) is a
     // sibling too, and says nothing about what the word is.
-    let mut before = crate::parent_index::prev_sibling_of(node);
+    let mut before = node.prev_sibling();
     while let Some(sibling) = before {
         if !sibling.kind().ends_with("comment") {
             return sibling.kind() == "::";
         }
-        before = crate::parent_index::prev_sibling_of(sibling);
+        before = sibling.prev_sibling();
     }
     false
 }
@@ -509,23 +504,25 @@ fn check_wrapper(
     } else {
         tree
     };
-    let root = tree.root_node();
-    let mut cursor = root.walk();
-    let mut top = root.named_children(&mut cursor);
+    let arena = match crate::ast_arena::AstArena::lower(&tree, "kotlin", &language, deadline) {
+        Ok(arena) => arena,
+        Err(err) => return Err(err.reason().to_string()),
+    };
+    drop(tree);
+    let root = arena.root();
+    let mut top = root.named_children();
     let (Some(class), None) = (top.next(), top.next()) else {
         return Err("the wrapped text is not exactly one class".to_string());
     };
     if !is_recovery_wrapper(class, wrapped) || class.end_byte() < wrapped.trim_end().len() {
         return Err("the wrapped text closed the wrapper early".to_string());
     }
-    let mut inner = class.walk();
     let body = class
-        .named_children(&mut inner)
+        .named_children()
         .find(|child| child.kind() == "class_body")
         .ok_or_else(|| "the wrapper has no body".to_string())?;
-    let mut members = body.walk();
     let mut declarations: Vec<(usize, usize)> = Vec::new();
-    for member in body.named_children(&mut members) {
+    for member in body.named_children() {
         if DECLARATION_KINDS.contains(&member.kind()) {
             declarations.push((member.start_byte(), member.end_byte()));
         } else if !member.kind().ends_with("comment") {
@@ -763,9 +760,10 @@ mod tests {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&language).expect("load grammar");
         let tree = parser.parse(source, None).expect("tree");
+        let arena = crate::ast_arena::AstArena::lower_unbounded(&tree, "kotlin", &language);
         match cap {
-            Some(cap) => detect_capped(tree.root_node(), source, cap),
-            None => detect(tree.root_node(), source),
+            Some(cap) => detect_capped(arena.root(), source, cap),
+            None => detect(arena.root(), source),
         }
     }
 

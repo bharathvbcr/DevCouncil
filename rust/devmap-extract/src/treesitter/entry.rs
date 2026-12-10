@@ -694,7 +694,10 @@ pub(super) fn extract_treesitter_before_deadline(
                     && tree.root_node().has_error()
                     && source_has_cpp_markers(source) =>
             {
-                let c_score = charged_error_score_of_c_tree(tree.root_node(), source);
+                let c_score = match AstArena::lower(&tree, grammar, &effective_ts_l, deadline) {
+                    Ok(c_arena) => charged_error_score_of_c_tree(c_arena.root(), source),
+                    Err(_) => (0, 0),
+                };
                 if c_score.0 > 0 {
                     if let Some((cpp_grammar, cpp_ts_l)) = grammar_for("cpp") {
                         let cpp_deadline = c_header_reparse_deadline(deadline);
@@ -713,7 +716,24 @@ pub(super) fn extract_treesitter_before_deadline(
                                 {
                                     (ParseOutcome::Clean, (0, 0))
                                 } else {
-                                    c_header_parse_outcome_and_score(cpp_tree.root_node(), source)
+                                    match AstArena::lower(
+                                        &cpp_tree,
+                                        cpp_grammar,
+                                        &cpp_ts_l,
+                                        cpp_deadline,
+                                    ) {
+                                        Ok(cpp_arena) => c_header_parse_outcome_and_score(
+                                            cpp_arena.root(),
+                                            source,
+                                        ),
+                                        Err(_) => (
+                                            ParseOutcome::Partial {
+                                                error_ranges: Vec::new(),
+                                                nameless_ranges: Vec::new(),
+                                            },
+                                            c_score,
+                                        ),
+                                    }
                                 };
                                 if cpp_score < c_score {
                                     effective_lang = "cpp";
@@ -769,17 +789,20 @@ pub(super) fn extract_treesitter_before_deadline(
             ParseAttempt::Parsed(tree)
                 if lang == "kotlin"
                     && tree.root_node().has_error()
-                    && matches!(
-                        parse_outcome_of(
-                            tree.root_node(),
-                            source,
-                            false,
-                            false,
-                            true,
-                            &crate::kotlinloss::LostScan::default(),
-                        ),
-                        ParseOutcome::Partial { .. }
-                    ) =>
+                    && AstArena::lower(&tree, effective_grammar, &effective_ts_l, deadline)
+                        .is_ok_and(|kt_arena| {
+                            matches!(
+                                parse_outcome_of(
+                                    kt_arena.root(),
+                                    source,
+                                    false,
+                                    false,
+                                    true,
+                                    &crate::kotlinloss::LostScan::default(),
+                                ),
+                                ParseOutcome::Partial { .. }
+                            )
+                        }) =>
             {
                 let parser = parser_lease
                     .as_mut()
@@ -872,97 +895,118 @@ pub(super) fn extract_treesitter_before_deadline(
         // merging embedded scripts (which may re-enter extraction on this thread).
         drop(parser_lease);
         if let ParseAttempt::Parsed(tree) = attempt {
-            return crate::parent_index::with_index(&tree, deadline, || {
-                // The budget covers parse *and* walk *and* everything after it.
-                // Measured: a 4,000-byte C++ file of 2,000 nested braces parses
-                // in 3 ms and then spends 199 s in the walk, so bounding the
-                // parse alone bounds nothing that actually hurts.
-                let content_hash = source_identity(source);
-
-                let root = tree.root_node();
-                // Kotlin only: statements the grammar read as expressions,
-                // which parse without an error and so never reach the walk
-                // below that finds error nodes.
-                let lost = if lang == "kotlin" {
-                    crate::kotlinloss::detect(root, source)
-                } else {
-                    crate::kotlinloss::LostScan::default()
-                };
-                // The walks below leave out what the expression reading made of
-                // a charged statement, instead of the settling that follows
-                // taking it out by name.
-                set_charged_regions(
-                    lost.regions
-                        .iter()
-                        .map(|region| (region.range.start_byte, region.range.end_byte))
-                        .collect(),
-                );
-                let mut parse_outcome = match precomputed_outcome {
-                    Some(outcome) => outcome,
-                    None => parse_outcome_of(
-                        root,
+            // Every phase below shares one refusal, so a file cut short in
+            // lowering or the tail cannot be reported differently from one cut
+            // short in the walk.
+            let over_budget = |phase: &str| {
+                budget_refusal_reason(format!(
+                    "extraction of {} bytes exceeded the {budget:?} budget for grammar \
+                     {grammar} while {phase}; no symbols are claimed for this file",
+                    source.len()
+                ))
+            };
+            // Single-pass iterative lowering from tree-sitter's C tree into a
+            // flat Rust AstArena, then drop the C tree immediately so every
+            // post-parse pass runs with zero C FFI calls.
+            let arena = match AstArena::lower(&tree, effective_grammar, &effective_ts_l, deadline) {
+                Ok(arena) => arena,
+                Err(
+                    LowerError::BudgetExceeded
+                    | LowerError::NodeLimitExceeded
+                    | LowerError::SourceTooLarge,
+                ) => {
+                    drop(tree);
+                    return refused_extraction(
+                        path,
+                        lang,
                         source,
-                        is_metal_path(path),
-                        lang == "python",
-                        lang == "kotlin",
-                        &lost,
-                    ),
-                };
+                        over_budget("lowering the syntax tree"),
+                    );
+                }
+            };
+            drop(tree);
+            // The budget covers parse *and* lowering *and* walk *and* everything after it.
+            // Measured: a 4,000-byte C++ file of 2,000 nested braces parses
+            // in 3 ms and then spends 199 s in the walk, so bounding the
+            // parse alone bounds nothing that actually hurts.
+            let content_hash = source_identity(source);
 
-                let mut symbols = Vec::new();
-                let mut imports = Vec::new();
-                let mut calls = Vec::new();
-                let mut exports = Vec::new();
-                let mut references = Vec::new();
-
-                let file_symbol_name = path.to_string();
-                symbols.push(ExtractedSymbol {
-                    name: path.rsplit('/').next().unwrap_or(path).to_string(),
-                    qualified_name: file_symbol_name.clone(),
-                    kind: SymbolKind::File,
-                    span: Span {
-                        start_byte: 0,
-                        end_byte: source.len(),
-                    },
-                    is_exported: true,
-                    docstring: None,
-                    signature: None,
-                    parent_symbol: None,
-                    body_signature: None,
-                    declaration_hash: None,
-                    return_type: None,
-                });
-
-                // File-level wiring first, so a file-scoped exemption always
-                // precedes the symbol-scoped ones and stays the file's reason.
-                let mut wiring = extract_wiring_annotations(path, source);
-
-                // Every phase below shares one refusal, so a file cut short
-                // in the tail cannot be reported differently from one cut short
-                // in the walk.
-                let over_budget = |phase: &str| {
-                    budget_refusal_reason(format!(
-                        "extraction of {} bytes exceeded the {budget:?} budget for grammar \
-                         {grammar} while {phase}; no symbols are claimed for this file",
-                        source.len()
-                    ))
-                };
-                let walk_completed = walk_tree(
+            let root = arena.root();
+            // Kotlin only: statements the grammar read as expressions,
+            // which parse without an error and so never reach the walk
+            // below that finds error nodes.
+            let lost = if lang == "kotlin" {
+                crate::kotlinloss::detect(root, source)
+            } else {
+                crate::kotlinloss::LostScan::default()
+            };
+            // The walks below leave out what the expression reading made of
+            // a charged statement, instead of the settling that follows
+            // taking it out by name.
+            set_charged_regions(
+                lost.regions
+                    .iter()
+                    .map(|region| (region.range.start_byte, region.range.end_byte))
+                    .collect(),
+            );
+            let mut parse_outcome = match precomputed_outcome {
+                Some(outcome) => outcome,
+                None => parse_outcome_of(
                     root,
                     source,
-                    effective_lang,
-                    &file_symbol_name,
-                    &mut symbols,
-                    &mut imports,
-                    &mut calls,
-                    &mut exports,
-                    &mut references,
-                    &mut wiring,
-                    deadline,
-                );
-                if !walk_completed {
-                    if symbols.len().saturating_sub(1) > MAX_FILE_SYMBOLS {
-                        return refused_extraction(
+                    is_metal_path(path),
+                    lang == "python",
+                    lang == "kotlin",
+                    &lost,
+                ),
+            };
+
+            let mut symbols = Vec::new();
+            let mut imports = Vec::new();
+            let mut calls = Vec::new();
+            let mut exports = Vec::new();
+            let mut references = Vec::new();
+            let mut site_nodes = SiteNodes::default();
+
+            let file_symbol_name = path.to_string();
+            symbols.push(ExtractedSymbol {
+                name: path.rsplit('/').next().unwrap_or(path).to_string(),
+                qualified_name: file_symbol_name.clone(),
+                kind: SymbolKind::File,
+                span: Span {
+                    start_byte: 0,
+                    end_byte: source.len(),
+                },
+                is_exported: true,
+                docstring: None,
+                signature: None,
+                parent_symbol: None,
+                body_signature: None,
+                declaration_hash: None,
+                return_type: None,
+            });
+
+            // File-level wiring first, so a file-scoped exemption always
+            // precedes the symbol-scoped ones and stays the file's reason.
+            let mut wiring = extract_wiring_annotations(path, source);
+
+            let walk_completed = walk_tree(
+                root,
+                source,
+                effective_lang,
+                &file_symbol_name,
+                &mut symbols,
+                &mut imports,
+                &mut calls,
+                &mut exports,
+                &mut references,
+                &mut wiring,
+                &mut site_nodes,
+                deadline,
+            );
+            if !walk_completed {
+                if symbols.len().saturating_sub(1) > MAX_FILE_SYMBOLS {
+                    return refused_extraction(
                             path,
                             lang,
                             source,
@@ -971,107 +1015,104 @@ pub(super) fn extract_treesitter_before_deadline(
                                 symbols.len().saturating_sub(1)
                             )),
                         );
-                    }
-                    // The partial `symbols`/`calls` collected so far describe a
-                    // prefix of the tree. Publishing them would be a truncated
-                    // extraction wearing a clean outcome, and every consumer
-                    // reads an absent symbol as one that does not exist.
-                    return refused_extraction(
-                        path,
-                        lang,
-                        source,
-                        over_budget("walking the syntax tree"),
-                    );
                 }
-                let mut tu_private_static_spans = if is_c_family_grammar(effective_lang) {
-                    collect_c_tu_private_statics(root, source, path, &file_symbol_name)
+                // The partial `symbols`/`calls` collected so far describe a
+                // prefix of the tree. Publishing them would be a truncated
+                // extraction wearing a clean outcome, and every consumer
+                // reads an absent symbol as one that does not exist.
+                return refused_extraction(
+                    path,
+                    lang,
+                    source,
+                    over_budget("walking the syntax tree"),
+                );
+            }
+            let mut tu_private_static_spans = if is_c_family_grammar(effective_lang) {
+                collect_c_tu_private_statics(root, source, path, &file_symbol_name)
+            } else {
+                Vec::new()
+            };
+            let (mut cpp_using_extraction, cpp_using_extracted) =
+                if matches!(effective_lang, "cpp" | "cuda") {
+                    let extracted = collect_cpp_usings_and_namespaces(root, source);
+                    let ok = !extracted.capped;
+                    (extracted, ok)
+                } else if effective_lang == "objc" && is_objcpp_path(path) {
+                    (CppUsingExtraction::default(), true)
                 } else {
-                    Vec::new()
+                    (CppUsingExtraction::default(), false)
                 };
-                let (mut cpp_using_extraction, cpp_using_extracted) =
-                    if matches!(effective_lang, "cpp" | "cuda") {
-                        let extracted = collect_cpp_usings_and_namespaces(root, source);
-                        let ok = !extracted.capped;
-                        (extracted, ok)
-                    } else if effective_lang == "objc" && is_objcpp_path(path) {
-                        (CppUsingExtraction::default(), true)
-                    } else {
-                        (CppUsingExtraction::default(), false)
-                    };
-                let (csharp_using_extraction, csharp_using_extracted) =
-                    if effective_lang == "csharp" {
-                        let extracted =
-                            crate::langimports::csharp::collect_csharp_usings_and_namespaces(
-                                root, source,
-                            );
-                        let ok = !extracted.capped;
-                        (extracted, ok)
-                    } else {
-                        (
-                            crate::langimports::csharp::CSharpUsingExtraction::default(),
-                            false,
-                        )
-                    };
-                if effective_lang == "objc" {
-                    recover_objcpp_cpp_fragments(
-                        root,
-                        source,
-                        path,
-                        &file_symbol_name,
-                        &mut parse_outcome,
-                        &mut symbols,
-                        &mut imports,
-                        &mut calls,
-                        &mut exports,
-                        &mut references,
-                        &mut wiring,
-                        &mut tu_private_static_spans,
-                        &mut cpp_using_extraction.usings,
-                        &mut cpp_using_extraction.namespace_scopes,
-                        deadline,
-                    );
-                    if !cpp_using_extraction.usings.is_empty() {
-                        cpp_using_extraction.usings.sort();
-                        cpp_using_extraction.usings.dedup();
-                    }
-                    if !cpp_using_extraction.namespace_scopes.is_empty() {
-                        cpp_using_extraction.namespace_scopes.sort();
-                        cpp_using_extraction.namespace_scopes.dedup();
-                    }
+            let (csharp_using_extraction, csharp_using_extracted) = if effective_lang == "csharp" {
+                let extracted =
+                    crate::langimports::csharp::collect_csharp_usings_and_namespaces(root, source);
+                let ok = !extracted.capped;
+                (extracted, ok)
+            } else {
+                (
+                    crate::langimports::csharp::CSharpUsingExtraction::default(),
+                    false,
+                )
+            };
+            if effective_lang == "objc" {
+                recover_objcpp_cpp_fragments(
+                    root,
+                    source,
+                    path,
+                    &file_symbol_name,
+                    &mut parse_outcome,
+                    &mut symbols,
+                    &mut imports,
+                    &mut calls,
+                    &mut exports,
+                    &mut references,
+                    &mut wiring,
+                    &mut tu_private_static_spans,
+                    &mut cpp_using_extraction.usings,
+                    &mut cpp_using_extraction.namespace_scopes,
+                    deadline,
+                );
+                if !cpp_using_extraction.usings.is_empty() {
+                    cpp_using_extraction.usings.sort();
+                    cpp_using_extraction.usings.dedup();
                 }
-                // After the walk, because a stamped function is a declaration
-                // the walk could not see: it exists only in a macro's
-                // expansion. Its overrun is caught by the check below, the one
-                // every phase between here and assembly shares.
-                if is_c_family_grammar(effective_lang) {
-                    crate::cmacro::stamp_macro_instantiations(
-                        root,
-                        source,
-                        effective_lang,
-                        &file_symbol_name,
-                        is_metal_path(path),
-                        &mut symbols,
-                        &mut calls,
-                        &mut references,
-                        &mut wiring,
-                        &mut tu_private_static_spans,
-                        deadline,
-                    );
+                if !cpp_using_extraction.namespace_scopes.is_empty() {
+                    cpp_using_extraction.namespace_scopes.sort();
+                    cpp_using_extraction.namespace_scopes.dedup();
                 }
-                // Ruby defines methods with no `def`: `attr_reader :tap` is the
-                // declaration of `tap`. After the walk, so a `def` of the same
-                // name anywhere in the class has already been emitted and wins.
-                if lang == "ruby" {
-                    let attributes = crate::langdecl::ruby::attribute_symbols(
-                        root,
-                        source,
-                        &file_symbol_name,
-                        &symbols,
-                    );
-                    symbols.extend(attributes);
-                }
-                if symbols.len().saturating_sub(1) > MAX_FILE_SYMBOLS {
-                    return refused_extraction(
+            }
+            // After the walk, because a stamped function is a declaration
+            // the walk could not see: it exists only in a macro's
+            // expansion. Its overrun is caught by the check below, the one
+            // every phase between here and assembly shares.
+            if is_c_family_grammar(effective_lang) {
+                crate::cmacro::stamp_macro_instantiations(
+                    root,
+                    source,
+                    effective_lang,
+                    &file_symbol_name,
+                    is_metal_path(path),
+                    &mut symbols,
+                    &mut calls,
+                    &mut references,
+                    &mut wiring,
+                    &mut tu_private_static_spans,
+                    deadline,
+                );
+            }
+            // Ruby defines methods with no `def`: `attr_reader :tap` is the
+            // declaration of `tap`. After the walk, so a `def` of the same
+            // name anywhere in the class has already been emitted and wins.
+            if lang == "ruby" {
+                let attributes = crate::langdecl::ruby::attribute_symbols(
+                    root,
+                    source,
+                    &file_symbol_name,
+                    &symbols,
+                );
+                symbols.extend(attributes);
+            }
+            if symbols.len().saturating_sub(1) > MAX_FILE_SYMBOLS {
+                return refused_extraction(
                         path,
                         lang,
                         source,
@@ -1080,163 +1121,158 @@ pub(super) fn extract_treesitter_before_deadline(
                             symbols.len().saturating_sub(1)
                         )),
                     );
+            }
+            if !crate::entry_names::collect(
+                root,
+                source,
+                effective_lang,
+                &file_symbol_name,
+                &mut references,
+                deadline,
+            ) {
+                return refused_extraction(path, lang, source, over_budget("reading name strings"));
+            }
+
+            let (go_interface_methods, go_method_params, go_member_names) = if lang == "go" {
+                let (interface_methods, method_params, mut member_names) =
+                    go_method_sets(root, source, &file_symbol_name);
+                // A file tree-sitter could not parse cleanly may hold a
+                // declaration the walk never saw. Every declaration spells
+                // its name, so each unexported token in the text is a
+                // possible namesake: vetoing all of them keeps the
+                // unexported-selector rung sound for this package without
+                // switching it off for names this file never mentions. (One
+                // `Partial` file among scholarlm's 471 in `internal/api` had
+                // silenced the rung for the whole package.)
+                if !matches!(parse_outcome, ParseOutcome::Clean) {
+                    member_names.extend(go_unexported_tokens(source));
+                    member_names.sort();
+                    member_names.dedup();
                 }
-                if !crate::entry_names::collect(
-                    root,
+                go_interface_method_exemptions(
+                    &symbols,
+                    &interface_methods,
+                    &method_params,
+                    &mut wiring,
+                );
+                (interface_methods, method_params, Some(member_names))
+            } else {
+                (Vec::new(), Vec::new(), None)
+            };
+            if matches!(lang, "typescript" | "tsx") {
+                ts_ambient_exemptions(path, root, &symbols, &mut wiring);
+            }
+            if lang == "rust" {
+                rust_crate_private_scopes(root, source, &symbols, &mut wiring);
+            }
+            if extraction_overran(deadline) {
+                // Labelled by what actually ran for *this* language. The
+                // block above is gated on `lang == "go"`, so naming it
+                // unconditionally reported a Python file as having spent
+                // its budget "deriving Go method sets" — a stage that did
+                // not execute, for a language that has no method sets. The
+                // refusal was right and the accounting was not, which sends
+                // a maintainer after a pass that never ran.
+                //
+                // For every other language the only work between
+                // `walk_tree`'s last deadline check and here is the walk's
+                // own tail: the clock is read every `DEADLINE_CHECK_STRIDE`
+                // nodes, so a walk can return `true` having crossed the
+                // deadline within the following stride.
+                return refused_extraction(
+                    path,
+                    lang,
                     source,
-                    effective_lang,
-                    &file_symbol_name,
-                    &mut references,
-                    deadline,
-                ) {
-                    return refused_extraction(
-                        path,
-                        lang,
-                        source,
-                        over_budget("reading name strings"),
-                    );
-                }
+                    over_budget(if lang == "go" {
+                        "deriving Go method sets"
+                    } else {
+                        "finishing the syntax-tree walk"
+                    }),
+                );
+            }
 
-                let (go_interface_methods, go_method_params, go_member_names) = if lang == "go" {
-                    let (interface_methods, method_params, mut member_names) =
-                        go_method_sets(root, source, &file_symbol_name);
-                    // A file tree-sitter could not parse cleanly may hold a
-                    // declaration the walk never saw. Every declaration spells
-                    // its name, so each unexported token in the text is a
-                    // possible namesake: vetoing all of them keeps the
-                    // unexported-selector rung sound for this package without
-                    // switching it off for names this file never mentions. (One
-                    // `Partial` file among scholarlm's 471 in `internal/api` had
-                    // silenced the rung for the whole package.)
-                    if !matches!(parse_outcome, ParseOutcome::Clean) {
-                        member_names.extend(go_unexported_tokens(source));
-                        member_names.sort();
-                        member_names.dedup();
-                    }
-                    go_interface_method_exemptions(
-                        &symbols,
-                        &interface_methods,
-                        &method_params,
-                        &mut wiring,
-                    );
-                    (interface_methods, method_params, Some(member_names))
-                } else {
-                    (Vec::new(), Vec::new(), None)
-                };
-                if matches!(lang, "typescript" | "tsx") {
-                    ts_ambient_exemptions(path, root, &symbols, &mut wiring);
-                }
-                if lang == "rust" {
-                    rust_crate_private_scopes(root, source, &symbols, &mut wiring);
-                }
-                if extraction_overran(deadline) {
-                    // Labelled by what actually ran for *this* language. The
-                    // block above is gated on `lang == "go"`, so naming it
-                    // unconditionally reported a Python file as having spent
-                    // its budget "deriving Go method sets" — a stage that did
-                    // not execute, for a language that has no method sets. The
-                    // refusal was right and the accounting was not, which sends
-                    // a maintainer after a pass that never ran.
-                    //
-                    // For every other language the only work between
-                    // `walk_tree`'s last deadline check and here is the walk's
-                    // own tail: the clock is read every `DEADLINE_CHECK_STRIDE`
-                    // nodes, so a walk can return `true` having crossed the
-                    // deadline within the following stride.
-                    return refused_extraction(
-                        path,
-                        lang,
-                        source,
-                        over_budget(if lang == "go" {
-                            "deriving Go method sets"
-                        } else {
-                            "finishing the syntax-tree walk"
-                        }),
-                    );
-                }
-
-                if lang == "python" {
-                    let declared = python_all_exports(source);
-                    if !declared.is_empty() {
-                        for symbol in symbols.iter_mut() {
-                            if symbol.kind != SymbolKind::File && declared.contains(&symbol.name) {
-                                symbol.is_exported = true;
-                            }
-                        }
-                    }
-                    // Every module-scope binding is kept. A Python module's
-                    // names are its attributes, and `from mod import NAME`
-                    // imports any of them: `__all__` governs only
-                    // `from mod import *`. Keeping only the names `__all__`
-                    // listed dropped `REQUIRED_CONTROLS` from a module whose
-                    // `__all__` omitted it while a test imported it by name,
-                    // and dropped every constant of a module with no `__all__`
-                    // at all — unsearchable, with no target for its importers
-                    // and no blast radius. `__all__` still decides
-                    // `is_exported`, exactly as it does for functions and
-                    // classes, so liveness judges a constant as it judges a
-                    // function: by its edges.
-                    //
-                    // One symbol per name. `try: X = a` / `except: X = b`
-                    // binds one module attribute, not two, and `f = wrap(f)`
-                    // rebinds the attribute `def f` already declares.
-                    let mut seen: BTreeSet<String> = symbols
-                        .iter()
-                        .filter(|symbol| symbol.kind != SymbolKind::Variable)
-                        .map(|symbol| symbol.qualified_name.clone())
-                        .collect();
-                    symbols.retain(|symbol| {
-                        symbol.kind != SymbolKind::Variable
-                            || seen.insert(symbol.qualified_name.clone())
-                    });
-                }
-
-                if matches!(lang, "javascript" | "typescript" | "tsx") {
-                    // A binding exported by `export { local }` or
-                    // `export default local` is exported as surely as one
-                    // whose declaration says `export`; mark it, then keep the
-                    // module-level bindings that are exported by either route.
-                    // Private module constants stay out, as they do for Rust
-                    // and Go.
-                    let clause_exported = js_locally_exported_names(root, source, &exports);
+            if lang == "python" {
+                let declared = python_all_exports(source);
+                if !declared.is_empty() {
                     for symbol in symbols.iter_mut() {
-                        if symbol.kind != SymbolKind::File
-                            && symbol.parent_symbol.as_deref() == Some(file_symbol_name.as_str())
-                            && clause_exported.contains(&symbol.name)
-                        {
+                        if symbol.kind != SymbolKind::File && declared.contains(&symbol.name) {
                             symbol.is_exported = true;
                         }
                     }
-                    // An unexported object keeps its symbol when it owns a member
-                    // symbol: the member's `parent_symbol` and its qualified name
-                    // both name it, and a parent that is no node is a containment
-                    // edge from nothing.
-                    let owners: BTreeSet<String> = symbols
-                        .iter()
-                        .filter(|symbol| symbol.kind == SymbolKind::Method)
-                        .filter_map(|symbol| symbol.parent_symbol.clone())
-                        .collect();
-                    symbols.retain(|symbol| {
-                        symbol.kind != SymbolKind::Variable
-                            || symbol.is_exported
-                            || owners.contains(&symbol.qualified_name)
-                    });
                 }
+                // Every module-scope binding is kept. A Python module's
+                // names are its attributes, and `from mod import NAME`
+                // imports any of them: `__all__` governs only
+                // `from mod import *`. Keeping only the names `__all__`
+                // listed dropped `REQUIRED_CONTROLS` from a module whose
+                // `__all__` omitted it while a test imported it by name,
+                // and dropped every constant of a module with no `__all__`
+                // at all — unsearchable, with no target for its importers
+                // and no blast radius. `__all__` still decides
+                // `is_exported`, exactly as it does for functions and
+                // classes, so liveness judges a constant as it judges a
+                // function: by its edges.
+                //
+                // One symbol per name. `try: X = a` / `except: X = b`
+                // binds one module attribute, not two, and `f = wrap(f)`
+                // rebinds the attribute `def f` already declares.
+                let mut seen: BTreeSet<String> = symbols
+                    .iter()
+                    .filter(|symbol| symbol.kind != SymbolKind::Variable)
+                    .map(|symbol| symbol.qualified_name.clone())
+                    .collect();
+                symbols.retain(|symbol| {
+                    symbol.kind != SymbolKind::Variable
+                        || seen.insert(symbol.qualified_name.clone())
+                });
+            }
 
-                publish_exports(&symbols, &mut exports);
-                if lang == "rust" {
-                    rust_expand_local_macros(
-                        root,
-                        source,
-                        &file_symbol_name,
-                        &mut symbols,
-                        &mut calls,
-                        &mut references,
-                    );
-                    rust_calls_through_fn_pointer_items(root, source, &mut calls);
+            if matches!(lang, "javascript" | "typescript" | "tsx") {
+                // A binding exported by `export { local }` or
+                // `export default local` is exported as surely as one
+                // whose declaration says `export`; mark it, then keep the
+                // module-level bindings that are exported by either route.
+                // Private module constants stay out, as they do for Rust
+                // and Go.
+                let clause_exported = js_locally_exported_names(root, source, &exports);
+                for symbol in symbols.iter_mut() {
+                    if symbol.kind != SymbolKind::File
+                        && symbol.parent_symbol.as_deref() == Some(file_symbol_name.as_str())
+                        && clause_exported.contains(&symbol.name)
+                    {
+                        symbol.is_exported = true;
+                    }
                 }
-                if symbols.len().saturating_sub(1) > MAX_FILE_SYMBOLS {
-                    return refused_extraction(
+                // An unexported object keeps its symbol when it owns a member
+                // symbol: the member's `parent_symbol` and its qualified name
+                // both name it, and a parent that is no node is a containment
+                // edge from nothing.
+                let owners: BTreeSet<String> = symbols
+                    .iter()
+                    .filter(|symbol| symbol.kind == SymbolKind::Method)
+                    .filter_map(|symbol| symbol.parent_symbol.clone())
+                    .collect();
+                symbols.retain(|symbol| {
+                    symbol.kind != SymbolKind::Variable
+                        || symbol.is_exported
+                        || owners.contains(&symbol.qualified_name)
+                });
+            }
+
+            publish_exports(&symbols, &mut exports);
+            if lang == "rust" {
+                rust_expand_local_macros(
+                    root,
+                    source,
+                    &file_symbol_name,
+                    &mut symbols,
+                    &mut calls,
+                    &mut references,
+                );
+                rust_calls_through_fn_pointer_items(root, source, &mut calls);
+            }
+            if symbols.len().saturating_sub(1) > MAX_FILE_SYMBOLS {
+                return refused_extraction(
                         path,
                         lang,
                         source,
@@ -1245,382 +1281,349 @@ pub(super) fn extract_treesitter_before_deadline(
                             symbols.len().saturating_sub(1)
                         )),
                     );
-                }
-                // Ties on a span break by name, except for a Python base: its
-                // segments share the base's one span and their emission order
-                // (member, then the qualifier from the root down) is what says which
-                // segment is the class, so the sort keeps it.
-                fn tie_name<'r>(lang: &str, reference: &'r ExtractedReference) -> &'r str {
-                    if lang == "python" && reference.kind == ReferenceKind::Heritage {
-                        ""
-                    } else {
-                        reference.name.as_str()
-                    }
-                }
-                references.sort_by(|a, b| {
-                    (a.span.start_byte, a.span.end_byte, tie_name(lang, a)).cmp(&(
-                        b.span.start_byte,
-                        b.span.end_byte,
-                        tie_name(lang, b),
-                    ))
-                });
-                // The ceilings cut AFTER the sort, so what is kept is a byte
-                // prefix of the file and the cut is one offset. References used to
-                // be cut first and sorted second, which kept an arbitrary subset.
-                // The earliest cut, to the end of the file, is the region nobody
-                // read; it is carried on `parse_outcome` below.
-                let mut unread_from: Option<usize> = None;
-                let dropped_references = if references.len() > MAX_FILE_REFERENCES {
-                    let dropped = references.len() - MAX_FILE_REFERENCES;
-                    unread_from = Some(references[MAX_FILE_REFERENCES].span.start_byte);
-                    references.truncate(MAX_FILE_REFERENCES);
-                    dropped
+            }
+            // Ties on a span break by name, except for a Python base: its
+            // segments share the base's one span and their emission order
+            // (member, then the qualifier from the root down) is what says which
+            // segment is the class, so the sort keeps it.
+            fn tie_name<'r>(lang: &str, reference: &'r ExtractedReference) -> &'r str {
+                if lang == "python" && reference.kind == ReferenceKind::Heritage {
+                    ""
                 } else {
-                    0
-                };
+                    reference.name.as_str()
+                }
+            }
+            references.sort_by(|a, b| {
+                (a.span.start_byte, a.span.end_byte, tie_name(lang, a)).cmp(&(
+                    b.span.start_byte,
+                    b.span.end_byte,
+                    tie_name(lang, b),
+                ))
+            });
+            // The ceilings cut AFTER the sort, so what is kept is a byte
+            // prefix of the file and the cut is one offset. References used to
+            // be cut first and sorted second, which kept an arbitrary subset.
+            // The earliest cut, to the end of the file, is the region nobody
+            // read; it is carried on `parse_outcome` below.
+            let mut unread_from: Option<usize> = None;
+            let dropped_references = if references.len() > MAX_FILE_REFERENCES {
+                let dropped = references.len() - MAX_FILE_REFERENCES;
+                unread_from = Some(references[MAX_FILE_REFERENCES].span.start_byte);
+                references.truncate(MAX_FILE_REFERENCES);
+                dropped
+            } else {
+                0
+            };
 
-                // Framework matching is an auxiliary extractor. A matcher
-                // failure cannot retroactively turn a successful grammar
-                // parse into a failed parse outcome, but it must remain
-                // visible to downstream diagnostics.
-                let (routes, mut diagnostics) =
-                    match extract_framework_routes(effective_lang, source) {
-                        Ok(routes) => (routes, Vec::new()),
-                        Err(reason) => (Vec::new(), vec![reason]),
-                    };
-                diagnostics.extend(header_reparse_note);
-                diagnostics.extend(semi_note);
-                diagnostics.extend(cpp_using_extraction.diagnostics);
-                diagnostics.extend(csharp_using_extraction.diagnostics);
-                if dropped_references > 0 {
-                    diagnostics.push(format!(
+            // Framework matching is an auxiliary extractor. A matcher
+            // failure cannot retroactively turn a successful grammar
+            // parse into a failed parse outcome, but it must remain
+            // visible to downstream diagnostics.
+            let (routes, mut diagnostics) = match extract_framework_routes(effective_lang, source) {
+                Ok(routes) => (routes, Vec::new()),
+                Err(reason) => (Vec::new(), vec![reason]),
+            };
+            diagnostics.extend(header_reparse_note);
+            diagnostics.extend(semi_note);
+            diagnostics.extend(cpp_using_extraction.diagnostics);
+            diagnostics.extend(csharp_using_extraction.diagnostics);
+            if dropped_references > 0 {
+                diagnostics.push(format!(
                         "references dropped at the single-file ceiling: {dropped_references} reference(s) exceeded the {MAX_FILE_REFERENCES} ceiling"
                     ));
-                }
-                if calls.len() > MAX_FILE_CALLS {
-                    let dropped = calls.len() - MAX_FILE_CALLS;
-                    // Only a file over the ceiling is reordered, so every other
-                    // file's output is unchanged. A stable sort keeps the
-                    // emission order of calls that share a span.
-                    calls.sort_by_key(|call| (call.span.start_byte, call.span.end_byte));
-                    let cut = calls[MAX_FILE_CALLS].span.start_byte;
-                    unread_from = Some(unread_from.map_or(cut, |from| from.min(cut)));
-                    calls.truncate(MAX_FILE_CALLS);
-                    diagnostics.push(format!(
+            }
+            if calls.len() > MAX_FILE_CALLS {
+                let dropped = calls.len() - MAX_FILE_CALLS;
+                // Only a file over the ceiling is reordered, so every other
+                // file's output is unchanged. A stable sort keeps the
+                // emission order of calls that share a span.
+                calls.sort_by_key(|call| (call.span.start_byte, call.span.end_byte));
+                let cut = calls[MAX_FILE_CALLS].span.start_byte;
+                unread_from = Some(unread_from.map_or(cut, |from| from.min(cut)));
+                calls.truncate(MAX_FILE_CALLS);
+                diagnostics.push(format!(
                         "{}{dropped} call site(s) were dropped at the single-file ceiling of {MAX_FILE_CALLS}",
                         crate::model::CALLS_DROPPED_PREFIX
                     ));
-                }
-                if let Some(start) = unread_from {
-                    parse_outcome = with_unread_tail(parse_outcome, start, source.len());
-                }
-                if lang == "hcl" && calls.len() > crate::model::MAX_CALL_BLIND_SITES {
-                    let dropped = calls.len() - crate::model::MAX_CALL_BLIND_SITES;
-                    calls.truncate(crate::model::MAX_CALL_BLIND_SITES);
-                    diagnostics.push(format!(
-                        "{}{dropped} HCL function call(s) were dropped, so the call list is a prefix",
-                        crate::model::CALLS_DROPPED_PREFIX
-                    ));
-                }
+            }
+            if let Some(start) = unread_from {
+                parse_outcome = with_unread_tail(parse_outcome, start, source.len());
+            }
+            if lang == "hcl" && calls.len() > crate::model::MAX_CALL_BLIND_SITES {
+                let dropped = calls.len() - crate::model::MAX_CALL_BLIND_SITES;
+                calls.truncate(crate::model::MAX_CALL_BLIND_SITES);
+                diagnostics.push(format!(
+                    "{}{dropped} HCL function call(s) were dropped, so the call list is a prefix",
+                    crate::model::CALLS_DROPPED_PREFIX
+                ));
+            }
 
-                // Body signatures are stamped here, after every language arm
-                // has finished pushing symbols, rather than inside `walk_tree`.
-                // The walk emits symbols from more than thirty grammar-specific
-                // branches; hashing in each is thirty chances to add a grammar
-                // later and silently omit its signatures.
-                crate::clonesig::stamp_signatures(&mut symbols, root, source);
-                crate::clonesig::stamp_declaration_hashes(&mut symbols, root, source);
-                crate::returns::stamp_return_types(&mut symbols, root, source);
+            // Body signatures are stamped here, after every language arm
+            // has finished pushing symbols, rather than inside `walk_tree`.
+            // The walk emits symbols from more than thirty grammar-specific
+            // branches; hashing in each is thirty chances to add a grammar
+            // later and silently omit its signatures.
+            crate::clonesig::stamp_signatures(&mut symbols, root, source);
+            crate::clonesig::stamp_declaration_hashes(&mut symbols, root, source);
+            crate::returns::stamp_return_types(&mut symbols, root, source);
 
-                let rust_implicit_calls = if lang == "rust" {
-                    rust_collect_implicit_calls(root, source, &file_symbol_name)
+            let rust_implicit_calls = if lang == "rust" {
+                rust_collect_implicit_calls(root, source, &file_symbol_name)
+            } else {
+                Vec::new()
+            };
+            // The implicit calls name receivers the resolver types from the
+            // same site bindings an explicit call's receiver does.
+            let binding_calls: std::borrow::Cow<[ExtractedCall]> = if rust_implicit_calls.is_empty()
+            {
+                std::borrow::Cow::Borrowed(&calls)
+            } else {
+                std::borrow::Cow::Owned(calls.iter().chain(&rust_implicit_calls).cloned().collect())
+            };
+            let local_bindings = collect_site_bindings(
+                root,
+                source,
+                effective_lang,
+                &file_symbol_name,
+                &binding_calls,
+                &references,
+                &imports,
+                &site_nodes,
+            );
+            // Python modules loaded by file path (`spec_from_file_location`
+            // and friends) — see `pyload`. Before the gate below, so the
+            // walk's deadline bounds it like every other stage.
+            if lang == "python" {
+                imports.extend(crate::pyload::python_path_loads(
+                    root,
+                    source,
+                    &file_symbol_name,
+                ));
+            }
+
+            // The last gate before the file is published. Everything above
+            // has either finished or latched `WALK_OVERRAN`; this is what
+            // stops a run that went past its budget from being handed out
+            // as a complete read of the file.
+            if extraction_overran(deadline) {
+                return refused_extraction(path, lang, source, over_budget("stamping signatures"));
+            }
+
+            let rust_item_facts = if lang == "rust" {
+                collect_rust_item_facts(root, source)
+            } else {
+                RustItemFacts::default()
+            };
+            let RustItemFacts {
+                inline_modules: rust_inline_modules,
+                scope_facts: rust_scope_facts,
+                deref_targets: rust_deref_targets,
+                blanket_impl_params: rust_blanket_impl_params,
+            } = rust_item_facts;
+            // One call per fact family, each answering for its own
+            // languages and returning an empty set for the rest, so a new
+            // fact is added in `jvmfacts` or `pyfacts` and never here.
+            let jvm_facts =
+                crate::jvmfacts::collect(root, source, lang, &symbols, &parse_outcome, deadline);
+            let py_facts = crate::pyfacts::collect(root, source, lang, &symbols, deadline);
+            // Bound rather than returned: the embedded-script merge below
+            // still has to run, and it mutates this value in place.
+            let mut extraction = Extraction {
+                file_path: path.to_string(),
+                language: lang.to_string(),
+                content_hash,
+                engine: ExtractionEngine::TreeSitter {
+                    grammar: effective_grammar.to_string(),
+                    grammar_version: effective_ts_l.abi_version() as u32,
+                },
+                parse_outcome,
+                symbols,
+                imports,
+                calls,
+                exports,
+                references,
+                diagnostics,
+                routes,
+                wiring,
+                go_package: (lang == "go")
+                    .then(|| go_package_name(root, source))
+                    .flatten(),
+                jvm_package: matches!(lang, "kotlin" | "java")
+                    .then(|| jvm_package_name(root, source))
+                    .flatten(),
+                scope_receivers: if lang == "kotlin" {
+                    crate::langcalls::kotlin::scope_receivers(root, source)
                 } else {
                     Vec::new()
-                };
-                // The implicit calls name receivers the resolver types from the
-                // same site bindings an explicit call's receiver does.
-                let binding_calls: std::borrow::Cow<[ExtractedCall]> =
-                    if rust_implicit_calls.is_empty() {
-                        std::borrow::Cow::Borrowed(&calls)
-                    } else {
-                        std::borrow::Cow::Owned(
-                            calls.iter().chain(&rust_implicit_calls).cloned().collect(),
-                        )
-                    };
-                let local_bindings = collect_site_bindings(
-                    root,
-                    source,
-                    effective_lang,
-                    &file_symbol_name,
-                    &binding_calls,
-                    &references,
-                    &imports,
-                );
-                // Python modules loaded by file path (`spec_from_file_location`
-                // and friends) — see `pyload`. Before the gate below, so the
-                // walk's deadline bounds it like every other stage.
-                if lang == "python" {
-                    imports.extend(crate::pyload::python_path_loads(
-                        root,
-                        source,
-                        &file_symbol_name,
-                    ));
-                }
-
-                // The last gate before the file is published. Everything above
-                // has either finished or latched `WALK_OVERRAN`; this is what
-                // stops a run that went past its budget from being handed out
-                // as a complete read of the file.
-                if extraction_overran(deadline) {
-                    return refused_extraction(
-                        path,
-                        lang,
-                        source,
-                        over_budget("stamping signatures"),
-                    );
-                }
-
-                let rust_item_facts = if lang == "rust" {
-                    collect_rust_item_facts(root, source)
+                },
+                swift_type_aliases: if lang == "swift" {
+                    crate::swiftscope::declared_aliases(root, source)
                 } else {
-                    RustItemFacts::default()
-                };
-                let RustItemFacts {
-                    inline_modules: rust_inline_modules,
-                    scope_facts: rust_scope_facts,
-                    deref_targets: rust_deref_targets,
-                    blanket_impl_params: rust_blanket_impl_params,
-                } = rust_item_facts;
-                // One call per fact family, each answering for its own
-                // languages and returning an empty set for the rest, so a new
-                // fact is added in `jvmfacts` or `pyfacts` and never here.
-                let jvm_facts = crate::jvmfacts::collect(
-                    root,
-                    source,
-                    lang,
-                    &symbols,
-                    &parse_outcome,
-                    deadline,
-                );
-                let py_facts = crate::pyfacts::collect(root, source, lang, &symbols, deadline);
-                // Bound rather than returned: the embedded-script merge below
-                // still has to run, and it mutates this value in place.
-                let mut extraction = Extraction {
-                    file_path: path.to_string(),
-                    language: lang.to_string(),
-                    content_hash,
-                    engine: ExtractionEngine::TreeSitter {
-                        grammar: effective_grammar.to_string(),
-                        grammar_version: effective_ts_l.abi_version() as u32,
-                    },
-                    parse_outcome,
-                    symbols,
-                    imports,
-                    calls,
-                    exports,
-                    references,
-                    diagnostics,
-                    routes,
-                    wiring,
-                    go_package: (lang == "go")
-                        .then(|| go_package_name(root, source))
-                        .flatten(),
-                    jvm_package: matches!(lang, "kotlin" | "java")
-                        .then(|| jvm_package_name(root, source))
-                        .flatten(),
-                    scope_receivers: if lang == "kotlin" {
-                        crate::langcalls::kotlin::scope_receivers(root, source)
-                    } else {
-                        Vec::new()
-                    },
-                    swift_type_aliases: if lang == "swift" {
-                        crate::swiftscope::declared_aliases(root, source)
-                    } else {
-                        Vec::new()
-                    },
-                    go_build_constrained: lang == "go" && go_build_constrained(path, source),
-                    go_interface_methods,
-                    go_method_params,
-                    go_member_names,
-                    go_facts: (lang == "go")
-                        .then(|| crate::gofacts::extract(root, source, &file_symbol_name)),
-                    // After `walk_tree`, so the per-scope cache it warmed is
-                    // reused rather than every callable's subtree being walked
-                    // a second time.
-                    scope_locals: collect_scope_locals(
-                        root,
-                        source,
-                        &file_symbol_name,
-                        effective_lang,
-                    ),
-                    rust_inline_modules,
-                    rust_scope_facts,
-                    rust_deref_targets,
-                    rust_blanket_impl_params,
-                    rust_implicit_calls,
-                    rust_try_conversions: if lang == "rust" {
-                        rust_collect_try_conversions(root, source, &file_symbol_name)
-                    } else {
-                        Vec::new()
-                    },
-                    local_bindings,
-                    source_code: Some(source.to_string()),
-                    literals: Vec::new(),
-                    js_objects: if matches!(lang, "javascript" | "typescript" | "tsx") {
-                        crate::jsobjects::collect(root, source)
-                    } else {
-                        Vec::new()
-                    },
-                    jvm_decls: jvm_facts.jvm_decls,
-                    package_scopes: jvm_facts.package_scopes,
-                    local_extents: jvm_facts.local_extents,
-                    decl_gaps: jvm_facts.decl_gaps,
-                    recovered_decl_ranges: semi_ranges,
-                    dynamic_dispatch: py_facts.dynamic_dispatch,
-                    tu_private_statics: Vec::new(),
-                    java_facts: None,
-                    cpp_usings: cpp_using_extraction.usings,
-                    cpp_namespace_scopes: cpp_using_extraction.namespace_scopes,
-                    cpp_using_extracted,
-                    csharp_usings: csharp_using_extraction.usings,
-                    csharp_namespace_scopes: csharp_using_extraction.namespace_scopes,
-                    csharp_using_extracted,
-                };
-                if lang == "java" {
-                    extraction.java_facts =
-                        Some(collect_java_facts(root, source, &extraction.symbols));
-                }
+                    Vec::new()
+                },
+                go_build_constrained: lang == "go" && go_build_constrained(path, source),
+                go_interface_methods,
+                go_method_params,
+                go_member_names,
+                go_facts: (lang == "go")
+                    .then(|| crate::gofacts::extract(root, source, &file_symbol_name)),
+                // After `walk_tree`, so the per-scope cache it warmed is
+                // reused rather than every callable's subtree being walked
+                // a second time.
+                scope_locals: collect_scope_locals(root, source, &file_symbol_name, effective_lang),
+                rust_inline_modules,
+                rust_scope_facts,
+                rust_deref_targets,
+                rust_blanket_impl_params,
+                rust_implicit_calls,
+                rust_try_conversions: if lang == "rust" {
+                    rust_collect_try_conversions(root, source, &file_symbol_name)
+                } else {
+                    Vec::new()
+                },
+                local_bindings,
+                source_code: Some(source.to_string()),
+                literals: Vec::new(),
+                js_objects: if matches!(lang, "javascript" | "typescript" | "tsx") {
+                    crate::jsobjects::collect(root, source)
+                } else {
+                    Vec::new()
+                },
+                jvm_decls: jvm_facts.jvm_decls,
+                package_scopes: jvm_facts.package_scopes,
+                local_extents: jvm_facts.local_extents,
+                decl_gaps: jvm_facts.decl_gaps,
+                recovered_decl_ranges: semi_ranges,
+                dynamic_dispatch: py_facts.dynamic_dispatch,
+                tu_private_statics: Vec::new(),
+                java_facts: None,
+                cpp_usings: cpp_using_extraction.usings,
+                cpp_namespace_scopes: cpp_using_extraction.namespace_scopes,
+                cpp_using_extracted,
+                csharp_usings: csharp_using_extraction.usings,
+                csharp_namespace_scopes: csharp_using_extraction.namespace_scopes,
+                csharp_using_extracted,
+            };
+            if lang == "java" {
+                extraction.java_facts = Some(collect_java_facts(root, source, &extraction.symbols));
+            }
 
-                // Kotlin only, and only for a file the loss detector charged:
-                // re-derive the declarations the grammar read as expressions.
-                // After the extraction is assembled, because the recovered
-                // symbols carry their own stamps from the re-parse, and before
-                // everything below, which reads `extraction.symbols`.
-                if lang == "kotlin" {
-                    crate::kotlinloss::recover(&mut extraction, source, &lost, deadline);
-                    // One qualified name is one node, so a property whose id a
-                    // function, a type, an enum entry or an earlier property
-                    // holds is withheld, and the withholding is recorded. After
-                    // the recovery, so a re-derived property is settled too.
-                    let (callable, property, alias) = crate::langdecl::kotlin::settle_property_ids(
-                        source,
-                        &mut extraction.symbols,
-                    );
-                    if callable + property > 0 {
-                        extraction.diagnostics.push(format!(
-                            "kotlin property id withheld: {callable} shared the id of another \
+            // Kotlin only, and only for a file the loss detector charged:
+            // re-derive the declarations the grammar read as expressions.
+            // After the extraction is assembled, because the recovered
+            // symbols carry their own stamps from the re-parse, and before
+            // everything below, which reads `extraction.symbols`.
+            if lang == "kotlin" {
+                crate::kotlinloss::recover(&mut extraction, source, &lost, deadline);
+                // One qualified name is one node, so a property whose id a
+                // function, a type, an enum entry or an earlier property
+                // holds is withheld, and the withholding is recorded. After
+                // the recovery, so a re-derived property is settled too.
+                let (callable, property, alias) =
+                    crate::langdecl::kotlin::settle_property_ids(source, &mut extraction.symbols);
+                if callable + property > 0 {
+                    extraction.diagnostics.push(format!(
+                        "kotlin property id withheld: {callable} shared the id of another \
                              declaration of the same owner (a function, type or enum entry), \
                              {property} of an earlier property"
-                        ));
-                    }
-                    if alias > 0 {
-                        extraction.diagnostics.push(format!(
-                            "kotlin typealias id withheld: {alias} shared the id of a function \
+                    ));
+                }
+                if alias > 0 {
+                    extraction.diagnostics.push(format!(
+                        "kotlin typealias id withheld: {alias} shared the id of a function \
                              or type declared in the same file"
-                        ));
-                    }
+                    ));
                 }
+            }
 
-                // The code inside a template language's `<script>` blocks, in
-                // the outer file's own coordinates. Last, and after
-                // `collect_scope_locals`, for two reasons: each inner parse
-                // clears the per-scope local cache that call reuses, and the
-                // merge restores the orderings established just above. For
-                // every language whose registry entry declares no embedded
-                // languages — all but Svelte, Vue, Astro and Liquid — this
-                // returns after one registry lookup.
-                // The one clock, not a second one started here. This used to
-                // pass a deadline computed inside the arm as
-                // `Instant::now() + budget`, which restarted the budget after
-                // the parse had already spent part of it. `deadline` is the
-                // clock `BudgetGuard` is armed with and the one every other
-                // stage checks.
-                crate::embedded::merge_embedded_scripts(
+            // The code inside a template language's `<script>` blocks, in
+            // the outer file's own coordinates. Last, and after
+            // `collect_scope_locals`, for two reasons: each inner parse
+            // clears the per-scope local cache that call reuses, and the
+            // merge restores the orderings established just above. For
+            // every language whose registry entry declares no embedded
+            // languages — all but Svelte, Vue, Astro and Liquid — this
+            // returns after one registry lookup.
+            // The one clock, not a second one started here. This used to
+            // pass a deadline computed inside the arm as
+            // `Instant::now() + budget`, which restarted the budget after
+            // the parse had already spent part of it. `deadline` is the
+            // clock `BudgetGuard` is armed with and the one every other
+            // stage checks.
+            crate::embedded::merge_embedded_scripts(&mut extraction, root, source, lang, deadline);
+            // After the merge, so an embedded `<script>`'s references are
+            // deduplicated against its own calls too, and once for the
+            // whole file rather than per language arm.
+            drop_duplicate_callee_names(&mut extraction.references);
+            // The other half of a template file: its markup, and its
+            // `<style>` block. After the script merge because a selector
+            // string is attributed to the function it sits inside, and that
+            // function only exists in `symbols` once the merge above has
+            // run; after the dedup because a `ReferenceKind::Selector` is
+            // not in the callee-name namespace that pass is about. Returns
+            // after one registry lookup for every language whose entry
+            // permits neither `css` nor `html` inside it.
+            crate::markup::merge_markup(&mut extraction, root, source, lang);
+            // C-family type-vs-callable disambiguation (`struct X` vs
+            // `int X()`) runs before conditional-compilation copy splitting
+            // so a same-name struct and function are settled by kind tag
+            // rather than treated as `#if` copies, and before literals are
+            // indexed so literal attribution sees final symbol IDs.
+            if is_c_family_grammar(effective_lang) {
+                dedup_c_family_typedef_twins(&mut extraction, source);
+                settle_c_family_type_collisions(&mut extraction, source);
+            }
+            // After every symbol, call, and local exists, and before
+            // literals are attributed to the qualified name that contains
+            // them. Runs for Rust (`#[cfg]`) and C-family (`#if`) copies.
+            // A deadline here refuses the file: the split is pure CPU on
+            // the walk's clock, and a partial rename is not a complete read.
+            if (effective_lang == "rust" || is_c_family_grammar(effective_lang))
+                && !super::cfg_copies::split_cfg_copies(
                     &mut extraction,
-                    root,
-                    source,
-                    lang,
-                    deadline,
-                );
-                // After the merge, so an embedded `<script>`'s references are
-                // deduplicated against its own calls too, and once for the
-                // whole file rather than per language arm.
-                drop_duplicate_callee_names(&mut extraction.references);
-                // The other half of a template file: its markup, and its
-                // `<style>` block. After the script merge because a selector
-                // string is attributed to the function it sits inside, and that
-                // function only exists in `symbols` once the merge above has
-                // run; after the dedup because a `ReferenceKind::Selector` is
-                // not in the callee-name namespace that pass is about. Returns
-                // after one registry lookup for every language whose entry
-                // permits neither `css` nor `html` inside it.
-                crate::markup::merge_markup(&mut extraction, root, source, lang);
-                // C-family type-vs-callable disambiguation (`struct X` vs
-                // `int X()`) runs before conditional-compilation copy splitting
-                // so a same-name struct and function are settled by kind tag
-                // rather than treated as `#if` copies, and before literals are
-                // indexed so literal attribution sees final symbol IDs.
-                if is_c_family_grammar(effective_lang) {
-                    dedup_c_family_typedef_twins(&mut extraction, source);
-                    settle_c_family_type_collisions(&mut extraction, source);
-                }
-                // After every symbol, call, and local exists, and before
-                // literals are attributed to the qualified name that contains
-                // them. Runs for Rust (`#[cfg]`) and C-family (`#if`) copies.
-                // A deadline here refuses the file: the split is pure CPU on
-                // the walk's clock, and a partial rename is not a complete read.
-                if (effective_lang == "rust" || is_c_family_grammar(effective_lang))
-                    && !super::cfg_copies::split_cfg_copies(
-                        &mut extraction,
-                        effective_lang,
-                        Some(root),
-                        &mut tu_private_static_spans,
-                    )
-                {
-                    return refused_extraction(
-                        path,
-                        lang,
-                        source,
-                        over_budget("splitting cfg copies"),
-                    );
-                }
-                if !tu_private_static_spans.is_empty() {
-                    let mut statics: Vec<String> = tu_private_static_spans
-                        .into_iter()
-                        .map(|(qname, _)| qname)
-                        .collect();
-                    statics.sort();
-                    statics.dedup();
-                    extraction.tu_private_statics = statics;
-                }
-                let (literals, mut notes) = crate::literals::index_literals(
-                    root,
-                    source,
                     effective_lang,
-                    &extraction.symbols,
-                    deadline,
-                );
-                // Absorb already shifted script literals into this list. The
-                // outer walk cannot decode Vue, Svelte or notebook text, so
-                // replacing the list would drop them again.
-                extraction.literals.extend(literals);
-                crate::literals::dedup_sort(&mut extraction.literals);
-                extraction.diagnostics.append(&mut notes);
-                extraction.diagnostics.extend(take_nesting_cap_notes());
-                extraction
-                    .diagnostics
-                    .extend(take_swift_unspelled_operator_notes());
-                extraction
-                    .diagnostics
-                    .extend(take_swift_bare_cast_member_notes());
-                #[cfg(test)]
-                EXTRACTION_FINISH_HOOK.with(|hook| {
-                    if let Some(finish) = hook.take() {
-                        finish();
-                    }
-                });
-                extraction
+                    Some(root),
+                    &mut tu_private_static_spans,
+                )
+            {
+                return refused_extraction(path, lang, source, over_budget("splitting cfg copies"));
+            }
+            if !tu_private_static_spans.is_empty() {
+                let mut statics: Vec<String> = tu_private_static_spans
+                    .into_iter()
+                    .map(|(qname, _)| qname)
+                    .collect();
+                statics.sort();
+                statics.dedup();
+                extraction.tu_private_statics = statics;
+            }
+            let (literals, mut notes) = crate::literals::index_literals(
+                root,
+                source,
+                effective_lang,
+                &extraction.symbols,
+                deadline,
+            );
+            // Absorb already shifted script literals into this list. The
+            // outer walk cannot decode Vue, Svelte or notebook text, so
+            // replacing the list would drop them again.
+            extraction.literals.extend(literals);
+            crate::literals::dedup_sort(&mut extraction.literals);
+            extraction.diagnostics.append(&mut notes);
+            extraction.diagnostics.extend(take_nesting_cap_notes());
+            extraction
+                .diagnostics
+                .extend(take_swift_unspelled_operator_notes());
+            extraction
+                .diagnostics
+                .extend(take_swift_bare_cast_member_notes());
+            #[cfg(test)]
+            EXTRACTION_FINISH_HOOK.with(|hook| {
+                if let Some(finish) = hook.take() {
+                    finish();
+                }
             });
+            return extraction;
         }
     }
 
@@ -1649,15 +1652,7 @@ pub(super) fn extract_treesitter_before_deadline(
 /// linear. They exist so the fast form has one owner and the slow form has one
 /// place to be warned about.
 pub(super) fn push_children<'tree>(node: Node<'tree>, worklist: &mut Vec<Node<'tree>>) {
-    let mut cursor = node.walk();
-    if cursor.goto_first_child() {
-        loop {
-            worklist.push(cursor.node());
-            if !cursor.goto_next_sibling() {
-                break;
-            }
-        }
-    }
+    worklist.extend(node.children());
 }
 
 /// [`push_children`], but pushed last-child-first.
@@ -1672,10 +1667,7 @@ pub(super) fn push_children_reversed<'tree>(node: Node<'tree>, worklist: &mut Ve
 
 /// [`push_children`] over named children only.
 pub(crate) fn push_named_children<'tree>(node: Node<'tree>, worklist: &mut Vec<Node<'tree>>) {
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        worklist.push(child);
-    }
+    worklist.extend(node.named_children());
 }
 
 /// Publish every exported symbol under its own name unless the module already
@@ -1794,7 +1786,6 @@ pub(super) fn parse_outcome_of(
     }
     let mut error_ranges = Vec::new();
     let mut stack = vec![root];
-    let mut cursor = root.walk();
     let mut since_check = 0u32;
     while let Some(node) = stack.pop() {
         since_check += 1;
@@ -1813,10 +1804,7 @@ pub(super) fn parse_outcome_of(
         // not the optional body of an empty module. Comments are extras and
         // do not satisfy it; `pass` and a docstring do.
         let empty_python_suite = is_python && node.kind() == "block" && {
-            let mut children = node.walk();
-            let empty = !node
-                .named_children(&mut children)
-                .any(|child| child.kind() != "comment");
+            let empty = !node.named_children().any(|child| child.kind() != "comment");
             empty
         };
         if empty_python_suite {
@@ -1835,18 +1823,11 @@ pub(super) fn parse_outcome_of(
                 end_byte: node.end_byte(),
             });
         }
-        cursor.reset(node);
         let mut child_has_error = false;
-        if cursor.goto_first_child() {
-            loop {
-                let child = cursor.node();
-                child_has_error |= child.has_error();
-                if child.has_error() || is_python {
-                    stack.push(child);
-                }
-                if !cursor.goto_next_sibling() {
-                    break;
-                }
+        for child in node.children() {
+            child_has_error |= child.has_error();
+            if child.has_error() || is_python {
+                stack.push(child);
             }
         }
         // Kotlin only: a node that carries an error no node shows. The parser

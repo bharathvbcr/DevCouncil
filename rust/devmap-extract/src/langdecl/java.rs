@@ -29,7 +29,7 @@
 //! * **An enum constant** (`EARTH(…)` in `enum Planet`) is a field of its enum,
 //!   which is what `Planet.EARTH` names. Kotlin's `enum_entry` is the precedent.
 
-use tree_sitter::Node;
+use crate::ast_arena::AstNodeRef as Node;
 
 use crate::model::SymbolKind;
 use crate::treesitter::{bounded_parent, get_child_text, get_node_text};
@@ -88,9 +88,8 @@ fn record_of_component(node: Node) -> Option<Node> {
 /// a varargs `spread_parameter` wraps (`int... xs`).
 fn component_name(node: Node, source: &str) -> Option<String> {
     let named = if node.kind() == "spread_parameter" {
-        let mut cursor = node.walk();
         let declarator = node
-            .named_children(&mut cursor)
+            .named_children()
             .find(|child| child.kind() == "variable_declarator")?;
         declarator.child_by_field_name("name")?
     } else {
@@ -107,8 +106,7 @@ fn body_declares_accessor(record: Node, name: &str, source: &str) -> bool {
     let Some(body) = record.child_by_field_name("body") else {
         return false;
     };
-    let mut cursor = body.walk();
-    let found = body.named_children(&mut cursor).any(|member| {
+    let found = body.named_children().any(|member| {
         member.kind() == "method_declaration"
             && get_child_text(member, "name", source).is_some_and(|method| method == name)
             && member

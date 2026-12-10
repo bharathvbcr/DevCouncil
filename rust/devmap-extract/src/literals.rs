@@ -13,7 +13,7 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use tree_sitter::{Node, TreeCursor};
+use crate::ast_arena::AstNodeRef as Node;
 
 use crate::model::{ExtractedLiteral, ExtractedSymbol, SymbolKind};
 
@@ -49,12 +49,10 @@ pub fn index_literals(
     let mut sites = Vec::new();
     let mut notes = Vec::new();
     let mut capped = false;
-    let mut cursor = root.walk();
-    loop {
+    for node in root.arena().iter() {
         if Instant::now() >= deadline {
             return exhausted();
         }
-        let node = cursor.node();
         if let Some(value) = decode_string(lang, node, source) {
             if accept_value(&value) {
                 if sites.len() >= MAX_LITERALS_PER_FILE {
@@ -63,12 +61,6 @@ pub fn index_literals(
                 }
                 sites.push(site_at(&lines, symbols, node.start_byte(), value));
             }
-        }
-        if cursor.goto_first_child() {
-            continue;
-        }
-        if !advance(&mut cursor, root) {
-            break;
         }
     }
     if lang == "rust" && !capped {
@@ -93,20 +85,6 @@ fn exhausted() -> (Vec<ExtractedLiteral>, Vec<String>) {
         Vec::new(),
         vec!["string literals were not indexed: extraction budget exhausted".to_string()],
     )
-}
-
-fn advance(cursor: &mut TreeCursor<'_>, root: Node) -> bool {
-    loop {
-        if cursor.goto_next_sibling() {
-            return true;
-        }
-        if !cursor.goto_parent() {
-            return false;
-        }
-        if cursor.node().id() == root.id() {
-            return false;
-        }
-    }
 }
 
 fn site_at(
@@ -218,12 +196,10 @@ fn propagate_rust_consts(
     sites: &mut Vec<ExtractedLiteral>,
 ) -> Result<(), String> {
     let mut bindings: BTreeMap<String, ConstBinding> = BTreeMap::new();
-    let mut cursor = root.walk();
-    loop {
+    for node in root.arena().iter() {
         if Instant::now() >= deadline {
             return Err("exhausted".to_string());
         }
-        let node = cursor.node();
         if matches!(node.kind(), "const_item" | "static_item") && module_level(node) {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = name_node
@@ -247,23 +223,15 @@ fn propagate_rust_consts(
                 }
             }
         }
-        if cursor.goto_first_child() {
-            continue;
-        }
-        if !advance(&mut cursor, root) {
-            break;
-        }
     }
     if bindings.is_empty() {
         return Ok(());
     }
     let mut seen_idents = 0usize;
-    let mut cursor = root.walk();
-    loop {
+    for node in root.arena().iter() {
         if Instant::now() >= deadline {
             return Err("exhausted".to_string());
         }
-        let node = cursor.node();
         if node.kind() == "identifier" {
             seen_idents += 1;
             if seen_idents > MAX_IDENTIFIERS {
@@ -288,12 +256,6 @@ fn propagate_rust_consts(
                     }
                 }
             }
-        }
-        if cursor.goto_first_child() {
-            continue;
-        }
-        if !advance(&mut cursor, root) {
-            break;
         }
     }
     Ok(())
@@ -323,12 +285,9 @@ fn collect_value(value: Node, source: &str, direct: &mut Vec<String>, aliases: &
         }
         return;
     }
-    let mut cursor = value.walk();
-    if !cursor.goto_first_child() {
-        return;
-    }
-    loop {
-        let node = cursor.node();
+    let mut stack: Vec<Node<'_>> = value.children().collect();
+    stack.reverse();
+    while let Some(node) = stack.pop() {
         if let Some(text) = decode_rust_node(node, source) {
             if accept_value(&text) && !direct.contains(&text) {
                 direct.push(text);
@@ -340,12 +299,9 @@ fn collect_value(value: Node, source: &str, direct: &mut Vec<String>, aliases: &
                 }
             }
         }
-        if cursor.goto_first_child() {
-            continue;
-        }
-        if !advance(&mut cursor, value) {
-            break;
-        }
+        let mark = stack.len();
+        stack.extend(node.children());
+        stack[mark..].reverse();
     }
 }
 
@@ -428,16 +384,8 @@ fn decode_python_node(node: Node, source: &str) -> Option<String> {
     if node.kind() != "string" {
         return None;
     }
-    let mut cursor = node.walk();
-    if cursor.goto_first_child() {
-        loop {
-            if cursor.node().kind() == "interpolation" {
-                return None;
-            }
-            if !cursor.goto_next_sibling() {
-                break;
-            }
-        }
+    if node.children().any(|child| child.kind() == "interpolation") {
+        return None;
     }
     let text = node.utf8_text(source.as_bytes()).ok()?;
     let (quote, body_at) = python_quotes(text)?;
@@ -677,15 +625,15 @@ mod line_starts_tests {
         let source = format!(
             "{filler}pub fn many() -> Vec<&'static str> {{\n    vec![\n{literals}    ]\n}}\n"
         );
+        let lang: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
         let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&tree_sitter_rust::LANGUAGE.into())
-            .unwrap();
+        parser.set_language(&lang).unwrap();
         let tree = parser.parse(&source, None).unwrap();
+        let arena = crate::ast_arena::AstArena::lower_unbounded(&tree, "rust", &lang);
 
         LINE_BYTES_READ.with(|read| read.set(0));
         let deadline = Instant::now() + Duration::from_secs(600);
-        let (sites, notes) = index_literals(tree.root_node(), &source, "rust", &[], deadline);
+        let (sites, notes) = index_literals(arena.root(), &source, "rust", &[], deadline);
 
         assert!(notes.is_empty(), "{notes:?}");
         assert_eq!(sites.len(), MAX_LITERALS_PER_FILE);
