@@ -364,7 +364,9 @@ impl Resolver {
         hit: &(String, String),
         type_name: &str,
     ) -> bool {
-        if !self.candidate_is_visible_from(LangFamily::Rust, file, &hit.0, &hit.1) {
+        if !self.candidate_is_visible_from(LangFamily::Rust, file, &hit.0, &hit.1)
+            && !self.rust_trait_member_is_visible_from(file, hit)
+        {
             return false;
         }
         let mut declared = self
@@ -384,6 +386,74 @@ impl Resolver {
         declared.peek().is_none()
             || declared.any(|(path, _, _, identity)| {
                 self.candidate_is_visible_from(LangFamily::Rust, file, path, identity)
+            })
+    }
+
+    /// Rust: a method declared in a `trait` block or an `impl Trait for Type`
+    /// block carries no visibility of its own — it is as visible as the trait
+    /// (`pub trait Speak { fn speak(&self); }` is callable from every crate
+    /// that can name `Speak`). The extractor records such a method as not
+    /// `pub`, because no `pub` is written on it, so [`Self::candidate_is_visible_from`]
+    /// alone would hide every cross-crate trait method call (`rs.c17d`,
+    /// `rs.c17e`). This reads the visibility from the trait instead: the trait
+    /// block's own declaration for a trait item, and the trait the impl names
+    /// for an impl item (an external trait the corpus does not index, such as
+    /// `Display`, is public by construction). Whether the trait is in scope at
+    /// the call site is decided separately by the method pick.
+    fn rust_trait_member_is_visible_from(&self, file: &str, hit: &(String, String)) -> bool {
+        let Some(local) = hit.1.strip_prefix(&format!("{}::", hit.0)) else {
+            return false;
+        };
+        let Some((owner, method)) = local.rsplit_once('.') else {
+            return false;
+        };
+        // The impl table is keyed by the owner's last path segment as the
+        // extractor wrote it (`Store`, or `run.Local` for a function-local
+        // type); the symbol identity spells nesting with dots.
+        let owner_last = owner.rsplit(['.', ':']).next().unwrap_or(owner);
+        let records: Vec<&super::rust_site_scope::RustImplRecord> = [owner, owner_last]
+            .into_iter()
+            .collect::<BTreeSet<&str>>()
+            .into_iter()
+            .filter_map(|key| {
+                self.rust_method_impls
+                    .get(&(hit.0.clone(), key.to_string(), method.to_string()))
+            })
+            .flatten()
+            .collect();
+        let trait_is_visible = |trait_name: &str, in_file: Option<&str>| {
+            let mut traits = self
+                .symbol_index
+                .get(trait_name)
+                .into_iter()
+                .flatten()
+                .filter(|(path, kind, family, _)| {
+                    *family == LangFamily::Rust
+                        && *kind == SymbolKind::Trait
+                        && in_file.is_none_or(|in_file| path == in_file)
+                })
+                .peekable();
+            if traits.peek().is_none() {
+                // A trait no indexed file declares is external, and an
+                // external trait's items are public.
+                return in_file.is_none();
+            }
+            traits.any(|(path, _, _, identity)| {
+                self.candidate_is_visible_from(LangFamily::Rust, file, path, identity)
+            })
+        };
+        records
+            .iter()
+            .filter(|record| record.symbol == hit.1)
+            .any(|record| match &record.kind {
+                devmap_extract::model::RustImplKind::Inherent => false,
+                devmap_extract::model::RustImplKind::TraitDecl => {
+                    trait_is_visible(owner_last, Some(hit.0.as_str()))
+                }
+                devmap_extract::model::RustImplKind::TraitImpl { trait_path } => {
+                    let name = trait_path.rsplit("::").next().unwrap_or(trait_path);
+                    trait_is_visible(name, None)
+                }
             })
     }
 
