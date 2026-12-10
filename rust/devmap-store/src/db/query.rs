@@ -789,6 +789,96 @@ impl Store {
         Ok(Some(extractions))
     }
 
+    /// Trimmed non-empty docstrings for the latest generation keyed by symbol
+    /// qualified name, streamed one `file_payloads.extraction_json` row at a
+    /// time and cached per generation id.
+    ///
+    /// Unlike [`Self::latest_extractions_until`], this decodes each file's JSON
+    /// into a minimal projection containing only `symbols[].qualified_name` and
+    /// `symbols[].docstring`, discarding each raw JSON buffer before reading
+    /// the next row. Warm calls on the same generation return the cached `Arc`
+    /// with zero `file_payloads` reads. `None` means `stop` tripped; an empty
+    /// map means "no generation" (or no docstrings).
+    pub fn latest_docstrings_until(
+        &self,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<std::sync::Arc<std::collections::HashMap<String, String>>>> {
+        #[derive(serde::Deserialize)]
+        struct DocstringExtraction {
+            #[serde(default)]
+            symbols: Vec<DocstringSymbol>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct DocstringSymbol {
+            qualified_name: String,
+            #[serde(default)]
+            docstring: Option<String>,
+        }
+
+        if stop() {
+            return Ok(None);
+        }
+        let current = {
+            let conn = lock_conn(&self.conn)?;
+            Self::latest_generation_id_locked(&conn)?
+        };
+        let Some(current) = current else {
+            return Ok(Some(std::sync::Arc::new(std::collections::HashMap::new())));
+        };
+        if let Ok(cache) = self.docstrings_cache.lock() {
+            if let Some((generation, docstrings)) = cache.as_ref() {
+                if *generation == current {
+                    return Ok(Some(std::sync::Arc::clone(docstrings)));
+                }
+            }
+        }
+
+        let (gen, docstrings) = {
+            let conn = lock_conn(&self.conn)?;
+            let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+                return Ok(Some(std::sync::Arc::new(std::collections::HashMap::new())));
+            };
+            let mut stmt = snapshot.prepare(
+                "SELECT f.extraction_json, p.path
+                 FROM generation_files f
+                 JOIN paths p ON p.id = f.file_id
+                 WHERE f.generation_id = ?1
+                 ORDER BY p.path",
+            )?;
+            let mut rows = stmt.query(params![gen])?;
+            let mut docstrings = std::collections::HashMap::new();
+            while let Some(row) = rows.next()? {
+                if stop() {
+                    return Ok(None);
+                }
+                let path: String = row.get(1)?;
+                let json = crate::payload_codec::decode_value(row.get_ref(0)?, &path)?;
+                let extraction: DocstringExtraction =
+                    serde_json::from_str(&json).map_err(|error| {
+                        refusal(format!("stored extraction for {path} is invalid: {error}"))
+                    })?;
+                for symbol in extraction.symbols {
+                    if let Some(doc) = symbol
+                        .docstring
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                    {
+                        docstrings.insert(symbol.qualified_name, doc.to_string());
+                    }
+                }
+            }
+            docstrings.shrink_to_fit();
+            (gen, std::sync::Arc::new(docstrings))
+        };
+
+        if let Ok(mut cache) = self.docstrings_cache.lock() {
+            *cache = Some((gen, std::sync::Arc::clone(&docstrings)));
+        }
+        Ok(Some(docstrings))
+    }
+
     /// One file's stored extraction, or `None` when the latest generation does
     /// not contain it.
     ///
@@ -1979,4 +2069,154 @@ fn dead_evidence_from(
             .and_then(|byte| u32::try_from(byte).ok()),
         first_line: None,
     }))
+}
+
+#[cfg(all(test, feature = "parse"))]
+mod docstrings_tests {
+    use super::*;
+    use devmap_extract::extract_file;
+    use devmap_resolve::Resolver;
+
+    type FileFixture<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+
+    fn save_files(store: &Store, files: &[FileFixture<'_>]) {
+        let extractions: Vec<Extraction> = files
+            .iter()
+            .map(|(path, src, docs)| {
+                let mut ext = extract_file(path, src);
+                for symbol in &mut ext.symbols {
+                    if let Some((_, doc)) = docs.iter().find(|(name, _)| *name == symbol.name) {
+                        symbol.docstring = Some((*doc).to_string());
+                    }
+                }
+                ext
+            })
+            .collect();
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+        store
+            .save_generation(&extractions, &resolution, &analysis)
+            .unwrap();
+    }
+
+    #[test]
+    fn latest_docstrings_until_streams_caches_and_evicts_on_commit() {
+        let store = Store::open_in_memory().unwrap();
+
+        // Empty store returns an empty map (not None, which means cancelled).
+        let empty = store
+            .latest_docstrings_until(&mut || false)
+            .unwrap()
+            .expect("empty store must return Some(empty)");
+        assert!(empty.is_empty());
+
+        save_files(
+            &store,
+            &[
+                (
+                    "a.py",
+                    "def alpha():\n    return 1\n\ndef blank():\n    return 2\n",
+                    &[("alpha", "  Alpha doc.  "), ("blank", "   ")],
+                ),
+                (
+                    "b.py",
+                    "def beta():\n    return 3\n",
+                    &[("beta", "Beta doc.")],
+                ),
+            ],
+        );
+
+        let first = store
+            .latest_docstrings_until(&mut || false)
+            .unwrap()
+            .expect("gen 1 docstrings");
+        assert_eq!(
+            first.get("a.py::alpha").map(String::as_str),
+            Some("Alpha doc.")
+        );
+        assert_eq!(
+            first.get("b.py::beta").map(String::as_str),
+            Some("Beta doc.")
+        );
+        assert!(
+            !first.contains_key("a.py::blank"),
+            "whitespace-only docstrings must be excluded"
+        );
+
+        // Second call on the same generation hits the cache and returns the same Arc.
+        let second = store
+            .latest_docstrings_until(&mut || false)
+            .unwrap()
+            .expect("cached gen 1 docstrings");
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "second call on the same generation must reuse cached Arc"
+        );
+
+        // Corrupting file_payloads in-place while the generation id is unchanged
+        // proves the warm call performed zero file_payloads reads.
+        {
+            let conn = lock_conn(&store.conn).unwrap();
+            conn.execute("UPDATE file_payloads SET extraction_json = 'not-json'", [])
+                .unwrap();
+        }
+        let third = store
+            .latest_docstrings_until(&mut || false)
+            .unwrap()
+            .expect("warm call must hit cache without reading file_payloads");
+        assert!(std::sync::Arc::ptr_eq(&first, &third));
+
+        // Committing a new generation evicts the previous cache entry.
+        save_files(
+            &store,
+            &[(
+                "a.py",
+                "def alpha():\n    return 1\n",
+                &[("alpha", "Updated alpha doc.")],
+            )],
+        );
+        let gen2 = store
+            .latest_docstrings_until(&mut || false)
+            .unwrap()
+            .expect("gen 2 docstrings");
+        assert!(!std::sync::Arc::ptr_eq(&first, &gen2));
+        assert_eq!(
+            gen2.get("a.py::alpha").map(String::as_str),
+            Some("Updated alpha doc.")
+        );
+        assert!(!gen2.contains_key("b.py::beta"));
+    }
+
+    #[test]
+    fn latest_docstrings_until_respects_cancellation_between_rows() {
+        let store = Store::open_in_memory().unwrap();
+        save_files(
+            &store,
+            &[
+                ("a.py", "def a():\n    return 1\n", &[("a", "Doc A.")]),
+                ("b.py", "def b():\n    return 2\n", &[("b", "Doc B.")]),
+                ("c.py", "def c():\n    return 3\n", &[("c", "Doc C.")]),
+            ],
+        );
+
+        // Cancel on the second row check (after 1st call up-front + 1st row).
+        let mut checks = 0usize;
+        let cancelled = store
+            .latest_docstrings_until(&mut || {
+                checks += 1;
+                checks >= 3
+            })
+            .unwrap();
+        assert!(cancelled.is_none(), "cancelled call must return None");
+
+        // Partial results must not have been cached; an uncancelled call returns all 3.
+        let full = store
+            .latest_docstrings_until(&mut || false)
+            .unwrap()
+            .expect("uncancelled call after cancellation must succeed");
+        assert_eq!(full.len(), 3);
+        assert_eq!(full.get("c.py::c").map(String::as_str), Some("Doc C."));
+    }
 }
