@@ -368,8 +368,11 @@ pub fn with_dead_symbol_envelope_fields(mut schema: Value) -> Value {
         );
         properties.insert(
             "dead_clusters_incomplete".into(),
+            // A plain string, not `string | null`: the field is omitted
+            // (`skip_serializing_if`) when the pass ran, never sent as null,
+            // so declaring null would promise a value no producer emits.
             json!({
-                "type": ["string", "null"],
+                "type": "string",
                 "description": "Why `dead_clusters` is absent when the pass ran and refused (e.g. oversized graph)."
             }),
         );
