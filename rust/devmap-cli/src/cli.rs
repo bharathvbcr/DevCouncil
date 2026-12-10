@@ -157,12 +157,28 @@ pub(crate) struct Cli {
     #[arg(long, global = true, default_value_t = false)]
     pub(crate) no_freshness_walk: bool,
 
+    /// Bypass the resident `devmap serve` daemon socket and read the store
+    /// directly in this process (also disabled by `DEVMAP_NO_DAEMON=1` or `true`).
+    #[arg(long, global = true, default_value_t = false)]
+    pub(crate) no_daemon: bool,
+
     #[command(subcommand)]
     pub(crate) command: Commands,
 }
 
 pub(crate) const NO_CLI_FRESHNESS_ENV: &str = "DEVMAP_NO_CLI_FRESHNESS";
 pub(crate) const CLI_FRESHNESS_BUDGET_MS_ENV: &str = "DEVMAP_CLI_FRESHNESS_BUDGET_MS";
+pub(crate) const NO_DAEMON_ENV: &str = "DEVMAP_NO_DAEMON";
+pub(crate) const AUTOSPAWN_ENV: &str = "DEVMAP_AUTOSPAWN";
+
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
 
 impl Cli {
     /// Canonical command name for the shared `devmap-wire-budget` capability
@@ -204,15 +220,19 @@ impl Cli {
     /// Whether the bounded CLI lazy freshness walk was opted out via
     /// `--no-freshness-walk` or `DEVMAP_NO_CLI_FRESHNESS`.
     pub(crate) fn freshness_walk_disabled(&self) -> bool {
-        if self.no_freshness_walk {
-            return true;
-        }
-        std::env::var(NO_CLI_FRESHNESS_ENV).ok().is_some_and(|raw| {
-            matches!(
-                raw.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
+        self.no_freshness_walk || env_flag_enabled(NO_CLI_FRESHNESS_ENV)
+    }
+
+    /// Whether routing read commands through a resident `devmap serve` daemon
+    /// was opted out via `--no-daemon` or `DEVMAP_NO_DAEMON`.
+    pub(crate) fn daemon_disabled(&self) -> bool {
+        self.no_daemon || env_flag_enabled(NO_DAEMON_ENV)
+    }
+
+    /// Whether optional background auto-start of `devmap serve` on a CLI
+    /// socket miss was enabled via `DEVMAP_AUTOSPAWN=1|true|yes|on`.
+    pub(crate) fn daemon_autospawn_enabled(&self) -> bool {
+        !self.daemon_disabled() && env_flag_enabled(AUTOSPAWN_ENV)
     }
 
     pub(crate) fn cli_freshness_walk_budget(&self) -> std::time::Duration {

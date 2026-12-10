@@ -1,6 +1,7 @@
 use devmap_store::Store;
 
 use crate::cli::Cli;
+use crate::daemon_client::{try_query, DaemonQueryOutcome};
 use crate::output::emit_json;
 use crate::{on_command_stack, write_stdout_raw};
 
@@ -24,6 +25,64 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         auto_rebuild,
         summary,
     } = args;
+    if !*auto_rebuild {
+        if let DaemonQueryOutcome::Answered(serde_json::Value::Object(mut payload)) = try_query(
+            cli,
+            serde_json::json!({
+                "version": devmap_serve::PROTOCOL_VERSION,
+                "cmd": "status",
+                "summary": *summary,
+            }),
+        ) {
+            let db = cli.db();
+            dedup_budget_refused_from_parse_failed(&mut payload);
+            let generation_u32 = payload
+                .get("generation_id")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok());
+            let generation_i64 = payload
+                .get("generation_id")
+                .and_then(serde_json::Value::as_i64);
+            let search_index_damaged = payload
+                .get("search_index_damaged")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            payload.insert(
+                "db_path".into(),
+                serde_json::json!(db.display().to_string()),
+            );
+            payload.insert(
+                "artifacts".into(),
+                serde_json::to_value(devmap_query::ArtifactCurrency::of(
+                    devmap_query::ArtifactStamp::read(
+                        &crate::commands::manifest::artifact_stamp_path(&db),
+                    )
+                    .as_ref(),
+                    generation_u32,
+                ))?,
+            );
+            payload.insert("schema_outdated".into(), serde_json::json!(false));
+            payload.insert(
+                "schema_version".into(),
+                serde_json::json!(devmap_store::CURRENT_SCHEMA_VERSION),
+            );
+            payload.insert(
+                "expected_schema_version".into(),
+                serde_json::json!(devmap_store::CURRENT_SCHEMA_VERSION),
+            );
+            payload.insert("capabilities".into(), kernel_capabilities());
+            attach_rebuild_fields(&mut payload, false);
+            payload.extend(host_contract_fields(
+                Some(devmap_store::CURRENT_SCHEMA_VERSION),
+                generation_i64,
+                search_index_damaged,
+                false,
+            ));
+            attach_session_log_warning(&mut payload, &db);
+            emit_json(cli, &serde_json::Value::Object(payload))?;
+            return Ok(());
+        }
+    }
     // Answers even with no store, but never creates one. The client
     // treats a missing store as "not built yet"; creating it here made
     // that a race (see `Store::open_existing`).
@@ -526,6 +585,52 @@ fn extend_host_contract(
             false,
         ));
     }
+}
+
+/// The daemon-answered half of the `budget_refused` deduplication the local
+/// path does in [`store_status_fields_with_summary`]: drop budget-refused rows
+/// from `coverage_gaps.parse_failed` and recount it, so a status routed through
+/// the daemon names each file once, as a local one does.
+fn dedup_budget_refused_from_parse_failed(payload: &mut serde_json::Map<String, serde_json::Value>) {
+    let refused_total = payload
+        .get("budget_refused")
+        .and_then(|value| value.get("total"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    if refused_total == 0 {
+        return;
+    }
+    let Some(parse_failed) = payload
+        .get_mut("coverage_gaps")
+        .and_then(|gaps| gaps.get_mut("parse_failed"))
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    let non_budget_total = parse_failed
+        .get("total")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
+        .saturating_sub(refused_total);
+    let prefix = devmap_extract::model::BUDGET_REFUSAL_PREFIX;
+    let Some(paths) = parse_failed
+        .get_mut("paths")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    paths.retain(|row| {
+        !row.get("reason")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|r| r.starts_with(prefix))
+    });
+    let shown = paths.len() as u64;
+    parse_failed.insert("shown".into(), serde_json::json!(shown));
+    parse_failed.insert("total".into(), serde_json::json!(non_budget_total));
+    parse_failed.insert(
+        "truncated".into(),
+        serde_json::json!(non_budget_total > shown),
+    );
 }
 
 pub(crate) fn store_status_fields(

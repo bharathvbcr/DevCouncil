@@ -1,7 +1,8 @@
 use devmap_query::Request;
 
 use crate::cli::Cli;
-use crate::output::{emit_search, open_for_read};
+use crate::daemon_client::{try_query, DaemonQueryOutcome};
+use crate::output::{emit_daemon_answer, emit_search, open_for_read};
 
 #[derive(clap::Args)]
 #[group(id = "Search")]
@@ -41,6 +42,34 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         kinds,
     } = args;
     let filter = devmap_query::NameQueryFilter::new(paths, languages, kinds)?;
+    match try_query(
+        cli,
+        serde_json::json!({
+            "version": devmap_serve::PROTOCOL_VERSION,
+            "cmd": "search",
+            "query": query,
+            "budget": *budget,
+            "semantic": *semantic,
+            "paths": paths,
+            "languages": languages,
+            "kinds": kinds,
+        }),
+    ) {
+        DaemonQueryOutcome::Answered(value) => {
+            if cli.json {
+                emit_daemon_answer(cli, &cli.db(), value)?;
+                return Ok(());
+            }
+            if let Ok(resp) =
+                serde_json::from_value::<devmap_query::Response<devmap_query::SymbolHit>>(value)
+            {
+                emit_search(&resp);
+                return Ok(());
+            }
+        }
+        DaemonQueryOutcome::Rejected(err) => return Err(err),
+        DaemonQueryOutcome::Fallback => {}
+    }
     let store = open_for_read(cli)?;
     let engine = store.engine();
     let resp = if *semantic {

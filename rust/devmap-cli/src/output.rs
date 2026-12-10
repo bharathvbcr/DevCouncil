@@ -145,6 +145,30 @@ pub(crate) fn emit_store_answer(
     Ok(())
 }
 
+/// Print a JSON answer returned by the resident `devmap serve` daemon,
+/// preserving the exact `repository` scope envelope and session-log accounting
+/// as [`emit_store_answer`] without opening SQLite in this process.
+pub(crate) fn emit_daemon_answer(
+    cli: &Cli,
+    db_path: &std::path::Path,
+    mut answer: serde_json::Value,
+) -> anyhow::Result<()> {
+    if let Some(object) = answer.as_object_mut() {
+        object.entry("repository").or_insert_with(|| {
+            devmap_serve::repo_scope::RepositoryRef::for_cli_read(
+                db_path,
+                &cli.root_hint(),
+                cli.root.is_some(),
+                cli.db.is_some(),
+            )
+            .to_json()
+        });
+    }
+    let result = emit_json(cli, &answer);
+    remember_answer(answer);
+    result
+}
+
 /// The last JSON answer `emit_store_answer` printed, kept for the query log's
 /// honesty fields (`truncated`, `walk_incomplete`, `empty`). A one-shot
 /// command prints at most one.

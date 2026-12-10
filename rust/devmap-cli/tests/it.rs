@@ -69,6 +69,7 @@ mod build_ms_is_the_locked_build;
 mod caller_assets_over_stdin;
 mod claude_config_dir;
 mod claude_integration;
+mod cli_daemon_socket_routing;
 mod cli_json_contract;
 mod cli_lazy_freshness_walk;
 mod cli_session_attribution;

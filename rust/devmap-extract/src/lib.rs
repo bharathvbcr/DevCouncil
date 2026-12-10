@@ -2342,6 +2342,10 @@ impl ScannedTreeHashes {
     }
 }
 
+/// The name the CLI daemon-routing change gave the same hash-only walk; one
+/// type, so both names describe one result.
+pub type ScannedHashes = ScannedTreeHashes;
+
 fn file_delta_from_hashes<'a>(
     current_hashes: impl Iterator<Item = (&'a str, u64)>,
     report: &DiscoveryReport,
@@ -2464,6 +2468,113 @@ pub fn read_source_with_limit(path: &Path, byte_limit: u64) -> std::io::Result<S
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
+/// Stream a regular UTF-8 source file through a fixed stack buffer to compute
+/// `(source_identity, byte_len)` without retaining the file's contents in RAM.
+///
+/// Applies the exact same nonblocking open, regular-file check, size ceiling,
+/// UTF-8 validation, and replacement detection as [`read_source`].
+pub fn hash_source_streaming(path: &Path) -> std::io::Result<(u64, u64)> {
+    hash_source_streaming_with_limit(path, MAX_SOURCE_BYTES)
+}
+
+/// [`hash_source_streaming`] with a caller's tighter byte ceiling.
+pub fn hash_source_streaming_with_limit(
+    path: &Path,
+    byte_limit: u64,
+) -> std::io::Result<(u64, u64)> {
+    use std::io::Read;
+
+    const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    const CHUNK_BYTES: usize = 64 * 1024;
+
+    let byte_limit = byte_limit.min(MAX_SOURCE_BYTES);
+    let refused = |reason: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, reason);
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path)?;
+    let before = file.metadata()?;
+    if !before.is_file() {
+        return Err(refused("source is not a regular file"));
+    }
+    if before.len() > byte_limit {
+        return Err(refused(&format!(
+            "source changed or exceeds the {byte_limit} byte read ceiling"
+        )));
+    }
+    let modified = before.modified()?;
+
+    let mut hash = FNV_OFFSET_BASIS;
+    let mut total_bytes: u64 = 0;
+    // Extra 4 bytes carry an incomplete trailing UTF-8 sequence across chunks.
+    let mut buf = [0u8; CHUNK_BYTES + 4];
+    let mut pending_len: usize = 0;
+    let mut limited = file.by_ref().take(byte_limit + 1);
+
+    loop {
+        let read = limited.read(&mut buf[pending_len..pending_len + CHUNK_BYTES])?;
+        if read == 0 {
+            break;
+        }
+        let fresh = &buf[pending_len..pending_len + read];
+        for &byte in fresh {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+        }
+        total_bytes = total_bytes.saturating_add(read as u64);
+        if total_bytes > byte_limit {
+            return Err(refused(&format!(
+                "source changed or exceeds the {byte_limit} byte read ceiling"
+            )));
+        }
+
+        let valid_window = pending_len + read;
+        match std::str::from_utf8(&buf[..valid_window]) {
+            Ok(_) => {
+                pending_len = 0;
+            }
+            Err(error) => {
+                if error.error_len().is_some() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+                }
+                let start = error.valid_up_to();
+                let tail_len = valid_window - start;
+                buf.copy_within(start..valid_window, 0);
+                pending_len = tail_len;
+            }
+        }
+    }
+
+    if pending_len > 0 {
+        return Err(refused("stream did not contain valid UTF-8"));
+    }
+
+    let after = file.metadata()?;
+    let current = fs::metadata(path)?;
+    if !current.is_file()
+        || before.len() != after.len()
+        || after.len() != total_bytes
+        || modified != after.modified()?
+        || modified != current.modified()?
+        || before.len() != current.len()
+    {
+        return Err(refused("source changed while being read"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != current.dev() || before.ino() != current.ino() {
+            return Err(refused("source was replaced while being read"));
+        }
+    }
+
+    Ok((fold_length(hash, total_bytes), total_bytes))
+}
+
 pub fn scan_tree(root: &Path) -> anyhow::Result<ScannedTree> {
     scan_tree_with_progress(root, None)
 }
@@ -2504,8 +2615,8 @@ pub fn scan_tree_bounded(
     scan_tree_inner(root, None, Some(cancel), Some(max_source_bytes))
 }
 
-/// Hash-only counterpart of [`scan_tree`]: reads each admitted file, computes
-/// its [`source_identity`], and drops the file contents immediately so memory
+/// Hash-only counterpart of [`scan_tree`]: streams each admitted file to compute
+/// its [`source_identity`] without retaining the file contents so memory
 /// usage stays O(number of files) instead of O(total corpus bytes).
 pub fn scan_tree_hashes(root: &Path) -> anyhow::Result<ScannedTreeHashes> {
     scan_tree_hashes_inner(root, None, None)
@@ -2552,11 +2663,11 @@ fn scan_tree_hashes_inner(
                     },
                 ));
             }
-            match read_source(&absolute) {
-                Ok(source) => {
-                    bytes_read.fetch_add(source.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                    let hash = source_identity(&source);
-                    // `source` is dropped immediately here without being retained.
+            // Streamed through a fixed buffer: the same checks as
+            // `read_source`, without ever holding the file's text.
+            match hash_source_streaming(&absolute) {
+                Ok((hash, bytes)) => {
+                    bytes_read.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
                     Ok((relative, hash))
                 }
                 Err(error) => Err((
@@ -3775,6 +3886,60 @@ mod ignore_walk_stability_tests {
         assert_eq!(d_hashes.removed, d_full.removed);
         assert_eq!(d_hashes.over_limit, d_full.over_limit);
         assert_eq!(d_hashes.unchanged, d_full.unchanged);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hash_source_streaming_matches_read_source_identity_across_chunk_boundaries() {
+        let root = scratch_repo("streaming-hash");
+
+        // Empty file.
+        let empty = root.join("empty.py");
+        std::fs::write(&empty, "").unwrap();
+        let (h, len) = super::hash_source_streaming(&empty).unwrap();
+        assert_eq!(len, 0);
+        assert_eq!(
+            h,
+            super::source_identity(&super::read_source(&empty).unwrap())
+        );
+
+        // Multi-byte UTF-8 character straddling the 64 KiB chunk boundary.
+        let boundary = root.join("boundary.py");
+        let mut content = String::with_capacity(65_600);
+        content.push_str(&"a".repeat(64 * 1024 - 1));
+        content.push('🦀'); // 4-byte UTF-8 char split across chunk 0 and chunk 1
+        content.push_str("\ndef end():\n    return 42\n");
+        std::fs::write(&boundary, &content).unwrap();
+        let (h, len) = super::hash_source_streaming(&boundary).unwrap();
+        assert_eq!(len, content.len() as u64);
+        assert_eq!(
+            h,
+            super::source_identity(&super::read_source(&boundary).unwrap())
+        );
+
+        // Invalid UTF-8 is refused just like read_source.
+        let bad_utf8 = root.join("bad.py");
+        std::fs::write(&bad_utf8, [b'a', 0xff, 0xfe, b'\n']).unwrap();
+        assert!(super::hash_source_streaming(&bad_utf8).is_err());
+
+        // Truncated trailing UTF-8 at EOF is refused.
+        let truncated = root.join("truncated.py");
+        std::fs::write(&truncated, [b'a', 0xf0, 0x9f]).unwrap();
+        assert!(super::hash_source_streaming(&truncated).is_err());
+
+        // scan_tree_hashes matches scan_tree hashes and report.
+        let _ = std::fs::remove_file(&bad_utf8);
+        let _ = std::fs::remove_file(&truncated);
+        let full = super::scan_tree(&root).unwrap();
+        let streamed = super::scan_tree_hashes(&root).unwrap();
+        let full_hashes: Vec<(String, u64)> = full
+            .file_hashes()
+            .into_iter()
+            .map(|(p, h)| (p.to_string(), h))
+            .collect();
+        assert_eq!(streamed.hashes, full_hashes);
+        assert_eq!(streamed.report.yielded_paths, full.report.yielded_paths);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
