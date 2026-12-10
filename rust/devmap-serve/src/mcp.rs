@@ -1253,20 +1253,12 @@ statement about whether an index exists — the check itself failed."
     }
 }
 
-/// Protocol revisions this server will negotiate over the stdio handshake.
-///
-/// Ordered oldest to newest; the newest is what we counter-offer when a client
-/// asks for something we do not recognise. This mirrors the reference SDK's
-/// `HANDSHAKE_PROTOCOL_VERSIONS` (`mcp_types.version`), which deliberately stops
-/// short of the `2026-07-28` revision: that revision uses a stateless
-/// per-request envelope and is reached over the modern HTTP transport, not over
-/// an `initialize` handshake. Listing it here would advertise a negotiation this
-/// transport cannot perform.
-pub const HANDSHAKE_PROTOCOL_VERSIONS: &[&str] =
-    &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
-
-/// The revision offered when a client's request is absent or unrecognised.
-pub const LATEST_HANDSHAKE_VERSION: &str = "2025-11-25";
+/// Re-exported from [`mcp_negotiation`], which owns the canonical dual-era
+/// version lists and `_meta` keys shared across DevCouncil and Waylode.
+pub use mcp_negotiation::{
+    HANDSHAKE_PROTOCOL_VERSIONS, LATEST_HANDSHAKE_VERSION, META_CLIENT_CAPABILITIES,
+    META_PROTOCOL_VERSION, MODERN_PROTOCOL_VERSIONS,
+};
 
 /// Largest single JSON-RPC frame accepted, in bytes.
 ///
@@ -1442,6 +1434,15 @@ pub struct RpcError {
     /// and failed, so it retries the same non-existent name; the runtime, which
     /// is the only layer that could correct the name, never hears about it.
     tool_input: bool,
+}
+
+impl From<mcp_negotiation::NegotiationError> for RpcError {
+    fn from(err: mcp_negotiation::NegotiationError) -> Self {
+        match err.data {
+            Some(data) => Self::with_data(err.code, err.message, data),
+            None => Self::new(err.code, err.message),
+        }
+    }
 }
 
 impl RpcError {
@@ -3398,28 +3399,9 @@ fn kind_of(value: &Value) -> &'static str {
     devmap_query::json_value_kind(value)
 }
 
-/// Negotiate a protocol revision against the client's request.
-///
-/// An unrecognised or absent request gets our newest rather than an error: the
-/// specification's guidance is to counter-offer, and a client that cannot accept
-/// the counter-offer will say so by disconnecting.
-fn negotiate(requested: Option<&str>) -> &'static str {
-    match requested {
-        Some(asked) => HANDSHAKE_PROTOCOL_VERSIONS
-            .iter()
-            .find(|known| **known == asked)
-            .copied()
-            .unwrap_or(LATEST_HANDSHAKE_VERSION),
-        None => LATEST_HANDSHAKE_VERSION,
-    }
-}
-
-fn initialize_result(params: Option<&Value>) -> Value {
-    let requested = params
-        .and_then(|p| p.get("protocolVersion"))
-        .and_then(Value::as_str);
+fn initialize_result(protocol_version: &str) -> Value {
     json!({
-        "protocolVersion": negotiate(requested),
+        "protocolVersion": protocol_version,
         "capabilities": {
             // `listChanged: true` because this server emits
             // `notifications/tools/list_changed` after `initialized`. Hosts
@@ -3509,119 +3491,6 @@ fn server_info() -> Value {
         }
     }
     info
-}
-
-/// Protocol revisions this server serves under the modern, per-request era.
-///
-/// Kept separate from [`HANDSHAKE_PROTOCOL_VERSIONS`] because they are different
-/// eras with different framing, not a longer version of the same list: a modern
-/// request is self-contained and carries its protocol version in `_meta`, with
-/// no `initialize` and no session id. The split is by era, not by transport —
-/// the era is reached over HTTP here, and announced over stdio through
-/// [`discover_result`], which is the probe the stdio binding tells a modern
-/// client to send first.
-pub const MODERN_PROTOCOL_VERSIONS: &[&str] = &["2026-07-28"];
-
-/// `_meta` key carrying a modern request's protocol version.
-///
-/// Its *presence* is what selects the era, which is the rule the specification
-/// gives a dual-era server: "A request carrying modern per-request `_meta` is
-/// served statelessly according to this revision. An `initialize` request
-/// selects legacy semantics."
-pub const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
-
-/// `_meta` key carrying the capabilities a modern request may be answered with.
-pub const META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
-
-/// Which of the two eras a request asked to be served under.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Era {
-    /// No version declared per-request. `initialize` negotiates one for the
-    /// connection, and everything after it is served under that negotiation.
-    Handshake,
-    /// The request carried its own version, identity and capabilities. Nothing
-    /// is remembered between requests, so nothing may be assumed from an
-    /// earlier one.
-    Modern,
-}
-
-/// Read the era off a request, refusing a modern envelope this server cannot honour.
-///
-/// This is the whole of the version negotiation for the modern era, and it lives
-/// here — above the transports — because it is a property of the *request*, not
-/// of the pipe it arrived on. Putting it in the HTTP module (where it was) meant
-/// stdio never performed it: this server answers `server/discover` on stdio
-/// precisely because the stdio binding tells a dual-era client to probe with it
-/// first, so a modern client would be told "yes, modern", declare a version, and
-/// have it ignored on every request after.
-///
-/// Three refusals, and they are distinct on purpose, because each sends the
-/// client somewhere different:
-///
-/// * a version field of the wrong *shape* is `-32602` — fix the request;
-/// * a version we do not serve is `-32022` with `data.supported` — retry with
-///   one of these;
-/// * a missing `clientCapabilities` is `-32602` — "A request missing any
-///   required field is malformed; the server **MUST** reject it with JSON-RPC
-///   error code `-32602`".
-///
-/// `supported` lists only the modern revisions, and that is not an omission.
-/// It is the set of versions a client may legally *state in this field*; the
-/// handshake revisions are reached by handshaking, which is a different
-/// mechanism, and offering them here would invite a retry that cannot work.
-/// The message says where they live instead.
-fn classify_era(params: Option<&Value>) -> Result<Era, RpcError> {
-    let meta = match params.and_then(|params| params.get("_meta")) {
-        Some(meta) => meta,
-        None => return Ok(Era::Handshake),
-    };
-    let stated = match meta.get(META_PROTOCOL_VERSION) {
-        None => return Ok(Era::Handshake),
-        Some(Value::String(stated)) => stated.as_str(),
-        Some(other) => {
-            return Err(RpcError::new(
-                codes::INVALID_PARAMS,
-                format!(
-                    "_meta.{META_PROTOCOL_VERSION} must be a version string such as \"{}\", got {}",
-                    MODERN_PROTOCOL_VERSIONS[0],
-                    kind_of(other)
-                ),
-            ));
-        }
-    };
-
-    if !MODERN_PROTOCOL_VERSIONS.contains(&stated) {
-        let reachable = if HANDSHAKE_PROTOCOL_VERSIONS.contains(&stated) {
-            format!(
-                " {stated} is a handshake revision: it is reached by sending `initialize` with \
-no per-request protocol version, not by declaring it in _meta."
-            )
-        } else {
-            String::new()
-        };
-        return Err(RpcError::with_data(
-            codes::UNSUPPORTED_PROTOCOL_VERSION,
-            format!(
-                "this server serves {} through per-request _meta; the request declared {stated}.\
-{reachable}",
-                MODERN_PROTOCOL_VERSIONS.join(", ")
-            ),
-            json!({"supported": MODERN_PROTOCOL_VERSIONS, "requested": stated}),
-        ));
-    }
-
-    if meta.get(META_CLIENT_CAPABILITIES).is_none() {
-        return Err(RpcError::new(
-            codes::INVALID_PARAMS,
-            format!(
-                "_meta.{META_CLIENT_CAPABILITIES} is required on every request of this revision. \
-An empty object declares no optional capabilities; omitting it is a different statement, because \
-a stateless server has no earlier request to infer them from."
-            ),
-        ));
-    }
-
-    Ok(Era::Modern)
 }
 
 /// How long a client may cache `tools/list` and `server/discover`.
@@ -4792,54 +4661,35 @@ pub async fn handle_method_cancellable(
     // Before the method, because the answer to "is this a method I have" depends
     // on which era is asking, and because a request declaring a revision this
     // server does not serve must be refused whatever it went on to ask for.
-    let era = classify_era(params.as_ref())?;
+    let decision = mcp_negotiation::decide_request(method, params.as_ref())?;
 
-    let result = match method {
-        // `initialize` under a modern envelope is not a method this server has.
-        // The handshake was removed in the modern revision and `server/discover`
-        // replaces it, so answering would hand a client that had just declared
-        // `2026-07-28` a `protocolVersion` of `2025-11-25` — this server
-        // reporting a negotiation that did not happen, over a mechanism with no
-        // connection to negotiate over. `-32601` is what the HTTP binding maps
-        // to `404`, which is exactly the "I do not have that method" the client
-        // needs to see.
-        "initialize" if era == Era::Modern => {
-            return Err(RpcError::new(
-                codes::METHOD_NOT_FOUND,
-                format!(
-                    "'initialize' is not a method of {}: that revision replaced the handshake \
-with per-request metadata. Use 'server/discover' to learn what this server supports. To \
-handshake instead, send 'initialize' without a per-request _meta.{META_PROTOCOL_VERSION}; this \
-server also serves {}.",
-                    MODERN_PROTOCOL_VERSIONS.join(", "),
-                    HANDSHAKE_PROTOCOL_VERSIONS.join(", ")
-                ),
-            ));
-        }
-        "initialize" => {
-            let result = initialize_result(params.as_ref());
+    let result = match decision {
+        mcp_negotiation::RequestDecision::Initialize { protocol_version } => {
+            let result = initialize_result(protocol_version);
             store.set_client_has_roots(client_advertises_roots(params.as_ref()));
             result
         }
-        // Accepted and acted on nowhere. `notifications/cancelled` is handled by
-        // the session before it ever reaches this function; reaching here means
-        // there was no session, so there is nothing in flight to stop.
-        "notifications/initialized" | "notifications/cancelled" => json!({}),
-        // Hosts that support listChanged push this when the workspace set
-        // changes. Do not clear the previous list: an empty `Some(vec![])`
-        // would make the next tool call fall through to cwd before the new
-        // `roots/list` answer arrives. `serve_streams` re-sends `roots/list`.
-        "notifications/roots/list_changed" => json!({}),
-        "ping" => json!({}),
-        "server/discover" => discover_result(),
-        "tools/list" => list_tools(params.as_ref(), store.tool_set())?,
-        "tools/call" => call_tool(store, params, cancel).await?,
-        other => {
-            return Err(RpcError::new(
-                codes::METHOD_NOT_FOUND,
-                format!("method '{other}' is not supported by this server"),
-            ));
-        }
+        mcp_negotiation::RequestDecision::Discover { .. } => discover_result(),
+        mcp_negotiation::RequestDecision::Dispatch { .. } => match method {
+            // Accepted and acted on nowhere. `notifications/cancelled` is handled by
+            // the session before it ever reaches this function; reaching here means
+            // there was no session, so there is nothing in flight to stop.
+            "notifications/initialized" | "notifications/cancelled" => json!({}),
+            // Hosts that support listChanged push this when the workspace set
+            // changes. Do not clear the previous list: an empty `Some(vec![])`
+            // would make the next tool call fall through to cwd before the new
+            // `roots/list` answer arrives. `serve_streams` re-sends `roots/list`.
+            "notifications/roots/list_changed" => json!({}),
+            "ping" => json!({}),
+            "tools/list" => list_tools(params.as_ref(), store.tool_set())?,
+            "tools/call" => call_tool(store, params, cancel).await?,
+            other => {
+                return Err(RpcError::new(
+                    codes::METHOD_NOT_FOUND,
+                    format!("method '{other}' is not supported by this server"),
+                ));
+            }
+        },
     };
     Ok(complete(result))
 }

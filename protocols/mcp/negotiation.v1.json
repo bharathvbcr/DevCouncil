@@ -1,6 +1,6 @@
 {
   "contract": "mcp-negotiation/v1",
-  "about": "Conformance transcript for MCP protocol-version negotiation over stdio. Every case is one request and the facts about its response that DevCouncil's Go server (devcouncil mcp), DevMap's Rust server (devmap mcp), and Waylode's Rust server (waylode-mcp) must all satisfy. `expect` maps a dotted path into the JSON-RPC response to the required value; `error_code` is the required JSON-RPC error code. Replayed over stdio by tools/mcp-conformance and in-process by backend/go_orchestrator/devcouncil/mcp/protocol_test.go.",
+  "about": "Conformance transcript for MCP protocol-version negotiation over stdio. Every case is one request and the facts about its response that DevCouncil's Go server (devcouncil mcp), DevMap's Rust server (devmap mcp), and Waylode's Rust server (waylode-mcp) must all satisfy. `expect` maps a dotted path into the JSON-RPC response to the required value; `error_code` is the required JSON-RPC error code. Replayed over stdio by tools/mcp-conformance and in-process by backend/go_orchestrator/devcouncil/mcp/protocol_test.go and rust/mcp-negotiation/tests/negotiation_transcript.rs.",
   "cases": [
     {
       "name": "legacy client asking for the oldest revision is served it",

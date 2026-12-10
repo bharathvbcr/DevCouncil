@@ -679,8 +679,8 @@ impl MirroredHeaders {
     ///
     /// Header/body *agreement* only. Whether the version they agree on is one
     /// this server serves, and whether the body's `_meta` carries the other
-    /// fields the revision requires, is decided by `classify_era` in the shared
-    /// dispatcher — because those are properties of the request, not of HTTP,
+    /// fields the revision requires, is decided by `classify_era` in the
+    /// `mcp_negotiation` crate, through the shared dispatcher — because those are properties of the request, not of HTTP,
     /// and while they lived here the stdio transport performed neither. The
     /// order still holds: a header that contradicts the body is answered before
     /// the version is judged, so a client is told its request is inconsistent
