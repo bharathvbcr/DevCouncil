@@ -60,7 +60,7 @@ const (
 	RuleCommandEmpty          RuleID = "command.empty"
 	RuleCommandNoLease        RuleID = "command.no_lease"
 	RuleCommandNotAllowed     RuleID = "command.not_allowed"
-	RuleCommandBypassFlag     RuleID = "command.bypass_flag" // --no-gpg-sign only; --no-verify is allowed
+	RuleCommandBypassFlag     RuleID = "command.bypass_flag" // --no-verify, -n, --no-gpg-sign, core.hooksPath, git config writes, GIT_CONFIG_PARAMETERS, raw plumbing
 	RuleCommandForcePush      RuleID = "command.force_push"
 	RuleCommandProtectedReset RuleID = "command.protected_reset"
 	RuleCommandProtectedPush  RuleID = "command.protected_branch_push"

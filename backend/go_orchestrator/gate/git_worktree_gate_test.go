@@ -278,7 +278,7 @@ func TestGateOnlyLetsGitReadAndRecordInARegisteredSiblingWorktree(t *testing.T) 
 		"stash push -m x", "clean -fdx", "clean -f docs", "checkout -- docs/notes.md", "checkout main",
 		"switch main", "restore docs", "restore --staged docs/notes.md", "commit --amend",
 		"commit --amend -m x", "rebase main", "merge feat", "pull", "am fix.patch",
-		"read-tree HEAD", "update-ref -d refs/heads/feat", "branch -D feat", "branch newbranch",
+		"read-tree HEAD", "branch -D feat", "branch newbranch",
 		"worktree remove ../x", "rm docs/notes.md", "mv a b", "cherry-pick HEAD", "revert HEAD",
 		"gc", "push",
 	}

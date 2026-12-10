@@ -939,6 +939,18 @@ func gitSafety(normalized, taskID string) (Decision, bool) {
 			return d, true
 		}
 	}
+	if gitCommitShortNoVerify(normalized) {
+		return deny(RuleCommandBypassFlag, "Skipping verification hooks (`git commit -n`) is not allowed.", normalized, taskID), true
+	}
+	if gitConfigWrite(normalized) {
+		return deny(RuleCommandBypassFlag, "Modifying git configuration (`git config`) is not allowed.", normalized, taskID), true
+	}
+	if envClearsGitHooks(normalized) {
+		return deny(RuleCommandBypassFlag, "Clearing the environment before running git (`env -i`) bypasses managed hooks and is not allowed.", normalized, taskID), true
+	}
+	if sub, blocked := gitPlumbingBypass(normalized); blocked {
+		return deny(RuleCommandBypassFlag, fmt.Sprintf("Raw git plumbing (`git %s`) bypasses verification hooks and is not allowed.", sub), normalized, taskID), true
+	}
 	return Decision{}, false
 }
 
@@ -1022,12 +1034,19 @@ func stripGitGlobalOptions(command string) string {
 }
 
 func gitSafetyVariant(lowered, taskID string) (Decision, bool) {
-	// --no-verify is not refused here: skipping the repository's own commit and
-	// push hooks is the person's call (owner decision, 2026-10-24), and an agent
-	// working inside a gate already judged the commands those hooks would have
-	// run. Commit signing is not a hook, and skipping it stays refused.
 	if strings.Contains(lowered, "--no-gpg-sign") {
 		return deny(RuleCommandBypassFlag, "Skipping commit signing (--no-gpg-sign) is not allowed.", lowered, taskID), true
+	}
+	if strings.Contains(lowered, "--no-verify") {
+		return deny(RuleCommandBypassFlag, "Skipping verification hooks (--no-verify) is not allowed.", lowered, taskID), true
+	}
+	if strings.Contains(lowered, "core.hookspath") {
+		return deny(RuleCommandBypassFlag, "Overriding core.hooksPath is not allowed.", lowered, taskID), true
+	}
+	if strings.Contains(lowered, "git_config_parameters") ||
+		strings.Contains(lowered, "git_config_count") ||
+		strings.Contains(lowered, "git_config_key_") {
+		return deny(RuleCommandBypassFlag, "Modifying or unsetting git config environment overrides (GIT_CONFIG_PARAMETERS) is not allowed.", lowered, taskID), true
 	}
 	if hardResetProtectedRe.MatchString(lowered) {
 		return deny(RuleCommandProtectedReset, "Protected branch hard resets are not allowed.", lowered, taskID), true
@@ -1042,6 +1061,208 @@ func gitSafetyVariant(lowered, taskID string) (Decision, bool) {
 			"Direct pushes to protected branches should go through verification gates.", lowered, taskID), true
 	}
 	return Decision{}, false
+}
+
+// gitSubcommandArgs finds each git invocation in command and calls fn with the
+// lowercased subcommand name and the arguments following it.
+func eachGitInvocation(command string, fn func(sub string, args []shellWord) bool) bool {
+	words := shellWords(command)
+	for i := 0; i < len(words); i++ {
+		if !isGitWord(words[i].text) {
+			continue
+		}
+		j := i + 1
+		for j < len(words) && strings.HasPrefix(words[j].text, "-") {
+			_, _, _, next := stepGitGlobalOption(words, j)
+			j = next
+		}
+		if j < len(words) {
+			if fn(strings.ToLower(words[j].text), words[j+1:]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// gitCommitShortNoVerify reports whether a `git commit` invocation carries `-n`
+// (short form of `--no-verify`), standalone or clustered with other short flags
+// (e.g. `-anm`), without false-positiving on `-m` message text or non-commit
+// subcommands like `git log -n 5`.
+func gitCommitShortNoVerify(command string) bool {
+	commitOptionsWithValue := map[string]bool{
+		"--message": true, "--file": true, "--reuse-message": true, "--reedit-message": true,
+		"--author": true, "--date": true, "--cleanup": true, "--fixup": true, "--squash": true,
+		"--untracked-files": true, "--pathspec-from-file": true, "--trailer": true,
+		"--template": true, "--gpg-sign": true,
+	}
+	return eachGitInvocation(command, func(sub string, args []shellWord) bool {
+		if sub != "commit" {
+			return false
+		}
+		skipNext := false
+		for _, w := range args {
+			arg := w.text
+			if skipNext {
+				skipNext = false
+				continue
+			}
+			if arg == "--" {
+				break
+			}
+			if strings.HasPrefix(arg, "--") {
+				if commitOptionsWithValue[arg] {
+					skipNext = true
+				}
+				continue
+			}
+			if strings.HasPrefix(arg, "-") && len(arg) > 1 {
+				for k := 1; k < len(arg); k++ {
+					switch arg[k] {
+					case 'n':
+						return true
+					case 'm', 'F', 'C', 'c', 't', 'u', 'S':
+						if k == len(arg)-1 {
+							skipNext = true
+						}
+						k = len(arg) // rest of cluster is the option's value
+					}
+				}
+			}
+		}
+		return false
+	})
+}
+
+// gitConfigWrite reports whether a `git config` invocation modifies git
+// configuration (including `.git/config`) rather than strictly reading it.
+func gitConfigWrite(command string) bool {
+	writeFlags := map[string]bool{
+		"-e": true, "--edit": true, "--unset": true, "--unset-all": true,
+		"--add": true, "--replace-all": true, "--remove-section": true, "--rename-section": true,
+	}
+	writeSubcommands := map[string]bool{
+		"set": true, "unset": true, "edit": true, "remove-section": true, "rename-section": true,
+	}
+	readFlags := map[string]bool{
+		"-l": true, "--list": true, "--get": true, "--get-all": true,
+		"--get-regexp": true, "--get-urlmatch": true, "--get-color": true, "--get-colorbool": true,
+	}
+	readSubcommands := map[string]bool{
+		"list": true, "get": true,
+	}
+	optionsWithValue := map[string]bool{
+		"-f": true, "--file": true, "--blob": true, "--type": true,
+		"--default": true, "--expiry-date": true, "--value": true,
+	}
+	return eachGitInvocation(command, func(sub string, args []shellWord) bool {
+		if sub != "config" {
+			return false
+		}
+		readOnly := false
+		positionals := 0
+		skipNext := false
+		pastEndOfOpts := false
+		for idx, w := range args {
+			arg := w.text
+			if skipNext {
+				skipNext = false
+				continue
+			}
+			if !pastEndOfOpts {
+				if arg == "--" {
+					pastEndOfOpts = true
+					continue
+				}
+				lower := strings.ToLower(arg)
+				if idx == 0 && writeSubcommands[lower] {
+					return true
+				}
+				if idx == 0 && readSubcommands[lower] {
+					readOnly = true
+					continue
+				}
+				if writeFlags[lower] {
+					return true
+				}
+				if readFlags[lower] {
+					readOnly = true
+					continue
+				}
+				if optionsWithValue[lower] {
+					skipNext = true
+					continue
+				}
+				if strings.HasPrefix(arg, "-") {
+					continue
+				}
+			}
+			positionals++
+		}
+		return !readOnly && positionals >= 2
+	})
+}
+
+// envClearsGitHooks reports whether `env -i` / `env --ignore-environment` is
+// used to invoke git, which would strip the managed GIT_CONFIG_PARAMETERS.
+func envClearsGitHooks(command string) bool {
+	words := shellWords(command)
+	for i := 0; i < len(words); i++ {
+		base := words[i].text
+		if slash := strings.LastIndexAny(base, `/\`); slash >= 0 {
+			base = base[slash+1:]
+		}
+		if base != "env" {
+			continue
+		}
+		clears := false
+		for j := i + 1; j < len(words); j++ {
+			w := words[j].text
+			if w == "-i" || w == "--ignore-environment" || w == "-" {
+				clears = true
+				continue
+			}
+			if strings.HasPrefix(w, "-") {
+				if w == "-u" || w == "--unset" || w == "-C" || w == "--chdir" || w == "-S" || w == "--split-string" {
+					j++
+				}
+				continue
+			}
+			if strings.Contains(w, "=") {
+				continue
+			}
+			if clears && isGitWord(w) {
+				// Read-only git subcommands (show, diff, log, status, whatchanged)
+				// do not execute hooks and have their own argument checks.
+				k := j + 1
+				for k < len(words) && strings.HasPrefix(words[k].text, "-") {
+					_, _, _, next := stepGitGlobalOption(words, k)
+					k = next
+				}
+				if k < len(words) && readOnlyGitSubcommands[strings.ToLower(words[k].text)] {
+					break
+				}
+				return true
+			}
+			break
+		}
+	}
+	return false
+}
+
+// gitPlumbingBypass reports raw git plumbing subcommands that bypass
+// pre-commit / pre-push verification hooks.
+func gitPlumbingBypass(command string) (string, bool) {
+	var hit string
+	blocked := eachGitInvocation(command, func(sub string, _ []shellWord) bool {
+		switch sub {
+		case "update-ref", "send-pack", "commit-tree", "fast-import":
+			hit = sub
+			return true
+		}
+		return false
+	})
+	return hit, blocked
 }
 
 func (g CommandGate) noteHardRules(d Decision) Decision {

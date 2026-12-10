@@ -2,6 +2,7 @@
 //! separate from repository-local execution tasks and never acquire their leases.
 //! Every accepted mutation, revision and event commits in one transaction.
 
+mod agent;
 mod attention;
 mod automation;
 mod backups;
@@ -40,7 +41,7 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// version is refused, so every host sharing a profile must be built at the
 /// same one; `dcstore --version` reports it so a host can check that before
 /// handing a profile to a store it did not build.
-pub const WORKBENCH_SCHEMA: i64 = 17;
+pub const WORKBENCH_SCHEMA: i64 = 18;
 const MAX_INTEGER: i64 = 9_007_199_254_740_990;
 // Reserve envelope/cursor space within a 2 MiB response. The collector stops
 // fetching rows at this bound, including for full revision and event documents.
@@ -215,6 +216,8 @@ impl Store {
                 | "items.put"
                 | "items.delete"
                 | "items.restore"
+                | "agent.propose_item"
+                | "agent.update_item"
                 | "enhancements.create"
                 | "enhancements.complete"
                 | "enhancements.accept"
@@ -902,6 +905,14 @@ fn migrate_step(conn: &Connection, from: i64) -> Result<()> {
             // tables or their invariants and must refuse this profile.
             conn.execute_batch(include_str!("queue_outbox.sql"))?;
         }
+        17 => {
+            // Dedicated store-native agent workbench RPCs (`agent.propose_item`,
+            // `agent.update_item`) enforcing field bounds, per-task budgets,
+            // per-repository caps, replay detection, and agent log-region
+            // appends atomically. No table changes; older hosts do not know
+            // these event kinds and must refuse this profile.
+            conn.execute("UPDATE work_meta SET version=18 WHERE id=1", [])?;
+        }
         other => {
             return Err(Error {
                 code: "schema_unsupported",
@@ -1082,6 +1093,18 @@ fn mutate(input: &Input<'_>, method: &str, now: i64, now_ms: i64) -> Result<Stri
             });
         }
         return replay_response(input.conn, &response);
+    }
+    if method == "agent.propose_item" || method == "agent.update_item" {
+        let response = if method == "agent.propose_item" {
+            agent::propose_item(input, now)?
+        } else {
+            agent::update_item(input, now)?
+        };
+        input.conn.execute(
+            "INSERT INTO work_requests(id,method,input,response,sequence) VALUES(?1,?2,?3,?4,json_extract(?4,'$.sequence'))",
+            params![request, method, normalized, receipt_response(input.conn, &response)?],
+        )?;
+        return Ok(response);
     }
     if method == "signals.record" {
         // A signal has no record of its own to revise: it is create-only, and
