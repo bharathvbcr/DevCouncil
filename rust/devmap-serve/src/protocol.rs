@@ -2227,9 +2227,283 @@ fn frame_read_refusal(error: &FrameReadError) -> Option<Envelope> {
     }
 }
 
+/// Default maximum number of pooled read-only `Store` handles used by the
+/// daemon's IPC transport.
+pub const DAEMON_READER_POOL_CAP: usize = crate::repo_scope::STORE_POOL_CAP;
+
+struct ReaderPoolState {
+    idle: Vec<Arc<Store>>,
+    checked_out: usize,
+    cap: usize,
+}
+
+/// Bounded pool of read-only `Store` handles for daemon IPC read dispatch.
+///
+/// The daemon keeps its dedicated read-write `primary` `Arc<Store>` for the
+/// file watcher (`enqueue_pending_paths_under_root`), `WatcherLive`, and
+/// background `drain_pending_batch`. Concurrent IPC queries check out separate
+/// read-only WAL handles from this pool (sharing `primary`'s in-memory
+/// source-freshness verdict cache and live-watcher flag via
+/// [`Store::share_freshness_state_from`]) so reads never stall behind
+/// `Store::save_generation_tuned` or behind each other.
+///
+/// For in-memory stores (`store_path == None`), or if opening a read-only
+/// handle fails (e.g. file unlinked during shutdown), checkouts fall back
+/// cleanly to sharing `primary`.
+pub struct DaemonReaderPool {
+    primary: Arc<Store>,
+    store_path: Option<std::path::PathBuf>,
+    state: Arc<std::sync::Mutex<ReaderPoolState>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl DaemonReaderPool {
+    pub fn new(primary: Arc<Store>, store_path: Option<std::path::PathBuf>) -> Self {
+        Self::with_cap(primary, store_path, DAEMON_READER_POOL_CAP)
+    }
+
+    pub fn with_cap(
+        primary: Arc<Store>,
+        store_path: Option<std::path::PathBuf>,
+        cap: usize,
+    ) -> Self {
+        Self {
+            primary,
+            store_path,
+            state: Arc::new(std::sync::Mutex::new(ReaderPoolState {
+                idle: Vec::new(),
+                checked_out: 0,
+                cap: cap.max(1),
+            })),
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    /// Construct a pool backed by `primary`'s on-disk path when it has one,
+    /// falling back to single-handle sharing for in-memory stores.
+    pub fn from_store(primary: Arc<Store>) -> Self {
+        let store_path = primary.db_path().map(std::path::Path::to_path_buf);
+        Self::new(primary, store_path)
+    }
+
+    /// Single-handle fallback pool that always serves `primary` directly.
+    pub fn single(primary: Arc<Store>) -> Self {
+        Self::new(primary, None)
+    }
+
+    fn try_checkout(&self) -> Option<DaemonStoreLease> {
+        let Some(ref path) = self.store_path else {
+            return Some(DaemonStoreLease::shared(Arc::clone(&self.primary)));
+        };
+
+        enum Action {
+            Hit(Arc<Store>),
+            NeedOpen,
+            Full,
+        }
+
+        let (action, dropped) = {
+            let mut state = crate::lock_recover(&self.state);
+            let mut dropped = Vec::new();
+            let mut hit = None;
+            while let Some(store) = state.idle.pop() {
+                if store.is_poisoned() {
+                    dropped.push(store);
+                    continue;
+                }
+                state.checked_out += 1;
+                hit = Some(store);
+                break;
+            }
+            let action = if let Some(store) = hit {
+                Action::Hit(store)
+            } else if state.checked_out < state.cap {
+                state.checked_out += 1;
+                Action::NeedOpen
+            } else {
+                Action::Full
+            };
+            (action, dropped)
+        };
+        drop(dropped);
+
+        match action {
+            Action::Hit(store) => Some(DaemonStoreLease::pooled(
+                store,
+                Arc::downgrade(&self.state),
+                Arc::clone(&self.notify),
+            )),
+            Action::NeedOpen => {
+                let reservation = DaemonOpenReservation {
+                    state: Arc::downgrade(&self.state),
+                    notify: Arc::clone(&self.notify),
+                    active: true,
+                };
+                match Store::open_read_only_with(path, crate::repo_scope::POOLED_READER_MEMORY) {
+                    Ok(mut reader) => {
+                        reader.share_freshness_state_from(&self.primary);
+                        Some(reservation.into_lease(Arc::new(reader)))
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            "daemon reader pool could not open {path:?} read-only, falling back to primary store: {error}"
+                        );
+                        drop(reservation);
+                        Some(DaemonStoreLease::shared(Arc::clone(&self.primary)))
+                    }
+                }
+            }
+            Action::Full => None,
+        }
+    }
+
+    pub async fn checkout(
+        &self,
+        limit: Duration,
+        cancel: &devmap_query::Cancel,
+    ) -> Result<DaemonStoreLease, String> {
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if let Some(lease) = self.try_checkout() {
+                return Ok(lease);
+            }
+            if cancel.is_cancelled() {
+                return Err("query cancelled while waiting for a reader handle".to_string());
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "query exceeded {limit:?} waiting for a reader handle"
+                ));
+            }
+            let wait = remaining.min(Duration::from_millis(50));
+            let _ = tokio::time::timeout(wait, notified).await;
+        }
+    }
+}
+
+struct DaemonLeaseReturn {
+    state: std::sync::Weak<std::sync::Mutex<ReaderPoolState>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+/// RAII lease for a [`Store`] checked out from [`DaemonReaderPool`].
+///
+/// Dropping the lease (including during a `spawn_blocking` worker panic)
+/// returns a healthy handle to the pool or drops a poisoned handle outside the
+/// pool lock and wakes a waiting task.
+pub struct DaemonStoreLease {
+    store: Option<Arc<Store>>,
+    return_target: Option<DaemonLeaseReturn>,
+}
+
+impl DaemonStoreLease {
+    fn pooled(
+        store: Arc<Store>,
+        state: std::sync::Weak<std::sync::Mutex<ReaderPoolState>>,
+        notify: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self {
+            store: Some(store),
+            return_target: Some(DaemonLeaseReturn { state, notify }),
+        }
+    }
+
+    fn shared(store: Arc<Store>) -> Self {
+        Self {
+            store: Some(store),
+            return_target: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn store(&self) -> &Arc<Store> {
+        self.store
+            .as_ref()
+            .expect("DaemonStoreLease always holds a Store until Drop")
+    }
+}
+
+impl std::ops::Deref for DaemonStoreLease {
+    type Target = Store;
+
+    fn deref(&self) -> &Self::Target {
+        self.store
+            .as_ref()
+            .expect("DaemonStoreLease always holds a Store until Drop")
+    }
+}
+
+impl Drop for DaemonStoreLease {
+    fn drop(&mut self) {
+        let Some(store) = self.store.take() else {
+            return;
+        };
+        let Some(target) = self.return_target.take() else {
+            drop(store);
+            return;
+        };
+        let to_drop = if let Some(state) = target.state.upgrade() {
+            let mut guard = crate::lock_recover(&state);
+            guard.checked_out = guard.checked_out.saturating_sub(1);
+            if !store.is_poisoned() && guard.idle.len() + guard.checked_out < guard.cap {
+                guard.idle.push(store);
+                None
+            } else {
+                Some(store)
+            }
+        } else {
+            Some(store)
+        };
+        target.notify.notify_one();
+        drop(to_drop);
+    }
+}
+
+struct DaemonOpenReservation {
+    state: std::sync::Weak<std::sync::Mutex<ReaderPoolState>>,
+    notify: Arc<tokio::sync::Notify>,
+    active: bool,
+}
+
+impl DaemonOpenReservation {
+    fn into_lease(mut self, store: Arc<Store>) -> DaemonStoreLease {
+        self.active = false;
+        DaemonStoreLease::pooled(store, self.state.clone(), Arc::clone(&self.notify))
+    }
+}
+
+impl Drop for DaemonOpenReservation {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Some(state) = self.state.upgrade() {
+            let mut guard = crate::lock_recover(&state);
+            guard.checked_out = guard.checked_out.saturating_sub(1);
+        }
+        self.notify.notify_one();
+    }
+}
+
 pub async fn handle_stream_with_state<S>(
-    mut stream: S,
+    stream: S,
     store: Arc<Store>,
+    state: &ServeState,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    handle_stream_with_pool(stream, Arc::new(DaemonReaderPool::single(store)), state).await
+}
+
+pub async fn handle_stream_with_pool<S>(
+    mut stream: S,
+    pool: Arc<DaemonReaderPool>,
     state: &ServeState,
 ) -> anyhow::Result<()>
 where
@@ -2260,8 +2534,8 @@ where
             Err(error) => failure("invalid_parameters", error),
             Ok(()) => {
                 state.activity.touch();
-                dispatch_with_timeout(
-                    Arc::clone(&store),
+                dispatch_with_pool_timeout(
+                    pool,
                     request,
                     QUERY_TIMEOUT,
                     devmap_query::Cancel::new(),
@@ -2288,6 +2562,7 @@ where
 ///
 /// `cancel` is a parameter rather than a local so a test can hold the same
 /// handle the abandoned task was given and assert it was actually tripped.
+#[cfg_attr(not(test), allow(dead_code))]
 async fn dispatch_with_timeout(
     store: Arc<Store>,
     request: IpcRequest,
@@ -2295,14 +2570,43 @@ async fn dispatch_with_timeout(
     cancel: devmap_query::Cancel,
     unapplied: &UnappliedEdits,
 ) -> Envelope {
+    dispatch_with_pool_timeout(
+        Arc::new(DaemonReaderPool::single(store)),
+        request,
+        limit,
+        cancel,
+        unapplied,
+    )
+    .await
+}
+
+async fn dispatch_with_pool_timeout(
+    pool: Arc<DaemonReaderPool>,
+    request: IpcRequest,
+    limit: Duration,
+    cancel: devmap_query::Cancel,
+    unapplied: &UnappliedEdits,
+) -> Envelope {
+    let started = std::time::Instant::now();
+    let lease = match pool.checkout(limit, &cancel).await {
+        Ok(lease) => lease,
+        Err(message) => {
+            cancel.cancel();
+            return failure("query_timeout", message);
+        }
+    };
+    let remaining = limit.saturating_sub(started.elapsed());
     let worker_cancel = cancel.clone();
     // Read out of the shared record before the work moves to the blocking pool:
     // `status` needs the daemon's view of what it failed to write down, and the
     // closure cannot borrow it across the spawn.
     let dropped = unapplied.snapshot();
     let dispatched = tokio::time::timeout(
-        limit,
-        tokio::task::spawn_blocking(move || dispatch(&store, request, &worker_cancel, &dropped)),
+        remaining,
+        tokio::task::spawn_blocking(move || {
+            let lease = lease;
+            dispatch(&lease, request, &worker_cancel, &dropped)
+        }),
     )
     .await;
     match dispatched {
@@ -2512,6 +2816,15 @@ impl UnixIpcServer {
     }
 
     pub async fn run(self, store: Arc<Store>, state: Arc<ServeState>) -> anyhow::Result<()> {
+        self.run_with_pool(Arc::new(DaemonReaderPool::from_store(store)), state)
+            .await
+    }
+
+    pub async fn run_with_pool(
+        self,
+        pool: Arc<DaemonReaderPool>,
+        state: Arc<ServeState>,
+    ) -> anyhow::Result<()> {
         let admission = crate::admission::Admission::new(MAX_CONCURRENT_CONNECTIONS);
         let mut consecutive_accept_errors: u32 = 0;
         loop {
@@ -2528,11 +2841,11 @@ impl UnixIpcServer {
                         .admit()
                         .await
                         .ok_or_else(|| anyhow::anyhow!("connection semaphore closed"))?;
-                    let store = Arc::clone(&store);
+                    let pool = Arc::clone(&pool);
                     let state = Arc::clone(&state);
                     tokio::spawn(async move {
                         let _permit = permit;
-                        if let Err(error) = handle_stream_with_state(stream, store, &state).await {
+                        if let Err(error) = handle_stream_with_pool(stream, pool, &state).await {
                             tracing::warn!("IPC connection failed: {error}");
                         }
                     });
@@ -2599,6 +2912,22 @@ pub async fn run_named_pipe(
     state: Arc<ServeState>,
     on_listening: impl FnOnce(),
 ) -> anyhow::Result<()> {
+    run_named_pipe_with_pool(
+        Arc::new(DaemonReaderPool::from_store(store)),
+        name,
+        state,
+        on_listening,
+    )
+    .await
+}
+
+#[cfg(windows)]
+pub async fn run_named_pipe_with_pool(
+    pool: Arc<DaemonReaderPool>,
+    name: &str,
+    state: Arc<ServeState>,
+    on_listening: impl FnOnce(),
+) -> anyhow::Result<()> {
     use tokio::net::windows::named_pipe::ServerOptions;
 
     // A Unix-shaped `--socket C:\..\x.sock` reaches here as-is. Windows would
@@ -2645,11 +2974,11 @@ pub async fn run_named_pipe(
             .ok_or_else(|| anyhow::anyhow!("connection semaphore closed"))?;
         let connected = server;
         server = ServerOptions::new().create(name)?;
-        let store = Arc::clone(&store);
+        let pool = Arc::clone(&pool);
         let state = Arc::clone(&state);
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(error) = handle_stream_with_state(connected, store, &state).await {
+            if let Err(error) = handle_stream_with_pool(connected, pool, &state).await {
                 tracing::warn!("named-pipe IPC connection failed: {error}");
             }
         });
@@ -5169,6 +5498,219 @@ mod hardening_limit_tests {
             "by_language must be on the status payload: {ipc}"
         );
         drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn daemon_reader_pool_serves_reads_without_waiting_for_writer_and_shares_freshness() {
+        let root = std::env::temp_dir().join(format!(
+            "devmap-daemon-pool-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("lib.py"), "def helper():\n    return 42\n").unwrap();
+        let extraction = devmap_extract::extract_file(
+            "lib.py",
+            &std::fs::read_to_string(root.join("lib.py")).unwrap(),
+        );
+        let extractions = vec![extraction];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+
+        let db = root.join("index.sqlite");
+        let primary = Arc::new(Store::open(&db).unwrap());
+        primary
+            .save_generation_with_opts(
+                &extractions,
+                &resolution,
+                &analysis,
+                devmap_store::GenerationWriteOpts {
+                    repo_root: Some(root.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Mark WatcherLive on primary and populate freshness verdict.
+        primary.set_watcher_live(true);
+        let _ = primary.status("daemon").unwrap();
+
+        let pool = Arc::new(DaemonReaderPool::new(
+            Arc::clone(&primary),
+            Some(db.clone()),
+        ));
+        let cancel = devmap_query::Cancel::new();
+
+        // Checked-out pooled handle is distinct from primary, uses
+        // POOLED_READER_MEMORY, and shares WatcherLive + freshness state.
+        let lease = pool
+            .checkout(Duration::from_secs(5), &cancel)
+            .await
+            .expect("checkout pooled daemon reader");
+        assert!(!Arc::ptr_eq(lease.store(), &primary));
+        assert_eq!(
+            lease.memory_settings().unwrap(),
+            crate::repo_scope::POOLED_READER_MEMORY
+        );
+        assert!(
+            lease.watcher_live(),
+            "pooled reader must observe WatcherLive"
+        );
+        assert_eq!(
+            lease.query_source_freshness().fresh,
+            Some(true),
+            "pooled reader must observe primary's freshness verdict"
+        );
+        primary.set_watcher_live(false);
+        assert!(
+            !lease.watcher_live(),
+            "clearing WatcherLive on primary must propagate to pooled reader"
+        );
+        primary.set_watcher_live(true);
+        drop(lease);
+
+        // Dispatch concurrent IPC search + status through the reader pool while
+        // primary runs a generation write in parallel on a blocking thread.
+        let writer_primary = Arc::clone(&primary);
+        let writer_root = root.clone();
+        let writer_extractions = extractions.clone();
+        let writer_resolution = resolution;
+        let writer_analysis = analysis;
+        let writer = tokio::task::spawn_blocking(move || {
+            for _ in 0..3 {
+                writer_primary
+                    .save_generation_with_opts(
+                        &writer_extractions,
+                        &writer_resolution,
+                        &writer_analysis,
+                        devmap_store::GenerationWriteOpts {
+                            repo_root: Some(writer_root.to_string_lossy().into_owned()),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+            }
+        });
+
+        let mut read_tasks = Vec::new();
+        for _ in 0..4 {
+            let pool = Arc::clone(&pool);
+            read_tasks.push(tokio::spawn(async move {
+                let unapplied = UnappliedEdits::default();
+                let search = dispatch_with_pool_timeout(
+                    Arc::clone(&pool),
+                    IpcRequest {
+                        version: PROTOCOL_VERSION,
+                        command: IpcCommand::Search {
+                            query: "helper".to_string(),
+                            budget: 4000,
+                            semantic: false,
+                            paths: Vec::new(),
+                            languages: Vec::new(),
+                            kinds: Vec::new(),
+                        },
+                    },
+                    Duration::from_secs(5),
+                    devmap_query::Cancel::new(),
+                    &unapplied,
+                )
+                .await;
+                assert!(search.ok, "pooled search must succeed: {search:?}");
+                let status = dispatch_with_pool_timeout(
+                    pool,
+                    IpcRequest {
+                        version: PROTOCOL_VERSION,
+                        command: IpcCommand::Status,
+                    },
+                    Duration::from_secs(5),
+                    devmap_query::Cancel::new(),
+                    &unapplied,
+                )
+                .await;
+                assert!(status.ok, "pooled status must succeed: {status:?}");
+            }));
+        }
+
+        writer.await.expect("writer finished");
+        for task in read_tasks {
+            task.await.expect("reader finished");
+        }
+
+        drop(pool);
+        drop(primary);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn panic_inside_spawn_blocking_ipc_worker_releases_daemon_pool_permit() {
+        let root = std::env::temp_dir().join(format!(
+            "devmap-daemon-panic-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("index.sqlite");
+        let primary = Arc::new(Store::open(&db).unwrap());
+        let pool = Arc::new(DaemonReaderPool::with_cap(
+            Arc::clone(&primary),
+            Some(db.clone()),
+            2,
+        ));
+        let cancel = devmap_query::Cancel::new();
+
+        // Trigger 4 panics (> cap=2) while holding DaemonStoreLeases inside
+        // spawn_blocking. Every unwind must return its slot cleanly.
+        for _ in 0..4 {
+            let lease = pool
+                .checkout(Duration::from_secs(5), &cancel)
+                .await
+                .expect("checkout before panic");
+            let joined = tokio::task::spawn_blocking(move || {
+                let _held = lease;
+                panic!("simulated IPC worker panic while holding DaemonStoreLease");
+            })
+            .await;
+            assert!(joined.unwrap_err().is_panic());
+        }
+
+        // Pool must still allow 2 concurrent checkouts and serve requests.
+        let l1 = pool
+            .checkout(Duration::from_secs(5), &cancel)
+            .await
+            .expect("first checkout after panics");
+        let l2 = pool
+            .checkout(Duration::from_secs(5), &cancel)
+            .await
+            .expect("second checkout after panics");
+        assert!(!Arc::ptr_eq(l1.store(), l2.store()));
+        drop((l1, l2));
+
+        let env = dispatch_with_pool_timeout(
+            Arc::clone(&pool),
+            IpcRequest {
+                version: PROTOCOL_VERSION,
+                command: IpcCommand::Status,
+            },
+            Duration::from_secs(5),
+            devmap_query::Cancel::new(),
+            &UnappliedEdits::default(),
+        )
+        .await;
+        assert!(env.ok, "status must succeed after worker panics: {env:?}");
+
+        drop(pool);
+        drop(primary);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
