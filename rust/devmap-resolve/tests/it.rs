@@ -259,6 +259,8 @@ mod swift_resolver_residue_attack2;
 #[cfg(feature = "parse")]
 mod test_phase3_hardening;
 #[cfg(feature = "parse")]
+mod ts_js_extraction_resolution;
+#[cfg(feature = "parse")]
 mod ts_module_scoped_types;
 #[cfg(feature = "parse")]
 mod ts_value_uses_of_bindings;

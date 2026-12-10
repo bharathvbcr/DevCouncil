@@ -9,7 +9,7 @@ cpp	2	0
 csharp	2	0
 go	2	0
 java	3	0
-javascript	2	0
+javascript	3	0
 kotlin	15	5
 php	2	0
 python	104	2
@@ -17,4 +17,4 @@ ruby	2	0
 rust	5	0
 swift	9	0
 tsx	8	2
-typescript	46	3
+typescript	45	3

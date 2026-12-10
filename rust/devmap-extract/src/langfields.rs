@@ -264,7 +264,12 @@ fn field_node_kinds(lang: &str) -> Option<&'static [&'static str]> {
         "scala" => &["val_definition", "var_definition"],
         "solidity" => &["state_variable_declaration"],
         // ArkTS routes to `typescript`; TSX is its own grammar key.
-        "tsx" | "typescript" => &["public_field_definition"],
+        "tsx" | "typescript" => &[
+            "public_field_definition",
+            "property_signature",
+            "required_parameter",
+            "optional_parameter",
+        ],
         _ => return None,
     })
 }
@@ -384,10 +389,7 @@ fn field_of(lang: &str, node: Node, source: &str) -> Option<FieldType> {
             get_child_text(node, "pattern", source),
             node.child_by_field_name("type"),
         ),
-        "typescript" | "tsx" => plain(
-            get_child_text(node, "name", source),
-            node.child_by_field_name("type"),
-        ),
+        "typescript" | "tsx" => ts_field(node, source),
         // Dart lists the names a single type declares.
         "dart" => {
             let list = node
@@ -556,6 +558,125 @@ fn kotlin_field(node: Node, source: &str) -> Option<FieldType> {
         }
         _ => None,
     }
+}
+
+/// Read a TypeScript or TSX field declaration:
+/// - `public_field_definition`: class field (`private svc: Service;`)
+/// - `property_signature`: direct member of an `interface_body` (`svc: Service;`)
+/// - `required_parameter` / `optional_parameter`: constructor parameter property
+///   carrying an accessibility, `readonly`, or `override` modifier inside a
+///   `constructor(...)` parameter list.
+fn ts_field(node: Node, source: &str) -> Option<FieldType> {
+    let (name, type_node) = match node.kind() {
+        "public_field_definition" => (
+            get_child_text(node, "name", source),
+            node.child_by_field_name("type"),
+        ),
+        "property_signature" => {
+            if !bounded_parent(node).is_some_and(|parent| parent.kind() == "interface_body") {
+                return None;
+            }
+            (
+                get_child_text(node, "name", source),
+                node.child_by_field_name("type"),
+            )
+        }
+        "required_parameter" | "optional_parameter" => {
+            let has_property_modifier = node.children(&mut node.walk()).any(|child| {
+                matches!(
+                    child.kind(),
+                    "accessibility_modifier" | "readonly" | "override_modifier"
+                )
+            });
+            if !has_property_modifier {
+                return None;
+            }
+            let params = bounded_parent(node).filter(|p| p.kind() == "formal_parameters")?;
+            let method = bounded_parent(params).filter(|p| {
+                p.kind() == "method_definition"
+                    && get_child_text(*p, "name", source).as_deref() == Some("constructor")
+            })?;
+            let _ = method;
+            let pattern = node
+                .child_by_field_name("pattern")
+                .filter(|p| p.kind() == "identifier")?;
+            let name = get_node_text(pattern, source);
+            (
+                (!name.is_empty()).then_some(name),
+                node.child_by_field_name("type"),
+            )
+        }
+        _ => return None,
+    };
+    Some(FieldType {
+        name: name?,
+        type_name: type_node.and_then(|ty| ts_nominal_type_name(ty, source, 0)),
+        qualifier: None,
+    })
+}
+
+/// TypeScript nominal type reducer: unwraps `type_annotation`, `parenthesized_type`,
+/// `Readonly<T>`, and single-nominal nullable unions (`T | null`, `T | undefined`),
+/// while refusing multi-type unions (`A | B`) and container generics.
+fn ts_nominal_type_name(node: Node, source: &str, depth: usize) -> Option<String> {
+    if depth > 16 {
+        return None;
+    }
+    match node.kind() {
+        "type_annotation" | "parenthesized_type" => node
+            .named_children(&mut node.walk())
+            .find_map(|child| ts_nominal_type_name(child, source, depth + 1)),
+        "union_type" => {
+            let mut branches = Vec::new();
+            collect_ts_union_branches(node, &mut branches, depth);
+            let mut non_nullish = branches
+                .into_iter()
+                .filter(|branch| !ts_is_nullish_type(*branch, source));
+            let only = non_nullish.next()?;
+            if non_nullish.next().is_some() {
+                return None;
+            }
+            ts_nominal_type_name(only, source, depth + 1)
+        }
+        "generic_type" => {
+            let head = node
+                .child_by_field_name("name")
+                .or_else(|| node.named_child(0))?;
+            if get_node_text(head, source) == "Readonly" {
+                let args = node.child_by_field_name("type_arguments")?;
+                let mut cursor = args.walk();
+                let mut named = args.named_children(&mut cursor);
+                let only = named.next()?;
+                if named.next().is_some() {
+                    return None;
+                }
+                return ts_nominal_type_name(only, source, depth + 1);
+            }
+            nominal_type_name(node, source, depth)
+        }
+        _ => nominal_type_name(node, source, depth),
+    }
+}
+
+fn collect_ts_union_branches<'a>(node: Node<'a>, out: &mut Vec<Node<'a>>, depth: usize) {
+    if depth > 16 {
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        match child.kind() {
+            "union_type" | "parenthesized_type" => {
+                collect_ts_union_branches(child, out, depth + 1);
+            }
+            _ => out.push(child),
+        }
+    }
+}
+
+fn ts_is_nullish_type(node: Node, source: &str) -> bool {
+    let text = get_node_text(node, source);
+    let trimmed = text.trim();
+    trimmed == "null" || trimmed == "undefined"
 }
 
 /// Whether a node of this kind can carry a type rather than a name.
@@ -757,6 +878,17 @@ fn owning_type_name(node: Node, source: &str) -> Option<String> {
                     && node
                         .child_by_field_name("left")
                         .is_some_and(|left| left.kind() == "attribute")
+                {
+                    ancestor = bounded_parent(parent);
+                    continue;
+                }
+                // TypeScript constructor parameter properties (`constructor(private svc: Svc)`)
+                // declare class fields on the enclosing class even though they sit in the
+                // constructor's parameter list. `ts_field` already required a parameter-property
+                // modifier and verified the enclosing callable is a `constructor`.
+                if parent.kind() == "method_definition"
+                    && matches!(node.kind(), "required_parameter" | "optional_parameter")
+                    && get_child_text(parent, "name", source).as_deref() == Some("constructor")
                 {
                     ancestor = bounded_parent(parent);
                     continue;

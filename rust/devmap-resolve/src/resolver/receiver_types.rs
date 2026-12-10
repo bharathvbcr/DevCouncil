@@ -1194,6 +1194,11 @@ impl Resolver {
         // are transparent. `Vec<Service>` is still refused here, exactly as
         // before, because `Vec` is not in that list.
         s = devmap_extract::deref::strip_deref_transparent(s);
+        // TypeScript/JS normalization: unwrap balanced outer parentheses,
+        // single-nominal nullable unions (`T | null`, `T | undefined`), and
+        // `Readonly<T>`. Multi-type unions (`A | B`) and container generics
+        // (`Array<T>`, `Map<K, V>`, unawaited `Promise<T>`) are refused.
+        s = Self::normalize_ts_nominal_wrappers(s)?;
         // A Rust trait object or opaque type, `dyn Render` / `impl Render`: the
         // value is "some Render", so the trait is the type a method on it is
         // looked up in — which reaches the trait's declaration of the method,
@@ -1213,6 +1218,7 @@ impl Resolver {
             || s.contains('<')
             || s.contains('>')
             || s.contains(',')
+            || s.contains('|')
             || s.starts_with("dyn ")
             || s.starts_with("impl ")
         {
@@ -1220,6 +1226,142 @@ impl Resolver {
         }
         let bare = s.rsplit("::").next()?.rsplit('.').next()?.trim();
         Self::is_plain_ident(bare).then(|| bare.to_string())
+    }
+
+    /// Normalize TypeScript/JS transparent wrappers around a single nominal
+    /// type: outer parentheses, single-nominal nullable unions (`T | null`,
+    /// `T | undefined`), and `Readonly<T>`. Refuses multi-type unions (`A | B`)
+    /// and multi-argument or container generics (`Array<T>`, `Map<K, V>`,
+    /// `Promise<T>`).
+    fn normalize_ts_nominal_wrappers(mut s: &str) -> Option<&str> {
+        for _ in 0..16 {
+            let trimmed = s.trim();
+            if trimmed != s {
+                s = trimmed;
+                continue;
+            }
+            if let Some(inner) = Self::strip_balanced_parens(s) {
+                s = inner;
+                continue;
+            }
+            if let Some(single) = Self::unwrap_nullable_union(s)? {
+                s = single;
+                continue;
+            }
+            if let Some(inner) = Self::unwrap_single_generic(s, "Readonly") {
+                s = inner;
+                continue;
+            }
+            break;
+        }
+        Some(s)
+    }
+
+    /// Unwrap an awaited `Promise<T>` return type before applying
+    /// [`Self::admissible_nominal_type_for`] with the caller's language
+    /// family. Unawaited `Promise<T>` never reaches here and remains refused
+    /// by `admissible_nominal_type_for`.
+    pub(super) fn admissible_awaited_nominal_type_for(
+        family: Option<LangFamily>,
+        raw: &str,
+    ) -> Option<String> {
+        let mut s = raw.trim();
+        for _ in 0..8 {
+            if let Some(inner) = Self::strip_balanced_parens(s) {
+                s = inner;
+                continue;
+            }
+            if let Some(single) = Self::unwrap_nullable_union(s)? {
+                s = single;
+                continue;
+            }
+            if let Some(inner) = Self::unwrap_single_generic(s, "Promise") {
+                return Self::admissible_nominal_type_for(family, inner);
+            }
+            break;
+        }
+        Self::admissible_nominal_type_for(family, s)
+    }
+
+    fn strip_balanced_parens(s: &str) -> Option<&str> {
+        let inner = s.strip_prefix('(')?.strip_suffix(')')?;
+        let mut depth = 0i32;
+        for ch in inner.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        (depth == 0).then_some(inner.trim())
+    }
+
+    /// If `s` contains a top-level `|`, returns `Some(Some(branch))` when
+    /// exactly one branch is non-nullish (`null`/`undefined`), or `None` when
+    /// the union is multi-type (`A | B`) or empty. Returns `Some(None)` when
+    /// `s` has no top-level `|`.
+    fn unwrap_nullable_union(s: &str) -> Option<Option<&str>> {
+        let mut parts: Vec<&str> = Vec::new();
+        let mut angle = 0i32;
+        let mut paren = 0i32;
+        let mut bracket = 0i32;
+        let mut brace = 0i32;
+        let mut start = 0usize;
+        for (idx, ch) in s.char_indices() {
+            match ch {
+                '<' => angle += 1,
+                '>' => angle -= 1,
+                '(' => paren += 1,
+                ')' => paren -= 1,
+                '[' => bracket += 1,
+                ']' => bracket -= 1,
+                '{' => brace += 1,
+                '}' => brace -= 1,
+                '|' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => {
+                    parts.push(s[start..idx].trim());
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        if parts.is_empty() {
+            return Some(None);
+        }
+        parts.push(s[start..].trim());
+        let mut non_nullish = parts
+            .into_iter()
+            .filter(|part| !part.is_empty() && *part != "null" && *part != "undefined");
+        let only = non_nullish.next()?;
+        if non_nullish.next().is_some() {
+            return None;
+        }
+        Some(Some(only))
+    }
+
+    /// Unwrap `Wrapper<T>` when the outer name equals `wrapper` and there is
+    /// exactly one type argument (no top-level comma inside `<...>`).
+    fn unwrap_single_generic<'a>(s: &'a str, wrapper: &str) -> Option<&'a str> {
+        let open = s.find('<')?;
+        let inner = s.strip_suffix('>')?.get(open + 1..)?;
+        let head = s.get(..open)?.trim();
+        if head != wrapper {
+            return None;
+        }
+        let mut depth = 0i32;
+        for ch in inner.chars() {
+            match ch {
+                '<' => depth += 1,
+                '>' => depth -= 1,
+                ',' if depth == 0 => return None,
+                _ => {}
+            }
+        }
+        (depth == 0).then_some(inner.trim())
     }
 
     pub(super) fn lookup_declared_type_name(
@@ -1326,6 +1468,11 @@ impl Resolver {
         {
             return Some(shape.clone());
         }
+        if family == LangFamily::JsTs {
+            if let Some(ty) = Self::type_from_initializer_shape(shape) {
+                return Some(ty);
+            }
+        }
         self.factory_return_type(family, file, None, shape)
     }
 
@@ -1388,6 +1535,102 @@ impl Resolver {
         }
     }
 
+    /// Record `this.<field> = new Foo()` / `this.<field> = makeFoo()` as
+    /// `field`'s initializer on the JS/TS class that owns the constructor or
+    /// method it is written in.
+    ///
+    /// Reuses the exact conflict-poisoning and shadowing rules of
+    /// [`Self::record_python_field_initializer`]: two distinct shapes or a
+    /// shadowed callee name poison the key permanently, and an assignment with
+    /// no enclosing class poisons the field name for the file.
+    pub(super) fn record_jsts_field_initializer(
+        &mut self,
+        ext: &Extraction,
+        reference: &ExtractedReference,
+        field: &str,
+    ) {
+        if !matches!(
+            reference.kind,
+            ReferenceKind::Call | ReferenceKind::Constructor
+        ) {
+            return;
+        }
+        let file = ext.file_path.as_str();
+        let (Some(scope), Some(shape)) = (
+            reference.enclosing_symbol.as_deref(),
+            reference.initializer_shape(&ext.calls),
+        ) else {
+            return;
+        };
+        let Some(owner) = self.jsts_owning_class(file, scope) else {
+            self.poisoned_receiver_keys
+                .insert(format!("field-initializer-unowned:{file}:{field}"));
+            return;
+        };
+        let key = format!("{file}:{file}::{owner}:{field}");
+        let poison = format!("field-initializer:{key}");
+        if self.poisoned_receiver_keys.contains(&poison) {
+            return;
+        }
+        let callee_expr = shape.strip_prefix("await ").unwrap_or(&shape);
+        let callee_root = callee_expr
+            .strip_suffix("{..}")
+            .unwrap_or(callee_expr)
+            .split('.')
+            .next()
+            .unwrap_or(callee_expr);
+        let shadowed = self.scope_declares_local(file, scope, callee_root);
+        match self.field_initializers.get(&key) {
+            _ if shadowed => {
+                self.field_initializers.remove(&key);
+                self.poisoned_receiver_keys.insert(poison);
+            }
+            Some(existing) if *existing != shape => {
+                self.field_initializers.remove(&key);
+                self.poisoned_receiver_keys.insert(poison);
+            }
+            Some(_) => {}
+            None => {
+                self.field_initializers.insert(key, shape);
+            }
+        }
+    }
+
+    /// The JS/TS class a symbol is written inside, walking out through
+    /// enclosing callables (`constructor`, methods, nested arrow functions).
+    fn jsts_owning_class(&self, file: &str, symbol: &str) -> Option<String> {
+        let mut current = symbol.to_string();
+        for _ in 0..64 {
+            let parent = self
+                .symbol_parents
+                .get(&(file.to_string(), current.clone()))
+                .filter(|parent| *parent != file)?
+                .clone();
+            if let Some(class) = self.jsts_class_scope(file, &parent) {
+                return Some(class);
+            }
+            current = parent;
+        }
+        None
+    }
+
+    fn jsts_class_scope(&self, file: &str, scope: &str) -> Option<String> {
+        let tail = scope.rsplit("::").next().filter(|tail| !tail.is_empty())?;
+        let bare = tail.rsplit('.').next().unwrap_or(tail);
+        self.symbol_index
+            .get(bare)
+            .into_iter()
+            .flatten()
+            .any(|(path, kind, family, identity)| {
+                let declared = identity.rsplit("::").next().unwrap_or(identity);
+                path == file
+                    && *kind == SymbolKind::Class
+                    && LangFamily::JsTs.admits(*family)
+                    && (declared == tail || declared.ends_with(&format!(".{tail}")))
+            })
+            .then(|| tail.to_string())
+    }
+
     /// The class a Python symbol is written inside, walking out through the
     /// functions and lambdas between: a closure in `C.__init__` writes `C`'s
     /// `self`. `None` when no enclosing class is found.
@@ -1431,6 +1674,11 @@ impl Resolver {
             return self
                 .field_type_on(file, owner, field)
                 .or_else(|| self.rust_field_type_elsewhere(file, owner, field));
+        }
+        if self.family_of_file(file) == Some(LangFamily::JsTs) {
+            return self
+                .field_type_on(file, owner, field)
+                .or_else(|| self.jsts_field_type_elsewhere(file, owner, field));
         }
         if self.family_of_file(file) != Some(LangFamily::Python) {
             return self.field_type_on(file, owner, field);
@@ -1509,6 +1757,60 @@ impl Resolver {
             structs.next().is_none().then(|| path.clone())
         })?;
         (owner_file != file).then_some((owner_file, owner))
+    }
+
+    /// Cross-file field lookup for `LangFamily::JsTs`, mirroring
+    /// [`Self::rust_field_type_elsewhere`]: follows `import_bindings` or the
+    /// unique indexed `Class`/`Struct`/`Interface` declaration in `JsTs`, then
+    /// hands back the field's nominal type only when it denotes one type from
+    /// the reader's side as well.
+    fn jsts_field_type_elsewhere(&self, file: &str, owner: &str, field: &str) -> Option<String> {
+        let (owner_file, owner_name) = self.jsts_type_elsewhere(file, owner)?;
+        let nominal = self.field_type_on(&owner_file, &owner_name, field)?;
+        (self.unique_indexed_type(LangFamily::JsTs, &nominal)
+            || self.unique_js_ts_interface(&nominal)
+            || self.names_one_type_in_both(file, &owner_file, &nominal))
+        .then_some(nominal)
+    }
+
+    /// The file and declared name of the JS/TS class or interface `owner` when
+    /// it is declared outside `file`.
+    fn jsts_type_elsewhere(&self, file: &str, owner: &str) -> Option<(String, String)> {
+        let owner = Self::admissible_nominal_type(owner)?;
+        let imported = self
+            .import_bindings
+            .get(file)
+            .and_then(|bindings| bindings.get(&owner))
+            .map(|(target_file, original)| {
+                let name = if !original.is_empty() && original != "*" && original != "default" {
+                    original.clone()
+                } else {
+                    owner.clone()
+                };
+                (target_file.clone(), name)
+            });
+        let (owner_file, owner_name) = imported.or_else(|| {
+            if self.names_a_non_local_import(file, &owner) {
+                return None;
+            }
+            let mut decls = self
+                .symbol_index
+                .get(&owner)?
+                .iter()
+                .filter(|(_, kind, family, _)| {
+                    LangFamily::JsTs.admits(*family)
+                        && matches!(
+                            kind,
+                            SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface
+                        )
+                });
+            let (path, ..) = decls.next()?;
+            decls
+                .next()
+                .is_none()
+                .then(|| (path.clone(), owner.clone()))
+        })?;
+        (owner_file != file).then_some((owner_file, owner_name))
     }
 
     /// The deref-transparent wrappers a Rust receiver holds its value

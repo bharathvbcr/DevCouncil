@@ -1797,6 +1797,12 @@ impl Resolver {
                         continue;
                     }
                 }
+                if family == LangFamily::JsTs {
+                    if let Some(field) = receiver.strip_prefix("this.") {
+                        self.record_jsts_field_initializer(ext, reference, field);
+                        continue;
+                    }
+                }
                 // A Kotlin property initialized by a factory call names no type,
                 // but the factory's declaration does. `lazy` itself is the
                 // delegate, not the value.

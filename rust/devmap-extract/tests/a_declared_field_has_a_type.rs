@@ -618,3 +618,106 @@ fn a_swift_wrapped_type_nested_in_the_wrapper_or_the_user_is_not_the_fields_type
         "a Client nested in the using type is R.Client, not the wrapper's"
     );
 }
+
+#[test]
+fn typescript_interface_property_signatures_and_constructor_parameter_properties_are_extracted() {
+    let ts = "\
+interface Service { run(): void; }
+interface Other { run(): void; }
+interface Holder {
+  svc: Service;
+  maybe: Service | null;
+  undef?: Service | undefined;
+  ro: Readonly<Service>;
+  ambig: Service | Other;
+  nested: { inner: Service };
+}
+class Worker {
+  constructor(
+    private readonly svc: Service,
+    public opt?: Service | null,
+    plainParam: Service,
+  ) {}
+}
+";
+    for file in ["a.ts", "a.tsx"] {
+        let ext = devmap_extract::extract_file(file, ts);
+        let field_type = |owner: &str, field: &str| {
+            let expected_owner = format!("{file}::{owner}");
+            ext.references
+                .iter()
+                .find(|r| {
+                    r.kind == devmap_extract::model::ReferenceKind::Type
+                        && r.assigned_to.as_deref() == Some(field)
+                        && r.enclosing_symbol.as_deref() == Some(expected_owner.as_str())
+                })
+                .map(|r| r.name.clone())
+        };
+        assert_eq!(field_type("Holder", "svc").as_deref(), Some("Service"));
+        assert_eq!(field_type("Holder", "maybe").as_deref(), Some("Service"));
+        assert_eq!(field_type("Holder", "undef").as_deref(), Some("Service"));
+        assert_eq!(field_type("Holder", "ro").as_deref(), Some("Service"));
+        assert_eq!(field_type("Holder", "ambig"), None);
+        assert_eq!(
+            field_type("Holder", "inner"),
+            None,
+            "nested object_type property_signature must not leak onto outer interface"
+        );
+        assert_eq!(field_type("Worker", "svc").as_deref(), Some("Service"));
+        assert_eq!(field_type("Worker", "opt").as_deref(), Some("Service"));
+        assert_eq!(
+            field_type("Worker", "plainParam"),
+            None,
+            "plain constructor parameter without visibility/readonly modifier is not a field"
+        );
+    }
+}
+
+#[test]
+fn typescript_typed_local_variable_declarators_and_js_this_field_assignments_emit_assigned_to() {
+    let ts = "\
+interface Service { run(): void; }
+interface Other { run(): void; }
+function f(raw: any) {
+  const direct: Service = raw;
+  let nullable: Service | null = raw;
+  const ro: Readonly<Service> = raw;
+  const union: Service | Other = raw;
+  const arr: Array<Service> = raw;
+  return [direct, nullable, ro, union, arr];
+}
+";
+    let ext = devmap_extract::extract_file("a.ts", ts);
+    let local_type = |var: &str| {
+        ext.references
+            .iter()
+            .find(|r| {
+                r.kind == devmap_extract::model::ReferenceKind::Type
+                    && r.assigned_to.as_deref() == Some(var)
+            })
+            .map(|r| r.name.clone())
+    };
+    assert_eq!(local_type("direct").as_deref(), Some("Service"));
+    assert_eq!(local_type("nullable").as_deref(), Some("Service"));
+    assert_eq!(local_type("ro").as_deref(), Some("Service"));
+    assert_eq!(local_type("union"), None);
+    assert_eq!(local_type("arr"), None);
+
+    let js = "\
+class App {
+  constructor() {
+    this.svc = new Service();
+  }
+}
+";
+    let js_ext = devmap_extract::extract_file("a.js", js);
+    assert!(
+        js_ext.references.iter().any(|r| {
+            r.kind == devmap_extract::model::ReferenceKind::Constructor
+                && r.name == "Service"
+                && r.assigned_to.as_deref() == Some("this.svc")
+        }),
+        "expected this.svc Constructor reference with assigned_to, got {:?}",
+        js_ext.references
+    );
+}
