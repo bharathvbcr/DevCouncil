@@ -1,0 +1,9 @@
+# Normalized expected edges for Ruby accuracy fixture.
+# id	construct	caller	callee	kind	level	ledger	note
+rb.RB01	RB01	lib/app_service.rb::AppService.load_item	lib/math_util.rb::MathUtil.add	edge	must		cross-file module method call
+rb.RB02	RB02	lib/math_util.rb::MathUtil.add	lib/math_util.rb::MathUtil.scale	edge	must		same-module helper call
+rb.RB03	RB03	lib/app_service.rb::AppService.load_item	lib/data_store.rb::DataStore.fetch	edge	must		method call on constructed receiver
+rb.RB03.other	RB03	lib/app_service.rb::AppService.load_item	lib/other_store.rb::OtherStore.fetch	forbid_any_tier	must		must not bind to namesake OtherStore.fetch
+rb.RB04	RB04	lib/data_store.rb::DataStore.fetch	lib/data_store.rb::DataStore.normalize	edge	must		same-class private method call
+rb.RB05	RB05	lib/app_service.rb	lib/math_util.rb	import	must		require_relative import
+rb.RB06	RB06	lib/app_service.rb	lib/data_store.rb	import	must		require_relative import
