@@ -685,26 +685,30 @@ impl DamageMemory {
 ///
 /// Never falls back to another repository: a missing store or corrupt lease at
 /// the named root is a tool error naming that path.
-pub fn store_for_repo_path(raw: &str) -> Result<RepositoryRef, String> {
-    let root = validate_repo_path(raw)?;
-    let Some(store) = crate::root_resolve::effective_store_for_root(&root)? else {
+pub fn store_for_repo_path(raw: &str) -> Result<RepositoryRef, devmap_store::IndexError> {
+    let root = validate_repo_path(raw).map_err(|msg| {
+        devmap_store::IndexError::new(devmap_store::IndexState::Degraded, msg, None)
+    })?;
+    let store_opt = crate::root_resolve::effective_store_for_root(&root).map_err(|msg| {
+        devmap_store::IndexError::new(
+            devmap_store::IndexState::Degraded,
+            msg,
+            Some(devmap_store::RecoveryAction::for_repo_root(&root)),
+        )
+    })?;
+    let Some(store) = store_opt else {
         let expected = devmap_extract::paths::store_path(&root);
-        let remedy = if devmap_extract::main_checkout_of(&root).is_some() {
-            " Run `devmap seed` (or `devmap build --manifest`) in that worktree first."
-        } else {
-            ""
-        };
-        return Err(format!(
-            "repo_path {}: no readable DevMap store at {}. This call will not fall back to \
-another repository.{remedy}",
-            root.display(),
-            expected.display()
-        ));
+        return Err(devmap_store::IndexError::missing_store(&root, &expected));
     };
     Ok(RepositoryRef {
         root,
-        store: devmap_extract::safe_fs::resolve_file_alias(&store)
-            .map_err(|error| format!("unsafe store path {}: {error}", store.display()))?,
+        store: devmap_extract::safe_fs::resolve_file_alias(&store).map_err(|error| {
+            devmap_store::IndexError::new(
+                devmap_store::IndexState::Degraded,
+                format!("unsafe store path {}: {error}", store.display()),
+                None,
+            )
+        })?,
         resolved_from: "repo_path",
     })
 }
@@ -1208,5 +1212,25 @@ mod tests {
             ),
             CacheLookup::Hit(_)
         ));
+    }
+
+    #[test]
+    fn store_for_repo_path_missing_store_returns_typed_index_error() {
+        let dir =
+            std::env::temp_dir().join(format!("devmap-repo-scope-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let err = super::store_for_repo_path(&dir.to_string_lossy())
+            .expect_err("missing store should fail");
+        assert_eq!(err.index_state, devmap_store::IndexState::MissingStore);
+        let recovery = err
+            .recovery_action
+            .as_ref()
+            .expect("missing store must include recovery_action");
+        assert_eq!(recovery.command, "devmap build --manifest");
+        assert!(err.message.contains("devmap build --manifest"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

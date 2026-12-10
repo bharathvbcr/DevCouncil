@@ -3,6 +3,7 @@ pub mod csr;
 pub mod db;
 pub mod delta;
 pub mod edge_index;
+pub mod index_state;
 // The extraction and resolution-reuse caches belong to the *build* path: they
 // need the parsing frontend to produce what they cache. A read-only consumer
 // never touches them.
@@ -51,4 +52,5 @@ pub use extract_cache::{
     extract_scanned_cached, extract_scanned_cached_with_progress, extract_scanned_for_generation,
     extract_tree_cached, extract_tree_cached_with_report,
 };
+pub use index_state::{IndexError, IndexState, RecoveryAction};
 pub use schema::*;

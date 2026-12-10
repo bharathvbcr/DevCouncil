@@ -9706,6 +9706,8 @@ mod tests {
     #[test]
     fn skeleton_context_replaces_directive_and_names_a_list_cut() {
         let report = devmap_query::SkeletonReport {
+            index_state: devmap_query::IndexState::Ready,
+            recovery_action: None,
             file: "pkg/mod.py".into(),
             presence: devmap_query::SkeletonPresence::Indexed,
             items: (0..80)
@@ -9747,6 +9749,8 @@ mod tests {
     #[test]
     fn skeleton_formats_newlines_quotes_and_missing_signatures() {
         let report = devmap_query::SkeletonReport {
+            index_state: devmap_query::IndexState::Ready,
+            recovery_action: None,
             file: "a.py".into(),
             presence: devmap_query::SkeletonPresence::Indexed,
             items: vec![
@@ -9797,6 +9801,8 @@ mod tests {
     #[test]
     fn empty_and_missing_skeleton_envelopes_differ() {
         let missing = format_skeleton_for_hook(&devmap_query::SkeletonReport {
+            index_state: devmap_query::IndexState::Ready,
+            recovery_action: None,
             file: "gone.py".into(),
             presence: devmap_query::SkeletonPresence::NotInIndex,
             items: vec![],
@@ -9809,6 +9815,8 @@ mod tests {
             resolution: devmap_query::ResolutionAvailability::Available,
         });
         let empty = format_skeleton_for_hook(&devmap_query::SkeletonReport {
+            index_state: devmap_query::IndexState::Ready,
+            recovery_action: None,
             file: "empty.py".into(),
             presence: devmap_query::SkeletonPresence::Empty,
             items: vec![],
