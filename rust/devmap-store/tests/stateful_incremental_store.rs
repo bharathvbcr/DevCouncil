@@ -824,7 +824,7 @@ impl HarnessState {
 
                 let analysis = analyze(&extractions, &outcome.result);
                 let (affected_paths, deleted_paths) = if change_state.can_narrow_write
-                    && !reusable.is_empty()
+                    && reused_count > 0
                     && !outcome.produced.is_empty()
                 {
                     (outcome.produced.keys().cloned().collect(), Vec::new())
