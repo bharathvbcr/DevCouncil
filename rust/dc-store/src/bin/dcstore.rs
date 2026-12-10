@@ -320,11 +320,26 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
     match command {
         "work" => match store.workbench_request(required("method")?, required("input")?) {
             Ok(reply) => Ok(reply),
-            Err(error) => Ok(object(&[
-                ("ok", &json_bool(false)),
-                ("code", &quote(error.code)),
-                ("error", &quote(&error.message)),
-            ])),
+            Err(error) => {
+                if let Some(cap) = &error.cap {
+                    let limit = cap.limit.to_string();
+                    let current = cap.current.to_string();
+                    Ok(object(&[
+                        ("ok", &json_bool(false)),
+                        ("code", &quote(error.code)),
+                        ("error", &quote(&error.message)),
+                        ("cap", &quote(cap.cap)),
+                        ("limit", &limit),
+                        ("current", &current),
+                    ]))
+                } else {
+                    Ok(object(&[
+                        ("ok", &json_bool(false)),
+                        ("code", &quote(error.code)),
+                        ("error", &quote(&error.message)),
+                    ]))
+                }
+            }
         },
         "acquire" => {
             let ttl = match flag("ttl-seconds") {
