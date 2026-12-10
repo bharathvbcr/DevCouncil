@@ -8,6 +8,7 @@ pub(crate) struct Args {
     pub(crate) targets: Vec<String>,
     #[arg(short, long, default_value_t = 2000)]
     pub(crate) budget: u32,
+    /// Maximum traversal depth (CLI defaults to 1 for direct callers/callees; MCP `devmap_neighbors` defaults to 3).
     #[arg(long, default_value_t = 1)]
     pub(crate) depth: usize,
     #[arg(long, default_value_t = 0.0)]

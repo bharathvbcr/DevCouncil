@@ -1475,18 +1475,39 @@ fn scope_languages_prop(ranking: &str) -> Value {
     })
 }
 
-/// Symbol kinds a name query may keep. Case is folded later; the schema
-/// accepts the spelling a caller types.
+fn symbol_kind_names() -> Vec<&'static str> {
+    devmap_extract::SymbolKind::ALL
+        .iter()
+        .map(|kind| kind.as_str())
+        .collect()
+}
+
+/// Symbol kinds a name query may keep.
 fn scope_kinds_prop() -> Value {
     json!({
         "type": "array",
-        "items": {"type": "string", "minLength": 1, "maxLength": 64},
+        "items": {
+            "type": "string",
+            "enum": symbol_kind_names(),
+            "minLength": 1,
+            "maxLength": 64
+        },
         "minItems": 1,
         "maxItems": devmap_query::MAX_SCOPE_KINDS,
-        "description": "Restrict the name query to these symbol kinds (`function`, `struct`, \
-    `method`). Matched ignoring case and echoed in canonical spelling. One unknown entry refuses \
+        "description": "Restrict the name query to these symbol kinds (`Function`, `Struct`, \
+    `Method`). Matched ignoring case and echoed in canonical spelling. One unknown entry refuses \
     the call and lists the known kinds. Combined with paths and languages, a symbol must pass all \
     three. total counts only matches that pass."
+    })
+}
+
+fn singular_kind_prop() -> Value {
+    json!({
+        "type": "string",
+        "enum": symbol_kind_names(),
+        "minLength": 1,
+        "maxLength": 64,
+        "description": "One symbol kind (`Function`, `Struct`). Same as a single entry of kinds."
     })
 }
 
@@ -1501,9 +1522,15 @@ fn singular_filter_prop(description: &str) -> Value {
 
 /// Fold `path` / `language` / `kind` into the plural lists serde knows.
 fn fold_name_query_aliases(object: &mut Map<String, Value>) -> Result<(), String> {
+    fold_scope_aliases(object)?;
+    fold_one_alias(object, "kind", "kinds")?;
+    Ok(())
+}
+
+/// Fold `path` / `language` into the plural lists serde knows.
+fn fold_scope_aliases(object: &mut Map<String, Value>) -> Result<(), String> {
     fold_one_alias(object, "path", "paths")?;
     fold_one_alias(object, "language", "languages")?;
-    fold_one_alias(object, "kind", "kinds")?;
     Ok(())
 }
 
@@ -1569,8 +1596,7 @@ scope echoes the filters that were applied, and total counts only matches that p
                     "language": singular_filter_prop(
                         "One language, as the index labels it. Same as a single entry of languages."),
                     "languages": scope_languages_prop("the name query"),
-                    "kind": singular_filter_prop(
-                        "One symbol kind, ignoring case (function, struct). Same as a single entry of kinds."),
+                    "kind": singular_kind_prop(),
                     "kinds": scope_kinds_prop()
                 },
                 "required": ["query"],
@@ -1592,7 +1618,11 @@ says the matches were withheld for confidence rather than absent.",
                         "description": "A plain-language question or description of behaviour."},
                     "budget": budget_prop(2000),
                     "min_confidence": confidence_prop_defaulting(devmap_query::ASK_DEFAULT_MIN_CONFIDENCE),
+                    "path": singular_filter_prop(
+                        "One repository-relative path prefix. Same as a single entry of paths."),
                     "paths": scope_paths_prop("the question"),
+                    "language": singular_filter_prop(
+                        "One language, as the index labels it. Same as a single entry of languages."),
                     "languages": scope_languages_prop("the question")
                 },
                 "required": ["query"],
@@ -1611,7 +1641,7 @@ units are. Each file lists its `units` in line order: \
 the hit with its verbatim source, `qualified_name`, `calls` / `called_by` naming other hits joined \
 by admitted call edges at the same `min_confidence`, and `contained_in` when its lines are already \
 shown by an enclosing hit. Use it for a behaviour question in unfamiliar code; use `devmap_search` \
-for a known name. Pass `paths` / `languages` to rank within one subtree or language; \
+for a known name. Pass `path` / `language` (or `paths` / `languages`) to rank within one subtree or language; \
 `related_tests` is then restricted to it too, and `scope.related_tests_outside_scope` counts what that left out.",
             json!({
                 "type": "object",
@@ -1620,7 +1650,11 @@ for a known name. Pass `paths` / `languages` to rank within one subtree or langu
                         "description": "A plain-language question or description of behaviour."},
                     "budget": budget_prop(2000),
                     "min_confidence": confidence_prop_defaulting(devmap_query::ASK_DEFAULT_MIN_CONFIDENCE),
+                    "path": singular_filter_prop(
+                        "One repository-relative path prefix. Same as a single entry of paths."),
                     "paths": scope_paths_prop("the question"),
+                    "language": singular_filter_prop(
+                        "One language, as the index labels it. Same as a single entry of languages."),
                     "languages": scope_languages_prop("the question")
                 },
                 "required": ["query"],
@@ -1634,7 +1668,7 @@ symbol name. An empty list is complete: read `note` for the inbound edges it lef
                 "type": "object",
                 "properties": {
                     "target": {"type": "string", "maxLength": 4096,
-                        "description": "File path or symbol name."},
+                        "description": "File path or symbol name. Use `file::symbol` to disambiguate duplicate symbol names."},
                     "budget": budget_prop(2000),
                     "min_confidence": confidence_prop(),
                     "min_rung": rung_prop()
@@ -1656,9 +1690,10 @@ describe different graphs.",
                 "type": "object",
                 "properties": {
                     "target": {"type": "string", "maxLength": 4096,
-                        "description": "File path or symbol name."},
+                        "description": "File path or symbol name. Use `file::symbol` to disambiguate duplicate symbol names."},
                     "budget": budget_prop(2000),
                     "depth": depth_prop(3),
+                    "min_confidence": confidence_prop(),
                     "min_rung": rung_prop(),
                     "layers": {"type": "boolean", "default": false,
                         "description": "Also band the reached symbols by hop distance \
@@ -1675,11 +1710,12 @@ is supplied.",
                 "type": "object",
                 "properties": {
                     "from": {"type": "string", "maxLength": 4096,
-                        "description": "Origin symbol or file."},
+                        "description": "Origin symbol or file. Use `file::symbol` to disambiguate duplicate symbol names."},
                     "to": {"type": "string", "maxLength": 4096,
-                        "description": "Optional destination; when set, returns paths between the two."},
+                        "description": "Optional destination symbol or file; when set, returns paths between the two. Use `file::symbol` to disambiguate duplicate symbol names."},
                     "budget": budget_prop(2000),
                     "depth": depth_prop(3),
+                    "min_confidence": confidence_prop(),
                     "min_rung": rung_prop()
                 },
                 "required": ["from"],
@@ -1698,7 +1734,7 @@ underneath the answer.",
                         "items": {"type": "string", "maxLength": 4096},
                         "minItems": 1,
                         "maxItems": devmap_query::MAX_NEIGHBOR_TARGETS,
-                        "description": "Symbols or file paths. More than the maximum is refused, never silently trimmed."
+                        "description": "Symbols or file paths. Use `file::symbol` to disambiguate duplicate symbol names. More than the maximum is refused, never silently trimmed."
                     },
                     // Not `budget_prop`: this is the one tool that spends the
                     // budget more than once, and the shared description says it
@@ -1821,8 +1857,7 @@ writes nothing.",
                     "language": singular_filter_prop(
                         "One language, as the index labels it. Same as a single entry of languages."),
                     "languages": scope_languages_prop("the name query"),
-                    "kind": singular_filter_prop(
-                        "One symbol kind, ignoring case. Same as a single entry of kinds."),
+                    "kind": singular_kind_prop(),
                     "kinds": scope_kinds_prop(),
                     // Bound and default both read from the parser's own
                     // constants: 20 is `protocol::default_explore_limit`, and
@@ -3060,6 +3095,10 @@ pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcComman
         if let Err(reason) = fold_name_query_aliases(&mut object) {
             return Err(RpcError::tool_input(codes::INVALID_PARAMS, reason));
         }
+    } else if matches!(cmd, "ask" | "ask_evidence") {
+        if let Err(reason) = fold_scope_aliases(&mut object) {
+            return Err(RpcError::tool_input(codes::INVALID_PARAMS, reason));
+        }
     }
 
     object.insert("cmd".to_string(), Value::String(cmd.to_string()));
@@ -3185,7 +3224,16 @@ nothing.",
         }
     }
     if let Some(allowed) = rules.get("enum").and_then(Value::as_array) {
-        if !allowed.contains(value) {
+        let matched = if key == "kind" && allowed.iter().any(|v| v.as_str() == Some("Function")) {
+            value.as_str().is_some_and(|s| {
+                allowed
+                    .iter()
+                    .any(|v| v.as_str().is_some_and(|a| a.eq_ignore_ascii_case(s)))
+            })
+        } else {
+            allowed.contains(value)
+        };
+        if !matched {
             let names: Vec<String> = allowed.iter().map(|v| v.to_string()).collect();
             return Err(format!(
                 "{key} must be one of {}, got {value}",
@@ -6079,5 +6127,124 @@ mod cache_open_stat_and_poison_tests {
         let after_mid = slot.get().expect("fresh store after recover_from_poison");
         assert!(!Arc::ptr_eq(&before_mid, &after_mid));
         assert!(!after_mid.is_poisoned());
+    }
+
+    #[test]
+    fn mcp_schemas_publish_symbol_kinds_aliases_confidence_and_disambiguation() {
+        let expected_kinds: Vec<Value> = devmap_extract::SymbolKind::ALL
+            .iter()
+            .map(|k| json!(k.as_str()))
+            .collect();
+
+        for cmd in ["search", "explore"] {
+            let (_, schema) = super::describe(cmd);
+            assert_eq!(
+                schema["properties"]["kinds"]["items"]["enum"],
+                Value::Array(expected_kinds.clone()),
+                "{cmd} kinds.items.enum must match SymbolKind::ALL"
+            );
+            assert_eq!(
+                schema["properties"]["kind"]["enum"],
+                Value::Array(expected_kinds.clone()),
+                "{cmd} kind.enum must match SymbolKind::ALL"
+            );
+        }
+
+        // ask and ask_evidence expose and fold singular path and language aliases.
+        for (tool, cmd) in [
+            ("devmap_ask", "ask"),
+            ("devmap_ask_evidence", "ask_evidence"),
+        ] {
+            let (_, schema) = super::describe(cmd);
+            assert!(
+                schema["properties"]["path"].is_object(),
+                "{tool} missing path"
+            );
+            assert!(
+                schema["properties"]["language"].is_object(),
+                "{tool} missing language"
+            );
+            let parsed = super::to_ipc_command(
+                tool,
+                Some(&json!({
+                    "query": "how routing works",
+                    "path": "src/api",
+                    "language": "rust"
+                })),
+            )
+            .expect("singular aliases on ask/ask_evidence must fold");
+            match parsed {
+                crate::protocol::IpcCommand::Ask {
+                    paths, languages, ..
+                }
+                | crate::protocol::IpcCommand::AskEvidence {
+                    paths, languages, ..
+                } => {
+                    assert_eq!(paths, vec!["src/api".to_string()]);
+                    assert_eq!(languages, vec!["rust".to_string()]);
+                }
+                other => panic!("unexpected command for {tool}: {other:?}"),
+            }
+        }
+
+        // impact and trace expose both min_confidence and min_rung.
+        for (tool, cmd, args) in [
+            (
+                "devmap_impact",
+                "impact",
+                json!({"target": "src/a.rs::f", "min_confidence": 0.7, "min_rung": "high"}),
+            ),
+            (
+                "devmap_trace",
+                "trace",
+                json!({"from": "src/a.rs::f", "to": "src/b.rs::g", "min_confidence": 0.8, "min_rung": "deterministic"}),
+            ),
+        ] {
+            let (_, schema) = super::describe(cmd);
+            assert!(
+                schema["properties"]["min_confidence"].is_object(),
+                "{tool} missing min_confidence"
+            );
+            assert!(
+                schema["properties"]["min_rung"]["enum"].is_array(),
+                "{tool} missing min_rung enum"
+            );
+            let parsed = super::to_ipc_command(tool, Some(&args)).expect("valid impact/trace");
+            match parsed {
+                crate::protocol::IpcCommand::Impact {
+                    min_confidence,
+                    min_rung,
+                    ..
+                } => {
+                    assert!((min_confidence - 0.7).abs() < 1e-6);
+                    assert_eq!(min_rung.as_deref(), Some("high"));
+                }
+                crate::protocol::IpcCommand::Trace {
+                    min_confidence,
+                    min_rung,
+                    ..
+                } => {
+                    assert!((min_confidence - 0.8).abs() < 1e-6);
+                    assert_eq!(min_rung.as_deref(), Some("deterministic"));
+                }
+                other => panic!("unexpected command for {tool}: {other:?}"),
+            }
+        }
+
+        // Traversal targets document file::symbol disambiguation syntax.
+        for (cmd, prop) in [
+            ("deps", "target"),
+            ("impact", "target"),
+            ("trace", "from"),
+            ("trace", "to"),
+            ("neighbors", "targets"),
+        ] {
+            let (_, schema) = super::describe(cmd);
+            let desc = schema["properties"][prop]["description"].as_str().unwrap();
+            assert!(
+                desc.contains("file::symbol"),
+                "{cmd}.{prop} description missing file::symbol: {desc}"
+            );
+        }
     }
 }

@@ -451,6 +451,7 @@ pub(crate) enum Commands {
     /// re-ranks with personalized PageRank over stored call edges. Distinct
     /// from `--semantic` search, which ranks names only.
     Ask(commands::ask::Args),
+    #[command(alias = "dependencies")]
     Deps(commands::deps::Args),
     Impact(commands::impact::Args),
     /// Callers and callees for several targets in one invocation.
@@ -470,6 +471,7 @@ pub(crate) enum Commands {
     /// explained gaps in the unresolved ledger, not dead findings — they do
     /// not appear here. Read `walk_incomplete` before treating an empty or
     /// short list as complete coverage.
+    #[command(aliases = ["dead-symbols", "dead_symbols"])]
     Dead(commands::dead::Args),
     /// Definitions in one file as signature plus span — never the body.
     ///
@@ -544,11 +546,13 @@ pub(crate) enum Commands {
     /// counted under `skipped`, never checked. PATHs are Markdown files or
     /// directory prefixes. An empty list is clean only when `walk_incomplete`
     /// is absent. Exit status is 0 even with findings.
+    #[command(alias = "doc_drift")]
     DocDrift(commands::doc_drift::Args),
     /// Test files reachable through the inbound blast radius of some targets.
     ///
     /// Ranked nearest-first: a budget-trimmed list keeps the tests closest to
     /// the change. Targets that match nothing are named rather than dropped.
+    #[command(aliases = ["affected-tests", "affected_tests"])]
     Affected(commands::affected::Args),
     /// Ask what an unsaved edit would do to the graph, without writing it.
     ///
@@ -1307,5 +1311,50 @@ mod tests {
             commands::tool_label_for_tag("cli_only_probe"),
             "devmap_cli_only_probe"
         );
+    }
+
+    #[test]
+    fn neighbors_keeps_depth_1_and_documents_mcp_depth_3() {
+        let parsed = Cli::try_parse_from(["devmap", "neighbors", "foo"]).unwrap();
+        match parsed.command {
+            Commands::Neighbors(args) => assert_eq!(args.depth, 1),
+            _ => panic!("expected Neighbors"),
+        }
+
+        let mut cmd = Cli::command();
+        let neighbors = cmd
+            .find_subcommand_mut("neighbors")
+            .expect("neighbors subcommand");
+        let help = neighbors.render_long_help().to_string();
+        assert!(
+            help.contains("defaults to 3") && help.contains("devmap_neighbors"),
+            "neighbors --help must document MCP depth 3 difference: {help}"
+        );
+    }
+
+    #[test]
+    fn hidden_mcp_aligned_aliases_parse_without_cluttering_help() {
+        let cases: &[(&[&str], &str)] = &[
+            (&["devmap", "dependencies", "src/lib.rs"], "deps"),
+            (&["devmap", "dead-symbols"], "dead"),
+            (&["devmap", "dead_symbols"], "dead"),
+            (&["devmap", "doc_drift"], "doc_drift"),
+            (&["devmap", "affected-tests", "foo"], "affected"),
+            (&["devmap", "affected_tests", "foo"], "affected"),
+        ];
+        for (argv, expected_tag) in cases {
+            let parsed = Cli::try_parse_from(*argv)
+                .unwrap_or_else(|e| panic!("alias {argv:?} should parse: {e}"));
+            assert_eq!(parsed.command.query_tag(), Some(*expected_tag), "{argv:?}");
+        }
+
+        // Aliases must be hidden from top-level help.
+        let top_help = Cli::command().render_help().to_string();
+        for alias in ["dependencies", "dead-symbols", "affected-tests"] {
+            assert!(
+                !top_help.contains(alias),
+                "hidden alias {alias:?} must not appear in top-level help: {top_help}"
+            );
+        }
     }
 }

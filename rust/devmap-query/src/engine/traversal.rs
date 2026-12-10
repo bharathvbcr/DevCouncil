@@ -384,6 +384,10 @@ pub(super) fn component_note(
     })
 }
 
+/// Maximum number of ambiguous candidates printed in an error message before
+/// truncating with an omitted count.
+pub(super) const MAX_AMBIGUOUS_CANDIDATES: usize = 20;
+
 /// The one rule for a bare name that resolves to several symbols: refuse and
 /// list the candidates. Shared so the store-backed and in-memory engines, and
 /// every verb, cannot disagree about when a name is ambiguous.
@@ -396,9 +400,15 @@ pub(super) fn refuse_ambiguous(target: &str, starts: &[(String, String)]) -> any
         .map(|(symbol, file)| node_id_of(file, symbol))
         .collect();
     if unique.len() > 1 {
-        let candidates: Vec<String> = unique.into_iter().collect();
+        let total = unique.len();
+        let candidates: Vec<String> = unique.into_iter().take(MAX_AMBIGUOUS_CANDIDATES).collect();
+        let omitted = if total > MAX_AMBIGUOUS_CANDIDATES {
+            format!(" (+{} more omitted)", total - MAX_AMBIGUOUS_CANDIDATES)
+        } else {
+            String::new()
+        };
         anyhow::bail!(
-            "ambiguous symbol '{target}'; use an exact ID or file::symbol; candidates: {}",
+            "ambiguous symbol '{target}'; use an exact ID or file::symbol; candidates: {}{omitted}",
             candidates.join(", ")
         );
     }
@@ -872,5 +882,40 @@ mod tests {
             .expect_err("two distinct ids must be refused")
             .to_string();
         assert!(error.contains("a.rs::foo, b.rs::foo"), "{error}");
+    }
+
+    #[test]
+    fn refuse_ambiguous_caps_candidates_at_20_and_reports_omitted_count() {
+        use super::{refuse_ambiguous, MAX_AMBIGUOUS_CANDIDATES};
+        assert_eq!(MAX_AMBIGUOUS_CANDIDATES, 20);
+
+        let exact_20: Vec<(String, String)> = (0..20)
+            .map(|i| ("dup".to_string(), format!("f{i:02}.rs")))
+            .collect();
+        let err_20 = refuse_ambiguous("dup", &exact_20)
+            .expect_err("20 candidates must be refused")
+            .to_string();
+        assert!(
+            !err_20.contains("omitted"),
+            "20 candidates must not be truncated: {err_20}"
+        );
+        assert!(err_20.contains("f19.rs::dup"), "{err_20}");
+
+        let many: Vec<(String, String)> = (0..27)
+            .map(|i| ("dup".to_string(), format!("f{i:02}.rs")))
+            .collect();
+        let err_27 = refuse_ambiguous("dup", &many)
+            .expect_err("27 candidates must be refused")
+            .to_string();
+        assert!(err_27.contains("f00.rs::dup"), "{err_27}");
+        assert!(err_27.contains("f19.rs::dup"), "{err_27}");
+        assert!(
+            !err_27.contains("f20.rs::dup"),
+            "21st candidate must be omitted: {err_27}"
+        );
+        assert!(
+            err_27.contains("(+7 more omitted)"),
+            "expected omitted count suffix: {err_27}"
+        );
     }
 }
