@@ -12,13 +12,15 @@ import (
 const doctorHelp = `devcouncil doctor — which store next_task reads, and what it holds
 
 Usage:
-  devcouncil doctor [--json] [--mcp] [--project-root DIR]
+  devcouncil doctor [--json] [--mcp] [--require-store|--strict] [--project-root DIR]
 
 Reports the task store (the workbench.db config key, default
 .devcouncil/state.sqlite), whether it can be opened, the gate mode, and how many
 ready items it holds: all of them, and how many next_task would offer under the
 gate mode in force (a task with a blocking gap is not offered under enforce).
-Exits 1 when the store cannot be read.
+A missing default task store is reported as uninitialized (exit 0) unless
+workbench.db is explicitly configured or --require-store / --strict is passed.
+Exits 1 when a configured or required store cannot be read.
 
 --mcp also starts each MCP server an agent here is given (this host's
 "devcouncil mcp" and "devmap mcp"), runs initialize and tools/list under a
@@ -34,6 +36,7 @@ type doctorReport struct {
 	Root        string `json:"root"`
 	WorkbenchDB string `json:"workbench_db"`
 	DBOrigin    string `json:"workbench_db_origin"`
+	StoreStatus string `json:"store_status,omitempty"`
 	ConfigPath  string `json:"config_path"`
 	GateMode    string `json:"gate_mode"`
 	// ReadyItems is every ready, unheld item of this repository. Offered is how
@@ -43,6 +46,7 @@ type doctorReport struct {
 	Offered    int      `json:"offered_by_next_task"`
 	Blocked    int      `json:"blocked_by_gaps"`
 	NextTask   string   `json:"next_task,omitempty"`
+	Notes      []string `json:"notes,omitempty"`
 	Problems   []string `json:"problems,omitempty"`
 	// MCP is present only under --mcp.
 	MCP []mcpProbe `json:"mcp,omitempty"`
@@ -51,6 +55,7 @@ type doctorReport struct {
 func runDoctor(args []string) int {
 	jsonOut := false
 	probeMCP := false
+	requireStore := false
 	root := ""
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -61,6 +66,8 @@ func runDoctor(args []string) int {
 			jsonOut = true
 		case "--mcp":
 			probeMCP = true
+		case "--require-store", "--strict":
+			requireStore = true
 		case "--project-root":
 			i++
 			r, ok := projectRootFlag(args, i)
@@ -78,7 +85,7 @@ func runDoctor(args []string) int {
 		console.Errorf("doctor: %v\n", err)
 		return 2
 	}
-	report := inspectStore(root)
+	report := inspectStore(root, requireStore)
 	if probeMCP {
 		report.MCP = probeMCPServers(console.Context(), root)
 		for _, p := range report.MCP {
@@ -101,13 +108,14 @@ func runDoctor(args []string) int {
 	return 0
 }
 
-// inspectStore asks the store the questions next_task depends on. Every
-// question that cannot be answered is a problem, never a zero.
-func inspectStore(root string) doctorReport {
+// inspectStore asks the store the questions next_task depends on. Hard errors
+// populate Problems and set OK false; an absent default store is reported as
+// uninitialized unless explicitly configured or requireStore is set.
+func inspectStore(root string, requireStore bool) doctorReport {
 	snap := gatescfg.Resolve(root)
 	report := doctorReport{
 		Root: root, WorkbenchDB: gatescfg.DefaultWorkbenchDB(root), DBOrigin: gatescfg.OriginDefault,
-		ConfigPath: snap.ConfigPath, GateMode: snap.VerificationMode,
+		StoreStatus: "error", ConfigPath: snap.ConfigPath, GateMode: snap.VerificationMode,
 	}
 	if snap.Error != "" {
 		report.Problems = append(report.Problems, "gate config: "+snap.Error)
@@ -119,7 +127,17 @@ func inspectStore(root string) doctorReport {
 		return report
 	}
 	if _, err := os.Stat(loc.Path); err != nil {
-		report.Problems = append(report.Problems, fmt.Sprintf("no task store at %s (create a task with `devcouncil task create`)", loc.Path))
+		if os.IsNotExist(err) && loc.Origin == gatescfg.OriginDefault && !requireStore {
+			report.StoreStatus = "uninitialized"
+			report.Notes = append(report.Notes, fmt.Sprintf("task store not initialized at %s (create a task with `devcouncil task create`)", loc.Path))
+			report.OK = len(report.Problems) == 0
+			return report
+		}
+		if os.IsNotExist(err) {
+			report.Problems = append(report.Problems, fmt.Sprintf("no task store at %s (create a task with `devcouncil task create`)", loc.Path))
+		} else {
+			report.Problems = append(report.Problems, fmt.Sprintf("task store at %s cannot be read: %v", loc.Path, err))
+		}
 		return report
 	}
 	client := dcstoreClient(root, loc.Path)
@@ -154,14 +172,19 @@ func inspectStore(root string) doctorReport {
 	if len(offered) > 0 {
 		report.NextTask = offered[0].ID
 	}
+	report.StoreStatus = "ok"
 	report.OK = len(report.Problems) == 0
 	return report
 }
 
 func printDoctor(r doctorReport) {
-	console.Printf("task store:   %s (%s)\n", r.WorkbenchDB, r.DBOrigin)
+	if r.StoreStatus != "" && r.StoreStatus != "ok" {
+		console.Printf("task store:   %s (%s, %s)\n", r.WorkbenchDB, r.DBOrigin, r.StoreStatus)
+	} else {
+		console.Printf("task store:   %s (%s)\n", r.WorkbenchDB, r.DBOrigin)
+	}
 	console.Printf("gate mode:    %s\n", r.GateMode)
-	if r.ReadyItems > 0 || r.OK {
+	if r.StoreStatus == "ok" || r.ReadyItems > 0 {
 		console.Printf("ready items:  %d (%d offered by next_task under %s, %d blocked by gaps)\n",
 			r.ReadyItems, r.Offered, r.GateMode, r.Blocked)
 		if r.NextTask != "" {
@@ -178,6 +201,9 @@ func printDoctor(r doctorReport) {
 				console.Printf("               stderr: %s\n", p.Stderr)
 			}
 		}
+	}
+	for _, n := range r.Notes {
+		console.Printf("note:         %s\n", n)
 	}
 	for _, p := range r.Problems {
 		console.Printf("problem:      %s\n", p)

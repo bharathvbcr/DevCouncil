@@ -16,20 +16,25 @@ fn devmap() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_devmap"))
 }
 
-fn json(root: &Path, args: &[&str]) -> serde_json::Value {
+fn json_with_status(root: &Path, args: &[&str]) -> (std::process::ExitStatus, serde_json::Value) {
     let out = Command::new(devmap())
         .args(args)
         .current_dir(root)
         .output()
         .unwrap_or_else(|error| panic!("devmap {args:?}: {error}"));
     let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|error| panic!("devmap {args:?} stdout is not JSON ({error}): {stdout}"));
+    (out.status, parsed)
+}
+
+fn json(root: &Path, args: &[&str]) -> serde_json::Value {
+    let (status, parsed) = json_with_status(root, args);
     assert!(
-        out.status.success(),
-        "devmap {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
+        status.success(),
+        "devmap {args:?} failed ({status}): {parsed}"
     );
-    serde_json::from_str(stdout.trim())
-        .unwrap_or_else(|error| panic!("devmap {args:?} stdout is not JSON ({error}): {stdout}"))
+    parsed
 }
 
 fn fixture(name: &str) -> PathBuf {
@@ -92,7 +97,17 @@ fn doctor_counts_edges_whose_confidence_contradicts_their_evidence() {
         .unwrap();
     assert!(changed >= 1, "the fixture must hold a resolved call edge");
 
-    let tampered = json(&root, &["--json", "doctor"]);
+    let (tampered_status, tampered) = json_with_status(&root, &["--json", "doctor"]);
+    assert_eq!(
+        tampered_status.code(),
+        Some(1),
+        "edge_confidence_mismatches > 0 must exit 1: {tampered}"
+    );
+    assert_eq!(
+        tampered["ok"],
+        serde_json::json!(false),
+        "ok must be false on edge_confidence_mismatches > 0: {tampered}"
+    );
     assert_eq!(
         tampered["edge_confidence_mismatches"],
         serde_json::json!(changed),
@@ -141,4 +156,85 @@ fn doctor_without_a_store_reports_the_edges_check_as_unknown_and_creates_nothing
     );
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn doctor_resolves_stacked_worktree_lease_without_false_warning() {
+    let base = fixture("stacked");
+    let main = base.join("main");
+    std::fs::create_dir_all(&main).unwrap();
+
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    git(&main, &["init", "-b", "main"]);
+    std::fs::write(main.join("lib.py"), "def helper():\n    return 42\n").unwrap();
+    git(&main, &["add", "."]);
+    git(&main, &["commit", "-m", "init"]);
+
+    let build = Command::new(devmap())
+        .args(["build", "."])
+        .current_dir(&main)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let wt = base.join("wt");
+    git(
+        &main,
+        &["worktree", "add", "-b", "feature", wt.to_str().unwrap()],
+    );
+
+    let seed = Command::new(devmap())
+        .args(["seed", "--stacked", "--from", main.to_str().unwrap()])
+        .current_dir(&wt)
+        .output()
+        .unwrap();
+    assert!(
+        seed.status.success(),
+        "seed --stacked failed: {}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+    assert!(
+        devmap_extract::paths::stack_lease_path(&wt).is_file(),
+        "expected stack_lease.json in stacked worktree"
+    );
+    assert!(
+        !devmap_extract::paths::store_path(&wt).exists(),
+        "stacked worktree should not have a local devmap.sqlite"
+    );
+
+    let payload = json(&wt, &["--json", "doctor"]);
+    assert_eq!(
+        payload["edge_confidence_mismatches"], 0,
+        "stacked worktree must inspect base store via stack_lease.json: {payload}"
+    );
+    assert!(
+        payload["edge_confidence_warning"].is_null(),
+        "valid stacked worktree must emit no edge_confidence_warning: {payload}"
+    );
+    assert!(
+        !devmap_extract::paths::store_path(&wt).exists(),
+        "doctor must remain strictly read-only"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
 }

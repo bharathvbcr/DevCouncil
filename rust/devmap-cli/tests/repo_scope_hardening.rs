@@ -127,12 +127,19 @@ fn install_plugin(home: &Path, version: &str, enabled: bool) -> PathBuf {
 
 fn doctor_payload(home: &Path, cwd: &Path) -> Value {
     let out = run_in(cwd, &["--json", "doctor"], Some(home));
-    assert!(
-        out.status.success(),
-        "{}",
+    let payload = one_json(&out, "doctor");
+    let expected_code = if payload["ok"].as_bool() == Some(true) {
+        0
+    } else {
+        1
+    };
+    assert_eq!(
+        out.status.code(),
+        Some(expected_code),
+        "doctor exit status must match report.ok: {payload} / {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    one_json(&out, "doctor")
+    payload
 }
 
 /// The genuine duplicate: one host — Claude Code — loading a user-scope
@@ -238,7 +245,7 @@ fn a_leftover_cache_version_is_neither_a_registration_nor_a_warning() {
 #[test]
 fn doctor_warns_when_home_devcouncil_exists_without_a_store() {
     let home = scratch("doc-empty-home");
-    std::fs::create_dir_all(home.join(".devcouncil")).unwrap();
+    std::fs::create_dir_all(home.join(".devcouncil/codeintel")).unwrap();
     let cwd = scratch("doc-empty-cwd");
     let out = run_in(&cwd, &["--json", "doctor"], Some(&home));
     assert!(
@@ -252,8 +259,8 @@ fn doctor_warns_when_home_devcouncil_exists_without_a_store() {
         .and_then(Value::as_str)
         .unwrap_or("");
     assert!(
-        warning.contains(".devcouncil"),
-        "must warn about ~/.devcouncil without a store: {payload}"
+        warning.contains(".devcouncil/codeintel"),
+        "must warn about orphaned ~/.devcouncil/codeintel without a store: {payload}"
     );
 }
 

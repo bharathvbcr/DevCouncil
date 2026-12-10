@@ -25,22 +25,42 @@ fn devmap_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_devmap"))
 }
 
-fn doctor_with_home(home: &Path, cwd: &Path) -> Value {
-    let out = Command::new(devmap_bin())
-        .args(["--json", "doctor"])
+fn doctor_run(home: &Path, cwd: &Path, extra_args: &[&str]) -> (std::process::ExitStatus, Value) {
+    let mut cmd = Command::new(devmap_bin());
+    cmd.args(["--json", "doctor"])
+        .args(extra_args)
         .current_dir(cwd)
         .env("HOME", home)
         .env_remove("CLAUDE_CONFIG_DIR")
-        .env_remove("DEVMAP_HOME")
-        .output()
-        .expect("doctor runs");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+        .env_remove("DEVMAP_HOME");
+    let out = cmd.output().expect("doctor runs");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    serde_json::from_str(stdout.lines().next().unwrap()).expect("doctor json")
+    let payload: Value = serde_json::from_str(stdout.lines().next().unwrap_or_else(|| {
+        panic!(
+            "doctor produced no JSON stdout (status={}, stderr={})",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }))
+    .expect("doctor json");
+    (out.status, payload)
+}
+
+fn doctor_with_home(home: &Path, cwd: &Path) -> Value {
+    let (status, payload) = doctor_run(home, cwd, &[]);
+    assert!(status.success(), "expected exit 0, got {status}: {payload}");
+    payload
+}
+
+fn doctor_with_home_failing(home: &Path, cwd: &Path) -> Value {
+    let (status, payload) = doctor_run(home, cwd, &[]);
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "expected exit 1 on error diagnostic, got {status}: {payload}"
+    );
+    assert_eq!(payload["ok"], serde_json::json!(false), "{payload}");
+    payload
 }
 
 /// Record `dir` as Claude Code's active Dev Map plugin install. Only the
@@ -117,7 +137,7 @@ fn an_unreadable_install_record_is_reported_not_skipped() {
         "{not json",
     )
     .unwrap();
-    let payload = doctor_with_home(&home, &cwd);
+    let payload = doctor_with_home_failing(&home, &cwd);
     let warning = payload["plugin_warning"].as_str().unwrap_or("");
     assert!(
         warning.contains("unchecked") && warning.contains("installed_plugins.json"),
@@ -196,7 +216,7 @@ fn plugin_dir_missing_hooks_is_reported() {
     record_install(&home, &plugin);
     // Marketplace-only layout: no hooks/hooks.json, no .mcp.json.
     fs::write(plugin.join("README.md"), "stale").unwrap();
-    let payload = doctor_with_home(&home, &cwd);
+    let payload = doctor_with_home_failing(&home, &cwd);
     let warning = payload["plugin_warning"].as_str().unwrap_or("");
     assert!(
         warning.contains("missing hooks") || warning.contains("malformed"),
@@ -219,7 +239,7 @@ fn plugin_version_mismatch_is_reported() {
     )
     .unwrap();
     fs::write(plugin.join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
-    let payload = doctor_with_home(&home, &cwd);
+    let payload = doctor_with_home_failing(&home, &cwd);
     let warning = payload["plugin_warning"].as_str().unwrap_or("");
     assert!(
         warning.contains("does not match binary") || warning.contains("0.0.1"),
@@ -260,7 +280,7 @@ fn an_agent_whose_tool_list_excludes_devmap_is_named() {
     let user = write_agent(
         &home.join(".claude/agents"),
         "code-editor",
-        "tools: Read, Edit, Write, Grep, Glob, Bash\n",
+        "tools: Read, Edit, Write, Grep, Glob\n",
     );
     let project = write_agent(
         &cwd.join(".claude/agents"),
@@ -367,14 +387,14 @@ fn a_gitpulse_grant_is_a_gap_and_a_devmap_denial_is_an_opt_out() {
     let gitpulse_only = write_agent(
         &agents,
         "gitpulse-only",
-        "tools: Read, mcp__plugin_gitpulse_gitpulse__gitpulse_insights\n",
+        "tools: Read, Grep, mcp__plugin_gitpulse_gitpulse__gitpulse_insights\n",
     );
     let waylode_only = write_agent(
         &agents,
         "waylode-only",
-        "tools: Read, mcp__plugin_waylode_waylode__waylode_insights\n",
+        "tools: Read, Grep, mcp__plugin_waylode_waylode__waylode_insights\n",
     );
-    let researcher = write_agent(&agents, "researcher", "tools: WebFetch, Read\n");
+    let researcher = write_agent(&agents, "researcher", "tools: WebFetch, Read, Grep\n");
     let payload = doctor_with_home(&home, &cwd);
     let warning = payload["agent_tools_warning"].as_str().unwrap_or("");
     for path in [&gitpulse_only, &waylode_only, &researcher] {
@@ -393,7 +413,7 @@ fn a_gitpulse_grant_is_a_gap_and_a_devmap_denial_is_an_opt_out() {
     write_agent(
         &agents,
         "researcher",
-        &format!("tools: WebFetch, Read\n{opt_out}\n"),
+        &format!("tools: WebFetch, Read, Grep\n{opt_out}\n"),
     );
     let payload = doctor_with_home(&home, &cwd);
     let warning = payload["agent_tools_warning"].as_str().unwrap_or("");
@@ -474,7 +494,7 @@ fn doctor_reports_a_linked_hooks_directory() {
     assert!(clean["hooks_marker_dir_warning"].is_null(), "{clean}");
     std::os::unix::fs::symlink(&victim, &hooks).unwrap();
 
-    let report = doctor_with_home(&home, &repo);
+    let report = doctor_with_home_failing(&home, &repo);
     let warning = report["hooks_marker_dir_warning"].as_str().unwrap_or("");
     assert!(
         warning.contains("hooks") && warning.contains("are refused"),
@@ -500,7 +520,7 @@ fn doctor_reports_a_linked_hooks_directory_through_symlink() {
     let _ = fs::remove_dir_all(&link);
     std::os::unix::fs::symlink(&repo, &link).unwrap();
 
-    let report = doctor_with_home(&home, &link);
+    let report = doctor_with_home_failing(&home, &link);
     let warning = report["hooks_marker_dir_warning"].as_str().unwrap_or("");
     assert!(
         warning.contains("hooks") && warning.contains("are refused"),
@@ -509,4 +529,106 @@ fn doctor_reports_a_linked_hooks_directory_through_symlink() {
     let _ = fs::remove_file(&link);
     let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn home_devcouncil_config_yaml_and_non_code_or_bash_agents_do_not_warn() {
+    let home = scratch("home-clean-false-pos");
+    let cwd = scratch("cwd-clean-false-pos");
+    fs::create_dir_all(home.join(".devcouncil")).unwrap();
+    fs::write(home.join(".devcouncil/config.yaml"), "mode: advisory\n").unwrap();
+    let agents = home.join(".claude/agents");
+    write_agent(&agents, "web-researcher", "tools: WebFetch, Read\n");
+    write_agent(
+        &agents,
+        "cli-coder",
+        "tools: Read, Edit, Write, Grep, Glob, Bash\n",
+    );
+
+    let (status, payload) = doctor_run(&home, &cwd, &[]);
+    assert!(status.success(), "expected exit 0: {payload}");
+    assert!(
+        payload["stray_state_warning"].is_null(),
+        "valid $HOME/.devcouncil/config.yaml must not warn: {payload}"
+    );
+    assert!(
+        payload["agent_tools_warning"].is_null(),
+        "non-code and Bash agents must not warn: {payload}"
+    );
+    assert_eq!(
+        payload["agent_tool_gaps"],
+        serde_json::json!([]),
+        "{payload}"
+    );
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&cwd);
+}
+
+#[test]
+fn disabled_claude_plugin_emits_no_active_warning_and_exits_zero() {
+    let home = scratch("home-disabled-plugin");
+    let cwd = scratch("cwd-disabled-plugin");
+    let plugin = home.join(".claude/plugins/cache/devmap-local/devmap/0.0.1");
+    fs::create_dir_all(&plugin).unwrap();
+    // Malformed + mismatched plugin, but explicitly disabled in settings.json.
+    record_install(&home, &plugin);
+    fs::write(
+        home.join(".claude/settings.json"),
+        serde_json::json!({"enabledPlugins": {"devmap@devmap-local": false}}).to_string(),
+    )
+    .unwrap();
+
+    let (status, payload) = doctor_run(&home, &cwd, &[]);
+    assert!(status.success(), "disabled plugin must exit 0: {payload}");
+    assert!(
+        payload["plugin_warning"].is_null(),
+        "disabled plugin must not emit active plugin warning: {payload}"
+    );
+    let cleanup = payload["plugin_cleanup_note"].as_str().unwrap_or("");
+    assert!(
+        cleanup.contains("disabled"),
+        "expected cleanup note mentioning disabled plugin: {payload}"
+    );
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&cwd);
+}
+
+#[test]
+fn codex_hooks_trust_warning_carries_codex_remedy_and_fails_only_under_strict() {
+    let home = scratch("home-codex-trust");
+    let cwd = scratch("cwd-codex-trust");
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    fs::write(
+        home.join(".codex/config.toml"),
+        "[hooks.trust]\n\"/nonexistent/path/hooks.json\" = true\n",
+    )
+    .unwrap();
+
+    let (status, payload) = doctor_run(&home, &cwd, &[]);
+    assert!(
+        status.success(),
+        "Codex hooks.trust warning should exit 0 without --strict: {payload}"
+    );
+    let diags = payload["diagnostics"]
+        .as_array()
+        .expect("diagnostics array");
+    let codex_diag = diags
+        .iter()
+        .find(|d| d["check"] == "codex_hooks_trust")
+        .unwrap_or_else(|| panic!("expected codex_hooks_trust diagnostic: {payload}"));
+    assert_eq!(codex_diag["severity"], "warning");
+    let remedy = codex_diag["remedy"].as_str().unwrap_or("");
+    assert!(
+        remedy.contains(".codex/config.toml") && !remedy.contains("devmap claude plugin"),
+        "expected Codex-specific remedy: {codex_diag}"
+    );
+
+    let (strict_status, strict_payload) = doctor_run(&home, &cwd, &["--strict"]);
+    assert_eq!(
+        strict_status.code(),
+        Some(1),
+        "expected --strict to exit 1 on warning: {strict_payload}"
+    );
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&cwd);
 }

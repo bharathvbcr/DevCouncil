@@ -146,7 +146,7 @@ Usage:
   devcouncil review list --task ID [--criterion AC] [--json] [--project-root DIR]
                                    Independent reviews that prove llm_review criteria; record is the
                                    harness's (refused in agent shells)
-  devcouncil doctor [--json] [--mcp] [--project-root DIR]
+  devcouncil doctor [--json] [--mcp] [--require-store|--strict] [--project-root DIR]
                                    Which store next_task reads, and how many ready items it holds;
                                    --mcp also starts each MCP server and times its handshake and tools/list
   devcouncil tool list [--json]

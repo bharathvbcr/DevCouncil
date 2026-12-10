@@ -153,14 +153,27 @@ fn read_bounded(path: &Path) -> std::io::Result<String> {
     Ok(text)
 }
 
+/// Tools whose presence means an agent is configured to navigate source code
+/// by text/path search and therefore benefits from DevMap MCP access.
+fn is_code_navigation_tool(entry: &str) -> bool {
+    matches!(entry, "Grep" | "Glob")
+}
+
+/// A CLI-first agent with `Bash` (or scoped `Bash(...)`) can invoke `devmap`
+/// directly from the shell and does not need MCP tool grants.
+fn is_bash_tool(entry: &str) -> bool {
+    entry == "Bash" || entry.starts_with("Bash(")
+}
+
 /// Why this agent definition cannot reach DevMap, or `None` when it can or
 /// was written not to.
 ///
-/// The failure this exists for is an allowlist that forgot DevMap. An agent
-/// that removes DevMap in `disallowedTools` said so on purpose — a docs or web
-/// researcher has no code to navigate — and warning about it on every run
-/// would leave a warning nobody can clear. With no `tools` field the agent
-/// inherits every tool the session has, which includes DevMap.
+/// The failure this exists for is an allowlist that requests code-navigation
+/// tools (`Grep` or `Glob`) without DevMap access. Non-code agents (e.g.
+/// `WebFetch`, `Read`-only docs/memory agents) and CLI-first `Bash` agents
+/// are excluded, as are agents that explicitly remove DevMap in
+/// `disallowedTools`. With no `tools` field the agent inherits every tool the
+/// session has, which includes DevMap.
 fn grant_gap(text: &str) -> Option<String> {
     let frontmatter = frontmatter(text)?;
     if list_field(frontmatter, "disallowedTools")
@@ -171,11 +184,14 @@ fn grant_gap(text: &str) -> Option<String> {
     let tools = list_field(frontmatter, "tools")?;
     if tools
         .iter()
-        .any(|entry| entry == "*" || grants_devmap(entry))
+        .any(|entry| entry == "*" || grants_devmap(entry) || is_bash_tool(entry))
     {
         return None;
     }
-    Some("its `tools:` list names no DevMap tool".to_string())
+    if !tools.iter().any(|entry| is_code_navigation_tool(entry)) {
+        return None;
+    }
+    Some("its `tools:` list names code-navigation tools without DevMap".to_string())
 }
 
 /// The `---`-delimited block a definition opens with, or `None` without one.
@@ -320,28 +336,41 @@ mod tests {
 
     #[test]
     fn an_explicit_list_without_devmap_is_a_gap() {
-        assert!(gap("tools: Read, Edit, Write, Grep, Glob, Bash\n").is_some());
+        assert!(gap("tools: Read, Edit, Write, Grep, Glob\n").is_some());
         assert!(gap("tools: [Read, Grep]\n").is_some());
         assert!(gap("tools:\n  - Read\n  - Grep\n").is_some());
+        assert!(gap("tools: Glob\n").is_some());
+    }
+
+    #[test]
+    fn non_code_and_bash_agents_are_not_gaps() {
+        assert_eq!(gap("tools: Read, WebFetch\n"), None);
+        assert_eq!(gap("tools: WebSearch, WebFetch\n"), None);
+        assert_eq!(gap("tools: Read, Write\n"), None);
+        assert_eq!(gap("tools: Bash\n"), None);
+        assert_eq!(gap("tools: Read, Edit, Write, Grep, Glob, Bash\n"), None);
+        assert_eq!(gap("tools: Read, Grep, Bash(devmap *)\n"), None);
     }
 
     #[test]
     fn no_list_or_a_devmap_grant_is_not_a_gap() {
         assert_eq!(gap("model: opus\n"), None);
         assert_eq!(gap("tools: *\n"), None);
-        assert_eq!(gap("tools: Read, mcp__plugin_devmap_devmap\n"), None);
-        assert_eq!(gap("tools: Read, mcp__devmap__*\n"), None);
+        assert_eq!(gap("tools: Read, Grep, mcp__plugin_devmap_devmap\n"), None);
+        assert_eq!(gap("tools: Read, Grep, mcp__devmap__*\n"), None);
         assert_eq!(
-            gap("tools:\n  - Read\n  - mcp__devmap__devmap_search\n"),
+            gap("tools:\n  - Read\n  - Grep\n  - mcp__devmap__devmap_search\n"),
             None
         );
         assert_eq!(
-            gap("tools: Read,\n  mcp__plugin_gitpulse_gitpulse__devmap_impact\nmodel: opus\n"),
+            gap(
+                "tools: Read, Grep,\n  mcp__plugin_gitpulse_gitpulse__devmap_impact\nmodel: opus\n"
+            ),
             None
         );
         // The Waylode plugin serves the same tools under its own name.
         assert_eq!(
-            gap("tools: Read,\n  mcp__plugin_waylode_waylode__devmap_impact\nmodel: opus\n"),
+            gap("tools: Read, Grep,\n  mcp__plugin_waylode_waylode__devmap_impact\nmodel: opus\n"),
             None
         );
     }
@@ -350,9 +379,12 @@ mod tests {
     fn the_waylode_plugin_is_a_namesake_not_a_devmap_remedy() {
         // Same rule as its predecessor: the server whole, or one of its own
         // tools, is not DevMap.
-        assert!(gap("tools: Read, mcp__plugin_waylode_waylode\n").is_some());
-        assert!(gap("tools: mcp__plugin_waylode_waylode__waylode_insights\n").is_some());
-        assert!(gap("tools: Read\ndisallowedTools: Bash, mcp__plugin_waylode_waylode\n").is_some());
+        assert!(gap("tools: Read, Grep, mcp__plugin_waylode_waylode\n").is_some());
+        assert!(gap("tools: Grep, mcp__plugin_waylode_waylode__waylode_insights\n").is_some());
+        assert!(
+            gap("tools: Read, Grep\ndisallowedTools: Bash, mcp__plugin_waylode_waylode\n")
+                .is_some()
+        );
         assert!(!remedy_entries().contains("waylode"));
     }
 
@@ -360,29 +392,30 @@ mod tests {
     fn a_namesake_that_is_not_devmap_is_still_a_gap() {
         // The gitpulse server whole is not a DevMap remedy, and a gitpulse
         // tool is not a devmap tool.
-        assert!(gap("tools: Read, mcp__plugin_gitpulse_gitpulse\n").is_some());
-        assert!(gap("tools: mcp__plugin_gitpulse_gitpulse__gitpulse_insights\n").is_some());
+        assert!(gap("tools: Read, Grep, mcp__plugin_gitpulse_gitpulse\n").is_some());
+        assert!(gap("tools: Grep, mcp__plugin_gitpulse_gitpulse__gitpulse_insights\n").is_some());
         // A server whose name merely starts with devmap's is another server.
-        assert!(gap("tools: mcp__devmapx__devmap_search, mcp__devmapx\n").is_some());
+        assert!(gap("tools: Grep, mcp__devmapx__devmap_search, mcp__devmapx\n").is_some());
         // `tools` must be the key itself, not a key that starts with it.
-        assert_eq!(gap("toolset: Read\n"), None);
+        assert_eq!(gap("toolset: Read, Grep\n"), None);
     }
 
     #[test]
     fn an_explicit_devmap_denial_is_a_deliberate_opt_out() {
         assert_eq!(
-            gap("tools: Read, WebFetch\ndisallowedTools: mcp__*\n"),
+            gap("tools: Read, Grep, WebFetch\ndisallowedTools: mcp__*\n"),
             None
         );
         assert_eq!(
-            gap("tools: Read\ndisallowedTools: mcp__plugin_devmap_devmap__*\n"),
+            gap("tools: Read, Grep\ndisallowedTools: mcp__plugin_devmap_devmap__*\n"),
             None
         );
         // Denying something else is not an opt-out of DevMap.
         assert!(
-            gap("tools: Read\ndisallowedTools: Bash, mcp__plugin_gitpulse_gitpulse\n").is_some()
+            gap("tools: Read, Grep\ndisallowedTools: Bash, mcp__plugin_gitpulse_gitpulse\n")
+                .is_some()
         );
-        assert!(gap("tools: Read\ndisallowedTools: Bash\n").is_some());
+        assert!(gap("tools: Read, Grep\ndisallowedTools: Bash\n").is_some());
     }
 
     #[test]

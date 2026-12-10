@@ -22,8 +22,13 @@ fn scratch(name: &str) -> PathBuf {
     root
 }
 
-/// `devmap doctor` with `CLAUDE_CONFIG_DIR` set to `config_dir` (or removed).
-fn doctor(home: &Path, cwd: &Path, config_dir: Option<&str>) -> Value {
+/// `devmap doctor` with `CLAUDE_CONFIG_DIR` set to `config_dir` (or removed),
+/// returning both the exit status and parsed JSON report.
+fn doctor_with_status(
+    home: &Path,
+    cwd: &Path,
+    config_dir: Option<&str>,
+) -> (std::process::ExitStatus, Value) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_devmap"));
     command
         .args(["--json", "doctor"])
@@ -35,13 +40,17 @@ fn doctor(home: &Path, cwd: &Path, config_dir: Option<&str>) -> Value {
         None => command.env_remove("CLAUDE_CONFIG_DIR"),
     };
     let out = command.output().expect("doctor runs");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    serde_json::from_str(stdout.lines().next().unwrap()).expect("doctor json")
+    let payload = serde_json::from_str(stdout.lines().next().unwrap()).expect("doctor json");
+    (out.status, payload)
+}
+
+/// `devmap doctor` with `CLAUDE_CONFIG_DIR` set to `config_dir` (or removed),
+/// asserting a clean (exit 0) run.
+fn doctor(home: &Path, cwd: &Path, config_dir: Option<&str>) -> Value {
+    let (status, payload) = doctor_with_status(home, cwd, config_dir);
+    assert!(status.success(), "expected exit 0, got {status}: {payload}");
+    payload
 }
 
 fn register_mcp(config: &Path) {
@@ -141,7 +150,15 @@ fn an_enabled_plugin_that_ships_hooks_clears_the_warning() {
         r#"{"enabledPlugins":{"devmap@devmap-local":true}}"#,
     )
     .unwrap();
-    let payload = doctor(&home, &cwd, Some(profile.to_str().unwrap()));
+    // The synthetic 0.0.1 plugin lacks a matching plugin manifest so doctor
+    // exits 1 for the active plugin health error while still clearing the
+    // profile_hooks_warning.
+    let (status, payload) = doctor_with_status(&home, &cwd, Some(profile.to_str().unwrap()));
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "broken plugin fixture exits 1: {payload}"
+    );
     assert_eq!(warning(&payload), None);
 }
 
@@ -248,8 +265,13 @@ fn a_plugin_without_a_session_end_hook_is_warned_about_and_a_bad_one_is_unchecke
             r#"{"enabledPlugins":{"devmap@devmap-local":true}}"#,
         )
         .unwrap();
-        let text = warning(&doctor(&home, &cwd, Some(profile.to_str().unwrap())))
-            .unwrap_or_else(|| panic!("{body}: expected a warning"));
+        let (status, payload) = doctor_with_status(&home, &cwd, Some(profile.to_str().unwrap()));
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "{body}: broken plugin fixture exits 1: {payload}"
+        );
+        let text = warning(&payload).unwrap_or_else(|| panic!("{body}: expected a warning"));
         assert!(text.contains(expect), "{body}: {text}");
     }
 }
@@ -389,7 +411,12 @@ fn an_enabled_plugin_with_the_old_matcher_is_outdated() {
         r#"{"enabledPlugins":{"devmap@devmap-local":true}}"#,
     )
     .unwrap();
-    let payload = doctor(&home, &cwd, Some(profile.to_str().unwrap()));
+    let (status, payload) = doctor_with_status(&home, &cwd, Some(profile.to_str().unwrap()));
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "version-mismatched 0.0.1 plugin fixture exits 1: {payload}"
+    );
     let text = matcher_warning(&payload).expect("the plugin's hooks.json is outdated");
     assert!(
         text.contains("outdated") && text.contains("hooks.json"),
