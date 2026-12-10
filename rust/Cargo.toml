@@ -13,6 +13,7 @@ members = [
     "dc-parity",
     "dc-regress",
     "dc-regress-store",
+    "mcp-negotiation",
     "devmap-extract",
     "devmap-resolve",
     "devmap-analyze",

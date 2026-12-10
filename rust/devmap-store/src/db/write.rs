@@ -669,7 +669,12 @@ impl Store {
             let stored: i64 = tx
                 .prepare_cached("SELECT COUNT(*) FROM payload_nodes WHERE payload_id = ?1")?
                 .query_row(params![payload_id], |row| row.get(0))?;
-            if usize::try_from(stored).ok() == Some(extraction.symbols.len()) {
+            let stored_routes: i64 = tx
+                .prepare_cached("SELECT COUNT(*) FROM payload_routes WHERE payload_id = ?1")?
+                .query_row(params![payload_id], |row| row.get(0))?;
+            if usize::try_from(stored).ok() == Some(extraction.symbols.len())
+                && usize::try_from(stored_routes).ok() == Some(extraction.routes.len())
+            {
                 return Ok(());
             }
             Self::delete_payload_rows(tx, payload_id)?;
@@ -776,6 +781,31 @@ impl Store {
                 lit.value,
                 lit.enclosing_qualified_name,
                 lit.enclosing_name,
+            ])?;
+        }
+        for (ord_in_file, route) in extraction.routes.iter().enumerate() {
+            let node_id = route.node_id(&extraction.file_path);
+            let middleware_json = super::serialize_route_middleware(route.middleware.as_deref())?;
+            tx.prepare_cached(
+                "INSERT INTO payload_routes
+                    (payload_id, ord_in_file, node_id, path_pattern, http_method,
+                     framework, span_start, span_end, middleware_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?
+            .execute(params![
+                payload_id,
+                ord_in_file as i64,
+                node_id,
+                route.path_pattern,
+                route.http_method,
+                route.framework,
+                i64::try_from(route.span.start_byte).map_err(|error| {
+                    rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                })?,
+                i64::try_from(route.span.end_byte).map_err(|error| {
+                    rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                })?,
+                middleware_json,
             ])?;
         }
         Ok(())

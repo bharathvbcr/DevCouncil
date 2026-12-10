@@ -17,7 +17,7 @@
       "paywalled": false,
       "byok_always_free": true,
       "devcouncil_local_scope": [
-        "devmap (21 MCP tools, Schema 30, extract 114, integrate, local federate, local cache pack/unpack/status)",
+        "devmap (21 MCP tools, Schema 30, extract 118, integrate, local federate, local cache pack/unpack/status)",
         "dcstore (SCHEMA_VERSION 11, WORKBENCH_SCHEMA 17)",
         "dcverify, dcgrep, dcredact, dc-glob, dc-proc, gusset-engine",
         "Go policy/gate/grants, devcouncil CLI, 8 shared devcouncil_* tools, devcouncil pr-gate CLI & public OSS PR Gate"

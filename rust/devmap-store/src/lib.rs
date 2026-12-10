@@ -40,7 +40,7 @@ pub use db::{
     LiteralPage, MissingDeclaredIndexes, MultiFileSymbolsPage, PageSizeConversion, PendingClaim,
     PendingEnqueueReport, PendingReconcile, PendingSupersede, PendingWatermark,
     QuerySourceFreshness, ReaderMemory, ResolverStamp, SearchNarrowing, SearchPage,
-    SourceTreeDelta, Store, StoreStatus, StoredEdge, StoredFile, StoredLiteral, StoredSymbol,
+    SourceTreeDelta, Store, StoreStatus, StoredEdge, StoredFile, StoredGraphNode, StoredGraphRoute, StoredLiteral, StoredSymbol,
     StoredSymbolDefinition, UnresolvedSiteRow, UnresolvedSitesByName, UnsupportedSchema,
     VacuumAction, VacuumOutcome, WalCheckpointMode, WalCheckpointResult, WriteBreakdown,
     WriterLock, WriterLockWait, MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON, UNAVAILABLE_HEAD,

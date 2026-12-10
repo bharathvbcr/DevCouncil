@@ -151,6 +151,7 @@ pub fn semantic_snapshots(
         unresolved_namesakes: None,
         note: None,
         scope: None,
+        recovery: None,
     }
 }
 
@@ -175,6 +176,7 @@ mod tests {
             body_signature: None,
             declaration_hash: None,
             return_type: None,
+            php_namespace: None,
         }
     }
 

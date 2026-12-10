@@ -237,6 +237,25 @@ fn a_wrapper_reduces_and_a_generic_keeps_its_head() {
             "many",
             "vector",
         ),
+        (
+            "a.cpp",
+            "class S {\n    std::weak_ptr<Lease> weak;\n};\n",
+            "weak",
+            "weak_ptr",
+        ),
+        // C++ deref-transparent smart pointers unwrap to their inner type.
+        (
+            "a.cpp",
+            "class S {\n    std::unique_ptr<Lease> u;\n};\n",
+            "u",
+            "Lease",
+        ),
+        (
+            "a.cpp",
+            "class S {\n    std::shared_ptr<Lease> sh;\n};\n",
+            "sh",
+            "Lease",
+        ),
     ] {
         assert_eq!(
             names_a_field(path, source, field).as_deref(),
@@ -255,6 +274,11 @@ fn a_primitive_field_states_nothing() {
         ("a.rs", "struct S {\n    n: u64,\n    ok: bool,\n}\n", "ok"),
         ("a.ts", "class S {\n    n: number;\n}\n", "n"),
         ("a.sol", "contract S {\n    uint256 n;\n}\n", "n"),
+        ("a.c", "struct S {\n    int n;\n};\n", "n"),
+        ("a.c", "struct S {\n    unsigned long n;\n};\n", "n"),
+        ("a.cpp", "class S {\n    std::unique_ptr<int> n;\n};\n", "n"),
+        ("a.c", "struct S {\n    struct Lease many[4];\n};\n", "many"),
+        ("a.cpp", "class S {\n    Lease *many[4];\n};\n", "many"),
     ] {
         assert_eq!(
             names_a_field(path, source, field),
@@ -720,4 +744,132 @@ class App {
         "expected this.svc Constructor reference with assigned_to, got {:?}",
         js_ext.references
     );
+}
+
+#[test]
+fn php_parameters_promoted_properties_and_namespaced_types_are_extracted() {
+    let source = "<?php\n\
+        class Controller {\n\
+            private \\App\\Foo\\Bar $prop;\n\
+            public function __construct(\n\
+                private \\App\\Services\\Billing $billing,\n\
+                ?Logger $logger,\n\
+            ) {}\n\
+            public function handle(\\App\\Http\\Request $req, int $count) {}\n\
+        }\n\
+        function standalone(\\App\\Foo\\Bar $bar) {}\n";
+    let fields = field_types("a.php", source);
+
+    assert!(
+        fields.iter().any(|(ty, name, owner)| ty == "Bar"
+            && name == "$prop"
+            && owner == "a.php::Controller"),
+        "namespaced property must bind to class: {fields:?}"
+    );
+    assert!(
+        fields.iter().any(|(ty, name, owner)| ty == "Billing"
+            && name == "$billing"
+            && owner == "a.php::Controller"),
+        "promoted constructor parameter must bind to enclosing class: {fields:?}"
+    );
+    assert!(
+        fields.iter().any(|(ty, name, owner)| ty == "Logger"
+            && name == "$logger"
+            && owner == "a.php::Controller.__construct"),
+        "ordinary constructor parameter must bind to __construct: {fields:?}"
+    );
+    assert!(
+        fields.iter().any(|(ty, name, owner)| ty == "Request"
+            && name == "$req"
+            && owner == "a.php::Controller.handle"),
+        "method parameter with namespaced type must bind to method: {fields:?}"
+    );
+    assert!(
+        fields
+            .iter()
+            .any(|(ty, name, owner)| ty == "Bar" && name == "$bar" && owner == "a.php::standalone"),
+        "free function parameter must bind to function: {fields:?}"
+    );
+    assert!(
+        !fields.iter().any(|(_, name, _)| name == "$count"),
+        "primitive int parameter must not emit a nominal Type ref: {fields:?}"
+    );
+}
+
+/// C and C++ typed local declarations inside a function are scoped to the
+/// enclosing function symbol, unwrap deref-transparent smart pointers, and
+/// refuse `auto`, primitives, arrays, forward prototypes, and file-scope
+/// declarations.
+#[test]
+fn c_and_cpp_local_declarations_are_typed_in_their_functions_scope() {
+    let c_source = "struct Lease { int id; };\n\
+                    struct Lease global_lease;\n\
+                    struct Lease *proto(int x);\n\
+                    void run(void) {\n\
+                        struct Lease local_val;\n\
+                        struct Lease *local_ptr = 0;\n\
+                        struct Lease local_arr[4];\n\
+                        struct Lease inner_proto(int y);\n\
+                        int count = 0;\n\
+                    }\n";
+    let c_fields = field_types("a.c", c_source);
+    assert!(
+        c_fields.contains(&(
+            "Lease".to_string(),
+            "local_val".to_string(),
+            "a.c::run".to_string(),
+        )),
+        "expected local_val typed as Lease in a.c::run, got {c_fields:?}"
+    );
+    assert!(
+        c_fields.contains(&(
+            "Lease".to_string(),
+            "local_ptr".to_string(),
+            "a.c::run".to_string(),
+        )),
+        "expected local_ptr typed as Lease in a.c::run, got {c_fields:?}"
+    );
+    for forbidden in ["global_lease", "proto", "local_arr", "inner_proto", "count"] {
+        assert!(
+            !c_fields.iter().any(|(_, name, _)| name == forbidden),
+            "C declaration `{forbidden}` must not emit a type, got {c_fields:?}"
+        );
+    }
+
+    let cpp_source = "class Lease {};\n\
+                      class Runner {\n\
+                      public:\n\
+                          void go() {\n\
+                              std::unique_ptr<Lease> u;\n\
+                              std::shared_ptr<Lease> sh = make();\n\
+                              std::weak_ptr<Lease> w;\n\
+                              std::vector<Lease> v;\n\
+                              auto deduced = make();\n\
+                              Lease arr[2];\n\
+                              Lease fwd(int);\n\
+                              unsigned long n = 0;\n\
+                          }\n\
+                      };\n";
+    let cpp_fields = field_types("a.cpp", cpp_source);
+    for (expected_ty, var) in [
+        ("Lease", "u"),
+        ("Lease", "sh"),
+        ("weak_ptr", "w"),
+        ("vector", "v"),
+    ] {
+        assert!(
+            cpp_fields.contains(&(
+                expected_ty.to_string(),
+                var.to_string(),
+                "a.cpp::Runner.go".to_string(),
+            )),
+            "expected {var} typed as {expected_ty} in a.cpp::Runner.go, got {cpp_fields:?}"
+        );
+    }
+    for forbidden in ["deduced", "arr", "fwd", "n"] {
+        assert!(
+            !cpp_fields.iter().any(|(_, name, _)| name == forbidden),
+            "C++ declaration `{forbidden}` must not emit a type, got {cpp_fields:?}"
+        );
+    }
 }

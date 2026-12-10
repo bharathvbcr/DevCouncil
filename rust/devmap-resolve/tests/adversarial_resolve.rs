@@ -83,6 +83,7 @@ fn symbol(path: &str, name: &str) -> ExtractedSymbol {
         body_signature: None,
         declaration_hash: None,
         return_type: None,
+        php_namespace: None,
     }
 }
 
@@ -103,6 +104,7 @@ fn call(caller: &str, callee: &str) -> ExtractedCall {
         caller_symbol: Some(caller.to_string()),
         callee_name: callee.to_string(),
         receiver_expr: None,
+        receiver_chain: None,
         span: span(),
     }
 }

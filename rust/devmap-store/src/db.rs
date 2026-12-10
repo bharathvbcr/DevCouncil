@@ -977,13 +977,13 @@ pub struct Store {
     /// surface that verifies; queries disclose the last known verdict for the
     /// generation they answered from, or an explicit unverified reason when
     /// nothing has been checked in this process.
-    source_freshness_cache: Mutex<Option<CachedSourceFreshness>>,
+    source_freshness_cache: std::sync::Arc<Mutex<Option<CachedSourceFreshness>>>,
     /// Whether a live file watcher is reporting this store's edits. Set by the
     /// daemon for as long as its watcher runs ([`Store::set_watcher_live`]);
     /// false for the CLI and for an MCP-only process, which nothing watches.
     /// A verdict remembered while it was true is not aged out (see
     /// [`SOURCE_FRESHNESS_MAX_AGE`]).
-    source_freshness_watcher_live: std::sync::atomic::AtomicBool,
+    source_freshness_watcher_live: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Whether a query that finds its unwatched verdict aged out (or absent)
     /// may re-run the read-only source-freshness walk itself. Set by long-lived
     /// readers ([`Store::enable_lazy_source_verification`], the MCP server's
@@ -2941,6 +2941,62 @@ struct StoredPayload<'a> {
 #[cfg(test)]
 pub(crate) const OPTIONAL_RELATIONS: &[&str] = &["reader_compat", "seed_rebind"];
 
+/// Serialise `ExtractedRoute::middleware` into the JSON array shape that
+/// `code_graph.rs` and `api_routes.rs` consume, or `None` when no middleware
+/// producer ran for this route (`None` vs `Some([])` is semantically distinct).
+pub(super) fn serialize_route_middleware(
+    middleware: Option<&[devmap_extract::model::ExtractedMiddleware]>,
+) -> Result<Option<String>> {
+    let Some(entries) = middleware else {
+        return Ok(None);
+    };
+    let arr: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|entry| {
+            serde_json::json!({
+                "name": entry.name,
+                "qualifier": entry.qualifier,
+                "expression": entry.expression,
+                "scope": entry.scope.label(),
+            })
+        })
+        .collect();
+    serde_json::to_string(&arr)
+        .map(Some)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
+
+/// Compact node record read directly from `payload_nodes` + `file_rows` +
+/// `file_payloads` without decoding `extraction_json`.
+#[derive(Debug, Clone)]
+pub struct StoredGraphNode {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub kind: String,
+    pub language: String,
+    pub span_start: usize,
+    pub span_end: usize,
+    pub content_hash: u64,
+    pub is_exported: bool,
+}
+
+/// Compact route record read directly from `payload_routes` + `file_rows` +
+/// `file_payloads` without decoding `extraction_json`.
+#[derive(Debug, Clone)]
+pub struct StoredGraphRoute {
+    pub node_id: String,
+    pub path: String,
+    pub language: String,
+    pub content_hash: u64,
+    pub path_pattern: String,
+    pub http_method: String,
+    pub framework: String,
+    pub span_start: usize,
+    pub span_end: usize,
+    pub middleware_json: Option<String>,
+}
+
 const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     ("paths", &["id", "path"]),
     (
@@ -3177,6 +3233,20 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "value",
             "qualified_name",
             "symbol_name",
+        ],
+    ),
+    (
+        "payload_routes",
+        &[
+            "payload_id",
+            "ord_in_file",
+            "node_id",
+            "path_pattern",
+            "http_method",
+            "framework",
+            "span_start",
+            "span_end",
+            "middleware_json",
         ],
     ),
     (

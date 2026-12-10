@@ -55,6 +55,35 @@ pub struct Neighbors {
 }
 
 pub use devmap_store::{IndexError, IndexState, RecoveryAction};
+/// Classification of a built-index miss or zero-result query for structured
+/// recovery hints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryKind {
+    SymbolNotFound,
+    EndpointNotFound,
+    PathExhausted,
+    FileNotInIndex,
+    NoLiteralMatches,
+    NoSearchMatches,
+    RouteNotFound,
+    CypherSyntaxError,
+}
+
+/// Structured, additive recovery guidance attached to built-index misses,
+/// zero-result queries, and Cypher syntax refusals.
+///
+/// Carries only metadata names, paths, routes, or query templates — never file
+/// body text listed in [`CONTENT_BEARING_KEYS`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryHint {
+    pub kind: RecoveryKind,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_tool: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResolutionAvailability {
@@ -321,6 +350,10 @@ pub struct Response<T> {
     /// know, and answers unscoped without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<crate::scope::ScopeReport>,
+    /// Structured recovery guidance for built-index misses and zero-result
+    /// queries. Absent when not applicable so existing consumers are unaffected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoveryHint>,
 }
 
 impl<T> Response<T> {
@@ -873,6 +906,8 @@ pub struct LiteralReport {
     pub tokens_used: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub walk_incomplete: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoveryHint>,
 }
 
 /// A test file the inbound walk reached, and how far away it was.
@@ -1051,4 +1086,6 @@ pub struct SkeletonReport {
     pub walk_incomplete: Option<String>,
     pub source_freshness: SourceFreshness,
     pub resolution: ResolutionAvailability,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoveryHint>,
 }

@@ -620,6 +620,9 @@ pub struct Resolver {
     /// (or a base) uniquely declares — if so, a `ReceiverType` edge would claim
     /// a runtime target the subtype can steal.
     subtypes: TrackedMap<(LangFamily, String), BTreeSet<String>>,
+    /// Ruby module inclusion edges (`include M` / `prepend M` from `heritage.rs`):
+    /// `module name` → indexed classes/modules that include or prepend it.
+    ruby_mixin_includers: TrackedMap<String, BTreeSet<String>>,
     /// Per-file local import name → (target file, exported symbol) for import-scoped calls (G6).
     import_bindings: TrackedMap<String, BTreeMap<String, (String, String)>>,
     /// Indexed files each C-family file directly `#include`s / `#import`s.
@@ -790,6 +793,10 @@ pub struct Resolver {
     ts_projects_fresh: bool,
     /// Workspace packages by the name an importer spells them, sorted by name.
     ts_workspaces: TrackedVec<devmap_extract::workspaces::WorkspacePackage>,
+    /// C# `.csproj` project manifests, deepest directory first.
+    csharp_projects: TrackedVec<devmap_extract::CSharpProjectManifest>,
+    /// The `go_modules_fresh` contract, for `csharp_projects`.
+    csharp_projects_fresh: bool,
     /// file_path → Go package identifier (`pkg` in `package pkg`).
     go_package_by_file: TrackedMap<String, String>,
     /// X45. `(directory, package clause, bare name)` → the **package-level**
@@ -912,6 +919,9 @@ pub struct Resolver {
     /// Gradle module directories named by `settings.gradle(.kts)` `include`
     /// statements, repo-relative: each holds `src/<set>/{java,kotlin}` roots.
     gradle_module_dirs: TrackedVec<String>,
+    /// Composer manifests (`composer.json`), deepest directory first, carrying
+    /// PSR-4 and PSR-0 namespace-prefix-to-directory mappings.
+    composer_manifests: TrackedVec<devmap_extract::composer::ComposerManifest>,
     /// module name → every indexed file that constitutes it.
     swift_module_files: TrackedMap<String, BTreeSet<String>>,
     /// `(module, bare name)` → the **file-level** declarations of that name.
@@ -1005,6 +1015,9 @@ pub struct Resolver {
     /// Corpus-wide C# namespace, type, and member index for `using` / `using static`
     /// / `using Alias = ...` / enclosing-namespace lookup (`csharp_using.rs`).
     csharp_index: csharp_using::CSharpIndex,
+    /// Corpus-wide PHP namespace, type, function, and member index
+    /// (`php_namespace.rs`).
+    php_index: php_namespace::PhpNamespaceIndex,
     /// Deterministic fingerprints for every populated index bucket, built at
     /// the end of [`Self::index_extractions`] and updated on post-index hooks.
     bucket_fingerprints: deps::BucketMap,
@@ -1155,6 +1168,7 @@ impl Resolver {
             py_fixture_functions: TrackedSet::new(TableId::PyFixtureFunctions),
             py_parametrized_params: TrackedMap::new(TableId::PyParametrizedParams),
             subtypes: TrackedMap::new(TableId::Subtypes),
+            ruby_mixin_includers: TrackedMap::new(TableId::RubyMixinIncluders),
             import_bindings: TrackedMap::new(TableId::ImportBindings),
             cstyle_included_files: TrackedMap::new(TableId::CstyleIncludedFiles),
             value_imports: TrackedMap::new(TableId::ValueImports),
@@ -1179,6 +1193,8 @@ impl Resolver {
             ts_projects: TrackedVec::new(TableId::TsProjects),
             ts_projects_fresh: false,
             ts_workspaces: TrackedVec::new(TableId::TsWorkspaces),
+            csharp_projects: TrackedVec::new(TableId::CSharpProjects),
+            csharp_projects_fresh: false,
             go_package_by_file: TrackedMap::new(TableId::GoPackageByFile),
             go_package_symbols: TrackedMap::new(TableId::GoPackageSymbols),
             go_package_methods: TrackedMap::new(TableId::GoPackageMethods),
@@ -1215,6 +1231,7 @@ impl Resolver {
             jvm_members: Default::default(),
             field_initializers: TrackedMap::new(TableId::FieldInitializers),
             gradle_module_dirs: TrackedVec::new(TableId::GradleModuleDirs),
+            composer_manifests: TrackedVec::new(TableId::ComposerManifests),
             swift_module_files: TrackedMap::new(TableId::SwiftModuleFiles),
             swift_module_symbols: TrackedMap::new(TableId::SwiftModuleSymbols),
             scope_locals: TrackedSet::new(TableId::ScopeLocals),
@@ -1234,6 +1251,7 @@ impl Resolver {
             unique_basename: TrackedMap::new(TableId::UniqueBasename),
             cpp_index: cpp_using::CppIndex::default(),
             csharp_index: csharp_using::CSharpIndex::default(),
+            php_index: php_namespace::PhpNamespaceIndex::default(),
             bucket_fingerprints: deps::BucketMap::default(),
             fingerprints_built: false,
         }
@@ -1318,6 +1336,7 @@ impl Resolver {
         self.py_fixture_functions.write_fingerprints(&mut out);
         self.py_parametrized_params.write_fingerprints(&mut out);
         self.subtypes.write_fingerprints(&mut out);
+        self.ruby_mixin_includers.write_fingerprints(&mut out);
         self.import_bindings.write_fingerprints(&mut out);
         self.cstyle_included_files.write_fingerprints(&mut out);
         self.value_imports.write_fingerprints(&mut out);
@@ -1340,6 +1359,7 @@ impl Resolver {
         self.go_modules.write_debug_fingerprint(&mut out);
         self.ts_projects.write_debug_fingerprint(&mut out);
         self.ts_workspaces.write_debug_fingerprint(&mut out);
+        self.csharp_projects.write_debug_fingerprint(&mut out);
         self.go_package_by_file.write_fingerprints(&mut out);
         self.go_package_symbols.write_fingerprints(&mut out);
         self.go_package_methods.write_fingerprints(&mut out);
@@ -1361,6 +1381,7 @@ impl Resolver {
         self.write_jvm_tables_fingerprint(&mut out);
         self.field_initializers.write_fingerprints(&mut out);
         self.gradle_module_dirs.write_debug_fingerprint(&mut out);
+        self.composer_manifests.write_debug_fingerprint(&mut out);
         self.swift_module_files.write_fingerprints(&mut out);
         self.swift_module_symbols.write_fingerprints(&mut out);
         self.scope_locals.write_fingerprints(&mut out);
@@ -1380,6 +1401,7 @@ impl Resolver {
         self.unique_basename.write_fingerprints(&mut out);
         self.cpp_index.write_fingerprints(&mut out);
         self.csharp_index.write_fingerprints(&mut out);
+        self.php_index.write_fingerprints(&mut out);
         self.bucket_fingerprints = out;
         self.fingerprints_built = true;
     }
@@ -1536,6 +1558,7 @@ mod candidates;
 
 mod cpp_using;
 mod csharp_using;
+mod php_namespace;
 
 mod rust_modules;
 mod rust_type_route;

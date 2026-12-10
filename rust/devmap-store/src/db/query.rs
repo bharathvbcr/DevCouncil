@@ -696,36 +696,48 @@ impl Store {
     /// that still decodes its document, so the answer never depends on who
     /// wrote the row. The test-harness judgement stays here, where it was.
     pub fn latest_test_entry_symbols(&self) -> Result<std::collections::HashSet<String>> {
-        use crate::payload_codec::{decode_value, entry_wiring_of_document};
-        let conn = lock_conn(&self.conn)?;
-        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
-            return Ok(std::collections::HashSet::new());
+        use crate::payload_codec::{entry_wiring_of_document, StoredDocument};
+        enum RawWiring {
+            WiringJson(String),
+            Document(StoredDocument),
+        }
+        let raw_rows = {
+            let conn = lock_conn(&self.conn)?;
+            let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+                return Ok(std::collections::HashSet::new());
+            };
+            // The CASE reads the document only for a row with no stored entry
+            // wiring; for every other row the column is never loaded.
+            let mut stmt = snapshot.prepare(
+                "SELECT p.entry_wiring_json, pa.path,
+                        CASE WHEN p.entry_wiring_json IS NULL THEN p.extraction_json END
+                 FROM generation_file_rows m
+                 JOIN file_payloads p ON p.payload_id = m.payload_id
+                 JOIN paths pa ON pa.id = m.file_id
+                 WHERE m.generation_id = ?1
+                   AND (p.entry_wiring_json IS NULL OR p.entry_wiring_json <> '[]')",
+            )?;
+            let rows = stmt.query_map(params![gen], |row| {
+                let path: String = row.get(1)?;
+                let raw = match row.get::<_, Option<String>>(0)? {
+                    Some(json) => RawWiring::WiringJson(json),
+                    None => {
+                        RawWiring::Document(StoredDocument::from_value(row.get_ref(2)?, &path)?)
+                    }
+                };
+                Ok((raw, path))
+            })?;
+            rows.collect::<Result<Vec<_>>>()?
         };
-        // The CASE reads the document only for a row with no stored entry
-        // wiring; for every other row the column is never loaded.
-        let mut stmt = snapshot.prepare(
-            "SELECT p.entry_wiring_json, pa.path,
-                    CASE WHEN p.entry_wiring_json IS NULL THEN p.extraction_json END
-             FROM generation_file_rows m
-             JOIN file_payloads p ON p.payload_id = m.payload_id
-             JOIN paths pa ON pa.id = m.file_id
-             WHERE m.generation_id = ?1
-               AND (p.entry_wiring_json IS NULL OR p.entry_wiring_json <> '[]')",
-        )?;
-        let rows = stmt.query_map(params![gen], |row| {
-            let path: String = row.get(1)?;
-            let json = match row.get::<_, Option<String>>(0)? {
-                Some(json) => json,
-                None => {
-                    let document = decode_value(row.get_ref(2)?, &path)?;
+        let mut symbols = std::collections::HashSet::new();
+        for (raw, path) in raw_rows {
+            let json = match raw {
+                RawWiring::WiringJson(json) => json,
+                RawWiring::Document(document) => {
+                    let document = document.into_json(&path)?;
                     entry_wiring_of_document(&document, &path)?
                 }
             };
-            Ok((json, path))
-        })?;
-        let mut symbols = std::collections::HashSet::new();
-        for row in rows {
-            let (json, path) = row?;
             let wiring: Vec<devmap_extract::model::WiringAnnotation> = serde_json::from_str(&json)
                 .map_err(|error| {
                     refusal(format!("stored wiring for {path} is invalid: {error}"))
@@ -1145,23 +1157,29 @@ impl Store {
     pub fn latest_extraction_for_path(&self, path: &str) -> Result<Option<Extraction>> {
         self.latest_extraction_for_path_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let conn = lock_conn(&self.conn)?;
-        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+        // The raw bytes are copied out under the connection guard and the
+        // snapshot; zstd inflation and JSON parsing run after both are
+        // released, so one large file does not hold the connection mutex.
+        let doc: Option<crate::payload_codec::StoredDocument> = {
+            let conn = lock_conn(&self.conn)?;
+            let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+                return Ok(None);
+            };
+            snapshot
+                .query_row(
+                    "SELECT f.extraction_json
+                     FROM generation_files f
+                     JOIN paths p ON p.id = f.file_id
+                     WHERE f.generation_id = ?1 AND p.path = ?2",
+                    params![gen, path],
+                    |row| crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, path),
+                )
+                .optional()?
+        };
+        let Some(doc) = doc else {
             return Ok(None);
         };
-        let json: Option<String> = snapshot
-            .query_row(
-                "SELECT f.extraction_json
-                 FROM generation_files f
-                 JOIN paths p ON p.id = f.file_id
-                 WHERE f.generation_id = ?1 AND p.path = ?2",
-                params![gen, path],
-                |row| Ok(crate::payload_codec::decode_value(row.get_ref(0)?, path)?.into_owned()),
-            )
-            .optional()?;
-        let Some(json) = json else {
-            return Ok(None);
-        };
+        let json = doc.into_json(path)?;
         let extraction = serde_json::from_str(&json).map_err(|error| {
             refusal(format!("stored extraction for {path} is invalid: {error}"))
         })?;
@@ -1528,6 +1546,92 @@ impl Store {
     /// that can never be hit again, so the memo silently stopped being one
     /// until the next load rewrote it. Labelling the entry with the generation
     /// its rows came from makes the key mean what it says.
+    /// Fetch `(source_symbol, target_symbol, edge_kind)` for edges matching any
+    /// of `kinds` in the latest generation. Uses the cached in-memory edge index
+    /// when already warm; otherwise queries `generation_edges` directly so
+    /// cold CLI callers (`routes`, `shape-check`, `api-impact`) do not have to
+    /// materialize all edges in the repository.
+    pub fn latest_edges_by_kinds_until(
+        &self,
+        kinds: &[devmap_extract::model::EdgeKind],
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Vec<(String, String, devmap_extract::model::EdgeKind)>>> {
+        if cancelled() {
+            return Ok(None);
+        }
+        if kinds.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let current = {
+            let conn = lock_conn(&self.conn)?;
+            Self::latest_generation_id_locked(&conn)?
+        };
+        let Some(current) = current else {
+            return Ok(Some(Vec::new()));
+        };
+        if let Ok(cache) = self.edge_index.lock() {
+            if let Some((generation, index)) = cache.as_ref() {
+                if *generation == current {
+                    let mut out = Vec::new();
+                    for eid in 0..index.len() as u32 {
+                        if eid & 1023 == 0 && cancelled() {
+                            return Ok(None);
+                        }
+                        let kind = index.kind(eid);
+                        if kinds.contains(&kind) {
+                            out.push((
+                                index.source_symbol(eid).to_string(),
+                                index.target_symbol(eid).to_string(),
+                                kind,
+                            ));
+                        }
+                    }
+                    return Ok(Some(out));
+                }
+            }
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some(gen_id) = Self::latest_generation_id_locked(&conn)? else {
+            return Ok(Some(Vec::new()));
+        };
+        let placeholders = (0..kinds.len())
+            .map(|i| format!("?{}", i + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT source_symbol, target_symbol, edge_kind
+             FROM generation_edges
+             WHERE generation_id = ?1 AND edge_kind IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut params_vec: Vec<rusqlite::types::Value> = Vec::with_capacity(kinds.len() + 1);
+        params_vec.push(rusqlite::types::Value::Integer(gen_id as i64));
+        for kind in kinds {
+            params_vec.push(rusqlite::types::Value::Text(format!("{kind:?}")));
+        }
+        let mut rows = stmt.query(rusqlite::params_from_iter(params_vec))?;
+        let mut out = Vec::new();
+        let mut seen = 0usize;
+        while let Some(row) = rows.next()? {
+            seen += 1;
+            if seen & 255 == 0 && cancelled() {
+                return Ok(None);
+            }
+            let source: String = row.get(0)?;
+            let target: String = row.get(1)?;
+            let kind_str: String = row.get(2)?;
+            let kind = crate::edge_index::edge_kind_from_stored(&kind_str).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            out.push((source, target, kind));
+        }
+        Ok(Some(out))
+    }
+
     pub fn generation_edges(&self) -> Result<Option<std::sync::Arc<GenerationEdges>>> {
         Ok(self.generation_edges_with_id()?.map(|(_, index)| index))
     }
@@ -2835,6 +2939,292 @@ impl Store {
         read()
             .map_err(|error| Self::fts_verdict(&snapshot, error))
             .map(Some)
+    }
+
+    /// All symbol nodes of the latest generation from `payload_nodes` without
+    /// decoding `file_payloads.extraction_json`, ordered identically to
+    /// `code_graph.rs` (`path`, `qualified_name`, `span_start`, `span_end`).
+    ///
+    /// Returns `Ok(None)` if `stop` returns `true` before completion.
+    pub fn latest_graph_nodes_until(
+        &self,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Vec<super::StoredGraphNode>>> {
+        self.latest_graph_nodes_filtered_until(None, stop)
+    }
+
+    /// File-level nodes (`kind = 'File'`) of the latest generation from
+    /// `payload_nodes`, ordered by `path`.
+    pub fn latest_file_nodes_until(
+        &self,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Vec<super::StoredGraphNode>>> {
+        self.latest_graph_nodes_filtered_until(Some("File"), stop)
+    }
+
+    fn latest_graph_nodes_filtered_until(
+        &self,
+        kind_filter: Option<&str>,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Vec<super::StoredGraphNode>>> {
+        if stop() {
+            return Ok(None);
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some(gen_id) = Self::latest_generation_id_locked(&conn)? else {
+            return Ok(Some(Vec::new()));
+        };
+        let mut nodes = Vec::new();
+        let sql = if kind_filter.is_some() {
+            "SELECT n.qualified_name, n.name, p.path, n.kind, fp.language,
+                    n.span_start, n.span_end, fp.content_hash, n.is_exported
+               FROM file_rows r
+               JOIN paths p ON p.id = r.file_id
+               JOIN file_payloads fp ON fp.payload_id = r.payload_id
+               JOIN payload_nodes n ON n.payload_id = r.payload_id
+              WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                AND n.kind = ?2
+              ORDER BY p.path ASC, n.qualified_name ASC, n.span_start ASC, n.span_end ASC"
+        } else {
+            "SELECT n.qualified_name, n.name, p.path, n.kind, fp.language,
+                    n.span_start, n.span_end, fp.content_hash, n.is_exported
+               FROM file_rows r
+               JOIN paths p ON p.id = r.file_id
+               JOIN file_payloads fp ON fp.payload_id = r.payload_id
+               JOIN payload_nodes n ON n.payload_id = r.payload_id
+              WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+              ORDER BY p.path ASC, n.qualified_name ASC, n.span_start ASC, n.span_end ASC"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let mut rows = match kind_filter {
+            Some(kind) => stmt.query(params![gen_id, kind])?,
+            None => stmt.query(params![gen_id])?,
+        };
+        let mut seen = 0usize;
+        while let Some(row) = rows.next()? {
+            seen += 1;
+            if seen.is_multiple_of(256) && stop() {
+                return Ok(None);
+            }
+            nodes.push(super::StoredGraphNode {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                path: row.get(2)?,
+                kind: row.get(3)?,
+                language: row.get(4)?,
+                span_start: usize::try_from(row.get::<_, i64>(5)?.max(0)).unwrap_or(0),
+                span_end: usize::try_from(row.get::<_, i64>(6)?.max(0)).unwrap_or(0),
+                content_hash: row.get::<_, i64>(7)? as u64,
+                is_exported: row.get::<_, i64>(8)? != 0,
+            });
+        }
+        Ok(Some(nodes))
+    }
+
+    /// All route nodes of the latest generation from `payload_routes` without
+    /// decoding `file_payloads.extraction_json`, ordered by `path`, `ord_in_file`.
+    ///
+    /// Returns `Ok(None)` if `stop` returns `true` before completion.
+    pub fn latest_routes_until(
+        &self,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Vec<super::StoredGraphRoute>>> {
+        if stop() {
+            return Ok(None);
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some(gen_id) = Self::latest_generation_id_locked(&conn)? else {
+            return Ok(Some(Vec::new()));
+        };
+        let mut stmt = conn.prepare(
+            "SELECT pr.node_id, p.path, fp.language, fp.content_hash,
+                    pr.path_pattern, pr.http_method, pr.framework,
+                    pr.span_start, pr.span_end, pr.middleware_json
+               FROM file_rows r
+               JOIN paths p ON p.id = r.file_id
+               JOIN file_payloads fp ON fp.payload_id = r.payload_id
+               JOIN payload_routes pr ON pr.payload_id = r.payload_id
+              WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+              ORDER BY p.path ASC, pr.ord_in_file ASC",
+        )?;
+        let mut rows = stmt.query(params![gen_id])?;
+        let mut routes = Vec::new();
+        let mut seen = 0usize;
+        while let Some(row) = rows.next()? {
+            seen += 1;
+            if seen.is_multiple_of(256) && stop() {
+                return Ok(None);
+            }
+            routes.push(super::StoredGraphRoute {
+                node_id: row.get(0)?,
+                path: row.get(1)?,
+                language: row.get(2)?,
+                content_hash: row.get::<_, i64>(3)? as u64,
+                path_pattern: row.get(4)?,
+                http_method: row.get(5)?,
+                framework: row.get(6)?,
+                span_start: usize::try_from(row.get::<_, i64>(7)?.max(0)).unwrap_or(0),
+                span_end: usize::try_from(row.get::<_, i64>(8)?.max(0)).unwrap_or(0),
+                middleware_json: row.get(9)?,
+            });
+        }
+        Ok(Some(routes))
+    }
+
+    /// Sorted list of all indexed file paths in the latest generation.
+    pub fn latest_indexed_file_paths(&self) -> Result<Vec<String>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(gen_id) = Self::latest_generation_id_locked(&conn)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT p.path
+               FROM file_rows r
+               JOIN paths p ON p.id = r.file_id
+              WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+              ORDER BY p.path ASC",
+        )?;
+        let rows = stmt.query_map(params![gen_id], |row| row.get::<_, String>(0))?;
+        rows.collect()
+    }
+
+    /// Resolve only the symbols whose `qualified_name` is in `ids` or whose
+    /// bare `name` is in `names` in the latest generation, ordered identically
+    /// to `code_graph.rs` (`path`, `qualified_name`, `span_start`, `span_end`).
+    pub fn latest_symbols_by_ids_or_names_until(
+        &self,
+        ids: &std::collections::BTreeSet<String>,
+        names: &std::collections::BTreeSet<String>,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Vec<super::StoredGraphNode>>> {
+        if ids.is_empty() && names.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        if stop() {
+            return Ok(None);
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some(gen_id) = Self::latest_generation_id_locked(&conn)? else {
+            return Ok(Some(Vec::new()));
+        };
+        // Stream `payload_nodes` in SQLite and materialize only matching rows
+        // (avoids hitting SQLite's variable limit while keeping memory bounded
+        // to the handful of referenced handler/middleware symbols).
+        let mut stmt = conn.prepare(
+            "SELECT n.qualified_name, n.name, p.path, n.kind, fp.language,
+                    n.span_start, n.span_end, fp.content_hash, n.is_exported
+               FROM file_rows r
+               JOIN paths p ON p.id = r.file_id
+               JOIN file_payloads fp ON fp.payload_id = r.payload_id
+               JOIN payload_nodes n ON n.payload_id = r.payload_id
+              WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+              ORDER BY p.path ASC, n.qualified_name ASC, n.span_start ASC, n.span_end ASC",
+        )?;
+        let mut rows = stmt.query(params![gen_id])?;
+        let mut matched = Vec::new();
+        let mut seen = 0usize;
+        while let Some(row) = rows.next()? {
+            seen += 1;
+            if seen.is_multiple_of(512) && stop() {
+                return Ok(None);
+            }
+            let qname = row.get_ref(0)?.as_str()?;
+            let name = row.get_ref(1)?.as_str()?;
+            if !ids.contains(qname) && !names.contains(name) {
+                continue;
+            }
+            matched.push(super::StoredGraphNode {
+                id: qname.to_string(),
+                name: name.to_string(),
+                path: row.get(2)?,
+                kind: row.get(3)?,
+                language: row.get(4)?,
+                span_start: usize::try_from(row.get::<_, i64>(5)?.max(0)).unwrap_or(0),
+                span_end: usize::try_from(row.get::<_, i64>(6)?.max(0)).unwrap_or(0),
+                content_hash: row.get::<_, i64>(7)? as u64,
+                is_exported: row.get::<_, i64>(8)? != 0,
+            });
+        }
+        Ok(Some(matched))
+    }
+
+    /// Stream lightweight per-file metadata (`path`, `language`, `parse_outcome`,
+    /// `engine`, `wiring`) for the latest generation one row at a time,
+    /// decoding only the `wiring` field from `extraction_json` and dropping
+    /// each payload immediately so peak memory stays bounded.
+    ///
+    /// Returns `Ok(false)` if `stop` returned `true` before completion.
+    pub fn for_each_latest_file_wiring_until<F>(
+        &self,
+        stop: &mut dyn FnMut() -> bool,
+        mut cb: F,
+    ) -> Result<bool>
+    where
+        F: FnMut(
+            &str,
+            &str,
+            &devmap_extract::model::ParseOutcome,
+            &devmap_extract::model::ExtractionEngine,
+            &[devmap_extract::model::WiringAnnotation],
+        ),
+    {
+        #[derive(serde::Deserialize)]
+        struct WiringOnly {
+            #[serde(default)]
+            wiring: Vec<devmap_extract::model::WiringAnnotation>,
+        }
+
+        if stop() {
+            return Ok(false);
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some(gen_id) = Self::latest_generation_id_locked(&conn)? else {
+            return Ok(true);
+        };
+        let mut stmt = conn.prepare(
+            "SELECT p.path, fp.language, fp.parse_outcome_json, fp.engine_json, fp.extraction_json
+               FROM file_rows r
+               JOIN paths p ON p.id = r.file_id
+               JOIN file_payloads fp ON fp.payload_id = r.payload_id
+              WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+              ORDER BY p.path ASC",
+        )?;
+        let mut rows = stmt.query(params![gen_id])?;
+        while let Some(row) = rows.next()? {
+            if stop() {
+                return Ok(false);
+            }
+            let path: String = row.get(0)?;
+            let language: String = row.get(1)?;
+            let parse_outcome_json: String = row.get(2)?;
+            let engine_json: String = row.get(3)?;
+            let doc = crate::payload_codec::decode_value(row.get_ref(4)?, &path)?;
+            let parse_outcome: devmap_extract::model::ParseOutcome =
+                serde_json::from_str(&parse_outcome_json).map_err(|error| {
+                    refusal(format!(
+                        "stored parse_outcome_json for {path} is invalid JSON: {error}"
+                    ))
+                })?;
+            let engine: devmap_extract::model::ExtractionEngine =
+                serde_json::from_str(&engine_json).map_err(|error| {
+                    refusal(format!(
+                        "stored engine_json for {path} is invalid JSON: {error}"
+                    ))
+                })?;
+            let wiring_only: WiringOnly = serde_json::from_str(doc.as_ref()).map_err(|error| {
+                refusal(format!(
+                    "stored extraction for {path} is invalid JSON: {error}"
+                ))
+            })?;
+            cb(
+                &path,
+                &language,
+                &parse_outcome,
+                &engine,
+                &wiring_only.wiring,
+            );
+        }
+        Ok(true)
     }
 }
 

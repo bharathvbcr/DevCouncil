@@ -66,6 +66,7 @@ pub(super) fn extract_node(
                             body_signature: None,
                             declaration_hash: None,
                             return_type: None,
+                            php_namespace: None,
                         });
                     }
                 }
@@ -140,6 +141,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -157,6 +159,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -246,6 +249,7 @@ pub(super) fn extract_node(
                             ),
                             callee_name,
                             receiver_expr,
+                            receiver_chain: None,
                             span,
                         });
                     }
@@ -278,6 +282,7 @@ pub(super) fn extract_node(
                         caller_symbol: enclosing_callable_qualified(node, source, file_symbol_name),
                         callee_name: "__enter__".to_string(),
                         receiver_expr: Some(class_name),
+                        receiver_chain: None,
                         span,
                     });
                 }
@@ -356,6 +361,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -414,6 +420,7 @@ pub(super) fn extract_node(
                                 body_signature: None,
                                 declaration_hash: None,
                                 return_type: None,
+                                php_namespace: None,
                             });
                         }
                     }
@@ -481,6 +488,7 @@ pub(super) fn extract_node(
                             body_signature: None,
                             declaration_hash: None,
                             return_type: None,
+                            php_namespace: None,
                         });
                     }
                 }
@@ -500,6 +508,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -518,6 +527,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -544,6 +554,7 @@ pub(super) fn extract_node(
                                     body_signature: None,
                                     declaration_hash: None,
                                     return_type: None,
+                                    php_namespace: None,
                                 });
                             }
                         }
@@ -565,6 +576,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -583,6 +595,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -714,6 +727,7 @@ pub(super) fn extract_node(
                                 body_signature: None,
                                 declaration_hash: None,
                                 return_type: None,
+                                php_namespace: None,
                             });
                             Some(name)
                         }
@@ -809,6 +823,7 @@ pub(super) fn extract_node(
                             ),
                             callee_name,
                             receiver_expr,
+                            receiver_chain: None,
                             span,
                         });
                     }
@@ -887,6 +902,7 @@ pub(super) fn extract_node(
                                 ),
                                 callee_name,
                                 receiver_expr,
+                                receiver_chain: None,
                                 span,
                             });
                         }
@@ -920,6 +936,7 @@ pub(super) fn extract_node(
                             ),
                             callee_name,
                             receiver_expr,
+                            receiver_chain: None,
                             span,
                         });
                     }
@@ -1030,6 +1047,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -1076,6 +1094,7 @@ pub(super) fn extract_node(
                         caller_symbol: caller.clone(),
                         callee_name,
                         receiver_expr,
+                        receiver_chain: None,
                         span: span.clone(),
                     });
                 }
@@ -1148,6 +1167,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -1170,6 +1190,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -1198,6 +1219,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -1260,6 +1282,7 @@ pub(super) fn extract_node(
                             ),
                             callee_name: callee,
                             receiver_expr,
+                            receiver_chain: None,
                             span,
                         });
                     }
@@ -1470,6 +1493,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -1503,6 +1527,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                     if let Some(interface) = interface {
                         let mut cursor = interface.walk();
@@ -1534,6 +1559,7 @@ pub(super) fn extract_node(
                                 body_signature: None,
                                 declaration_hash: None,
                                 return_type: None,
+                                php_namespace: None,
                             });
                         }
                     }
@@ -1578,6 +1604,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -1660,6 +1687,7 @@ pub(super) fn extract_node(
                             ),
                             callee_name,
                             receiver_expr,
+                            receiver_chain: None,
                             span,
                         });
                     }
@@ -1695,6 +1723,7 @@ pub(super) fn extract_node(
                         caller_symbol: Some(caller),
                         callee_name,
                         receiver_expr: None,
+                        receiver_chain: None,
                         span: span.clone(),
                     });
                 }
@@ -1722,6 +1751,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -1823,6 +1853,7 @@ pub(super) fn extract_node(
                     body_signature: None,
                     declaration_hash: None,
                     return_type: None,
+                    php_namespace: None,
                 });
                 if c_family {
                     for extra in c_family_extra_declarations(node, source) {
@@ -1846,6 +1877,7 @@ pub(super) fn extract_node(
                             body_signature: None,
                             declaration_hash: None,
                             return_type: None,
+                            php_namespace: None,
                         });
                     }
                 }
@@ -1902,5 +1934,4 @@ pub(super) fn extract_node(
     // takes `c_family`, so the one position that serves every grammar — and
     // keeps serving one that gains a specialised arm later — is this one.
     let _ = crate::langfields::extract_field_type(lang, node, source, file_symbol_name, references);
-    maybe_push_name_reference(node, source, lang, file_symbol_name, references);
 }

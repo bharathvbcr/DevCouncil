@@ -61,9 +61,10 @@ use crate::protocol::{
 };
 use crate::repo_scope::{
     canonicalize_path, corrupt_store_message, infer_root_from_store, is_lane_evictable_error,
-    open_mcp_store_classified, store_for_repo_path, CacheLookup, CorruptContext, DamageKind,
-    DamageMemory, DamageStamp, IdleSweeper, LaneCache, OpenFailure, RepositoryRef,
-    StoreFileIdentity, StoreLru, StoreOrigin, DAMAGE_MEMORY_TTL, STORE_IDLE_SWEEP,
+    open_mcp_store_classified_with, store_for_repo_path, CacheLookup, CorruptContext, DamageKind,
+    DamageMemory, DamageStamp, IdleSweeper, LaneCache, OpenFailure, OpenReservation, PoolCheckout,
+    RepositoryRef, StoreFileIdentity, StoreLease, StoreLru, StoreOrigin, DAMAGE_MEMORY_TTL,
+    POOLED_READER_MEMORY, STORE_IDLE_SWEEP,
 };
 use crate::root_resolve::{file_uri_to_path, roots_with_stores, RootResolveInput, MAX_ROOTS};
 
@@ -117,6 +118,9 @@ pub struct StoreSlot {
     opened: Arc<Mutex<StoreLru>>,
     /// Bounded, file-validated, idle-evicting cache of read-only stacked lanes.
     lanes: LaneCache,
+    /// Wakes tasks waiting on a full per-path reader pool when a [`StoreLease`]
+    /// returns or an entry is evicted.
+    pool_notify: Arc<tokio::sync::Notify>,
     /// Maps `store_path` spellings to the resolved cache key so steady-state
     /// `cache_open` hits skip `resolve_file_alias` and pay one `metadata` stat.
     aliases: Mutex<HashMap<PathBuf, PathBuf>>,
@@ -178,6 +182,7 @@ untracked registry lists, or call through an unpinned server.",
             },
             opened: Arc::new(Mutex::new(StoreLru::new())),
             lanes: LaneCache::new(),
+            pool_notify: Arc::new(tokio::sync::Notify::new()),
             aliases: Mutex::new(HashMap::new()),
             sweeper: OnceLock::new(),
             damaged: Mutex::new(DamageMemory::default()),
@@ -217,6 +222,7 @@ untracked registry lists, or call through an unpinned server.",
             },
             opened: Arc::new(Mutex::new(StoreLru::new())),
             lanes: LaneCache::new(),
+            pool_notify: Arc::new(tokio::sync::Notify::new()),
             aliases: Mutex::new(HashMap::new()),
             sweeper: OnceLock::new(),
             damaged: Mutex::new(DamageMemory::default()),
@@ -247,6 +253,7 @@ untracked registry lists, or call through an unpinned server.",
             },
             opened: Arc::new(Mutex::new(cache)),
             lanes: LaneCache::new(),
+            pool_notify: Arc::new(tokio::sync::Notify::new()),
             aliases: Mutex::new(aliases),
             sweeper: OnceLock::new(),
             damaged: Mutex::new(DamageMemory::default()),
@@ -705,7 +712,7 @@ with an absolute repository path."
             _ => return Err(explain_absence(store_path)),
         };
         let stamp_before = self.probe_damage_stamp(&key);
-        let store = match open_mcp_store_classified(store_path) {
+        let store = match open_mcp_store_classified_with(store_path, POOLED_READER_MEMORY) {
             Ok(store) => Arc::new(store),
             Err(failure) => {
                 // Damage found while opening is remembered like damage found
@@ -727,6 +734,258 @@ with an absolute repository path."
         self.sweeper
             .get_or_init(|| IdleSweeper::start(Arc::downgrade(&self.opened), STORE_IDLE_SWEEP));
         Ok(store)
+    }
+
+    /// Try to check out an idle pooled handle (or open a new one up to the
+    /// per-path pool cap) without waiting. Returns `Ok(None)` when all pooled
+    /// handles for `store_path` are currently checked out.
+    fn try_cache_checkout(&self, store_path: &Path) -> Result<Option<StoreLease>, String> {
+        let make_lease = |store: Arc<Store>, lease: Option<(PathBuf, u64)>| match lease {
+            Some((k, epoch)) => StoreLease::pooled(
+                store,
+                Arc::downgrade(&self.opened),
+                Arc::clone(&self.pool_notify),
+                k,
+                epoch,
+            ),
+            None => StoreLease::detached(store),
+        };
+        let open_reserved = |key: PathBuf, epoch: u64| -> Result<StoreLease, String> {
+            let reservation = OpenReservation::new(
+                Arc::downgrade(&self.opened),
+                Arc::clone(&self.pool_notify),
+                key.clone(),
+                epoch,
+            );
+            let stamp_before = self.probe_damage_stamp(&key);
+            let store = match open_mcp_store_classified_with(store_path, POOLED_READER_MEMORY) {
+                Ok(store) => Arc::new(store),
+                Err(failure) => {
+                    if failure.corrupt {
+                        self.remember_damage(
+                            store_path,
+                            DamageKind::File,
+                            stamp_before,
+                            &failure.raw,
+                        );
+                    }
+                    return Err(failure.message);
+                }
+            };
+            Ok(reservation.into_lease(store))
+        };
+
+        let cached_key = crate::lock_recover(&self.aliases).get(store_path).cloned();
+        if let Some(ref key) = cached_key {
+            if let Some(cause) = self.known_damage(key, DamageKind::File) {
+                return Err(corrupt_store_message(
+                    key,
+                    &cause,
+                    CorruptContext::KnownUnchanged,
+                ));
+            }
+            let (idle, checkout) = {
+                let mut cache = crate::lock_recover(&self.opened);
+                let idle = cache.evict_idle();
+                let checkout = cache.checkout_verified(key, |_| self.probe_metadata(store_path));
+                (idle, checkout)
+            };
+            drop(idle);
+            match checkout {
+                PoolCheckout::Hit {
+                    store,
+                    lease,
+                    dropped,
+                } => {
+                    drop(dropped);
+                    return Ok(Some(make_lease(store, lease)));
+                }
+                PoolCheckout::NeedOpen {
+                    key,
+                    epoch,
+                    dropped,
+                } => {
+                    drop(dropped);
+                    return open_reserved(key, epoch).map(Some);
+                }
+                PoolCheckout::Full { dropped } => {
+                    drop(dropped);
+                    return Ok(None);
+                }
+                PoolCheckout::Evicted { dropped } => {
+                    drop(dropped);
+                    self.forget_alias(store_path);
+                }
+                PoolCheckout::Miss => {
+                    self.forget_alias(store_path);
+                }
+            }
+        }
+
+        let key = self
+            .probe_resolve_alias(store_path)
+            .map_err(|error| format!("unsafe store path: {error}"))?;
+        let idle = crate::lock_recover(&self.opened).evict_idle();
+        drop(idle);
+        if let Some(cause) = self.known_damage(&key, DamageKind::File) {
+            return Err(corrupt_store_message(
+                &key,
+                &cause,
+                CorruptContext::KnownUnchanged,
+            ));
+        }
+        {
+            let mut candidates = Vec::with_capacity(2);
+            candidates.push(key.as_path());
+            if key.as_path() != store_path {
+                candidates.push(store_path);
+            }
+            for candidate in candidates {
+                let checkout = {
+                    let mut cache = crate::lock_recover(&self.opened);
+                    cache.checkout_verified(candidate, |path| self.probe_metadata(path))
+                };
+                match checkout {
+                    PoolCheckout::Hit {
+                        store,
+                        lease,
+                        dropped,
+                    } => {
+                        drop(dropped);
+                        self.remember_alias(store_path, candidate);
+                        return Ok(Some(make_lease(store, lease)));
+                    }
+                    PoolCheckout::NeedOpen {
+                        key: pool_key,
+                        epoch,
+                        dropped,
+                    } => {
+                        drop(dropped);
+                        self.remember_alias(store_path, candidate);
+                        return open_reserved(pool_key, epoch).map(Some);
+                    }
+                    PoolCheckout::Full { dropped } => {
+                        drop(dropped);
+                        self.remember_alias(store_path, candidate);
+                        return Ok(None);
+                    }
+                    PoolCheckout::Evicted { dropped } => {
+                        drop(dropped);
+                    }
+                    PoolCheckout::Miss => {}
+                }
+            }
+        }
+
+        let identity = match self.probe_metadata(store_path) {
+            Ok(metadata) if metadata.is_file() => StoreFileIdentity::of(&metadata, store_path),
+            _ => return Err(explain_absence(store_path)),
+        };
+        let stamp_before = self.probe_damage_stamp(&key);
+        let store = match open_mcp_store_classified_with(store_path, POOLED_READER_MEMORY) {
+            Ok(store) => Arc::new(store),
+            Err(failure) => {
+                if failure.corrupt {
+                    self.remember_damage(store_path, DamageKind::File, stamp_before, &failure.raw);
+                }
+                return Err(failure.message);
+            }
+        };
+        let (lease_meta, evicted) = {
+            let mut cache = crate::lock_recover(&self.opened);
+            cache.attach_checked_out(key.clone(), identity)
+        };
+        drop(evicted);
+        self.remember_alias(store_path, &key);
+        self.sweeper
+            .get_or_init(|| IdleSweeper::start(Arc::downgrade(&self.opened), STORE_IDLE_SWEEP));
+        Ok(Some(make_lease(store, lease_meta)))
+    }
+
+    /// Check out a pooled [`StoreLease`] for `store_path`, waiting up to
+    /// `budget` (or until `cancel` trips) if all pooled handles are currently
+    /// in flight.
+    async fn cache_checkout(
+        &self,
+        store_path: &Path,
+        budget: Duration,
+        cancel: &devmap_query::Cancel,
+    ) -> Result<StoreLease, String> {
+        let deadline = Instant::now() + budget;
+        loop {
+            let notified = self.pool_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if let Some(lease) = self.try_cache_checkout(store_path)? {
+                return Ok(lease);
+            }
+            if cancel.is_cancelled() {
+                return Err("request cancelled while waiting for a pooled store handle".to_string());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "timed out waiting for a pooled store handle for {}",
+                    store_path.display()
+                ));
+            }
+            let wait = remaining.min(Duration::from_millis(50));
+            let _ = tokio::time::timeout(wait, notified).await;
+        }
+    }
+
+    async fn checkout_reopen(
+        &self,
+        store_path: &Path,
+        budget: Duration,
+        cancel: &devmap_query::Cancel,
+    ) -> Result<StoreLease, String> {
+        self.cache_checkout(store_path, budget, cancel).await
+    }
+
+    async fn checkout_for_call(
+        &self,
+        repo_path: Option<&str>,
+        budget: Duration,
+        cancel: &devmap_query::Cancel,
+    ) -> Result<(StoreLease, RepositoryRef), String> {
+        if let Some(raw) = repo_path {
+            let requested_root = crate::root_resolve::validate_repo_path(raw)?;
+            if let Some(pin) = self.explicit_root() {
+                let pin_canon = canonicalize_path(&pin);
+                if requested_root != pin_canon
+                    && !devmap_extract::same_registered_repo(&requested_root, &pin_canon)
+                {
+                    return Err(format!(
+                        "repo_path {} does not match this server's --root pin {}. \
+A pinned MCP registration only answers for that repository (and its registered git worktrees) — \
+started with --workspace-tools, it also reads the repositories that repository's own untracked \
+registry lists, through the three workspace tools only; \
+pass the pin path, a registered worktree of that repository, or use an unpinned shared server \
+and select with repo_path.",
+                        requested_root.display(),
+                        pin.display()
+                    ));
+                }
+            }
+            let attr = store_for_repo_path(raw)?;
+            let lease = self.cache_checkout(&attr.store, budget, cancel).await?;
+            return Ok((lease, attr));
+        }
+        let resolved = self.resolve_path()?;
+        let attr = self.attribution_for_resolved(&resolved);
+        let lease = self.cache_checkout(&resolved, budget, cancel).await?;
+        Ok((lease, attr))
+    }
+
+    #[cfg(test)]
+    fn with_pool_cap(self, cap: usize) -> Self {
+        let mut cache = crate::lock_recover(&self.opened);
+        let prev = std::mem::replace(&mut *cache, StoreLru::new().with_pool_cap(cap));
+        drop(cache);
+        drop(prev);
+        self
     }
 
     /// The store at exactly `store_path`, opened again if need be, with no
@@ -766,6 +1025,7 @@ with an absolute repository path."
         // Closed here, after the cache lock is released.
         let dropped = !evicted.is_empty();
         drop(evicted);
+        self.pool_notify.notify_waiters();
         if dropped {
             self.forget_alias(store_path);
             Eviction::Dropped
@@ -843,7 +1103,10 @@ with an absolute repository path."
                 corrupt: false,
                 raw: explain_absence(store_path),
             })?;
-        let store = Arc::new(open_mcp_store_classified(store_path)?);
+        let store = Arc::new(open_mcp_store_classified_with(
+            store_path,
+            POOLED_READER_MEMORY,
+        )?);
         Ok(Candidate {
             key: Self::damage_key(store_path),
             store,
@@ -871,6 +1134,7 @@ with an absolute repository path."
             replaced
         };
         drop(replaced);
+        self.pool_notify.notify_waiters();
     }
 
     /// Open the store this call should read, honouring optional `repo_path`.
@@ -989,20 +1253,12 @@ statement about whether an index exists — the check itself failed."
     }
 }
 
-/// Protocol revisions this server will negotiate over the stdio handshake.
-///
-/// Ordered oldest to newest; the newest is what we counter-offer when a client
-/// asks for something we do not recognise. This mirrors the reference SDK's
-/// `HANDSHAKE_PROTOCOL_VERSIONS` (`mcp_types.version`), which deliberately stops
-/// short of the `2026-07-28` revision: that revision uses a stateless
-/// per-request envelope and is reached over the modern HTTP transport, not over
-/// an `initialize` handshake. Listing it here would advertise a negotiation this
-/// transport cannot perform.
-pub const HANDSHAKE_PROTOCOL_VERSIONS: &[&str] =
-    &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
-
-/// The revision offered when a client's request is absent or unrecognised.
-pub const LATEST_HANDSHAKE_VERSION: &str = "2025-11-25";
+/// Re-exported from [`mcp_negotiation`], which owns the canonical dual-era
+/// version lists and `_meta` keys shared across DevCouncil and Waylode.
+pub use mcp_negotiation::{
+    HANDSHAKE_PROTOCOL_VERSIONS, LATEST_HANDSHAKE_VERSION, META_CLIENT_CAPABILITIES,
+    META_PROTOCOL_VERSION, MODERN_PROTOCOL_VERSIONS,
+};
 
 /// Largest single JSON-RPC frame accepted, in bytes.
 ///
@@ -1180,6 +1436,15 @@ pub struct RpcError {
     tool_input: bool,
 }
 
+impl From<mcp_negotiation::NegotiationError> for RpcError {
+    fn from(err: mcp_negotiation::NegotiationError) -> Self {
+        match err.data {
+            Some(data) => Self::with_data(err.code, err.message, data),
+            None => Self::new(err.code, err.message),
+        }
+    }
+}
+
 impl RpcError {
     /// The JSON-RPC code, which the HTTP transport maps to a status.
     pub fn code(&self) -> i64 {
@@ -1240,6 +1505,24 @@ pub fn tool_for_command(tag: &str) -> Option<&'static str> {
     TOOLS
         .iter()
         .find_map(|(name, command)| (*command == tag).then_some(*name))
+}
+
+/// The `devmap` CLI command corresponding to a declared MCP tool name.
+///
+/// Built from [`TOOLS`] so every tool in the full surface has a CLI fallback
+/// name without maintaining a second list that can drift.
+fn cli_command_for_tool(name: &str) -> Option<String> {
+    let (_, tag) = TOOLS.iter().find(|(tool_name, _)| *tool_name == name)?;
+    let command = match *tag {
+        "ask_evidence" => "devmap ask --evidence".to_string(),
+        "doc_drift" => "devmap doc-drift".to_string(),
+        "api_impact" => "devmap api-impact".to_string(),
+        "workspace_search" => "devmap workspace search".to_string(),
+        "workspace_links" => "devmap workspace links".to_string(),
+        "federate_impact" => "devmap federate impact".to_string(),
+        other => format!("devmap {other}"),
+    };
+    Some(command)
 }
 
 /// The declared tool surface, as `(mcp tool name, ipc cmd tag)`.
@@ -2134,6 +2417,24 @@ fn with_repo_path_guidance(description: &str) -> String {
     }
 }
 
+/// Optional structured recovery guidance attached to built-index misses,
+/// zero-result queries, and Cypher syntax refusals.
+fn recovery_schema() -> Value {
+    json!({
+        "type": ["object", "null"],
+        "description": "Present on built-index misses or zero-result queries: `kind`, plain-language \
+    `message`, optional bounded `suggestions` (up to 5 close symbols, paths, routes, or templates), \
+    and optional `next_tool`.",
+        "properties": {
+            "kind": {"type": "string"},
+            "message": {"type": "string"},
+            "suggestions": {"type": "array", "items": {"type": "string"}},
+            "next_tool": {"type": ["string", "null"]}
+        },
+        "required": ["kind", "message"]
+    })
+}
+
 /// The budget envelope every ranked answer is wrapped in.
 ///
 /// `devmap_query::Response<T>` in schema form. The fields listed as required are
@@ -2158,6 +2459,7 @@ fn budgeted_envelope(items: &str) -> Value {
     schema["properties"]["recovery_action"] = json!({"type": "object",
         "description": "Structured recovery command (`command`, `summary`) when \
     `index_state` is not `ready`; omitted on healthy `ready` answers."});
+    schema["properties"]["recovery"] = recovery_schema();
     if let Some(required) = schema["required"].as_array_mut() {
         required.insert(0, json!("index_state"));
     }
@@ -2267,7 +2569,8 @@ re-ranked by personalized PageRank over call edges. Read `truncated` and `walk_i
                     "description": "The whole pack, after folding and including `related_tests`; never over `budget`."},
                 "resolution": {"type": ["string", "object"]},
                 "walk_incomplete": {"type": ["string", "null"],
-                    "description": "Present only when the producer stopped early; the answer is partial by an unknown amount."}
+                    "description": "Present only when the producer stopped early; the answer is partial by an unknown amount."},
+                "recovery": recovery_schema()
             },
             "required": ["files", "related_tests", "shown", "hidden", "total", "truncated",
                 "tokens_used", "resolution"],
@@ -2305,7 +2608,8 @@ Candidate list to verify, not a delete list.",
                 "total": {"type": "integer"},
                 "truncated": {"type": "boolean"},
                 "walk_incomplete": {"type": ["string", "null"],
-                    "description": "Present only when the producer stopped early — distinct from budget truncation."}
+                    "description": "Present only when the producer stopped early — distinct from budget truncation."},
+                "recovery": recovery_schema()
             },
             "required": ["index_state", "source_freshness", "file", "presence", "items", "shown", "hidden", "total", "truncated"],
             "additionalProperties": true
@@ -2494,7 +2798,8 @@ Candidate list to verify, not a delete list.",
         framework."},
                 "risk": {"type": "string"},
                 "risk_reason": {"type": "string"},
-                "scan": {"type": "object"}
+                "scan": {"type": "object"},
+                "recovery": recovery_schema()
             },
             "required": ["route", "found", "consumers", "shape_mismatches", "risk",
                          "risk_reason", "scan"],
@@ -2516,7 +2821,8 @@ Candidate list to verify, not a delete list.",
                 "limit_requested": {"type": "integer"},
                 "limit_applied": {"type": "integer"},
                 "limit_capped": {"type": "boolean",
-                    "description": "True when a LIMIT above the server ceiling was cut to it."}
+                    "description": "True when a LIMIT above the server ceiling was cut to it."},
+                "recovery": recovery_schema()
             },
             "required": ["ok", "rows", "shown", "total", "truncated", "limit_applied"],
             "additionalProperties": true
@@ -2663,7 +2969,8 @@ Candidate list to verify, not a delete list.",
                 "tokens_used": {"type": "integer"},
                 "walk_incomplete": {"type": ["string", "null"],
                     "description": "Set when the page cap cut the read, so hidden includes sites \
-        this page never loaded, or when no generation was available."}
+        this page never loaded, or when no generation was available."},
+                "recovery": recovery_schema()
             },
             "required": ["index_state", "query", "exact", "items", "shown", "hidden", "total",
                 "truncated", "tokens_used"],
@@ -3092,28 +3399,9 @@ fn kind_of(value: &Value) -> &'static str {
     devmap_query::json_value_kind(value)
 }
 
-/// Negotiate a protocol revision against the client's request.
-///
-/// An unrecognised or absent request gets our newest rather than an error: the
-/// specification's guidance is to counter-offer, and a client that cannot accept
-/// the counter-offer will say so by disconnecting.
-fn negotiate(requested: Option<&str>) -> &'static str {
-    match requested {
-        Some(asked) => HANDSHAKE_PROTOCOL_VERSIONS
-            .iter()
-            .find(|known| **known == asked)
-            .copied()
-            .unwrap_or(LATEST_HANDSHAKE_VERSION),
-        None => LATEST_HANDSHAKE_VERSION,
-    }
-}
-
-fn initialize_result(params: Option<&Value>) -> Value {
-    let requested = params
-        .and_then(|p| p.get("protocolVersion"))
-        .and_then(Value::as_str);
+fn initialize_result(protocol_version: &str) -> Value {
     json!({
-        "protocolVersion": negotiate(requested),
+        "protocolVersion": protocol_version,
         "capabilities": {
             // `listChanged: true` because this server emits
             // `notifications/tools/list_changed` after `initialized`. Hosts
@@ -3205,119 +3493,6 @@ fn server_info() -> Value {
     info
 }
 
-/// Protocol revisions this server serves under the modern, per-request era.
-///
-/// Kept separate from [`HANDSHAKE_PROTOCOL_VERSIONS`] because they are different
-/// eras with different framing, not a longer version of the same list: a modern
-/// request is self-contained and carries its protocol version in `_meta`, with
-/// no `initialize` and no session id. The split is by era, not by transport —
-/// the era is reached over HTTP here, and announced over stdio through
-/// [`discover_result`], which is the probe the stdio binding tells a modern
-/// client to send first.
-pub const MODERN_PROTOCOL_VERSIONS: &[&str] = &["2026-07-28"];
-
-/// `_meta` key carrying a modern request's protocol version.
-///
-/// Its *presence* is what selects the era, which is the rule the specification
-/// gives a dual-era server: "A request carrying modern per-request `_meta` is
-/// served statelessly according to this revision. An `initialize` request
-/// selects legacy semantics."
-pub const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
-
-/// `_meta` key carrying the capabilities a modern request may be answered with.
-pub const META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
-
-/// Which of the two eras a request asked to be served under.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Era {
-    /// No version declared per-request. `initialize` negotiates one for the
-    /// connection, and everything after it is served under that negotiation.
-    Handshake,
-    /// The request carried its own version, identity and capabilities. Nothing
-    /// is remembered between requests, so nothing may be assumed from an
-    /// earlier one.
-    Modern,
-}
-
-/// Read the era off a request, refusing a modern envelope this server cannot honour.
-///
-/// This is the whole of the version negotiation for the modern era, and it lives
-/// here — above the transports — because it is a property of the *request*, not
-/// of the pipe it arrived on. Putting it in the HTTP module (where it was) meant
-/// stdio never performed it: this server answers `server/discover` on stdio
-/// precisely because the stdio binding tells a dual-era client to probe with it
-/// first, so a modern client would be told "yes, modern", declare a version, and
-/// have it ignored on every request after.
-///
-/// Three refusals, and they are distinct on purpose, because each sends the
-/// client somewhere different:
-///
-/// * a version field of the wrong *shape* is `-32602` — fix the request;
-/// * a version we do not serve is `-32022` with `data.supported` — retry with
-///   one of these;
-/// * a missing `clientCapabilities` is `-32602` — "A request missing any
-///   required field is malformed; the server **MUST** reject it with JSON-RPC
-///   error code `-32602`".
-///
-/// `supported` lists only the modern revisions, and that is not an omission.
-/// It is the set of versions a client may legally *state in this field*; the
-/// handshake revisions are reached by handshaking, which is a different
-/// mechanism, and offering them here would invite a retry that cannot work.
-/// The message says where they live instead.
-fn classify_era(params: Option<&Value>) -> Result<Era, RpcError> {
-    let meta = match params.and_then(|params| params.get("_meta")) {
-        Some(meta) => meta,
-        None => return Ok(Era::Handshake),
-    };
-    let stated = match meta.get(META_PROTOCOL_VERSION) {
-        None => return Ok(Era::Handshake),
-        Some(Value::String(stated)) => stated.as_str(),
-        Some(other) => {
-            return Err(RpcError::new(
-                codes::INVALID_PARAMS,
-                format!(
-                    "_meta.{META_PROTOCOL_VERSION} must be a version string such as \"{}\", got {}",
-                    MODERN_PROTOCOL_VERSIONS[0],
-                    kind_of(other)
-                ),
-            ));
-        }
-    };
-
-    if !MODERN_PROTOCOL_VERSIONS.contains(&stated) {
-        let reachable = if HANDSHAKE_PROTOCOL_VERSIONS.contains(&stated) {
-            format!(
-                " {stated} is a handshake revision: it is reached by sending `initialize` with \
-no per-request protocol version, not by declaring it in _meta."
-            )
-        } else {
-            String::new()
-        };
-        return Err(RpcError::with_data(
-            codes::UNSUPPORTED_PROTOCOL_VERSION,
-            format!(
-                "this server serves {} through per-request _meta; the request declared {stated}.\
-{reachable}",
-                MODERN_PROTOCOL_VERSIONS.join(", ")
-            ),
-            json!({"supported": MODERN_PROTOCOL_VERSIONS, "requested": stated}),
-        ));
-    }
-
-    if meta.get(META_CLIENT_CAPABILITIES).is_none() {
-        return Err(RpcError::new(
-            codes::INVALID_PARAMS,
-            format!(
-                "_meta.{META_CLIENT_CAPABILITIES} is required on every request of this revision. \
-An empty object declares no optional capabilities; omitting it is a different statement, because \
-a stateless server has no earlier request to infer them from."
-            ),
-        ));
-    }
-
-    Ok(Era::Modern)
-}
-
 /// How long a client may cache `tools/list` and `server/discover`.
 ///
 /// Five minutes is a bound, not a freshness claim. This server advertises
@@ -3394,16 +3569,19 @@ async fn call_tool(
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::new(codes::INVALID_PARAMS, "tools/call requires a string 'name'"))?
         .to_string();
-    // Listing and answering agree: a tool this server did not list is a tool
-    // it does not have, so the same request fault an unknown name gets.
-    if TOOL_NAMES.contains(&name.as_str()) && !store.tool_set().serves(&name) {
-        return Err(RpcError::new(
-            codes::INVALID_PARAMS,
-            format!(
-                "unknown tool '{name}': this server serves the core tool set \
-(DEVMAP_MCP_TOOLS=core); the `devmap` CLI answers the same question"
-            ),
-        ));
+    // A tool that exists in the full surface (`TOOLS`) but is omitted in
+    // `ToolSet::Core` is reported as an in-band tool error (`isError: true`)
+    // naming the matching `devmap` CLI subcommand so the model can recover on
+    // the next turn. Truly unknown tool names fall through to `to_ipc_command`
+    // and still return JSON-RPC -32602 (`INVALID_PARAMS`).
+    if !store.tool_set().serves(&name) {
+        if let Some(cli_command) = cli_command_for_tool(&name) {
+            return Ok(tool_error(format!(
+                "tool '{name}' is not served by this server because it is running in core mode \
+(DEVMAP_MCP_TOOLS=core). Run `{cli_command}` via the `devmap` CLI instead, or use standalone \
+`devmap mcp` with the full tool set."
+            )));
+        }
     }
 
     let started = Instant::now();
@@ -3487,7 +3665,14 @@ async fn call_tool(
     // a retryable condition rather than a permanent one.
     // `repo_path` is honoured before the slot's MCP-root resolve, and a miss
     // is a tool error naming that path — never a fallback to another repository.
-    let (engine, attribution) = match store.open_for_call(repo_path.as_deref()) {
+    let (engine, attribution) = match store
+        .checkout_for_call(
+            repo_path.as_deref(),
+            CALL_TIMEOUT.saturating_sub(started.elapsed()),
+            &cancel,
+        )
+        .await
+    {
         Ok(opened) => opened,
         Err(reason) => {
             log_err(&PathBuf::new(), &reason);
@@ -3731,7 +3916,14 @@ async fn recover_from_damage(
         }
         Eviction::Dropped | Eviction::NotCached => {}
     }
-    let engine = match slot.reopen(db_path) {
+    let engine = match slot
+        .checkout_reopen(
+            db_path,
+            CALL_TIMEOUT.saturating_sub(started.elapsed()),
+            cancel,
+        )
+        .await
+    {
         Ok(engine) => engine,
         // Keep the first failure in the answer: the reopen failing says the
         // file is unreadable now, not what this call first saw.
@@ -3800,7 +3992,14 @@ async fn recover_from_poison(
     if matches!(slot.evict_cached(db_path), Eviction::CallerOwned) {
         return Ok(Ok(Err(first)));
     }
-    let engine = match slot.reopen(db_path) {
+    let engine = match slot
+        .checkout_reopen(
+            db_path,
+            CALL_TIMEOUT.saturating_sub(started.elapsed()),
+            cancel,
+        )
+        .await
+    {
         Ok(engine) => engine,
         Err(reason) => {
             return Ok(Ok(Err(anyhow::anyhow!(
@@ -3893,7 +4092,7 @@ async fn recover_from_full_text_damage(
         Err(err) => return report(err.message().to_string()),
     };
     let again = run_dispatch(
-        Arc::clone(&candidate.store),
+        StoreLease::detached(Arc::clone(&candidate.store)),
         slot.lanes.clone(),
         attr_root,
         IpcRequest {
@@ -3973,7 +4172,7 @@ fn heavy_blocking_runtime() -> Option<&'static tokio::runtime::Runtime> {
 /// The cancel flag is what stops the traversal when the budget runs out;
 /// dropping a blocking task's handle only detaches it.
 async fn run_dispatch(
-    engine: Arc<Store>,
+    engine: StoreLease,
     lanes: LaneCache,
     attr_root: PathBuf,
     request: IpcRequest,
@@ -3984,6 +4183,9 @@ async fn run_dispatch(
     let unapplied = crate::protocol::UnappliedEdits::default();
     let heavy = is_heavy_command(&request.command);
     let task = move || {
+        // The lease moves into the worker so it returns to the pool when the
+        // blocking task finishes, including on panic unwind.
+        let engine = engine;
         dispatch_with_stacked_overlay(
             &engine,
             &lanes,
@@ -4459,54 +4661,35 @@ pub async fn handle_method_cancellable(
     // Before the method, because the answer to "is this a method I have" depends
     // on which era is asking, and because a request declaring a revision this
     // server does not serve must be refused whatever it went on to ask for.
-    let era = classify_era(params.as_ref())?;
+    let decision = mcp_negotiation::decide_request(method, params.as_ref())?;
 
-    let result = match method {
-        // `initialize` under a modern envelope is not a method this server has.
-        // The handshake was removed in the modern revision and `server/discover`
-        // replaces it, so answering would hand a client that had just declared
-        // `2026-07-28` a `protocolVersion` of `2025-11-25` — this server
-        // reporting a negotiation that did not happen, over a mechanism with no
-        // connection to negotiate over. `-32601` is what the HTTP binding maps
-        // to `404`, which is exactly the "I do not have that method" the client
-        // needs to see.
-        "initialize" if era == Era::Modern => {
-            return Err(RpcError::new(
-                codes::METHOD_NOT_FOUND,
-                format!(
-                    "'initialize' is not a method of {}: that revision replaced the handshake \
-with per-request metadata. Use 'server/discover' to learn what this server supports. To \
-handshake instead, send 'initialize' without a per-request _meta.{META_PROTOCOL_VERSION}; this \
-server also serves {}.",
-                    MODERN_PROTOCOL_VERSIONS.join(", "),
-                    HANDSHAKE_PROTOCOL_VERSIONS.join(", ")
-                ),
-            ));
-        }
-        "initialize" => {
-            let result = initialize_result(params.as_ref());
+    let result = match decision {
+        mcp_negotiation::RequestDecision::Initialize { protocol_version } => {
+            let result = initialize_result(protocol_version);
             store.set_client_has_roots(client_advertises_roots(params.as_ref()));
             result
         }
-        // Accepted and acted on nowhere. `notifications/cancelled` is handled by
-        // the session before it ever reaches this function; reaching here means
-        // there was no session, so there is nothing in flight to stop.
-        "notifications/initialized" | "notifications/cancelled" => json!({}),
-        // Hosts that support listChanged push this when the workspace set
-        // changes. Do not clear the previous list: an empty `Some(vec![])`
-        // would make the next tool call fall through to cwd before the new
-        // `roots/list` answer arrives. `serve_streams` re-sends `roots/list`.
-        "notifications/roots/list_changed" => json!({}),
-        "ping" => json!({}),
-        "server/discover" => discover_result(),
-        "tools/list" => list_tools(params.as_ref(), store.tool_set())?,
-        "tools/call" => call_tool(store, params, cancel).await?,
-        other => {
-            return Err(RpcError::new(
-                codes::METHOD_NOT_FOUND,
-                format!("method '{other}' is not supported by this server"),
-            ));
-        }
+        mcp_negotiation::RequestDecision::Discover { .. } => discover_result(),
+        mcp_negotiation::RequestDecision::Dispatch { .. } => match method {
+            // Accepted and acted on nowhere. `notifications/cancelled` is handled by
+            // the session before it ever reaches this function; reaching here means
+            // there was no session, so there is nothing in flight to stop.
+            "notifications/initialized" | "notifications/cancelled" => json!({}),
+            // Hosts that support listChanged push this when the workspace set
+            // changes. Do not clear the previous list: an empty `Some(vec![])`
+            // would make the next tool call fall through to cwd before the new
+            // `roots/list` answer arrives. `serve_streams` re-sends `roots/list`.
+            "notifications/roots/list_changed" => json!({}),
+            "ping" => json!({}),
+            "tools/list" => list_tools(params.as_ref(), store.tool_set())?,
+            "tools/call" => call_tool(store, params, cancel).await?,
+            other => {
+                return Err(RpcError::new(
+                    codes::METHOD_NOT_FOUND,
+                    format!("method '{other}' is not supported by this server"),
+                ));
+            }
+        },
     };
     Ok(complete(result))
 }
@@ -6716,6 +6899,258 @@ mod cache_open_stat_and_poison_tests {
             skeleton_reply["result"]["isError"],
             json!(false),
             "non-search tool must succeed immediately without 30s lockout: {skeleton_reply}"
+        );
+    }
+
+    #[test]
+    fn output_schemas_declare_optional_recovery_and_accept_with_or_without_it() {
+        for cmd in [
+            "search",
+            "ask",
+            "ask_evidence",
+            "deps",
+            "impact",
+            "trace",
+            "skeleton",
+            "literals",
+            "api_impact",
+            "cypher",
+        ] {
+            let schema = super::describe_output(cmd);
+            let props = schema["properties"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{cmd}: expected object properties"));
+            assert!(
+                props.contains_key("recovery"),
+                "{cmd}: outputSchema must declare optional `recovery` field"
+            );
+            let required = schema["required"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+                .unwrap_or_default();
+            assert!(
+                !required.contains(&"recovery"),
+                "{cmd}: `recovery` must be optional, not required"
+            );
+        }
+
+        // Validate structuredContent with and without `recovery`.
+        let base_skeleton = json!({
+            "repository": {"name": "demo", "root": "/tmp/demo"},
+            "file": "src/missing.py",
+            "presence": "not_in_index",
+            "index_state": "ready",
+            "source_freshness": {"fresh": null, "reason": "not verified in this unit test"},
+            "items": [],
+            "shown": 0,
+            "hidden": 0,
+            "total": 0,
+            "truncated": false
+        });
+        assert_eq!(
+            super::structured_content_violation("devmap_skeleton", &base_skeleton),
+            None
+        );
+        let with_recovery = json!({
+            "repository": {"name": "demo", "root": "/tmp/demo"},
+            "file": "src/missing.py",
+            "presence": "not_in_index",
+            "index_state": "ready",
+            "source_freshness": {"fresh": null, "reason": "not verified in this unit test"},
+            "items": [],
+            "shown": 0,
+            "hidden": 0,
+            "total": 0,
+            "truncated": false,
+            "recovery": {
+                "kind": "file_not_in_index",
+                "message": "'src/missing.py' is not in the index.",
+                "suggestions": ["src/main.py"],
+                "next_tool": "devmap_search"
+            }
+        });
+        assert_eq!(
+            super::structured_content_violation("devmap_skeleton", &with_recovery),
+            None
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pipelined_searches_run_in_parallel_without_stalling_behind_ask() {
+        let scratch_dir = scratch("mcp-parallel-pool");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = build_generations(&root, 1);
+        let slot = Arc::new(StoreSlot::new(&db));
+
+        // Verify pooled handles use POOLED_READER_MEMORY (4 MiB cache, no mmap).
+        let warmed = slot.get().expect("warm cache");
+        assert_eq!(
+            warmed.memory_settings().unwrap(),
+            crate::repo_scope::POOLED_READER_MEMORY
+        );
+
+        // Check out 4 distinct leases concurrently and verify they are backed
+        // by distinct Store handles (each with its own SQLite Connection).
+        let cancel = devmap_query::Cancel::new();
+        let mut leases = Vec::new();
+        for _ in 0..crate::repo_scope::STORE_POOL_CAP {
+            let (lease, _) = slot
+                .checkout_for_call(None, std::time::Duration::from_secs(5), &cancel)
+                .await
+                .expect("checkout pooled handle");
+            for existing in &leases {
+                let existing: &crate::repo_scope::StoreLease = existing;
+                assert!(
+                    !Arc::ptr_eq(existing.store(), lease.store()),
+                    "concurrent checkouts must receive distinct pooled Store handles"
+                );
+            }
+            leases.push(lease);
+        }
+        drop(leases);
+
+        // Now simulate one slow `devmap_ask` holding a pooled handle while 4
+        // pipelined `devmap_search` calls run concurrently. Because `StoreSlot`
+        // pools 4 handles, the searches complete in parallel without waiting
+        // for the slow handle to be released.
+        let (slow_ask_lease, _) = slot
+            .checkout_for_call(None, std::time::Duration::from_secs(5), &cancel)
+            .await
+            .expect("reserve slow ask handle");
+
+        let mut search_tasks = Vec::new();
+        for i in 0..4 {
+            let slot = Arc::clone(&slot);
+            search_tasks.push(tokio::spawn(async move {
+                let frame = json!({
+                    "jsonrpc": "2.0",
+                    "id": i + 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "devmap_search",
+                        "arguments": {"query": "alpha"}
+                    }
+                })
+                .to_string();
+                handle_line(&slot, &frame).await.expect("search reply")
+            }));
+        }
+
+        let replies = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut out = Vec::new();
+            for task in search_tasks {
+                out.push(task.await.expect("search task joined"));
+            }
+            out
+        })
+        .await
+        .expect("4 pipelined searches must finish while slow ask holds a pooled handle");
+
+        for reply in replies {
+            assert_eq!(reply["result"]["isError"], json!(false), "{reply}");
+        }
+        drop(slow_ask_lease);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn panic_inside_spawn_blocking_mcp_worker_releases_pool_permit() {
+        let scratch_dir = scratch("mcp-panic-permit");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = build_generations(&root, 1);
+        let slot = Arc::new(StoreSlot::new(&db).with_pool_cap(2));
+        let cancel = devmap_query::Cancel::new();
+
+        // Trigger 4 worker panics (> pool_cap = 2) while holding checked-out
+        // StoreLeases inside spawn_blocking. Each unwind must release its slot.
+        for _ in 0..4 {
+            let (lease, _) = slot
+                .checkout_for_call(None, std::time::Duration::from_secs(5), &cancel)
+                .await
+                .expect("checkout before panic");
+            let joined = tokio::task::spawn_blocking(move || {
+                let _held = lease;
+                panic!("simulated MCP worker panic while holding StoreLease");
+            })
+            .await;
+            assert!(joined.unwrap_err().is_panic());
+        }
+
+        // Pool must still have full capacity (2 concurrent checkouts succeed)
+        // and answer normal MCP queries cleanly.
+        let (l1, _) = slot
+            .checkout_for_call(None, std::time::Duration::from_secs(5), &cancel)
+            .await
+            .expect("first checkout after panics");
+        let (l2, _) = slot
+            .checkout_for_call(None, std::time::Duration::from_secs(5), &cancel)
+            .await
+            .expect("second checkout after panics");
+        assert!(!Arc::ptr_eq(l1.store(), l2.store()));
+        drop((l1, l2));
+
+        let reply = call_status(&slot).await.expect("status reply");
+        assert_eq!(reply["result"]["isError"], json!(false), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn core_mode_returns_in_band_tool_error_with_cli_hint_for_all_non_core_tools() {
+        let scratch_dir = scratch("core-fallback");
+        let db = scratch_dir.0.join("devmap.sqlite");
+        let slot = Arc::new(StoreSlot::new(&db).with_tool_set(super::ToolSet::Core));
+
+        let non_core: Vec<&str> = super::TOOL_NAMES
+            .iter()
+            .copied()
+            .filter(|name| !super::CORE_TOOL_NAMES.contains(name))
+            .collect();
+        assert_eq!(non_core.len(), 17, "expected 17 non-core tools");
+
+        for tool_name in non_core {
+            let expected_cli = super::cli_command_for_tool(tool_name)
+                .expect("every declared tool must map to a CLI command");
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": {}}
+            })
+            .to_string();
+            let reply = handle_line(&slot, &frame)
+                .await
+                .expect("response frame for non-core tool");
+            assert!(
+                reply.get("error").is_none(),
+                "{tool_name} should return in-band tool error, not JSON-RPC error: {reply}"
+            );
+            assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+            let text = reply["result"]["content"][0]["text"]
+                .as_str()
+                .expect("error text");
+            assert!(
+                text.contains(&expected_cli),
+                "{tool_name} error must name `{expected_cli}`: {text}"
+            );
+            assert!(
+                text.contains("DEVMAP_MCP_TOOLS=core"),
+                "{tool_name} error must mention DEVMAP_MCP_TOOLS=core: {text}"
+            );
+        }
+
+        // Arbitrary unknown tool names still return JSON-RPC -32602.
+        let unknown_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "devmap_not_a_real_tool", "arguments": {}}
+        })
+        .to_string();
+        let unknown_reply = handle_line(&slot, &unknown_frame)
+            .await
+            .expect("response frame for unknown tool");
+        assert_eq!(
+            unknown_reply["error"]["code"],
+            json!(-32602),
+            "truly unknown tool must still return -32602: {unknown_reply}"
         );
     }
 }

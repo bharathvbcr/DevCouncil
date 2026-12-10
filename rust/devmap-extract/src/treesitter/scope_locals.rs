@@ -243,8 +243,10 @@ pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<St
     // module attribute, so neither may make `lines` a local that shadows the
     // module-level reads of it. Only module scope can contain these.
     let mut module_bindings = HashSet::new();
+    let table = kind_table_for_node(scope);
+    let mut cursor = scope.walk();
     let mut worklist = Vec::new();
-    push_children(scope, &mut worklist);
+    push_children(scope, &mut cursor, &mut worklist);
     let mut since_check = 0u32;
     while let Some(node) = worklist.pop() {
         // Same stride idiom as `walk_tree`: this loop is per-scope and a
@@ -257,7 +259,23 @@ pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<St
                 break;
             }
         }
-        if is_callable_node(node) || in_charged_region(node) {
+        let (is_callable, is_local_ident) = match table {
+            Some(t) => {
+                let f = t.flags(node.kind_id());
+                ((f & flag::CALLABLE) != 0, (f & flag::LOCAL_IDENT) != 0)
+            }
+            None => (
+                is_callable_node(node),
+                matches!(
+                    node.kind(),
+                    "identifier"
+                        | "simple_identifier"
+                        | "shorthand_property_identifier"
+                        | "shorthand_property_identifier_pattern"
+                ),
+            ),
+        };
+        if is_callable || in_charged_region(node) {
             continue;
         }
         if is_python {
@@ -273,9 +291,9 @@ pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<St
                 }
                 "global_statement" => {
                     let at = node.start_byte();
-                    let mut cursor = node.walk();
+                    let mut child_cursor = node.walk();
                     for child in node
-                        .named_children(&mut cursor)
+                        .named_children(&mut child_cursor)
                         .filter(|child| child.kind() == "identifier")
                     {
                         let name = get_node_text(child, source);
@@ -300,9 +318,9 @@ pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<St
                 }
                 "case_clause" => {
                     let mut names = Vec::new();
-                    let mut cursor = node.walk();
+                    let mut child_cursor = node.walk();
                     for pattern in node
-                        .named_children(&mut cursor)
+                        .named_children(&mut child_cursor)
                         .filter(|child| child.kind() == "case_pattern")
                     {
                         python_pattern_captures(pattern, source, &mut names);
@@ -325,13 +343,12 @@ pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<St
                 _ => {}
             }
         }
-        if matches!(
-            node.kind(),
-            "identifier"
-                | "simple_identifier"
-                | "shorthand_property_identifier"
-                | "shorthand_property_identifier_pattern"
-        ) && is_defining_name(node)
+        let is_defining = is_local_ident
+            && match table {
+                Some(t) => is_defining_name_with_table(node, t),
+                None => is_defining_name(node),
+            };
+        if is_defining
             && !js_names_a_loaded_module(node, source)
             && !is_js_export_specifier_name(node)
         {
@@ -344,7 +361,7 @@ pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<St
                 }
             }
         }
-        push_children_reversed(node, &mut worklist);
+        push_children_reversed(node, &mut cursor, &mut worklist);
     }
     if is_python {
         for (name, global_at) in py_globals {
@@ -590,8 +607,10 @@ fn collect_destructured_call_members(
             .and_modify(|seen| *seen = None)
             .or_insert(entry);
     };
+    let table = kind_table_for_node(scope);
+    let mut cursor = scope.walk();
     let mut worklist = Vec::new();
-    push_children(scope, &mut worklist);
+    push_children(scope, &mut cursor, &mut worklist);
     let mut since_check = 0u32;
     while let Some(node) = worklist.pop() {
         since_check += 1;
@@ -601,10 +620,20 @@ fn collect_destructured_call_members(
                 break;
             }
         }
-        if is_callable_node(node) || in_charged_region(node) {
+        let (is_callable, is_var_decl) = match table {
+            Some(t) => {
+                let f = t.flags(node.kind_id());
+                (
+                    (f & flag::CALLABLE) != 0,
+                    (f & flag::VARIABLE_DECLARATOR) != 0,
+                )
+            }
+            None => (is_callable_node(node), node.kind() == "variable_declarator"),
+        };
+        if is_callable || in_charged_region(node) {
             continue;
         }
-        if node.kind() == "variable_declarator" {
+        if is_var_decl {
             if let Some(pattern) = node
                 .child_by_field_name("name")
                 .filter(|pattern| pattern.kind() == "object_pattern")
@@ -654,7 +683,7 @@ fn collect_destructured_call_members(
                 }
             }
         }
-        push_children_reversed(node, &mut worklist);
+        push_children_reversed(node, &mut cursor, &mut worklist);
     }
     members
 }
@@ -773,14 +802,16 @@ pub(super) fn python_fixture_names(
 
 /// Establish binding facts while the syntax tree still exists. A named graph
 /// caller may own many anonymous scopes; it cannot stand in for lexical scope.
-pub(super) fn collect_site_bindings(
-    root: Node,
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collect_site_bindings<'tree>(
+    root: Node<'tree>,
     source: &str,
     lang: &str,
     file_symbol_name: &str,
     calls: &[ExtractedCall],
     references: &[ExtractedReference],
     imports: &[ExtractedImport],
+    site_nodes: &HashMap<(usize, usize), Node<'tree>, crate::parent_index::NodeIdBuildHasher>,
 ) -> Vec<LocalBinding> {
     let fixtures = python_fixture_names(root, source, imports);
     let mut declared_types = binding_declared_types(references);
@@ -826,7 +857,11 @@ pub(super) fn collect_site_bindings(
         if walk_deadline_passed() {
             break;
         }
-        let Some(node) = root.descendant_for_byte_range(span.start_byte, span.end_byte) else {
+        let Some(node) = site_nodes
+            .get(&(span.start_byte, span.end_byte))
+            .copied()
+            .or_else(|| root.descendant_for_byte_range(span.start_byte, span.end_byte))
+        else {
             continue;
         };
         let mut ancestor = bounded_parent(node);
@@ -936,17 +971,18 @@ pub(super) fn collect_site_bindings(
                             }
                             let named_scope = callable_binding_name(scope, source).is_some()
                                 || is_c_family_callable(scope)
-                                || lang == "java";
+                                || matches!(lang, "java" | "csharp");
                             let scope_name = named_scope
                                 .then(|| {
                                     scope.child(0).and_then(|child| {
                                         // Kotlin names a member `Type.m` and an
                                         // extension `Receiver.m`, which only the
-                                        // declaration emitter spells; the generic
-                                        // walk would answer `F::m`, so the binding
-                                        // would never meet the type facts keyed by
-                                        // the emitted identity.
-                                        if matches!(lang, "kotlin" | "java") {
+                                        // declaration emitter spells; Java and C#
+                                        // also emit record/struct/interface owners
+                                        // through `langdecl`, so the generic walk
+                                        // would answer `F::m` and miss the emitted
+                                        // identity.
+                                        if matches!(lang, "kotlin" | "java" | "csharp") {
                                             crate::langcalls::scope::enclosing_emitted_symbol(
                                                 child,
                                                 source,
@@ -1017,8 +1053,12 @@ pub(super) fn collect_site_bindings(
             if !on_this {
                 continue;
             }
-            let Some(node) =
-                root.descendant_for_byte_range(call.span.start_byte, call.span.end_byte)
+            let Some(node) = site_nodes
+                .get(&(call.span.start_byte, call.span.end_byte))
+                .copied()
+                .or_else(|| {
+                    root.descendant_for_byte_range(call.span.start_byte, call.span.end_byte)
+                })
             else {
                 continue;
             };
@@ -2031,6 +2071,7 @@ pub(super) fn collect_scope_locals(
 ) -> Vec<(String, String)> {
     let mut by_scope: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut worklist = vec![root];
+    let mut work_cursor = root.walk();
     let mut since_check = 0u32;
     while let Some(node) = worklist.pop() {
         since_check += 1;
@@ -2072,10 +2113,18 @@ pub(super) fn collect_scope_locals(
             // `scope_locals_are_keyed_by_the_identity_calls_report_as_their_caller`.
             let skip_merge = node.kind() == "closure_expression";
             if !skip_merge {
-                if let Some(scope) = node
-                    .child(0)
-                    .and_then(|child| enclosing_callable_qualified(child, source, file_symbol_name))
-                {
+                if let Some(scope) = node.child(0).and_then(|child| {
+                    if lang == "csharp" {
+                        crate::langcalls::scope::enclosing_emitted_symbol(
+                            child,
+                            source,
+                            lang,
+                            file_symbol_name,
+                        )
+                    } else {
+                        enclosing_callable_qualified(child, source, file_symbol_name)
+                    }
+                }) {
                     let entry = by_scope.entry(scope).or_default();
                     with_scope_locals(node, source, |locals| {
                         entry.extend(locals.iter().cloned());
@@ -2104,7 +2153,7 @@ pub(super) fn collect_scope_locals(
                 }
             }
         }
-        push_children(node, &mut worklist);
+        push_children(node, &mut work_cursor, &mut worklist);
     }
     // A JS/TS module-scope `const x = …` is a binding of the file itself, keyed
     // by the file's own name — the caller a module-level call reports. Only the
@@ -2590,6 +2639,9 @@ pub(super) fn assignment_binding(mut node: Node, source: &str) -> Option<String>
             "let_declaration" => node
                 .child_by_field_name("pattern")
                 .or_else(|| node.child_by_field_name("name")),
+            "init_declarator" => node
+                .child_by_field_name("declarator")
+                .filter(|_| field_contains(node, "value", origin)),
             _ => None,
         };
         if let Some(binding) = binding {
@@ -2620,7 +2672,16 @@ pub(super) fn assignment_binding(mut node: Node, source: &str) -> Option<String>
 /// `value, err := New()` nothing here says which target receives the
 /// constructed value, and a guess would bind a real name to the wrong type,
 /// which is worse than leaving it unresolved.
-pub(super) fn simple_binding_name(node: Node, source: &str) -> Option<String> {
+pub(super) fn simple_binding_name(mut node: Node, source: &str) -> Option<String> {
+    for _ in 0..8 {
+        if matches!(node.kind(), "pointer_declarator" | "reference_declarator") {
+            node = node
+                .child_by_field_name("declarator")
+                .or_else(|| node.named_child(0))?;
+            continue;
+        }
+        break;
+    }
     if matches!(node.kind(), "expression_list" | "pattern_list") {
         if node.named_child_count() != 1 {
             return None;
@@ -3147,6 +3208,7 @@ pub(super) fn kotlin_use_is_in_same_name_initializer(node: Node, source: &str, n
 }
 
 pub(super) fn rust_pattern_binds(pattern: Node, source: &str, name: &str) -> bool {
+    let mut cursor = pattern.walk();
     let mut worklist = vec![pattern];
     while let Some(node) = worklist.pop() {
         if node.kind() == "identifier" && get_node_text(node, source) == name {
@@ -3156,7 +3218,7 @@ pub(super) fn rust_pattern_binds(pattern: Node, source: &str, name: &str) -> boo
                 return true;
             }
         }
-        push_named_children(node, &mut worklist);
+        push_named_children(node, &mut cursor, &mut worklist);
     }
     false
 }

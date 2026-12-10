@@ -993,7 +993,45 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `kotlin_call_type_args` (explicit type arguments and `T::class.java`
 /// arguments), `LocalBinding::lambda_param_of`, and expression-body return
 /// types for Kotlin constructor-returning functions.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "114";
+///
+/// v115 is the project-scoped C# compilation model: dedicated `langdecl/csharp`
+/// (`record` / `record struct` declarations and exact `enclosing_emitted_symbol`
+/// scope keys for struct/record/interface methods), C# binding extraction for
+/// parameters, typed locals, `foreach`, and `declaration_pattern` (with
+/// `generic_name` and `qualified_name` in `nominal_type_name`), C# method
+/// `returns` extraction, and the additive `Extraction::csharp_project_root`
+/// metadata field for `.csproj`-scoped resolution. A v114 row lacks C# local
+/// parameter/pattern types, method `return_type`, and record scope keys.
+/// (Its branch stamped 110; the merge takes 115.)
+///
+/// v116 adds optional structured receiver chain metadata (`ReceiverChain`) on
+/// `ExtractedCall` so Java `field_access` and C# `member_access_expression`
+/// record nested value/field chains separately from package or namespace
+/// qualifiers, and captures Ruby instance-variable constructor assignments
+/// (`@field = Type.new`) for cross-file field resolution. A v115 row carries no
+/// `receiver_chain` and no Ruby `@ivar` constructor types.
+/// (Its branch stamped 110; the merge takes 116.)
+///
+/// v117 is the PHP extraction repair that rides with Composer PSR-4/PSR-0
+/// manifest discovery: `require`/`include` of `__DIR__ . '/x.php'` and
+/// `dirname(__FILE__) . '/x.php'` emit `./`-relative specifiers, grouped `use`
+/// clauses keep their parent namespace prefix and record aliases, and PHP
+/// `simple_parameter` / promoted `property_promotion_parameter` declarations
+/// (with `qualified_name` / `\`-namespaced types) emit field Type refs. A v116
+/// row carries the leading-slash require specifiers, prefix-less grouped
+/// `use` names and no PHP parameter types. (Its branch did not bump; the merge
+/// takes 117.)
+///
+/// v118 adds the PHP namespace facts the resolver's `PhpNamespaceIndex` reads:
+/// `Extraction::php_uses` (every `use` / `use function` / `use const` directive
+/// with its alias and lexical scope), `Extraction::php_namespace_scopes`
+/// (statement and bracketed `namespace` spans) and `ExtractedSymbol::php_namespace`
+/// (the declaring namespace), plus `dirname(__DIR__) . '/x.php'` requires as
+/// `../`-relative specifiers and a callable-scoped Type ref for a promoted
+/// constructor parameter beside its class-scoped field ref. A v117 row carries
+/// none of the namespace facts, so the index would treat every PHP class as
+/// global. (Its branch did not bump; the merge takes 118.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "118";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

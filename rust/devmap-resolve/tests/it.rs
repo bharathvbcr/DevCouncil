@@ -112,6 +112,8 @@ mod import_paths_resolve_to_real_files;
 #[cfg(feature = "parse")]
 mod imports_stay_in_the_named_tree;
 #[cfg(feature = "parse")]
+mod interface_dispatch_and_receiver_chains;
+#[cfg(feature = "parse")]
 mod java_records_and_enum_members;
 #[cfg(feature = "parse")]
 mod js_destructured_parameters_are_locals;
@@ -132,9 +134,13 @@ mod namespace_over_a_barrel;
 #[cfg(feature = "parse")]
 mod non_swift_edge_compare;
 #[cfg(feature = "parse")]
+mod oo_virtual_dispatch_and_cross_file_fields;
+#[cfg(feature = "parse")]
 mod overload_self_edges;
 #[cfg(feature = "parse")]
 mod parallel_determinism;
+#[cfg(feature = "parse")]
+mod php_namespace_routing;
 #[cfg(feature = "parse")]
 mod primary_languages;
 #[cfg(feature = "parse")]

@@ -754,6 +754,7 @@ impl WorkspaceIndexReader {
                         caller_symbol: enclosing_symbol,
                         callee_name: name,
                         receiver_expr: None,
+                        receiver_chain: None,
                         span,
                     },
                 });

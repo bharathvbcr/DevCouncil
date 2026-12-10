@@ -37,9 +37,10 @@ use self::dependencies::{
 };
 use self::gaps::{
     analysis_coverage_gap, analysis_status_gap, attribution_coverage_gap, empty_ask_gap,
-    empty_result_gap, empty_semantic_gap, failed_parse_note, file_edge_coverage_gap,
-    qualify_response, query_file, rank_symbol_rows, ranking_coverage_gap, search_coverage_gap,
-    CallBlindStarts, RadiusSide, MAX_CALL_BLIND_FILES_CHECKED,
+    empty_result_gap, empty_semantic_gap, empty_single_term_ask_note,
+    empty_single_term_search_note, empty_single_term_semantic_note, failed_parse_note,
+    file_edge_coverage_gap, qualify_response, query_file, rank_symbol_rows, ranking_coverage_gap,
+    search_coverage_gap, CallBlindStarts, RadiusSide, MAX_CALL_BLIND_FILES_CHECKED,
 };
 pub(crate) use self::hits::search_hit_tokens;
 use self::hits::{
@@ -55,9 +56,10 @@ pub(crate) use self::trace::PathSearch;
 pub use self::traversal::EDGE_TOKENS;
 use self::traversal::{
     bare_callee_name, blast_radius_from_edges, component_note, family_of_path,
-    indexed_traversal_starts, indexed_traversed_edges, node_id_of, reached_by, BlastBand,
-    BlastWalk, NamesakeRead, AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS,
-    EXPLORE_DEFINITION_OVERHEAD_TOKENS, NO_TARGET_MATCHED_REASON, TRAVERSAL_MAX_NODES,
+    indexed_traversal_starts, indexed_traversed_edges, near_indexed_symbol_candidates, node_id_of,
+    reached_by, symbol_not_indexed_reason, BlastBand, BlastWalk, NamesakeRead,
+    AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS, EXPLORE_DEFINITION_OVERHEAD_TOKENS,
+    NO_TARGET_MATCHED_REASON, TRAVERSAL_MAX_NODES,
 };
 pub use self::traversal::{traversal_starts, traversed_resolution_edges};
 
@@ -492,6 +494,15 @@ impl<'a> StoreQueryEngine<'a> {
                 }
                 if let Some(reason) = outside.reason {
                     response.resolution = ResolutionAvailability::Unavailable { reason };
+                } else {
+                    attach_component_note(
+                        &mut response,
+                        empty_single_term_search_note(total, &req.query),
+                    );
+                    if !req.query.trim().is_empty() {
+                        response.recovery =
+                            Some(crate::recovery::search_empty_hint(req.query.trim()));
+                    }
                 }
             }
             response.scope = scope;
@@ -695,11 +706,6 @@ impl<'a> StoreQueryEngine<'a> {
         if self.require_built_generation()?.is_none() {
             return Ok(unbuilt_response(self.index_recovery_action()));
         }
-        let not_indexed = || {
-            unavailable_response(ResolutionAvailability::Unavailable {
-                reason: format!("{} is not indexed", req.query),
-            })
-        };
         let Some(index) = self.generation_edges()? else {
             return Ok(unbuilt_response(self.index_recovery_action()));
         };
@@ -731,7 +737,20 @@ impl<'a> StoreQueryEngine<'a> {
             traversal::refuse_ambiguous(target, &named.iter().cloned().collect::<Vec<_>>())?;
         }
         if named.is_empty() {
-            return Ok(not_indexed());
+            let candidates = near_indexed_symbol_candidates(&index, target, &self.cancel)?;
+            let label = if target.is_empty() {
+                req.query.as_str()
+            } else {
+                target
+            };
+            let suggestions =
+                crate::recovery::suggest_symbols_from_edges(&index, target, &self.cancel)?;
+            let (_, hint) = crate::recovery::symbol_miss_hint(label, suggestions, None);
+            let mut response = unavailable_response(ResolutionAvailability::Unavailable {
+                reason: symbol_not_indexed_reason(label, &candidates),
+            });
+            response.recovery = Some(hint);
+            return Ok(response);
         }
         self.cancel.check()?;
         let call_blind = self.call_blind_starts(named.iter().map(|(_, file)| file.as_str()))?;
@@ -1405,23 +1424,122 @@ impl<'a> StoreQueryEngine<'a> {
                 devmap_analyze::combine_reasons(corpus, attribution),
                 call_blind.reason(),
             );
-            let unavailable = |reason: String| {
-                let mut response =
-                    unavailable_response(ResolutionAvailability::Unavailable { reason });
-                response.walk_incomplete = coverage_gap.clone();
-                response
-            };
+            let unavailable_with_recovery =
+                |reason: String, recovery: Option<crate::model::RecoveryHint>| {
+                    let mut response =
+                        unavailable_response(ResolutionAvailability::Unavailable { reason });
+                    response.walk_incomplete = coverage_gap.clone();
+                    response.recovery = recovery;
+                    response
+                };
             let path = match search {
                 PathSearch::Found(path) => path,
-                // The only outcome that is a claim about the graph.
+                // The only outcome that is a claim about the graph — unless one
+                // or both endpoints are not in the index at all, in which case
+                // the absent endpoint is named with near-match candidates.
                 PathSearch::NoPath => {
-                    return Ok(unavailable(format!(
-                        "no indexed path from {from:?} to {to:?}"
-                    )))
+                    let from_indexed = !indexed_traversal_starts(
+                        &index,
+                        from,
+                        false,
+                        0.0,
+                        &self.cancel,
+                    )?
+                    .is_empty()
+                        || !indexed_traversal_starts(&index, from, true, 0.0, &self.cancel)?
+                            .is_empty();
+                    let to_indexed =
+                        !indexed_traversal_starts(&index, to, false, 0.0, &self.cancel)?
+                            .is_empty()
+                            || !indexed_traversal_starts(&index, to, true, 0.0, &self.cancel)?
+                                .is_empty();
+                    let reason = match (from_indexed, to_indexed) {
+                        (true, true) => format!("no indexed path from {from:?} to {to:?}"),
+                        (false, true) => {
+                            let candidates =
+                                near_indexed_symbol_candidates(&index, from, &self.cancel)?;
+                            format!(
+                                "source endpoint {}",
+                                symbol_not_indexed_reason(from, &candidates)
+                            )
+                        }
+                        (true, false) => {
+                            let candidates =
+                                near_indexed_symbol_candidates(&index, to, &self.cancel)?;
+                            format!(
+                                "target endpoint {}",
+                                symbol_not_indexed_reason(to, &candidates)
+                            )
+                        }
+                        (false, false) => {
+                            let from_candidates =
+                                near_indexed_symbol_candidates(&index, from, &self.cancel)?;
+                            let to_candidates =
+                                near_indexed_symbol_candidates(&index, to, &self.cancel)?;
+                            let mut parts = Vec::new();
+                            if !from_candidates.is_empty() {
+                                parts.push(format!(
+                                    "Close matches for {from:?}: {}.",
+                                    from_candidates.join(", ")
+                                ));
+                            }
+                            if !to_candidates.is_empty() {
+                                parts.push(format!(
+                                    "Close matches for {to:?}: {}.",
+                                    to_candidates.join(", ")
+                                ));
+                            }
+                            if parts.is_empty() {
+                                format!(
+                                    "neither {from:?} nor {to:?} is indexed. Try devmap_search to find matching symbols."
+                                )
+                            } else {
+                                format!(
+                                    "neither {from:?} nor {to:?} is indexed. {} Try devmap_search to find matching symbols.",
+                                    parts.join(" ")
+                                )
+                            }
+                        }
+                    };
+                    if from_indexed && to_indexed {
+                        return Ok(unavailable_with_recovery(reason, None));
+                    }
+                    let from_candidates = if from_indexed {
+                        Vec::new()
+                    } else {
+                        crate::recovery::suggest_symbols_from_edges(&index, from, &self.cancel)?
+                    };
+                    let to_candidates = if to_indexed {
+                        Vec::new()
+                    } else {
+                        crate::recovery::suggest_symbols_from_edges(&index, to, &self.cancel)?
+                    };
+                    // Interleave candidates when both endpoints are missing so
+                    // neither endpoint's suggestions are starved by the 5-item cap.
+                    let mut suggestions = Vec::new();
+                    let max_len = from_candidates.len().max(to_candidates.len());
+                    for i in 0..max_len {
+                        for candidate in [from_candidates.get(i), to_candidates.get(i)]
+                            .into_iter()
+                            .flatten()
+                        {
+                            if suggestions.len() < crate::recovery::MAX_RECOVERY_SUGGESTIONS
+                                && !suggestions.contains(candidate)
+                            {
+                                suggestions.push(candidate.clone());
+                            }
+                        }
+                    }
+                    let (_, hint) = crate::recovery::endpoint_miss_hint(
+                        (!from_indexed).then_some(from),
+                        (!to_indexed).then_some(to),
+                        suggestions,
+                    );
+                    return Ok(unavailable_with_recovery(reason, Some(hint)));
                 }
                 // A limit stopped the walk, so the graph was never asked. Saying
                 // "no path" here is how an agent concludes two symbols are
-                // unrelated when the path is merely longer than `--depth`.
+                // unrelated when the path is merely longer than `max_depth`.
                 PathSearch::Exhausted {
                     depth_capped,
                     node_capped,
@@ -1441,11 +1559,9 @@ impl<'a> StoreQueryEngine<'a> {
                     } else {
                         limits.join(" and ")
                     };
-                    return Ok(unavailable(format!(
-                        "search from {from:?} to {to:?} stopped at {limits} after visiting \
-                         {visited} nodes without reaching the target; whether a path exists \
-                         is unknown — retry with a larger --depth"
-                    )));
+                    let (reason, hint) =
+                        crate::recovery::path_exhausted_hint(from, to, &limits, visited);
+                    return Ok(unavailable_with_recovery(reason, Some(hint)));
                 }
             };
             let mut response = atomic_budget_take(path, req.token_budget, |_| 25);
@@ -2028,14 +2144,25 @@ impl<'a> StoreQueryEngine<'a> {
                 return Ok((response, bands, deferred_start));
             }
             let reason = match call_blind.reason() {
-                Some(blind) => format!("{target} has no indexed traversal start: {blind}"),
-                None => format!("{target} has no indexed traversal start"),
+                Some(blind) => format!("{target} has no indexed call edges: {blind}"),
+                None => {
+                    let candidates = near_indexed_symbol_candidates(index, target, &self.cancel)?;
+                    symbol_not_indexed_reason(target, &candidates)
+                }
             };
+            let suggestions =
+                crate::recovery::suggest_symbols_from_edges(index, target, &self.cancel)?;
+            let (_, hint) = crate::recovery::symbol_miss_hint(
+                target,
+                suggestions,
+                call_blind.reason().as_deref(),
+            );
             let coverage_gap = unscoped_gap;
             let mut response = unavailable_response(ResolutionAvailability::Unavailable {
                 reason: reason.clone(),
             });
             response.walk_incomplete = coverage_gap.clone();
+            response.recovery = Some(hint.clone());
             // "Nothing looked" and "nothing was found" must not render alike on
             // either half: the bands go out `Unavailable` with the target named,
             // never as a radius of zero.
@@ -2046,6 +2173,7 @@ impl<'a> StoreQueryEngine<'a> {
                     let mut layers =
                         unavailable_response(ResolutionAvailability::Unavailable { reason });
                     layers.walk_incomplete = coverage_gap.clone();
+                    layers.recovery = Some(hint);
                     layers
                 },
                 seeds_total: 0,
@@ -3105,7 +3233,7 @@ impl<'a> StoreQueryEngine<'a> {
             };
             // Pre-query readiness gate: short-circuit before any path lookup
             // when no generation has been built yet.
-            if self.require_built_generation()?.is_none() {
+            let Some(gen_id) = self.require_built_generation()? else {
                 return Ok(SkeletonReport {
                     index_state: IndexState::Unbuilt,
                     recovery_action: Some(self.index_recovery_action()),
@@ -3121,9 +3249,21 @@ impl<'a> StoreQueryEngine<'a> {
                     resolution: ResolutionAvailability::Unavailable {
                         reason: "no persisted generation is available".to_string(),
                     },
+                    recovery: None,
                 });
-            }
+            };
             let Some(extraction) = self.latest_extraction_for_path(&path)? else {
+                // A built index that does not hold this path: name the closest
+                // indexed paths so a typo is recoverable.
+                let suggestions = match self.latest_scope_inputs()? {
+                    Some((scope_gen_id, _, files)) if scope_gen_id == gen_id => {
+                        let paths: Vec<String> =
+                            files.into_iter().map(|(file_path, _)| file_path).collect();
+                        crate::recovery::suggest_paths(&paths, &path, &self.cancel)?
+                    }
+                    _ => Vec::new(),
+                };
+                let recovery = Some(crate::recovery::file_not_in_index_hint(&path, suggestions));
                 return Ok(SkeletonReport {
                     index_state: IndexState::Ready,
                     recovery_action: None,
@@ -3137,6 +3277,7 @@ impl<'a> StoreQueryEngine<'a> {
                     walk_incomplete: None,
                     source_freshness: freshness,
                     resolution: ResolutionAvailability::Available,
+                    recovery,
                 });
             };
 
@@ -3154,6 +3295,7 @@ impl<'a> StoreQueryEngine<'a> {
                     walk_incomplete: None,
                     source_freshness: freshness,
                     resolution: ResolutionAvailability::Available,
+                    recovery: None,
                 });
             }
 
@@ -3236,6 +3378,7 @@ impl<'a> StoreQueryEngine<'a> {
                 walk_incomplete: None,
                 source_freshness: freshness,
                 resolution: ResolutionAvailability::Available,
+                recovery: None,
             })
         })
     }
@@ -3399,6 +3542,7 @@ impl<'a> StoreQueryEngine<'a> {
                     truncated: false,
                     tokens_used: 0,
                     walk_incomplete: Some("no persisted generation is available".to_string()),
+                    recovery: None,
                 });
             }
             let page = if let Some(stacked) = self.stacked {
@@ -3419,6 +3563,7 @@ impl<'a> StoreQueryEngine<'a> {
                     truncated: false,
                     tokens_used: 0,
                     walk_incomplete: Some("no persisted generation is available".to_string()),
+                    recovery: None,
                 });
             };
             let fetched = page.rows.len();
@@ -3469,6 +3614,7 @@ impl<'a> StoreQueryEngine<'a> {
                 truncated: hidden > 0,
                 tokens_used,
                 walk_incomplete,
+                recovery: (total == 0).then(|| crate::recovery::literals_empty_hint(query, exact)),
             })
         })
     }
@@ -3563,6 +3709,11 @@ impl<'a> StoreQueryEngine<'a> {
                     message: gap,
                 });
             }
+            let note = empty_single_term_semantic_note(response.total, query);
+            attach_component_note(&mut response, note);
+            if !query.trim().is_empty() {
+                response.recovery = Some(crate::recovery::semantic_empty_hint(query.trim()));
+            }
             return Ok(response);
         }
         // Both names, so a query can match either the bare symbol or the path
@@ -3635,6 +3786,11 @@ impl<'a> StoreQueryEngine<'a> {
                     note,
                 ));
             }
+        }
+        let note = empty_single_term_semantic_note(response.total, query);
+        attach_component_note(&mut response, note);
+        if response.total == 0 && !query.trim().is_empty() {
+            response.recovery = Some(crate::recovery::semantic_empty_hint(query.trim()));
         }
         Ok(response)
     }
@@ -3993,6 +4149,10 @@ impl<'a> StoreQueryEngine<'a> {
                     gap,
                 ));
             }
+            attach_component_note(&mut response, empty_single_term_ask_note(query));
+            if !query.trim().is_empty() {
+                response.recovery = Some(crate::recovery::ask_empty_hint(query.trim()));
+            }
             return Ok((response, Vec::new()));
         }
 
@@ -4012,6 +4172,10 @@ impl<'a> StoreQueryEngine<'a> {
                     None,
                     gap,
                 ));
+            }
+            attach_component_note(&mut response, empty_single_term_ask_note(query));
+            if !query.trim().is_empty() {
+                response.recovery = Some(crate::recovery::ask_empty_hint(query.trim()));
             }
             return Ok((response, Vec::new()));
         }
@@ -4385,6 +4549,7 @@ impl<'a> StoreQueryEngine<'a> {
                 unresolved_namesakes: None,
                 note: None,
                 scope: None,
+                recovery: None,
             };
 
             // `Skipped` is here for the same reason `Failed` is, and the reason is

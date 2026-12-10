@@ -139,6 +139,7 @@ pub(super) fn unavailable_response<T>(resolution: ResolutionAvailability) -> Res
         unresolved_namesakes: None,
         note: None,
         scope: None,
+        recovery: None,
     }
 }
 
@@ -171,6 +172,7 @@ pub(super) fn unbuilt_response<T>(recovery: RecoveryAction) -> Response<T> {
         unresolved_namesakes: None,
         note: None,
         scope: None,
+        recovery: None,
     }
 }
 
@@ -351,6 +353,7 @@ where
         unresolved_namesakes: None,
         note: None,
         scope: None,
+        recovery: None,
     }
 }
 
@@ -386,6 +389,7 @@ where
             unresolved_namesakes: None,
             note: None,
             scope: None,
+            recovery: None,
         };
     }
     Response {
@@ -411,6 +415,7 @@ where
         unresolved_namesakes: None,
         note: None,
         scope: None,
+        recovery: None,
     }
 }
 

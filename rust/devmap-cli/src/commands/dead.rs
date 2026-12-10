@@ -287,6 +287,7 @@ mod tests {
                 unresolved_namesakes: None,
                 note: None,
                 scope: None,
+                recovery: None,
             }
         }
         let joined = |resp| dead_cluster_lines(&resp).join("\n");

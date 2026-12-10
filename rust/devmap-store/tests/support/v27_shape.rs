@@ -13,6 +13,10 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
+/// v34's `payload_routes` table.
+#[allow(dead_code)]
+pub const REDUCE_V34_TO_V33: &str = "DROP TABLE IF EXISTS payload_routes;";
+
 /// v33's two generation-keyed precomputed tables and partial indexes.
 #[allow(dead_code)]
 pub const REDUCE_V33_TO_V32: &str = "DROP INDEX IF EXISTS idx_file_payloads_unconverted;

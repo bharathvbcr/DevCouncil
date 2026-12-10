@@ -2,8 +2,8 @@ use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
 use crate::output::{
-    emit_honesty_summary, emit_honesty_summary_prefixed, emit_scope, emit_search, emit_truncation,
-    emit_unavailable, open_for_read, WIDEN_BUDGET,
+    emit_honesty_summary, emit_honesty_summary_prefixed, emit_recovery, emit_scope, emit_search,
+    emit_truncation, emit_unavailable, open_for_read, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -256,4 +256,5 @@ fn emit_evidence_pack(pack: &devmap_query::EvidencePack, verbose: bool) {
     if let Some(gap) = &pack.coverage_gap {
         outln!("note: call-graph coverage: {gap}");
     }
+    emit_recovery(pack.recovery.as_ref(), None);
 }

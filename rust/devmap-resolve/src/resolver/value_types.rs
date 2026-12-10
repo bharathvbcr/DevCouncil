@@ -323,12 +323,11 @@ impl Resolver {
             self.unique_type_method(family, owner, function)
         } else if let Some((receiver, function)) = shape.rsplit_once('.') {
             let root = Self::path_root(receiver);
-            if !Self::is_plain_ident(function)
-                || scope.is_some_and(|scope| self.scope_shadows(family, file, scope, root))
-            {
+            let shadowed = scope.is_some_and(|scope| self.scope_shadows(family, file, scope, root));
+            if !Self::is_plain_ident(function) || (shadowed && family != LangFamily::CSharp) {
                 return None;
             }
-            if Self::is_plain_ident(receiver) {
+            if Self::is_plain_ident(receiver) && !shadowed {
                 let module = self
                     .import_binding_at(family, file, scope, receiver)
                     .filter(|_| !self.is_value_import(file, receiver));

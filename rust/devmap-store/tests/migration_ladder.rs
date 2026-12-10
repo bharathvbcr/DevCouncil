@@ -189,6 +189,8 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
+        // MIGRATION_V33_TO_V34: `payload_routes`.
+        34 => v27_shape::REDUCE_V34_TO_V33,
         // MIGRATION_V32_TO_V33: `generation_edge_snapshots`, `generation_status_summary`
         // and their partial-index guards.
         33 => v27_shape::REDUCE_V33_TO_V32,

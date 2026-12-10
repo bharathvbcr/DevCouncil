@@ -2385,6 +2385,19 @@ generation {latest}; run `devmap status` to re-verify",
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Share the in-memory source-freshness verdict cache and live-watcher flag
+    /// with `other`.
+    ///
+    /// Used by pooled read-only `Store` handles in the daemon so `WatcherLive`,
+    /// post-drain freshness walks, and watcher-driven cache clears on the
+    /// daemon's primary writer handle are observed consistently by every pooled
+    /// reader handle without diverging.
+    pub fn share_freshness_state_from(&mut self, other: &Store) {
+        self.source_freshness_cache = std::sync::Arc::clone(&other.source_freshness_cache);
+        self.source_freshness_watcher_live =
+            std::sync::Arc::clone(&other.source_freshness_watcher_live);
+    }
+
     /// Why the latest generation's stored edges are not the ones this binary
     /// would write, or `None` when they are. The cached
     /// [`Self::latest_generation_payload_is_current`] answers whether; the reason
