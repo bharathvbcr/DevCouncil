@@ -2599,6 +2599,9 @@ pub(super) fn assignment_binding(mut node: Node, source: &str) -> Option<String>
             "let_declaration" => node
                 .child_by_field_name("pattern")
                 .or_else(|| node.child_by_field_name("name")),
+            "init_declarator" => node
+                .child_by_field_name("declarator")
+                .filter(|_| field_contains(node, "value", origin)),
             _ => None,
         };
         if let Some(binding) = binding {
@@ -2629,7 +2632,16 @@ pub(super) fn assignment_binding(mut node: Node, source: &str) -> Option<String>
 /// `value, err := New()` nothing here says which target receives the
 /// constructed value, and a guess would bind a real name to the wrong type,
 /// which is worse than leaving it unresolved.
-pub(super) fn simple_binding_name(node: Node, source: &str) -> Option<String> {
+pub(super) fn simple_binding_name(mut node: Node, source: &str) -> Option<String> {
+    for _ in 0..8 {
+        if matches!(node.kind(), "pointer_declarator" | "reference_declarator") {
+            node = node
+                .child_by_field_name("declarator")
+                .or_else(|| node.named_child(0))?;
+            continue;
+        }
+        break;
+    }
     if matches!(node.kind(), "expression_list" | "pattern_list") {
         if node.named_child_count() != 1 {
             return None;

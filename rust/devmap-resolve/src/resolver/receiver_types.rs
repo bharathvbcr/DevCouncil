@@ -1537,20 +1537,23 @@ impl Resolver {
         (!s.is_empty() && s.split("::").all(Self::is_plain_ident)).then(|| s.to_string())
     }
 
-    pub(super) fn admissible_nominal_type(raw: &str) -> Option<String> {
-        Self::admissible_nominal_type_for(None, raw)
-    }
-
-    pub(super) fn admissible_nominal_type_for(
-        family: Option<LangFamily>,
-        raw: &str,
-    ) -> Option<String> {
-        let mut s = raw.trim();
+    /// Strip leading references, pointers, Rust `mut` and lifetimes, and the C
+    /// elaborated-type keywords and qualifiers (`const`, `struct`, `class`,
+    /// `union`, `enum`), plus trailing C/C++ `*` and `&` declarator marks.
+    fn strip_type_prefixes(mut s: &str) -> &str {
         loop {
+            s = s.trim();
             let next = s
                 .strip_prefix('&')
                 .or_else(|| s.strip_prefix('*'))
-                .or_else(|| s.strip_prefix("mut "))
+                .or_else(|| {
+                    ["mut", "const", "struct", "class", "union", "enum"]
+                        .into_iter()
+                        .find_map(|kw| {
+                            s.strip_prefix(kw)
+                                .filter(|rest| rest.starts_with(char::is_whitespace))
+                        })
+                })
                 .or_else(|| {
                     s.strip_prefix('\'').and_then(|rest| {
                         let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
@@ -1563,6 +1566,18 @@ impl Resolver {
                 None => break,
             }
         }
+        s.trim_end_matches(['*', '&']).trim_end()
+    }
+
+    pub(super) fn admissible_nominal_type(raw: &str) -> Option<String> {
+        Self::admissible_nominal_type_for(None, raw)
+    }
+
+    pub(super) fn admissible_nominal_type_for(
+        family: Option<LangFamily>,
+        raw: &str,
+    ) -> Option<String> {
+        let mut s = Self::strip_type_prefixes(raw);
         // A deref-transparent wrapper is not a generic this needs to refuse:
         // `shared_ptr<Service>` *is* a `Service` as far as member access goes.
         //
@@ -1580,6 +1595,7 @@ impl Resolver {
         // are transparent. `Vec<Service>` is still refused here, exactly as
         // before, because `Vec` is not in that list.
         s = devmap_extract::deref::strip_deref_transparent(s);
+        s = Self::strip_type_prefixes(s);
         // TypeScript/JS normalization: unwrap balanced outer parentheses,
         // single-nominal nullable unions (`T | null`, `T | undefined`), and
         // `Readonly<T>`. Multi-type unions (`A | B`) and container generics
