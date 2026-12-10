@@ -1,0 +1,9 @@
+# Normalized expected edges for PHP accuracy fixture.
+# id	construct	caller	callee	kind	level	ledger	note
+php.I01	use_helper	src/App.php	src/Helper.php	import	must		use Acme\Helper
+php.I02	use_service	src/App.php	src/Service.php	import	must		use Acme\Service
+php.C01	this_method	src/App.php::App.run	src/App.php::App.formatOutput	edge	must		$this->formatOutput() call
+php.C02	typed_receiver	src/App.php::App.run	src/Service.php::Service.compute	edge	must		$svc->compute() on new Service()
+php.C03	service_this	src/Service.php::Service.compute	src/Service.php::Service.refine	edge	must		$this->refine() call
+php.F01	decoy_static	src/App.php::App.run	src/Decoy.php::Decoy.doubleValue	forbid_any_tier	must		unrelated namespace Decoy must not bind
+php.F02	decoy_private	src/Service.php::Service.compute	src/Decoy.php::Decoy.refine	forbid_any_tier	must		unrelated namespace private Decoy::refine must not bind

@@ -1,0 +1,9 @@
+# Dead-code truth for C fixture, read by devmap-cli/tests/dead_tier_eligibility.rs.
+# verdict	symbol_id	why
+truly_dead	src/math_ops.c::unused_static_helper	static helper, uncalled
+truly_dead	src/decoy.c::decoy_entry	uncalled function in decoy.c
+live	src/main.c::local_combine	called from main
+live	src/math_ops.c::double_value	called from main
+live	src/math_ops.c::add_offset	called from local_combine
+live	src/math_ops.c::internal_scale	called from double_value
+exempt	src/main.c::main	C entry point

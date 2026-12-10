@@ -1,0 +1,184 @@
+{
+  "edges": [
+    {
+      "language": "rust",
+      "caller": "benches/bench.rs::bench",
+      "callee": "benches/bench.rs::do_bench",
+      "correct": true
+    },
+    {
+      "language": "rust",
+      "caller": "benches/bench.rs::do_bench",
+      "callee": "src/lib.rs::Buffer.format",
+      "correct": true
+    },
+    {
+      "language": "rust",
+      "caller": "benches/bench.rs::do_bench",
+      "callee": "src/lib.rs::Buffer.new",
+      "correct": true
+    },
+    {
+      "language": "rust",
+      "caller": "src/lib.rs",
+      "callee": "src/lib.rs::divmod100",
+      "correct": true
+    },
+    {
+      "language": "rust",
+      "caller": "src/lib.rs",
+      "callee": "src/lib.rs::slice_buffer_to_str",
+      "correct": true
+    },
+    {
+      "language": "rust",
+      "caller": "src/lib.rs::Buffer.clone",
+      "callee": "src/lib.rs::Buffer.new",
+      "correct": true
+    },
+    {
+      "language": "rust",
+      "caller": "src/lib.rs::Buffer.default",
+      "callee": "src/lib.rs::Buffer.new",
+      "correct": true
+    },
+    {
+      "language": "rust",
+      "caller": "src/lib.rs::div_rem_1e16",
+      "callee": "src/u128_ext.rs::mulhi",
+      "correct": true
+    },
+    {
+      "language": "rust",
+      "caller": "src/lib.rs::enc_16lsd",
+      "callee": "src/lib.rs::divmod100",
+      "correct": true
+    },
+    {
+      "language": "rust",
+      "caller": "src/lib.rs::u128.fmt",
+      "callee": "src/lib.rs::div_rem_1e16",
+      "correct": true
+    },
+    {
+      "language": "rust",
+      "caller": "src/lib.rs::u128.fmt",
+      "callee": "src/lib.rs::divmod100",
+      "correct": true
+    },
+    {
+      "language": "rust",
+      "caller": "src/lib.rs::u128.fmt",
+      "callee": "src/lib.rs::enc_16lsd",
+      "correct": true
+    },
+    {
+      "language": "rust",
+      "caller": "tests/test.rs",
+      "callee": "src/lib.rs::Buffer.new",
+      "correct": true
+    }
+  ],
+  "recall": [
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "benches/bench.rs::bench",
+      "name": "do_bench",
+      "truth": "benches/bench.rs::do_bench"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "src/lib.rs",
+      "name": "divmod100",
+      "truth": "src/lib.rs::divmod100"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "src/lib.rs",
+      "name": "slice_buffer_to_str",
+      "truth": "src/lib.rs::slice_buffer_to_str"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "src/lib.rs::div_rem_1e16",
+      "name": "mulhi",
+      "truth": "src/u128_ext.rs::mulhi"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "src/lib.rs::enc_16lsd",
+      "name": "divmod100",
+      "truth": "src/lib.rs::divmod100"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "src/lib.rs::u128.fmt",
+      "name": "div_rem_1e16",
+      "truth": "src/lib.rs::div_rem_1e16"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "src/lib.rs::u128.fmt",
+      "name": "divmod100",
+      "truth": "src/lib.rs::divmod100"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "src/lib.rs::u128.fmt",
+      "name": "enc_16lsd",
+      "truth": "src/lib.rs::enc_16lsd"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "benches/bench.rs::do_bench",
+      "name": "format",
+      "truth": "src/lib.rs::Buffer.format"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "benches/bench.rs::do_bench",
+      "name": "new",
+      "truth": "src/lib.rs::Buffer.new"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "src/lib.rs::Buffer.clone",
+      "name": "new",
+      "truth": "src/lib.rs::Buffer.new"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "src/lib.rs::Buffer.default",
+      "name": "new",
+      "truth": "src/lib.rs::Buffer.new"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "tests/test.rs",
+      "name": "new",
+      "truth": "src/lib.rs::Buffer.new"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "src/lib.rs::Buffer.format",
+      "name": "Buffer",
+      "truth": "src/lib.rs::Buffer"
+    }
+  ],
+  "oracle": [],
+  "dead": []
+}

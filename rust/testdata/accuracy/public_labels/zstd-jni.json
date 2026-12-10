@@ -1,0 +1,2411 @@
+{
+  "edges": [
+    {
+      "language": "c",
+      "caller": "src/main/native/common/allocations.h::ZSTD_customCalloc",
+      "callee": "src/main/native/common/zstd_deps.h::ZSTD_calloc",
+      "correct": true
+    },
+    {
+      "language": "c",
+      "caller": "src/main/native/common/allocations.h::ZSTD_customFree",
+      "callee": "src/main/native/common/zstd_deps.h::ZSTD_free",
+      "correct": true
+    },
+    {
+      "language": "c",
+      "caller": "src/main/native/common/allocations.h::ZSTD_customMalloc",
+      "callee": "src/main/native/common/zstd_deps.h::ZSTD_malloc",
+      "correct": true
+    },
+    {
+      "language": "c",
+      "caller": "src/main/native/common/bits.h::ZSTD_NbCommonBytes",
+      "callee": "src/main/native/common/mem.h::MEM_64bits",
+      "correct": true
+    },
+    {
+      "language": "c",
+      "caller": "src/main/native/common/bits.h::ZSTD_NbCommonBytes",
+      "callee": "src/main/native/common/mem.h::MEM_isLittleEndian",
+      "correct": true
+    },
+    {
+      "language": "c",
+      "caller": "src/main/native/common/bits.h::ZSTD_NbCommonBytes",
+      "callee": "src/main/native/common/bits.h::ZSTD_countLeadingZeros32",
+      "correct": true
+    },
+    {
+      "language": "c",
+      "caller": "src/main/native/common/bits.h::ZSTD_NbCommonBytes",
+      "callee": "src/main/native/common/bits.h::ZSTD_countLeadingZeros64",
+      "correct": true
+    },
+    {
+      "language": "c",
+      "caller": "src/main/native/common/bits.h::ZSTD_NbCommonBytes",
+      "callee": "src/main/native/common/bits.h::ZSTD_countTrailingZeros32",
+      "correct": true
+    },
+    {
+      "language": "c",
+      "caller": "src/main/native/common/bits.h::ZSTD_NbCommonBytes",
+      "callee": "src/main/native/common/bits.h::ZSTD_countTrailingZeros64",
+      "correct": true
+    },
+    {
+      "language": "c",
+      "caller": "src/main/native/common/bits.h::ZSTD_highbit32",
+      "callee": "src/main/native/common/bits.h::ZSTD_countLeadingZeros32",
+      "correct": true
+    },
+    {
+      "language": "java",
+      "caller": "src/androidTest/java/com/github/luben/zstd/LoadTest.java::LoadTest.loading",
+      "callee": "src/main/java/com/github/luben/zstd/util/Native.java::Native.load",
+      "correct": true
+    },
+    {
+      "language": "java",
+      "caller": "src/main/java/com/github/luben/zstd/AutoCloseBase.java::AutoCloseBase.close",
+      "callee": "src/main/java/com/github/luben/zstd/AutoCloseBase.java::AutoCloseBase.doClose",
+      "correct": true
+    },
+    {
+      "language": "java",
+      "caller": "src/main/java/com/github/luben/zstd/BaseZstdBufferDecompressingStreamNoFinalizer.java::BaseZstdBufferDecompressingStreamNoFinalizer.close",
+      "callee": "src/main/java/com/github/luben/zstd/BaseZstdBufferDecompressingStreamNoFinalizer.java::BaseZstdBufferDecompressingStreamNoFinalizer.freeDStream",
+      "correct": true
+    },
+    {
+      "language": "java",
+      "caller": "src/main/java/com/github/luben/zstd/BaseZstdBufferDecompressingStreamNoFinalizer.java::BaseZstdBufferDecompressingStreamNoFinalizer.readInternal",
+      "callee": "src/main/java/com/github/luben/zstd/BaseZstdBufferDecompressingStreamNoFinalizer.java::BaseZstdBufferDecompressingStreamNoFinalizer.decompressStream",
+      "correct": true
+    },
+    {
+      "language": "java",
+      "caller": "src/main/java/com/github/luben/zstd/BaseZstdBufferDecompressingStreamNoFinalizer.java::BaseZstdBufferDecompressingStreamNoFinalizer.readInternal",
+      "callee": "src/main/java/com/github/luben/zstd/BaseZstdBufferDecompressingStreamNoFinalizer.java::BaseZstdBufferDecompressingStreamNoFinalizer.refill",
+      "correct": true
+    },
+    {
+      "language": "java",
+      "caller": "src/main/java/com/github/luben/zstd/BaseZstdBufferDecompressingStreamNoFinalizer.java::BaseZstdBufferDecompressingStreamNoFinalizer.readInternal",
+      "callee": "src/main/java/com/github/luben/zstd/ZstdIOException.java::ZstdIOException",
+      "correct": true
+    },
+    {
+      "language": "java",
+      "caller": "src/main/java/com/github/luben/zstd/SharedDictBase.java::SharedDictBase.finalize",
+      "callee": "src/main/java/com/github/luben/zstd/AutoCloseBase.java::AutoCloseBase.close",
+      "correct": true
+    },
+    {
+      "language": "java",
+      "caller": "src/main/java/com/github/luben/zstd/Zstd.java::FrameData.FrameData",
+      "callee": "src/main/java/com/github/luben/zstd/Zstd.java::Zstd.findFrameCompressedSize",
+      "correct": true
+    },
+    {
+      "language": "java",
+      "caller": "src/main/java/com/github/luben/zstd/Zstd.java::FrameData.FrameData",
+      "callee": "src/main/java/com/github/luben/zstd/Zstd.java::Zstd.getFrameContentSize",
+      "correct": true
+    },
+    {
+      "language": "java",
+      "caller": "src/main/java/com/github/luben/zstd/Zstd.java::Zstd.compress",
+      "callee": "src/main/java/com/github/luben/zstd/Zstd.java::Zstd.compressUsingDict",
+      "correct": true
+    }
+  ],
+  "recall": [
+    {
+      "language": "c",
+      "construct": "free_call",
+      "caller": "src/main/native/common/allocations.h::ZSTD_customCalloc",
+      "name": "ZSTD_calloc",
+      "truth": "src/main/native/common/zstd_deps.h::ZSTD_calloc"
+    },
+    {
+      "language": "c",
+      "construct": "free_call",
+      "caller": "src/main/native/common/allocations.h::ZSTD_customFree",
+      "name": "ZSTD_free",
+      "truth": "src/main/native/common/zstd_deps.h::ZSTD_free"
+    },
+    {
+      "language": "c",
+      "construct": "free_call",
+      "caller": "src/main/native/common/allocations.h::ZSTD_customMalloc",
+      "name": "ZSTD_malloc",
+      "truth": "src/main/native/common/zstd_deps.h::ZSTD_malloc"
+    },
+    {
+      "language": "c",
+      "construct": "free_call",
+      "caller": "src/main/native/common/bits.h::ZSTD_NbCommonBytes",
+      "name": "MEM_64bits",
+      "truth": "src/main/native/common/mem.h::MEM_64bits"
+    },
+    {
+      "language": "c",
+      "construct": "free_call",
+      "caller": "src/main/native/common/bits.h::ZSTD_NbCommonBytes",
+      "name": "MEM_isLittleEndian",
+      "truth": "src/main/native/common/mem.h::MEM_isLittleEndian"
+    },
+    {
+      "language": "c",
+      "construct": "free_call",
+      "caller": "src/main/native/common/bits.h::ZSTD_NbCommonBytes",
+      "name": "ZSTD_countLeadingZeros32",
+      "truth": "src/main/native/common/bits.h::ZSTD_countLeadingZeros32"
+    },
+    {
+      "language": "c",
+      "construct": "free_call",
+      "caller": "src/main/native/common/bits.h::ZSTD_NbCommonBytes",
+      "name": "ZSTD_countLeadingZeros64",
+      "truth": "src/main/native/common/bits.h::ZSTD_countLeadingZeros64"
+    },
+    {
+      "language": "c",
+      "construct": "free_call",
+      "caller": "src/main/native/common/bits.h::ZSTD_NbCommonBytes",
+      "name": "ZSTD_countTrailingZeros32",
+      "truth": "src/main/native/common/bits.h::ZSTD_countTrailingZeros32"
+    },
+    {
+      "language": "c",
+      "construct": "free_call",
+      "caller": "src/main/native/common/bits.h::ZSTD_NbCommonBytes",
+      "name": "ZSTD_countTrailingZeros64",
+      "truth": "src/main/native/common/bits.h::ZSTD_countTrailingZeros64"
+    },
+    {
+      "language": "c",
+      "construct": "free_call",
+      "caller": "src/main/native/common/bits.h::ZSTD_highbit32",
+      "name": "ZSTD_countLeadingZeros32",
+      "truth": "src/main/native/common/bits.h::ZSTD_countLeadingZeros32"
+    },
+    {
+      "language": "c",
+      "construct": "fn_ptr_member",
+      "caller": "jni/jni.h::JNIEnv_.AllocObject",
+      "name": "AllocObject",
+      "truth": "jni/jni.h::JNINativeInterface_.AllocObject"
+    },
+    {
+      "language": "java",
+      "construct": "static_call",
+      "caller": "src/androidTest/java/com/github/luben/zstd/LoadTest.java::LoadTest.loading",
+      "name": "load",
+      "truth": "src/main/java/com/github/luben/zstd/util/Native.java::Native.load"
+    },
+    {
+      "language": "java",
+      "construct": "same_file_method",
+      "caller": "src/main/java/com/github/luben/zstd/AutoCloseBase.java::AutoCloseBase.close",
+      "name": "doClose",
+      "truth": "src/main/java/com/github/luben/zstd/AutoCloseBase.java::AutoCloseBase.doClose"
+    },
+    {
+      "language": "java",
+      "construct": "same_file_method",
+      "caller": "src/main/java/com/github/luben/zstd/BaseZstdBufferDecompressingStreamNoFinalizer.java::BaseZstdBufferDecompressingStreamNoFinalizer.close",
+      "name": "freeDStream",
+      "truth": "src/main/java/com/github/luben/zstd/BaseZstdBufferDecompressingStreamNoFinalizer.java::BaseZstdBufferDecompressingStreamNoFinalizer.freeDStream"
+    },
+    {
+      "language": "java",
+      "construct": "same_file_method",
+      "caller": "src/main/java/com/github/luben/zstd/BaseZstdBufferDecompressingStreamNoFinalizer.java::BaseZstdBufferDecompressingStreamNoFinalizer.readInternal",
+      "name": "decompressStream",
+      "truth": "src/main/java/com/github/luben/zstd/BaseZstdBufferDecompressingStreamNoFinalizer.java::BaseZstdBufferDecompressingStreamNoFinalizer.decompressStream"
+    },
+    {
+      "language": "java",
+      "construct": "same_file_method",
+      "caller": "src/main/java/com/github/luben/zstd/BaseZstdBufferDecompressingStreamNoFinalizer.java::BaseZstdBufferDecompressingStreamNoFinalizer.readInternal",
+      "name": "refill",
+      "truth": "src/main/java/com/github/luben/zstd/BaseZstdBufferDecompressingStreamNoFinalizer.java::BaseZstdBufferDecompressingStreamNoFinalizer.refill"
+    },
+    {
+      "language": "java",
+      "construct": "same_package_ctor",
+      "caller": "src/main/java/com/github/luben/zstd/BaseZstdBufferDecompressingStreamNoFinalizer.java::BaseZstdBufferDecompressingStreamNoFinalizer.readInternal",
+      "name": "ZstdIOException",
+      "truth": "src/main/java/com/github/luben/zstd/ZstdIOException.java::ZstdIOException"
+    },
+    {
+      "language": "java",
+      "construct": "inherited_method",
+      "caller": "src/main/java/com/github/luben/zstd/SharedDictBase.java::SharedDictBase.finalize",
+      "name": "close",
+      "truth": "src/main/java/com/github/luben/zstd/AutoCloseBase.java::AutoCloseBase.close"
+    },
+    {
+      "language": "java",
+      "construct": "same_file_static",
+      "caller": "src/main/java/com/github/luben/zstd/Zstd.java::FrameData.FrameData",
+      "name": "findFrameCompressedSize",
+      "truth": "src/main/java/com/github/luben/zstd/Zstd.java::Zstd.findFrameCompressedSize"
+    },
+    {
+      "language": "java",
+      "construct": "same_file_static",
+      "caller": "src/main/java/com/github/luben/zstd/Zstd.java::FrameData.FrameData",
+      "name": "getFrameContentSize",
+      "truth": "src/main/java/com/github/luben/zstd/Zstd.java::Zstd.getFrameContentSize"
+    },
+    {
+      "language": "java",
+      "construct": "same_file_static",
+      "caller": "src/main/java/com/github/luben/zstd/Zstd.java::Zstd.compress",
+      "name": "compressUsingDict",
+      "truth": "src/main/java/com/github/luben/zstd/Zstd.java::Zstd.compressUsingDict"
+    },
+    {
+      "language": "java",
+      "construct": "receiver_method",
+      "caller": "src/main/java/com/github/luben/zstd/BaseZstdBufferDecompressingStreamNoFinalizer.java::BaseZstdBufferDecompressingStreamNoFinalizer.setDict",
+      "name": "acquireSharedLock",
+      "truth": "src/main/java/com/github/luben/zstd/AutoCloseBase.java::AutoCloseBase.acquireSharedLock"
+    }
+  ],
+  "oracle": [],
+  "dead": [
+    {
+      "language": "java",
+      "id": "src/main/java/com/github/luben/zstd/SharedDictBase.java::SharedDictBase.finalize",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:438d9bc38181",
+      "category": "framework_hook"
+    },
+    {
+      "language": "java",
+      "id": "src/main/java22/com/github/luben/zstd/ZstdBinding.java::SizeTRef.SizeTRef",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:891de5fc1fe3",
+      "category": "direct_reference"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/common/fse_decompress.c::FSE_FUNCTION_NAME",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:2e192c22359b",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/common/fse_decompress.c::FSE_GETSYMBOL",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:d8323658df05",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/common/fse_decompress.c::FSE_TYPE_NAME",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:d6052ee4f9d6",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/common/pool.c::POOL_job_s",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:1cd739a21db7",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/fse_compress.c::FSE_FLUSHBITS",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:df46fe9b1754",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/fse_compress.c::FSE_FUNCTION_NAME",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:55490427051c",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/fse_compress.c::FSE_TYPE_NAME",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:09358b13352c",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/huf_compress.c::nodeElt_s",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:9055ad2dd5e3",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_double_fast.c::ZSTD_compressBlock_doubleFast_dictMatchState_generic",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:990f0aa8172d",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_double_fast.c::ZSTD_compressBlock_doubleFast_noDict_generic",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:f94d387a3272",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_fast.c::ZSTD_compressBlock_fast_dictMatchState_generic",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:47631f89075c",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_fast.c::ZSTD_compressBlock_fast_noDict_generic",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:a822fce255e6",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::GEN_ZSTD_BT_SEARCH_FN",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:caf106f3c718",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::GEN_ZSTD_CALL_BT_SEARCH_FN",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:f5d0497e80ac",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::GEN_ZSTD_CALL_HC_SEARCH_FN",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:94149eb54f35",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::GEN_ZSTD_CALL_ROW_SEARCH_FN",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:b846f67efb11",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::GEN_ZSTD_HC_SEARCH_FN",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:5ca4e1917c47",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::GEN_ZSTD_ROW_SEARCH_FN",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:02b9d8281735",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_BtFindBestMatch_dedicatedDictSearch_4",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:5658968339b1",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_BtFindBestMatch_dedicatedDictSearch_5",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:2814791cb1c3",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_BtFindBestMatch_dedicatedDictSearch_6",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:9531808c1659",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_BtFindBestMatch_dictMatchState_4",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:3791443d23cf",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_BtFindBestMatch_dictMatchState_5",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:4ed56db13004",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_BtFindBestMatch_dictMatchState_6",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:ffa6b0bb3ae3",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_BtFindBestMatch_extDict_4",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:516628e2f89d",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_BtFindBestMatch_extDict_5",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:3ebfed30231b",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_BtFindBestMatch_extDict_6",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:6c0d0d61773b",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_BtFindBestMatch_noDict_4",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:954450152ac8",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_BtFindBestMatch_noDict_5",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:fcae1dc468db",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_BtFindBestMatch_noDict_6",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:a10b5a0e1494",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_FOR_EACH_MLS_ROWLOG",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:1b2beb26752e",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_HcFindBestMatch_dedicatedDictSearch_4",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:26f9a45019f2",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_HcFindBestMatch_dedicatedDictSearch_5",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:45c90270b6ed",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_HcFindBestMatch_dedicatedDictSearch_6",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:224943e6690f",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_HcFindBestMatch_dictMatchState_4",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:df190fce52d4",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_HcFindBestMatch_dictMatchState_5",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:74987b47eb79",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_HcFindBestMatch_dictMatchState_6",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:e8b8c3ce9e7c",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_HcFindBestMatch_extDict_4",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:23973d59fbeb",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_HcFindBestMatch_extDict_5",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:ba237844f415",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_HcFindBestMatch_extDict_6",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:a0258ac06e70",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_HcFindBestMatch_noDict_4",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:8bb10aa38e06",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_HcFindBestMatch_noDict_5",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:7699b517fee4",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_HcFindBestMatch_noDict_6",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:aaa8bb3eb4ca",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_dedicatedDictSearch_4_4",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:9c34153c3d9b",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_dedicatedDictSearch_4_5",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:2f8ebfdcf22f",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_dedicatedDictSearch_4_6",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:3a0c9d827599",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_dedicatedDictSearch_5_4",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:504960a9bc59",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_dedicatedDictSearch_5_5",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:e7541e18968e",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_dedicatedDictSearch_5_6",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:8243524521c3",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_dedicatedDictSearch_6_4",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:b377bfa66d45",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_dedicatedDictSearch_6_5",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:fea527026a98",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_dedicatedDictSearch_6_6",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:f4c9cf74fc2f",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_dictMatchState_4_4",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:d4327a53cc12",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_dictMatchState_4_5",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:7aca14a35af3",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_dictMatchState_4_6",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:ad862d46ffe7",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_dictMatchState_5_4",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:e02594f5dd24",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_dictMatchState_5_5",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:7064121a97b7",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_dictMatchState_5_6",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:3dcd8dc11582",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_dictMatchState_6_4",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:70b9e8a9e5f1",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_dictMatchState_6_5",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:6e664fbc1dae",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_dictMatchState_6_6",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:fe7a9c6417ec",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_extDict_4_4",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:9f09d894e7bf",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_extDict_4_5",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:ca10135c019b",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_extDict_4_6",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:7ea81c9a3762",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_extDict_5_4",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:36ed9e2ddbc9",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_extDict_5_5",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:b5f364fe4cf7",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_extDict_5_6",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:0676e14f35a0",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_extDict_6_4",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:bfbf699baff7",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_extDict_6_5",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:464e1e67a323",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_extDict_6_6",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:fee99d14a1ed",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_noDict_4_4",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:cc6434bc303b",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_noDict_4_5",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:e835c02162c9",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_noDict_4_6",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:7e5132645394",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_noDict_5_4",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:088fde436ea1",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_noDict_5_5",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:f1b366628a59",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_noDict_5_6",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:ff9bb00491a0",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_noDict_6_4",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:55a074468712",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_noDict_6_5",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:2254ae5b00e4",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_RowFindBestMatch_noDict_6_6",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:1d51e007e3d1",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_SWITCH_ROWLOG",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:e54de80c247b",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_lazy.c::ZSTD_SWITCH_SEARCH_METHOD",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:634919e6ed07",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_ldm.c::GEAR_ITER_ONCE",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:31225b4607de",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_opt.c::ZSTD_BT_GET_ALL_MATCHES_FN",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:f494a816fa84",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_opt.c::ZSTD_btGetAllMatches_extDict_3",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:91d8ca959158",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_opt.c::ZSTD_btGetAllMatches_extDict_4",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:888de34ccba6",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_opt.c::ZSTD_btGetAllMatches_extDict_5",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:6ced9633c092",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_opt.c::ZSTD_btGetAllMatches_extDict_6",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:4fbb6fa4f833",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_opt.c::ZSTD_btGetAllMatches_noDict_3",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:8c06a105e9c5",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_opt.c::ZSTD_btGetAllMatches_noDict_4",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:1363a4661a53",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_opt.c::ZSTD_btGetAllMatches_noDict_5",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:a66c54c99c9f",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_opt.c::ZSTD_btGetAllMatches_noDict_6",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:b6475edd7a8b",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_opt.c::listStats",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:11bce871d739",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_preSplit.c::ZSTD_recordFingerprint_1",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:b92f92924cd8",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_preSplit.c::ZSTD_recordFingerprint_11",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:6a1196e2fa61",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_preSplit.c::ZSTD_recordFingerprint_43",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:974352a59886",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstd_preSplit.c::ZSTD_recordFingerprint_5",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:3b436b77d867",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstdmt_compress.c::DEBUG_PRINTHEX",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:780bf1ff2b72",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstdmt_compress.c::GetCurrentClockTimeMicroseconds",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:453b2e5b551f",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstdmt_compress.c::ZSTDMT_bufferPool_s",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:4784fc9ad159",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstdmt_compress.c::ZSTDMT_resizeSeq",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:f7f22332ec54",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/compress/zstdmt_compress.c::buffer_s",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:061bbbc5ca7f",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/decompress/huf_decompress.c::HUF_4X1_DECODE_SYMBOL",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:d04b3c5d5a53",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/decompress/huf_decompress.c::HUF_4X2_DECODE_SYMBOL",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:1c3cf64c5a60",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/decompress/huf_decompress.c::HUF_5X1_RELOAD_STREAM",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:a573a6dd337c",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/decompress/huf_decompress.c::HUF_5X2_RELOAD_STREAM",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:14ab8c3dc0fd",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/decompress/huf_decompress.c::HUF_ALIGN",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:98257d119cb7",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/decompress/huf_decompress.c::HUF_DGEN",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:4ceb9db355f8",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/decompress/huf_decompress.c::rankVal_t",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:d8e2b9b37940",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/decompress/zstd_decompress_block.c::ZSTD_decodeLiteralsBlock_wrapper",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:31cf1bbba2ab",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/dictBuilder/divsufsort.c::GETIDX",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:89e9e78e64da",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/dictBuilder/divsufsort.c::MERGE_CHECK",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:c34cfc5dedbc",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/dictBuilder/fastcover.c::FASTCOVER_tryParameters_data_s",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:4bd832992cbb",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/dictBuilder/zdict.c::DISPLAYUPDATE",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:bd3f353efdec",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_bufferdecompress_zstd.c::Java_com_github_luben_zstd_ZstdBufferDecompressingStreamNoFinalizer_createDStreamNative",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:546b26546462",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_bufferdecompress_zstd.c::Java_com_github_luben_zstd_ZstdBufferDecompressingStreamNoFinalizer_decompressStreamNative",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:1124dc2f5c1b",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_bufferdecompress_zstd.c::Java_com_github_luben_zstd_ZstdBufferDecompressingStreamNoFinalizer_freeDStreamNative",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:d329df599d85",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_bufferdecompress_zstd.c::Java_com_github_luben_zstd_ZstdBufferDecompressingStreamNoFinalizer_initDStreamNative",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:da05728c7151",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_bufferdecompress_zstd.c::Java_com_github_luben_zstd_ZstdBufferDecompressingStreamNoFinalizer_recommendedDOutSizeNative",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:c6432dd833c8",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_directbuffercompress_zstd.c::Java_com_github_luben_zstd_ZstdDirectBufferCompressingStreamNoFinalizer_compressDirectByteBuffer",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:5d4881d4daa3",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_directbuffercompress_zstd.c::Java_com_github_luben_zstd_ZstdDirectBufferCompressingStreamNoFinalizer_createCStream",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:44af1dc92bfe",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_directbuffercompress_zstd.c::Java_com_github_luben_zstd_ZstdDirectBufferCompressingStreamNoFinalizer_endStream",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:5f16ae4962c9",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_directbuffercompress_zstd.c::Java_com_github_luben_zstd_ZstdDirectBufferCompressingStreamNoFinalizer_flushStream",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:e7522a687f9c",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_directbuffercompress_zstd.c::Java_com_github_luben_zstd_ZstdDirectBufferCompressingStreamNoFinalizer_freeCStream",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:beb2514ee233",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_directbuffercompress_zstd.c::Java_com_github_luben_zstd_ZstdDirectBufferCompressingStreamNoFinalizer_initCStream",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:f218b219d1b7",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_directbuffercompress_zstd.c::Java_com_github_luben_zstd_ZstdDirectBufferCompressingStreamNoFinalizer_initCStreamWithDict",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:9cbc24e4258a",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_directbuffercompress_zstd.c::Java_com_github_luben_zstd_ZstdDirectBufferCompressingStreamNoFinalizer_initCStreamWithFastDict",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:389cebf133f4",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_directbuffercompress_zstd.c::Java_com_github_luben_zstd_ZstdDirectBufferCompressingStreamNoFinalizer_recommendedCOutSize",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:98c4ea2eda41",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_directbufferdecompress_zstd.c::Java_com_github_luben_zstd_ZstdDirectBufferDecompressingStreamNoFinalizer_createDStreamNative",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:2ab4406f5123",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_directbufferdecompress_zstd.c::Java_com_github_luben_zstd_ZstdDirectBufferDecompressingStreamNoFinalizer_decompressStreamNative",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:5095b65f44e2",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_directbufferdecompress_zstd.c::Java_com_github_luben_zstd_ZstdDirectBufferDecompressingStreamNoFinalizer_freeDStreamNative",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:24222a41c181",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_directbufferdecompress_zstd.c::Java_com_github_luben_zstd_ZstdDirectBufferDecompressingStreamNoFinalizer_initDStreamNative",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:d23ec770f32a",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_directbufferdecompress_zstd.c::Java_com_github_luben_zstd_ZstdDirectBufferDecompressingStreamNoFinalizer_recommendedDOutSizeNative",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:91fa05983e9e",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdCompressCtx_compressByteArray0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:218b25c00e26",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdCompressCtx_compressByteArrayStream0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:e803dd699655",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdCompressCtx_compressByteArrayToDirectByteBufferStream0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:c56a67810b1a",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdCompressCtx_compressDirectByteBuffer0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:cab95237b574",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdCompressCtx_compressDirectByteBufferStream0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:010c0ec67ea6",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdCompressCtx_compressDirectByteBufferToByteArrayStream0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:21a2ecf3918b",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdCompressCtx_free",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:90057a2e347f",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdCompressCtx_getFrameProgression0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:246dff30c86b",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdCompressCtx_init",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:7207025bb414",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdCompressCtx_loadCDict0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:b37d2939ff86",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdCompressCtx_loadCDictFast0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:d749e1b6439e",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdCompressCtx_reset0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:c1bf786334ee",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdCompressCtx_setChecksum0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:0507baa7dc82",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdCompressCtx_setContentSize0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:d6654b56a9e9",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdCompressCtx_setDictID0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:f69730aca696",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdCompressCtx_setLevel0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:71c94fcf1978",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdCompressCtx_setPledgedSrcSize0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:adf05f652bad",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdDecompressCtx_decompressByteArray0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:ec5de17f3d30",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdDecompressCtx_decompressByteArrayStream0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:1134ca803bfe",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdDecompressCtx_decompressByteArrayToDirectByteBuffer0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:e7a871b47903",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdDecompressCtx_decompressByteArrayToDirectByteBufferStream0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:d381d7636e57",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdDecompressCtx_decompressDirectByteBuffer0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:42c2c4ceb4c9",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdDecompressCtx_decompressDirectByteBufferStream0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:c1984dfd2ba4",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdDecompressCtx_decompressDirectByteBufferToByteArray0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:21d7e84f5b76",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdDecompressCtx_decompressDirectByteBufferToByteArrayStream0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:aa9e389c8053",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdDecompressCtx_free",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:f8f62c2bc387",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdDecompressCtx_init",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:4bd9c559e999",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdDecompressCtx_loadDDict0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:3e04490867fc",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdDecompressCtx_loadDDictFast0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:42c76dd82c24",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdDecompressCtx_reset0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:6f4efa25fa77",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdDictCompress_free",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:87de4045d929",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdDictCompress_init",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:e3550ee63046",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdDictCompress_initDirect",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:60daee376a5f",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdDictDecompress_free",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:fe2c60f35f37",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdDictDecompress_init",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:26259384c38a",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_ZstdDictDecompress_initDirect",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:c96f013c148d",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_Zstd_compressDirectByteBufferFastDict0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:16549c536bc4",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_Zstd_compressFastDict0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:b374b1484293",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_Zstd_decompressDirectByteBufferFastDict0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:3f8eda7a1414",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_fast_zstd.c::Java_com_github_luben_zstd_Zstd_decompressFastDict0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:7611c12dd578",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_inputstream_zstd.c::Java_com_github_luben_zstd_ZstdInputStreamNoFinalizer_createDStream",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:7c33cab1e488",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_inputstream_zstd.c::Java_com_github_luben_zstd_ZstdInputStreamNoFinalizer_decompressStream",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:253e3d23b714",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_inputstream_zstd.c::Java_com_github_luben_zstd_ZstdInputStreamNoFinalizer_freeDStream",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:b8bdb8c3582d",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_inputstream_zstd.c::Java_com_github_luben_zstd_ZstdInputStreamNoFinalizer_initDStream",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:6d73cb36afc1",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_inputstream_zstd.c::Java_com_github_luben_zstd_ZstdInputStreamNoFinalizer_recommendedDInSize",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:b92a3088b08d",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_inputstream_zstd.c::Java_com_github_luben_zstd_ZstdInputStreamNoFinalizer_recommendedDOutSize",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:4bfc5f3f38d9",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_inputstream_zstd.c::Java_com_github_luben_zstd_ZstdInputStreamNoFinalizer_resetDStream",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:464e9a50194f",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_outputstream_zstd.c::Java_com_github_luben_zstd_ZstdOutputStreamNoFinalizer_compressStream",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:66fe84658bb7",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_outputstream_zstd.c::Java_com_github_luben_zstd_ZstdOutputStreamNoFinalizer_createCStream",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:076b567824c1",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_outputstream_zstd.c::Java_com_github_luben_zstd_ZstdOutputStreamNoFinalizer_endStream",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:1662718f1360",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_outputstream_zstd.c::Java_com_github_luben_zstd_ZstdOutputStreamNoFinalizer_flushStream",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:5de80f62806a",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_outputstream_zstd.c::Java_com_github_luben_zstd_ZstdOutputStreamNoFinalizer_freeCStream",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:b5dff3e788bc",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_outputstream_zstd.c::Java_com_github_luben_zstd_ZstdOutputStreamNoFinalizer_recommendedCOutSize",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:124d488d5c76",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_outputstream_zstd.c::Java_com_github_luben_zstd_ZstdOutputStreamNoFinalizer_resetCStream",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:43314a3b765c",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_blockSizeMax",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:041b414618c6",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_chainLogMax",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:de5d7e695329",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_chainLogMin",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:860651b94fd3",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_compressBound",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:d39efe18cdb1",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_compressUnsafe",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:35137815a2c5",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_decompressUnsafe",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:d28063f5f151",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_decompressedDirectByteBufferSize",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:6baaf0ba6871",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_decompressedSize0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:1b3f66e262c7",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_defaultCompressionLevel",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:51bc2fc43033",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_errChecksumWrong",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:b297a44f65d7",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_errCorruptionDetected",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:bd77f61c1cc2",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_errDictionaryCorrupted",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:8c580fa7ef1a",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_errDictionaryCreationFailed",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:65cf8268c05c",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_errDictionaryWrong",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:e22bce979ead",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_errDstBufferNull",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:7f8579bee543",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_errDstSizeTooSmall",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:ee2938e3a3d8",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_errFrameParameterUnsupported",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:7ea330d244c2",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_errFrameParameterWindowTooLarge",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:b72c83d74e1d",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_errGeneric",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:7f058304a87c",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_errInitMissing",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:c30427de6c5f",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_errMaxSymbolValueTooLarge",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:47d917347a8a",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_errMaxSymbolValueTooSmall",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:5d3de278867d",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_errMemoryAllocation",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:035c833851e3",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_errNoError",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:d9d45a0034b0",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_errParameterOutOfBound",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:365ae137dff0",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_errParameterUnsupported",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:7d277a696f29",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_errPrefixUnknown",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:61776bec3d90",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_errSrcSizeWrong",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:ea6e2fbfa97d",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_errStageWrong",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:e7933e050251",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_errTableLogTooLarge",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:252a33ec474e",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_errVersionUnsupported",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:ca5d4c467779",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_errWorkSpaceTooSmall",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:b199233071c9",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_findDirectByteBufferFrameCompressedSize",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:54c5931cd8ab",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_findFrameCompressedSize0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:dcad60f1392f",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_getDictIdFromDict",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:4ac0f5bc4b36",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_getDictIdFromDictDirect",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:b7befdaa4b80",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_getDictIdFromFrame",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:2cd52cf4b384",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_getDictIdFromFrameBuffer",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:7283dc115f8a",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_getDirectByteBufferFrameContentSize",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:416af30d0cd7",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_getErrorCode",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:a0b9adddd516",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_getErrorName",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:cbc45507f72c",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_getFrameContentSize0",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:49ee61ba19f7",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_hashLogMax",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:e94e57904751",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_hashLogMin",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:f0b7e275bd37",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_isError",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:cd9ca83d6e37",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_loadDictCompress",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:6091f0031453",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_loadDictDecompress",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:492e8542eb02",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_loadFastDictCompress",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:28135a040800",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_loadFastDictDecompress",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:1bd24b13a51c",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_magicNumber",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:79a28d8905ed",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_maxCompressionLevel",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:a923f552e257",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_minCompressionLevel",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:8f8130c4533c",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_registerSequenceProducer",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:808e15239f25",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_searchLogMax",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:3a58d0e25d38",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_searchLogMin",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:74ecfa0fd002",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_setCompressionChainLog",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:902216904b00",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_setCompressionChecksums",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:290dcafd8169",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_setCompressionHashLog",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:64e0951a80be",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_setCompressionJobSize",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:fb20dc96ebb4",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_setCompressionLevel",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:c072150d7db7",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_setCompressionLong",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:e38e5843cf8c",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_setCompressionMagicless",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:a51c6a0e6a24",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_setCompressionMinMatch",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:4492cfb9f008",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_setCompressionOverlapLog",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:6df5efed6d7d",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_setCompressionSearchLog",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:08fae1ed6573",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_setCompressionStrategy",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:adc30f83557d",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_setCompressionTargetLength",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:8702fbc3d573",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_setCompressionWindowLog",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:806f0ae88a38",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_setCompressionWorkers",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:2943a9041c68",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_setDecompressionLongMax",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:1f2ef712997d",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_setDecompressionMagicless",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:ecb156effa5e",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_setEnableLongDistanceMatching",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:972c66f2dd58",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_setRefMultipleDDicts",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:b975101fae36",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_setSearchForExternalRepcodes",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:c0e6ee0bc995",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_setSequenceProducerFallback",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:986b0d67fe40",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_setValidateSequences",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:63f29d932cf8",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_windowLogMax",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:58d9be987f41",
+      "category": "spot_check_upstream_shadow"
+    },
+    {
+      "language": "c",
+      "id": "src/main/native/jni_zstd.c::Java_com_github_luben_zstd_Zstd_windowLogMin",
+      "truly_dead": false,
+      "unsure": true,
+      "symbol_hash": "h:c0752eeb8cd4",
+      "category": "spot_check_upstream_shadow"
+    }
+  ]
+}

@@ -1,0 +1,210 @@
+{
+  "edges": [
+    {
+      "language": "python",
+      "caller": "src/iniconfig/__init__.py::IniConfig.__getitem__",
+      "callee": "src/iniconfig/__init__.py::SectionWrapper",
+      "correct": true
+    },
+    {
+      "language": "python",
+      "caller": "src/iniconfig/__init__.py::IniConfig.__init__",
+      "callee": "src/iniconfig/_parse.py::parse_ini_data",
+      "correct": true
+    },
+    {
+      "language": "python",
+      "caller": "src/iniconfig/__init__.py::IniConfig.__iter__",
+      "callee": "src/iniconfig/__init__.py::SectionWrapper",
+      "correct": true
+    },
+    {
+      "language": "python",
+      "caller": "src/iniconfig/__init__.py::IniConfig.parse",
+      "callee": "src/iniconfig/__init__.py::IniConfig",
+      "correct": true
+    },
+    {
+      "language": "python",
+      "caller": "src/iniconfig/__init__.py::IniConfig.parse",
+      "callee": "src/iniconfig/_parse.py::parse_ini_data",
+      "correct": true
+    },
+    {
+      "language": "python",
+      "caller": "src/iniconfig/_parse.py::_parseline",
+      "callee": "src/iniconfig/_parse.py::iscommentline",
+      "correct": true
+    },
+    {
+      "language": "python",
+      "caller": "src/iniconfig/_parse.py::_parseline",
+      "callee": "src/iniconfig/exceptions.py::ParseError",
+      "correct": true
+    },
+    {
+      "language": "python",
+      "caller": "src/iniconfig/_parse.py::parse_ini_data",
+      "callee": "src/iniconfig/_parse.py::parse_lines",
+      "correct": true
+    },
+    {
+      "language": "python",
+      "caller": "src/iniconfig/_parse.py::parse_ini_data",
+      "callee": "src/iniconfig/_parse.py::split_lines",
+      "correct": true
+    },
+    {
+      "language": "python",
+      "caller": "src/iniconfig/_parse.py::parse_ini_data",
+      "callee": "src/iniconfig/exceptions.py::ParseError",
+      "correct": true
+    },
+    {
+      "language": "python",
+      "caller": "src/iniconfig/_parse.py::parse_lines",
+      "callee": "src/iniconfig/_parse.py::ParsedLine",
+      "correct": true
+    },
+    {
+      "language": "python",
+      "caller": "src/iniconfig/_parse.py::parse_lines",
+      "callee": "src/iniconfig/_parse.py::_parseline",
+      "correct": true
+    },
+    {
+      "language": "python",
+      "caller": "src/iniconfig/_parse.py::parse_lines",
+      "callee": "src/iniconfig/exceptions.py::ParseError",
+      "correct": true
+    },
+    {
+      "language": "python",
+      "caller": "src/iniconfig/_parse.py::split_lines",
+      "callee": "src/iniconfig/exceptions.py::ParseError",
+      "correct": true
+    },
+    {
+      "language": "python",
+      "caller": "testing/test_fuzz.py::test_roundtrip",
+      "callee": "src/iniconfig/__init__.py::IniConfig.parse",
+      "correct": true
+    }
+  ],
+  "recall": [
+    {
+      "language": "python",
+      "construct": "same_file_call",
+      "caller": "src/iniconfig/__init__.py::IniConfig.__getitem__",
+      "name": "SectionWrapper",
+      "truth": "src/iniconfig/__init__.py::SectionWrapper"
+    },
+    {
+      "language": "python",
+      "construct": "import_call",
+      "caller": "src/iniconfig/__init__.py::IniConfig.__init__",
+      "name": "parse_ini_data",
+      "truth": "src/iniconfig/_parse.py::parse_ini_data"
+    },
+    {
+      "language": "python",
+      "construct": "same_file_call",
+      "caller": "src/iniconfig/__init__.py::IniConfig.__iter__",
+      "name": "SectionWrapper",
+      "truth": "src/iniconfig/__init__.py::SectionWrapper"
+    },
+    {
+      "language": "python",
+      "construct": "class_call",
+      "caller": "src/iniconfig/__init__.py::IniConfig.parse",
+      "name": "IniConfig",
+      "truth": "src/iniconfig/__init__.py::IniConfig"
+    },
+    {
+      "language": "python",
+      "construct": "import_call",
+      "caller": "src/iniconfig/__init__.py::IniConfig.parse",
+      "name": "parse_ini_data",
+      "truth": "src/iniconfig/_parse.py::parse_ini_data"
+    },
+    {
+      "language": "python",
+      "construct": "same_file_call",
+      "caller": "src/iniconfig/_parse.py::_parseline",
+      "name": "iscommentline",
+      "truth": "src/iniconfig/_parse.py::iscommentline"
+    },
+    {
+      "language": "python",
+      "construct": "import_call",
+      "caller": "src/iniconfig/_parse.py::_parseline",
+      "name": "ParseError",
+      "truth": "src/iniconfig/exceptions.py::ParseError"
+    },
+    {
+      "language": "python",
+      "construct": "same_file_call",
+      "caller": "src/iniconfig/_parse.py::parse_ini_data",
+      "name": "parse_lines",
+      "truth": "src/iniconfig/_parse.py::parse_lines"
+    },
+    {
+      "language": "python",
+      "construct": "same_file_call",
+      "caller": "src/iniconfig/_parse.py::parse_ini_data",
+      "name": "split_lines",
+      "truth": "src/iniconfig/_parse.py::split_lines"
+    },
+    {
+      "language": "python",
+      "construct": "import_call",
+      "caller": "src/iniconfig/_parse.py::parse_ini_data",
+      "name": "ParseError",
+      "truth": "src/iniconfig/exceptions.py::ParseError"
+    },
+    {
+      "language": "python",
+      "construct": "same_file_call",
+      "caller": "src/iniconfig/_parse.py::parse_lines",
+      "name": "ParsedLine",
+      "truth": "src/iniconfig/_parse.py::ParsedLine"
+    },
+    {
+      "language": "python",
+      "construct": "same_file_call",
+      "caller": "src/iniconfig/_parse.py::parse_lines",
+      "name": "_parseline",
+      "truth": "src/iniconfig/_parse.py::_parseline"
+    },
+    {
+      "language": "python",
+      "construct": "import_call",
+      "caller": "src/iniconfig/_parse.py::parse_lines",
+      "name": "ParseError",
+      "truth": "src/iniconfig/exceptions.py::ParseError"
+    },
+    {
+      "language": "python",
+      "construct": "import_call",
+      "caller": "src/iniconfig/_parse.py::split_lines",
+      "name": "ParseError",
+      "truth": "src/iniconfig/exceptions.py::ParseError"
+    },
+    {
+      "language": "python",
+      "construct": "receiver_call",
+      "caller": "testing/test_fuzz.py::test_roundtrip",
+      "name": "parse",
+      "truth": "src/iniconfig/__init__.py::IniConfig.parse"
+    },
+    {
+      "language": "python",
+      "construct": "receiver_call",
+      "caller": "src/iniconfig/__init__.py::SectionWrapper.lineof",
+      "name": "lineof",
+      "truth": "src/iniconfig/__init__.py::IniConfig.lineof"
+    }
+  ],
+  "oracle": [],
+  "dead": []
+}

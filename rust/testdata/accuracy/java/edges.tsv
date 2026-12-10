@@ -1,0 +1,10 @@
+# Normalized expected edges for Java accuracy fixture.
+# id	construct	caller	callee	kind	level	ledger	note
+java.C01	static_cross_file	src/main/java/com/acme/Main.java::Main.main	src/main/java/com/acme/Helper.java::Helper.doubleValue	edge	must		same-package static method call
+java.C02	same_class_private	src/main/java/com/acme/Main.java::Main.main	src/main/java/com/acme/Main.java::Main.recordResult	edge	must		same-class private static call
+java.C03	typed_receiver	src/main/java/com/acme/Main.java::Main.main	src/main/java/com/acme/Service.java::Service.compute	edge	must		method call on local Service instance
+java.C04	static_format	src/main/java/com/acme/Main.java::Main.recordResult	src/main/java/com/acme/Helper.java::Helper.formatValue	edge	must		static method call on Helper
+java.C05	service_static	src/main/java/com/acme/Service.java::Service.compute	src/main/java/com/acme/Helper.java::Helper.doubleValue	edge	must		Service calls Helper.doubleValue
+java.C06	service_private	src/main/java/com/acme/Service.java::Service.compute	src/main/java/com/acme/Service.java::Service.refine	edge	must		same-class private method call
+java.F01	decoy_static	src/main/java/com/acme/Main.java::Main.main	src/main/java/com/other/Decoy.java::Decoy.doubleValue	forbid_any_tier	must		unrelated package namesake must not bind
+java.F02	decoy_private	src/main/java/com/acme/Service.java::Service.compute	src/main/java/com/other/Decoy.java::Decoy.refine	forbid_any_tier	must		unrelated package private namesake must not bind

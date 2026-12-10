@@ -244,8 +244,8 @@ impl LanguageScore {
 /// Per language: `(corpus, false_positive, rows)` for each corpus that measured it.
 type CorpusRates = BTreeMap<String, Vec<(String, u64, u64)>>;
 
-/// Corpus 0.9-tier false-positive counts from the accuracy harness's record,
-/// by language.
+/// Corpus 0.9-tier false-positive counts from the accuracy harness's committed
+/// records (`record.json` and `public_record.json`), by language.
 ///
 /// Shape read: `{"corpora": [{"name": …, "languages": {"<lang>": {"dead_fp_by_tier":
 /// {"0.9": {"false_positive": n, "rows": m}}}}}]}`. Fails loudly on a missing
@@ -254,16 +254,51 @@ type CorpusRates = BTreeMap<String, Vec<(String, u64, u64)>>;
 /// not read as one with nothing wrong. A `dead_fp_by_tier` with no `"0.9"` key
 /// reads as 0 rows.
 fn corpus_record() -> CorpusRates {
-    let path = accuracy_root().join("record.json");
-    let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| {
-        panic!(
-            "{}: {e} — the corpus record binds CONFIDENT_TIER_ELIGIBLE",
-            path.display()
-        )
-    });
-    let record: serde_json::Value = serde_json::from_str(&raw)
-        .unwrap_or_else(|e| panic!("{} is not JSON: {e}", path.display()));
-    corpus_rates(&record, &path.display().to_string())
+    let private_path = accuracy_root().join("record.json");
+    let public_path = accuracy_root().join("public_record.json");
+    let load = |path: &Path| -> serde_json::Value {
+        let raw = std::fs::read_to_string(path).unwrap_or_else(|e| {
+            panic!(
+                "{}: {e} — the corpus record binds CONFIDENT_TIER_ELIGIBLE",
+                path.display()
+            )
+        });
+        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("{} is not JSON: {e}", path.display()))
+    };
+    let private_record = load(&private_path);
+    let public_record = load(&public_path);
+    merge_corpus_rates(&[
+        (&private_record, &private_path.display().to_string()),
+        (&public_record, &public_path.display().to_string()),
+    ])
+}
+
+/// Merges `corpus_rates` from multiple records (e.g. private `record.json` and
+/// verified open-source `public_record.json`). When the same `(language, corpus)`
+/// pair appears in more than one record, the later record replaces the earlier
+/// entry so a corpus measured in both is never double-counted.
+fn merge_corpus_rates(records: &[(&serde_json::Value, &str)]) -> CorpusRates {
+    let mut by_language: BTreeMap<String, BTreeMap<String, (u64, u64)>> = BTreeMap::new();
+    for (record, origin) in records {
+        for (language, entries) in corpus_rates(record, origin) {
+            let lang_map = by_language.entry(language).or_default();
+            for (corpus, fp, rows) in entries {
+                lang_map.insert(corpus, (fp, rows));
+            }
+        }
+    }
+    by_language
+        .into_iter()
+        .map(|(language, corpora)| {
+            (
+                language,
+                corpora
+                    .into_iter()
+                    .map(|(corpus, (fp, rows))| (corpus, fp, rows))
+                    .collect(),
+            )
+        })
+        .collect()
 }
 
 /// [`corpus_record`] over an already-parsed record; `origin` names it in a
@@ -899,4 +934,36 @@ fn attack_a_null_unverifiable_stamp_is_not_a_stamp() {
         "attack",
     );
     assert_eq!(corpus_proof(&rates["lang"]).0, 40);
+}
+
+#[test]
+fn public_corpus_record_can_prove_or_disqualify_a_language_alongside_private_record() {
+    let private_record = serde_json::json!({
+        "corpora": [{
+            "name": "private-repo",
+            "languages": {
+                "go": {
+                    "dead_fp_by_tier": { "0.9": { "false_positive": 0, "rows": 10 } }
+                }
+            }
+        }]
+    });
+    let public_record = serde_json::json!({
+        "corpora": [{
+            "name": "public-oss",
+            "languages": {
+                "javascript": {
+                    "dead_fp_by_tier": { "0.9": { "false_positive": 0, "rows": 12 } }
+                },
+                "go": {
+                    "dead_fp_by_tier": { "0.9": { "false_positive": 2, "rows": 10 } }
+                }
+            }
+        }]
+    });
+    let merged = merge_corpus_rates(&[(&private_record, "private"), (&public_record, "public")]);
+    // JavaScript proven solely by the verified public corpus record:
+    assert_eq!(corpus_proof(&merged["javascript"]), (12, true));
+    // Go disqualified because the public corpus exceeded the 5% FP ceiling:
+    assert_eq!(corpus_proof(&merged["go"]), (20, false));
 }

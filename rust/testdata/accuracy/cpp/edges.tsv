@@ -1,0 +1,11 @@
+# Normalized expected edges for C++ accuracy fixture.
+# id	construct	caller	callee	kind	level	ledger	note
+cpp.I01	include_header	src/main.cpp	include/engine.hpp	import	must		#include "engine.hpp"
+cpp.I02	engine_include	src/engine.cpp	include/engine.hpp	import	must		#include "engine.hpp"
+cpp.C01	same_file_call	src/main.cpp::main	src/main.cpp::runWorkflow	edge	must		same-file static function call
+cpp.C02	method_self_call	src/engine.cpp::acme.Engine.compute	src/engine.cpp::acme.Engine.refine	edge	must		Engine::compute calls Engine::refine
+cpp.C03	ns_fn_call	src/engine.cpp::acme.Engine.compute	src/engine.cpp::acme.doubleValue	edge	must		Engine::compute calls acme::doubleValue
+cpp.C04	tu_static_call	src/engine.cpp::acme.doubleValue	src/engine.cpp::acme.internalScale	edge	must		same-TU static call in namespace acme
+cpp.C05	decoy_tu_static	src/decoy.cpp::other.decoyEntry	src/decoy.cpp::other.internalScale	edge	must		decoy calls its own static internalScale
+cpp.F01	static_isolation	src/engine.cpp::acme.doubleValue	src/decoy.cpp::other.internalScale	forbid_any_tier	must		static function in other namespace must not bind
+cpp.F02	decoy_isolation	src/decoy.cpp::other.decoyEntry	src/engine.cpp::acme.internalScale	forbid_any_tier	must		static function in acme namespace must not bind

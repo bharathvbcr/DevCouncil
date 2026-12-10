@@ -1,0 +1,9 @@
+# Normalized expected edges for Ruby accuracy fixture.
+# id	construct	caller	callee	kind	level	ledger	note
+rb.I01	require_helper	lib/app.rb	lib/helper.rb	import	must		require_relative "helper"
+rb.I02	require_service	lib/app.rb	lib/service.rb	import	must		require_relative "service"
+rb.C01	same_class_call	lib/app.rb::App.run	lib/app.rb::App.format_output	edge	must		same-class private method call
+rb.C02	typed_receiver	lib/app.rb::App.run	lib/service.rb::Service.compute	edge	must		svc.compute on Service.new
+rb.C03	service_private	lib/service.rb::Service.compute	lib/service.rb::Service.refine	edge	must		same-class private refine call
+rb.F01	decoy_module	lib/app.rb::App.run	lib/decoy.rb::Decoy.double_value	forbid_any_tier	must		unrequired Decoy module must not bind
+rb.F02	decoy_refine	lib/service.rb::Service.compute	lib/decoy.rb::Decoy.refine	forbid_any_tier	must		unrequired Decoy.refine must not bind

@@ -1,21 +1,63 @@
 {
+  "c": {
+    "forbid_any_tier_rows": 2,
+    "known_failing": 0,
+    "positive_rows": 6,
+    "present": 6
+  },
+  "cpp": {
+    "forbid_any_tier_rows": 2,
+    "known_failing": 0,
+    "positive_rows": 7,
+    "present": 7
+  },
+  "csharp": {
+    "forbid_any_tier_rows": 2,
+    "known_failing": 0,
+    "positive_rows": 6,
+    "present": 6
+  },
   "go": {
     "forbid_any_tier_rows": 4,
     "known_failing": 0,
     "positive_rows": 64,
     "present": 64
   },
+  "java": {
+    "forbid_any_tier_rows": 2,
+    "known_failing": 0,
+    "positive_rows": 7,
+    "present": 7
+  },
+  "javascript": {
+    "forbid_any_tier_rows": 2,
+    "known_failing": 0,
+    "positive_rows": 8,
+    "present": 8
+  },
   "kotlin": {
     "forbid_any_tier_rows": 5,
     "known_failing": 7,
-    "positive_rows": 70,
-    "present": 63
+    "positive_rows": 69,
+    "present": 62
+  },
+  "php": {
+    "forbid_any_tier_rows": 2,
+    "known_failing": 0,
+    "positive_rows": 5,
+    "present": 5
   },
   "python": {
     "forbid_any_tier_rows": 30,
     "known_failing": 5,
     "positive_rows": 79,
     "present": 74
+  },
+  "ruby": {
+    "forbid_any_tier_rows": 2,
+    "known_failing": 0,
+    "positive_rows": 5,
+    "present": 5
   },
   "rust": {
     "forbid_any_tier_rows": 69,

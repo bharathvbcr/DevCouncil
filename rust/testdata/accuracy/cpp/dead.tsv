@@ -1,0 +1,9 @@
+# Dead-code truth for C++ fixture, read by devmap-cli/tests/dead_tier_eligibility.rs.
+# verdict	symbol_id	why
+truly_dead	src/engine.cpp::acme.unusedStaticHelper	static helper, uncalled
+truly_dead	src/decoy.cpp::other.decoyEntry	uncalled function in decoy.cpp
+live	src/main.cpp::runWorkflow	called from main
+live	src/engine.cpp::acme.Engine.refine	called from Engine::compute
+live	src/engine.cpp::acme.doubleValue	called from Engine::compute
+live	src/engine.cpp::acme.internalScale	called from doubleValue
+exempt	src/main.cpp::main	C++ entry point

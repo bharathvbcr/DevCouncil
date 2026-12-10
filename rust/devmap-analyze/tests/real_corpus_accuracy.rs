@@ -73,40 +73,49 @@ const HIGH_MILLIS: i64 = 900;
 const UNIQUE_GLOBAL_PRECISION_FLOOR: f64 = 0.95;
 
 /// The recall keys `corpora.json` must carry, floor and target alike.
-const RECALL_KEYS: [&str; 7] = [
+const RECALL_KEYS: [&str; 10] = [
     "go",
     "python",
     "typescript",
+    "javascript",
     "rust_free_self",
     "rust_non_self",
     "swift",
     "kotlin",
+    "c",
+    "java",
 ];
 
 /// The lowest each recall *floor* (the E3 baseline: today's measurement minus
 /// two points) may ever be. A language card raises its floor in its own
 /// change; nothing lowers one. Lowering `corpora.json` below this fails
 /// `no_recall_floor_or_card_target_is_ever_lowered`.
-const MIN_RECALL_FLOORS_PERCENT: [(&str, f64); 7] = [
+const MIN_RECALL_FLOORS_PERCENT: [(&str, f64); 10] = [
     ("go", 95.0),
     ("python", 78.0),
     ("typescript", 67.0),
+    ("javascript", 70.0),
     ("rust_free_self", 91.0),
     ("rust_non_self", 46.0),
     ("swift", 80.0),
     ("kotlin", 60.0),
+    ("c", 60.0),
+    ("java", 65.0),
 ];
 
 /// The recall each language card claims (audit 2026-10-13). These are gated
 /// absolutely: below target, or unmeasured, fails.
-const MIN_RECALL_TARGETS_PERCENT: [(&str, f64); 7] = [
+const MIN_RECALL_TARGETS_PERCENT: [(&str, f64); 10] = [
     ("go", 95.0),
     ("python", 88.0),
     ("typescript", 85.0),
+    ("javascript", 85.0),
     ("rust_free_self", 95.0),
     ("rust_non_self", 75.0),
     ("swift", 90.0),
     ("kotlin", 85.0),
+    ("c", 80.0),
+    ("java", 85.0),
 ];
 
 fn accuracy_root() -> PathBuf {
@@ -668,7 +677,8 @@ fn load_labels(corpus_dir: &Path, name: &str) -> Result<Option<Labels>, String> 
 
 fn language_of(path: &str) -> String {
     match devmap_extract::languages::detect_language(Path::new(path)) {
-        "tsx" | "javascript" | "jsx" => "typescript".to_string(),
+        "tsx" | "svelte" => "typescript".to_string(),
+        "jsx" => "javascript".to_string(),
         other => other.to_string(),
     }
 }
@@ -2010,12 +2020,24 @@ fn check_build(
     check
 }
 
-/// Measure one pinned corpus.
+/// Measure one pinned corpus, reading labels from the default sidecar/env path.
 fn measure_corpus(
     dir: &Path,
     pin: &Pin,
     includes: &[String],
     gates: &Gates,
+) -> Result<Outcome, String> {
+    measure_corpus_with_labels(dir, pin, includes, gates, None)
+}
+
+/// Measure one pinned corpus, optionally reading committed labels from an
+/// explicit path (used by the public open-source micro-corpora CI runner).
+fn measure_corpus_with_labels(
+    dir: &Path,
+    pin: &Pin,
+    includes: &[String],
+    gates: &Gates,
+    explicit_labels: Option<&Path>,
 ) -> Result<Outcome, String> {
     verify_pin(dir, pin)?;
     let built = common::build(dir);
@@ -2046,7 +2068,15 @@ fn measure_corpus(
         "dead_rows_exempt": built.analysis.dead_symbols.iter().filter(|r| r.is_exempt).count(),
         "languages": structure,
     });
-    let Some(labels) = load_labels(dir, &pin.name)? else {
+    let labels = match explicit_labels {
+        Some(path) => {
+            let raw = std::fs::read_to_string(path)
+                .map_err(|e| format!("{}: {}: {e}", pin.name, path.display()))?;
+            Some(parse_labels(&raw).map_err(|e| format!("{}: {}: {e}", pin.name, path.display()))?)
+        }
+        None => load_labels(dir, &pin.name)?,
+    };
+    let Some(labels) = labels else {
         return Ok(Outcome::Measured(measurement, None));
     };
     let scored = score_labels(&pin.name, &built, &labels, &pin.languages)?;
@@ -2334,6 +2364,239 @@ fn score_the_pinned_corpora_and_write_the_record() {
     assert!(
         failures.is_empty(),
         "record gates failed:\n  {}",
+        failures.join("\n  ")
+    );
+}
+
+#[derive(Debug, Clone)]
+struct PublicPin {
+    pin: Pin,
+    url: String,
+    license: String,
+    parse_failed: Value,
+    labels_rel: String,
+}
+
+const PERMISSIVE_LICENSES: &[&str] = &[
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT OR Apache-2.0",
+    "Apache-2.0 OR MIT",
+    "Unlicense",
+    "0BSD",
+];
+
+fn public_corpora_path() -> PathBuf {
+    accuracy_root().join("public_corpora.json")
+}
+
+fn public_record_path() -> PathBuf {
+    accuracy_root().join("public_record.json")
+}
+
+fn load_public_pins() -> Vec<PublicPin> {
+    let path = public_corpora_path();
+    let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let value: Value =
+        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let entries = value["corpora"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{}: corpora is not an array", path.display()));
+    assert!(
+        !entries.is_empty(),
+        "{}: corpora array must not be empty",
+        path.display()
+    );
+    let mut seen = BTreeSet::new();
+    entries
+        .iter()
+        .map(|c| {
+            let name = c["name"].as_str().expect("public pin name").to_string();
+            assert!(
+                seen.insert(env_name(&name)),
+                "{}: duplicate public corpus name {name:?}",
+                path.display()
+            );
+            PublicPin {
+                pin: Pin {
+                    name,
+                    commit: c["commit"].as_str().expect("public pin commit").to_string(),
+                    languages: c["languages"]
+                        .as_array()
+                        .expect("public pin languages")
+                        .iter()
+                        .map(|l| l.as_str().expect("language").to_string())
+                        .collect(),
+                },
+                url: c["url"].as_str().expect("public pin url").to_string(),
+                license: c["license"]
+                    .as_str()
+                    .expect("public pin license")
+                    .to_string(),
+                parse_failed: c
+                    .get("parse_failed")
+                    .expect("public pin parse_failed")
+                    .clone(),
+                labels_rel: c["labels"].as_str().expect("public pin labels").to_string(),
+            }
+        })
+        .collect()
+}
+
+/// Validates `public_corpora.json` and every committed label file under
+/// `public_labels/` in regular PR CI without requiring network access.
+#[test]
+fn public_corpora_manifest_is_valid_and_labels_are_clean() {
+    let public_pins = load_public_pins();
+    let forbidden_tokens = [
+        "/Users/",
+        "/home/",
+        "scholarlm",
+        "Lappi-decision",
+        "LiquiTask",
+        "SalEdge",
+        "AcademiaTrack",
+        "Chronicle",
+        "DevPrism",
+    ];
+    for entry in &public_pins {
+        assert!(
+            entry.url.starts_with("https://github.com/"),
+            "{}: url {:?} must be an HTTPS GitHub URL",
+            entry.pin.name,
+            entry.url
+        );
+        assert!(
+            PERMISSIVE_LICENSES.contains(&entry.license.as_str()),
+            "{}: license {:?} is not in PERMISSIVE_LICENSES",
+            entry.pin.name,
+            entry.license
+        );
+        assert_eq!(
+            entry.pin.commit.len(),
+            40,
+            "{}: commit {:?} must be a full 40-char SHA",
+            entry.pin.name,
+            entry.pin.commit
+        );
+        assert!(
+            entry
+                .pin
+                .commit
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{}: commit {:?} must be lowercase hex",
+            entry.pin.name,
+            entry.pin.commit
+        );
+        assert!(
+            entry.parse_failed.as_u64().is_some(),
+            "{}: parse_failed {:?} must be a non-negative integer",
+            entry.pin.name,
+            entry.parse_failed
+        );
+        assert!(
+            !entry.pin.languages.is_empty(),
+            "{}: languages must not be empty",
+            entry.pin.name
+        );
+        assert!(
+            entry.labels_rel.starts_with("public_labels/") && entry.labels_rel.ends_with(".json"),
+            "{}: labels {:?} must live under public_labels/*.json",
+            entry.pin.name,
+            entry.labels_rel
+        );
+        let labels_path = accuracy_root().join(&entry.labels_rel);
+        let raw = std::fs::read_to_string(&labels_path)
+            .unwrap_or_else(|e| panic!("{}: {}: {e}", entry.pin.name, labels_path.display()));
+        for token in forbidden_tokens {
+            assert!(
+                !raw.contains(token),
+                "{}: {} contains forbidden private token {token:?}",
+                entry.pin.name,
+                labels_path.display()
+            );
+        }
+        let parsed = parse_labels(&raw)
+            .unwrap_or_else(|e| panic!("{}: {}: {e}", entry.pin.name, labels_path.display()));
+        assert!(
+            !parsed.edges.is_empty() && !parsed.recall.is_empty(),
+            "{}: committed public labels must include both edges and recall",
+            entry.pin.name
+        );
+    }
+}
+
+/// Scores every open-source micro-corpus pinned in `public_corpora.json`
+/// without private credentials. Used in CI (nightly / main / release train)
+/// and locally with `DEVMAP_PUBLIC_CORPORA_DIR=<dir>`.
+/// Set `DEVMAP_PUBLIC_RECORD_WRITE=1` to refresh `testdata/accuracy/public_record.json`.
+#[test]
+#[ignore = "needs DEVMAP_PUBLIC_CORPORA_DIR checkouts of the pinned public micro-corpora"]
+fn score_public_corpora() {
+    let (_, mut gates) = load_pins();
+    let public_pins = load_public_pins();
+    let includes = verify_devmap_includes(&gates.must_include).unwrap_or_else(|e| panic!("{e}"));
+    for entry in &public_pins {
+        gates
+            .parse_failed
+            .insert(entry.pin.name.clone(), entry.parse_failed.clone());
+    }
+    let root_dir = std::env::var_os("DEVMAP_PUBLIC_CORPORA_DIR").map(PathBuf::from);
+    let pins: Vec<Pin> = public_pins.iter().map(|e| e.pin.clone()).collect();
+    let mut outcomes = Vec::new();
+
+    for entry in &public_pins {
+        let dir = std::env::var_os(env_name(&entry.pin.name))
+            .map(PathBuf::from)
+            .or_else(|| root_dir.as_ref().map(|r| r.join(&entry.pin.name)))
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing checkout for public corpus {}: set DEVMAP_PUBLIC_CORPORA_DIR or {}",
+                    entry.pin.name,
+                    env_name(&entry.pin.name)
+                )
+            });
+        let labels_path = accuracy_root().join(&entry.labels_rel);
+        let outcome =
+            measure_corpus_with_labels(&dir, &entry.pin, &includes, &gates, Some(&labels_path))
+                .unwrap_or_else(|e| panic!("{}: {e}", entry.pin.name));
+        if let Outcome::Measured(measurement, _) = &outcome {
+            println!("{}", serde_json::to_string_pretty(measurement).unwrap());
+        }
+        outcomes.push((&entry.pin, outcome));
+    }
+
+    let base_record = if public_record_path().exists() {
+        serde_json::from_str(
+            &std::fs::read_to_string(public_record_path()).expect("read public_record.json"),
+        )
+        .expect("public_record.json is JSON")
+    } else {
+        json!({
+            "_comment": "Verified open-source micro-corpora accuracy record generated by score_public_corpora from public_corpora.json and public_labels/.",
+            "measurements": [],
+            "corpora": [],
+            "superseded": [],
+            "open_gates": []
+        })
+    };
+
+    let (record, failures) = apply_outcomes(&base_record, outcomes, &pins, &gates, &today())
+        .unwrap_or_else(|e| panic!("public corpus scoring refused:\n  {e}"));
+    if std::env::var_os("DEVMAP_PUBLIC_RECORD_WRITE").is_some() {
+        write_atomic(
+            &public_record_path(),
+            &(serde_json::to_string_pretty(&record).unwrap() + "\n"),
+        )
+        .expect("write public_record.json");
+    }
+    assert!(
+        failures.is_empty(),
+        "public corpus gates failed:\n  {}",
         failures.join("\n  ")
     );
 }
@@ -4538,13 +4801,7 @@ fn a_missing_or_malformed_baseline_refuses() {
 #[test]
 fn the_committed_baselines_are_the_documented_idle_counts() {
     let (pins, gates) = load_pins();
-    let expected = [
-        ("scholarlm", 8),
-        ("Lappi-decision", 0),
-        ("GitPulse", 0),
-        ("DevType", 0),
-        ("ChronosFlow", 3),
-    ];
+    let expected = [("scholarlm", 8), ("Lappi-decision", 0), ("zstd-jni", 0)];
     for (name, count) in expected {
         assert_eq!(
             parse_baseline(gates.parse_failed.get(name)),
@@ -4554,8 +4811,8 @@ fn the_committed_baselines_are_the_documented_idle_counts() {
     }
     for (name, raw) in &gates.parse_failed {
         assert!(
-            parse_baseline(Some(raw)).is_ok() || raw == UNMEASURED_BASELINE,
-            "{name}: {raw}"
+            parse_baseline(Some(raw)).is_ok(),
+            "{name}: {raw} (every active corpus in corpora.json must have a measured integer baseline)"
         );
         assert!(pins.iter().any(|p| &p.name == name), "{name} is not pinned");
     }
@@ -4564,7 +4821,7 @@ fn the_committed_baselines_are_the_documented_idle_counts() {
 #[test]
 fn build_status_counts_budget_refusals_by_the_stores_own_test() {
     use devmap_extract::model::{ParseOutcome, BUDGET_REFUSAL_PREFIX};
-    let dir = common::fixture_dirs().remove(0);
+    let dir = common::accuracy_root().join("go");
     let mut built = common::build(&dir);
     let before = build_status(&built).expect("a fixture build has a readable status");
     assert_eq!(before.budget_refused_total, 0, "{before:?}");
@@ -4659,7 +4916,7 @@ fn a_clean_run_still_rewrites_the_record_and_open_gates() {
 // name the defect; the rest pin behavior that holds.
 
 fn fixture_built() -> Built {
-    common::build(&common::fixture_dirs().remove(0))
+    common::build(&common::accuracy_root().join("go"))
 }
 
 /// Mark the parseable source file at index `skip` as failed with `reason`;

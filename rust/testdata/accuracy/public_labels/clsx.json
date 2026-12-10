@@ -1,0 +1,119 @@
+{
+  "edges": [
+    {
+      "language": "javascript",
+      "caller": "bench/index.js",
+      "callee": "bench/index.js::bench",
+      "correct": true
+    },
+    {
+      "language": "javascript",
+      "caller": "bin/index.js",
+      "callee": "bin/index.js::bundle",
+      "correct": true
+    },
+    {
+      "language": "javascript",
+      "caller": "bin/index.js::bundle",
+      "callee": "bin/index.js::write",
+      "correct": true
+    },
+    {
+      "language": "javascript",
+      "caller": "src/index.js::clsx",
+      "callee": "src/index.js::toVal",
+      "correct": true
+    },
+    {
+      "language": "javascript",
+      "caller": "src/index.js::toVal",
+      "callee": "src/index.js::toVal",
+      "correct": true
+    },
+    {
+      "language": "javascript",
+      "caller": "test/classnames.js",
+      "callee": "src/index.js::clsx",
+      "correct": true
+    },
+    {
+      "language": "javascript",
+      "caller": "test/index.js",
+      "callee": "src/index.js::clsx",
+      "correct": true
+    },
+    {
+      "language": "javascript",
+      "caller": "test/lite.js",
+      "callee": "src/lite.js::clsx",
+      "correct": true
+    }
+  ],
+  "recall": [
+    {
+      "language": "javascript",
+      "construct": "same_file_call",
+      "caller": "bench/index.js",
+      "name": "bench",
+      "truth": "bench/index.js::bench"
+    },
+    {
+      "language": "javascript",
+      "construct": "same_file_call",
+      "caller": "bin/index.js",
+      "name": "bundle",
+      "truth": "bin/index.js::bundle"
+    },
+    {
+      "language": "javascript",
+      "construct": "same_file_call",
+      "caller": "bin/index.js::bundle",
+      "name": "write",
+      "truth": "bin/index.js::write"
+    },
+    {
+      "language": "javascript",
+      "construct": "same_file_call",
+      "caller": "src/index.js::clsx",
+      "name": "toVal",
+      "truth": "src/index.js::toVal"
+    },
+    {
+      "language": "javascript",
+      "construct": "same_file_call",
+      "caller": "src/index.js::toVal",
+      "name": "toVal",
+      "truth": "src/index.js::toVal"
+    },
+    {
+      "language": "javascript",
+      "construct": "import_call",
+      "caller": "test/classnames.js",
+      "name": "clsx",
+      "truth": "src/index.js::clsx"
+    },
+    {
+      "language": "javascript",
+      "construct": "import_call",
+      "caller": "test/index.js",
+      "name": "clsx",
+      "truth": "src/index.js::clsx"
+    },
+    {
+      "language": "javascript",
+      "construct": "import_call",
+      "caller": "test/lite.js",
+      "name": "clsx",
+      "truth": "src/lite.js::clsx"
+    },
+    {
+      "language": "javascript",
+      "construct": "dynamic_apply",
+      "caller": "bench/index.js::bench",
+      "name": "apply",
+      "truth": "src/index.js::clsx"
+    }
+  ],
+  "oracle": [],
+  "dead": []
+}

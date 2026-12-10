@@ -1,0 +1,10 @@
+# Normalized expected edges for C# accuracy fixture.
+# id	construct	caller	callee	kind	level	ledger	note
+cs.C01	static_cross_file	src/Program.cs::Program.Main	src/Helper.cs::Helper.DoubleValue	edge	must		same-namespace static method call
+cs.C02	same_class_private	src/Program.cs::Program.Main	src/Program.cs::Program.RecordResult	edge	must		same-class private static call
+cs.C03	typed_receiver	src/Program.cs::Program.Main	src/Service.cs::Service.Compute	edge	must		method call on var svc = new Service()
+cs.C04	static_format	src/Program.cs::Program.RecordResult	src/Helper.cs::Helper.FormatValue	edge	must		static method call on Helper
+cs.C05	service_static	src/Service.cs::Service.Compute	src/Helper.cs::Helper.DoubleValue	edge	must		Service calls Helper.DoubleValue
+cs.C06	service_private	src/Service.cs::Service.Compute	src/Service.cs::Service.Refine	edge	must		same-class private method call
+cs.F01	decoy_static	src/Program.cs::Program.Main	src/Decoy.cs::Decoy.DoubleValue	forbid_any_tier	must		unrelated namespace decoy must not bind
+cs.F02	decoy_private	src/Service.cs::Service.Compute	src/Decoy.cs::Decoy.Refine	forbid_any_tier	must		unrelated namespace private decoy must not bind

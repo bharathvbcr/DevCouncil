@@ -1,0 +1,11 @@
+# Dead-code truth for JavaScript fixture, read by devmap-cli/tests/dead_tier_eligibility.rs.
+# verdict	symbol_id	why
+truly_dead	src/index.js::unusedLocalHelper	unexported helper, uncalled
+exported_unreferenced	src/index.js::runApp	exported with no package.json entry point and no in-repo caller
+exported_unreferenced	src/decoy.js::doubleValue	exported decoy, uncalled
+exported_unreferenced	src/decoy.js::formatValue	exported decoy, uncalled
+live	src/index.js::localStep	called from runApp
+live	src/math.js::doubleValue	called from localStep and Service.compute
+live	src/math.js::formatValue	called from runApp
+live	src/service.js::Service.compute	called from runApp
+live	src/service.js::Service.refine	called from Service.compute

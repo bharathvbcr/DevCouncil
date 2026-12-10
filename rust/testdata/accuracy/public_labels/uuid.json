@@ -1,0 +1,275 @@
+{
+  "edges": [
+    {
+      "language": "go",
+      "caller": "dce.go::NewDCEGroup",
+      "callee": "dce.go::NewDCESecurity",
+      "correct": true
+    },
+    {
+      "language": "go",
+      "caller": "dce.go::NewDCEPerson",
+      "callee": "dce.go::NewDCESecurity",
+      "correct": true
+    },
+    {
+      "language": "go",
+      "caller": "dce.go::NewDCESecurity",
+      "callee": "version1.go::NewUUID",
+      "correct": true
+    },
+    {
+      "language": "go",
+      "caller": "hash.go",
+      "callee": "uuid.go::MustParse",
+      "correct": true
+    },
+    {
+      "language": "go",
+      "caller": "hash.go::NewMD5",
+      "callee": "hash.go::NewHash",
+      "correct": true
+    },
+    {
+      "language": "go",
+      "caller": "hash.go::NewSHA1",
+      "callee": "hash.go::NewHash",
+      "correct": true
+    },
+    {
+      "language": "go",
+      "caller": "json_test.go::BenchmarkUUID_MarshalJSON",
+      "callee": "uuid.go::Parse",
+      "correct": true
+    },
+    {
+      "language": "go",
+      "caller": "marshal.go::UUID.MarshalText",
+      "callee": "uuid.go::encodeHex",
+      "correct": true
+    },
+    {
+      "language": "go",
+      "caller": "marshal.go::UUID.UnmarshalText",
+      "callee": "uuid.go::ParseBytes",
+      "correct": true
+    },
+    {
+      "language": "go",
+      "caller": "node.go::NodeID",
+      "callee": "node.go::setNodeInterface",
+      "correct": true
+    },
+    {
+      "language": "go",
+      "caller": "node.go::SetNodeInterface",
+      "callee": "node.go::setNodeInterface",
+      "correct": true
+    },
+    {
+      "language": "go",
+      "caller": "node.go::setNodeInterface",
+      "callee": "util.go::randomBits",
+      "correct": true
+    },
+    {
+      "language": "go",
+      "caller": "null.go::NullUUID.MarshalText",
+      "callee": "marshal.go::UUID.MarshalText",
+      "correct": true
+    },
+    {
+      "language": "go",
+      "caller": "null.go::NullUUID.Scan",
+      "callee": "sql.go::UUID.Scan",
+      "correct": true
+    },
+    {
+      "language": "go",
+      "caller": "null.go::NullUUID.UnmarshalText",
+      "callee": "uuid.go::ParseBytes",
+      "correct": true
+    },
+    {
+      "language": "go",
+      "caller": "null.go::NullUUID.Value",
+      "callee": "sql.go::UUID.Value",
+      "correct": true
+    },
+    {
+      "language": "go",
+      "caller": "null_test.go::TestNullUUIDMarshalBinary",
+      "callee": "uuid.go::MustParse",
+      "correct": true
+    },
+    {
+      "language": "go",
+      "caller": "null_test.go::TestNullUUIDMarshalJSON",
+      "callee": "uuid.go::MustParse",
+      "correct": true
+    },
+    {
+      "language": "go",
+      "caller": "null_test.go::TestNullUUIDMarshalText",
+      "callee": "uuid.go::MustParse",
+      "correct": true
+    },
+    {
+      "language": "go",
+      "caller": "null_test.go::TestNullUUIDScan",
+      "callee": "null.go::NullUUID.Scan",
+      "correct": true
+    }
+  ],
+  "recall": [
+    {
+      "language": "go",
+      "construct": "same_file_call",
+      "caller": "dce.go::NewDCEGroup",
+      "name": "NewDCESecurity",
+      "truth": "dce.go::NewDCESecurity"
+    },
+    {
+      "language": "go",
+      "construct": "same_file_call",
+      "caller": "dce.go::NewDCEPerson",
+      "name": "NewDCESecurity",
+      "truth": "dce.go::NewDCESecurity"
+    },
+    {
+      "language": "go",
+      "construct": "same_package_call",
+      "caller": "dce.go::NewDCESecurity",
+      "name": "NewUUID",
+      "truth": "version1.go::NewUUID"
+    },
+    {
+      "language": "go",
+      "construct": "same_package_call",
+      "caller": "hash.go",
+      "name": "MustParse",
+      "truth": "uuid.go::MustParse"
+    },
+    {
+      "language": "go",
+      "construct": "same_file_call",
+      "caller": "hash.go::NewMD5",
+      "name": "NewHash",
+      "truth": "hash.go::NewHash"
+    },
+    {
+      "language": "go",
+      "construct": "same_file_call",
+      "caller": "hash.go::NewSHA1",
+      "name": "NewHash",
+      "truth": "hash.go::NewHash"
+    },
+    {
+      "language": "go",
+      "construct": "same_package_call",
+      "caller": "json_test.go::BenchmarkUUID_MarshalJSON",
+      "name": "Parse",
+      "truth": "uuid.go::Parse"
+    },
+    {
+      "language": "go",
+      "construct": "same_package_call",
+      "caller": "marshal.go::UUID.MarshalText",
+      "name": "encodeHex",
+      "truth": "uuid.go::encodeHex"
+    },
+    {
+      "language": "go",
+      "construct": "same_package_call",
+      "caller": "marshal.go::UUID.UnmarshalText",
+      "name": "ParseBytes",
+      "truth": "uuid.go::ParseBytes"
+    },
+    {
+      "language": "go",
+      "construct": "same_file_call",
+      "caller": "node.go::NodeID",
+      "name": "setNodeInterface",
+      "truth": "node.go::setNodeInterface"
+    },
+    {
+      "language": "go",
+      "construct": "same_file_call",
+      "caller": "node.go::SetNodeInterface",
+      "name": "setNodeInterface",
+      "truth": "node.go::setNodeInterface"
+    },
+    {
+      "language": "go",
+      "construct": "same_package_call",
+      "caller": "node.go::setNodeInterface",
+      "name": "randomBits",
+      "truth": "util.go::randomBits"
+    },
+    {
+      "language": "go",
+      "construct": "receiver_method",
+      "caller": "null.go::NullUUID.MarshalText",
+      "name": "MarshalText",
+      "truth": "marshal.go::UUID.MarshalText"
+    },
+    {
+      "language": "go",
+      "construct": "receiver_method",
+      "caller": "null.go::NullUUID.Scan",
+      "name": "Scan",
+      "truth": "sql.go::UUID.Scan"
+    },
+    {
+      "language": "go",
+      "construct": "same_package_call",
+      "caller": "null.go::NullUUID.UnmarshalText",
+      "name": "ParseBytes",
+      "truth": "uuid.go::ParseBytes"
+    },
+    {
+      "language": "go",
+      "construct": "receiver_method",
+      "caller": "null.go::NullUUID.Value",
+      "name": "Value",
+      "truth": "sql.go::UUID.Value"
+    },
+    {
+      "language": "go",
+      "construct": "same_package_call",
+      "caller": "null_test.go::TestNullUUIDMarshalBinary",
+      "name": "MustParse",
+      "truth": "uuid.go::MustParse"
+    },
+    {
+      "language": "go",
+      "construct": "same_package_call",
+      "caller": "null_test.go::TestNullUUIDMarshalJSON",
+      "name": "MustParse",
+      "truth": "uuid.go::MustParse"
+    },
+    {
+      "language": "go",
+      "construct": "same_package_call",
+      "caller": "null_test.go::TestNullUUIDMarshalText",
+      "name": "MustParse",
+      "truth": "uuid.go::MustParse"
+    },
+    {
+      "language": "go",
+      "construct": "receiver_method",
+      "caller": "null_test.go::TestNullUUIDScan",
+      "name": "Scan",
+      "truth": "null.go::NullUUID.Scan"
+    },
+    {
+      "language": "go",
+      "construct": "field_selector",
+      "caller": "null.go::NullUUID.MarshalBinary",
+      "name": "UUID",
+      "truth": "uuid.go::UUID"
+    }
+  ],
+  "oracle": [],
+  "dead": []
+}

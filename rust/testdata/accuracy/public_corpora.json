@@ -1,0 +1,50 @@
+{
+  "_comment": "Pinned permissive-licensed open-source micro-corpora scored in CI without private credentials. Every entry pins an immutable 40-hex Git commit hash, a permissive SPDX license, an expected parse_failed baseline, and a committed ground-truth labels file under public_labels/ containing only public paths and symbols.",
+  "corpora": [
+    {
+      "name": "zstd-jni",
+      "url": "https://github.com/luben/zstd-jni.git",
+      "license": "BSD-2-Clause",
+      "commit": "b753d79b75a3e4825dbce8e1636afdfc1508967f",
+      "parse_failed": 0,
+      "languages": ["c", "java"],
+      "labels": "public_labels/zstd-jni.json"
+    },
+    {
+      "name": "clsx",
+      "url": "https://github.com/lukeed/clsx.git",
+      "license": "MIT",
+      "commit": "925494cf31bcd97d3337aacd34e659e80cae7fe2",
+      "parse_failed": 0,
+      "languages": ["javascript"],
+      "labels": "public_labels/clsx.json"
+    },
+    {
+      "name": "iniconfig",
+      "url": "https://github.com/pytest-dev/iniconfig.git",
+      "license": "MIT",
+      "commit": "9ca67e309af254ff7b6ff0622fb4b1cd9d227551",
+      "parse_failed": 0,
+      "languages": ["python"],
+      "labels": "public_labels/iniconfig.json"
+    },
+    {
+      "name": "uuid",
+      "url": "https://github.com/google/uuid.git",
+      "license": "BSD-3-Clause",
+      "commit": "2d3c2a9cc518326daf99a383f07c4d3c44317e4d",
+      "parse_failed": 0,
+      "languages": ["go"],
+      "labels": "public_labels/uuid.json"
+    },
+    {
+      "name": "itoa",
+      "url": "https://github.com/dtolnay/itoa.git",
+      "license": "MIT OR Apache-2.0",
+      "commit": "9339ca99a43c550b5ee36e2afe524d1c90413461",
+      "parse_failed": 0,
+      "languages": ["rust"],
+      "labels": "public_labels/itoa.json"
+    }
+  ]
+}

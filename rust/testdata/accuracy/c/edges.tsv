@@ -1,0 +1,10 @@
+# Normalized expected edges for C accuracy fixture.
+# id	construct	caller	callee	kind	level	ledger	note
+c.I01	include_header	src/main.c	include/math_ops.h	import	must		#include "math_ops.h"
+c.C01	cross_file_call	src/main.c::main	src/math_ops.c::double_value	edge	must		cross-TU call via header
+c.C02	same_file_static	src/main.c::main	src/main.c::local_combine	edge	must		same-file static function call
+c.C03	cross_file_add	src/main.c::local_combine	src/math_ops.c::add_offset	edge	must		cross-TU call to add_offset
+c.C04	tu_static_call	src/math_ops.c::double_value	src/math_ops.c::internal_scale	edge	must		same-TU static call
+c.C05	decoy_tu_static	src/decoy.c::decoy_entry	src/decoy.c::internal_scale	edge	must		decoy calls its own static internal_scale
+c.F01	static_isolation	src/math_ops.c::double_value	src/decoy.c::internal_scale	forbid_any_tier	must		static function in decoy.c must not bind from math_ops.c
+c.F02	decoy_isolation	src/decoy.c::decoy_entry	src/math_ops.c::internal_scale	forbid_any_tier	must		static function in math_ops.c must not bind from decoy.c

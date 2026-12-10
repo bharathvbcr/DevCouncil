@@ -3,14 +3,6 @@
   "corpora": [
     { "name": "scholarlm", "commit": "7e2fd53419e7a3299b6373fa487fe369212794c7", "parse_failed": 8, "languages": ["go", "typescript"] },
     { "name": "Lappi-decision", "commit": "f7cb935ac12e273bb83699ee5ca96b7d7b4abfcd", "parse_failed": 0, "languages": ["python"] },
-    { "name": "GitPulse", "commit": "f185418549016d613eb0a681389acf5e52263a92", "parse_failed": 0, "languages": ["rust"] },
-    { "name": "DevType", "commit": "782a53424f646b49d4660a0c06981d55bbccfcac", "parse_failed": 0, "languages": ["swift"] },
-    { "name": "ChronosFlow", "commit": "b7a23d41c02e4e8cb88a9c6e4c96dc2c1ed2cdc4", "parse_failed": 3, "languages": ["kotlin", "swift"] },
-    { "name": "LiquiTask", "commit": "fd2015e99d7bf415fe9f5922c6a9426885b91bde", "parse_failed": "unmeasured", "languages": ["go", "rust", "typescript"] },
-    { "name": "SalEdge", "commit": "3eafbd4c26bf0e38217b8ae33a8e12dbab336e36", "parse_failed": "unmeasured", "languages": ["rust", "typescript"] },
-    { "name": "AcademiaTrack", "commit": "be7e844207ca4dd8a06a21706eac26100d937c74", "parse_failed": "unmeasured", "languages": ["rust", "typescript"] },
-    { "name": "Chronicle", "commit": "fa784171b5ce01e52f6558941b3ca5c80c33f406", "parse_failed": "unmeasured", "languages": ["kotlin", "rust", "typescript"] },
-    { "name": "DevPrism", "commit": "af20d777393e95127404b5611275f67e9f81f130", "parse_failed": "unmeasured", "languages": ["rust", "typescript"] },
     { "name": "zstd-jni", "commit": "b753d79b75a3e4825dbce8e1636afdfc1508967f", "parse_failed": 0, "languages": ["c", "java"] }
   ],
   "_comment_floors": "recall_floors_percent: the E3 baseline (the 2026-10-09 audit measurement minus two points) until a lane measures its language, then that measurement minus two points capped at the card target (go: 95, from the 2026-11-29 scholarlm record at 3f7caa9a, recall 0.9986), held as a no-regression ratchet against the previous record row. recall_targets_percent: what each language card claims, gated absolutely - below target or unmeasured fails. A floor rises only in the change that measures it; neither may be lowered (no_recall_floor_or_card_target_is_ever_lowered).",
@@ -18,19 +10,25 @@
     "go": 95,
     "python": 78,
     "typescript": 67,
+    "javascript": 70,
     "rust_free_self": 91,
     "rust_non_self": 46,
     "swift": 80,
-    "kotlin": 60
+    "kotlin": 60,
+    "c": 60,
+    "java": 65
   },
   "recall_targets_percent": {
     "go": 95,
     "python": 88,
     "typescript": 85,
+    "javascript": 85,
     "rust_free_self": 95,
     "rust_non_self": 75,
     "swift": 90,
-    "kotlin": 85
+    "kotlin": 85,
+    "c": 80,
+    "java": 85
   },
   "_comment_must_include": "A record row counts only when measured by a DevMap that contains every commit below: S2 (bare-name rung only with no other evidence, AmbiguousGlobal ledger-only) and the merge of each language lane. The runner refuses to run otherwise and stamps the list into each measurement as includes_commits; a row without it is reported stale in record.json open_gates.",
   "record_must_include": [

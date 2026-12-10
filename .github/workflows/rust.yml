@@ -388,3 +388,51 @@ jobs:
           workspaces: rust/dc-sparse-encode
       - name: Test
         run: bash dc-sparse-encode/ci-test.sh
+
+  # Pinned permissive-licensed open-source micro-corpora scored in CI without
+  # private credentials. Runs on main, train/** branches, the nightly schedule
+  # and manual dispatch so PR CI stays fast while every release train and main
+  # commit is gated on real open-source repositories.
+  public-corpora:
+    name: public micro-corpora accuracy
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/train/') }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      RAYON_NUM_THREADS: "4"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+          workspaces: rust
+      - name: Clone pinned public micro-corpora
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/public-corpora"
+          mkdir -p "$dest"
+          python3 - "$dest" <<'PY'
+          import json, os, subprocess, sys
+          dest = sys.argv[1]
+          manifest = json.load(open("testdata/accuracy/public_corpora.json"))
+          for entry in manifest["corpora"]:
+              name = entry["name"]
+              url = entry["url"]
+              commit = entry["commit"]
+              target = os.path.join(dest, name)
+              print(f"Cloning {name} ({url}) at {commit}", flush=True)
+              subprocess.run(["git", "init", "-q", target], check=True)
+              subprocess.run(["git", "-C", target, "remote", "add", "origin", url], check=True)
+              subprocess.run(["git", "-C", target, "fetch", "--depth", "1", "origin", commit], check=True)
+              subprocess.run(["git", "-C", target, "checkout", "-q", "--detach", commit], check=True)
+          PY
+      - name: Score public micro-corpora
+        env:
+          DEVMAP_PUBLIC_CORPORA_DIR: ${{ runner.temp }}/public-corpora
+        run: cargo test --release --locked -p devmap-analyze --test real_corpus_accuracy score_public_corpora -- --ignored --nocapture
+

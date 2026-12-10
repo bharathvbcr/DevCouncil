@@ -1,0 +1,12 @@
+# Normalized expected edges for JavaScript accuracy fixture.
+# id	construct	caller	callee	kind	level	ledger	note
+js.I01	import_math	src/index.js	src/math.js	import	must		ESM import of math.js
+js.I02	import_service	src/index.js	src/service.js	import	must		ESM import of service.js
+js.C01	imported_fn	src/index.js::localStep	src/math.js::doubleValue	edge	must		imported free function call
+js.C02	same_file_fn	src/index.js::runApp	src/index.js::localStep	edge	must		same-file function call
+js.C03	imported_format	src/index.js::runApp	src/math.js::formatValue	edge	must		imported formatValue call
+js.C04	class_method	src/index.js::runApp	src/service.js::Service.compute	edge	must		method call on new Service()
+js.C05	service_import	src/service.js::Service.compute	src/math.js::doubleValue	edge	must		Service calls imported doubleValue
+js.C06	this_method	src/service.js::Service.compute	src/service.js::Service.refine	edge	must		this.refine() call
+js.F01	decoy_double	src/index.js::localStep	src/decoy.js::doubleValue	forbid_any_tier	must		unimported decoy namesake must not bind
+js.F02	decoy_format	src/index.js::runApp	src/decoy.js::formatValue	forbid_any_tier	must		unimported decoy formatValue must not bind

@@ -1,0 +1,11 @@
+# Dead-code truth for Java fixture, read by devmap-cli/tests/dead_tier_eligibility.rs.
+# verdict	symbol_id	why
+truly_dead	src/main/java/com/acme/Main.java::Main.unusedPrivateHelper	private static method, uncalled
+truly_dead	src/main/java/com/acme/Service.java::Service.deadServiceMethod	private method, uncalled
+truly_dead	src/main/java/com/other/Decoy.java::Decoy.refine	private method, uncalled
+live	src/main/java/com/acme/Main.java::Main.recordResult	called from Main.main
+live	src/main/java/com/acme/Service.java::Service.compute	called from Main.main
+live	src/main/java/com/acme/Service.java::Service.refine	called from Service.compute
+live	src/main/java/com/acme/Helper.java::Helper.doubleValue	called from Main.main and Service.compute
+live	src/main/java/com/acme/Helper.java::Helper.formatValue	called from Main.recordResult
+exempt	src/main/java/com/acme/Main.java::Main.main	JVM entry point

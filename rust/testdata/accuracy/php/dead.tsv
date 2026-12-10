@@ -1,0 +1,8 @@
+# Dead-code truth for PHP fixture, read by devmap-cli/tests/dead_tier_eligibility.rs.
+# verdict	symbol_id	why
+truly_dead	src/App.php::App.unusedPrivateHelper	private method, uncalled
+truly_dead	src/Service.php::Service.deadServiceMethod	private method, uncalled
+truly_dead	src/Decoy.php::Decoy.refine	private method, uncalled
+live	src/App.php::App.formatOutput	called from App::run
+live	src/Service.php::Service.compute	called from App::run
+live	src/Service.php::Service.refine	called from Service::compute

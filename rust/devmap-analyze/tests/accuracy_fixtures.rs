@@ -165,13 +165,28 @@ fn language_of(path: &str) -> &'static str {
         // A Svelte component is TypeScript with a template: its rows are scored
         // with the TypeScript they call, so the gate does not need a language
         // of its own to hold a file that mostly is TypeScript.
-        "tsx" | "javascript" | "jsx" | "svelte" => "typescript",
+        "tsx" | "svelte" => "typescript",
+        "jsx" => "javascript",
         "kotlin_script" => "kotlin",
         other => other,
     }
 }
 
-const SCORED: [&str; 6] = ["go", "rust", "typescript", "python", "swift", "kotlin"];
+const SCORED: [&str; 13] = [
+    "go",
+    "rust",
+    "typescript",
+    "javascript",
+    "python",
+    "swift",
+    "kotlin",
+    "java",
+    "csharp",
+    "c",
+    "cpp",
+    "php",
+    "ruby",
+];
 
 /// The language a row is scored under: the caller's, unless the caller is in a
 /// language with no gate (Java calling Kotlin), then the callee's.

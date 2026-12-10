@@ -1,0 +1,2 @@
+# Known failing rows for the Ruby accuracy fixture (currently empty — all rows pass).
+# fixture	row id	status	card	note

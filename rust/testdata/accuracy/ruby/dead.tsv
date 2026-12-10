@@ -1,0 +1,7 @@
+# Dead-code truth for Ruby fixture, read by devmap-cli/tests/dead_tier_eligibility.rs.
+# verdict	symbol_id	why
+truly_dead	lib/app.rb::App.unused_private_helper	private method, uncalled
+truly_dead	lib/service.rb::Service.dead_service_method	private method, uncalled
+live	lib/app.rb::App.format_output	called from App#run
+live	lib/service.rb::Service.compute	called from App#run
+live	lib/service.rb::Service.refine	called from Service#compute

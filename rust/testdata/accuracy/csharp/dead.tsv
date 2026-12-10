@@ -1,0 +1,11 @@
+# Dead-code truth for C# fixture, read by devmap-cli/tests/dead_tier_eligibility.rs.
+# verdict	symbol_id	why
+truly_dead	src/Program.cs::Program.UnusedPrivateHelper	private static method, uncalled
+truly_dead	src/Service.cs::Service.DeadServiceMethod	private method, uncalled
+truly_dead	src/Decoy.cs::Decoy.Refine	private static method, uncalled
+live	src/Program.cs::Program.RecordResult	called from Program.Main
+live	src/Service.cs::Service.Compute	called from Program.Main
+live	src/Service.cs::Service.Refine	called from Service.Compute
+live	src/Helper.cs::Helper.DoubleValue	called from Program.Main and Service.Compute
+live	src/Helper.cs::Helper.FormatValue	called from Program.RecordResult
+exempt	src/Program.cs::Program.Main	C# entry point
