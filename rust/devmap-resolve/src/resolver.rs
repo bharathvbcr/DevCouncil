@@ -620,6 +620,9 @@ pub struct Resolver {
     /// (or a base) uniquely declares — if so, a `ReceiverType` edge would claim
     /// a runtime target the subtype can steal.
     subtypes: TrackedMap<(LangFamily, String), BTreeSet<String>>,
+    /// Ruby module inclusion edges (`include M` / `prepend M` from `heritage.rs`):
+    /// `module name` → indexed classes/modules that include or prepend it.
+    ruby_mixin_includers: TrackedMap<String, BTreeSet<String>>,
     /// Per-file local import name → (target file, exported symbol) for import-scoped calls (G6).
     import_bindings: TrackedMap<String, BTreeMap<String, (String, String)>>,
     /// Indexed files each C-family file directly `#include`s / `#import`s.
@@ -1159,6 +1162,7 @@ impl Resolver {
             py_fixture_functions: TrackedSet::new(TableId::PyFixtureFunctions),
             py_parametrized_params: TrackedMap::new(TableId::PyParametrizedParams),
             subtypes: TrackedMap::new(TableId::Subtypes),
+            ruby_mixin_includers: TrackedMap::new(TableId::RubyMixinIncluders),
             import_bindings: TrackedMap::new(TableId::ImportBindings),
             cstyle_included_files: TrackedMap::new(TableId::CstyleIncludedFiles),
             value_imports: TrackedMap::new(TableId::ValueImports),
@@ -1324,6 +1328,7 @@ impl Resolver {
         self.py_fixture_functions.write_fingerprints(&mut out);
         self.py_parametrized_params.write_fingerprints(&mut out);
         self.subtypes.write_fingerprints(&mut out);
+        self.ruby_mixin_includers.write_fingerprints(&mut out);
         self.import_bindings.write_fingerprints(&mut out);
         self.cstyle_included_files.write_fingerprints(&mut out);
         self.value_imports.write_fingerprints(&mut out);

@@ -251,6 +251,7 @@ fn attribute_invocation(
             caller_symbol: Some(qualified.to_string()),
             callee_name: stamp.macro_name.clone(),
             receiver_expr: None,
+            receiver_chain: None,
             span: stamp.span.clone(),
         });
     }

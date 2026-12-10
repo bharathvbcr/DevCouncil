@@ -1201,11 +1201,30 @@ pub struct KotlinCallTypeArg {
     pub class_arg_types: Vec<(usize, String)>,
 }
 
+/// Whether a dotted receiver chain represents a value/field traversal
+/// (`ctx.engine`) or a package/namespace type qualifier
+/// (`java.util.Collections`, `System.Console`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReceiverChainKind {
+    ValueChain,
+    TypeQualifier,
+}
+
+/// Structured segments of a dotted receiver expression, separating nested
+/// field chains from package or namespace qualifiers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiverChain {
+    pub kind: ReceiverChainKind,
+    pub segments: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedCall {
     pub caller_symbol: Option<String>,
     pub callee_name: String,
     pub receiver_expr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_chain: Option<ReceiverChain>,
     pub span: Span,
 }
 

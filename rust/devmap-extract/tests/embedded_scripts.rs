@@ -1143,8 +1143,12 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // C# field/property/parameter/local/foreach/declaration_pattern bindings,
     // `langdecl/csharp.rs` enclosing symbol routing, and `method_declaration`
     // written return types (see cache.rs).
+    // v116 adds optional structured receiver chain metadata
+    // (`ExtractedCall::receiver_chain`) for Java and C# and Ruby
+    // `@field = Type.new` instance-variable constructor assignments (stamped 110
+    // on its branch).
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "115",
+        EXTRACTION_SCHEMA_VERSION, "116",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

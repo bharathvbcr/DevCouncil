@@ -343,6 +343,7 @@ pub(super) enum TableId {
     KotlinBindingTypeArgs = 134,
     CSharpFileProjectRoot = 135,
     CSharpProjects = 136,
+    RubyMixinIncluders = 137,
 }
 
 #[inline]

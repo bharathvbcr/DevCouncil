@@ -71,6 +71,7 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
                 call: node,
                 name,
                 receiver,
+                receiver_chain: None,
                 kind: ReferenceKind::Call,
             })
         }
@@ -93,6 +94,7 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
                 call: node,
                 name,
                 receiver,
+                receiver_chain: None,
                 kind: ReferenceKind::Call,
             })
         }
@@ -110,6 +112,7 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
                 call: node,
                 name,
                 receiver,
+                receiver_chain: None,
                 kind: ReferenceKind::Call,
             })
         }
@@ -133,6 +136,7 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
                 call: node,
                 name,
                 receiver,
+                receiver_chain: None,
                 kind: ReferenceKind::Call,
             })
         }
@@ -161,6 +165,7 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
                 receiver: node.named_child(0).and_then(|left| {
                     literal_receiver(left, source).or_else(|| receiver_from(left, source))
                 }),
+                receiver_chain: None,
                 kind: ReferenceKind::Call,
             })
         }

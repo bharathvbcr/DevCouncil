@@ -607,10 +607,15 @@ impl Resolver {
         method: &str,
     ) -> Option<ProtocolDispatch> {
         let is_protocol = self.symbol_index.get(protocol).is_some_and(|hits| {
-            let mut kinds = hits
+            let mut found = false;
+            let all_protocol = hits
                 .iter()
-                .filter(|(_, _, candidate, _)| family.admits(*candidate));
-            kinds.all(|(_, kind, _, _)| matches!(kind, SymbolKind::Interface | SymbolKind::Trait))
+                .filter(|(_, _, candidate, _)| family.admits(*candidate))
+                .all(|(_, kind, _, _)| {
+                    found = true;
+                    matches!(kind, SymbolKind::Interface | SymbolKind::Trait)
+                });
+            found && all_protocol
         });
         // A name another declaration shares - a struct called like the trait -
         // is no reason to refuse a Rust trait the calling file itself names.
@@ -693,7 +698,83 @@ impl Resolver {
             frontier = next;
         }
         candidates.remove(direct);
-        Some((direct.clone(), candidates.into_iter().collect()))
+        let from_test = devmap_extract::wiring::is_test_path(call_file);
+        let targets: Vec<(String, String)> = candidates
+            .into_iter()
+            .filter(|(file, _)| from_test || !devmap_extract::wiring::is_test_path(file))
+            .collect();
+        Some((direct.clone(), targets))
+    }
+
+    /// Ruby: the module method `method` of `module`, and the declarations of
+    /// `method` on classes/modules that `include` or `prepend` it (via
+    /// `ruby_mixin_includers` from `heritage.rs:collect_ruby_mixins`).
+    ///
+    /// Returns `None` unless `module` uniquely indexes as `SymbolKind::Module`
+    /// in `LangFamily::Ruby` and declares `method` once, ensuring concrete
+    /// Ruby classes never fan out to subclasses. Filters test-only implementers
+    /// out of production callers.
+    pub(super) fn ruby_mixin_dispatch(
+        &self,
+        call_file: &str,
+        module: &str,
+        method: &str,
+    ) -> Option<ProtocolDispatch> {
+        let mut module_files: BTreeSet<&str> = BTreeSet::new();
+        let hits = self.symbol_index.get(module)?;
+        for (path, kind, candidate, _) in hits {
+            if !LangFamily::Ruby.admits(*candidate) {
+                continue;
+            }
+            if *kind != SymbolKind::Module {
+                return None;
+            }
+            module_files.insert(path.as_str());
+        }
+        if module_files.len() != 1 {
+            return None;
+        }
+        let mut declared = self
+            .type_methods
+            .get(&(LangFamily::Ruby, module.to_string(), method.to_string()))?
+            .clone();
+        declared.sort();
+        declared.dedup();
+        let [direct] = declared.as_slice() else {
+            return None;
+        };
+        let mut candidates: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut frontier = vec![module.to_string()];
+        for _ in 0..Self::HERITAGE_WALK_MAX_DEPTH {
+            let mut next = Vec::new();
+            for name in frontier.drain(..) {
+                for includer in self.ruby_mixin_includers.get(&name).into_iter().flatten() {
+                    if !visited.insert(includer.clone()) {
+                        continue;
+                    }
+                    if let Some(method_hits) = self.type_methods.get(&(
+                        LangFamily::Ruby,
+                        includer.clone(),
+                        method.to_string(),
+                    )) {
+                        candidates.extend(method_hits.iter().cloned());
+                    }
+                    next.push(includer.clone());
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+        candidates.remove(direct);
+        let from_test = devmap_extract::wiring::is_test_path(call_file);
+        let targets: Vec<(String, String)> = candidates
+            .into_iter()
+            .filter(|(file, _)| from_test || !devmap_extract::wiring::is_test_path(file))
+            .collect();
+        Some((direct.clone(), targets))
     }
 
     /// The one `type_methods` hit a typed receiver dispatches to.

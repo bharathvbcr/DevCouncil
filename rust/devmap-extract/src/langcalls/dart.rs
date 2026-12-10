@@ -48,6 +48,7 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
                 call: node,
                 name,
                 receiver,
+                receiver_chain: None,
                 kind: ReferenceKind::Call,
             })
         }
@@ -63,6 +64,7 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
                 call: node,
                 name,
                 receiver: scope,
+                receiver_chain: None,
                 kind: ReferenceKind::Constructor,
             })
         }
@@ -75,6 +77,7 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
                 call: node,
                 name,
                 receiver: cascade_receiver(node, source),
+                receiver_chain: None,
                 kind: ReferenceKind::Call,
             })
         }

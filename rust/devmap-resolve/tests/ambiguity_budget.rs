@@ -16,6 +16,7 @@ fn fixture(declarations: usize, calls: usize) -> Vec<Extraction> {
                 caller_symbol: Some(format!("{file}::run")),
                 callee_name: "leaf".into(),
                 receiver_expr: None,
+                receiver_chain: None,
                 span: Span {
                     start_byte: i,
                     end_byte: i + 1,
@@ -276,6 +277,7 @@ fn a_degraded_resolution_is_identical_on_every_run_and_thread_count() {
             caller_symbol: Some("zz/caller.py::run".into()),
             callee_name: format!("leaf{name}"),
             receiver_expr: None,
+            receiver_chain: None,
             span: Span {
                 start_byte: name,
                 end_byte: name + 1,

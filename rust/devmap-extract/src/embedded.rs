@@ -969,6 +969,7 @@ fn take_expression(
             caller_symbol: Some(file_path.to_string()),
             callee_name: name.clone(),
             receiver_expr: None,
+            receiver_chain: None,
             span: span.clone(),
         });
         extraction.references.push(ExtractedReference {

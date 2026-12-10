@@ -61,6 +61,7 @@ impl Resolver {
         self.py_fixture_functions.clear();
         self.py_parametrized_params.clear();
         self.subtypes.clear();
+        self.ruby_mixin_includers.clear();
         self.import_bindings.clear();
         self.cstyle_included_files.clear();
         self.value_imports.clear();
@@ -1863,6 +1864,13 @@ impl Resolver {
                     .entry((family, supertype.to_string()))
                     .or_default()
                     .insert(subtype.to_string());
+                if family == LangFamily::Ruby && reference.kind == ReferenceKind::HeritageInterface
+                {
+                    self.ruby_mixin_includers
+                        .entry(supertype.to_string())
+                        .or_default()
+                        .insert(subtype.to_string());
+                }
             }
             // The type-kind symbols this file declares, by name and by
             // qualified name, for `is_type_scope` below. Built once per file:
@@ -1889,6 +1897,41 @@ impl Resolver {
                     if let Some(field) = receiver.strip_prefix("this.") {
                         self.record_jsts_field_initializer(ext, reference, field);
                         continue;
+                    }
+                }
+                // `@engine = Engine.new` in a Ruby class method: record the
+                // constructed type on the enclosing class so `@engine.tick()`
+                // and cross-file `ctx.engine.tick()` can resolve `engine`.
+                if family == LangFamily::Ruby && reference.kind == ReferenceKind::Constructor {
+                    if let Some(field) = receiver
+                        .strip_prefix('@')
+                        .filter(|f| !f.is_empty() && !f.starts_with('@'))
+                    {
+                        if let Some(owner) = reference
+                            .enclosing_symbol
+                            .as_deref()
+                            .and_then(|scope| self.declaring_type_of(&ext.file_path, scope))
+                            .map(str::to_string)
+                        {
+                            let file = ext.file_path.as_str();
+                            let owner_scope = format!("{file}::{owner}");
+                            let bare_key = format!("{file}:{owner_scope}:{field}");
+                            let sigil_key = format!("{file}:{owner_scope}:@{field}");
+                            let ty = reference.name.as_str();
+                            Self::bind_receiver(
+                                &mut self.scoped_receiver_types,
+                                &mut self.poisoned_receiver_keys,
+                                bare_key,
+                                ty,
+                            );
+                            Self::bind_receiver(
+                                &mut self.scoped_receiver_types,
+                                &mut self.poisoned_receiver_keys,
+                                sigil_key,
+                                ty,
+                            );
+                            continue;
+                        }
                     }
                 }
                 // A Kotlin property initialized by a factory call names no type,

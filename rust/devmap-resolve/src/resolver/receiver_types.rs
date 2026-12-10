@@ -414,6 +414,16 @@ impl Resolver {
                 return Some(chained);
             }
         }
+        if name.contains("->")
+            && matches!(
+                self.family_of_file(file),
+                Some(LangFamily::CStyle | LangFamily::Php)
+            )
+        {
+            if let Some(chained) = self.resolve_arrow_receiver_chain(file, scope, name, binding) {
+                return Some(chained);
+            }
+        }
         if let Some((root, field)) = Self::one_hop_field(name) {
             let root_binding = binding.filter(|b| b.name == root);
             let owner = self
@@ -1123,6 +1133,76 @@ impl Resolver {
                 .is_some_and(|header| rustsig::returns_type(&header, &type_name, unwrapped))
         });
         (!hits.is_empty() && every_hit_returns_it).then_some(type_name)
+    }
+
+    /// Walks a structured `ReceiverChainKind::ValueChain` (`ctx.engine`,
+    /// `this.engine.clock`) through [`Self::field_type_through`]. Returns
+    /// `None` for `TypeQualifier` chains so package/namespace-qualified static
+    /// calls resolve directly against their target type.
+    pub(super) fn resolve_structured_receiver_chain(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        chain: &devmap_extract::model::ReceiverChain,
+        binding: Option<&devmap_extract::model::LocalBinding>,
+    ) -> Option<String> {
+        if chain.kind != devmap_extract::model::ReceiverChainKind::ValueChain
+            || chain.segments.len() < 2
+        {
+            return None;
+        }
+        let (root, fields) = chain.segments.split_first()?;
+        let mut current = if Self::receiver_is_self(root) {
+            scope
+                .and_then(|s| self.declaring_type_of(file, s))?
+                .to_string()
+        } else {
+            self.receiver_type_for(file, scope, root, binding.filter(|b| b.name == *root))?
+        };
+        for field in fields {
+            current = self.field_type_through(file, scope, &current, field)?;
+        }
+        Some(current)
+    }
+
+    /// Walks C++ (`ctx->engine`) and PHP (`$ctx->engine`, `$this?->engine`)
+    /// arrow-separated field chains through [`Self::field_type_through`].
+    fn resolve_arrow_receiver_chain(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        chain: &str,
+        binding: Option<&devmap_extract::model::LocalBinding>,
+    ) -> Option<String> {
+        let mut segments = Vec::new();
+        for part in chain.split("?->") {
+            for sub in part.split("->") {
+                let seg = sub.trim();
+                if seg.is_empty() {
+                    return None;
+                }
+                segments.push(seg);
+            }
+        }
+        if segments.len() < 2 {
+            return None;
+        }
+        let (root, fields) = segments.split_first()?;
+        let mut current = if Self::receiver_is_self(root) {
+            scope
+                .and_then(|s| self.declaring_type_of(file, s))?
+                .to_string()
+        } else {
+            self.receiver_type_for(file, scope, root, binding.filter(|b| b.name == *root))?
+        };
+        for field in fields {
+            let member = field.trim_start_matches('$');
+            if !Self::is_plain_ident(member) {
+                return None;
+            }
+            current = self.field_type_through(file, scope, &current, field)?;
+        }
+        Some(current)
     }
 
     /// Evaluates the nominal receiver type of a dotted member access or method
@@ -2106,6 +2186,28 @@ impl Resolver {
         .then_some(nominal)
     }
 
+    /// Whether `name` uniquely indexes as an `Interface` or `Trait` (or
+    /// `Module` in Ruby) in `family`, allowing cross-file fields typed by an
+    /// interface or mixin to pass type-identity validation.
+    fn unique_indexed_interface_or_mixin(&self, family: LangFamily, name: &str) -> bool {
+        self.symbol_index.get(name).is_some_and(|candidates| {
+            let mut files: BTreeSet<&str> = BTreeSet::new();
+            for (path, kind, candidate_family, _) in candidates {
+                if !family.admits(*candidate_family) {
+                    continue;
+                }
+                let ok = matches!(kind, SymbolKind::Interface | SymbolKind::Trait)
+                    || (family == LangFamily::Ruby && *kind == SymbolKind::Module);
+                if ok {
+                    files.insert(path.as_str());
+                } else if matches!(kind, SymbolKind::Class | SymbolKind::Struct) {
+                    return false;
+                }
+            }
+            files.len() == 1
+        })
+    }
+
     /// A field of a type declared in *another* file: e.g. `self.inner.rt`
     /// written in `buffer.rs` with `struct Inner { rt: Arc<Runtime> }` in
     /// `inner.rs`, or `$this->engine->tick()` in PHP / `self.engine.tick()` in
@@ -2127,7 +2229,9 @@ impl Resolver {
         let (owner_file, owner) = self.type_elsewhere(family, file, owner)?;
         let nominal = self.field_type_on(&owner_file, &owner, field)?;
         (self.unique_indexed_type(family, &nominal)
-            || self.names_one_type_in_both(file, &owner_file, &nominal))
+            || self.names_one_type_in_both(file, &owner_file, &nominal)
+            || (family != LangFamily::Rust
+                && self.unique_indexed_interface_or_mixin(family, &nominal)))
         .then_some(nominal)
     }
 
@@ -2163,10 +2267,16 @@ impl Resolver {
                 if self.names_a_non_local_import(file, &owner) {
                     return None;
                 }
+                // Outside Rust an interface, trait or (Ruby) module can own
+                // the field too: Java/C# interface constants, PHP traits, and
+                // Ruby mixin `@ivar`s.
                 let mut types = self.symbol_index.get(&owner)?.iter().filter(
                     |(_, kind, candidate_family, _)| {
                         family.admits(*candidate_family)
-                            && matches!(kind, SymbolKind::Struct | SymbolKind::Class)
+                            && (matches!(kind, SymbolKind::Struct | SymbolKind::Class)
+                                || (family != LangFamily::Rust
+                                    && matches!(kind, SymbolKind::Interface | SymbolKind::Trait))
+                                || (family == LangFamily::Ruby && *kind == SymbolKind::Module))
                     },
                 );
                 let (path, ..) = types.next()?;
@@ -2361,7 +2471,28 @@ impl Resolver {
     }
 
     /// Type of `field` on `owner`, from the field Type ref indexed at build.
+    ///
+    /// PHP property declarations record the `$` sigil (`public Engine $engine;`)
+    /// while member access spells the name without it (`$this->engine`); Ruby
+    /// `@ivar` slots are tried with and without the sigil.
     pub(super) fn field_type_on(&self, file: &str, owner: &str, field: &str) -> Option<String> {
+        self.field_type_on_exact(file, owner, field)
+            .or_else(|| match self.family_of_file(file) {
+                Some(LangFamily::Php) if !field.starts_with('$') => {
+                    self.field_type_on_exact(file, owner, &format!("${field}"))
+                }
+                Some(LangFamily::Ruby) => {
+                    if let Some(stripped) = field.strip_prefix('@') {
+                        self.field_type_on_exact(file, owner, stripped)
+                    } else {
+                        self.field_type_on_exact(file, owner, &format!("@{field}"))
+                    }
+                }
+                _ => None,
+            })
+    }
+
+    fn field_type_on_exact(&self, file: &str, owner: &str, field: &str) -> Option<String> {
         let family = self.family_of_file(file);
         let owner = Self::admissible_nominal_type_for(family, owner)?;
         let keys = [
@@ -2392,13 +2523,6 @@ impl Resolver {
         // only statement of the type, the same fallback the implicit-`self`
         // rung takes. A declaration always outranks it.
         .or_else(|| self.field_initializer_type(file, &owner, field))
-        // PHP property declarations record the `$` sigil (`public Engine $engine;`)
-        // while member access spells the property name without it (`$this->engine`).
-        .or_else(|| {
-            (self.family_of_file(file) == Some(LangFamily::Php) && !field.starts_with('$'))
-                .then(|| self.field_type_on(file, &owner, &format!("${field}")))
-                .flatten()
-        })
     }
 
     /// Whether `owner` declares `field` as a typed or initialized member.

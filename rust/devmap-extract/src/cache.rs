@@ -1003,7 +1003,15 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// metadata field for `.csproj`-scoped resolution. A v114 row lacks C# local
 /// parameter/pattern types, method `return_type`, and record scope keys.
 /// (Its branch stamped 110; the merge takes 115.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "115";
+///
+/// v116 adds optional structured receiver chain metadata (`ReceiverChain`) on
+/// `ExtractedCall` so Java `field_access` and C# `member_access_expression`
+/// record nested value/field chains separately from package or namespace
+/// qualifiers, and captures Ruby instance-variable constructor assignments
+/// (`@field = Type.new`) for cross-file field resolution. A v115 row carries no
+/// `receiver_chain` and no Ruby `@ivar` constructor types.
+/// (Its branch stamped 110; the merge takes 116.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "116";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

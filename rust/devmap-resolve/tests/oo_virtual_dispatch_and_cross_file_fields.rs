@@ -1,5 +1,10 @@
 //! Resolver-only virtual dispatch and cross-file field typing for
 //! Java, C#, C++ (`CStyle`), PHP, and Ruby.
+//!
+//! Dispatch in these families is interface-only (`protocol_dispatch`) or, for
+//! Ruby, over module mixins (`ruby_mixin_dispatch`); a concrete base class does
+//! not fan out to its subclasses (see
+//! `interface_dispatch_and_receiver_chains.rs`).
 
 use devmap_extract::model::EdgeKind;
 use devmap_extract::{extract_file, Extraction};
@@ -142,42 +147,6 @@ fn csharp_interface_virtual_dispatch() {
 }
 
 #[test]
-fn cpp_base_class_virtual_dispatch() {
-    let (_, result) = resolve(&[
-        (
-            "src/base.hpp",
-            "class BaseWorker { public: virtual void work() {} };\n",
-        ),
-        (
-            "src/fast.hpp",
-            "class FastWorker : public BaseWorker { public: void work() override {} };\n",
-        ),
-        (
-            "src/slow.hpp",
-            "class SlowWorker : public BaseWorker { public: void work() override {} };\n",
-        ),
-        (
-            "src/runner.cpp",
-            "void drive(BaseWorker* w) { w->work(); }\n",
-        ),
-    ]);
-
-    let edges = calls_from(&result, "drive");
-    assert!(
-        edges.iter().any(|edge| {
-            kind(edge) == ResolutionKind::ReceiverType
-                && edge.target_symbol.ends_with("::BaseWorker.work")
-        }),
-        "expected direct ReceiverType edge to BaseWorker.work: {edges:?}"
-    );
-    assert_eq!(
-        dispatch_targets(&edges),
-        vec!["FastWorker.work", "SlowWorker.work"],
-        "expected Dispatch edges to both C++ subclasses: {edges:?}"
-    );
-}
-
-#[test]
 fn php_interface_virtual_dispatch() {
     let (_, result) = resolve(&[
         (
@@ -213,42 +182,6 @@ fn php_interface_virtual_dispatch() {
         dispatch_targets(&edges),
         vec!["FastWorker.work", "SlowWorker.work"],
         "expected Dispatch edges to both PHP implementers: {edges:?}"
-    );
-}
-
-#[test]
-fn ruby_base_class_virtual_dispatch() {
-    let (_, result) = resolve(&[
-        (
-            "lib/worker.rb",
-            "class BaseWorker\n  def work\n  end\nend\n",
-        ),
-        (
-            "lib/fast_worker.rb",
-            "class FastWorker < BaseWorker\n  def work\n  end\nend\n",
-        ),
-        (
-            "lib/slow_worker.rb",
-            "class SlowWorker < BaseWorker\n  def work\n  end\nend\n",
-        ),
-        (
-            "lib/runner.rb",
-            "def drive\n  w = BaseWorker.new\n  w.work\nend\n",
-        ),
-    ]);
-
-    let edges = calls_from(&result, "drive");
-    assert!(
-        edges.iter().any(|edge| {
-            kind(edge) == ResolutionKind::ReceiverType
-                && edge.target_symbol.ends_with("::BaseWorker.work")
-        }),
-        "expected direct ReceiverType edge to BaseWorker.work: {edges:?}"
-    );
-    assert_eq!(
-        dispatch_targets(&edges),
-        vec!["FastWorker.work", "SlowWorker.work"],
-        "expected Dispatch edges to both Ruby subclasses: {edges:?}"
     );
 }
 

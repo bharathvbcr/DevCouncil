@@ -246,6 +246,7 @@ pub(super) fn extract_node(
                             ),
                             callee_name,
                             receiver_expr,
+                            receiver_chain: None,
                             span,
                         });
                     }
@@ -278,6 +279,7 @@ pub(super) fn extract_node(
                         caller_symbol: enclosing_callable_qualified(node, source, file_symbol_name),
                         callee_name: "__enter__".to_string(),
                         receiver_expr: Some(class_name),
+                        receiver_chain: None,
                         span,
                     });
                 }
@@ -809,6 +811,7 @@ pub(super) fn extract_node(
                             ),
                             callee_name,
                             receiver_expr,
+                            receiver_chain: None,
                             span,
                         });
                     }
@@ -887,6 +890,7 @@ pub(super) fn extract_node(
                                 ),
                                 callee_name,
                                 receiver_expr,
+                                receiver_chain: None,
                                 span,
                             });
                         }
@@ -920,6 +924,7 @@ pub(super) fn extract_node(
                             ),
                             callee_name,
                             receiver_expr,
+                            receiver_chain: None,
                             span,
                         });
                     }
@@ -1076,6 +1081,7 @@ pub(super) fn extract_node(
                         caller_symbol: caller.clone(),
                         callee_name,
                         receiver_expr,
+                        receiver_chain: None,
                         span: span.clone(),
                     });
                 }
@@ -1260,6 +1266,7 @@ pub(super) fn extract_node(
                             ),
                             callee_name: callee,
                             receiver_expr,
+                            receiver_chain: None,
                             span,
                         });
                     }
@@ -1660,6 +1667,7 @@ pub(super) fn extract_node(
                             ),
                             callee_name,
                             receiver_expr,
+                            receiver_chain: None,
                             span,
                         });
                     }
@@ -1695,6 +1703,7 @@ pub(super) fn extract_node(
                         caller_symbol: Some(caller),
                         callee_name,
                         receiver_expr: None,
+                        receiver_chain: None,
                         span: span.clone(),
                     });
                 }
