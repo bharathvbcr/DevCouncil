@@ -51,7 +51,7 @@ use super::store::{self, Vocabulary};
 use super::wordpiece;
 
 /// The schema of the producer's file. Bumped when its shape changes.
-const ENCODED_SCHEMA: u32 = 1;
+pub const ENCODED_SCHEMA: u32 = 1;
 
 /// Longest header line accepted.
 ///

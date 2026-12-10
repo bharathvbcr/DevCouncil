@@ -13,5 +13,119 @@
   "dc_store": {
     "schema_version": 11,
     "workbench_schema": 17
+  },
+  "dc_verify": {
+    "schema_version": 1
+  },
+  "dc_evidence": {
+    "schema_version": 1
+  },
+  "dc_grep": {
+    "schema_version": 1,
+    "cache_schema": 4,
+    "lexical_store_schema": 4,
+    "encoded_schema": 1
+  },
+  "dc_redact_cli": {
+    "schema_version": 1
+  },
+  "components": {
+    "store": {
+      "label": "devmap store",
+      "manifest_path": ["devmap_store", "current_schema_version"],
+      "file": "devmap-store/src/schema.rs",
+      "constant": "CURRENT_SCHEMA_VERSION",
+      "probe": { "binary": "devmap", "kind": "devmap", "field": "expected" }
+    },
+    "minReader": {
+      "label": "devmap min reader",
+      "manifest_path": ["devmap_store", "min_reader_schema_version"],
+      "file": "devmap-store/src/schema.rs",
+      "constant": "MIN_READER_SCHEMA_VERSION"
+    },
+    "dcStore": {
+      "label": "dc-store",
+      "manifest_path": ["dc_store", "schema_version"],
+      "file": "dc-store/src/lib.rs",
+      "constant": "SCHEMA_VERSION",
+      "probe": { "binary": "dcstore", "kind": "json_version", "field": "schema_version" }
+    },
+    "workbench": {
+      "label": "workbench",
+      "manifest_path": ["dc_store", "workbench_schema"],
+      "file": "dc-store/src/workbench/mod.rs",
+      "constant": "WORKBENCH_SCHEMA",
+      "probe": { "binary": "dcstore", "kind": "json_version", "field": "workbench_schema" }
+    },
+    "extract": {
+      "label": "devmap-extract",
+      "manifest_path": ["devmap_formats", "extraction_schema_version"],
+      "file": "devmap-extract/src/cache.rs",
+      "constant": "EXTRACTION_SCHEMA_VERSION",
+      "probe": { "binary": "devmap", "kind": "devmap", "field": "extract" }
+    },
+    "codeGraph": {
+      "label": "code graph",
+      "manifest_path": ["devmap_formats", "code_graph_schema_version"],
+      "file": "devmap-query/src/code_graph.rs",
+      "constant": "CODE_GRAPH_SCHEMA_VERSION"
+    },
+    "resolutionReuseEpoch": {
+      "label": "resolution reuse epoch",
+      "manifest_path": ["devmap_formats", "resolution_reuse_epoch"],
+      "file": "devmap-resolve/src/resolver/resolve_all.rs",
+      "constant": "RESOLUTION_REUSE_EPOCH"
+    },
+    "lease": {
+      "label": "stack lease",
+      "manifest_path": ["devmap_formats", "stack_lease_format"],
+      "file": "devmap-query/src/stacked.rs",
+      "constant": "STACK_FORMAT_VERSION",
+      "probe": { "binary": "devmap", "kind": "devmap", "field": "lease" }
+    },
+    "dcVerify": {
+      "label": "dc-verify",
+      "manifest_path": ["dc_verify", "schema_version"],
+      "file": "dc-verify/src/lib.rs",
+      "constant": "SCHEMA_VERSION",
+      "probe": { "binary": "dcverify", "kind": "json_version", "field": "schema_version" }
+    },
+    "dcEvidence": {
+      "label": "dc-evidence",
+      "manifest_path": ["dc_evidence", "schema_version"],
+      "file": "dc-evidence/src/lib.rs",
+      "constant": "SCHEMA_VERSION"
+    },
+    "dcGrep": {
+      "label": "dc-grep",
+      "manifest_path": ["dc_grep", "schema_version"],
+      "file": "dc-grep/src/lib.rs",
+      "constant": "SCHEMA_VERSION",
+      "probe": { "binary": "dcgrep", "kind": "json_version", "field": "schema_version" }
+    },
+    "dcGrepCache": {
+      "label": "dc-grep cache",
+      "manifest_path": ["dc_grep", "cache_schema"],
+      "file": "dc-grep/src/index.rs",
+      "constant": "CACHE_SCHEMA"
+    },
+    "dcGrepLexicalStore": {
+      "label": "dc-grep lexical store",
+      "manifest_path": ["dc_grep", "lexical_store_schema"],
+      "file": "dc-grep/src/lexical/store.rs",
+      "constant": "SCHEMA"
+    },
+    "dcGrepEncoded": {
+      "label": "dc-grep encoded",
+      "manifest_path": ["dc_grep", "encoded_schema"],
+      "file": "dc-grep/src/lexical/ingest.rs",
+      "constant": "ENCODED_SCHEMA"
+    },
+    "dcRedactCli": {
+      "label": "dc-redact-cli",
+      "manifest_path": ["dc_redact_cli", "schema_version"],
+      "file": "dc-redact-cli/src/lib.rs",
+      "constant": "SCHEMA_VERSION"
+    }
   }
 }

@@ -159,14 +159,16 @@ const COMPONENT_ID: &str = "dcstore";
 /// A host that hands its profile to whatever `dcstore` is on PATH checks it
 /// first, rather than learning from `schema_unsupported` on every request.
 fn version_object() -> String {
+    let schema_version = dc_store::SCHEMA_VERSION.to_string();
+    let workbench_schema = dc_store::workbench::WORKBENCH_SCHEMA.to_string();
     dc_proc::cli::version_object(
         COMPONENT_ID,
         STORE_IDENTITY,
         env!("CARGO_PKG_VERSION"),
-        &[(
-            "workbench_schema",
-            &dc_store::workbench::WORKBENCH_SCHEMA.to_string(),
-        )],
+        &[
+            ("schema_version", &schema_version),
+            ("workbench_schema", &workbench_schema),
+        ],
     )
 }
 

@@ -65,7 +65,9 @@ use unicode_normalization::UnicodeNormalization;
 mod git;
 mod index;
 mod lexical;
-pub use index::{IndexRequest, IndexResponse, LeftOut, SearchIndex, build_index};
+pub use index::{CACHE_SCHEMA, IndexRequest, IndexResponse, LeftOut, SearchIndex, build_index};
+pub use lexical::ingest::ENCODED_SCHEMA;
+pub use lexical::store::SCHEMA as LEXICAL_STORE_SCHEMA;
 pub use lexical::{
     RankedHit, RankedRequest, RankedResponse, ranked_engines, ranked_search, ranked_vocabularies,
     wordpiece_ids,

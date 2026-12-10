@@ -66,6 +66,10 @@ sha2.workspace = true
 getrandom = "0.4.3"
 
 [dev-dependencies]
+dc-store = { path = "../dc-store" }
+dc-verify = { path = "../dc-verify" }
+dc-grep = { path = "../dc-grep" }
+dc-redact-cli = { path = "../dc-redact-cli" }
 # Retention tests assert that pruned generations leave no rows in any
 # generation-scoped table. That is a per-table row-count question with no
 # equivalent on the public Store API, and exposing a raw-SQL escape hatch on

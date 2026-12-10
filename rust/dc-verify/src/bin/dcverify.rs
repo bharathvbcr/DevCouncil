@@ -79,15 +79,16 @@ fn main() -> ExitCode {
 const KNOWN_FLAGS: &[&str] = &["planned", "coverage", "root"];
 const IDENTITY: &str = "dc-verify";
 const COMPONENT_ID: &str = "dcverify";
-const SCHEMA_VERSION: u32 = 1;
+use dc_verify::SCHEMA_VERSION;
 
 fn run(args: &[String]) -> Result<String, String> {
     if wants_version(args) {
+        let schema_version = SCHEMA_VERSION.to_string();
         return Ok(version_object(
             COMPONENT_ID,
             IDENTITY,
             env!("CARGO_PKG_VERSION"),
-            &[],
+            &[("schema_version", &schema_version)],
         ));
     }
     if args.first().is_some_and(|arg| arg == "evidence-check") {
