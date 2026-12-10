@@ -212,13 +212,13 @@ fn a_kotlin_method_is_not_a_bare_callee_outside_every_type() {
 #[test]
 fn an_unambiguous_bare_name_with_no_other_evidence_still_binds() {
     let result = resolve(&[
-        ("a.py", "def only_one():\n    return 1\n"),
-        ("b.py", "def run():\n    return only_one()\n"),
+        ("a.js", "function only_one() {\n    return 1;\n}\n"),
+        ("b.js", "function run() {\n    return only_one();\n}\n"),
     ]);
     let edge = result
         .edges
         .iter()
-        .find(|edge| edge.edge_kind == EdgeKind::Calls && edge.source_symbol == "b.py::run")
+        .find(|edge| edge.edge_kind == EdgeKind::Calls && edge.source_symbol == "b.js::run")
         .expect("the unique bare name binds");
     assert!(matches!(
         edge.resolution.as_deref(),
@@ -309,15 +309,115 @@ fn a_deep_inheritance_chain_to_external_supertype_blocks_unique_global() {
 fn languages_without_implicit_this_are_unaffected_by_external_supertype() {
     let result = resolve(&[
         (
-            "app.py",
-            "class MyHandler(ExternalBase):\n    def run(self):\n        return unique_helper()\n",
+            "app.js",
+            "class MyHandler extends ExternalBase {\n    run() {\n        return unique_helper();\n    }\n}\n",
         ),
-        ("lib.py", "def unique_helper():\n    return 42\n"),
+        ("lib.js", "function unique_helper() {\n    return 42;\n}\n"),
     ]);
     let callers = call_edges_to(&result, "::unique_helper");
     assert_eq!(
         callers,
-        ["app.py::MyHandler.run"],
-        "Python bare calls are not implicit this and must bind via UniqueGlobal"
+        ["app.js::MyHandler.run"],
+        "JS classic-script bare calls are not implicit this and bind via UniqueGlobal"
     );
+}
+
+#[test]
+fn unimported_python_bare_call_abstains_instead_of_binding_unique_global() {
+    let result = resolve(&[
+        ("a.py", "def only_one():\n    return 1\n"),
+        ("b.py", "def run():\n    return only_one()\n"),
+    ]);
+    assert!(
+        call_edges_to(&result, "::only_one").is_empty(),
+        "unimported Python bare calls must not bind cross-file via UniqueGlobal: {:?}",
+        result.edges
+    );
+    assert_eq!(row(&result, "only_one").class, UnresolvedClass::Unresolved);
+
+    // Positive controls: same-file and imported Python calls still bind.
+    let imported = resolve(&[
+        ("a.py", "def only_one():\n    return 1\n"),
+        (
+            "b.py",
+            "from a import only_one\ndef local_fn():\n    return 2\ndef run():\n    return only_one() + local_fn()\n",
+        ),
+    ]);
+    assert_eq!(call_edges_to(&imported, "::only_one"), ["b.py::run"]);
+    assert_eq!(call_edges_to(&imported, "::local_fn"), ["b.py::run"]);
+}
+
+#[test]
+fn unimported_python_bare_reference_abstains_instead_of_binding_unique_global() {
+    let result = resolve(&[
+        ("models.py", "class UniqueWidget:\n    pass\n"),
+        (
+            "consumer.py",
+            "def take(w: UniqueWidget) -> UniqueWidget:\n    return w\n\nclass Sub(UniqueWidget):\n    pass\n",
+        ),
+    ]);
+    let cross_file_refs: Vec<_> = result
+        .edges
+        .iter()
+        .filter(|edge| {
+            edge.source_file == "consumer.py" && edge.target_symbol == "models.py::UniqueWidget"
+        })
+        .collect();
+    assert!(
+        cross_file_refs.is_empty(),
+        "unimported Python bare references must not bind cross-file via UniqueGlobal: {cross_file_refs:?}"
+    );
+
+    // Positive control: importing the class binds the references via ImportScoped.
+    let imported = resolve(&[
+        ("models.py", "class UniqueWidget:\n    pass\n"),
+        (
+            "consumer.py",
+            "from models import UniqueWidget\ndef take(w: UniqueWidget) -> UniqueWidget:\n    return w\n",
+        ),
+    ]);
+    assert!(
+        imported.edges.iter().any(|edge| {
+            edge.source_file == "consumer.py"
+                && edge.target_symbol == "models.py::UniqueWidget"
+                && matches!(
+                    edge.resolution.as_deref(),
+                    Some(Resolution::ImportScoped { .. })
+                )
+        }),
+        "imported Python type reference must still resolve via ImportScoped: {:?}",
+        imported.edges
+    );
+}
+
+#[test]
+fn local_variable_in_enclosing_scope_blocks_unique_global() {
+    // Even in a language where UniqueGlobal is active (classic JS scripts),
+    // a parameter or local variable declared in the enclosing scope must
+    // block UniqueGlobal via bare_name_has_other_evidence.
+    let js = resolve(&[
+        ("lib.js", "function callback() {\n    return 1;\n}\n"),
+        (
+            "app.js",
+            "function run(callback) {\n    return callback();\n}\n",
+        ),
+    ]);
+    assert!(
+        call_edges_to(&js, "::callback").is_empty(),
+        "local parameter must not bind to a global namesake: {:?}",
+        js.edges
+    );
+    assert_eq!(row(&js, "callback").class, UnresolvedClass::LocalBinding);
+
+    // Same for Python local variables / parameters.
+    let py = resolve(&[
+        ("lib.py", "def callback():\n    return 1\n"),
+        ("app.py", "def run(callback):\n    return callback()\n"),
+    ]);
+    assert!(
+        call_edges_to(&py, "::callback").is_empty(),
+        "Python local parameter must not bind to a global namesake: {:?}",
+        py.edges
+    );
+    assert_eq!(row(&py, "callback").class, UnresolvedClass::LocalBinding);
 }

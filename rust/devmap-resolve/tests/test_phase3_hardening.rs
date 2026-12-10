@@ -66,8 +66,11 @@ fn test_g3_builtin_guard_follows_the_family() {
 #[test]
 fn test_g6_import_scoped_no_silent_widening() {
     // closes G6
-    let ext_a = extract_file("a.py", "from sys import path\ndef run(): foo()\n");
-    let ext_b = extract_file("b.py", "def foo(): pass\n");
+    let ext_a = extract_file(
+        "a.js",
+        "import { path } from 'ext';\nfunction run() { foo(); }\n",
+    );
+    let ext_b = extract_file("b.js", "function foo() {}\n");
     let mut resolver = Resolver::new();
     resolver.index_extractions(&[ext_a.clone(), ext_b.clone()]);
     let res = resolver.resolve_all(&[ext_a, ext_b]).unwrap();
@@ -75,7 +78,7 @@ fn test_g6_import_scoped_no_silent_widening() {
     let edge = res
         .edges
         .iter()
-        .find(|e| e.edge_kind == EdgeKind::Calls && e.target_symbol == "b.py::foo")
+        .find(|e| e.edge_kind == EdgeKind::Calls && e.target_symbol == "b.js::foo")
         .expect("unique global fallback should remain explicit");
     assert_eq!(edge.confidence, Confidence::HIGH);
     assert!(matches!(

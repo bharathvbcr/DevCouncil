@@ -175,8 +175,8 @@ fn call_confidence_reflects_how_the_callee_was_found() {
 
     // A unique global match is strong but not certain.
     let unique = resolve(&[
-        ("u.py", "def use():\n    return only()\n"),
-        ("x.py", "def only():\n    pass\n"),
+        ("u.js", "function use() {\n    return only();\n}\n"),
+        ("x.js", "function only() {}\n"),
     ]);
     let unique_edges: Vec<_> = unique
         .edges

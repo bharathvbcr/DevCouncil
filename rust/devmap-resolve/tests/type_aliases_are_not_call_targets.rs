@@ -80,7 +80,10 @@ fn a_python_call_does_not_bind_to_a_type_alias() {
             "types.py",
             "type Vec = list[float]\n\ndef build():\n    return []\n",
         ),
-        ("use.py", "def main():\n    Vec()\n    build()\n"),
+        (
+            "use.py",
+            "from types import build\n\ndef main():\n    Vec()\n    build()\n",
+        ),
     ]);
     assert_eq!(call_targets(&resolution, "use.py"), ["types.py::build"]);
 }

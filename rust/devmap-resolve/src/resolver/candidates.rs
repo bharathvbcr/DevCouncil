@@ -237,11 +237,16 @@ impl Resolver {
     }
 
     /// Families whose unexported declarations (or, for `CStyle`, TU-private
-    /// `static` free functions) the global rung may not offer to another file.
+    /// `static` free functions; for `Python`, unimported cross-file symbols)
+    /// the global rung may not offer to another file.
     pub(super) fn visibility_hides_from_global_rung(family: LangFamily) -> bool {
         matches!(
             family,
-            LangFamily::Swift | LangFamily::JsTs | LangFamily::Rust | LangFamily::CStyle
+            LangFamily::Swift
+                | LangFamily::JsTs
+                | LangFamily::Rust
+                | LangFamily::CStyle
+                | LangFamily::Python
         )
     }
 
@@ -495,6 +500,7 @@ impl Resolver {
         caller_symbol: Option<&str>,
     ) -> bool {
         self.file_scope_declares(file, name)
+            || caller_symbol.is_some_and(|scope| self.scope_declares_local(file, scope, name))
             || self.names_a_non_local_import(file, name)
             || crate::builtins::is_builtin(family, name)
             || crate::builtins::host_global_environment(family, name).is_some()
