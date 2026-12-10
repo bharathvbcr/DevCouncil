@@ -68,6 +68,14 @@ type LeaseService struct {
 	// caller that has already decided (a test, an embedder); leave it empty to
 	// follow the config.
 	GateMode string
+	// RemoteOwnership, when set, connects task checkout to live remote symbol
+	// edits observed via the realtime delta stream.
+	RemoteOwnership *RemoteOwnershipTracker
+	// RejectOnRemoteConflict causes Checkout to reject (when !force) if an
+	// active remote peer holds overlapping symbol edits on the task's planned
+	// files. When false, conflicts are surfaced as warnings in the checkout
+	// payload (or rejected automatically when GateMode resolves to enforce).
+	RejectOnRemoteConflict bool
 }
 
 func (s *LeaseService) ttl() time.Duration {
@@ -127,6 +135,31 @@ func (s *LeaseService) Checkout(ctx context.Context, taskID, clientID, agent str
 	if owner == "" {
 		owner = "devcouncil"
 	}
+
+	var remoteConflicts []RemoteLeaseConflict
+	if s.RemoteOwnership != nil && len(task.PlannedFiles) > 0 {
+		plannedPaths := make([]string, 0, len(task.PlannedFiles))
+		for _, pf := range task.PlannedFiles {
+			if pf.Path != "" {
+				plannedPaths = append(plannedPaths, pf.Path)
+			}
+		}
+		remoteConflicts = s.RemoteOwnership.ConflictsForPaths(owner, plannedPaths)
+		if len(remoteConflicts) > 0 && !force {
+			reject := s.RejectOnRemoteConflict || s.GateState().Mode == gatescfg.ModeEnforce
+			if reject {
+				return map[string]any{
+					"ok":               false,
+					"code":             "remote_symbol_conflict",
+					"error":            fmt.Sprintf("Active remote symbol edits conflict with planned files for task %s", taskID),
+					"task_id":          taskID,
+					"remote_conflicts": remoteConflicts,
+					"applied_skills":   AppliedSkillNames(),
+				}
+			}
+		}
+	}
+
 	// Named before it is taken, so a forced checkout can say whose lease it
 	// revoked. Informational: the acquire itself is the authority.
 	var revoked string
@@ -190,6 +223,9 @@ func (s *LeaseService) Checkout(ctx context.Context, taskID, clientID, agent str
 	payload := s.checkoutPayload(taskID, task, lease)
 	if revoked != "" {
 		payload["revoked_lease_owner"] = revoked
+	}
+	if len(remoteConflicts) > 0 {
+		payload["remote_symbol_warnings"] = remoteConflicts
 	}
 	return payload
 }
