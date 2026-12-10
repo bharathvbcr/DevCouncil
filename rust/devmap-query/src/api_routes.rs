@@ -1257,6 +1257,12 @@ pub fn api_impact(root: &Path, graph: &Value, budget: &ScanBudget, target: &str)
         .find(|r| r["path"].as_str() == Some(target) || r["id"].as_str() == Some(target))
         .or(matched.first())
     else {
+        let all_routes = mapped["routes"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let suggestions = crate::recovery::suggest_routes(all_routes, target);
+        let recovery = crate::recovery::route_not_found_hint(target, suggestions);
         return json!({
             "route": target,
             "found": false,
@@ -1267,6 +1273,7 @@ pub fn api_impact(root: &Path, graph: &Value, budget: &ScanBudget, target: &str)
             // different fact from a route that nothing calls.
             "risk_reason": "no route matched this name",
             "scan": mapped["scan"],
+            "recovery": recovery,
         });
     };
 

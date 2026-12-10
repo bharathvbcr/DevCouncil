@@ -123,6 +123,8 @@ mod qualified_symbol_queries;
 #[cfg(feature = "parse")]
 mod query_cancellation;
 #[cfg(feature = "parse")]
+mod recovery_hints;
+#[cfg(feature = "parse")]
 mod refusal_cost_probe;
 #[cfg(feature = "parse")]
 mod refusal_freshness_attack;

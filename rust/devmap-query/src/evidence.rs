@@ -124,6 +124,8 @@ pub struct EvidencePack {
     /// `related_tests_outside_scope` counts what that left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<crate::scope::ScopeReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<crate::model::RecoveryHint>,
 }
 
 /// Build the pack from an `ask` response and its index-aligned qualified names.
@@ -151,6 +153,7 @@ pub fn assemble(
         resolution,
         walk_incomplete,
         scope,
+        recovery,
         ..
     } = response;
 
@@ -235,6 +238,7 @@ pub fn assemble(
         resolution,
         walk_incomplete,
         scope,
+        recovery,
     })
 }
 
