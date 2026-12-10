@@ -72,6 +72,7 @@ fn doctor_report(
             &crate::hook::canonicalize_existing(root).unwrap_or_else(|_| root.to_path_buf()),
         ),
         "session_log_warning": devmap_serve::session_log::live_log_cap_warning(db),
+        "session_telemetry_warning": crate::session::zero_query_sessions_warning(db),
         "mcp_registrations": mcp_registration_inventory(),
         "git": git_report(root),
     });

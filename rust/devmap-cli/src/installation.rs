@@ -1584,15 +1584,12 @@ pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
             ))
         }
     }
-    // SessionEnd is the hook that writes the report. A profile that runs only
-    // `devmap hook pre-tool-use` still leaves no session record, so any other
-    // devmap hook must not clear the warning.
-    let names_devmap_hook = |config: &serde_json::Value| {
-        config
-            .get("hooks")
-            .and_then(|hooks| hooks.get("SessionEnd"))
-            .is_some_and(|hooks| hooks.to_string().contains("devmap"))
-    };
+    // Check all three lifecycle hooks that drive DevMap adoption and telemetry:
+    // SessionStart (context injection), UserPromptSubmit (no-query nudge), and
+    // SessionEnd (session report generation). Hooks may be split across profile
+    // settings, project settings, and an enabled Dev Map plugin.
+    const REQUIRED_HOOKS: [&str; 3] = ["SessionStart", "UserPromptSubmit", "SessionEnd"];
+    let mut found = [false; 3];
     let project_settings = cwd.join(".claude");
     let settings = [
         config_dir.join("settings.json"),
@@ -1601,7 +1598,19 @@ pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
     ];
     for path in &settings {
         match read_json(path) {
-            Ok(Some(config)) if names_devmap_hook(&config) => return None,
+            Ok(Some(config)) => {
+                if let Some(hooks) = config.get("hooks") {
+                    for (idx, hook_name) in REQUIRED_HOOKS.iter().enumerate() {
+                        if !found[idx]
+                            && hooks
+                                .get(*hook_name)
+                                .is_some_and(|entry| entry.to_string().contains("devmap"))
+                        {
+                            found[idx] = true;
+                        }
+                    }
+                }
+            }
             Ok(_) => {}
             Err(error) => {
                 return Some(format!(
@@ -1611,18 +1620,22 @@ pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
             }
         }
     }
+    if found.iter().all(|&ok| ok) {
+        return None;
+    }
     let install = claude::claude_plugin_install(&home);
     if install.enabled == Some(true) {
         for plugin in &install.loaded {
-            let hooks = plugin.dir.join("hooks").join("hooks.json");
-            match read_json(&hooks) {
-                Ok(Some(config))
-                    if config
-                        .get("hooks")
-                        .and_then(|h| h.get("SessionEnd"))
-                        .is_some() =>
-                {
-                    return None
+            let hooks_path = plugin.dir.join("hooks").join("hooks.json");
+            match read_json(&hooks_path) {
+                Ok(Some(config)) => {
+                    if let Some(hooks) = config.get("hooks") {
+                        for (idx, hook_name) in REQUIRED_HOOKS.iter().enumerate() {
+                            if !found[idx] && hooks.get(*hook_name).is_some() {
+                                found[idx] = true;
+                            }
+                        }
+                    }
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -1634,12 +1647,21 @@ pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
             }
         }
     }
+    let missing: Vec<&str> = REQUIRED_HOOKS
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, hook_name)| (!found[idx]).then_some(*hook_name))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let missing_list = missing.join(", ");
     Some(format!(
-        "the Claude Code profile at {} registers the Dev Map MCP server ({}) but loads no \
-         Dev Map SessionEnd hook: no `devmap` SessionEnd entry in its settings.json, the \
-         project's .claude/settings*.json, or an enabled Dev Map plugin's hooks.json. Sessions \
-         under this profile never end with a session report; enable the Dev Map \
-         plugin in this profile, or add the `devmap hook <event>` entries to its settings.json",
+        "the Claude Code profile at {} registers the Dev Map MCP server ({}) but is missing \
+         Dev Map {missing_list} hook(s): no `devmap` entry for {missing_list} in its \
+         settings.json, the project's .claude/settings*.json, or an enabled Dev Map plugin's \
+         hooks.json. Enable the Dev Map plugin in this profile, or add the `devmap hook <event>` \
+         entries to its settings.json",
         config_dir.display(),
         global.display()
     ))

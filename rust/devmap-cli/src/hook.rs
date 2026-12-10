@@ -445,6 +445,14 @@ fn run_hook_inner(
 
     match event {
         HookEvent::SessionStart => {
+            if let (Some(root), Some(session)) = (
+                selection.roots.first(),
+                payload_str(&payload, &["session_id", "sessionId"])
+                    .and_then(session_log::normalize_session_id),
+            ) {
+                let stem = session_log::session_file_stem(&session);
+                let _ = claim_once(&marker_dir(root), &format!("{MARKER_PREFIX}start.{stem}"));
+            }
             let stdout = session_start_sync(executable, &selection)?;
             Ok(HookOutcome {
                 exit_code: 0,
@@ -1416,6 +1424,35 @@ const PROMPT_NUDGE: &str = "DevMap has recorded no query from this session. Befo
 /// lines instead of one on every turn.
 const MAX_PROMPT_NUDGES: usize = 3;
 
+/// Fallback recency window for unattributed CLI/MCP queries when no
+/// per-session start/prompt/pre-tool marker exists yet (for example, when
+/// `SessionStart` did not run before the first `UserPromptSubmit`).
+const UNATTRIBUTED_FALLBACK_WINDOW: Duration = Duration::from_secs(300);
+
+/// Earliest known timestamp for this session from its O(1) hook markers,
+/// opened read-only without following symlinks.
+fn session_started_at(dir: &Path, stem: &str) -> Option<SystemTime> {
+    use devmap_extract::safe_fs::{Access, Creation, PinnedDir};
+    let pinned = PinnedDir::open(dir, false).ok()?;
+    let candidates = [
+        format!("{MARKER_PREFIX}start.{stem}"),
+        format!("{MARKER_PREFIX}{stem}"),
+        format!("{MARKER_PREFIX}prompt0.{stem}"),
+    ];
+    candidates
+        .iter()
+        .filter_map(|name| {
+            pinned
+                .open_file(OsStr::new(name), Access::Read, Creation::Never)
+                .ok()?
+                .metadata()
+                .ok()?
+                .modified()
+                .ok()
+        })
+        .min()
+}
+
 /// Remind a session that has made no DevMap query, on the human's turn.
 ///
 /// Measured: 61 of 75 recorded sessions made zero queries, though every one
@@ -1424,11 +1461,13 @@ const MAX_PROMPT_NUDGES: usize = 3;
 ///
 /// On the human's critical path, so it spawns nothing and reads no log: one
 /// `stat` for the session's queried marker, which the MCP server writes on its
-/// first query ([`session_log::append_query`]), and at most a few `create_new`s
-/// for the nudge bound. Silent whenever "no query" cannot be told apart from
-/// "cannot tell": no session id in the payload, or a store beside which no
-/// query has ever been attributed to a session (a host that does not identify
-/// its sessions to the server, or a server older than attribution).
+/// first query ([`session_log::append_query`]), an O(1) check of the
+/// unattributed query marker for CLI-first sessions without
+/// `CLAUDE_CODE_SESSION_ID`, and at most a few `create_new`s for the nudge
+/// bound. Silent whenever "no query" cannot be told apart from "cannot tell":
+/// no session id in the payload, or a store beside which no query has ever
+/// been attributed to a session (a host that does not identify its sessions to
+/// the server, or a server older than attribution).
 fn user_prompt_submit_sync(selection: &RootSelection, payload: &Value) -> Option<Value> {
     let root = selection.roots.first()?;
     let session = payload_str(payload, &["session_id", "sessionId"])
@@ -1439,6 +1478,17 @@ fn user_prompt_submit_sync(selection: &RootSelection, payload: &Value) -> Option
     }
     let stem = session_log::session_file_stem(&session);
     let dir = marker_dir(root);
+    if let Some(unattributed_at) = session_log::unattributed_last_modified(&db) {
+        let suppress = match session_started_at(&dir, &stem) {
+            Some(started) => unattributed_at >= started,
+            None => SystemTime::now()
+                .duration_since(unattributed_at)
+                .is_ok_and(|age| age <= UNATTRIBUTED_FALLBACK_WINDOW),
+        };
+        if suppress {
+            return None;
+        }
+    }
     let owed = (0..MAX_PROMPT_NUDGES).any(|turn| {
         claim_once(&dir, &format!("{MARKER_PREFIX}prompt{turn}.{stem}")) == Claim::First
     });
@@ -10528,6 +10578,73 @@ mod tests {
             prompt(&root, "  ").stdout.is_none(),
             "no id, no attribution, no nudge"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unattributed_cli_query_after_session_start_suppresses_prompt_nudge() {
+        let root = scratch("prompt-unattr-cli");
+        store_bearing(&root);
+        let db = store_db(&root);
+        // Attribution is active on this store (from another session).
+        session_log::append_query(&db, Some("other"), "devmap_search", None, None, None, 1);
+
+        // Record a session start marker for `cli-sess`, backdated slightly so
+        // the unattributed query's mtime is strictly after session start.
+        let stem = session_log::session_file_stem("cli-sess");
+        let start_marker = marker_dir(&root).join(format!("{MARKER_PREFIX}start.{stem}"));
+        fs::create_dir_all(start_marker.parent().unwrap()).unwrap();
+        fs::write(&start_marker, b"").unwrap();
+        let earlier = SystemTime::now() - Duration::from_secs(30);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&start_marker)
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
+
+        // A stale unattributed marker from before session start must NOT suppress.
+        session_log::append_query_from(
+            Some(session_log::ORIGIN_CLI),
+            &db,
+            None,
+            "devmap_search",
+            None,
+            None,
+            None,
+            1,
+        );
+        let stale = earlier - Duration::from_secs(60);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(session_log::unattributed_marker_path(&db))
+            .unwrap()
+            .set_modified(stale)
+            .unwrap();
+        assert!(
+            prompt(&root, "cli-sess").stdout.is_some(),
+            "stale unattributed query before session start must still nudge"
+        );
+
+        // Now the CLI-first session runs a DevMap query without CLAUDE_CODE_SESSION_ID.
+        session_log::append_query_from(
+            Some(session_log::ORIGIN_CLI),
+            &db,
+            None,
+            "devmap_explore",
+            None,
+            None,
+            None,
+            1,
+        );
+        for _ in 0..3 {
+            let outcome = prompt(&root, "cli-sess");
+            assert!(
+                outcome.stdout.is_none(),
+                "unattributed query after session start must suppress nudge: {:?}",
+                outcome.stdout
+            );
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
