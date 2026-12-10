@@ -35,6 +35,10 @@ const EXEMPT: &[(&str, &str)] = &[
         "claude",
         "driven as `claude events` and `claude hooks` in the terminal runs",
     ),
+    (
+        "migrate",
+        "requires an installed and enabled DevMap Claude plugin in HOME; without one, `migrate claude-plugin` refuses",
+    ),
     ("help", "clap's own help"),
 ];
 

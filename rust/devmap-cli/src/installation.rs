@@ -1318,6 +1318,11 @@ pub(crate) fn mcp_registration_inventory() -> serde_json::Value {
     mcp_registration_inventory_for(home.as_deref(), &cwd)
 }
 
+pub(crate) fn mcp_registration_inventory_for_root(root: &Path) -> serde_json::Value {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    mcp_registration_inventory_for(home.as_deref(), root)
+}
+
 fn mcp_registration_inventory_for(home: Option<&Path>, cwd: &Path) -> serde_json::Value {
     let sites = host_mcp_config_sites(home, cwd);
     mcp_registration_inventory_of(&sites, home, cwd)
@@ -1369,6 +1374,10 @@ fn mcp_registration_inventory_of(
 
 pub(crate) fn duplicate_mcp_registration_warning() -> Option<String> {
     duplicate_registration_message(&mcp_registration_inventory())
+}
+
+pub(crate) fn duplicate_mcp_registration_warning_for_root(root: &Path) -> Option<String> {
+    duplicate_registration_message(&mcp_registration_inventory_for_root(root))
 }
 
 /// A duplicate is one host/profile loading `devmap_*` tools more than once — a
