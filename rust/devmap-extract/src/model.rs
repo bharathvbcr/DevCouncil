@@ -1137,6 +1137,70 @@ pub struct ScopeReceiver {
     pub receiver: String,
 }
 
+/// A Swift `typealias` declaration with its optional owning type and target type.
+///
+/// Replaces flat alias names so the resolver can resolve cross-file extension
+/// typealiases (`extension Depot { typealias Stock = Lot }`) inside their owning
+/// type while abstaining on ambiguous or unresolvable aliases.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SwiftTypeAlias {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+fn deserialize_swift_type_aliases<'de, D>(deserializer: D) -> Result<Vec<SwiftTypeAlias>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Legacy(String),
+        Structured(SwiftTypeAlias),
+    }
+
+    let entries = Vec::<Entry>::deserialize(deserializer)?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| match entry {
+            Entry::Legacy(name) => SwiftTypeAlias {
+                name,
+                owner: None,
+                target: None,
+            },
+            Entry::Structured(alias) => alias,
+        })
+        .collect())
+}
+
+/// Structured typing facts for a Kotlin function declaration: its type-parameter
+/// list, any `Class<T>` parameter binding a type parameter, and parameter types
+/// of its trailing function-type parameter.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct KotlinFnFact {
+    pub symbol: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_params: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub class_type_params: Vec<(usize, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lambda_param_types: Vec<Option<String>>,
+}
+
+/// Explicit type arguments (`fn<T>()`) and `T::class.java` / `T::class`
+/// arguments recorded at a Kotlin call site, keyed by the call's `start_byte`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct KotlinCallTypeArg {
+    pub start_byte: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub class_arg_types: Vec<(usize, String)>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedCall {
     pub caller_symbol: Option<String>,
@@ -1925,7 +1989,11 @@ pub struct RustMacroFacts {
 /// v2 adds [`RustScopeFacts::method_impls`], [`RustScopeFacts::cfg_attr_spans`],
 /// and `cfg_spans` coverage for `struct_item` / `enum_item` / `trait_item` /
 /// `type_item`.
-pub const RUST_MACRO_FACTS_VERSION: u32 = 2;
+///
+/// v3 preserves full Rust path qualifiers on `impl path::Trait for Type`
+/// heritage references (`receiver_expr`) and emits full-path `TypeQualifier`
+/// records across parameter, field, return, and local type positions.
+pub const RUST_MACRO_FACTS_VERSION: u32 = 3;
 
 /// The module a Rust `mod` declaration names, read from the declaration's own
 /// text (`ExtractedImport::raw_import`, which for a `mod_item` is the whole item
@@ -2129,13 +2197,28 @@ pub struct Extraction {
     /// in scope — which the call alone cannot say.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scope_receivers: Vec<ScopeReceiver>,
-    /// Names a Swift file declares with `typealias`, anywhere in it, sorted. A
-    /// member alias (`extension Host { typealias Entry = Item }`) makes `Entry`
-    /// another spelling of `Item` inside `Host`, and a file that writes `Entry`
-    /// cannot tell that from a top-level `Entry` declared elsewhere; the
-    /// resolver, which sees every file, abstains on such a name.
+    /// Byte spans of every Kotlin `lambda_literal` in the file, sorted. Used to
+    /// refuse bare enclosing-class member fallback inside unmodelled DSL lambdas.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub swift_type_aliases: Vec<String>,
+    pub kotlin_lambda_spans: Vec<TextRange>,
+    /// Structured typing facts for Kotlin function declarations (type parameters,
+    /// `Class<T>` parameter bindings, and function-type parameter lists).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kotlin_fn_facts: Vec<KotlinFnFact>,
+    /// Explicit type arguments and `T::class.java` arguments at Kotlin call sites.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kotlin_call_type_args: Vec<KotlinCallTypeArg>,
+    /// Structured `typealias` records a Swift file declares, sorted. A member
+    /// alias (`extension Depot { typealias Stock = Lot }`) stores its owning
+    /// type (`Depot`) and target (`Lot`) so the resolver resolves it inside
+    /// `Depot` instead of abstaining, while still abstaining on ambiguous or
+    /// unresolvable aliases.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_swift_type_aliases"
+    )]
+    pub swift_type_aliases: Vec<SwiftTypeAlias>,
     /// Whether a Go file carries a build constraint — a `//go:build` or
     /// `// +build` directive, or an implicit `_GOOS`/`_GOARCH` filename suffix.
     /// Always false for non-Go files.
@@ -2418,6 +2501,14 @@ pub struct Extraction {
     /// assume the file has zero `using` directives.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub csharp_using_extracted: bool,
+    /// Typed Python side-table facts collected by `pyfacts::collect` (schema v113+).
+    ///
+    /// Presence of `Some(facts)` with `!facts.capped` proves Python fact
+    /// extraction ran to completion for this file; pre-v113 payloads
+    /// deserialize as `None` and fail closed. Empty (`None`) for all other
+    /// languages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub py_facts: Option<PythonFacts>,
 }
 
 /// Cap on each side-table vector in [`JavaFacts`], matching the per-file
@@ -2768,6 +2859,117 @@ pub struct DynamicDispatch {
     pub name_is_literal: bool,
 }
 
+/// Hard cap on each Python side-table vector per file to bound memory and time.
+pub const MAX_PY_FACTS_PER_FILE: usize = 4096;
+
+/// One local name bound inside a Python callable scope.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PyLocalRebind {
+    pub scope: String,
+    pub name: String,
+}
+
+/// One simple Python attribute-read assignment `target = receiver.attribute`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PyAttrAssign {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    pub target: String,
+    pub receiver: String,
+    pub attribute: String,
+    pub start_byte: usize,
+}
+
+/// One `@pytest.fixture` declaration.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PyFixtureFact {
+    pub function_qname: String,
+    pub fixture_name: String,
+    pub start_byte: usize,
+}
+
+/// One `@pytest.mark.parametrize` decorator on a test function or class.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PyParametrizeFact {
+    pub target_qname: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_names: Vec<String>,
+    /// `true` when the parameter names argument was not a static string or
+    /// tuple/list of strings, so the resolver must abstain on every fixture
+    /// parameter of `target_qname`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opaque: bool,
+    pub start_byte: usize,
+}
+
+/// One Python tuple-unpack assignment `a, b = callee(...)`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PyTupleUnpack {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    pub targets: Vec<String>,
+    pub callee: String,
+    pub start_byte: usize,
+}
+
+/// One element of a Python `return` or `yield` expression.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PyReturnExpr {
+    /// A plain local variable name (`return table, other`).
+    Local(String),
+    /// A direct call expression (`return Engine(5)`, `return make_engine()`).
+    Call(String),
+    /// Anything else that cannot be statically typed.
+    Opaque,
+}
+
+/// One direct `return` or `yield` statement of a Python callable.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PyReturnFact {
+    pub function_qname: String,
+    pub elements: Vec<PyReturnExpr>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_tuple: bool,
+    pub start_byte: usize,
+}
+
+/// Typed Python side-table facts collected by `pyfacts::collect` (schema v113+).
+///
+/// Every list is sorted and deduplicated before emission.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PythonFacts {
+    /// Non-import local bindings inside a Python callable scope: parameters,
+    /// assignments, annotated/augmented assignments, `for` targets,
+    /// `with ... as`, `except ... as`, walrus `:=`, `del`, nested `def`/`class`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_rebindings: Vec<PyLocalRebind>,
+    /// Local names with more than one binding site in a callable scope.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multi_bound_locals: Vec<PyLocalRebind>,
+    /// Parameter names declared on each Python callable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub callable_params: Vec<PyLocalRebind>,
+    /// Simple attribute-read assignments `target = receiver.attribute`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attr_assigns: Vec<PyAttrAssign>,
+    /// `@pytest.fixture` declarations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pytest_fixtures: Vec<PyFixtureFact>,
+    /// `@pytest.mark.parametrize` overrides on functions or classes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pytest_parametrize: Vec<PyParametrizeFact>,
+    /// Tuple-unpack assignments `a, b = callee(...)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tuple_unpacks: Vec<PyTupleUnpack>,
+    /// Direct `return` / `yield` expression shapes of Python callables.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub return_shapes: Vec<PyReturnFact>,
+    /// `true` if extraction hit the per-file deadline or item cap.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub capped: bool,
+}
+
 /// One statement that decides what members a JS/TS module-scope object has.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JsObjectFact {
@@ -2856,9 +3058,24 @@ pub struct LocalBinding {
     /// wrapper's own methods (`deref::RUST_WRAPPER_OWN_METHODS`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_by: Option<String>,
+    /// Swift: the collection initializer shape (`loadItems`) whose element this
+    /// closure binding (`$0` or single explicit parameter) iterates over when
+    /// the collection's type is not known in-file (`sw.O1c`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_of: Option<String>,
+    /// Kotlin: `(callee_shape, param_index)` when this local is a lambda
+    /// parameter typed by the callee's function-type parameter (`kg.Z2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lambda_param_of: Option<(String, usize)>,
 }
 
 impl Extraction {
+    /// Whether `byte` falls inside any Kotlin `lambda_literal` span in this file.
+    pub fn in_kotlin_lambda(&self, byte: usize) -> bool {
+        self.kotlin_lambda_spans
+            .iter()
+            .any(|range| range.start_byte <= byte && byte < range.end_byte)
+    }
     /// The innermost C++ `namespace` block whose body contains `byte`, if any.
     pub fn cpp_namespace_at(&self, byte: usize) -> Option<&CppNamespaceScope> {
         self.cpp_namespace_scopes

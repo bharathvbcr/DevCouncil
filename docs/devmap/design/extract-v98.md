@@ -1,6 +1,6 @@
 # extract-v98: the extractor-output bundle
 
-Status: IMPLEMENTED AND MERGED (superseded by `EXTRACTION_SCHEMA_VERSION = "109"` in `rust/devmap-extract/src/cache.rs`). At the time of this design note (commits `37b9f9f5` through `4aeda9d6`), `EXTRACTION_SCHEMA_VERSION` was `"98"`. Subsequent landings bumped the extraction schema to `"105"` (Svelte 5 template/expression fixes, TS/Rust 2024/Shell syntax repairs, JS/TS factory-returned object methods and return shapes, Go `new(expr)` repair, qualified embeddings, var-type references and route handlers, PathPolicy corpus discovery, TypeScript module-level import uses, destructured hook members and destructured parameters). Below is the v98 bundle design record.
+Status: IMPLEMENTED AND MERGED (superseded by `EXTRACTION_SCHEMA_VERSION = "112"` in `rust/devmap-extract/src/cache.rs`). At the time of this design note (commits `37b9f9f5` through `4aeda9d6`), `EXTRACTION_SCHEMA_VERSION` was `"98"`. Subsequent landings bumped the extraction schema to `"105"` (Svelte 5 template/expression fixes, TS/Rust 2024/Shell syntax repairs, JS/TS factory-returned object methods and return shapes, Go `new(expr)` repair, qualified embeddings, var-type references and route handlers, PathPolicy corpus discovery, TypeScript module-level import uses, destructured hook members and destructured parameters). Below is the v98 bundle design record.
 
 Labels: **[V]** verified by reading code or running a command this session; **[I]** inferred;
 **[U]** unverified, to be settled by the first implementation step named beside it.

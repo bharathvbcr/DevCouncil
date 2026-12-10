@@ -75,7 +75,7 @@ fn ledger(result: &ResolutionResult) -> Vec<String> {
         .unresolved
         .iter()
         .map(|row| {
-            let reason = match &row.resolution {
+            let reason = match row.resolution.as_ref() {
                 Resolution::Unresolved { reason } => reason.clone(),
                 other => format!("{:?}", other.kind()),
             };
@@ -992,7 +992,7 @@ fn ledger_every_abstaining_bare_call_shape_is_counted_with_its_reason() {
             ledger(&r)
         );
         assert!(
-            matches!(&rows[0].resolution, Resolution::Unresolved { reason } if reason.starts_with("java:")),
+            matches!(rows[0].resolution.as_ref(), Resolution::Unresolved { reason } if reason.starts_with("java:")),
             "{file} {name}: {:#?}",
             ledger(&r)
         );
@@ -1096,14 +1096,14 @@ fn budget_a_capped_name_resolves_only_through_its_route() {
         .collect();
     assert_eq!(java_rows.len(), 1, "{:#?}", ledger(&r));
     assert!(
-        matches!(&java_rows[0].resolution, Resolution::Unresolved { reason } if reason.contains("no route names method")),
+        matches!(java_rows[0].resolution.as_ref(), Resolution::Unresolved { reason } if reason.contains("no route names method")),
         "{:#?}",
         ledger(&r)
     );
     assert!(
         r.unresolved
             .iter()
-            .any(|row| matches!(row.resolution, Resolution::CappedGlobal { .. })),
+            .any(|row| matches!(row.resolution.as_ref(), Resolution::CappedGlobal { .. })),
         "control: the budget really tripped (on the Python site): {:#?}",
         ledger(&r)
     );
@@ -1170,8 +1170,7 @@ fn ks2_jimp_external_static_import_never_binds_in_repo_namesake() {
         .collect();
     assert_eq!(rows.len(), 1, "{:#?}", ledger(&r));
     assert!(
-        matches!(
-            &rows[0].resolution,
+        matches!(rows[0].resolution.as_ref(),
             Resolution::Unresolved { reason }
                 if reason.contains("org.apache.commons.lang3.StringUtils.capitalize")
         ),

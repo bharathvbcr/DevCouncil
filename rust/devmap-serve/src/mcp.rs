@@ -60,10 +60,10 @@ use crate::protocol::{
     dispatch, dispatch_with_stacked, validate_request, IpcCommand, IpcRequest, PROTOCOL_VERSION,
 };
 use crate::repo_scope::{
-    canonicalize_path, corrupt_store_message, infer_root_from_store, open_mcp_store_classified,
-    store_for_repo_path, CacheLookup, CorruptContext, DamageKind, DamageMemory, DamageStamp,
-    IdleSweeper, OpenFailure, RepositoryRef, StoreFileIdentity, StoreLru, StoreOrigin,
-    DAMAGE_MEMORY_TTL, STORE_IDLE_SWEEP,
+    canonicalize_path, corrupt_store_message, infer_root_from_store, is_lane_evictable_error,
+    open_mcp_store_classified, store_for_repo_path, CacheLookup, CorruptContext, DamageKind,
+    DamageMemory, DamageStamp, IdleSweeper, LaneCache, OpenFailure, RepositoryRef,
+    StoreFileIdentity, StoreLru, StoreOrigin, DAMAGE_MEMORY_TTL, STORE_IDLE_SWEEP,
 };
 use crate::root_resolve::{file_uri_to_path, roots_with_stores, RootResolveInput, MAX_ROOTS};
 
@@ -115,6 +115,8 @@ enum SlotMode {
 pub struct StoreSlot {
     mode: SlotMode,
     opened: Arc<Mutex<StoreLru>>,
+    /// Bounded, file-validated, idle-evicting cache of read-only stacked lanes.
+    lanes: LaneCache,
     /// Maps `store_path` spellings to the resolved cache key so steady-state
     /// `cache_open` hits skip `resolve_file_alias` and pay one `metadata` stat.
     aliases: Mutex<HashMap<PathBuf, PathBuf>>,
@@ -175,6 +177,7 @@ untracked registry lists, or call through an unpinned server.",
                 db_path: db_path.into(),
             },
             opened: Arc::new(Mutex::new(StoreLru::new())),
+            lanes: LaneCache::new(),
             aliases: Mutex::new(HashMap::new()),
             sweeper: OnceLock::new(),
             damaged: Mutex::new(DamageMemory::default()),
@@ -213,6 +216,7 @@ untracked registry lists, or call through an unpinned server.",
                 roots_error: Mutex::new(None),
             },
             opened: Arc::new(Mutex::new(StoreLru::new())),
+            lanes: LaneCache::new(),
             aliases: Mutex::new(HashMap::new()),
             sweeper: OnceLock::new(),
             damaged: Mutex::new(DamageMemory::default()),
@@ -242,6 +246,7 @@ untracked registry lists, or call through an unpinned server.",
                 db_path: db_path.clone(),
             },
             opened: Arc::new(Mutex::new(cache)),
+            lanes: LaneCache::new(),
             aliases: Mutex::new(aliases),
             sweeper: OnceLock::new(),
             damaged: Mutex::new(DamageMemory::default()),
@@ -892,7 +897,7 @@ and select with repo_path.",
                     ));
                 }
             }
-            let attr = store_for_repo_path(raw)?;
+            let attr = store_for_repo_path(raw).map_err(|err| err.to_string())?;
             let store = self.cache_open(&attr.store)?;
             return Ok((store, attr));
         }
@@ -1558,7 +1563,17 @@ many files are pending, any degraded reason, and the build-time resolution_rate 
 attribution coverage). Call this first when another tool returns an empty or surprising answer — \
 a zero node_count means the index is not built, which is a different fact from 'the symbol does \
 not exist'. When resolution_rate is null the rate was not recorded; that is not a rate of zero.",
-            json!({"type": "object", "properties": {}, "additionalProperties": false}),
+            json!({
+                "type": "object",
+                "properties": {
+                    "summary": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Omit per-file path lists inside coverage_gaps, returning only counts (total, shown: 0, truncated)."
+                    }
+                },
+                "additionalProperties": false
+            }),
         ),
         "search" => (
             "Find symbols by name. This does not find string literals; use devmap_literals \
@@ -2136,36 +2151,17 @@ fn with_repo_path_guidance(description: &str) -> String {
 /// `items` means "nothing is there", and they are the fields a client could not
 /// see declared anywhere before.
 fn budgeted_envelope(items: &str) -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "items": {"type": "array", "description": items},
-            "shown": {"type": "integer", "description": "Entries present in `items`."},
-            "hidden": {"type": "integer",
-                "description": "Entries the token budget withheld. Non-zero means this answer is \
-    a prefix, not a set."},
-            "total": {"type": "integer",
-                "description": "What a complete answer would have held: shown + hidden."},
-            "truncated": {"type": "boolean",
-                "description": "True when the budget cut the answer. An empty `items` with \
-    `truncated` false is 'nothing matched'; with it true it is 'nothing fitted'."},
-            "tokens_used": {"type": "integer"},
-            "resolution": {"type": ["string", "object"],
-                "description": "\"Available\", or {\"Unavailable\": {\"reason\": …}} when symbol \
-    resolution could not run for this generation — in which case an empty answer says nothing about \
-    the code."},
-            "walk_incomplete": {"type": ["string", "null"],
-                "description": "Present only when the *producer* stopped early — a depth cap, a \
-    cancellation — as distinct from the budgeter trimming a complete set. Its presence means the \
-    answer is partial by an unknown amount, which `hidden` cannot express."},
-            "note": {"type": ["string", "null"],
-                "description": "Present when a complete answer has something worth reading — for \
-    `deps`, an empty list over a target that has callers, or edges hidden by `min_rung`. It is \
-    information, not a warning: it never means the answer is partial."}
-        },
-        "required": ["items", "shown", "hidden", "total", "truncated", "tokens_used", "resolution"],
-        "additionalProperties": true
-    })
+    let mut schema = devmap_query::contract::budgeted_envelope_schema(items);
+    schema["properties"]["index_state"] = json!({"type": "string",
+        "description": "Machine-readable index health state: `ready`, `missing_store`, \
+    `unbuilt`, `stale`, `schema_mismatch`, or `degraded`."});
+    schema["properties"]["recovery_action"] = json!({"type": "object",
+        "description": "Structured recovery command (`command`, `summary`) when \
+    `index_state` is not `ready`; omitted on healthy `ready` answers."});
+    if let Some(required) = schema["required"].as_array_mut() {
+        required.insert(0, json!("index_state"));
+    }
+    schema
 }
 
 /// A ranking tool's output schema, declaring the `scope` a scoped answer
@@ -2197,19 +2193,12 @@ fn with_scope_output(mut schema: Value) -> Value {
 /// the payload.
 fn describe_output(cmd: &str) -> Value {
     let schema = match cmd {
-        "status" => json!({
-            "type": "object",
-            "properties": {
-                "generation_id": {"type": ["integer", "null"],
-                    "description": "Null when no generation has ever been built."},
-                "pending_count": {"type": "integer"},
+        "status" => devmap_query::contract::status_output_schema(
+            json!({
                 "node_count": {"type": "integer",
                     "description": "Zero means the index is not built. That is a different fact \
         from 'the symbol does not exist', and every other tool's empty answer should be read through it."},
                 "edge_count": {"type": "integer"},
-                "is_fresh": {"type": "boolean"},
-                "degraded_reason": {"type": ["string", "null"],
-                    "description": "Why the index is not trustworthy, or null when it is."},
                 "quarantined_count": {"type": "integer",
                     "description": "Files the indexer could not take. Their symbols are absent \
         from every answer without being reported as missing."},
@@ -2233,11 +2222,16 @@ fn describe_output(cmd: &str) -> Value {
                 "ambiguous": {"type": "boolean",
                     "description": "True when more than one repository has a store and this call \
         did not name repo_path. False when repo_path was provided — that path is authoritative."}
-            },
-            "required": ["generation_id", "pending_count", "node_count", "edge_count",
-                "is_fresh", "degraded_reason", "quarantined_count", "coverage_gaps"],
-            "additionalProperties": true
-        }),
+            }),
+            &[
+                "generation_id",
+                "pending_count",
+                "node_count",
+                "edge_count",
+                "quarantined_count",
+                "coverage_gaps",
+            ],
+        ),
         "search" => with_scope_output(budgeted_envelope(
             "Ranked symbol hits: name, file, kind, span and source.",
         )),
@@ -2282,66 +2276,38 @@ re-ranked by personalized PageRank over call edges. Read `truncated` and `walk_i
         "deps" => budgeted_envelope("Outbound edges from the target."),
         "impact" => budgeted_envelope("Symbols that reach the target, walked in reverse."),
         "trace" => budgeted_envelope("Call paths from the origin, or between the two endpoints."),
-        "dead" => {
-            let mut schema = budgeted_envelope(
-                "Dead-symbol reports with per-row confidence and reason: confident vs unconfirmed \
+        "dead" => devmap_query::contract::with_dead_symbol_envelope_fields(budgeted_envelope(
+            "Dead-symbol reports with per-row confidence and reason: confident vs unconfirmed \
 (`only_ambiguous_callers`, unresolved namesake, coverage-capped, `confident_tier_unproven`, \
 `external_supertype`, `object_literal_member`, `exported_unreferenced`); unconfirmed rows carry \
 `evidence`. Read `walk_incomplete` and \
 `excluded` — a partial corpus is a lower bound, and an exempted one is not a clean bill. \
 Candidate list to verify, not a delete list.",
-            );
-            // Declared, not required: all three are `skip_serializing_if` on
-            // `devmap_query::Response`, and their *absence* is itself the
-            // signal — `dead_clusters` absent is "not measured", which an
-            // over-tight schema would turn into a refused correct answer.
-            if let Some(properties) = schema["properties"].as_object_mut() {
-                properties.insert(
-                    "dead_clusters".into(),
-                    json!({"type": "array",
-                        "description": "Strongly connected groups nothing outside reaches: \
-        `cluster_id`, `members` (graph ids, sorted, capped), `size` (the real count, never the \
-        length of `members`), `confidence`, `reason`. Empty means the component pass ran and found \
-        none; absent means it was not measured for this generation."}),
-                );
-                properties.insert(
-                    "dead_clusters_truncated".into(),
-                    json!({"type": "integer",
-                        "description": "Clusters found but not listed because of the producer's \
-        cluster cap. Separate from `hidden`, which counts what the token budget trimmed from `items`."}),
-                );
-                properties.insert(
-                    "excluded".into(),
-                    json!({"type": "object",
-                        "description": "Uncalled symbols the dead list never examined, for this \
-        generation: `not_examined` (spared by visibility — an export or a language default, not \
-        evidence), `exempt` (spared by a recorded reason), and `languages`, one entry per language \
-        with both counts and `by_reason` keyed by reason token. Absent only on an answer that is not \
-        about dead code."}),
-                );
-                properties.insert(
-                    "dead_clusters_incomplete".into(),
-                    json!({"type": "string",
-                        "description": "Why `dead_clusters` is absent when the pass ran and \
-        refused — a graph too large to walk. Never read an absent `dead_clusters` as 'no abandoned \
-        subsystems'."}),
-                );
-            }
-            schema
-        }
+        )),
         "skeleton" => json!({
             "type": "object",
             "properties": {
+                "index_state": {"type": "string",
+                    "description": "Machine-readable index health state: `ready`, `missing_store`, \
+        `unbuilt`, `stale`, `schema_mismatch`, or `degraded`."},
+                "recovery_action": {"type": "object",
+                    "description": "Structured recovery command (`command`, `summary`) when \
+        `index_state` is not `ready`; omitted on healthy `ready` answers."},
+                "source_freshness": devmap_query::contract::source_freshness_schema(),
                 "file": {"type": "string"},
                 "presence": {"type": "string",
                     "description": "`indexed`, `empty`, or `not_in_index` — empty and not-in-index are different facts."},
                 "items": {"type": "array",
                     "description": "Signature plus span per definition; `signature_note` is set when the signature was not extracted."},
                 "shown": {"type": "integer"},
+                "hidden": {"type": "integer",
+                    "description": "Definitions withheld by the token budget (shown + hidden == total)."},
                 "total": {"type": "integer"},
-                "truncated": {"type": "boolean"}
+                "truncated": {"type": "boolean"},
+                "walk_incomplete": {"type": ["string", "null"],
+                    "description": "Present only when the producer stopped early — distinct from budget truncation."}
             },
-            "required": ["file", "presence", "items", "shown", "total", "truncated"],
+            "required": ["index_state", "source_freshness", "file", "presence", "items", "shown", "hidden", "total", "truncated"],
             "additionalProperties": true
         }),
         "neighbors" => json!({
@@ -2369,38 +2335,7 @@ Candidate list to verify, not a delete list.",
             "required": ["groups", "signed_symbols", "unsigned_symbols"],
             "additionalProperties": true
         }),
-        "preview" => json!({
-            "type": "object",
-            "properties": {
-                "file_path": {"type": "string"},
-                "parse_status": {"type": "string",
-                    "description": "Clean, Partial, Fallback or Failed, from the proposed \
-        buffer's parse."},
-                "delta_available": {"type": "boolean",
-                    "description": "False when the buffer did not parse well enough to diff. The \
-        symbol list below is then not a delta."},
-                "file_is_indexed": {"type": "boolean",
-                    "description": "False means the caller graph has nothing to say about this \
-        file, so an empty `broken_callers` is uninformative."},
-                "compared_against": {"type": "string",
-                    "description": "`disk`, `nothing` (no such file, so every symbol is an \
-        addition) or `unreadable` (the comparison did not happen). The last two license opposite \
-        conclusions and are kept distinct for that reason."},
-                "degraded_reason": {"type": ["string", "null"]},
-                "symbols": {"type": "array"},
-                "bodies_not_compared": {"type": "integer",
-                    "description": "Symbols whose bodies nothing compared. Not found unchanged — \
-        not examined."},
-                "ambiguous_callers": {"type": "integer",
-                    "description": "Call edges below the confidence floor, and so absent from \
-        `broken_callers`. Counted so 'no callers affected' cannot quietly mean 'none we would vouch for'."},
-                "broken_callers": {"type": "object",
-                    "description": "A budgeted envelope of calls this edit would break."}
-            },
-            "required": ["file_path", "parse_status", "delta_available", "file_is_indexed",
-                "compared_against", "symbols", "broken_callers"],
-            "additionalProperties": true
-        }),
+        "preview" => devmap_query::contract::preview_output_schema(false),
         // Fields transcribed from `ExploreReport` in `devmap-query/src/model.rs`;
         // `required` names only what that struct always serializes.
         "explore" => json!({
@@ -2674,7 +2609,8 @@ Candidate list to verify, not a delete list.",
                 "repos_queried": {"type": "integer"},
                 "repos_degraded": {"type": "array",
                     "description": "Repositories not examined, or examined from a stale index."},
-                "walk_incomplete": {"type": "boolean"},
+                "walk_incomplete": {"type": ["string", "null"],
+                    "description": "Present only when one or more workspace repositories could not be examined or a cap stopped the walk; omitted when complete."},
                 "walk_incomplete_reasons": {"type": "array"},
                 "shown": {"type": "integer"},
                 "total": {"type": "integer"},
@@ -2700,13 +2636,19 @@ Candidate list to verify, not a delete list.",
                     "description": "Time spent waiting for another workspace call in this \
         server (one runs at a time). It comes out of the call's time budget."}
             },
-            "required": ["hits", "shown", "total", "truncated", "walk_incomplete",
+            "required": ["hits", "shown", "total", "truncated",
                          "registry_root", "root_confinement", "unavailable", "complete"],
             "additionalProperties": true
         }),
         "literals" => json!({
             "type": "object",
             "properties": {
+                "index_state": {"type": "string",
+                    "description": "Machine-readable index health state: `ready`, `missing_store`, \
+        `unbuilt`, `stale`, `schema_mismatch`, or `degraded`."},
+                "recovery_action": {"type": "object",
+                    "description": "Structured recovery command (`command`, `summary`) when \
+        `index_state` is not `ready`; omitted on healthy `ready` answers."},
                 "query": {"type": "string"},
                 "exact": {"type": "boolean",
                     "description": "True when the match was equality rather than a substring."},
@@ -2719,12 +2661,12 @@ Candidate list to verify, not a delete list.",
                     "description": "Every site that matched, before the budget and the page cap."},
                 "truncated": {"type": "boolean"},
                 "tokens_used": {"type": "integer"},
-                "walk_incomplete": {"type": "string",
+                "walk_incomplete": {"type": ["string", "null"],
                     "description": "Set when the page cap cut the read, so hidden includes sites \
         this page never loaded, or when no generation was available."}
             },
-            "required": ["query", "exact", "items", "shown", "hidden", "total", "truncated",
-                "tokens_used"],
+            "required": ["index_state", "query", "exact", "items", "shown", "hidden", "total",
+                "truncated", "tokens_used"],
             "additionalProperties": true
         }),
         "doc_drift" => json!({
@@ -2753,7 +2695,7 @@ Candidate list to verify, not a delete list.",
                     "description": "Every reference that drifted, before the budget."},
                 "truncated": {"type": "boolean"},
                 "tokens_used": {"type": "integer"},
-                "walk_incomplete": {"type": "string",
+                "walk_incomplete": {"type": ["string", "null"],
                     "description": "Set when anything was not checked for a reason other than the \
         deliberate skips: a cap, an unreadable document or target, a line too long to scan, or no \
         generation. An empty findings list is clean only when this is absent."}
@@ -2764,54 +2706,38 @@ Candidate list to verify, not a delete list.",
         }),
         other => unreachable!("command tag {other} has no output schema"),
     };
-    with_repository_output(schema)
+    with_wire_budget_output(with_repository_output(schema))
 }
 
-fn repository_output_schema() -> Value {
-    json!({
-        "type": "object",
-        "description": "Which repository this answer was read from. Check `root` before trusting \
-    the payload — one MCP process is shared across workspace tabs.",
-        "properties": {
-            "root": {"type": "string"},
-            "store": {"type": "string"},
-            "resolved_from": {"type": "string"}
-        }
-    })
-}
-
-fn with_repository_output(mut schema: Value) -> Value {
+fn with_wire_budget_output(mut schema: Value) -> Value {
     let Some(object) = schema.as_object_mut() else {
         return schema;
     };
     if let Some(properties) = object.get_mut("properties").and_then(Value::as_object_mut) {
-        properties.insert("repository".into(), repository_output_schema());
-    }
-    match object.get_mut("required") {
-        Some(Value::Array(required)) => {
-            if !required
-                .iter()
-                .any(|value| value.as_str() == Some("repository"))
-            {
-                required.push(json!("repository"));
-            }
-        }
-        _ => {
-            object.insert("required".into(), json!(["repository"]));
-        }
+        properties.insert(
+            devmap_wire_budget::TRUNCATION_KEY.into(),
+            json!({
+                "type": "object",
+                "description": "Present when the wire budgeter trimmed one or more arrays to fit \
+the response frame. Reports budget_bytes, original_bytes, cut array pointers, and retry_guidance."
+            }),
+        );
+        properties.entry("truncated").or_insert_with(|| {
+            json!({
+                "type": "boolean",
+                "description": "True when the response was truncated by a query or wire budget."
+            })
+        });
     }
     schema
 }
 
+fn with_repository_output(schema: Value) -> Value {
+    devmap_query::contract::with_repository_output(schema)
+}
+
 /// Why `value` does not satisfy the `outputSchema` `tool` published, if it does
 /// not.
-///
-/// Deliberately narrow: it implements `type`, `required` and per-property
-/// `type`, which is the entire vocabulary [`describe_output`] uses — and it
-/// **refuses a schema that uses anything else** rather than passing it. A
-/// validator that silently skips the keyword it does not know reports a
-/// check that never ran as a check that passed, which is the one failure this
-/// repository will not accept from a checker.
 pub fn structured_content_violation(tool: &str, value: &Value) -> Option<String> {
     let Some((_, cmd)) = TOOLS.iter().find(|(name, _)| *name == tool) else {
         return Some(format!(
@@ -2820,103 +2746,7 @@ this against; a result cannot be reported as conforming to a schema that does no
         ));
     };
     let schema = describe_output(cmd);
-    let object = schema.as_object()?;
-
-    const UNDERSTOOD: &[&str] = &[
-        "type",
-        "properties",
-        "required",
-        "additionalProperties",
-        "description",
-    ];
-    if let Some(unknown) = object
-        .keys()
-        .find(|key| !UNDERSTOOD.contains(&key.as_str()))
-    {
-        return Some(format!(
-            "{tool}'s outputSchema uses '{unknown}', which this checker does not implement — so \
-the result was not checked, and an unchecked result must not be reported as a conforming one"
-        ));
-    }
-
-    if let Some(fault) = type_violation("the result", object.get("type"), value) {
-        return Some(format!("{tool}: {fault}"));
-    }
-    let Some(members) = value.as_object() else {
-        return Some(format!(
-            "{tool}: the schema declares an object and the result is {}",
-            kind_of(value)
-        ));
-    };
-    for required in object
-        .get("required")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-    {
-        let Some(required) = required.as_str() else {
-            return Some(format!("{tool}: a non-string entry in `required`"));
-        };
-        if !members.contains_key(required) {
-            return Some(format!("{tool}: required field '{required}' is absent"));
-        }
-    }
-    for (property, rules) in object
-        .get("properties")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-    {
-        let Some(present) = members.get(property) else {
-            continue;
-        };
-        if let Some(fault) = type_violation(property, rules.get("type"), present) {
-            return Some(format!("{tool}: {fault}"));
-        }
-    }
-    None
-}
-
-/// Whether `value` matches a `type` keyword that is a name or a list of names.
-///
-/// A `type` this function does not recognise is a violation, not a pass, for the
-/// same reason the keyword check above is: an unrecognised constraint is an
-/// unchecked one.
-fn type_violation(what: &str, declared: Option<&Value>, value: &Value) -> Option<String> {
-    let declared = declared?;
-    let names: Vec<&str> = match declared {
-        Value::String(name) => vec![name.as_str()],
-        Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
-        other => return Some(format!("{what}: `type` is {}, not a name", kind_of(other))),
-    };
-    if names.is_empty() {
-        return Some(format!("{what}: `type` names nothing"));
-    }
-    for name in &names {
-        let matched = match *name {
-            "object" => value.is_object(),
-            "array" => value.is_array(),
-            "string" => value.is_string(),
-            "boolean" => value.is_boolean(),
-            "null" => value.is_null(),
-            "integer" => value.is_i64() || value.is_u64(),
-            "number" => value.is_number(),
-            unknown => {
-                return Some(format!(
-                    "{what}: `type: {unknown}` is not a type this checker implements, so nothing \
-was checked"
-                ));
-            }
-        };
-        if matched {
-            return None;
-        }
-    }
-    Some(format!(
-        "{what} is {}, and the schema allows only {}",
-        kind_of(value),
-        names.join(" or ")
-    ))
+    devmap_query::contract::validate_output_against_schema(tool, &schema, value)
 }
 
 pub fn tool_specs() -> Vec<Value> {
@@ -3674,6 +3504,7 @@ async fn call_tool(
     let attr_root = attribution.root.clone();
     let mut outcome = run_dispatch(
         engine,
+        store.lanes.clone(),
         attr_root.clone(),
         request,
         &cancel,
@@ -3916,6 +3747,7 @@ async fn recover_from_damage(
     };
     let again = run_dispatch(
         engine,
+        slot.lanes.clone(),
         attr_root,
         IpcRequest {
             version: PROTOCOL_VERSION,
@@ -3982,6 +3814,7 @@ async fn recover_from_poison(
     };
     run_dispatch(
         engine,
+        slot.lanes.clone(),
         attr_root,
         IpcRequest {
             version: PROTOCOL_VERSION,
@@ -4061,6 +3894,7 @@ async fn recover_from_full_text_damage(
     };
     let again = run_dispatch(
         Arc::clone(&candidate.store),
+        slot.lanes.clone(),
         attr_root,
         IpcRequest {
             version: PROTOCOL_VERSION,
@@ -4102,12 +3936,45 @@ async fn recover_from_full_text_damage(
 type DispatchOutcome =
     Result<Result<anyhow::Result<Value>, tokio::task::JoinError>, tokio::time::error::Elapsed>;
 
+/// Commands that build a full-corpus `SemanticIndex` in memory.
+///
+/// Running these on Tokio's general blocking pool spreads large transient
+/// allocations across multiple worker threads; on glibc each worker retains
+/// its own malloc arena (~1.1 GiB per thread). Routing them onto one dedicated
+/// single-thread blocking executor keeps allocations on a single arena and
+/// keeps lightweight MCP calls from queueing behind them.
+fn is_heavy_command(command: &IpcCommand) -> bool {
+    matches!(
+        command,
+        IpcCommand::Ask { .. }
+            | IpcCommand::AskEvidence { .. }
+            | IpcCommand::Search { semantic: true, .. }
+    )
+}
+
+/// Dedicated single-thread blocking runtime for heavy semantic/ask MCP calls.
+fn heavy_blocking_runtime() -> Option<&'static tokio::runtime::Runtime> {
+    static RUNTIME: std::sync::OnceLock<Option<tokio::runtime::Runtime>> =
+        std::sync::OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(1)
+                .thread_keep_alive(Duration::from_secs(3600))
+                .thread_name("devmap-mcp-heavy")
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
 /// Run one request on the blocking pool under `budget`.
 ///
 /// The cancel flag is what stops the traversal when the budget runs out;
 /// dropping a blocking task's handle only detaches it.
 async fn run_dispatch(
     engine: Arc<Store>,
+    lanes: LaneCache,
     attr_root: PathBuf,
     request: IpcRequest,
     cancel: &devmap_query::Cancel,
@@ -4115,14 +3982,32 @@ async fn run_dispatch(
 ) -> DispatchOutcome {
     let worker_cancel = cancel.clone();
     let unapplied = crate::protocol::UnappliedEdits::default();
-    let handle = tokio::task::spawn_blocking(move || {
-        dispatch_with_stacked_overlay(&engine, &attr_root, request, &worker_cancel, &unapplied)
-    });
+    let heavy = is_heavy_command(&request.command);
+    let task = move || {
+        dispatch_with_stacked_overlay(
+            &engine,
+            &lanes,
+            &attr_root,
+            request,
+            &worker_cancel,
+            &unapplied,
+        )
+    };
+    let handle = if heavy {
+        if let Some(rt) = heavy_blocking_runtime() {
+            rt.spawn_blocking(task)
+        } else {
+            tokio::task::spawn_blocking(task)
+        }
+    } else {
+        tokio::task::spawn_blocking(task)
+    };
     tokio::time::timeout(budget, handle).await
 }
 
 fn dispatch_with_stacked_overlay(
     engine: &Store,
+    lanes: &LaneCache,
     attr_root: &Path,
     request: IpcRequest,
     cancel: &devmap_query::Cancel,
@@ -4136,13 +4021,22 @@ fn dispatch_with_stacked_overlay(
     if crate::workspace_tools::is_workspace_command(&request.command) {
         return crate::workspace_tools::answer(attr_root, &request.command, cancel);
     }
-    let stacked = match crate::repo_scope::open_lane_for_call(attr_root) {
+    let stacked = match lanes.open_for_call(attr_root) {
         Ok(Some(stacked)) => stacked,
         Ok(None) => return dispatch(engine, request, cancel, unapplied),
-        Err(error) => return Err(name_lane_damage(attr_root, error)),
+        Err(error) => {
+            if is_lane_evictable_error(&error) {
+                lanes.evict(attr_root);
+            }
+            return Err(name_lane_damage(attr_root, error));
+        }
     };
-    lane_answer(&stacked, request, cancel, unapplied)
-        .map_err(|error| name_lane_damage(attr_root, error))
+    lane_answer(&stacked, request, cancel, unapplied).map_err(|error| {
+        if is_lane_evictable_error(&error) {
+            lanes.evict(attr_root);
+        }
+        name_lane_damage(attr_root, error)
+    })
 }
 
 fn lane_answer(
@@ -4152,7 +4046,7 @@ fn lane_answer(
     unapplied: &crate::protocol::UnappliedEdits,
 ) -> anyhow::Result<Value> {
     let st = stacked.status()?;
-    let is_status = matches!(request.command, IpcCommand::Status);
+    let is_status = matches!(request.command, IpcCommand::Status { .. });
     // The engine merges the delta itself (`keyword_page` for search, the merged
     // edge index for every traversal), so no answer is patched afterwards.
     let mut value = dispatch_with_stacked(
@@ -4215,12 +4109,25 @@ fn tool_success(
             object.insert("ambiguous".into(), json!(ambiguous));
         }
     }
+    // Fit the payload through the shared wire budgeter: cap `content[0].text`
+    // at `TEXT_MIRROR_BYTES` (256 KiB), trim eligible arrays in
+    // `structuredContent` when the frame exceeds the wire budget, and fall
+    // back to a tool-accurate refusal when no cuttable list remains.
+    // Decided before the budgeter takes ownership of `value`: trimming arrays
+    // never removes `index_state`, so the verdict is the same either way.
+    let is_error = value_has_error_index_state(&value);
+    let wire_budget = MAX_RESULT_BYTES.saturating_sub(devmap_wire_budget::ENVELOPE_RESERVE_BYTES);
+    let fitted = match devmap_wire_budget::fit_for_tool(Some(name), true, value, wire_budget) {
+        Ok(fitted) => fitted,
+        Err(refusal) => return tool_error(refusal),
+    };
+    let structured = fitted.structured.unwrap_or(Value::Null);
     // Checked here, against the tool's own published `outputSchema`, because
     // declaring one makes conformance a MUST and a client is entitled to
     // validate. If this ever fails, the honest answer is the failure: a
     // validating client would reject the result anyway and the agent would be
     // left with a rejection and no reason, whereas this names the field.
-    if let Some(violation) = structured_content_violation(name, &value) {
+    if let Some(violation) = structured_content_violation(name, &structured) {
         return tool_error(format!(
             "{name} produced a result that does not satisfy the outputSchema it publishes: \
 {violation}. The answer is withheld rather than sent, because a client validating against the \
@@ -4228,18 +4135,52 @@ declared schema would reject it and could not say why. This is a server defect, 
 argument — the call itself was well-formed."
         ));
     }
-    let text = serde_json::to_string(&value).unwrap_or_else(|err| {
-        format!("{{\"error\":\"{name} result was not serializable: {err}\"}}")
-    });
     let result = json!({
-        "content": [{"type": "text", "text": text}],
-        "structuredContent": value,
-        "isError": false
+        "content": [{"type": "text", "text": fitted.text}],
+        "structuredContent": structured,
+        "isError": is_error
     });
     if let Some(refusal) = oversized_result_refusal(name, &result) {
         return tool_error(refusal);
     }
     result
+}
+
+/// Whether `value` (or one of its primary nested query envelopes) carries an
+/// `index_state` that requires MCP `isError: true` (`missing_store`, `unbuilt`,
+/// or `schema_mismatch`).
+fn value_has_error_index_state(value: &Value) -> bool {
+    let is_err_state = |v: &Value| {
+        v.get("index_state")
+            .and_then(Value::as_str)
+            .is_some_and(|s| matches!(s, "missing_store" | "unbuilt" | "schema_mismatch"))
+    };
+    if is_err_state(value) {
+        return true;
+    }
+    for key in [
+        "definitions",
+        "tests",
+        "groups",
+        "broken_callers",
+        "related_tests",
+        "edges",
+    ] {
+        if let Some(nested) = value.get(key) {
+            if is_err_state(nested) {
+                return true;
+            }
+        }
+    }
+    if let Some(neighbors) = value.get("neighbors").and_then(Value::as_array) {
+        if neighbors.iter().any(|entry| {
+            entry.get("callers").is_some_and(is_err_state)
+                || entry.get("callees").is_some_and(is_err_state)
+        }) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Why this result is too large to send, if it is.
@@ -4268,20 +4209,10 @@ size could not be checked and it cannot be sent"
     if measured <= MAX_RESULT_BYTES {
         return None;
     }
-    let fan_out = if tool == "devmap_neighbors" {
-        format!(
-            " devmap_neighbors spends its budget once per target and once per direction, so the \
-number you passed was multiplied by up to {}; lower `budget`, or ask about fewer targets.",
-            devmap_query::MAX_NEIGHBOR_TARGETS * 2
-        )
-    } else {
-        " Lower `budget` and ask again.".to_string()
-    };
-    Some(format!(
-        "{tool} produced {measured} bytes, over the {MAX_RESULT_BYTES}-byte limit on a single \
-result. Nothing is being sent: this server refuses to write a frame larger than it would agree \
-to read, and a truncated answer is worse than none because a cut list reads exactly like a \
-complete one.{fan_out}"
+    Some(devmap_wire_budget::format_oversized_refusal(
+        tool,
+        measured,
+        MAX_RESULT_BYTES,
     ))
 }
 
@@ -6315,5 +6246,470 @@ mod cache_open_stat_and_poison_tests {
             }
             other => panic!("expected AskEvidence, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn heavy_mcp_commands_reuse_single_dedicated_worker_and_recover_from_panic() {
+        use crate::IpcCommand;
+        assert!(super::is_heavy_command(&IpcCommand::Ask {
+            query: "q".into(),
+            budget: 1000,
+            min_confidence: Some(1.0),
+            min_rung: None,
+            paths: vec![],
+            languages: vec![],
+        }));
+        assert!(super::is_heavy_command(&IpcCommand::AskEvidence {
+            query: "q".into(),
+            budget: 1000,
+            min_confidence: Some(1.0),
+            min_rung: None,
+            paths: vec![],
+            languages: vec![],
+        }));
+        assert!(super::is_heavy_command(&IpcCommand::Search {
+            query: "q".into(),
+            budget: 1000,
+            semantic: true,
+            paths: vec![],
+            languages: vec![],
+            kinds: vec![],
+        }));
+        assert!(!super::is_heavy_command(&IpcCommand::Search {
+            query: "q".into(),
+            budget: 1000,
+            semantic: false,
+            paths: vec![],
+            languages: vec![],
+            kinds: vec![],
+        }));
+        assert!(!super::is_heavy_command(&IpcCommand::Status { summary: false }));
+
+        let rt = super::heavy_blocking_runtime().expect("heavy blocking runtime");
+        let mut thread_ids = Vec::new();
+        for _ in 0..4 {
+            let (tid, name) = rt
+                .spawn_blocking(|| {
+                    (
+                        std::thread::current().id(),
+                        std::thread::current().name().unwrap_or("").to_string(),
+                    )
+                })
+                .await
+                .expect("heavy task join");
+            assert_eq!(name, "devmap-mcp-heavy");
+            thread_ids.push(tid);
+        }
+        assert!(
+            thread_ids.iter().all(|id| *id == thread_ids[0]),
+            "all sequential heavy MCP tasks must reuse one worker thread: {thread_ids:?}"
+        );
+
+        // Verify panic recovery on the dedicated single-thread executor.
+        let panicked = rt
+            .spawn_blocking(|| {
+                panic!("deliberate heavy worker panic");
+            })
+            .await;
+        assert!(
+            panicked
+                .as_ref()
+                .is_err_and(tokio::task::JoinError::is_panic),
+            "panic must be surfaced as JoinError::is_panic: {panicked:?}"
+        );
+        let recovered = rt
+            .spawn_blocking(|| 42usize)
+            .await
+            .expect("worker recovered");
+        assert_eq!(recovered, 42);
+    }
+
+    #[tokio::test]
+    async fn sequential_ask_evidence_calls_hit_store_docstring_cache() {
+        let scratch_dir = scratch("ask-evidence-cache");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = build_generations(&root, 1);
+        let slot = Arc::new(StoreSlot::new(&db));
+
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_ask_evidence",
+                "arguments": {"query": "alpha", "budget": 2000}
+            }
+        })
+        .to_string();
+
+        // Four sequential calls must all succeed on the same cached store.
+        let first_reply = handle_line(&slot, &frame).await.expect("call 1");
+        assert_eq!(
+            first_reply["result"]["isError"],
+            json!(false),
+            "{first_reply}"
+        );
+        let cached_store = slot.get().expect("cached store");
+        let cached_docs_before = cached_store
+            .latest_docstrings_until(&mut || false)
+            .unwrap()
+            .expect("cached docstrings");
+
+        for i in 2..=4 {
+            let reply = handle_line(&slot, &frame).await.expect("sequential call");
+            assert_eq!(
+                reply["result"]["isError"],
+                json!(false),
+                "call {i} failed: {reply}"
+            );
+            assert_eq!(reply["result"]["content"], first_reply["result"]["content"]);
+        }
+
+        let cached_docs_after = cached_store
+            .latest_docstrings_until(&mut || false)
+            .unwrap()
+            .expect("cached docstrings after");
+        assert!(
+            Arc::ptr_eq(&cached_docs_before, &cached_docs_after),
+            "sequential ask_evidence calls must reuse the cached generation docstrings"
+        );
+    }
+
+    #[test]
+    fn tool_success_sets_is_error_for_unbuilt_missing_or_schema_mismatch() {
+        for (state, expect_error) in [
+            (devmap_store::IndexState::Ready, false),
+            (devmap_store::IndexState::Stale, false),
+            (devmap_store::IndexState::Degraded, false),
+            (devmap_store::IndexState::Unbuilt, true),
+            (devmap_store::IndexState::MissingStore, true),
+            (devmap_store::IndexState::SchemaMismatch, true),
+        ] {
+            let mut payload = json!({
+                "items": [],
+                "total": 0,
+                "shown": 0,
+                "hidden": 0,
+                "truncated": false,
+                "tokens_used": 0,
+                "resolution": "available",
+                "source_freshness": { "fresh": true },
+                "index_state": state.as_str(),
+            });
+            if !state.is_ready() {
+                payload["recovery_action"] =
+                    serde_json::to_value(devmap_store::RecoveryAction::build_index()).unwrap();
+            }
+            let attribution = super::RepositoryRef {
+                root: std::path::PathBuf::from("/tmp/repo"),
+                store: std::path::PathBuf::from("/tmp/repo/.devmap/devmap.sqlite"),
+                resolved_from: "test",
+            };
+            let reply =
+                super::tool_success("devmap_dependencies", payload, &attribution, &[], false);
+            assert_eq!(
+                reply["isError"],
+                json!(expect_error),
+                "unexpected isError for index_state={state}: {reply}"
+            );
+            assert_eq!(
+                reply["structuredContent"]["index_state"],
+                json!(state.as_str())
+            );
+            if state.is_ready() {
+                assert!(
+                    reply["structuredContent"].get("recovery_action").is_none(),
+                    "ready response must omit recovery_action"
+                );
+            } else {
+                assert!(
+                    reply["structuredContent"]["recovery_action"]["command"].is_string(),
+                    "non-ready response must include recovery_action"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn output_schemas_publish_index_state_and_recovery_action() {
+        for tool in ["deps", "skeleton", "literals"] {
+            let schema = super::describe_output(tool);
+            let props = schema["properties"]
+                .as_object()
+                .expect("output schema must have properties object");
+            assert!(
+                props.contains_key("index_state"),
+                "{tool} outputSchema must include index_state"
+            );
+            assert!(
+                props.contains_key("recovery_action"),
+                "{tool} outputSchema must include recovery_action"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_success_caps_text_mirror_and_trims_oversized_arrays_passing_schema() {
+        use super::{
+            oversized_result_refusal, structured_content_violation, tool_success, MAX_RESULT_BYTES,
+        };
+        use crate::repo_scope::RepositoryRef;
+
+        let attribution = RepositoryRef {
+            root: "/tmp/repo".into(),
+            store: "/tmp/repo/.devmap/devmap.sqlite".into(),
+            resolved_from: "explicit",
+        };
+        // 1. Medium payload (> 256 KiB, < 8 MiB): text mirror is capped,
+        //    structuredContent stays whole and passes schema validation.
+        let medium_items: Vec<Value> = (0..100)
+            .map(|i| json!({"name": format!("sym_{i}"), "source_span": "a".repeat(4000)}))
+            .collect();
+        let medium = json!({
+            "items": medium_items,
+            "shown": 100,
+            "hidden": 0,
+            "total": 100,
+            "truncated": false,
+            "tokens_used": 1000,
+            "resolution": "Available",
+        });
+        let medium_res = tool_success("devmap_search", medium, &attribution, &[], true);
+        assert_eq!(medium_res["isError"], json!(false), "{medium_res}");
+        let text = medium_res["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.len() <= devmap_wire_budget::TEXT_MIRROR_BYTES,
+            "text mirror was {} bytes",
+            text.len()
+        );
+        assert_eq!(
+            medium_res["structuredContent"]["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            100
+        );
+        assert!(medium_res["structuredContent"]
+            .get(devmap_wire_budget::TRUNCATION_KEY)
+            .is_none());
+
+        // 2. Oversized payload (> 8 MiB) with cuttable array: trimmed to fit,
+        //    shown + hidden == total, passes structured_content_violation, and
+        //    carries result_truncation with tool-accurate retry_guidance.
+        let huge_items: Vec<Value> = (0..200)
+            .map(|i| json!({"name": format!("sym_{i}"), "source_span": "x".repeat(50_000)}))
+            .collect();
+        let huge = json!({
+            "items": huge_items,
+            "shown": 200,
+            "hidden": 0,
+            "total": 200,
+            "truncated": false,
+            "tokens_used": 99_000,
+            "resolution": "Available",
+        });
+        let huge_res = tool_success("devmap_search", huge, &attribution, &[], true);
+        assert_eq!(huge_res["isError"], json!(false), "{huge_res}");
+        let sc = &huge_res["structuredContent"];
+        let kept = sc["items"].as_array().unwrap().len() as u64;
+        assert!(kept < 200, "oversized items must be trimmed");
+        assert_eq!(sc["shown"].as_u64().unwrap(), kept);
+        assert_eq!(sc["hidden"].as_u64().unwrap(), 200 - kept);
+        assert_eq!(sc["truncated"], json!(true));
+        let guidance = sc[devmap_wire_budget::TRUNCATION_KEY]["retry_guidance"]
+            .as_str()
+            .unwrap();
+        assert!(guidance.contains("`budget`"), "{guidance}");
+        assert!(guidance.contains("`paths`"), "{guidance}");
+        assert!(
+            structured_content_violation("devmap_search", sc).is_none(),
+            "trimmed structuredContent must pass outputSchema validation"
+        );
+        assert!(oversized_result_refusal("devmap_search", &huge_res).is_none());
+
+        // 3. Uncuttable oversized payload (> 8 MiB, giant string with no list):
+        //    refused with tool-accurate narrowing parameters.
+        let uncuttable_cypher = json!({
+            "query": "MATCH (a)->(b) RETURN a, b",
+            "rows": [],
+            "shown": 0,
+            "total": 0,
+            "truncated": false,
+            "giant": "z".repeat(MAX_RESULT_BYTES + 1024),
+        });
+        let refused = tool_success("devmap_cypher", uncuttable_cypher, &attribution, &[], true);
+        assert_eq!(refused["isError"], json!(true), "{refused}");
+        let msg = refused["content"][0]["text"].as_str().unwrap();
+        assert!(msg.contains("`limit`"), "{msg}");
+        assert!(!msg.contains("`budget`"), "{msg}");
+    }
+
+    #[test]
+    fn status_summary_omits_coverage_gap_paths() {
+        use crate::protocol::{IpcCommand, IpcRequest};
+
+        let scratch_dir = scratch("status-summary");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = root.join("index.sqlite");
+        let store = devmap_store::Store::open(&db).unwrap();
+        let refused = devmap_extract::extract_file_with_budget(
+            "slow.py",
+            "def f():\n    return 1\n",
+            std::time::Duration::ZERO,
+        );
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(std::slice::from_ref(&refused));
+        let resolution = resolver
+            .resolve_all(std::slice::from_ref(&refused))
+            .unwrap();
+        let analysis = devmap_analyze::analyze(std::slice::from_ref(&refused), &resolution);
+        store
+            .save_generation(std::slice::from_ref(&refused), &resolution, &analysis)
+            .unwrap();
+
+        let full = crate::protocol::dispatch(
+            &store,
+            IpcRequest {
+                version: crate::protocol::PROTOCOL_VERSION,
+                command: IpcCommand::Status { summary: false },
+            },
+            &devmap_query::Cancel::new(),
+            &crate::protocol::UnappliedEdits::default(),
+        )
+        .unwrap();
+        assert_eq!(full["coverage_gaps"]["parse_failed"]["total"], json!(1));
+        assert_eq!(full["coverage_gaps"]["parse_failed"]["shown"], json!(1));
+        assert_eq!(
+            full["coverage_gaps"]["parse_failed"]["paths"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let summary = crate::protocol::dispatch(
+            &store,
+            IpcRequest {
+                version: crate::protocol::PROTOCOL_VERSION,
+                command: IpcCommand::Status { summary: true },
+            },
+            &devmap_query::Cancel::new(),
+            &crate::protocol::UnappliedEdits::default(),
+        )
+        .unwrap();
+        assert_eq!(summary["coverage_gaps"]["parse_failed"]["total"], json!(1));
+        assert_eq!(summary["coverage_gaps"]["parse_failed"]["shown"], json!(0));
+        assert_eq!(
+            summary["coverage_gaps"]["parse_failed"]["truncated"],
+            json!(true)
+        );
+        assert!(summary["coverage_gaps"]["parse_failed"]["paths"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn non_structure_fts_block_damage_records_full_text_only_and_does_not_lock_out_other_tools(
+    ) {
+        let scratch_dir = scratch("fts-block-no-lockout");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = devmap_extract::paths::store_path(&root);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let source: String = (0..400)
+            .map(|n| format!("def zblock_{n:04}():\n    return {n}\n\n"))
+            .collect();
+        std::fs::write(root.join("blocks.py"), &source).unwrap();
+        let extractions = vec![devmap_extract::extract_file("blocks.py", &source)];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+        {
+            let store = devmap_store::Store::open(&db).expect("open store");
+            store
+                .save_generation(&extractions, &resolution, &analysis)
+                .expect("save generation");
+        }
+        // Corrupt a non-structure block (`id > 10`) in `nodes_fts_data`.
+        {
+            let conn = rusqlite::Connection::open(&db).expect("open raw sqlite");
+            let target_id: i64 = conn
+                .query_row(
+                    "SELECT MAX(id) FROM nodes_fts_data WHERE id > 10",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("non-structure FTS block exists");
+            let changed = conn
+                .execute(
+                    "UPDATE nodes_fts_data SET block = X'FFFFFFFFFFFFFFFF' WHERE id = ?1",
+                    [target_id],
+                )
+                .expect("corrupt non-structure block");
+            assert_eq!(changed, 1);
+        }
+
+        let slot = Arc::new(StoreSlot::new(&db));
+        let key = StoreSlot::damage_key(&db);
+
+        // 1. Trigger `devmap_search` through full MCP tool dispatch.
+        let search_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_search",
+                "arguments": { "query": "zblock" }
+            }
+        })
+        .to_string();
+        let search_reply = handle_line(&slot, &search_frame)
+            .await
+            .expect("search reply");
+        assert_eq!(
+            search_reply["result"]["isError"],
+            json!(true),
+            "search over corrupt non-structure block must error: {search_reply}"
+        );
+        let search_text = search_reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            search_text.contains("devmap repair --fts"),
+            "search error must route to FullText repair guidance: {search_text}"
+        );
+
+        // 2. Only `DamageKind::FullText` is recorded — never `DamageKind::File`.
+        assert!(
+            slot.known_damage(&key, crate::repo_scope::DamageKind::FullText)
+                .is_some(),
+            "DamageKind::FullText must be recorded"
+        );
+        assert!(
+            slot.known_damage(&key, crate::repo_scope::DamageKind::File)
+                .is_none(),
+            "DamageKind::File must NOT be recorded (no 30s lockout)"
+        );
+
+        // 3. Immediate subsequent non-search MCP call (`devmap_skeleton`) succeeds.
+        let skeleton_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_skeleton",
+                "arguments": { "file": "blocks.py" }
+            }
+        })
+        .to_string();
+        let skeleton_reply = handle_line(&slot, &skeleton_frame)
+            .await
+            .expect("skeleton reply");
+        assert_eq!(
+            skeleton_reply["result"]["isError"],
+            json!(false),
+            "non-search tool must succeed immediately without 30s lockout: {skeleton_reply}"
+        );
     }
 }

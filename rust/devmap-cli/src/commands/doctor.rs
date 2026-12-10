@@ -83,11 +83,18 @@ fn doctor_report(
     let skew = binaries_skew_warning(&binaries);
     let mcp_registrations = mcp_registration_inventory(&abs_root);
     let duplicate_mcp = duplicate_registration_message(&mcp_registrations);
-    let mismatches = doctor_edge_confidence_mismatches(db, schema_version);
+    let store_probe = probe_doctor_store(db, schema_version);
+    let mismatches = doctor_edge_confidence_mismatches(db, &store_probe);
+    let (search_index_damaged, search_index_warning) = doctor_search_index_health(&store_probe);
+    let (missing_indexes, store_index_warning) = doctor_store_index_health(&store_probe);
     let mut report = serde_json::json!({
         // `null` when nothing was measured; the warning then says why.
         "edge_confidence_mismatches": mismatches.as_ref().ok(),
         "edge_confidence_warning": edge_confidence_warning(&mismatches),
+        "missing_indexes": missing_indexes,
+        "store_index_warning": store_index_warning,
+        "search_index_damaged": search_index_damaged,
+        "search_index_warning": search_index_warning,
         "schema_version": schema_version,
         "expected_schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
         "code_graph_schema_version": CODE_GRAPH_SCHEMA_VERSION,
@@ -239,21 +246,85 @@ pub(crate) fn extend_agent_tools(value: &mut serde_json::Value, root: &Path) {
     }
 }
 
+/// Result of probing an existing store read-only for `devmap doctor`: the
+/// edges, index-integrity and full-text checks all run on this single open.
+enum DoctorStoreProbe {
+    /// No store exists at the path.
+    Missing,
+    /// Store exists at a different schema version; doctor never migrates.
+    WrongSchema(i32),
+    /// Store opened read-only (tolerating full-text index damage) without
+    /// creating `-wal` or `-shm` sidecars on a checkpointed store.
+    Opened(Box<Store>),
+    /// Store exists at the current schema version but could not be opened.
+    /// When the open was refused because declared indexes are missing, they
+    /// are named so the report can say which.
+    Unreadable {
+        reason: String,
+        missing_indexes: Option<Vec<String>>,
+        store_index_warning: Option<String>,
+    },
+}
+
+/// Only when the stored schema is the one this binary speaks — `Store::open`
+/// migrates, and a probe must not rewrite a store it was only asked to judge.
+fn probe_doctor_store(db: &std::path::Path, schema_version: Option<i32>) -> DoctorStoreProbe {
+    match schema_version {
+        None => DoctorStoreProbe::Missing,
+        Some(version) if version != devmap_store::CURRENT_SCHEMA_VERSION => {
+            DoctorStoreProbe::WrongSchema(version)
+        }
+        Some(_) => match Store::open_read_only_probe(
+            db,
+            devmap_store::ReaderMemory::CURRENT.tolerating_full_text_damage(),
+        ) {
+            Ok(store) => DoctorStoreProbe::Opened(Box::new(store)),
+            Err(error) => {
+                let missing = Store::missing_declared_indexes(&error).map(<[String]>::to_vec);
+                let store_index_warning = missing.as_ref().map(|_| error.to_string());
+                DoctorStoreProbe::Unreadable {
+                    reason: format!("store unreadable: {error}"),
+                    missing_indexes: missing,
+                    store_index_warning,
+                }
+            }
+        },
+    }
+}
+
+/// Declared indexes missing from the store: `(missing_indexes,
+/// store_index_warning)`. `None` when nothing was checked (no store, a schema
+/// this binary does not read, or an open that failed for another reason).
+fn doctor_store_index_health(probe: &DoctorStoreProbe) -> (Option<Vec<String>>, Option<String>) {
+    match probe {
+        DoctorStoreProbe::Missing | DoctorStoreProbe::WrongSchema(_) => (None, None),
+        DoctorStoreProbe::Opened(_) => (Some(Vec::new()), None),
+        DoctorStoreProbe::Unreadable {
+            missing_indexes,
+            store_index_warning,
+            ..
+        } => (missing_indexes.clone(), store_index_warning.clone()),
+    }
+}
+
 /// The edges check `doctor` lost when the Go `dcmap doctor` was retired:
 /// stored edges whose confidence contradicts their recorded resolution kind.
 ///
-/// Read through the same SQL owner `status` uses, on a read-only connection,
-/// and only when the stored schema is the one this binary speaks — `Store::open`
-/// migrates, and a probe must not rewrite a store it was only asked to judge.
-/// `Err` carries why nothing was measured — no store, a schema this binary does
-/// not read, no generation, or a read that failed — so the report can say so
-/// instead of failing the whole diagnosis over one check.
+/// Read through the same SQL owner `status` uses, on a read-only connection
+/// that tolerates full-text index damage so `nodes_fts_config` corruption does
+/// not mask edge confidence health, and only when the stored schema is the one
+/// this binary speaks — `Store::open` migrates, and a probe must not rewrite a
+/// store it was only asked to judge. A stacked worktree with no store of its
+/// own is judged through its lease's base snapshot. `Err` carries why edge
+/// confidence was not measured — no store, a schema this binary does not read,
+/// no generation, or a read that failed — so the report can say so instead of
+/// failing the whole diagnosis over one check.
 fn doctor_edge_confidence_mismatches(
     db: &std::path::Path,
-    schema_version: Option<i32>,
+    probe: &DoctorStoreProbe,
 ) -> Result<usize, String> {
-    let (target_db, target_schema) = match schema_version {
-        None => {
+    match probe {
+        DoctorStoreProbe::Missing => {
             let lease_path = db.parent().map(|dir| dir.join("stack_lease.json"));
             match lease_path {
                 Some(path) if path.is_file() => {
@@ -270,29 +341,65 @@ fn doctor_edge_confidence_mismatches(
                     }
                     let base_schema = Store::stored_schema_version(&base_sqlite)
                         .map_err(|error| format!("stacked base store unreadable: {error}"))?;
-                    (base_sqlite, base_schema)
+                    match probe_doctor_store(&base_sqlite, base_schema) {
+                        DoctorStoreProbe::Missing => {
+                            Err("no devmap store at this path".to_string())
+                        }
+                        base_probe => probe_edge_confidence_mismatches(&base_probe),
+                    }
                 }
-                _ => return Err("no devmap store at this path".to_string()),
+                _ => Err("no devmap store at this path".to_string()),
             }
         }
-        Some(version) => (db.to_path_buf(), Some(version)),
-    };
-    match target_schema {
-        None => return Err("no devmap store at this path".to_string()),
-        Some(version) if version != devmap_store::CURRENT_SCHEMA_VERSION => {
-            return Err(format!(
-                "store schema is {version}, this binary reads {}",
-                devmap_store::CURRENT_SCHEMA_VERSION
-            ))
-        }
-        Some(_) => {}
+        other => probe_edge_confidence_mismatches(other),
     }
-    let store =
-        Store::open_read_only(&target_db).map_err(|error| format!("store unreadable: {error}"))?;
-    store
-        .edge_confidence_mismatches()
-        .map_err(|error| format!("edge read failed: {error}"))?
-        .ok_or_else(|| "the store holds no generation".to_string())
+}
+
+/// Edge-confidence mismatches read from an already-probed store.
+fn probe_edge_confidence_mismatches(probe: &DoctorStoreProbe) -> Result<usize, String> {
+    match probe {
+        DoctorStoreProbe::Missing => Err("no devmap store at this path".to_string()),
+        DoctorStoreProbe::WrongSchema(version) => Err(format!(
+            "store schema is {version}, this binary reads {}",
+            devmap_store::CURRENT_SCHEMA_VERSION
+        )),
+        DoctorStoreProbe::Unreadable { reason, .. } => Err(reason.clone()),
+        DoctorStoreProbe::Opened(store) => store
+            .edge_confidence_mismatches()
+            .map_err(|error| format!("edge read failed: {error}"))?
+            .ok_or_else(|| "the store holds no generation".to_string()),
+    }
+}
+
+/// Search index (`nodes_fts`) health reported by `devmap doctor`.
+///
+/// Returns `(search_index_damaged, search_index_warning)`:
+/// - Missing or wrong-schema store: `(None, None)` — nothing was checked.
+/// - Unreadable current-schema store: `(None, Some(reason))`.
+/// - Opened store: runs deep FTS5 integrity verification (and honors any
+///   damage already detected at open such as `nodes_fts_config` corruption).
+fn doctor_search_index_health(probe: &DoctorStoreProbe) -> (Option<bool>, Option<String>) {
+    match probe {
+        DoctorStoreProbe::Missing | DoctorStoreProbe::WrongSchema(_) => (None, None),
+        DoctorStoreProbe::Unreadable { reason, .. } => (None, Some(reason.clone())),
+        DoctorStoreProbe::Opened(store) => {
+            if let Some(damage) = store.full_text_damage() {
+                return (Some(true), Some(damage.to_string()));
+            }
+            match store.search_index_damage() {
+                Ok(Some(reason)) => (Some(true), Some(reason)),
+                Ok(None) => (Some(false), None),
+                Err(error) if Store::sqlite_error_is_corrupt(&error) => (
+                    Some(true),
+                    Some(format!("full-text index check failed: {error}")),
+                ),
+                Err(error) => (
+                    None,
+                    Some(format!("full-text index check could not run: {error}")),
+                ),
+            }
+        }
+    }
 }
 
 /// Zero is the only passing reading. A count above zero is a store whose

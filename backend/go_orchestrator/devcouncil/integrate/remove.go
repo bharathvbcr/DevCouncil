@@ -173,7 +173,7 @@ func Remove(opts RemoveOptions) (*RemoveReceipt, error) {
 		only = append(only, path)
 	}
 	report, err := devmap.New(runnable, root).RemoveServers(context.Background(), host, installMode,
-		[]devmap.Server{devcouncilServer(selfBin, root)}, only)
+		[]devmap.Server{devcouncilServer(selfBin)}, only)
 	if err != nil {
 		return nil, err
 	}

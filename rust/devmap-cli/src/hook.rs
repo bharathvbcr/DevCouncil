@@ -1137,10 +1137,15 @@ fn parse_status(raw: &str) -> Option<Value> {
 /// the lane's tree, and its own sync-delta path keeps it current.
 fn index_is_behind_the_tree(status: &Value) -> bool {
     let flag = |key: &str| status.get(key).and_then(Value::as_bool);
+    let source_stale = match status.get("source_freshness") {
+        Some(Value::Bool(b)) => !*b,
+        Some(Value::Object(obj)) => obj.get("fresh").and_then(Value::as_bool) == Some(false),
+        _ => flag("source_freshness_verified") == Some(false),
+    };
     flag("query_ready") == Some(true)
         && flag("rebuild_required") != Some(true)
         && status.get("stacked").is_none()
-        && (flag("source_freshness") == Some(false)
+        && (source_stale
             || status
                 .get("pending_count")
                 .and_then(Value::as_u64)
@@ -9844,6 +9849,8 @@ mod tests {
     #[test]
     fn skeleton_context_replaces_directive_and_names_a_list_cut() {
         let report = devmap_query::SkeletonReport {
+            index_state: devmap_query::IndexState::Ready,
+            recovery_action: None,
             file: "pkg/mod.py".into(),
             presence: devmap_query::SkeletonPresence::Indexed,
             items: (0..80)
@@ -9861,8 +9868,10 @@ mod tests {
                 })
                 .collect(),
             shown: 80,
+            hidden: 0,
             total: 80,
             truncated: false,
+            walk_incomplete: None,
             source_freshness: devmap_query::SourceFreshness::unverified("test"),
             resolution: devmap_query::ResolutionAvailability::Available,
         };
@@ -9883,6 +9892,8 @@ mod tests {
     #[test]
     fn skeleton_formats_newlines_quotes_and_missing_signatures() {
         let report = devmap_query::SkeletonReport {
+            index_state: devmap_query::IndexState::Ready,
+            recovery_action: None,
             file: "a.py".into(),
             presence: devmap_query::SkeletonPresence::Indexed,
             items: vec![
@@ -9912,8 +9923,10 @@ mod tests {
                 },
             ],
             shown: 2,
+            hidden: 0,
             total: 2,
             truncated: false,
+            walk_incomplete: None,
             source_freshness: devmap_query::SourceFreshness::unverified("test"),
             resolution: devmap_query::ResolutionAvailability::Available,
         };
@@ -9931,22 +9944,30 @@ mod tests {
     #[test]
     fn empty_and_missing_skeleton_envelopes_differ() {
         let missing = format_skeleton_for_hook(&devmap_query::SkeletonReport {
+            index_state: devmap_query::IndexState::Ready,
+            recovery_action: None,
             file: "gone.py".into(),
             presence: devmap_query::SkeletonPresence::NotInIndex,
             items: vec![],
             shown: 0,
+            hidden: 0,
             total: 0,
             truncated: false,
+            walk_incomplete: None,
             source_freshness: devmap_query::SourceFreshness::unverified("test"),
             resolution: devmap_query::ResolutionAvailability::Available,
         });
         let empty = format_skeleton_for_hook(&devmap_query::SkeletonReport {
+            index_state: devmap_query::IndexState::Ready,
+            recovery_action: None,
             file: "empty.py".into(),
             presence: devmap_query::SkeletonPresence::Empty,
             items: vec![],
             shown: 0,
+            hidden: 0,
             total: 0,
             truncated: false,
+            walk_incomplete: None,
             source_freshness: devmap_query::SourceFreshness::unverified("test"),
             resolution: devmap_query::ResolutionAvailability::Available,
         });

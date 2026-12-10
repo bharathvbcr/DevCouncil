@@ -276,7 +276,7 @@ fn bare_name_with_many_namesakes_emits_ledger_not_edges() {
         .iter()
         .find(|u| u.callee_name == "spread" && u.source_symbol.contains("go"))
         .expect("the site must still be in the ledger");
-    match &entry.resolution {
+    match entry.resolution.as_ref() {
         Resolution::AmbiguousGlobal { candidates, .. } => {
             assert!(
                 candidates.len() == NAMESAKES,

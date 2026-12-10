@@ -59,6 +59,8 @@ mod budget_pathological_through_retry;
 #[cfg(feature = "parse")]
 mod budget_retry;
 #[cfg(feature = "parse")]
+mod buildfiles_extraction;
+#[cfg(feature = "parse")]
 mod c_family;
 mod cache_tag_security;
 #[cfg(feature = "parse")]
@@ -166,6 +168,8 @@ mod reliability_source_reads;
 mod retry_phase_deadline_is_a_hard_bound;
 #[cfg(feature = "parse")]
 mod rust_method_impls;
+#[cfg(feature = "parse")]
+mod rust_path_qualifiers;
 #[cfg(feature = "parse")]
 mod rust_prelude_facts;
 #[cfg(feature = "parse")]

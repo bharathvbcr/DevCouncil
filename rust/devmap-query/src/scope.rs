@@ -201,6 +201,11 @@ impl ResolvedScope {
     pub fn contains(&self, path: &str) -> bool {
         self.files.contains(path)
     }
+
+    /// The resolved set of in-scope repository-relative file paths.
+    pub(crate) fn files(&self) -> &HashSet<String> {
+        &self.files
+    }
 }
 
 /// What a scoped answer was ranked over, beside the whole corpus it was cut

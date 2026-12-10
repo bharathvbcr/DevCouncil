@@ -100,6 +100,8 @@ mod go_unexported_selector;
 #[cfg(feature = "parse")]
 mod go_var_declared_type;
 #[cfg(feature = "parse")]
+mod heritage_resolution;
+#[cfg(feature = "parse")]
 mod host_global_objects;
 #[cfg(feature = "parse")]
 mod implicit_receiver_dispatch;
@@ -217,13 +219,19 @@ mod rust_qualified_path_calls;
 #[cfg(feature = "parse")]
 mod rust_qualified_super_calls;
 #[cfg(feature = "parse")]
+mod rust_resolver_guards;
+#[cfg(feature = "parse")]
 mod rust_same_file_typed_receiver;
+#[cfg(feature = "parse")]
+mod rust_scope_manifest_generic;
 #[cfg(feature = "parse")]
 mod rust_self_type;
 #[cfg(feature = "parse")]
 mod rust_trait_dispatch;
 #[cfg(feature = "parse")]
 mod rust_type_paths;
+#[cfg(feature = "parse")]
+mod rust_type_route;
 #[cfg(feature = "parse")]
 mod same_file_type_position;
 #[cfg(feature = "parse")]
@@ -250,6 +258,8 @@ mod swift_resolver_residue_attack;
 mod swift_resolver_residue_attack2;
 #[cfg(feature = "parse")]
 mod test_phase3_hardening;
+#[cfg(feature = "parse")]
+mod ts_js_extraction_resolution;
 #[cfg(feature = "parse")]
 mod ts_module_scoped_types;
 #[cfg(feature = "parse")]

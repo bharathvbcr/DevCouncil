@@ -188,3 +188,71 @@ fn the_qualified_tier_describes_a_component_of_one_the_same_way() {
         );
     }
 }
+
+#[test]
+fn makefile_and_workflow_yaml_have_zero_dead_or_unwired_candidates() {
+    let extractions = vec![
+        extract_file(
+            "Makefile",
+            ".PHONY: bench-crossover\nbench-crossover:\n\tcargo bench\n",
+        ),
+        extract_file(
+            ".github/workflows/ci.yml",
+            "name: CI\njobs:\n  walkthrough:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+        ),
+        extract_file("conf.yaml", "key: value\n"),
+    ];
+    assert!(
+        extractions[0]
+            .symbols
+            .iter()
+            .any(|sym| sym.name == "bench-crossover"),
+        "Makefile must recover its build target before liveness is checked: {:?}",
+        extractions[0].symbols
+    );
+    assert!(
+        extractions[1]
+            .symbols
+            .iter()
+            .any(|sym| sym.name == "walkthrough"),
+        "workflow YAML must recover its job before liveness is checked: {:?}",
+        extractions[1].symbols
+    );
+    assert!(
+        extractions[2]
+            .symbols
+            .iter()
+            .all(|sym| sym.kind == devmap_extract::model::SymbolKind::File),
+        "ordinary YAML must recover no non-File declarations: {:?}",
+        extractions[2].symbols
+    );
+    for ext in &extractions {
+        assert!(
+            !ext.file_liveness().is_candidate(),
+            "{} must not be a liveness candidate: {:?}",
+            ext.file_path,
+            ext.file_liveness()
+        );
+    }
+
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = analyze(&extractions, &resolution);
+
+    assert_eq!(extraction_coverage(&extractions).parse_failed_files, 0);
+    let non_exempt_dead: Vec<_> = analysis
+        .dead_symbols
+        .iter()
+        .filter(|report| !report.is_exempt)
+        .collect();
+    assert!(
+        non_exempt_dead.is_empty(),
+        "makefile and workflow yaml symbols must never be dead candidates: {non_exempt_dead:?}"
+    );
+    assert!(
+        analysis.dead_clusters.unreachable_files.is_empty(),
+        "makefile and workflow yaml must never be unreachable files: {:?}",
+        analysis.dead_clusters.unreachable_files
+    );
+}

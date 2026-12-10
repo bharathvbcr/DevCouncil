@@ -78,7 +78,8 @@ fn a_c_call_with_java_and_csharp_namesakes_binds_the_c_one() {
     assert!(!calls(&result, "c/ns.c", "java/Sh.java"));
     assert!(!calls(&result, "c/ns.c", "cs/Sh.cs"));
     let ambiguous = result.unresolved.iter().any(|u| {
-        u.source_file == "c/ns.c" && matches!(u.resolution, Resolution::AmbiguousGlobal { .. })
+        u.source_file == "c/ns.c"
+            && matches!(u.resolution.as_ref(), Resolution::AmbiguousGlobal { .. })
     });
     assert!(!ambiguous, "no ambiguity remains inside the C-like group");
 }

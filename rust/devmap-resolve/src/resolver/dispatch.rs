@@ -1,3 +1,4 @@
+use super::rust_site_scope::{RustPick, RustVisResult, Site};
 use super::*;
 
 impl Resolver {
@@ -469,9 +470,7 @@ impl Resolver {
                 return None;
             }
         }
-        if self.swift_type_aliases.contains(nominal.as_str()) {
-            return None;
-        }
+        let nominal = self.resolve_swift_type_alias(&callee_file, Some(&callee), &nominal)?;
         let mut declarations: Vec<&(String, SymbolKind, LangFamily, Arc<str>)> = self
             .symbol_index
             .get(nominal.as_str())?
@@ -712,6 +711,7 @@ impl Resolver {
     /// package declared *that*. So the spelling is read again, from the
     /// references the extractor emitted for this variable
     /// ([`Self::go_receiver_spelled_bare`]).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn receiver_type_method<'a>(
         &self,
         ext: &Extraction,
@@ -719,6 +719,8 @@ impl Resolver {
         receiver: &str,
         binding: Option<&LocalBinding>,
         class_type: &str,
+        method: &str,
+        site_pos: usize,
         hits: &'a [(String, String)],
     ) -> Option<&'a (String, String)> {
         // Swift: a `private`/`fileprivate` type, or member, of another file is
@@ -755,7 +757,54 @@ impl Resolver {
         }
         let scope = binding.and_then(|b| b.scope.as_deref()).or(scope);
         if ext.language == "rust" {
-            if !Self::rust_receiver_spelled_bare(ext, scope, receiver, class_type) {
+            let written_path =
+                Self::rust_receiver_written_type_path(ext, scope, receiver, binding, class_type)?;
+            if !self.rust_interim_files.contains_key(&ext.file_path) {
+                if let Some(site_scope) = self
+                    .rust_site_scope
+                    .get(&ext.file_path)
+                    .filter(|s| s.is_known())
+                {
+                    let site_scope_id = site_scope.scope_at(site_pos);
+                    if site_scope.is_in_gated_twin_module(site_scope_id) {
+                        return None;
+                    }
+                    let home = self
+                        .rust_resolve_type_path_origin(
+                            &ext.file_path,
+                            site_pos,
+                            site_scope_id,
+                            &written_path,
+                        )
+                        .one()?;
+                    return match self.rust_pick_method(
+                        &home,
+                        hits,
+                        method,
+                        &ext.file_path,
+                        site_scope_id,
+                    ) {
+                        RustPick::One((target_file, target_symbol)) => {
+                            if matches!(
+                                self.rust_item_visible_at(
+                                    LangFamily::Rust,
+                                    &ext.file_path,
+                                    Site::of(site_pos),
+                                    &target_file,
+                                    &target_symbol,
+                                ),
+                                RustVisResult::Hidden { .. }
+                            ) {
+                                return None;
+                            }
+                            hits.iter()
+                                .find(|(f, s)| *f == target_file && *s == target_symbol)
+                        }
+                        RustPick::None | RustPick::Abstain(_) => None,
+                    };
+                }
+            }
+            if written_path != class_type {
                 return None;
             }
             return self.rust_same_file_method(ext, class_type, hits);
@@ -767,36 +816,84 @@ impl Resolver {
         self.go_own_package_method(ext, class_type, hits)
     }
 
-    pub(super) fn rust_receiver_spelled_bare(
+    /// Extract the written Rust type path (bare like `Client` or qualified like
+    /// `crate_a::Client`) for `receiver` when it ends in `class_type`.
+    /// Returns `None` if no written spelling is present or if conflicting
+    /// spellings exist.
+    pub(super) fn rust_receiver_written_type_path(
         ext: &Extraction,
         scope: Option<&str>,
         receiver: &str,
+        binding: Option<&LocalBinding>,
         class_type: &str,
-    ) -> bool {
-        let mut bare = false;
+    ) -> Option<String> {
+        let mut found: Option<String> = None;
+        let mut saw_qualifier = false;
+        let record = |found: &mut Option<String>, candidate: String| -> bool {
+            let tail = candidate.rsplit("::").next().unwrap_or(&candidate);
+            if tail != class_type
+                || !candidate.split("::").all(Self::is_plain_ident)
+                || candidate.is_empty()
+            {
+                return true;
+            }
+            match found {
+                None => {
+                    *found = Some(candidate);
+                    true
+                }
+                Some(prev) if prev == &candidate => true,
+                Some(_) => false,
+            }
+        };
+
+        // 1. Inspect the extractor's references for this binding first:
+        //    `binding.declared_type` records `&other::Repo` as bare `Repo`,
+        //    whereas `ext.references` carries the exact qualifier tokens
+        //    preceding `Repo`.
         for reference in ext.references.iter().filter(|reference| {
             reference.assigned_to.as_deref() == Some(receiver)
                 && reference.enclosing_symbol.as_deref() == scope
         }) {
             match reference.kind {
-                ReferenceKind::TypeQualifier => return false,
+                ReferenceKind::TypeQualifier => {
+                    saw_qualifier = true;
+                }
                 ReferenceKind::Type if reference.name == class_type => {
-                    let preceded_by_qualifier = ext.references.iter().any(|other| {
-                        other.assigned_to.as_deref() == Some(receiver)
+                    if let Some(qual) = ext.references.iter().find(|other| {
+                        other.kind == ReferenceKind::TypeQualifier
+                            && other.assigned_to.as_deref() == Some(receiver)
                             && other.enclosing_symbol.as_deref() == scope
-                            && other.span.end_byte + 2 == reference.span.start_byte
-                    });
-                    if preceded_by_qualifier {
-                        return false;
+                            && other.span.start_byte == reference.span.start_byte
+                            && other.span.end_byte == reference.span.end_byte
+                    }) {
+                        if !record(&mut found, format!("{}::{}", qual.name, reference.name)) {
+                            return None;
+                        }
+                    } else {
+                        let mut segments: Vec<&str> = vec![reference.name.as_str()];
+                        let mut cursor_start = reference.span.start_byte;
+                        while let Some(qual) = ext.references.iter().find(|other| {
+                            other.assigned_to.as_deref() == Some(receiver)
+                                && other.enclosing_symbol.as_deref() == scope
+                                && other.span.end_byte + 2 == cursor_start
+                        }) {
+                            segments.push(qual.name.as_str());
+                            cursor_start = qual.span.start_byte;
+                        }
+                        segments.reverse();
+                        if !record(&mut found, segments.join("::")) {
+                            return None;
+                        }
                     }
-                    bare = true;
                 }
                 ReferenceKind::Constructor if reference.name == class_type => {
                     let written = reference.span.end_byte - reference.span.start_byte;
-                    if written != reference.name.len() {
-                        return false;
+                    if written == reference.name.len()
+                        && !record(&mut found, reference.name.clone())
+                    {
+                        return None;
                     }
-                    bare = true;
                 }
                 ReferenceKind::Call => {
                     let call_recv = reference.receiver_expr.as_deref().or_else(|| {
@@ -815,18 +912,79 @@ impl Resolver {
                             .unwrap_or(call_recv)
                             .trim()
                             .trim_end_matches("::");
-                        if head.ends_with(&format!("::{class_type}")) {
-                            return false;
-                        }
-                        if head == class_type {
-                            bare = true;
+                        if !record(&mut found, head.to_string()) {
+                            return None;
                         }
                     }
                 }
                 _ => {}
             }
         }
-        bare
+        if let Some(path) = found {
+            if saw_qualifier && !path.contains("::") {
+                return None;
+            }
+            return Some(path);
+        }
+        if saw_qualifier {
+            return None;
+        }
+
+        // 2. Constructor / associated function chain receiver, e.g. `Client.new`,
+        //    `crate_a::Client.new`, `Client.new.with_x`, or `crate_a::Client::new()?`.
+        if let Some((head, _)) = receiver.split_once('.') {
+            if let Some(path) = Self::rust_nominal_type_path(head) {
+                if !record(&mut found, path) {
+                    return None;
+                }
+            }
+        } else if let Some(body) = receiver
+            .strip_suffix("()?")
+            .or_else(|| receiver.strip_suffix("()"))
+        {
+            if let Some((owner, _)) = body.rsplit_once("::") {
+                if let Some(path) = Self::rust_nominal_type_path(owner) {
+                    if !record(&mut found, path) {
+                        return None;
+                    }
+                }
+            }
+        }
+        if found.is_some() {
+            return found;
+        }
+
+        // 3. Fallback to `binding.declared_type` / `binding.initializer` when
+        //    no reference carried the spelling.
+        if let Some(binding) = binding {
+            if let Some(declared) = binding.declared_type.as_deref() {
+                if let Some(path) = Self::rust_nominal_type_path(declared) {
+                    if !record(&mut found, path) {
+                        return None;
+                    }
+                }
+            }
+            if let Some(init) = binding.initializer.as_deref() {
+                let init = init.trim();
+                let raw_ty = init
+                    .strip_suffix("::new")
+                    .or_else(|| init.strip_suffix("::new()"))
+                    .or_else(|| init.strip_suffix("::new()?"))
+                    .or_else(|| init.strip_suffix("{..}"))
+                    .or_else(|| init.strip_suffix("::default"))
+                    .or_else(|| init.strip_suffix("::default()"))
+                    .or_else(|| init.strip_suffix("::builder"))
+                    .or_else(|| init.strip_suffix("::builder()"));
+                if let Some(raw_ty) = raw_ty {
+                    if let Some(path) = Self::rust_nominal_type_path(raw_ty) {
+                        if !record(&mut found, path) {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        found
     }
 
     pub(super) fn rust_same_file_method<'a>(

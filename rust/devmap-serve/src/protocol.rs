@@ -229,16 +229,63 @@ establish — run `devmap build`, or restart the daemon once the store accepts w
     }
 }
 
+/// Static identity of a running daemon, reported in [`IpcCommand::Handshake`]
+/// so CLI clients can verify binary, schema, and store ownership before routing
+/// queries over the socket.
+#[derive(Debug, Default, Clone)]
+pub struct ServeIdentity {
+    pub build_id: Option<String>,
+    pub store_path: Option<std::path::PathBuf>,
+    pub started_executable: crate::binary_identity::ExecutableIdentity,
+}
+
 /// The daemon-side state an IPC handler has to see.
 ///
 /// One object rather than a parameter per fact. Both members answer questions
 /// the store cannot: how long since a consumer asked for anything, and what this
 /// daemon knows it failed to write down. A handler given only the store answers
 /// both wrongly — the second one silently.
-#[derive(Default)]
 pub struct ServeState {
     pub activity: Activity,
     pub unapplied: UnappliedEdits,
+    pub identity: ServeIdentity,
+    retire_requested: std::sync::atomic::AtomicBool,
+    retire_notify: Arc<tokio::sync::Notify>,
+}
+
+impl Default for ServeState {
+    fn default() -> Self {
+        Self {
+            activity: Activity::default(),
+            unapplied: UnappliedEdits::default(),
+            identity: ServeIdentity::default(),
+            retire_requested: std::sync::atomic::AtomicBool::new(false),
+            retire_notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
+impl ServeState {
+    pub fn with_identity(identity: ServeIdentity, retire_notify: Arc<tokio::sync::Notify>) -> Self {
+        Self {
+            activity: Activity::default(),
+            unapplied: UnappliedEdits::default(),
+            identity,
+            retire_requested: std::sync::atomic::AtomicBool::new(false),
+            retire_notify,
+        }
+    }
+
+    pub fn request_retire(&self) {
+        self.retire_requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.retire_notify.notify_one();
+    }
+
+    pub fn is_retire_requested(&self) -> bool {
+        self.retire_requested
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 fn default_true() -> bool {
@@ -400,7 +447,23 @@ pub struct IpcRequest {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcCommand {
-    Status,
+    /// Fast liveness and binary/schema/store identity check for CLI socket
+    /// routing. Answered directly without touching SQLite; triggers immediate
+    /// graceful daemon retirement when a binary or build mismatch is detected.
+    Handshake {
+        #[serde(default)]
+        client_build_id: Option<String>,
+        #[serde(default)]
+        client_binary_version: Option<String>,
+        #[serde(default)]
+        client_schema_version: Option<i32>,
+    },
+    Status {
+        /// Omit per-bucket `paths` arrays in `coverage_gaps`, keeping only
+        /// counts (`total`, `shown: 0`, `truncated`).
+        #[serde(default)]
+        summary: bool,
+    },
     Search {
         query: String,
         #[serde(default = "default_budget")]
@@ -945,7 +1008,7 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
     }
 
     let (text, budget, depth, min_confidence) = match &request.command {
-        IpcCommand::Status => return Ok(()),
+        IpcCommand::Handshake { .. } | IpcCommand::Status { .. } => return Ok(()),
         // The two git-joined directions take a revision or a location rather
         // than a graph query, and carry no token budget or confidence floor.
         // They are checked here and returned, rather than being given a
@@ -1284,66 +1347,18 @@ pub fn index_is_fresh(status: &StoreStatus) -> bool {
 /// `devmap_store::COVERAGE_GAP_SAMPLE`, and a capped list that does not say so
 /// reads exactly like a complete one.
 pub fn coverage_gaps_json(status: &StoreStatus) -> serde_json::Value {
-    let sample = |gap: &devmap_store::CoverageGapSample| {
-        json!({
-            "total": gap.total,
-            "shown": gap.shown.len(),
-            "truncated": gap.truncated(),
-            "paths": gap.shown.iter().map(|row| json!({
-                "path": row.path,
-                "reason": row.reason,
-            })).collect::<Vec<_>>(),
-        })
-    };
-    let over_limit = {
-        let gap = &status.coverage_gaps.over_limit;
-        json!({
-            "total": gap.total,
-            "shown": gap.shown.len(),
-            "truncated": gap.truncated(),
-            "paths": gap.shown.iter().map(|row| {
-                let sizes = devmap_extract::DiscoverySkipReason::parse_over_limit(&row.reason);
-                json!({
-                    "path": row.path,
-                    "reason": row.reason,
-                    "bytes": sizes.map(|(bytes, _)| bytes),
-                    "limit": sizes.map(|(_, limit)| limit),
-                })
-            }).collect::<Vec<_>>(),
-        })
-    };
-    json!({
-        "discovery_refused": sample(&status.coverage_gaps.discovery_refused),
-        "parse_failed": sample(&status.coverage_gaps.parse_failed),
-        "pattern_recovered": sample(&status.coverage_gaps.pattern_recovered),
-        // Not failures: the grammar succeeded and this build has no extractor
-        // for the language. Reported alongside the three failure kinds because
-        // a reader deciding whether to act on a finding needs to know which
-        // kind of blindness produced it — a transient hole a re-index may fill,
-        // or a permanent one no re-run will.
-        "call_blind": sample(&status.coverage_gaps.call_blind),
-        "import_blind": sample(&status.coverage_gaps.import_blind),
-        // Also not a failure, and the only kind here the extractor chose. A
-        // minified bundle contributes no edges because nobody asked it to; the
-        // path is listed so that absence is a stated decision rather than an
-        // empty answer indistinguishable from a file with no dependencies.
-        "not_parsed": sample(&status.coverage_gaps.not_parsed),
-        // Read by a grammar, with ERROR/MISSING nodes: the reason names the
-        // byte ranges lost, because error recovery can swallow everything
-        // after the fault and "parsed" alone hid that.
-        "partial_parse": sample(&status.coverage_gaps.partial_parse),
-        // Not a file: a resolution budget that was exceeded and degraded some
-        // candidate lists instead of refusing the build. One row per budget,
-        // the reason says what was capped and by how much.
-        "resolution_budget": sample(&status.coverage_gaps.resolution_budget),
-        // Skipped for size: never retried, never a refusal, and listed with
-        // the two numbers that explain it. A row whose stored wording does
-        // not parse carries `null` for both rather than an invented zero.
-        "over_limit": over_limit,
-        // Excluded by `PathPolicy` (built-in untracked directory exclusions or
-        // `DEVMAP_INDEX_EXCLUDES`): visible in status rather than silently skipped.
-        "excluded_by_policy": sample(&status.coverage_gaps.excluded_by_policy),
-    })
+    coverage_gaps_json_with_summary(status, false)
+}
+
+/// Like [`coverage_gaps_json`], but when `summary` is true omits per-file
+/// `paths` lists while preserving `total`, `shown: 0`, and `truncated`.
+///
+/// Serialized from the typed [`devmap_store::CoverageGapSummary`], the one
+/// owner of the ten-category shape.
+pub fn coverage_gaps_json_with_summary(status: &StoreStatus, summary: bool) -> serde_json::Value {
+    let gaps = devmap_store::CoverageGapSummary::from_store_status(status);
+    let gaps = if summary { gaps.counts_only() } else { gaps };
+    serde_json::to_value(gaps).expect("CoverageGapSummary serialization is infallible")
 }
 
 /// A source delta as both `status` surfaces render it.
@@ -1693,8 +1708,54 @@ pub(crate) fn dispatch_with_stacked(
         .with_stacked(stacked)
         .with_cancel(cancel.clone());
     match request.command {
-        IpcCommand::Status => {
+        IpcCommand::Handshake { .. } => Ok(json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "binary_version": env!("CARGO_PKG_VERSION"),
+            "schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+            "retiring": false,
+        })),
+        IpcCommand::Status { summary } => {
             let status = store.status("daemon")?;
+            // Read once and shared by the degraded reason and the
+            // `budget_refused` listing (the same join `daemon_status_reason`
+            // makes, without reading the refusals twice).
+            let budget_refused = store.latest_budget_refusals()?;
+            let degraded_reason = with_unapplied(
+                store_degraded_reason(store, &status, budget_refused.as_ref())?,
+                unapplied,
+            );
+            // Same shape as the CLI's `status`, including `--summary`.
+            let budget_refused_json = budget_refused.as_ref().map(|sample| {
+                if summary {
+                    json!({
+                        "total": sample.total,
+                        "shown": 0,
+                        "truncated": sample.total > 0,
+                        "paths": [],
+                    })
+                } else {
+                    json!({
+                        "total": sample.total,
+                        "shown": sample.shown.len(),
+                        "truncated": sample.truncated(),
+                        "paths": sample.shown.iter().map(|row| json!({
+                            "path": row.path,
+                            "reason": row.reason,
+                        })).collect::<Vec<_>>(),
+                    })
+                }
+            });
+            let search_index_damaged = store.search_index_damage()?.is_some();
+            let schema_outdated = false;
+            let rebuild_reason =
+                crate::rebuild_required_reason(degraded_reason.as_deref(), schema_outdated);
+            let rebuild_required = rebuild_reason.is_some();
+            let query_ready = status.latest_generation.is_some() && !search_index_damaged;
+            let source_freshness = devmap_query::contract::status_source_freshness(
+                status.source_freshness,
+                status.latest_generation,
+                degraded_reason.clone(),
+            );
             Ok(json!({
                 "generation_id": status.latest_generation,
                 "pending_count": status.pending_count,
@@ -1705,19 +1766,32 @@ pub(crate) fn dispatch_with_stacked(
                 // a daemon that reported `index_is_fresh` alone reported an
                 // empty queue as a current index. See `UnappliedEdits`.
                 "is_fresh": daemon_index_is_fresh(&status, unapplied),
-                "source_freshness": status.source_freshness,
+                "query_ready": query_ready,
+                "rebuild_required": rebuild_required,
+                "rebuild_reason": rebuild_reason,
+                "schema_outdated": schema_outdated,
+                "schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+                "expected_schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+                "host_contract_version": devmap_query::contract::HOST_CONTRACT_VERSION,
+                "source_freshness": source_freshness,
+                "source_freshness_verified": status.source_freshness,
                 "analyzer_freshness": status.analyzer_freshness,
-                "degraded_reason": daemon_status_reason(store, &status, unapplied)?,
+                "degraded_reason": degraded_reason,
                 // The commit this generation was built from, or `"unavailable"`
                 // when git could not say; `null` with no generation.
                 "head_sha": status.head_sha,
+                "search_index_damaged": store.search_index_damage()?.is_some(),
                 "delta": status.source_delta.as_ref().map(source_delta_json),
                 "quarantined_count": status.quarantined_count,
+                "quarantined_paths": status.quarantined_paths,
                 // The paths behind the numbers `degraded_reason` states
                 // (freshness, discovery refusals and the analysis status).
                 // Without them "1 refused by discovery" is a fact an operator
                 // cannot act on or check.
-                "coverage_gaps": coverage_gaps_json(&status),
+                "coverage_gaps": coverage_gaps_json_with_summary(&status, summary),
+                "policy_rule_set": status.policy_rule_set,
+                "policy_stamp_current": status.policy_stamp_current,
+                "budget_refused": budget_refused_json,
                 // Whether this generation's edges carry the evidence the
                 // resolver recorded or a reconstruction; `null` with no
                 // generation or no edges. Same owner as the CLI's `status`.
@@ -2301,15 +2375,69 @@ where
         Ok(request) => match validate_request(&request) {
             Err(error) => failure("invalid_parameters", error),
             Ok(()) => {
-                state.activity.touch();
-                dispatch_with_timeout(
-                    Arc::clone(&store),
-                    request,
-                    QUERY_TIMEOUT,
-                    devmap_query::Cancel::new(),
-                    &state.unapplied,
-                )
-                .await
+                if let IpcCommand::Handshake {
+                    client_build_id,
+                    client_binary_version,
+                    client_schema_version,
+                } = &request.command
+                {
+                    if request.version != PROTOCOL_VERSION {
+                        failure(
+                            "request_failed",
+                            format!(
+                                "unsupported protocol version {}; server requires {}",
+                                request.version, PROTOCOL_VERSION
+                            ),
+                        )
+                    } else {
+                        let binary_replaced = crate::binary_identity::should_retire_for_new_binary(
+                            state.identity.started_executable,
+                            crate::binary_identity::executable_identity(),
+                        );
+                        let build_mismatch = match (
+                            client_build_id.as_deref(),
+                            state.identity.build_id.as_deref(),
+                        ) {
+                            (Some(client), Some(server)) => client != server,
+                            _ => false,
+                        };
+                        let version_mismatch = client_binary_version
+                            .as_deref()
+                            .is_some_and(|v| v != env!("CARGO_PKG_VERSION"));
+                        let schema_mismatch = client_schema_version
+                            .is_some_and(|s| s != devmap_store::CURRENT_SCHEMA_VERSION);
+                        let retiring = state.is_retire_requested()
+                            || binary_replaced
+                            || build_mismatch
+                            || version_mismatch
+                            || schema_mismatch;
+                        if retiring {
+                            state.request_retire();
+                        }
+                        success(json!({
+                            "protocol_version": PROTOCOL_VERSION,
+                            "binary_version": env!("CARGO_PKG_VERSION"),
+                            "build_id": state.identity.build_id,
+                            "schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+                            "store_path": state
+                                .identity
+                                .store_path
+                                .as_ref()
+                                .map(|p| p.display().to_string()),
+                            "retiring": retiring,
+                        }))
+                    }
+                } else {
+                    state.activity.touch();
+                    dispatch_with_timeout(
+                        Arc::clone(&store),
+                        request,
+                        QUERY_TIMEOUT,
+                        devmap_query::Cancel::new(),
+                        &state.unapplied,
+                    )
+                    .await
+                }
             }
         },
         Err(error) => failure("invalid_request", error.to_string()),
@@ -3773,7 +3901,7 @@ mod tests {
         let store = Arc::new(Store::open_in_memory().expect("in-memory store"));
         let request = IpcRequest {
             version: PROTOCOL_VERSION,
-            command: IpcCommand::Status,
+            command: IpcCommand::Status { summary: false },
         };
         let cancel = devmap_query::Cancel::new();
 
@@ -4273,7 +4401,7 @@ mod tests {
             &store,
             IpcRequest {
                 version: PROTOCOL_VERSION,
-                command: IpcCommand::Status,
+                command: IpcCommand::Status { summary: false },
             },
             &devmap_query::Cancel::new(),
             &UnappliedEdits::default(),
@@ -4354,7 +4482,7 @@ mod tests {
             &store,
             IpcRequest {
                 version: PROTOCOL_VERSION,
-                command: IpcCommand::Status,
+                command: IpcCommand::Status { summary: false },
             },
             &devmap_query::Cancel::new(),
             &UnappliedEdits::default(),
@@ -4388,7 +4516,7 @@ mod tests {
                 store,
                 IpcRequest {
                     version: PROTOCOL_VERSION,
-                    command: IpcCommand::Status,
+                    command: IpcCommand::Status { summary: false },
                 },
                 &devmap_query::Cancel::new(),
                 &UnappliedEdits::default(),
@@ -5130,7 +5258,7 @@ mod hardening_limit_tests {
             &store,
             IpcRequest {
                 version: PROTOCOL_VERSION,
-                command: IpcCommand::Status,
+                command: IpcCommand::Status { summary: false },
             },
             &devmap_query::Cancel::new(),
             &UnappliedEdits::default(),
@@ -5205,7 +5333,7 @@ mod hardening_limit_tests {
             &store,
             IpcRequest {
                 version: PROTOCOL_VERSION,
-                command: IpcCommand::Status,
+                command: IpcCommand::Status { summary: false },
             },
             &devmap_query::Cancel::new(),
             &UnappliedEdits::default(),
@@ -5222,6 +5350,115 @@ mod hardening_limit_tests {
         );
         drop(store);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn ipc_handshake_accepts_matching_identity_and_retires_on_build_mismatch() {
+        let store = Arc::new(Store::open_in_memory().expect("in-memory store"));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let state = ServeState::with_identity(
+            ServeIdentity {
+                build_id: Some("build-aaa".to_owned()),
+                store_path: Some(std::path::PathBuf::from("/tmp/example/devmap.sqlite")),
+                started_executable: crate::binary_identity::executable_identity(),
+            },
+            Arc::clone(&notify),
+        );
+
+        async fn send_handshake(
+            req: serde_json::Value,
+            state: &ServeState,
+            store: Arc<Store>,
+        ) -> serde_json::Value {
+            let (mut client, server) = tokio::io::duplex(4096);
+            let mut line = serde_json::to_vec(&req).unwrap();
+            line.push(b'\n');
+            client.write_all(&line).await.unwrap();
+            client.shutdown().await.unwrap();
+            handle_stream_with_state(server, store, state)
+                .await
+                .expect("handshake stream must succeed");
+            let mut resp = String::new();
+            tokio::io::AsyncReadExt::read_to_string(&mut client, &mut resp)
+                .await
+                .unwrap();
+            serde_json::from_str::<serde_json::Value>(resp.trim()).unwrap()
+        }
+
+        // Matching handshake: ok, retiring=false, state not retired.
+        let matched = send_handshake(
+            json!({
+                "version": PROTOCOL_VERSION,
+                "cmd": "handshake",
+                "client_build_id": "build-aaa",
+                "client_binary_version": env!("CARGO_PKG_VERSION"),
+                "client_schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+            }),
+            &state,
+            Arc::clone(&store),
+        )
+        .await;
+        assert_eq!(matched["ok"], true, "matched handshake: {matched}");
+        assert_eq!(matched["result"]["build_id"], "build-aaa");
+        assert_eq!(
+            matched["result"]["schema_version"],
+            devmap_store::CURRENT_SCHEMA_VERSION
+        );
+        assert_eq!(matched["result"]["retiring"], false);
+        assert!(
+            !state.is_retire_requested(),
+            "matching handshake must not trigger retirement"
+        );
+
+        // Mismatched build_id: retiring=true and daemon retirement flag set.
+        let mismatched = send_handshake(
+            json!({
+                "version": PROTOCOL_VERSION,
+                "cmd": "handshake",
+                "client_build_id": "build-bbb",
+                "client_binary_version": env!("CARGO_PKG_VERSION"),
+                "client_schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+            }),
+            &state,
+            Arc::clone(&store),
+        )
+        .await;
+        assert_eq!(mismatched["ok"], true, "mismatched handshake: {mismatched}");
+        assert_eq!(mismatched["result"]["retiring"], true);
+        assert!(
+            state.is_retire_requested(),
+            "build_id mismatch must request daemon retirement"
+        );
+    }
+
+    #[test]
+    fn ipc_status_includes_cli_parity_fields() {
+        let store = Store::open_in_memory().expect("in-memory store");
+        let ipc = dispatch(
+            &store,
+            IpcRequest {
+                version: PROTOCOL_VERSION,
+                command: IpcCommand::Status { summary: false },
+            },
+            &devmap_query::Cancel::new(),
+            &UnappliedEdits::default(),
+        )
+        .unwrap();
+        for key in [
+            "search_index_damaged",
+            "quarantined_paths",
+            "policy_rule_set",
+            "policy_stamp_current",
+            "budget_refused",
+        ] {
+            assert!(
+                ipc.get(key).is_some(),
+                "IPC Status must include CLI parity field `{key}`: {ipc}"
+            );
+        }
+        assert_eq!(ipc["search_index_damaged"], false);
+        assert!(ipc["quarantined_paths"].is_array());
+        assert!(ipc["budget_refused"].is_null());
     }
 }
 

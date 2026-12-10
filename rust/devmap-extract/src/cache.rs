@@ -957,7 +957,43 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// them are removed. The grammar identity in the cache key already moves
 /// with the crate; the number moves too because the repair pass a v108 row
 /// went through no longer exists.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "109";
+///
+/// v110 adds dedicated buildfile declaration scanners (`buildfiles.rs`) for
+/// `Makefile*`/`.mk`/`.mak` targets and `.github/workflows/*.y(a)ml` jobs.
+/// Unchanged workflow YAML files cached at v109 carry zero symbols and would
+/// stay unscanned without bumping the extraction schema version.
+///
+/// v111 excludes Python `import_statement` and `import_from_statement`
+/// identifiers from `collect_non_symbol_locals` while keeping Python
+/// `delete_statement`, `match` `case_pattern`, and import+`global` rebindings
+/// as locals. Function-scoped Python imports no longer emit `LocalBinding`
+/// entries that mask member calls and attribute reads, while every local
+/// rebinding form still abstains. A v110 row carries `LocalBinding` entries
+/// for unshadowed function-scoped Python imports.
+///
+/// v112 preserves full Rust path qualifiers on `impl path::Trait for Type`
+/// heritage references (`receiver_expr`) and emits consistent full-path
+/// `TypeQualifier` records across Rust parameter, field, return, and local
+/// type positions, bumping `RUST_MACRO_FACTS_VERSION` to 3. A v111 row
+/// stripped heritage qualifiers (so `impl std::fmt::Display` arrived as bare
+/// `Display`) and omitted field/return/local `TypeQualifier` records.
+///
+/// v113 populates `Extraction::py_facts` (`pyfacts::collect`) with sorted,
+/// deduplicated Python side-table facts: local alias rebinding / multi-bound
+/// locals, attribute-read `assigned_to` links, pytest fixtures with
+/// `@pytest.mark.parametrize` overrides, and tuple-unpack / return shapes.
+/// A v112 row carries an empty `py_facts`.
+///
+/// v114 adds structured mobile extractor facts for Swift and Kotlin:
+/// `swift_type_aliases` carries structured `(name, owner, target)` records
+/// instead of bare names, Swift property-read references carry `assigned_to`,
+/// Swift closure bindings carry `element_of` for cross-file `[T]` return types,
+/// Kotlin records general `kotlin_lambda_spans`, `kotlin_fn_facts` (type
+/// parameters, `Class<T>` parameters, and function-type parameter types),
+/// `kotlin_call_type_args` (explicit type arguments and `T::class.java`
+/// arguments), `LocalBinding::lambda_param_of`, and expression-body return
+/// types for Kotlin constructor-returning functions.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "114";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
@@ -1261,6 +1297,7 @@ pub(crate) fn base_grammar_identity(language: &str) -> String {
                 "svelte",
                 tree_sitter_svelte_ng::LANGUAGE.into(),
             ),
+            #[cfg(devmap_has_vendored_grammars)]
             "vue" => (
                 "vendored/tree-sitter-vue",
                 "ce8011a",
@@ -1276,6 +1313,7 @@ pub(crate) fn base_grammar_identity(language: &str) -> String {
             // Deliberately unlinked (UNSAFE_GRAMMARS / MSVC VLAs). Fingerprint
             // must not call into a grammar that is not in the binary.
             "cobol" => return "unavailable:cobol".to_string(),
+            #[cfg(devmap_has_vendored_grammars)]
             "liquid" => (
                 "vendored/tree-sitter-liquid",
                 "depth1",
@@ -1338,6 +1376,9 @@ mod tests {
         let mut expected = Vec::new();
         let mut mismatched = Vec::new();
         for language in &languages {
+            if !cfg!(devmap_has_vendored_grammars) && matches!(*language, "vue" | "liquid") {
+                continue;
+            }
             let compiled = grammar_version_for(language);
             if compiled != format!("unavailable:{language}") {
                 expected.push(format!("    ({language:?}, {compiled:?}),"));
@@ -1408,6 +1449,9 @@ mod tests {
         ];
         let mut seen = std::collections::BTreeSet::new();
         for language in linked {
+            if !cfg!(devmap_has_vendored_grammars) && matches!(language, "vue" | "liquid") {
+                continue;
+            }
             let identity = grammar_version_for(language);
             assert!(
                 !identity.starts_with("unavailable:"),

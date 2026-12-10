@@ -143,6 +143,7 @@ pub(super) fn maybe_push_name_reference(
     {
         return;
     }
+    let receiver_expr = member_access_receiver(node, source);
     references.push(ExtractedReference {
         name,
         kind: ref_kind,
@@ -151,10 +152,16 @@ pub(super) fn maybe_push_name_reference(
         assigned_to: rust_let_bound_from_field_use(node, source)
             .or_else(|| rust_let_bound_from_type_annotation(node, source))
             .or_else(|| {
+                (lang == "swift" && ref_kind == ReferenceKind::Name && receiver_expr.is_some())
+                    .then(|| crate::langcalls::swift::swift_assignment_binding(node, source))
+                    .flatten()
+            })
+            .or_else(|| {
                 (ref_kind == ReferenceKind::Type)
                     .then(|| {
                         swift_parameter_bound_from_type(node, source)
                             .or_else(|| ts_parameter_bound_from_type(node, source))
+                            .or_else(|| ts_var_bound_from_type(node, source))
                             .or_else(|| go_var_bound_from_type(node, source))
                             .or_else(|| python_parameter_bound_from_type(node, source))
                     })
@@ -162,7 +169,7 @@ pub(super) fn maybe_push_name_reference(
             }),
         // The object half of a member access, so the resolver can tell
         // `cfg.enabled` from a bare local named `enabled`.
-        receiver_expr: member_access_receiver(node, source),
+        receiver_expr,
     });
 }
 
@@ -574,8 +581,9 @@ pub(super) fn swift_leading_dot_context(node: Node, source: &str) -> Option<Stri
             // An implicit return is the body's last expression.
             "statements"
                 if returned
-                    || parent
-                        .named_child(parent.named_child_count().checked_sub(1)?)
+                    || u32::try_from(parent.named_child_count().checked_sub(1)?)
+                        .ok()
+                        .and_then(|idx| parent.named_child(idx))
                         .is_some_and(|last| last.id() == current.id()) => {}
             "function_body" | "computed_property" | "computed_getter" => {}
             "function_declaration" => {

@@ -54,6 +54,8 @@ pub struct Neighbors {
     pub callees: Response<ResolvedEdge>,
 }
 
+pub use devmap_store::{IndexError, IndexState, RecoveryAction};
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResolutionAvailability {
     Available,
@@ -174,6 +176,13 @@ impl SourceFreshness {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Response<T> {
+    /// Machine-readable health state of the index backing this answer.
+    #[serde(default)]
+    pub index_state: IndexState,
+    /// Structured recovery action when `index_state` is not `Ready`; omitted
+    /// from JSON on healthy `Ready` answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     /// Last verified whole-tree freshness for the generation behind this
     /// answer, or an explicit unverified reason. Never infer freshness from an
     /// empty result or from `walk_incomplete` being absent.
@@ -195,6 +204,13 @@ pub struct Response<T> {
     /// form, so nothing changes for a query that ran to completion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub walk_incomplete: Option<String>,
+    /// Typed honesty caveats backing `walk_incomplete`. Empty and omitted from
+    /// JSON on clean queries so existing envelopes are unchanged.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::honesty::HonestySummary::is_empty"
+    )]
+    pub honesty: crate::honesty::HonestySummary,
     /// Something a reader of a *complete* answer should know, as distinct from
     /// `walk_incomplete`, which says the answer is partial.
     ///
@@ -305,6 +321,40 @@ pub struct Response<T> {
     /// know, and answers unscoped without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<crate::scope::ScopeReport>,
+}
+
+impl<T> Response<T> {
+    /// Attach one structured caveat and keep `walk_incomplete` in sync.
+    pub fn add_honesty_caveat(&mut self, caveat: crate::honesty::HonestyCaveat) {
+        let message = caveat.message().to_string();
+        self.honesty.push(caveat);
+        self.walk_incomplete =
+            devmap_analyze::combine_reasons(self.walk_incomplete.take(), Some(message));
+    }
+
+    /// Merge a [`crate::honesty::HonestySummary`] into this response and keep
+    /// `walk_incomplete` in sync.
+    pub fn merge_honesty(&mut self, summary: crate::honesty::HonestySummary) {
+        if summary.is_empty() {
+            return;
+        }
+        let legacy = summary.legacy_walk_incomplete();
+        self.honesty.extend(summary);
+        self.walk_incomplete = devmap_analyze::combine_reasons(self.walk_incomplete.take(), legacy);
+    }
+
+    /// Returns the structured [`crate::honesty::HonestySummary`], falling back
+    /// to wrapping `walk_incomplete` if a producer only populated the legacy
+    /// string.
+    pub fn effective_honesty(&self) -> crate::honesty::HonestySummary {
+        if !self.honesty.is_empty() {
+            return self.honesty.clone();
+        }
+        match &self.walk_incomplete {
+            Some(reason) => crate::honesty::HonestySummary::from_legacy_reason(reason),
+            None => crate::honesty::HonestySummary::default(),
+        }
+    }
 }
 
 /// The unresolved call sites that name an `impact` target. See
@@ -809,6 +859,10 @@ pub struct LiteralSite {
 /// never loaded.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LiteralReport {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     pub query: String,
     pub exact: bool,
     pub items: Vec<LiteralSite>,
@@ -981,12 +1035,20 @@ pub struct SkeletonSymbol {
 /// File signatures without bodies, budgeted like every other query envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkeletonReport {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     pub file: String,
     pub presence: SkeletonPresence,
     pub items: Vec<SkeletonSymbol>,
     pub shown: u32,
+    #[serde(default)]
+    pub hidden: u32,
     pub total: u32,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk_incomplete: Option<String>,
     pub source_freshness: SourceFreshness,
     pub resolution: ResolutionAvailability,
 }

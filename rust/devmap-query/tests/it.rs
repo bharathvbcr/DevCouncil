@@ -101,6 +101,8 @@ mod impact_names_its_unresolved_callers;
 #[cfg(feature = "parse")]
 mod incomplete_answers_say_so;
 #[cfg(feature = "parse")]
+mod index_state_envelope;
+#[cfg(feature = "parse")]
 mod literal_sites;
 #[cfg(feature = "parse")]
 mod manifest_truncation_counts;
@@ -178,6 +180,8 @@ mod unwired_is_not_import_blind;
 #[cfg(feature = "parse")]
 mod unwired_never_names_a_non_code_file;
 mod viz_projection;
+#[cfg(feature = "parse")]
+mod workspace_index_cache;
 mod workspace_registry_concurrency;
 #[cfg(feature = "parse")]
 mod workspace_search_totals;

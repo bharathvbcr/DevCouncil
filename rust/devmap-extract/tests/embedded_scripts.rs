@@ -322,6 +322,7 @@ fn a_svelte_dynamic_import_is_an_import() {
     assert_every_span_is_inside(&extraction, SOURCE);
 }
 
+#[cfg(devmap_has_vendored_grammars)]
 #[test]
 fn a_vue_script_block_declares_symbols_imports_and_calls() {
     let extraction = extract_file("src/Summary.vue", VUE);
@@ -1138,7 +1139,7 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // v107 adds the Rust lane: `method_impls` and `cfg_attr_spans` split from
     // `cfg_spans` in `RustScopeFacts` (see cache.rs).
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "109",
+        EXTRACTION_SCHEMA_VERSION, "114",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

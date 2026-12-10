@@ -10,9 +10,13 @@ use std::time::Duration;
 
 use dc_regress::blast::{
     blast_change_with_program, owners_for_paths_with_program, TestSignal, OWNER_COMMIT_CAP,
+    OWNER_PATH_CHUNK_SIZE,
 };
 use dc_regress::change::{ChangeSet, ChangeStatus, ChangedRange, FileChange};
-use dc_regress::{AffectedTestFile, BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, Unavailable};
+use dc_regress::{
+    AffectedTestFile, BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, Unavailable,
+    WalkCompleteness,
+};
 
 static SEQUENCE: AtomicU32 = AtomicU32::new(0);
 
@@ -67,14 +71,23 @@ impl CodeGraph for FakeGraph {
             self.basis.clone().unwrap_or(BlobIdentity::Unknown),
         )
     }
-    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, bool) {
-        (Vec::new(), false)
+    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, WalkCompleteness) {
+        (Vec::new(), WalkCompleteness::Complete)
     }
-    fn impacted(&self, _seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, bool) {
-        (Vec::new(), false)
+    fn impacted(&self, _seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, WalkCompleteness) {
+        (Vec::new(), WalkCompleteness::Complete)
     }
-    fn affected_tests(&self, _seeds: &[String], _depth: u32) -> (Vec<AffectedTestFile>, bool) {
-        (self.tests.clone(), self.tests_incomplete)
+    fn affected_tests(
+        &self,
+        _seeds: &[String],
+        _depth: u32,
+    ) -> (Vec<AffectedTestFile>, WalkCompleteness) {
+        let completeness = if self.tests_incomplete {
+            WalkCompleteness::incomplete("unmatched target in affected-tests walk")
+        } else {
+            WalkCompleteness::Complete
+        };
+        (self.tests.clone(), completeness)
     }
     fn resolve_symptom(&self, _symptom: &str) -> Vec<String> {
         Vec::new()
@@ -201,8 +214,12 @@ fn a_timeout_after_one_path_keeps_partial_owners_and_is_incomplete() {
     git(&root, &["config", "user.name", "Ada"]);
     git(&root, &["config", "user.email", "ada@example.com"]);
     std::fs::create_dir_all(root.join("src")).unwrap();
-    std::fs::write(root.join("src/a.rs"), "fn a() {}\n").unwrap();
-    std::fs::write(root.join("src/b.rs"), "fn b() {}\n").unwrap();
+    let mut paths: Vec<String> = Vec::with_capacity(OWNER_PATH_CHUNK_SIZE + 1);
+    for i in 0..=OWNER_PATH_CHUNK_SIZE {
+        let rel = format!("src/f_{i}.rs");
+        std::fs::write(root.join(&rel), format!("fn f_{i}() {{}}\n")).unwrap();
+        paths.push(rel);
+    }
     git(&root, &["add", "-A"]);
     git(&root, &["commit", "-m", "base", "--no-gpg-sign"]);
 
@@ -223,18 +240,100 @@ fn a_timeout_after_one_path_keeps_partial_owners_and_is_incomplete() {
     let (owners, gaps) = owners_for_paths_with_program(
         stub.as_os_str(),
         &root,
-        &["src/a.rs".into(), "src/b.rs".into()],
+        &paths,
         OWNER_COMMIT_CAP,
         Duration::from_millis(400),
     );
     assert!(
         owners.iter().any(|o| o.email == "ada@example.com"),
-        "the first path's owners must survive the later timeout: {owners:?}"
+        "the first chunk's owners must survive the later timeout: {owners:?}"
     );
     assert!(
         gaps.iter()
             .any(|g| matches!(g, Unavailable::OwnersUnavailable { .. })),
         "the timeout must be named, so complete stays false: {gaps:?}"
+    );
+}
+
+/// Multiple changed paths are queried in chunked multi-path `git log`
+/// invocations rather than spawning one subprocess per file, while returning
+/// every distinct author across all chunks.
+#[cfg(unix)]
+#[test]
+fn owners_for_paths_batches_git_log_across_chunks_with_parity() {
+    let root = temp_root("chunked-parity");
+    git(&root, &["init", "--initial-branch=main"]);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+
+    let total_paths = OWNER_PATH_CHUNK_SIZE + 5;
+    let mut paths = Vec::with_capacity(total_paths);
+    for i in 0..total_paths {
+        let rel = format!("src/mod_{i}.rs");
+        std::fs::write(root.join(&rel), format!("pub fn f_{i}() {{}}\n")).unwrap();
+        let (author_name, author_email) = if i % 2 == 0 {
+            ("Ada", "ada@example.com")
+        } else {
+            ("Grace", "grace@example.com")
+        };
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["add", "--", &rel])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .expect("git add");
+        assert!(out.status.success());
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["commit", "-q", "-m", &format!("add {rel}"), "--no-gpg-sign"])
+            .env("GIT_AUTHOR_NAME", author_name)
+            .env("GIT_AUTHOR_EMAIL", author_email)
+            .env("GIT_COMMITTER_NAME", author_name)
+            .env("GIT_COMMITTER_EMAIL", author_email)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .expect("git commit");
+        assert!(out.status.success());
+        paths.push(rel);
+    }
+
+    let counter = root.join("log-count");
+    let stub = root.join("counting-git");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = format!(
+            "#!/bin/sh\nCOUNTER=\"{}\"\nis_log=0\nfor a in \"$@\"; do\n  [ \"$a\" = log ] && is_log=1\ndone\nif [ \"$is_log\" = 1 ]; then\n  n=$(cat \"$COUNTER\" 2>/dev/null || echo 0)\n  n=$((n+1))\n  echo \"$n\" > \"$COUNTER\"\nfi\nexec git \"$@\"\n",
+            counter.display()
+        );
+        std::fs::write(&stub, script).unwrap();
+        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub, perms).unwrap();
+    }
+
+    let (owners, gaps) = owners_for_paths_with_program(
+        stub.as_os_str(),
+        &root,
+        &paths,
+        OWNER_COMMIT_CAP,
+        Duration::from_secs(10),
+    );
+    assert!(gaps.is_empty(), "unexpected owner gaps: {gaps:?}");
+    let emails: Vec<&str> = owners.iter().map(|o| o.email.as_str()).collect();
+    assert_eq!(emails, vec!["ada@example.com", "grace@example.com"]);
+
+    let invocations: usize = std::fs::read_to_string(&counter)
+        .expect("counter written")
+        .trim()
+        .parse()
+        .expect("numeric counter");
+    let expected_chunks = total_paths.div_ceil(OWNER_PATH_CHUNK_SIZE);
+    assert_eq!(
+        invocations, expected_chunks,
+        "expected {expected_chunks} chunked git log calls for {total_paths} paths, got {invocations}"
     );
 }
 
@@ -366,10 +465,13 @@ fn an_incomplete_test_walk_is_unavailable_on_the_report() {
         3,
     );
     assert!(
-        report
-            .unavailable
-            .iter()
-            .any(|u| matches!(u, Unavailable::AffectedTestsIncomplete { .. })),
+        report.unavailable.iter().any(|u| matches!(
+            u,
+            Unavailable::AffectedTestsIncomplete {
+                reason: Some(reason),
+                ..
+            } if reason.contains("unmatched target in affected-tests walk")
+        )),
         "{report:#?}"
     );
     let src = report

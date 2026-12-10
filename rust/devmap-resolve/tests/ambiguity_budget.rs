@@ -36,7 +36,7 @@ fn repeated_ambiguity_shares_one_candidate_allocation() {
     let lists: Vec<_> = result
         .unresolved
         .iter()
-        .filter_map(|row| match &row.resolution {
+        .filter_map(|row| match row.resolution.as_ref() {
             Resolution::AmbiguousGlobal { candidates, .. } => Some(candidates),
             _ => None,
         })
@@ -118,7 +118,7 @@ fn many_sites_naming_one_list_are_charged_for_one_list() {
     let rows: Vec<_> = result
         .unresolved
         .iter()
-        .filter_map(|row| match &row.resolution {
+        .filter_map(|row| match row.resolution.as_ref() {
             Resolution::AmbiguousGlobal { candidates, .. } => Some(candidates),
             _ => None,
         })
@@ -135,7 +135,7 @@ fn capped_rows(result: &devmap_resolve::model::ResolutionResult) -> Vec<&Resolut
     result
         .unresolved
         .iter()
-        .map(|row| &row.resolution)
+        .map(|row| row.resolution.as_ref())
         .filter(|resolution| matches!(resolution, Resolution::CappedGlobal { .. }))
         .collect()
 }
@@ -322,7 +322,7 @@ fn ordinary_candidate_names_do_not_pay_for_escape_sequences() {
     let ambiguous: Vec<_> = result
         .unresolved
         .iter()
-        .filter_map(|row| match &row.resolution {
+        .filter_map(|row| match row.resolution.as_ref() {
             Resolution::AmbiguousGlobal { candidates, .. } => Some(candidates),
             _ => None,
         })
@@ -358,13 +358,13 @@ fn candidate_cache_preserves_go_private_visibility() {
     let rows: Vec<_> = result
         .unresolved
         .iter()
-        .filter(|row| matches!(row.resolution, Resolution::AmbiguousGlobal { .. }))
+        .filter(|row| matches!(row.resolution.as_ref(), Resolution::AmbiguousGlobal { .. }))
         .collect();
     // Two packages, one bare call each: one site per package.
     assert_eq!(rows.len(), 2);
     for row in rows {
         let package = row.source_file.split('/').next().unwrap();
-        let Resolution::AmbiguousGlobal { candidates, .. } = &row.resolution else {
+        let Resolution::AmbiguousGlobal { candidates, .. } = row.resolution.as_ref() else {
             unreachable!()
         };
         assert_eq!(candidates.len(), 2);
@@ -410,20 +410,11 @@ fn zero_budgets_degrade_everything_without_panicking_or_inventing_edges() {
 fn a_zero_budget_loses_the_unique_name_edge_and_the_gap_names_it() {
     use devmap_extract::model::EdgeKind;
     let mut inputs = fixture(40, 3);
-    inputs.push(extract_file("solo.py", "def solo(): pass\n"));
-    let caller = inputs
-        .iter_mut()
-        .find(|ext| ext.file_path == "caller_a.py")
-        .unwrap();
-    caller.calls.push(ExtractedCall {
-        caller_symbol: Some("caller_a.py::run".into()),
-        callee_name: "solo".into(),
-        receiver_expr: None,
-        span: Span {
-            start_byte: 99,
-            end_byte: 100,
-        },
-    });
+    inputs.push(extract_file("solo.js", "function solo() {}\n"));
+    inputs.push(extract_file(
+        "caller_solo.js",
+        "function run() { solo(); }\n",
+    ));
     let mut resolver = Resolver::new();
     resolver.index_extractions(&inputs);
     let solo_edges = |result: &devmap_resolve::model::ResolutionResult| {
@@ -431,7 +422,7 @@ fn a_zero_budget_loses_the_unique_name_edge_and_the_gap_names_it() {
             .edges
             .iter()
             .filter(|edge| {
-                edge.edge_kind == EdgeKind::Calls && edge.target_symbol == "solo.py::solo"
+                edge.edge_kind == EdgeKind::Calls && edge.target_symbol == "solo.js::solo"
             })
             .count()
     };
@@ -526,7 +517,7 @@ fn a_truncation_that_drops_nothing_stays_ambiguous_and_records_no_gap() {
     let ambiguous: Vec<_> = result
         .unresolved
         .iter()
-        .filter_map(|row| match &row.resolution {
+        .filter_map(|row| match row.resolution.as_ref() {
             Resolution::AmbiguousGlobal { candidates, .. } => Some(candidates.len()),
             _ => None,
         })

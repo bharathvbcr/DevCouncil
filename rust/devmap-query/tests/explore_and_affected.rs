@@ -783,3 +783,168 @@ fn layered_impact_samples_its_seeds_like_affected() {
         WIDE_SEEDS - answer.blast_radius.seeds.len() as u64
     );
 }
+
+fn build_parity_store(root: &Path, files: &[(&str, &str)]) -> Store {
+    let mut extractions = Vec::new();
+    for (path, body) in files {
+        let full = root.join(path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&full, body).unwrap();
+        extractions.push(extract_file(path, body));
+    }
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    let store = Store::open(root.join("index.sqlite")).unwrap();
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .unwrap();
+    store
+}
+
+/// Batched attribution gap lookups in `explore_once` produce the exact same
+/// `walk_incomplete` notes on every definition's callers and callees as
+/// individual `impact`/`trace` traversals of each definition.
+#[test]
+fn batched_explore_once_preserves_per_definition_attribution_gap_notes() {
+    let root = scratch("batched-explore-parity");
+    let store = build_parity_store(
+        &root,
+        &[
+            (
+                "alpha.py",
+                "def shared_work(obj):\n    obj.mystery_call()\n    return 1\n\ndef caller_a():\n    return shared_work(None)\n",
+            ),
+            (
+                "beta.py",
+                "def shared_work(x):\n    return helper(x)\n\ndef helper(v):\n    return v\n\ndef mystery_call():\n    return 2\n\ndef dynamic_caller(f):\n    f.shared_work()\n",
+            ),
+        ],
+    );
+    let engine = StoreQueryEngine::new(&store);
+    let report = engine.explore("shared_work", 10, 4000, 0.0, 2).unwrap();
+    assert_eq!(
+        report.definitions.items.len(),
+        2,
+        "both definitions of shared_work should be explored"
+    );
+    let per_dir = report.budget.edges_per_direction;
+    for def in &report.definitions.items {
+        let single_callees = engine
+            .trace(Request {
+                query: def.id.clone(),
+                token_budget: per_dir,
+                min_confidence: 0.0,
+                max_depth: 1,
+            })
+            .unwrap();
+        assert_eq!(
+            def.callees.walk_incomplete, single_callees.walk_incomplete,
+            "batched explore_once callees walk_incomplete drifted for {}",
+            def.id
+        );
+        let batched_targets: Vec<&str> = def
+            .callees
+            .items
+            .iter()
+            .map(|e| e.target_symbol.as_str())
+            .collect();
+        let single_targets: Vec<&str> = single_callees
+            .items
+            .iter()
+            .map(|e| e.target_symbol.as_str())
+            .collect();
+        assert_eq!(batched_targets, single_targets);
+    }
+}
+
+/// Multi-seed `impact_layered_many` unions inbound reachability across all
+/// seeds in one `blast_walk` and preserves unmatched target reporting.
+#[test]
+fn impact_layered_many_matches_unioned_single_seed_walks() {
+    let root = scratch("impact-layered-many-parity");
+    let store = build_parity_store(
+        &root,
+        &[
+            (
+                "core.py",
+                "def leaf_a():\n    return 1\n\ndef leaf_b():\n    return 2\n",
+            ),
+            (
+                "mid.py",
+                "from core import leaf_a, leaf_b\n\ndef mid_a():\n    return leaf_a()\n\ndef mid_both():\n    return leaf_a() + leaf_b()\n",
+            ),
+            (
+                "top.py",
+                "from mid import mid_a, mid_both\n\ndef entry():\n    return mid_a() + mid_both()\n",
+            ),
+        ],
+    );
+    let engine = StoreQueryEngine::new(&store);
+    let seeds = vec![
+        "core.py::leaf_a".to_string(),
+        "core.py::leaf_b".to_string(),
+        "core.py::no_such_symbol".to_string(),
+    ];
+    let many = engine.impact_layered_many(&seeds, 8000, 0.0, 3).unwrap();
+    assert_eq!(
+        many.blast_radius.unmatched_targets,
+        vec!["core.py::no_such_symbol".to_string()]
+    );
+    let reached: std::collections::BTreeSet<String> = many
+        .blast_radius
+        .layers
+        .items
+        .iter()
+        .flat_map(|layer| layer.nodes.iter().cloned())
+        .collect();
+    assert!(reached.contains("mid.py::mid_a"), "reached: {reached:?}");
+    assert!(reached.contains("mid.py::mid_both"), "reached: {reached:?}");
+    assert!(reached.contains("top.py::entry"), "reached: {reached:?}");
+}
+
+/// `affected_tests_with_symbols` with preloaded `latest_test_entry_symbols`
+/// returns the exact same report as `affected_tests`.
+#[test]
+fn affected_tests_with_symbols_matches_affected_tests() {
+    let root = scratch("hoisted-affected-tests-parity");
+    let store = build_parity_store(
+        &root,
+        &[
+            ("core.py", "def compute():\n    return 42\n"),
+            (
+                "tests/test_core.py",
+                "from core import compute\n\ndef test_compute():\n    assert compute() == 42\n",
+            ),
+        ],
+    );
+    let engine = StoreQueryEngine::new(&store);
+    let targets = vec!["core.py::compute".to_string()];
+    let direct = engine.affected_tests(&targets, 4000, 0.0, 3).unwrap();
+    let preloaded = engine.latest_test_entry_symbols().unwrap();
+    let hoisted = engine
+        .affected_tests_with_symbols(&targets, 4000, 0.0, 3, &preloaded)
+        .unwrap();
+    assert_eq!(hoisted.tests.items.len(), direct.tests.items.len());
+    assert_eq!(
+        hoisted
+            .tests
+            .items
+            .iter()
+            .map(|t| (&t.path, t.depth))
+            .collect::<Vec<_>>(),
+        direct
+            .tests
+            .items
+            .iter()
+            .map(|t| (&t.path, t.depth))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        hoisted.blast_radius.total_impacted,
+        direct.blast_radius.total_impacted
+    );
+}

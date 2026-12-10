@@ -273,3 +273,92 @@ fn a_workspace_search_refuses_a_symlinked_store() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// `workspace list`, `federate status`, and `federate impact` default to
+/// `Freshness::GenerationOnly` (reporting SQLite counts without walking each
+/// working tree) and walk the working tree when `--check-freshness` is passed.
+#[test]
+fn cli_workspace_list_and_federate_default_to_generation_only_and_honor_check_freshness() {
+    let base = scratch("check-freshness");
+    let sib = sibling(&base);
+    let host = base.join("host");
+    std::fs::create_dir_all(&host).unwrap();
+    git(&host, &["init", "-q"]);
+    devmap(
+        &host,
+        &["workspace", "add", sib.to_str().unwrap(), "--name", "sib"],
+    );
+
+    // Edit a tracked source file in `sib` without rebuilding its store.
+    std::fs::write(
+        sib.join("lib.go"),
+        "package sib\n\nfunc RunLib() int { return 999 }\n",
+    )
+    .unwrap();
+
+    // Default (`Freshness::GenerationOnly`): counts are populated and the
+    // unwatched working-tree edit is not flagged as stale.
+    let list_fast = devmap(&host, &["workspace", "list"]);
+    let list_row = list_fast["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "sib")
+        .unwrap();
+    assert_eq!(list_row["healthy"], true, "{list_fast:#}");
+    assert!(
+        list_row["symbols"].as_u64().unwrap_or(0) > 0,
+        "GenerationOnly workspace list must still report symbol counts: {list_fast:#}"
+    );
+
+    let status_fast = devmap(&host, &["federate", "status"]);
+    assert_eq!(
+        repo_row(&status_fast, "sib")["healthy"],
+        true,
+        "{status_fast:#}"
+    );
+    assert!(
+        repo_row(&status_fast, "sib")["symbols"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "GenerationOnly federate status must still report symbol counts: {status_fast:#}"
+    );
+
+    let impact_fast = devmap(&host, &["federate", "impact", "RunLib"]);
+    assert!(
+        impact_fast["repos_degraded"].as_array().unwrap().is_empty(),
+        "GenerationOnly federate impact should not walk working tree: {impact_fast:#}"
+    );
+
+    // Opt-in `--check-freshness` (`Freshness::WalkTree`): detects the unwatched
+    // working-tree edit on all three commands.
+    let list_walk = devmap(&host, &["workspace", "list", "--check-freshness"]);
+    let list_walk_row = list_walk["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "sib")
+        .unwrap();
+    assert_eq!(list_walk_row["healthy"], false, "{list_walk:#}");
+
+    let status_walk = devmap(&host, &["federate", "status", "--check-freshness"]);
+    assert_eq!(
+        repo_row(&status_walk, "sib")["healthy"],
+        false,
+        "{status_walk:#}"
+    );
+    assert_eq!(status_walk["walk_incomplete"], true, "{status_walk:#}");
+
+    let impact_walk = devmap(
+        &host,
+        &["federate", "impact", "RunLib", "--check-freshness"],
+    );
+    assert_eq!(impact_walk["walk_incomplete"], true, "{impact_walk:#}");
+    assert!(
+        !impact_walk["repos_degraded"].as_array().unwrap().is_empty(),
+        "WalkTree federate impact must surface stale working tree: {impact_walk:#}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

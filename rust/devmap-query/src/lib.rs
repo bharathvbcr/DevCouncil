@@ -13,6 +13,7 @@ pub mod bounded;
 pub mod cancel;
 pub mod cas;
 pub mod code_graph;
+pub mod contract;
 pub mod cypher;
 pub mod digest;
 pub mod doc_drift;
@@ -23,6 +24,7 @@ pub mod export;
 pub mod federate;
 pub mod freshness;
 pub mod guides;
+pub mod honesty;
 pub mod host;
 pub mod hygiene;
 pub mod inventory;
@@ -46,11 +48,13 @@ pub mod semantic;
 pub mod viz;
 pub mod workspace;
 pub mod workspace_answer;
+pub mod workspace_index;
 
 // Embedder facade: a host that depends on `devmap-query` should not need a
 // second path dependency merely to name the Store accepted by
 // `StoreQueryEngine`, or to resolve the canonical store path. These re-export
 // the exact crate instances used here.
+pub use devmap_analyze;
 pub use devmap_extract::paths;
 pub use devmap_store;
 
@@ -82,11 +86,13 @@ pub use escape::{html_escape, render_symbol_label};
 pub use evidence::{EvidenceFile, EvidencePack, EvidenceRole, EvidenceUnit};
 pub use federate::{
     federate_impact, federate_impact_in, federate_impact_with_opts, federate_status,
-    federate_status_with_opts, FederateOptions, FederatedDefinition, FederatedDegradedRepo,
-    FederatedHitKind, FederatedImpactHit, FederatedImpactReport, FederatedRepoSpec,
-    FederatedRepoStatus, FederatedStatusReport, FederatedWorkspaceManifest, Freshness,
-    OpenedWorkspace, RootConfinement, WorkspaceBound, DEFAULT_FEDERATE_LIMIT, MAX_FEDERATE_LIMIT,
+    federate_status_in, federate_status_with_opts, FederateOptions, FederatedDefinition,
+    FederatedDegradedRepo, FederatedHitKind, FederatedImpactHit, FederatedImpactReport,
+    FederatedRepoSpec, FederatedRepoStatus, FederatedStatusReport, FederatedWorkspaceManifest,
+    Freshness, OpenedWorkspace, RootConfinement, WorkspaceBound, DEFAULT_FEDERATE_LIMIT,
+    MAX_FEDERATE_LIMIT,
 };
+pub use honesty::{HonestyCategory, HonestyCaveat, HonestySeverity, HonestySummary};
 pub use lean_tcb::{
     analyze_lean_tcb, audit_lean_tcb_tree, audit_lean_tcb_tree_with_mode, LeanKernelMode,
     LeanTcbDeclaration, LeanTcbFileAudit, LeanTcbFileDeclaration, LeanTcbFileHole, LeanTcbHole,
@@ -110,6 +116,10 @@ pub use stacked::{
     refuse_legacy_base_store_ref, seed_derived_artifacts_and_reuse_caches, BaseKey, BaseManifest,
     FileRecord, GcBasesReport, StackLease, StackedStatus, StackedStore, StackedSyncReport,
     SyncTarget, DEFAULT_REBASE_DELTA_BYTES, DEFAULT_REBASE_DIRTY_FILES, STACK_FORMAT_VERSION,
+};
+pub use workspace_index::{
+    sync_workspace_index, workspace_index_path, WorkspaceSyncReport, WORKSPACE_INDEX_FILENAME,
+    WORKSPACE_INDEX_SCHEMA_VERSION,
 };
 
 pub use cas::{blake3_hash, CasAstStore, CAS_TOMBSTONE};

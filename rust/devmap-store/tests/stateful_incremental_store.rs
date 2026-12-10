@@ -399,25 +399,40 @@ fn cold_build_snapshot(
     canonical_snapshot(&store, ":memory:", deleted_symbols)
 }
 
-/// Mirror `commands/build.rs::affected_closure` so `SaveGenFullSlice` exercises
-/// `Resolver::resolve_all_with_limits_reusing` under the production soundness
-/// contract.
-fn compute_affected_closure(
+/// Mirror `commands/build.rs::changed_file_state` so `SaveGenFullSlice`
+/// exercises `Resolver::resolve_all_with_limits_reusing` and index-dependency
+/// validation under the production soundness contract.
+struct ChangedFileState {
+    changed: BTreeSet<String>,
+    can_reuse: bool,
+    can_narrow_write: bool,
+}
+
+fn changed_file_state(
     store: &Store,
     extractions: &[Extraction],
-) -> Result<Option<BTreeSet<String>>, String> {
+) -> Result<ChangedFileState, String> {
     let previous_hashes = store
         .latest_file_hashes()
         .map_err(|e| format!("latest_file_hashes: {e}"))?;
-    if previous_hashes.is_empty() || previous_hashes.len() != extractions.len() {
-        return Ok(None);
+    if previous_hashes.is_empty() {
+        return Ok(ChangedFileState {
+            changed: BTreeSet::new(),
+            can_reuse: false,
+            can_narrow_write: false,
+        });
     }
     if !store
         .latest_generation_payload_is_current()
         .map_err(|e| format!("latest_generation_payload_is_current: {e}"))?
     {
-        return Ok(None);
+        return Ok(ChangedFileState {
+            changed: BTreeSet::new(),
+            can_reuse: false,
+            can_narrow_write: false,
+        });
     }
+    let mut same_file_set = previous_hashes.len() == extractions.len();
     let mut changed = BTreeSet::new();
     for ext in extractions {
         match previous_hashes.get(&ext.file_path) {
@@ -425,7 +440,10 @@ fn compute_affected_closure(
             Some(_) => {
                 changed.insert(ext.file_path.clone());
             }
-            None => return Ok(None),
+            None => {
+                same_file_set = false;
+                changed.insert(ext.file_path.clone());
+            }
         }
     }
     for path in store
@@ -436,64 +454,11 @@ fn compute_affected_closure(
             changed.insert(path);
         }
     }
-    if changed.is_empty() {
-        return Ok(Some(BTreeSet::new()));
-    }
-
-    let previous_symbols = store
-        .latest_symbol_names_by_file()
-        .map_err(|e| format!("latest_symbol_names_by_file: {e}"))?;
-    let mut changed_names = BTreeSet::new();
-    let mut current_symbols: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for ext in extractions {
-        current_symbols.insert(
-            ext.file_path.as_str(),
-            ext.symbols.iter().map(|s| s.name.as_str()).collect(),
-        );
-    }
-    let empty_before = BTreeSet::new();
-    for file in &changed {
-        let before = previous_symbols.get(file).unwrap_or(&empty_before);
-        let after = current_symbols
-            .get(file.as_str())
-            .cloned()
-            .unwrap_or_default();
-        for name in before {
-            if !after.contains(name.as_str()) {
-                changed_names.insert(name.clone());
-            }
-        }
-        for name in after {
-            if !before.contains(name) {
-                changed_names.insert(name.to_string());
-            }
-        }
-    }
-
-    let mut affected = changed;
-    if !changed_names.is_empty() {
-        for ext in extractions {
-            if affected.contains(&ext.file_path) {
-                continue;
-            }
-            let mentions = ext
-                .calls
-                .iter()
-                .any(|c| changed_names.contains(&c.callee_name))
-                || ext
-                    .references
-                    .iter()
-                    .any(|r| changed_names.contains(&r.name))
-                || ext
-                    .imports
-                    .iter()
-                    .any(|imp| imp.imported_names.iter().any(|n| changed_names.contains(n)));
-            if mentions {
-                affected.insert(ext.file_path.clone());
-            }
-        }
-    }
-    Ok(Some(affected))
+    Ok(ChangedFileState {
+        changed,
+        can_reuse: true,
+        can_narrow_write: same_file_set,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -798,11 +763,14 @@ impl HarnessState {
                     .map(|(p, body)| extract_file(p, body))
                     .collect();
 
-                let closure = match compute_affected_closure(&self.store, &extractions) {
-                    Ok(c) => c,
+                let mut resolver = Resolver::new();
+                resolver.index_extractions(&extractions);
+
+                let change_state = match changed_file_state(&self.store, &extractions) {
+                    Ok(s) => s,
                     Err(e) => {
                         return StepOutcome::CheckFailed(CheckFailure::new(
-                            "affected_closure",
+                            "changed_file_state",
                             act_name,
                             e,
                         ));
@@ -820,28 +788,29 @@ impl HarnessState {
                     }
                 };
                 let mut reusable: BTreeMap<String, ReusedFileResolution> = BTreeMap::new();
-                if let Some(ref affected_set) = closure {
-                    if self.reuse_bound_generation == latest_gen && latest_gen.is_some() {
-                        for ext in &extractions {
-                            if affected_set.contains(&ext.file_path) {
-                                continue;
-                            }
-                            if let Some(entry) = self.reuse_cache.get(&ext.file_path) {
-                                if entry.content_hash == ext.content_hash {
-                                    reusable.insert(ext.file_path.clone(), entry.clone());
-                                }
+                if change_state.can_reuse
+                    && self.reuse_bound_generation == latest_gen
+                    && latest_gen.is_some()
+                {
+                    for ext in &extractions {
+                        if change_state.changed.contains(&ext.file_path) {
+                            continue;
+                        }
+                        if let Some(entry) = self.reuse_cache.get(&ext.file_path) {
+                            if entry.content_hash == ext.content_hash
+                                && resolver.dependencies_match(&entry.index_deps)
+                            {
+                                reusable.insert(ext.file_path.clone(), entry.clone());
                             }
                         }
                     }
                 }
                 let reused_count = reusable.len();
 
-                let mut resolver = Resolver::new();
-                resolver.index_extractions(&extractions);
                 let outcome = match resolver.resolve_all_with_limits_reusing(
                     &extractions,
                     ResolutionLimits::default(),
-                    &reusable,
+                    reusable,
                 ) {
                     Ok(o) => o,
                     Err(e) => {
@@ -854,9 +823,13 @@ impl HarnessState {
                 };
 
                 let analysis = analyze(&extractions, &outcome.result);
-                let (affected_paths, deleted_paths) = match closure {
-                    Some(ref set) if !set.is_empty() => (set.iter().cloned().collect(), Vec::new()),
-                    _ => (Vec::new(), self.deleted_paths.iter().cloned().collect()),
+                let (affected_paths, deleted_paths) = if change_state.can_narrow_write
+                    && !reusable.is_empty()
+                    && !outcome.produced.is_empty()
+                {
+                    (outcome.produced.keys().cloned().collect(), Vec::new())
+                } else {
+                    (Vec::new(), self.deleted_paths.iter().cloned().collect())
                 };
 
                 let opts = GenerationWriteOpts {
@@ -883,7 +856,7 @@ impl HarnessState {
                 };
 
                 // Update reuse cache to reflect the newly committed generation.
-                if reusable.is_empty() {
+                if reused_count == 0 {
                     self.reuse_cache = outcome.produced;
                 } else {
                     self.reuse_cache

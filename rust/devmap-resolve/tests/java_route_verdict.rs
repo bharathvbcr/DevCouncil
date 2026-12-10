@@ -73,7 +73,7 @@ fn reasons(result: &ResolutionResult) -> Vec<String> {
     result
         .unresolved
         .iter()
-        .filter_map(|row| match &row.resolution {
+        .filter_map(|row| match row.resolution.as_ref() {
             Resolution::Unresolved { reason } if reason.starts_with("java:") => {
                 Some(reason.clone())
             }

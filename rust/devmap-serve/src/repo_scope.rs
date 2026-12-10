@@ -9,11 +9,11 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use devmap_store::Store;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::root_resolve::validate_repo_path;
 
@@ -99,11 +99,12 @@ impl RepositoryRef {
     }
 
     pub fn to_json(&self) -> Value {
-        json!({
-            "root": self.root.display().to_string(),
-            "store": self.store.display().to_string(),
-            "resolved_from": self.resolved_from,
-        })
+        devmap_query::contract::RepositoryAttribution::new(
+            self.root.display().to_string(),
+            self.store.display().to_string(),
+            self.resolved_from,
+        )
+        .to_json()
     }
 }
 
@@ -354,6 +355,25 @@ impl IdleSweeper {
             .ok()?;
         Some(Self { _stop: stop })
     }
+
+    /// Background sweeper for a [`LaneLru`], dropping idle stacked lanes after
+    /// [`STORE_IDLE_TTL`] outside the cache lock.
+    pub fn start_lanes(cache: Weak<Mutex<LaneLru>>, every: Duration) -> Option<Self> {
+        let (stop, stopped) = mpsc::channel::<()>();
+        std::thread::Builder::new()
+            .name("devmap-lane-idle-sweep".into())
+            .spawn(move || {
+                while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(every) {
+                    let Some(cache) = cache.upgrade() else {
+                        return;
+                    };
+                    let idle = crate::lock_recover(&cache).evict_idle();
+                    drop(idle);
+                }
+            })
+            .ok()?;
+        Some(Self { _stop: stop })
+    }
 }
 
 pub fn canonicalize_path(path: &Path) -> PathBuf {
@@ -477,23 +497,339 @@ pub fn error_chain(error: &dyn std::error::Error) -> String {
     parts.join(": ")
 }
 
-/// The stacked lane at `attr_root`, opened for one call, if the worktree holds
-/// a lease.
+/// File identity, byte length, and modification time of one file on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    identity: StoreFileIdentity,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileStamp {
+    pub fn of(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path)
+            .ok()
+            .filter(std::fs::Metadata::is_file)?;
+        Some(Self {
+            identity: StoreFileIdentity::of(&metadata, path),
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
+}
+
+/// Filesystem state of every file that backs a stacked worktree lane:
+/// `stack_lease.json`, `stack/base.sqlite`, `delta.sqlite`, and
+/// `delta.sqlite-wal`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneFileStamp {
+    lease: FileStamp,
+    base: FileStamp,
+    delta: Option<FileStamp>,
+    delta_wal: Option<FileStamp>,
+}
+
+impl LaneFileStamp {
+    /// Capture the current stamp for `worktree_root`, or `None` if no valid
+    /// leased lane exists (including when a standalone `devmap.sqlite` sits
+    /// beside a stale lease).
+    pub fn capture(worktree_root: &Path) -> Option<Self> {
+        if devmap_extract::paths::store_path(worktree_root).is_file() {
+            return None;
+        }
+        let lease_path = devmap_extract::paths::stack_lease_path(worktree_root);
+        let lease = FileStamp::of(&lease_path)?;
+        let base_path = lease_path.parent()?.join("stack").join("base.sqlite");
+        let base = FileStamp::of(&base_path)?;
+        let delta_path = devmap_extract::paths::stack_delta_path(worktree_root);
+        let delta = FileStamp::of(&delta_path);
+        let mut wal_name = delta_path.as_os_str().to_owned();
+        wal_name.push("-wal");
+        let delta_wal = FileStamp::of(Path::new(&wal_name));
+        Some(Self {
+            lease,
+            base,
+            delta,
+            delta_wal,
+        })
+    }
+}
+
+/// What a [`LaneLru`] lookup found.
+pub enum LaneCacheLookup {
+    /// The cached stacked lane is still valid on disk and in SQLite.
+    Hit(Arc<devmap_query::stacked::StackedStore>),
+    /// An entry existed, but one of its backing files or `PRAGMA data_version`
+    /// changed or disappeared; returned so the caller drops it outside the lock.
+    Evicted(Arc<devmap_query::stacked::StackedStore>),
+    /// No cached entry for this worktree root.
+    Miss,
+}
+
+struct LaneEntry {
+    key: PathBuf,
+    stacked: Arc<devmap_query::stacked::StackedStore>,
+    file_stamp: LaneFileStamp,
+    base_data_version: i64,
+    delta_data_version: Option<i64>,
+    last_used: Instant,
+}
+
+/// Bounded, idle-evicting LRU of read-only stacked worktree lanes, keyed by
+/// canonical worktree root and modeled on [`StoreLru`].
+pub struct LaneLru {
+    entries: Vec<LaneEntry>,
+    clock: Clock,
+}
+
+impl Default for LaneLru {
+    fn default() -> Self {
+        Self::with_clock(system_clock())
+    }
+}
+
+impl LaneLru {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_clock(clock: Clock) -> Self {
+        Self {
+            entries: Vec::new(),
+            clock,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Look up `key` and validate it against `LaneFileStamp` (`stack_lease.json`,
+    /// `base.sqlite`, `delta.sqlite`, `delta.sqlite-wal`) and SQLite's
+    /// `PRAGMA data_version` on both `base.sqlite` and `delta.sqlite`.
+    pub fn get_verified(&mut self, key: &Path) -> LaneCacheLookup {
+        let Some(pos) = self.entries.iter().position(|entry| entry.key == key) else {
+            return LaneCacheLookup::Miss;
+        };
+        let valid = {
+            let entry = &self.entries[pos];
+            LaneFileStamp::capture(key) == Some(entry.file_stamp)
+                && entry.stacked.base_store().data_version().ok() == Some(entry.base_data_version)
+                && entry.stacked.delta_data_version().ok() == Some(entry.delta_data_version)
+        };
+        if !valid {
+            let removed = self.entries.remove(pos);
+            return LaneCacheLookup::Evicted(removed.stacked);
+        }
+        let mut entry = self.entries.remove(pos);
+        entry.last_used = (self.clock)();
+        let stacked = Arc::clone(&entry.stacked);
+        self.entries.push(entry);
+        LaneCacheLookup::Hit(stacked)
+    }
+
+    /// Insert a freshly opened lane, returning any LRU-evicted entry so the
+    /// caller can drop it outside the cache lock.
+    #[must_use = "drop any evicted lane after releasing the cache lock"]
+    pub fn insert(
+        &mut self,
+        key: PathBuf,
+        stacked: Arc<devmap_query::stacked::StackedStore>,
+        file_stamp: LaneFileStamp,
+        base_data_version: i64,
+        delta_data_version: Option<i64>,
+    ) -> Vec<Arc<devmap_query::stacked::StackedStore>> {
+        let mut evicted = Vec::new();
+        if let Some(pos) = self.entries.iter().position(|entry| entry.key == key) {
+            evicted.push(self.entries.remove(pos).stacked);
+        }
+        while self.entries.len() >= STORE_CACHE_CAP {
+            evicted.push(self.entries.remove(0).stacked);
+        }
+        let last_used = (self.clock)();
+        self.entries.push(LaneEntry {
+            key,
+            stacked,
+            file_stamp,
+            base_data_version,
+            delta_data_version,
+            last_used,
+        });
+        evicted
+    }
+
+    /// Evict the cached lane for `key`, returning it for drop outside the lock.
+    #[must_use = "drop the evicted lanes after releasing the cache lock"]
+    pub fn evict(&mut self, key: &Path) -> Vec<Arc<devmap_query::stacked::StackedStore>> {
+        let mut taken = Vec::new();
+        let mut kept = Vec::with_capacity(self.entries.len());
+        for entry in self.entries.drain(..) {
+            if entry.key == key {
+                taken.push(entry.stacked);
+            } else {
+                kept.push(entry);
+            }
+        }
+        self.entries = kept;
+        taken
+    }
+
+    /// Evict every cached lane unused for at least [`STORE_IDLE_TTL`].
+    #[must_use = "drop the evicted lanes after releasing the cache lock"]
+    pub fn evict_idle(&mut self) -> Vec<Arc<devmap_query::stacked::StackedStore>> {
+        let now = (self.clock)();
+        let mut taken = Vec::new();
+        let mut kept = Vec::with_capacity(self.entries.len());
+        for entry in self.entries.drain(..) {
+            if now.saturating_duration_since(entry.last_used) >= STORE_IDLE_TTL {
+                taken.push(entry.stacked);
+            } else {
+                kept.push(entry);
+            }
+        }
+        self.entries = kept;
+        taken
+    }
+}
+
+/// Thread-safe, idle-sweeping wrapper around [`LaneLru`].
+#[derive(Clone)]
+pub struct LaneCache {
+    lru: Arc<Mutex<LaneLru>>,
+    sweeper: Arc<OnceLock<Option<IdleSweeper>>>,
+}
+
+impl Default for LaneCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LaneCache {
+    pub fn new() -> Self {
+        Self::with_clock(system_clock())
+    }
+
+    pub fn with_clock(clock: Clock) -> Self {
+        Self {
+            lru: Arc::new(Mutex::new(LaneLru::with_clock(clock))),
+            sweeper: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// Return a validated cached `StackedStore` for `attr_root`, or open and
+    /// cache a fresh read-only one if `attr_root` holds a stack lease.
+    pub fn open_for_call(
+        &self,
+        attr_root: &Path,
+    ) -> anyhow::Result<Option<Arc<devmap_query::stacked::StackedStore>>> {
+        let key = canonicalize_path(attr_root);
+        let lookup = crate::lock_recover(&self.lru).get_verified(&key);
+        match lookup {
+            LaneCacheLookup::Hit(stacked) => return Ok(Some(stacked)),
+            LaneCacheLookup::Evicted(stale) => drop(stale),
+            LaneCacheLookup::Miss => {}
+        }
+
+        let stamp_before = LaneFileStamp::capture(&key);
+        let Some(stacked) = devmap_query::stacked::StackedStore::open_if_leased(attr_root)? else {
+            return Ok(None);
+        };
+        stacked
+            .base_store()
+            .apply_reader_memory(MCP_READER_MEMORY)?;
+        stacked.base_store().enable_lazy_source_verification();
+        let base_dv = stacked.base_store().data_version()?;
+        let delta_dv = stacked.delta_data_version()?;
+        let stacked = Arc::new(stacked);
+
+        let stamp_after = LaneFileStamp::capture(&key);
+        if let Some(stamp) = stamp_before.filter(|before| Some(*before) == stamp_after) {
+            self.sweeper.get_or_init(|| {
+                IdleSweeper::start_lanes(Arc::downgrade(&self.lru), STORE_IDLE_SWEEP)
+            });
+            let evicted = crate::lock_recover(&self.lru).insert(
+                key,
+                Arc::clone(&stacked),
+                stamp,
+                base_dv,
+                delta_dv,
+            );
+            drop(evicted);
+        }
+
+        Ok(Some(stacked))
+    }
+
+    /// Immediately evict any cached lane for `attr_root`, dropping handles
+    /// outside the cache lock.
+    pub fn evict(&self, attr_root: &Path) {
+        let key = canonicalize_path(attr_root);
+        let evicted = crate::lock_recover(&self.lru).evict(&key);
+        drop(evicted);
+    }
+
+    /// Evict lanes idle for at least [`STORE_IDLE_TTL`], returning how many
+    /// were dropped.
+    pub fn evict_idle(&self) -> usize {
+        let idle = crate::lock_recover(&self.lru).evict_idle();
+        let count = idle.len();
+        drop(idle);
+        count
+    }
+
+    pub fn len(&self) -> usize {
+        crate::lock_recover(&self.lru).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        crate::lock_recover(&self.lru).is_empty()
+    }
+}
+
+/// Whether `error` indicates a damaged delta, corrupt SQLite database, or a
+/// stack lease mismatch — all of which require immediate eviction of any cached
+/// lane handle so it is never reused.
+pub fn is_lane_evictable_error(error: &anyhow::Error) -> bool {
+    if error.downcast_ref::<devmap_store::DeltaDamaged>().is_some()
+        || Store::is_database_corrupt(error)
+    {
+        return true;
+    }
+    error.chain().any(|cause| {
+        let text = cause.to_string();
+        text.contains("stack lease")
+            || text.contains("was replaced or modified after it was admitted")
+            || text.contains("devmap seed --stacked")
+    })
+}
+
+static DEFAULT_LANE_CACHE: OnceLock<LaneCache> = OnceLock::new();
+
+/// The stacked lane at `attr_root`, served from a bounded, file-validated,
+/// idle-evicting cache if the worktree holds a lease.
 ///
-/// A lane call opens its own base and delta and never queries the cached
-/// `base.sqlite` handle, so the server's reader memory is applied to the base
-/// connection the call actually reads through.
+/// Validates `stack_lease.json`, `base.sqlite`, `delta.sqlite`, and
+/// `delta.sqlite-wal` (identity, size, and mtime) plus `PRAGMA data_version`
+/// before reusing a cached handle, and applies [`MCP_READER_MEMORY`] to the
+/// lane's base connection on open.
 pub fn open_lane_for_call(
     attr_root: &Path,
-) -> anyhow::Result<Option<devmap_query::stacked::StackedStore>> {
-    let Some(stacked) = devmap_query::stacked::StackedStore::open_if_leased(attr_root)? else {
-        return Ok(None);
-    };
-    stacked
-        .base_store()
-        .apply_reader_memory(MCP_READER_MEMORY)?;
-    stacked.base_store().enable_lazy_source_verification();
-    Ok(Some(stacked))
+) -> anyhow::Result<Option<Arc<devmap_query::stacked::StackedStore>>> {
+    DEFAULT_LANE_CACHE
+        .get_or_init(LaneCache::new)
+        .open_for_call(attr_root)
+}
+
+/// Evict `attr_root` from the process-wide stacked lane cache.
+pub fn evict_lane_for_call(attr_root: &Path) {
+    if let Some(cache) = DEFAULT_LANE_CACHE.get() {
+        cache.evict(attr_root);
+    }
 }
 
 /// Why a tool call is reporting `SQLITE_CORRUPT`, which decides what it can
@@ -685,26 +1021,30 @@ impl DamageMemory {
 ///
 /// Never falls back to another repository: a missing store or corrupt lease at
 /// the named root is a tool error naming that path.
-pub fn store_for_repo_path(raw: &str) -> Result<RepositoryRef, String> {
-    let root = validate_repo_path(raw)?;
-    let Some(store) = crate::root_resolve::effective_store_for_root(&root)? else {
+pub fn store_for_repo_path(raw: &str) -> Result<RepositoryRef, devmap_store::IndexError> {
+    let root = validate_repo_path(raw).map_err(|msg| {
+        devmap_store::IndexError::new(devmap_store::IndexState::Degraded, msg, None)
+    })?;
+    let store_opt = crate::root_resolve::effective_store_for_root(&root).map_err(|msg| {
+        devmap_store::IndexError::new(
+            devmap_store::IndexState::Degraded,
+            msg,
+            Some(devmap_store::RecoveryAction::for_repo_root(&root)),
+        )
+    })?;
+    let Some(store) = store_opt else {
         let expected = devmap_extract::paths::store_path(&root);
-        let remedy = if devmap_extract::main_checkout_of(&root).is_some() {
-            " Run `devmap seed` (or `devmap build --manifest`) in that worktree first."
-        } else {
-            ""
-        };
-        return Err(format!(
-            "repo_path {}: no readable DevMap store at {}. This call will not fall back to \
-another repository.{remedy}",
-            root.display(),
-            expected.display()
-        ));
+        return Err(devmap_store::IndexError::missing_store(&root, &expected));
     };
     Ok(RepositoryRef {
         root,
-        store: devmap_extract::safe_fs::resolve_file_alias(&store)
-            .map_err(|error| format!("unsafe store path {}: {error}", store.display()))?,
+        store: devmap_extract::safe_fs::resolve_file_alias(&store).map_err(|error| {
+            devmap_store::IndexError::new(
+                devmap_store::IndexState::Degraded,
+                format!("unsafe store path {}: {error}", store.display()),
+                None,
+            )
+        })?,
         resolved_from: "repo_path",
     })
 }
@@ -1208,5 +1548,249 @@ mod tests {
             ),
             CacheLookup::Hit(_)
         ));
+    }
+
+    #[test]
+    fn store_for_repo_path_missing_store_returns_typed_index_error() {
+        let dir =
+            std::env::temp_dir().join(format!("devmap-repo-scope-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let err = super::store_for_repo_path(&dir.to_string_lossy())
+            .expect_err("missing store should fail");
+        assert_eq!(err.index_state, devmap_store::IndexState::MissingStore);
+        let recovery = err
+            .recovery_action
+            .as_ref()
+            .expect("missing store must include recovery_action");
+        assert_eq!(recovery.command, "devmap build --manifest");
+        assert!(err.message.contains("devmap build --manifest"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn setup_stacked_lane_fixture(tag: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "devmap-lane-cache-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let anchor = root.join("anchor");
+        std::fs::create_dir_all(anchor.join("src")).unwrap();
+        std::fs::write(
+            anchor.join("src/app.rs"),
+            "pub fn alpha() -> usize { 1 }\npub fn beta() -> usize { alpha() }\n",
+        )
+        .unwrap();
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&anchor, &["init", "-b", "main"]);
+        run_git(&anchor, &["add", "."]);
+        run_git(&anchor, &["commit", "-m", "init"]);
+
+        let db_path = devmap_extract::paths::store_path(&anchor);
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let store = Store::open(&db_path).unwrap();
+        let anchor_canon = anchor.canonicalize().unwrap();
+        store.bind_repo_root(&anchor_canon).unwrap();
+        let content = std::fs::read_to_string(anchor.join("src/app.rs")).unwrap();
+        let exts = vec![devmap_extract::extract_file("src/app.rs", &content)];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).unwrap();
+        let analysis = devmap_analyze::analyze(&exts, &res);
+        let head = std::process::Command::new("git")
+            .current_dir(&anchor)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let head_sha = String::from_utf8_lossy(&head.stdout).trim().to_string();
+        store
+            .save_generation_with_metadata(
+                &exts,
+                &res,
+                &analysis,
+                devmap_store::GenerationWriteOpts::default(),
+                &head_sha,
+            )
+            .unwrap();
+        drop(store);
+
+        let lane = root.join("lane");
+        run_git(
+            &anchor,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "lane-branch",
+                lane.to_str().unwrap(),
+            ],
+        );
+        devmap_query::stacked::provision_stacked_worktree(&anchor, &lane).unwrap();
+        (root, lane)
+    }
+
+    #[test]
+    fn lane_cache_reuses_unchanged_lane_and_invalidates_on_sync_wal_and_retire() {
+        let (root, lane) = setup_stacked_lane_fixture("invalidation");
+        std::fs::write(
+            lane.join("src/app.rs"),
+            "pub fn alpha() -> usize { 2 }\npub fn gamma() -> usize { alpha() }\n",
+        )
+        .unwrap();
+        {
+            let mut writer = devmap_query::stacked::StackedStore::open(&lane).unwrap();
+            writer.sync_worktree().unwrap();
+        }
+
+        let (clock, _offset) = manual_clock();
+        let cache = super::LaneCache::with_clock(clock);
+
+        // 1. Consecutive calls on unchanged delta.sqlite reuse the exact same Arc<StackedStore>
+        //    with 0 additional load_snapshot() calls.
+        let first = cache.open_for_call(&lane).unwrap().expect("leased lane");
+        let second = cache.open_for_call(&lane).unwrap().expect("leased lane");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "unchanged lane must hit the cache"
+        );
+        assert_eq!(
+            first.delta_store().unwrap().load_snapshot_count(),
+            1,
+            "cached hit must perform 0 additional load_snapshot() calls"
+        );
+        drop(second);
+
+        // 2. sync_worktree write invalidates the cached lane and serves fresh symbols.
+        std::fs::write(
+            lane.join("src/app.rs"),
+            "pub fn alpha() -> usize { 3 }\npub fn delta_sym() -> usize { alpha() }\n",
+        )
+        .unwrap();
+        {
+            let mut writer = devmap_query::stacked::StackedStore::open(&lane).unwrap();
+            writer.sync_worktree().unwrap();
+        }
+        let third = cache.open_for_call(&lane).unwrap().expect("leased lane");
+        assert!(
+            !Arc::ptr_eq(&first, &third),
+            "sync_worktree write must invalidate cached lane"
+        );
+        assert!(
+            third
+                .symbols_for_file("src/app.rs")
+                .unwrap()
+                .iter()
+                .any(|s| s.name == "delta_sym"),
+            "reopened lane must observe the new symbol"
+        );
+
+        // 3. Creating or modifying `delta.sqlite-wal` invalidates the cached lane.
+        let delta_path = devmap_extract::paths::stack_delta_path(&lane);
+        let mut wal_name = delta_path.as_os_str().to_owned();
+        wal_name.push("-wal");
+        let wal_path = PathBuf::from(wal_name);
+        std::fs::write(&wal_path, b"wal-change-1").unwrap();
+        let fourth = cache.open_for_call(&lane).unwrap().expect("leased lane");
+        assert!(
+            !Arc::ptr_eq(&third, &fourth),
+            "-wal sidecar change must invalidate cached lane"
+        );
+        std::fs::remove_file(&wal_path).unwrap();
+        let fifth = cache.open_for_call(&lane).unwrap().expect("leased lane");
+        assert!(
+            !Arc::ptr_eq(&fourth, &fifth),
+            "-wal removal must invalidate cached lane"
+        );
+
+        // 4. Retiring stack_lease.json evicts the lane and returns Ok(None).
+        let lease_path = devmap_extract::paths::stack_lease_path(&lane);
+        std::fs::remove_file(&lease_path).unwrap();
+        assert!(
+            cache.open_for_call(&lane).unwrap().is_none(),
+            "retired lease must evict cached lane and return None"
+        );
+        assert!(cache.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lane_cache_evicts_idle_entries_after_store_idle_ttl() {
+        let (root, lane) = setup_stacked_lane_fixture("idle-ttl");
+        let (clock, offset) = manual_clock();
+        let cache = super::LaneCache::with_clock(clock);
+
+        let handle = cache.open_for_call(&lane).unwrap().expect("leased lane");
+        assert_eq!(cache.len(), 1);
+        assert_eq!(Arc::strong_count(&handle), 2);
+
+        advance(&offset, STORE_IDLE_TTL - A_MOMENT);
+        assert_eq!(
+            cache.evict_idle(),
+            0,
+            "lane inside STORE_IDLE_TTL must stay cached"
+        );
+        assert_eq!(cache.len(), 1);
+
+        advance(&offset, A_MOMENT);
+        assert_eq!(
+            cache.evict_idle(),
+            1,
+            "lane at STORE_IDLE_TTL must be evicted"
+        );
+        assert!(cache.is_empty());
+        assert_eq!(
+            Arc::strong_count(&handle),
+            1,
+            "evicting the lane must drop the cache's Arc handle"
+        );
+
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lane_evictable_error_matches_damage_corrupt_and_lease_mismatch() {
+        let delta_err = anyhow::Error::new(devmap_store::DeltaDamaged {
+            path: PathBuf::from("/tmp/delta.sqlite"),
+        });
+        assert!(super::is_lane_evictable_error(&delta_err));
+
+        let corrupt_err = anyhow::Error::new(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            None,
+        ));
+        assert!(super::is_lane_evictable_error(&corrupt_err));
+
+        let lease_err = anyhow::anyhow!("invalid stack lease /tmp/stack_lease.json: missing field");
+        assert!(super::is_lane_evictable_error(&lease_err));
+
+        let busy_err = anyhow::Error::new(devmap_store::DeltaBusy {
+            path: PathBuf::from("/tmp/delta.sqlite"),
+        });
+        assert!(!super::is_lane_evictable_error(&busy_err));
     }
 }
