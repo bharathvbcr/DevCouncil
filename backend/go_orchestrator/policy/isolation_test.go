@@ -16,7 +16,8 @@ type isolationProtocolSchema struct {
 	ID     string `json:"$id"`
 	Defs   struct {
 		IsolationPosture struct {
-			Enum []string `json:"enum"`
+			Enum    []string `json:"enum"`
+			Default string   `json:"default"`
 		} `json:"isolationPosture"`
 		SandboxOwner struct {
 			Enum []string `json:"enum"`
@@ -95,6 +96,12 @@ func TestIsolationSchemaParity(t *testing.T) {
 		[]string{string(PostureNative), string(PostureContained), string(PostureContainer)},
 		schema.Defs.IsolationPosture.Enum,
 	)
+	if schema.Defs.IsolationPosture.Default != string(DefaultIsolationPosture) {
+		t.Fatalf("IsolationPosture default mismatch: go=%q schema=%q", DefaultIsolationPosture, schema.Defs.IsolationPosture.Default)
+	}
+	if got := DefaultIsolationPolicy(); got.Posture != PostureContained {
+		t.Fatalf("DefaultIsolationPolicy().Posture = %q, want %q", got.Posture, PostureContained)
+	}
 	assertEnumParity("SandboxOwner",
 		[]string{
 			string(SandboxOwnerNone),
