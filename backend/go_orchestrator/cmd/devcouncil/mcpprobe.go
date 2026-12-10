@@ -94,12 +94,20 @@ func queryHostMCPInventory(ctx context.Context, devmapBin, root string) (*devmap
 	cmd := exec.CommandContext(qctx, devmapBin, "--root", root, "doctor", "--json")
 	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = 2 * time.Second
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, err
+	stdout := &proc.CappedBuffer{Limit: devmapDoctorMaxStdout}
+	cmd.Stdout = stdout
+	runErr, timedOut := proc.RunBounded(qctx, cmd.Run)
+	if timedOut || errors.Is(qctx.Err(), context.DeadlineExceeded) {
+		return nil, fmt.Errorf("devmap doctor timed out after %s", hostInventoryBudget)
+	}
+	if runErr != nil {
+		return nil, runErr
+	}
+	if stdout.Overflowed() {
+		return nil, fmt.Errorf("devmap doctor output exceeded %d bytes", devmapDoctorMaxStdout)
 	}
 	var inv devmapDoctorInventory
-	if err := json.Unmarshal(out, &inv); err != nil {
+	if err := json.Unmarshal(stdout.Bytes(), &inv); err != nil {
 		return nil, err
 	}
 	return &inv, nil

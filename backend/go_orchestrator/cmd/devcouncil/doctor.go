@@ -668,15 +668,25 @@ func inspectDevmapStore(parent context.Context, root string, report *doctorRepor
 	proc.ConfigureGroup(cmd)
 	cmd.Env = append(os.Environ(), "DEVMAP_AUTOSPAWN=0")
 	cmd.WaitDelay = 2 * time.Second
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	stdout := &proc.CappedBuffer{Limit: devmapDoctorMaxStdout}
+	stderr := &tailBuffer{max: 2048}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	runErr, timedOut := proc.RunBoundedWithCleanup(ctx, cmd.Run)
+	if timedOut || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		report.Problems = append(report.Problems, fmt.Sprintf("devmap store (%s): devmap doctor timed out after %s", dbPath, devmapStoreDoctorBudget))
+		return
+	}
+	if runErr != nil {
 		detail := strings.TrimSpace(stderr.String())
 		if detail == "" {
-			detail = err.Error()
+			detail = runErr.Error()
 		}
 		report.Problems = append(report.Problems, fmt.Sprintf("devmap store (%s): %s", dbPath, detail))
+		return
+	}
+	if stdout.Overflowed() {
+		report.Problems = append(report.Problems, fmt.Sprintf("devmap store (%s): devmap doctor output exceeded %d bytes", dbPath, devmapDoctorMaxStdout))
 		return
 	}
 	var payload devmapDoctorPayload
