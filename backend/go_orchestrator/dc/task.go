@@ -142,11 +142,12 @@ type Task struct {
 	// other is a decision the worker made about itself. Keeping them apart is
 	// what lets a write authorised by the second report as a widening rather
 	// than as a clean pass against the plan.
-	AgentAppendedPlannedFiles []PlannedFile `json:"agent_appended_planned_files,omitempty"`
-	ForbiddenChanges          []string      `json:"forbidden_changes"`
-	AllowedCommands           []string      `json:"allowed_commands"`
-	Difficulty                string        `json:"difficulty"`
-	Status                    string        `json:"status"`
+	AgentAppendedPlannedFiles []PlannedFile      `json:"agent_appended_planned_files,omitempty"`
+	ForbiddenChanges          []string           `json:"forbidden_changes"`
+	AllowedCommands           []string           `json:"allowed_commands"`
+	VerificationChecks        []RunnerDescriptor `json:"verification_checks,omitempty"`
+	Difficulty                string             `json:"difficulty"`
+	Status                    string             `json:"status"`
 	// RequirementIDs are the requirements this task exists to satisfy, as the
 	// planner linked them.
 	//

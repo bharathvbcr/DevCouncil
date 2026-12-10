@@ -34,11 +34,15 @@ func TestASkippedBinarySecretScanIsReportedAsThatScan(t *testing.T) {
 			ID: "TASK-BINSCAN", Difficulty: "easy",
 			PlannedFiles: []dc.PlannedFile{{Path: "blob.bin", AllowedChange: dc.ChangeModify}},
 		},
-		GateMode:     "enforce",
-		ChangedFiles: []string{"blob.bin"},
-		DiffContent:  "diff --git a/blob.bin b/blob.bin\nBinary files a/blob.bin and b/blob.bin differ\n",
-		WorkPresent:  true,
-		Rigor:        dcverify.New(testsupport.DCVerify(t), root),
+		GateMode:           "enforce",
+		ChangedFiles:       []string{"blob.bin"},
+		DiffContent:        "diff --git a/blob.bin b/blob.bin\nBinary files a/blob.bin and b/blob.bin differ\n",
+		WorkPresent:        true,
+		Rigor:              dcverify.New(testsupport.DCVerify(t), root),
+		VerificationChecks: []dc.RunnerDescriptor{{ID: "binscan-check", Runner: "true"}},
+		RunDescriptor: func(dc.RunnerDescriptor) verify.CommandOutcome {
+			return verify.CommandOutcome{ExitCode: 0}
+		},
 	}
 	gaps, meta := verify.Run(context.Background(), in)
 	result := verify.ToMCP("TASK-BINSCAN", gaps, meta)

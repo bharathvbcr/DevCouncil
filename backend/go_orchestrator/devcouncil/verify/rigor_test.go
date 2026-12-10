@@ -14,6 +14,8 @@ package verify_test
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -168,13 +170,18 @@ func TestRigorFindingsRouteToRepairActions(t *testing.T) {
 	}
 }
 
-// The AST checks' gates reach the gap vocabulary: a declared stub as
-// stub_declared carrying its reason, and the two test-rigor checks as their
-// own advisory gaps routed to add_test.
+// The AST checks' gates reach the gap vocabulary: inline `allow-stub` comments
+// are ignored (stub remains blocking stub_detected), while a cryptographically
+// signed StubWaiver in the store downgrades it to advisory stub_declared routed
+// to review, and the two test-rigor checks route to add_test.
 func TestStubFamilyGatesBecomeTheirGaps(t *testing.T) {
 	in := withRigor(t, "TASK-AST", "enforce")
 	in.Task.PlannedFiles = []dc.PlannedFile{{Path: "src/t.rs", AllowedChange: dc.ChangeCreate}}
 	in.ChangedFiles = []string{"src/t.rs"}
+	in.VerificationChecks = []dc.RunnerDescriptor{{ID: "ast-check", Runner: "true"}}
+	in.RunDescriptor = func(dc.RunnerDescriptor) verify.CommandOutcome {
+		return verify.CommandOutcome{ExitCode: 0}
+	}
 	in.DiffContent = `diff --git a/src/t.rs b/src/t.rs
 new file mode 100644
 --- /dev/null
@@ -189,15 +196,53 @@ new file mode 100644
 +fn hollow() { let _ = parse; }
 +
 `
+	// Without a signed waiver, inline `allow-stub` must NOT downgrade the stub.
+	gapsNoWaiver, _ := verify.Run(context.Background(), in)
+	byTypeNoWaiver := gapsByType(gapsNoWaiver)
+	if len(byTypeNoWaiver["stub_declared"]) != 0 {
+		t.Fatalf("inline allow-stub downgraded stub without a signed waiver: %+v", byTypeNoWaiver["stub_declared"])
+	}
+	blockingStub := false
+	for _, g := range byTypeNoWaiver["stub_detected"] {
+		if g.Blocking {
+			blockingStub = true
+		}
+	}
+	if !blockingStub {
+		t.Fatalf("expected blocking stub_detected when only inline allow-stub is present, got %+v", byTypeNoWaiver["stub_detected"])
+	}
+
+	// With a cryptographically signed waiver in the store, the blocking stub is
+	// downgraded to advisory stub_declared and routed to "review".
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signers, err := dc.SignersFromMap(map[string]ed25519.PublicKey{"k-waiver": pub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := dc.StubWaiver{
+		Schema: dc.StubWaiverSchema,
+		TaskID: "TASK-AST",
+		Path:   "src/t.rs",
+		Line:   2,
+		Reason: "the parser lands in the next task",
+	}
+	if err := w.Sign("k-waiver", priv); err != nil {
+		t.Fatal(err)
+	}
+	in.StubWaivers = verify.StubWaiverEvidence{
+		Waivers: []store.StoredWaiver{{ID: 1, Waiver: w}},
+		Signers: signers,
+	}
+
 	gaps, meta := verify.Run(context.Background(), in)
 	byType := gapsByType(gaps)
 	declared := byType["stub_declared"]
 	if len(declared) != 1 || declared[0].Blocking ||
-		!strings.Contains(declared[0].Description, "the parser lands in the next task") {
-		t.Errorf("stub_declared = %+v, want one non-blocking gap carrying the reason", declared)
-	}
-	if n := len(byType["stub_detected"]); n != 0 {
-		t.Errorf("an allowed stub still produced %d stub_detected gaps", n)
+		!strings.Contains(strings.Join(declared[0].Evidence, " "), "the parser lands in the next task") {
+		t.Errorf("stub_declared = %+v, want one non-blocking gap carrying the signed waiver reason", declared)
 	}
 	result := verify.ToMCP("TASK-AST", gaps, meta)
 	routed := map[string]string{}

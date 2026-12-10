@@ -911,12 +911,12 @@ new file mode 100644
 
 ### case: ast-allow-stub-with-a-reason
 ### secret_scan: clean
-### stub_detection: clean
-### stub_allowed: advisory
+### stub_detection: blocking
+### stub_allowed: clean
 ### assert_free_test: clean
 ### skipped_test: clean
 ### substance: unjudged
-### note: Declared intentional with a reason: recorded, not blocking.
+### note: Inline allow-stub comments do not downgrade blocking stubs; signed store waivers are required.
 diff --git a/src/store.rs b/src/store.rs
 new file mode 100644
 --- /dev/null
@@ -929,14 +929,12 @@ new file mode 100644
 
 ### case: fallback-allow-stub-above-the-function
 ### secret_scan: clean
-### stub_detection: clean
-### stub_allowed: advisory
+### stub_detection: blocking
+### stub_allowed: clean
 ### assert_free_test: clean
 ### skipped_test: clean
 ### substance: unjudged
-### note: A modified file with no working tree: the substring path, not the
-###   parser. A marker above the function still covers the placeholder in its
-###   body, found by the nearest less-indented declaration line above it.
+### note: Inline allow-stub comments do not downgrade blocking stubs on the fallback path either.
 diff --git a/src/store3.rs b/src/store3.rs
 --- a/src/store3.rs
 +++ b/src/store3.rs
@@ -1052,13 +1050,12 @@ diff --git a/src/main/java/shop/FrozenList.java b/src/main/java/shop/FrozenList.
 
 ### case: java-allow-stub-above-the-method-covers-its-body
 ### secret_scan: clean
-### stub_detection: clean
-### stub_allowed: advisory
+### stub_detection: blocking
+### stub_allowed: clean
 ### assert_free_test: clean
 ### skipped_test: clean
 ### substance: unjudged
-### note: The marker is on the method, the placeholder in its body. Finding the
-###   method needs Java's declaration syntax, which has no keyword to anchor on.
+### note: Inline allow-stub comments do not downgrade blocking Java stubs.
 diff --git a/src/main/java/shop/Tax.java b/src/main/java/shop/Tax.java
 --- a/src/main/java/shop/Tax.java
 +++ b/src/main/java/shop/Tax.java
@@ -1070,14 +1067,12 @@ diff --git a/src/main/java/shop/Tax.java b/src/main/java/shop/Tax.java
 
 ### case: java-allow-stub-covers-a-todo-through-an-annotation
 ### secret_scan: clean
-### stub_detection: clean
-### stub_allowed: advisory
+### stub_detection: advisory
+### stub_allowed: clean
 ### assert_free_test: clean
 ### skipped_test: clean
 ### substance: unjudged
-### note: The TODO is found either way; what this case measures is attribution.
-###   The marker sits above `@Override` above the method, and covers the
-###   comment only if the method line is recognised as a declaration.
+### note: Inline allow-stub comments do not suppress TODO findings.
 diff --git a/src/main/java/shop/Jobs.java b/src/main/java/shop/Jobs.java
 --- a/src/main/java/shop/Jobs.java
 +++ b/src/main/java/shop/Jobs.java
@@ -1092,14 +1087,11 @@ diff --git a/src/main/java/shop/Jobs.java b/src/main/java/shop/Jobs.java
 ### case: csharp-allow-stub-on-another-method-does-not-cover
 ### secret_scan: clean
 ### stub_detection: blocking
-### stub_allowed: advisory
+### stub_allowed: clean
 ### assert_free_test: clean
 ### skipped_test: clean
 ### substance: unjudged
-### note: The marker belongs to CacheSize. The placeholder is in LoadAsync,
-###   whose own declaration is the nearest one above it, so it still blocks.
-###   The marker covers no finding and is reported on its own by the
-###   declaration audit, so a reviewer sees every intentional stub declared.
+### note: Inline allow-stub comments do not emit stub_allowed or suppress blocking stubs.
 diff --git a/src/Shop/Store.cs b/src/Shop/Store.cs
 --- a/src/Shop/Store.cs
 +++ b/src/Shop/Store.cs
@@ -1156,15 +1148,12 @@ diff --git a/src/main/java/shop/Money.java b/src/main/java/shop/Money.java
 
 ### case: allow-stub-declaration-with-no-stub-is-audited
 ### secret_scan: clean
-### stub_detection: clean
-### stub_allowed: advisory
+### stub_detection: advisory
+### stub_allowed: clean
 ### assert_free_test: clean
 ### skipped_test: clean
 ### substance: unjudged
-### note: The retired Python detector reported every added allow-stub marker,
-###   whether or not anything was found beneath it, so a reviewer saw each
-###   declared stub. A marker over a body the gate cannot recognise is the case
-###   that matters: the author has said it is a stub.
+### note: Inline allow-stub comment containing "stub" is treated like any other comment marker, never stub_allowed.
 diff --git a/src/billing.go b/src/billing.go
 --- a/src/billing.go
 +++ b/src/billing.go
@@ -1330,16 +1319,12 @@ diff --git a/src/main/java/shop/Help.java b/src/main/java/shop/Help.java
 
 ### case: csharp-ast-allow-stub-above-an-attribute-covers-the-body
 ### secret_scan: clean
-### stub_detection: clean
-### stub_allowed: advisory
+### stub_detection: blocking
+### stub_allowed: clean
 ### assert_free_test: clean
 ### skipped_test: clean
 ### substance: unjudged
-### note: The marker is above the method's attribute, the placeholder in its
-###   body. The parsed method starts at its attribute list, so the marker is
-###   directly above it. Line-matching takes `public string Get()` for the
-###   declaration and stops at `[HttpGet]`, which it does not read as an
-###   annotation, so it blocks.
+### note: Inline allow-stub comments do not downgrade blocking C# stubs.
 diff --git a/src/Shop/OrdersController.cs b/src/Shop/OrdersController.cs
 --- /dev/null
 +++ b/src/Shop/OrdersController.cs
@@ -1362,14 +1347,11 @@ diff --git a/src/Shop/OrdersController.cs b/src/Shop/OrdersController.cs
 ### case: java-ast-placeholder-in-a-lambda-is-proven-and-blocks
 ### secret_scan: clean
 ### stub_detection: blocking
-### stub_allowed: advisory
+### stub_allowed: clean
 ### assert_free_test: clean
 ### skipped_test: clean
 ### substance: unjudged
-### note: The marker is on `register`; the placeholder is in a lambda inside
-###   `refund`, a different method, so the marker does not cover it and is
-###   reported by the declaration audit. Both paths agree; this is the
-###   positive control that a parsed Java placeholder still blocks.
+### note: Inline allow-stub comments do not emit stub_allowed; the parsed Java placeholder blocks.
 diff --git a/src/main/java/shop/Handlers.java b/src/main/java/shop/Handlers.java
 --- /dev/null
 +++ b/src/main/java/shop/Handlers.java
@@ -1390,14 +1372,12 @@ diff --git a/src/main/java/shop/Handlers.java b/src/main/java/shop/Handlers.java
 
 ### case: csharp-allow-stub-above-two-attributes-covers-the-body
 ### secret_scan: clean
-### stub_detection: clean
-### stub_allowed: advisory
+### stub_detection: blocking
+### stub_allowed: clean
 ### assert_free_test: clean
 ### skipped_test: clean
 ### substance: unjudged
-### note: Line-matched (a hunk into an existing file). The marker reaches the
-###   method across a stack of attributes, which are annotation lines in C#
-###   exactly as `@Override` is in Java.
+### note: Inline allow-stub comments do not downgrade blocking C# stubs.
 diff --git a/src/Shop/RefundsController.cs b/src/Shop/RefundsController.cs
 --- a/src/Shop/RefundsController.cs
 +++ b/src/Shop/RefundsController.cs

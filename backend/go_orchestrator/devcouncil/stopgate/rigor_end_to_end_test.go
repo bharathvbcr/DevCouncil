@@ -154,6 +154,9 @@ func TestACleanWorkingTreeStillVerifies(t *testing.T) {
 		"// placeholder\nconst answer = 42\n")
 	client := newStore(t)
 	plantTask(t, client, "RIGOR-E2E-CLEAN", "src/handler.go")
+	testsupport.MergeTaskScope(t, client.DB, "RIGOR-E2E-CLEAN", map[string]any{
+		"expected_tests": []string{"true"},
+	})
 
 	out := stopgate.Run(context.Background(), stopgate.Input{
 		Root: root, Store: client, TaskID: "RIGOR-E2E-CLEAN", GateMode: "enforce",

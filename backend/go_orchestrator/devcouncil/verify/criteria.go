@@ -32,12 +32,14 @@ import (
 // criterionExecutor names the evidence that discharges a criterion.
 type criterionExecutor string
 
-// executorCommands discharges a criterion when the task's verification
-// commands (expected_tests, falling back to allowed_commands) all ran and
-// passed. That is task-level evidence, not a check of this criterion in
-// particular, so a criterion discharged this way is also reported as a
-// non-blocking coarse_acceptance_proof.
-const executorCommands criterionExecutor = "verification_commands"
+// executorTestReport discharges unit_test and integration_test criteria only
+// when every declared test_selector matches a passing test in a parsed
+// structured test report.
+const executorTestReport criterionExecutor = "structured_test_report"
+
+// executorStaticCheck discharges static_check criteria only when every declared
+// check_id matches a verification check that ran and passed.
+const executorStaticCheck criterionExecutor = "static_check"
 
 // executorReview discharges a criterion from a recorded review
 // (dc.ReviewRecord) of exactly the content under verification; see
@@ -53,9 +55,9 @@ const executorReview criterionExecutor = "review_record"
 // dc.VerificationMethods must be added here or it lands in the unsupported
 // branch; criteria_test.go walks the whole list.
 var criterionExecutors = map[dc.VerificationMethod]criterionExecutor{
-	dc.VerifyUnitTest:        executorCommands,
-	dc.VerifyIntegrationTest: executorCommands,
-	dc.VerifyStaticCheck:     executorCommands,
+	dc.VerifyUnitTest:        executorTestReport,
+	dc.VerifyIntegrationTest: executorTestReport,
+	dc.VerifyStaticCheck:     executorStaticCheck,
 	dc.VerifyLLMReview:       executorReview,
 }
 
@@ -304,11 +306,12 @@ func CriterionExecutor(method dc.VerificationMethod) (string, bool) {
 
 // dispatchCriteria turns the criteria a task claims into gaps.
 //
-// commandsPassed is true only when at least one verification command ran and
-// every one of them passed. readErr is set when the task's requirements could
-// not be read; then every claimed criterion blocks, because a criterion nobody
-// could read is not one with nothing to prove.
-func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequirements, readErr error, commands []string, commandsPassed bool, reviews ReviewEvidence) []Gap {
+// Every unit_test and integration_test criterion must declare test_selectors
+// that match passing test cases in structured test reports. Every static_check
+// criterion must declare check_ids that match passing verification checks.
+// There is no coarse_acceptance_proof fallback: a passing unrelated command
+// never discharges a criterion.
+func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequirements, readErr error, reports []StructuredTestReport, passedChecks map[string]bool, reviews ReviewEvidence) []Gap {
 	if len(claimed) == 0 {
 		return nil
 	}
@@ -317,10 +320,10 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 		criterion     dc.AcceptanceCriterion
 	}
 	// One id defined twice the same way is one criterion. Defined twice
-	// differently — another method, text or required flag under the same id —
-	// it is two claims with one name, and dispatching on either would let the
-	// other pass unproven (an llm_review criterion discharged by a unit_test
-	// twin's commands). It blocks instead.
+	// differently — another method, text, selectors, check_ids, or required flag
+	// under the same id — it is two claims with one name, and dispatching on
+	// either would let the other pass unproven (an llm_review criterion
+	// discharged by a unit_test twin's commands). It blocks instead.
 	byID := make(map[string]located)
 	conflicting := make(map[string][]string)
 	for _, req := range linked.Requirements {
@@ -330,7 +333,7 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 				byID[ac.ID] = located{requirementID: req.ID, criterion: ac}
 				continue
 			}
-			if prev.criterion != ac {
+			if !prev.criterion.Equal(ac) {
 				if len(conflicting[ac.ID]) == 0 {
 					conflicting[ac.ID] = []string{prev.requirementID + " (" + string(prev.criterion.Method) + ")"}
 				}
@@ -340,7 +343,6 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 	}
 
 	var gaps []Gap
-	var discharged []string
 	for _, id := range claimed {
 		acID := id
 		if readErr != nil {
@@ -409,32 +411,74 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 			} else if g := reviewFindingsGap(taskID, acID, &reqID, record); g != nil {
 				gaps = append(gaps, *g)
 			}
-		case executor == executorCommands && commandsPassed:
-			discharged = append(discharged, acID)
-		default:
-			why := "a verification command failed or could not run"
-			if len(commands) == 0 {
-				why = "the task has no expected_tests or allowed_commands to run"
+		case executor == executorTestReport:
+			selectors := nonEmptyTrimmed(found.criterion.TestSelectors)
+			if len(selectors) == 0 {
+				gaps = append(gaps, unprovenCriterion(taskID, acID, &reqID, &method, found.criterion.Required,
+					"Acceptance criterion "+acID+" ("+method+") declares no test_selectors; "+
+						"every unit_test and integration_test criterion requires direct structured test report evidence.",
+					[]string{"missing test_selectors on acceptance criterion " + acID}))
+				continue
 			}
-			gaps = append(gaps, unprovenCriterion(taskID, acID, &reqID, &method, found.criterion.Required,
-				"Acceptance criterion "+acID+" ("+method+") has no passing evidence: "+why+".",
-				[]string{why}))
+			var unmatched []string
+			for _, sel := range selectors {
+				matched := false
+				for _, rep := range reports {
+					if rep.MatchesSelector(sel) {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					unmatched = append(unmatched, sel)
+				}
+			}
+			if len(unmatched) > 0 {
+				ev := []string{"unmatched test_selectors: " + strings.Join(unmatched, ", ")}
+				if len(reports) == 0 {
+					ev = append(ev, "no structured test reports were produced by verification commands")
+				} else {
+					ev = append(ev, fmt.Sprintf("checked %d structured test report(s)", len(reports)))
+				}
+				gaps = append(gaps, unprovenCriterion(taskID, acID, &reqID, &method, found.criterion.Required,
+					"Acceptance criterion "+acID+" ("+method+") is not proved by structured test reports: "+
+						"missing passing test(s) for selector(s) "+strings.Join(unmatched, ", ")+".",
+					ev))
+			}
+		case executor == executorStaticCheck:
+			checkIDs := nonEmptyTrimmed(found.criterion.CheckIDs)
+			if len(checkIDs) == 0 {
+				gaps = append(gaps, unprovenCriterion(taskID, acID, &reqID, &method, found.criterion.Required,
+					"Acceptance criterion "+acID+" (static_check) declares no check_ids; "+
+						"every static_check criterion requires direct verification check evidence.",
+					[]string{"missing check_ids on acceptance criterion " + acID}))
+				continue
+			}
+			var missing []string
+			for _, cid := range checkIDs {
+				if !passedChecks[cid] {
+					missing = append(missing, cid)
+				}
+			}
+			if len(missing) > 0 {
+				gaps = append(gaps, unprovenCriterion(taskID, acID, &reqID, &method, found.criterion.Required,
+					"Acceptance criterion "+acID+" (static_check) is not proved: "+
+						"required check_id(s) did not pass: "+strings.Join(missing, ", ")+".",
+					[]string{"missing or failed check_ids: " + strings.Join(missing, ", ")}))
+			}
 		}
 	}
-	if len(discharged) > 0 {
-		gaps = append(gaps, Gap{
-			ID:       StableGapID(taskID, "COARSEAC"),
-			Severity: "low",
-			GapType:  "coarse_acceptance_proof",
-			TaskID:   taskID,
-			Description: "Acceptance criteria " + strings.Join(discharged, ", ") +
-				" are proven only by the task's verification commands passing, not by a per-criterion check.",
-			Evidence:       []string{"commands: " + strings.Join(commands, "; ")},
-			RecommendedFix: "Add a test that exercises each listed criterion specifically.",
-			Blocking:       false,
-		})
-	}
 	return gaps
+}
+
+func nonEmptyTrimmed(values []string) []string {
+	out := make([]string, 0, len(values))
+	for _, v := range values {
+		if t := strings.TrimSpace(v); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 func unprovenCriterion(taskID, acID string, reqID, method *string, blocking bool, description string, evidence []string) Gap {

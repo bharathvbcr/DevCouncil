@@ -19,6 +19,13 @@ import (
 )
 
 func criterionInput(method dc.VerificationMethod, required bool, commandExit int, commands ...string) verify.Input {
+	ac := dc.AcceptanceCriterion{ID: "AC-1", Description: "adds", Method: method, Required: required}
+	switch method {
+	case dc.VerifyUnitTest, dc.VerifyIntegrationTest:
+		ac.TestSelectors = []string{"TestAdds"}
+	case dc.VerifyStaticCheck:
+		ac.CheckIDs = []string{"go test ./..."}
+	}
 	return verify.Input{
 		Task: &store.Task{
 			ID:                     "TASK-AC",
@@ -32,13 +39,18 @@ func criterionInput(method dc.VerificationMethod, required bool, commandExit int
 		WorkPresent:  true,
 		Commands:     commands,
 		RunCommand: func(string) verify.CommandOutcome {
+			if commandExit == 0 {
+				return verify.CommandOutcome{
+					ExitCode:       0,
+					Stdout:         `{"Action":"pass","Package":"example.com/p","Test":"TestAdds"}` + "\n",
+					OutputCaptured: true,
+				}
+			}
 			return verify.CommandOutcome{ExitCode: commandExit}
 		},
 		Requirements: store.LinkedRequirements{Requirements: []dc.Requirement{{
 			ID: "REQ-1", Priority: dc.PriorityHigh, Source: dc.SourceUser,
-			AcceptanceCriteria: []dc.AcceptanceCriterion{
-				{ID: "AC-1", Description: "adds", Method: method, Required: required},
-			},
+			AcceptanceCriteria: []dc.AcceptanceCriterion{ac},
 		}}},
 	}
 }
@@ -75,13 +87,13 @@ func TestEveryVerificationMethodIsDischargedOrBlocks(t *testing.T) {
 				return
 			}
 			if ok {
-				// Discharged by the passing command, and labelled as the
-				// task-level proof it is.
+				// Discharged directly by structured test report or static check ID;
+				// coarse_acceptance_proof is never emitted.
 				if len(unsupported)+len(unproven) != 0 {
-					t.Fatalf("a passing command did not discharge %s: %+v", method, gaps)
+					t.Fatalf("a passing structured check did not discharge %s: %+v", method, gaps)
 				}
-				if len(coarse) != 1 || coarse[0].Blocking {
-					t.Fatalf("want one non-blocking coarse_acceptance_proof, got %+v", coarse)
+				if len(coarse) != 0 {
+					t.Fatalf("coarse_acceptance_proof fallback must be removed, got %+v", coarse)
 				}
 				if status, _ := verify.StatusFromGaps(gaps, meta.GateMode); status != "verified" {
 					t.Errorf("status = %s: %+v", status, gaps)

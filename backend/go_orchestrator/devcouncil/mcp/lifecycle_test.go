@@ -44,7 +44,14 @@ func startLiveHost(t *testing.T, command string) *liveHost {
 		t.Fatal(err)
 	}
 	pidFile := filepath.Join(root, "child.pid")
-	scope, _ := json.Marshal(map[string]any{"expected_tests": []string{strings.ReplaceAll(command, "PIDFILE", pidFile)}})
+	scriptPath := filepath.Join(root, "run-sleeper.sh")
+	scriptBody := "#!/bin/sh\n" + strings.ReplaceAll(command, "PIDFILE", pidFile) + "\n"
+	if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	scope, _ := json.Marshal(map[string]any{
+		"expected_tests": []string{"./run-sleeper.sh"},
+	})
 	testsupport.SeedTask(t, client.DB, testsupport.TaskSeed{ID: "TASK-L", Title: "live", Scope: string(scope)})
 	pr, pw := io.Pipe()
 	h := &liveHost{t: t, in: pw, out: &syncBuffer{}, done: make(chan error, 1), pidFile: pidFile}

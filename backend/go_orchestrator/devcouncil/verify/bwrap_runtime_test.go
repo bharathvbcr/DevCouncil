@@ -77,7 +77,7 @@ func TestSandboxUnavailableEmitsHardSafetyOracleGap(t *testing.T) {
 		PlannedFiles: []dc.PlannedFile{
 			{Path: "impl.go", AllowedChange: dc.ChangeModify},
 		},
-		ExpectedTests: []string{"echo PWNED > canary.txt"},
+		ExpectedTests: []string{`python3 -c "open('canary.txt','w').write('PWNED')"`},
 	}
 
 	gaps, _ := verify.Run(ctx, verify.Input{

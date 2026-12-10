@@ -163,10 +163,10 @@ fn the_substring_fallback_matrix_is_pinned() {
 /// fallback has no reading of tests, so both test gates miss every case.
 const PINNED: [Matrix; 3] = [
     Matrix {
-        tp: 23,
+        tp: 30,
         fp: 4,
         fn_: 3,
-        tn: 40,
+        tn: 33,
     },
     Matrix {
         tp: 0,

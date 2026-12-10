@@ -62,7 +62,9 @@ func TestTheShippedHostDispatchesOnVerificationMethod(t *testing.T) {
 		wantGapType string
 	}{
 		{"manual", "blocked", "unsupported_verification_method"},
-		{"unit_test", "verified", "coarse_acceptance_proof"},
+		// Without test_selectors and a matching structured test report, a bare
+		// `true` command can no longer discharge unit_test via coarse fallback.
+		{"unit_test", "blocked", "acceptance_criteria_unproven"},
 		// A passing expected test is not a review: with none recorded, an
 		// llm_review criterion blocks.
 		{"llm_review", "blocked", "llm_review_unproven"},

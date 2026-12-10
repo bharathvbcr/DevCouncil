@@ -61,7 +61,7 @@ func TestARunawayCommandIsKilledWithEverythingItStarted(t *testing.T) {
 
 	start := time.Now()
 	out := runWithin(t, 20*time.Second, DefaultRunCommand(ctx, root),
-		"sleep 60 & echo $! > "+pidFile+"; wait")
+		`python3 -c "import subprocess; p = subprocess.Popen(['sleep', '60']); open('`+pidFile+`', 'w').write(str(p.pid)); p.wait()"`)
 	if elapsed := time.Since(start); elapsed > 15*time.Second {
 		t.Fatalf("returned after %s; the deadline was %s", elapsed, deadline)
 	}
@@ -100,7 +100,7 @@ func TestCommandOutputIsCappedWithoutChangingTheVerdict(t *testing.T) {
 	const limit = 1024
 	run := runCommand(context.Background(), t.TempDir(), time.Minute, limit)
 
-	out := runWithin(t, 30*time.Second, run, "head -c 1000000 /dev/zero | tr '\\0' x; exit 0")
+	out := runWithin(t, 30*time.Second, run, `python3 -c "import sys; sys.stdout.write('x' * 1000000); sys.exit(0)"`)
 	if out.ExitCode != 0 || out.TimedOut {
 		t.Fatalf("outcome = %+v; a command that exited 0 still passed", out)
 	}
@@ -111,7 +111,7 @@ func TestCommandOutputIsCappedWithoutChangingTheVerdict(t *testing.T) {
 		t.Errorf("summary %q should say the output was truncated", out.Summary)
 	}
 
-	failing := runWithin(t, 30*time.Second, run, "head -c 1000000 /dev/zero | tr '\\0' y; exit 3")
+	failing := runWithin(t, 30*time.Second, run, `python3 -c "import sys; sys.stdout.write('y' * 1000000); sys.exit(3)"`)
 	if failing.ExitCode != 3 {
 		t.Fatalf("outcome = %+v; the exit code must survive the cap", failing)
 	}
@@ -123,7 +123,7 @@ func TestAWellBehavedCommandStillReportsItsOutputAndExitCode(t *testing.T) {
 	if ok.ExitCode != 0 || ok.TimedOut || strings.TrimSpace(ok.Stdout) != "hello" {
 		t.Fatalf("outcome = %+v", ok)
 	}
-	bad := runWithin(t, 30*time.Second, run, "echo nope >&2; exit 7")
+	bad := runWithin(t, 30*time.Second, run, `python3 -c "import sys; sys.stderr.write('nope\n'); sys.exit(7)"`)
 	if bad.ExitCode != 7 || !strings.Contains(bad.Summary, "nope") {
 		t.Fatalf("outcome = %+v", bad)
 	}

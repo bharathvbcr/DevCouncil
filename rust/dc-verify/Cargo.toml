@@ -22,9 +22,14 @@ tree-sitter-rust = { workspace = true }
 tree-sitter-go = { workspace = true }
 tree-sitter-python = { workspace = true }
 tree-sitter-typescript = { workspace = true }
-# Java and C#: placeholders and empty bodies only; no test-rigor checks.
+tree-sitter-javascript = { workspace = true }
+# Java, C#, Ruby, C, C++, and Bash: placeholders and empty bodies.
 tree-sitter-java = { workspace = true }
 tree-sitter-c-sharp = { workspace = true }
+tree-sitter-ruby = { workspace = true }
+tree-sitter-c = { workspace = true }
+tree-sitter-cpp = { workspace = true }
+tree-sitter-bash = { workspace = true }
 
 [lints]
 workspace = true

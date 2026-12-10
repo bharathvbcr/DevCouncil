@@ -242,7 +242,11 @@ type Input struct {
 	ToolStateBinaryPaths []string
 	ToolStateUnscanned   []string
 
-	// Commands are expected_tests, falling back to allowed_commands.
+	// VerificationChecks are structured runner descriptors executed directly
+	// without shell interpretation.
+	VerificationChecks []dc.RunnerDescriptor
+
+	// Commands are legacy expected_tests, falling back to allowed_commands.
 	Commands []string
 
 	// Requirements are the requirements the task links to, which carry the
@@ -255,6 +259,9 @@ type Input struct {
 	// Left zero by a caller whose task claims none; a claimed llm_review
 	// criterion with zero evidence blocks, it is never discharged.
 	Reviews ReviewEvidence
+	// StubWaivers carries signed out-of-band stub waivers from the DevCouncil
+	// store and the repository's trusted ReviewSigners.
+	StubWaivers StubWaiverEvidence
 
 	// Rigor runs the stub, secret and diff∩coverage gates by spawning
 	// dcverify. Nil means they do not run, which is reported as
@@ -295,9 +302,22 @@ type Input struct {
 	// StrengthDerived (failing closed into DegradedReasons on incomplete walks).
 	DevMapCone *DevMapConeEvidence
 
-	// RunCommand executes one verification command. Nil means commands are
-	// skipped with reason "command runner unavailable".
+	// RunCommand executes one legacy verification command string. Nil means
+	// commands are skipped with reason "command runner unavailable" unless
+	// RunDescriptor is set.
 	RunCommand func(command string) CommandOutcome
+	// RunDescriptor executes one structured RunnerDescriptor directly without
+	// shell interpretation.
+	RunDescriptor func(desc dc.RunnerDescriptor) CommandOutcome
+}
+
+// StubWaiverEvidence carries signed out-of-band stub waivers loaded from the
+// DevCouncil store and the repository's trusted ReviewSigners.
+type StubWaiverEvidence struct {
+	Waivers    []store.StoredWaiver
+	ReadErr    error
+	Signers    dc.ReviewSigners
+	SignersErr error
 }
 
 // WithGitState sets the inputs that come from one collection of the working
@@ -333,9 +353,21 @@ type CommandOutcome struct {
 	SandboxUnavailable bool
 	Reason             string
 	// OutputCaptured marks an outcome collected from a real process pipe
-	// (runCommandWithPolicy), distinguishing an genuinely empty exit-0 test
-	// stream (e.g. os._exit(0)) from a bare unit-test stub CommandOutcome{ExitCode: 0}.
+	// (runCommandWithPolicy / runDescriptorWithPolicy), distinguishing a
+	// genuinely empty exit-0 test stream (e.g. os._exit(0)) from a bare
+	// unit-test stub CommandOutcome{ExitCode: 0}.
 	OutputCaptured bool
+	// Report carries an already-parsed structured test report (populated by
+	// runDescriptorWithPolicy or injected by tests).
+	Report *StructuredTestReport
+	// ReportData carries raw structured report bytes collected from a sidecar
+	// report file (such as `pytest --junitxml=<tmpfile>`).
+	ReportData []byte
+	// ReportFormat records the structured report format associated with this run.
+	ReportFormat dc.ReportFormat
+	// CheckID optionally identifies this verification check for static_check
+	// criterion binding.
+	CheckID string
 }
 
 // strPtr helpers keep JSON nulls for unset optional fields.

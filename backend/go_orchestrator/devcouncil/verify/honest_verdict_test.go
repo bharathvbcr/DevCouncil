@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
@@ -208,11 +209,10 @@ func TestVerifyTaskPersistsTheCommandsTheRunExecuted(t *testing.T) {
 	t.Setenv(verify.AllowNoRigorEnv, "1")
 	ctx := context.Background()
 	root := modifiedRepo(t)
-	// The line goes to the platform's shell (cmd.exe on Windows), which does not
-	// read `;` as a separator, so Windows spells the same two steps its way.
-	failing := "echo boom >&2; false"
+	// Direct executable (no shell redirects/chaining): write to stderr and exit 1.
+	failing := `python3 -c "import sys; sys.stderr.write('boom\n'); sys.exit(1)"`
 	if runtime.GOOS == "windows" {
-		failing = "echo boom 1>&2& exit 1"
+		failing = `python -c "import sys; sys.stderr.write('boom\n'); sys.exit(1)"`
 	}
 	client := plantRepoTask(t, root, "TASK-EVIDENCE", failing)
 	result, gaps, err := verify.VerifyTask(ctx, root, client, "TASK-EVIDENCE", verify.GateState{Mode: "enforce"}, "", "")
@@ -298,6 +298,10 @@ func TestAFileTheTreeCouldNotReadMakesTheRunDegraded(t *testing.T) {
 	in := withRigor(t, "TASK-SYNTAX", "enforce")
 	in.Rigor = dcverify.New(testsupport.DCVerify(t), root)
 	in.DiffContent = diff
+	in.VerificationChecks = []dc.RunnerDescriptor{{ID: "syntax-check", Runner: "true"}}
+	in.RunDescriptor = func(dc.RunnerDescriptor) verify.CommandOutcome {
+		return verify.CommandOutcome{ExitCode: 0}
+	}
 	gaps, meta := verify.Run(context.Background(), in)
 	result := verify.ToMCP("TASK-SYNTAX", gaps, meta)
 	if result.Passed || result.Status != "degraded" {
