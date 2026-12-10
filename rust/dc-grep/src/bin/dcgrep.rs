@@ -44,7 +44,10 @@ fn run() -> Result<String, String> {
             COMPONENT_ID,
             IDENTITY,
             env!("CARGO_PKG_VERSION"),
-            &[],
+            &[
+                ("schema_version", &SCHEMA_VERSION.to_string()),
+                ("cache_schema", &dc_grep::CACHE_SCHEMA.to_string()),
+            ],
         ));
     }
     match args.first().map(String::as_str) {

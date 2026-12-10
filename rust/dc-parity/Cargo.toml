@@ -1,0 +1,33 @@
+[package]
+name = "dc-parity"
+version.workspace = true
+edition = "2024"
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Unified cross-repository schema parity verifier for DevCouncil, Waylode, and Manvi"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "dc-parity"
+path = "src/main.rs"
+
+[dependencies]
+dc-evidence = { path = "../dc-evidence" }
+dc-grep = { path = "../dc-grep" }
+dc-proc = { path = "../dc-proc" }
+dc-store = { path = "../dc-store" }
+dc-verify = { path = "../dc-verify" }
+devmap-extract = { path = "../devmap-extract", default-features = false }
+devmap-query = { path = "../devmap-query", default-features = false }
+devmap-resolve = { path = "../devmap-resolve", default-features = false }
+devmap-store = { path = "../devmap-store", default-features = false }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# Internal cross-repo schema parity helper; not shipped via cargo-dist.
+[package.metadata.dist]
+dist = false

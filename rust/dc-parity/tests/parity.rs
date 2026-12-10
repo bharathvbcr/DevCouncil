@@ -1,0 +1,290 @@
+//! Integration tests for `dc-parity`: manifest verification, live binary probes,
+//! fake binaries, vendor-check mismatches on store/extract/lease, and absent
+//! checkout handling.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+use dc_parity::owner::{OwnerSchemas, verify_manifest};
+use dc_parity::probes::parse_version_token;
+use dc_parity::{Options, Verdict, run_parity, run_vendor_check, summarize};
+
+fn devcouncil_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+#[test]
+fn compiled_owner_matches_protocols_manifest() {
+    let owner = OwnerSchemas::compiled();
+    let row = verify_manifest(Some(&devcouncil_root()), &owner);
+    assert_eq!(
+        row.verdict,
+        Verdict::Match,
+        "manifest must match compiled crate constants: {}",
+        row.detail
+    );
+    assert!(row.detail.contains("all 14 constants match"));
+}
+
+#[test]
+fn manifest_absent_when_root_missing() {
+    let owner = OwnerSchemas::compiled();
+    let row = verify_manifest(None, &owner);
+    assert_eq!(row.verdict, Verdict::Absent);
+    let missing = PathBuf::from("/nonexistent/devcouncil-root-parity-test");
+    let row2 = verify_manifest(Some(&missing), &owner);
+    assert_eq!(row2.verdict, Verdict::Absent);
+}
+
+#[test]
+fn version_token_parser_matches_and_rejects_edge_cases() {
+    let line = "devmap 0.2.5 (store schema 30, code graph schema 2, extract schema 109, stack lease format 2, resolution reuse epoch 9, build abc)";
+    assert_eq!(parse_version_token(line, "store schema"), Some(30));
+    assert_eq!(parse_version_token(line, "extract schema"), Some(109));
+    assert_eq!(parse_version_token(line, "stack lease format"), Some(2));
+    assert_eq!(
+        parse_version_token("/tmp/extract schema 102/bin", "extract schema"),
+        None
+    );
+    assert_eq!(
+        parse_version_token("stack lease format 2a", "stack lease format"),
+        None
+    );
+    assert_eq!(
+        parse_version_token("extract schema 100, extract schema 102", "extract schema"),
+        None
+    );
+    assert_eq!(
+        parse_version_token("extract schema 102, extract schema 102", "extract schema"),
+        Some(102)
+    );
+}
+
+#[test]
+fn cli_json_output_and_exit_codes() {
+    let bin = env!("CARGO_BIN_EXE_dc-parity");
+    let out = Command::new(bin)
+        .args(["--json", "--devcouncil"])
+        .arg(devcouncil_root())
+        .args([
+            "--waylode",
+            "/nonexistent/waylode",
+            "--manvi",
+            "/nonexistent/manvi",
+            "--jarvis",
+            "/nonexistent/jarvis",
+            "--app",
+            "/nonexistent/Waylode.app",
+        ])
+        .env("PATH", "")
+        .output()
+        .expect("dc-parity must run");
+    assert!(
+        out.status.success(),
+        "expected exit 0, got {:?}; stdout: {}; stderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout must be valid JSON");
+    assert_eq!(parsed["ok"], true);
+    let rows = parsed["rows"].as_array().expect("rows must be an array");
+    let manifest_row = rows
+        .iter()
+        .find(|r| r["reader"] == "DevCouncil protocols/schema-versions/v1.json")
+        .expect("manifest row must exist");
+    assert_eq!(manifest_row["verdict"], "match");
+    // Missing binaries and sibling checkouts must report absent, never match
+    let devmap_row = rows
+        .iter()
+        .find(|r| r["reader"] == "devmap (PATH)")
+        .expect("devmap row must exist");
+    assert_eq!(devmap_row["verdict"], "absent");
+
+    // Unknown flag exits 2
+    let bad = Command::new(bin).arg("--unknown-flag").output().unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+}
+
+#[cfg(unix)]
+#[test]
+fn live_probes_with_fake_binaries_and_vendor_check_mismatches() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::env::temp_dir().join(format!("dc-parity-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let owner = OwnerSchemas::compiled();
+
+    let make_script = |name: &str, body: &str| -> PathBuf {
+        let p = tmp.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+
+    let fake_devmap = make_script(
+        "devmap",
+        &format!(
+            "if [ \"$1\" = \"doctor\" ]; then\n  echo '{{\"expected_schema_version\":{},\"code_graph_schema_version\":{},\"version\":\"0.2.5\"}}'\n  exit 0\nfi\nif [ \"$1\" = \"--version\" ]; then\n  echo 'devmap 0.2.5 (store schema {}, extract schema {}, stack lease format {})'\n  exit 0\nfi\nexit 1",
+            owner.store, owner.code_graph, owner.store, owner.extract, owner.lease
+        ),
+    );
+    let fake_dcstore = make_script(
+        "dcstore",
+        &format!(
+            "echo '{{\"ok\":true,\"id\":\"dcstore\",\"component\":\"dc-store\",\"version\":\"0.2.5\",\"schema_version\":{},\"workbench_schema\":{}}}'",
+            owner.dc_store, owner.workbench
+        ),
+    );
+    let fake_dcverify = make_script(
+        "dcverify",
+        &format!(
+            "echo '{{\"ok\":true,\"id\":\"dcverify\",\"component\":\"dc-verify\",\"version\":\"0.2.5\",\"schema_version\":{}}}'",
+            owner.dc_verify
+        ),
+    );
+    let fake_dcgrep = make_script(
+        "dcgrep",
+        &format!(
+            "echo '{{\"ok\":true,\"id\":\"dcgrep\",\"component\":\"dc-grep\",\"version\":\"0.2.5\",\"schema_version\":{},\"cache_schema\":{}}}'",
+            owner.dc_grep, owner.dc_grep_cache
+        ),
+    );
+    let fake_mcp = make_script(
+        "waylode-mcp",
+        &format!(
+            "while IFS= read -r line; do\n  case \"$line\" in\n    *initialize*) echo '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"serverInfo\":{{\"version\":\"0.2.5\"}}}}}}' ;;\n    *resources/read*) echo '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"contents\":[{{\"uri\":\"waylode://server/manifest\",\"mimeType\":\"application/json\",\"text\":\"{{\\\"storeSchemaVersion\\\":{},\\\"dcStoreSchemaVersion\\\":{},\\\"workbenchSchemaVersion\\\":{},\\\"extractionSchemaVersion\\\":{},\\\"stackLeaseFormatVersion\\\":{}}}\"}}]}}}}' ;;\n  esac\ndone",
+            owner.store, owner.dc_store, owner.workbench, owner.extract, owner.lease
+        ),
+    );
+
+    let opts = Options {
+        devcouncil: Some(devcouncil_root()),
+        waylode: Some(tmp.join("absent-waylode")),
+        manvi: Some(tmp.join("absent-manvi")),
+        jarvis: Some(tmp.join("absent-jarvis")),
+        app: tmp.join("absent.app"),
+        devmap_bin: Some(fake_devmap.clone()),
+        dcstore_bin: Some(fake_dcstore),
+        dcverify_bin: Some(fake_dcverify),
+        dcgrep_bin: Some(fake_dcgrep),
+        waylode_mcp_bin: Some(fake_mcp),
+        ..Default::default()
+    };
+
+    let report = run_parity(&opts);
+    assert!(report.ok, "expected parity ok, got: {:?}", report.rows);
+    for expected_reader in [
+        "DevCouncil protocols/schema-versions/v1.json",
+        "devmap (PATH)",
+        "dcstore (PATH)",
+        "dcverify (PATH)",
+        "dcgrep (PATH)",
+        "waylode-mcp (PATH)",
+    ] {
+        let row = report
+            .rows
+            .iter()
+            .find(|r| r.reader == expected_reader)
+            .unwrap_or_else(|| panic!("missing row for {expected_reader}"));
+        assert_eq!(
+            row.verdict,
+            Verdict::Match,
+            "{expected_reader}: {}",
+            row.detail
+        );
+    }
+
+    // Create a fake vendored tree to test --vendor-check on store, extract, and lease mismatches
+    let fake_waylode = tmp.join("waylode");
+    let vendored = fake_waylode.join("src-tauri").join("vendored");
+    std::fs::create_dir_all(vendored.join("devmap-store/src")).unwrap();
+    std::fs::create_dir_all(vendored.join("devmap-extract/src")).unwrap();
+    std::fs::create_dir_all(vendored.join("devmap-query/src")).unwrap();
+    std::fs::write(
+        vendored.join("devmap-store/src/schema.rs"),
+        format!("pub const CURRENT_SCHEMA_VERSION: i32 = {};\n", owner.store),
+    )
+    .unwrap();
+    std::fs::write(
+        vendored.join("devmap-extract/src/cache.rs"),
+        format!(
+            "pub const EXTRACTION_SCHEMA_VERSION: &str = \"{}\";\n",
+            owner.extract
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        vendored.join("devmap-query/src/stacked.rs"),
+        format!("pub const STACK_FORMAT_VERSION: u32 = {};\n", owner.lease),
+    )
+    .unwrap();
+
+    // Exact match passes
+    let (v_ok, code_ok) = run_vendor_check(
+        &Options {
+            waylode: Some(fake_waylode.clone()),
+            devmap_bin: Some(fake_devmap),
+            ..Default::default()
+        },
+        false,
+    );
+    assert!(v_ok.ok);
+    assert_eq!(code_ok, 0);
+
+    // Extract mismatch fails
+    let bad_extract = make_script(
+        "devmap-bad-extract",
+        &format!(
+            "if [ \"$1\" = \"--version\" ]; then echo 'devmap 0.2.5 (store schema {}, extract schema {}, stack lease format {})'; exit 0; fi; exit 1",
+            owner.store,
+            owner.extract + 1,
+            owner.lease
+        ),
+    );
+    let (v_ext, code_ext) = run_vendor_check(
+        &Options {
+            waylode: Some(fake_waylode.clone()),
+            devmap_bin: Some(bad_extract),
+            ..Default::default()
+        },
+        false,
+    );
+    assert!(!v_ext.ok);
+    assert_eq!(code_ext, 1);
+
+    // Lease mismatch fails
+    let bad_lease = make_script(
+        "devmap-bad-lease",
+        &format!(
+            "if [ \"$1\" = \"--version\" ]; then echo 'devmap 0.2.5 (store schema {}, extract schema {}, stack lease format {})'; exit 0; fi; exit 1",
+            owner.store,
+            owner.extract,
+            owner.lease + 1
+        ),
+    );
+    let (v_lease, code_lease) = run_vendor_check(
+        &Options {
+            waylode: Some(fake_waylode),
+            devmap_bin: Some(bad_lease),
+            ..Default::default()
+        },
+        false,
+    );
+    assert!(!v_lease.ok);
+    assert_eq!(code_lease, 1);
+
+    let (ok, summary) = summarize(&report.rows);
+    assert!(ok);
+    assert!(summary.starts_with("OK:"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

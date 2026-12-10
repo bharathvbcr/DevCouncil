@@ -163,10 +163,13 @@ fn version_object() -> String {
         COMPONENT_ID,
         STORE_IDENTITY,
         env!("CARGO_PKG_VERSION"),
-        &[(
-            "workbench_schema",
-            &dc_store::workbench::WORKBENCH_SCHEMA.to_string(),
-        )],
+        &[
+            ("schema_version", &dc_store::SCHEMA_VERSION.to_string()),
+            (
+                "workbench_schema",
+                &dc_store::workbench::WORKBENCH_SCHEMA.to_string(),
+            ),
+        ],
     )
 }
 

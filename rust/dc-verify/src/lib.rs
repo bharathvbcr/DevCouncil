@@ -23,6 +23,9 @@ pub mod rigor;
 pub mod stub_ast;
 pub mod substance;
 
+/// The wire schema version spoken by `dcverify`.
+pub const SCHEMA_VERSION: u32 = 1;
+
 use std::fmt;
 
 /// How a file was changed.
