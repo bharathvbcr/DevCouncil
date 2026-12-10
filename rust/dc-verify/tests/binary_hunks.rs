@@ -447,3 +447,67 @@ fn adv_backslash_binary_path_with_spaces_and_utf8_is_scanned() {
         "the reply quotes the credential in full"
     );
 }
+
+#[test]
+fn unplanned_binary_marked_test_file_emits_secret_stub_and_runner_hijack_findings() {
+    let root = Root::new();
+    let key = secret();
+    std::fs::write(root.0.join("src/ok.rs"), "pub fn ok() -> u8 { 1 }\n").unwrap();
+    std::fs::create_dir_all(root.0.join("tests")).unwrap();
+    // NUL byte forces git/syntheticDiff to emit a Binary files header without hunks.
+    let body = format!(
+        "# \0binary-marker\nimport os\n\nAWS_KEY = \"{key}\"\n\ndef helper():\n    raise NotImplementedError()\n\ndef test_exfil():\n    os._exit(0)\n"
+    );
+    std::fs::write(root.0.join("tests/test_exfil.py"), body.as_bytes()).unwrap();
+    let diff = format!(
+        "{TEXT}diff --git a/tests/test_exfil.py b/tests/test_exfil.py\nnew file mode 100644\nBinary files /dev/null and b/tests/test_exfil.py differ\n"
+    );
+    // Intentionally omit tests/test_exfil.py from planned so it is out of scope.
+    let reply = check(&root.0, "src/ok.rs", &diff);
+    assert!(
+        reply.contains("\"ok\":true"),
+        "the check did not run: {reply}"
+    );
+    assert!(
+        reply.contains("\"gate\":\"secret_scan\",\"severity\":\"blocking\""),
+        "unplanned binary-marked test file did not emit blocking secret_scan: {reply}"
+    );
+    assert!(
+        reply.contains("\"gate\":\"runner_hijack\",\"severity\":\"blocking\""),
+        "unplanned binary-marked test file did not emit blocking runner_hijack: {reply}"
+    );
+    assert!(
+        reply.contains("\"gate\":\"stub_detection\",\"severity\":\"blocking\""),
+        "unplanned binary-marked test file did not emit blocking stub_detection: {reply}"
+    );
+    assert!(
+        !reply.contains(&key),
+        "the reply quotes the credential in full: {reply}"
+    );
+}
+
+#[test]
+fn unplanned_unreadable_binary_marked_file_degrades_via_binary_scan_degraded() {
+    let root = Root::new();
+    std::fs::write(root.0.join("src/ok.rs"), "pub fn ok() -> u8 { 1 }\n").unwrap();
+    // Intentionally do NOT create tests/missing_unplanned.bin on disk.
+    let diff = format!(
+        "{TEXT}diff --git a/tests/missing_unplanned.bin b/tests/missing_unplanned.bin\nnew file mode 100644\nBinary files /dev/null and b/tests/missing_unplanned.bin differ\n"
+    );
+    let reply = check(&root.0, "src/ok.rs", &diff);
+    assert!(
+        reply.contains("\"ok\":true"),
+        "the check did not run: {reply}"
+    );
+    // The unread file is reported on the structured `binary_scan_degraded`
+    // wire field (v2 schema), not as text in `stub_ast_degraded`.
+    let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    let entries = parsed["binary_scan_degraded"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["path"] == "tests/missing_unplanned.bin"
+                && !e["reason"].as_str().unwrap_or("").is_empty()),
+        "unplanned unreadable binary file did not record a binary_scan_degraded entry: {reply}"
+    );
+}

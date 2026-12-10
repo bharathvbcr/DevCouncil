@@ -22,7 +22,7 @@ use dc_verify::wire_gen::{
     BinaryScanDegradedEntry, COMPONENT_ID, CheckResponse, ErrorResponse, HealthResponse, IDENTITY,
     SCHEMA_VERSION, WireCoverageGap, WireFileSubstance, WireFinding, WireSubstance,
 };
-use dc_verify::{classify_scope, normalize_candidate, parse_unified};
+use dc_verify::{classify_scope, parse_unified};
 
 #[path = "../evidence_cli.rs"]
 mod evidence_cli;
@@ -261,7 +261,6 @@ fn check(
     scan_binary_paths(
         &diff,
         &files,
-        &scope.in_scope,
         root,
         &mut findings,
         &mut stub_degraded,
@@ -370,25 +369,25 @@ fn unbounded_device(kind: &std::fs::FileType) -> bool {
     }
 }
 
-/// Planned paths whose diff section is a binary marker and no hunk.
+/// Non-deleted paths whose diff section is a binary marker and no hunk.
 ///
 /// Their bytes are not in the diff. Read the working-tree file under the
-/// same cap, without following a symlink, and secret-scan it. A path that
-/// cannot be read degrades the verdict instead of scanning clean. A path the
-/// diff deletes has no working-tree file, so there is nothing to read and it
-/// is not asked for.
+/// same cap, without following a symlink, and scan it whether or not the path
+/// is in scope. A path that cannot be read degrades the verdict instead of
+/// scanning clean. A path the diff deletes has no working-tree file, so there
+/// is nothing to read and it is not asked for.
 ///
-/// A file in a language the stub checks parse is also stub-scanned, from the
-/// bytes just read. git marks a source file binary when it holds a NUL byte or
-/// when `.gitattributes` says `-diff`, and then prints no hunk, so the stub
-/// scan the diff feeds would otherwise never see it. The file's lines are all
-/// treated as added: the diff does not say which changed. A file the tree
-/// could not analyse, or too large for it, is reported degraded like any other.
+/// A file in a language the stub checks parse is also stub-, runner-hijack-,
+/// and Lean-TCB-scanned from the bytes just read. git marks a source file
+/// binary when it holds a NUL byte or when `.gitattributes` says `-diff`, and
+/// then prints no hunk, so the diff-fed scans would otherwise never see it.
+/// The file's lines are all treated as added: the diff does not say which
+/// changed. A file the tree could not analyse, or too large for it, is
+/// reported degraded like any other.
 #[allow(clippy::too_many_arguments)]
 fn scan_binary_paths(
     diff: &str,
     files: &[dc_verify::FileDiff],
-    in_scope: &[String],
     root: Option<&std::path::Path>,
     findings: &mut Vec<Finding>,
     stub_degraded: &mut Vec<String>,
@@ -406,16 +405,11 @@ fn scan_binary_paths(
             });
             continue;
         };
-        // Scope membership uses the normalized spelling, which is what planned
-        // paths are stored as. The file that is opened, and the path on the
-        // finding, stay the diff's own spelling: on Unix `assets\blob.bin` is
-        // a different file from `assets/blob.bin`, and normalizing before the
-        // open scanned the slash file and reported it clean.
+        // Keep the diff's own spelling for the open and on findings: on Unix
+        // `assets\blob.bin` is a different file from `assets/blob.bin`, and
+        // normalizing before the open scanned the slash file and reported it
+        // clean.
         let spelled = &parsed.path;
-        let normalized = normalize_candidate(spelled);
-        if !in_scope.iter().any(|p| p == &normalized) {
-            continue;
-        }
         if !parsed.added_lines.is_empty() {
             continue;
         }
