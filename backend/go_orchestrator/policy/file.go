@@ -1183,24 +1183,29 @@ func resolveExisting(p string) (string, bool) {
 	// exhausting this means the input was built to exhaust it — reported rather
 	// than answered at whatever round the loop gave up on.
 	for steps := 0; steps < 256; steps++ {
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+		if resolved, err := safefile.EvalSymlinks(cur); err == nil {
 			if rest == "" {
 				return resolved, true
 			}
 			return filepath.Join(resolved, rest), true
 		}
-		// Dangling link: follow it by hand and keep resolving from its target,
-		// carrying whatever tail has already been peeled.
-		if fi, lerr := os.Lstat(cur); lerr == nil && fi.Mode()&fs.ModeSymlink != 0 {
-			target, rerr := os.Readlink(cur)
-			if rerr != nil {
-				return "", false
+		// Dangling link or Windows junction: follow it by hand and keep
+		// resolving from its target, carrying whatever tail has already been
+		// peeled. If cur exists as a non-link yet EvalSymlinks failed (e.g. a
+		// reparse-point or buffer error), fail closed rather than peeling it.
+		if fi, lerr := os.Lstat(cur); lerr == nil {
+			if safefile.IsLinkOrReparsePoint(fi) {
+				target, rerr := safefile.Readlink(cur)
+				if rerr != nil {
+					return "", false
+				}
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(filepath.Dir(cur), target)
+				}
+				cur = filepath.Clean(target)
+				continue
 			}
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(cur), target)
-			}
-			cur = filepath.Clean(target)
-			continue
+			return "", false
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {

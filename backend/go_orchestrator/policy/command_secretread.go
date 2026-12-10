@@ -6,6 +6,8 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
 
 // nonReadingCommands are command words that take a path without reading its
@@ -398,12 +400,15 @@ func isOutsideCredentialTarget(candPath string) bool {
 	if SecretPathSpelling(slashed) || SecretPathSpelling(path.Clean(slashed)) {
 		return true
 	}
-	resolved, err := filepath.EvalSymlinks(candPath)
-	if err != nil {
-		return false
+	if resolved, err := safefile.EvalSymlinks(candPath); err == nil {
+		resolvedSlash := filepath.ToSlash(resolved)
+		return SecretPathSpelling(resolvedSlash) || SecretPathSpelling(path.Clean(resolvedSlash))
 	}
-	resolvedSlash := filepath.ToSlash(resolved)
-	return SecretPathSpelling(resolvedSlash) || SecretPathSpelling(path.Clean(resolvedSlash))
+	if resolved, ok := resolveExisting(candPath); ok {
+		resolvedSlash := filepath.ToSlash(resolved)
+		return SecretPathSpelling(resolvedSlash) || SecretPathSpelling(path.Clean(resolvedSlash))
+	}
+	return false
 }
 
 // globMatchesSecret expands a wildcard operand against the tree (or outside
