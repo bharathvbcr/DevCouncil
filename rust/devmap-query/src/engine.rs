@@ -3200,12 +3200,16 @@ impl<'a> StoreQueryEngine<'a> {
             return Ok(response);
         }
         // Both names, so a query can match either the bare symbol or the path
-        // and type it sits under.
-        let texts: Vec<String> = symbols
-            .iter()
-            .map(|s| format!("{} {}", s.name, s.qualified_name))
-            .collect();
-        let index = crate::semantic::SemanticIndex::build(&texts, &self.cancel)?;
+        // and type it sits under. Drop the temporary text buffers as soon as
+        // `SemanticIndex::build` finishes so they never stay resident alongside
+        // scoring and hit formatting.
+        let index = {
+            let texts: Vec<String> = symbols
+                .iter()
+                .map(|s| format!("{} {}", s.name, s.qualified_name))
+                .collect();
+            crate::semantic::SemanticIndex::build(&texts, &self.cancel)?
+        };
 
         let repo_root = snapshot.repo_root;
         let scored = index.score(query, &self.cancel)?;
@@ -3541,27 +3545,41 @@ impl<'a> StoreQueryEngine<'a> {
             return Ok((response, Vec::new()));
         }
 
-        // The docstring read decodes every payload of the generation while
-        // holding the store's connection, so a caller that has already gone is
-        // asked first, and again between rows.
+        // The docstring read streams a minimal projection on cold miss (and
+        // hits the generation cache on warm calls), checking cancellation
+        // before every decoded row. Drop the temporary text buffers as soon as
+        // `SemanticIndex::build` finishes so intermediates never stay live
+        // alongside scoring and graph re-ranking.
         self.cancel.check()?;
-        let extractions = if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
-            stacked.merged_extractions_cancellable(&self.cancel)?
-        } else {
-            latest_extractions_cancellable(self.store, &self.cancel)?
+        let index = {
+            let texts: Vec<String> =
+                if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
+                    let docstrings = stacked.merged_docstrings_cancellable(&self.cancel)?;
+                    symbols
+                        .iter()
+                        .map(|symbol| {
+                            crate::ask::seed_text(
+                                &symbol.name,
+                                &symbol.qualified_name,
+                                docstrings.get(&symbol.path, &symbol.qualified_name),
+                            )
+                        })
+                        .collect()
+                } else {
+                    let docstrings = latest_docstrings_cancellable(self.store, &self.cancel)?;
+                    symbols
+                        .iter()
+                        .map(|symbol| {
+                            crate::ask::seed_text(
+                                &symbol.name,
+                                &symbol.qualified_name,
+                                docstrings.get(&symbol.qualified_name).map(String::as_str),
+                            )
+                        })
+                        .collect()
+                };
+            crate::semantic::SemanticIndex::build(&texts, &self.cancel)?
         };
-        let docstrings = crate::ask::docstring_by_qualified_name(&extractions);
-        let texts: Vec<String> = symbols
-            .iter()
-            .map(|symbol| {
-                crate::ask::seed_text(
-                    &symbol.name,
-                    &symbol.qualified_name,
-                    docstrings.get(&symbol.qualified_name).map(String::as_str),
-                )
-            })
-            .collect();
-        let index = crate::semantic::SemanticIndex::build(&texts, &self.cancel)?;
         let scored = index.score_terms(&crate::ask::question_terms(query), &self.cancel)?;
         if scored.is_empty() {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
@@ -4539,6 +4557,17 @@ fn latest_extractions_cancellable(
 ) -> anyhow::Result<Vec<Extraction>> {
     store
         .latest_extractions_until(&mut || cancel.check().is_err())?
+        .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))
+}
+
+/// Trimmed non-empty docstrings of the latest generation (cached per
+/// generation on `Store`), abandoned between rows once `cancel` is tripped.
+fn latest_docstrings_cancellable(
+    store: &Store,
+    cancel: &Cancel,
+) -> anyhow::Result<std::sync::Arc<std::collections::HashMap<String, String>>> {
+    store
+        .latest_docstrings_until(&mut || cancel.check().is_err())?
         .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))
 }
 

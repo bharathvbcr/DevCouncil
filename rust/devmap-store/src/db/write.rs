@@ -2809,6 +2809,9 @@ impl Store {
             let _charge = charge(&mut spent.commit);
             tx.commit()?;
         }
+        if let Ok(mut cache) = self.docstrings_cache.lock() {
+            *cache = None;
+        }
         spent.attribute_residual(write_started.elapsed().as_secs_f64());
         Ok((gen_id, spent))
     }

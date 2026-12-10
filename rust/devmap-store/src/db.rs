@@ -737,6 +737,11 @@ impl ReaderMemory {
     }
 }
 
+type CachedDocstrings = (
+    u32,
+    std::sync::Arc<std::collections::HashMap<String, String>>,
+);
+
 pub struct Store {
     conn: Mutex<Connection>,
     /// The file this store was opened from, when it has one.
@@ -797,6 +802,14 @@ pub struct Store {
     /// The index is unfiltered; `min_confidence` is applied per request against
     /// the same rounding rule the SQL used, so the answer is unchanged.
     edge_index: Mutex<Option<(u32, std::sync::Arc<GenerationEdges>)>>,
+    /// The latest generation's trimmed non-empty docstrings keyed by symbol
+    /// qualified name, cached per generation id.
+    ///
+    /// Keyed by generation id and evicted on commit, so warm `ask` /
+    /// `ask_evidence` calls skip `file_payloads` decompression and JSON
+    /// decoding completely while bounding memory to one generation's
+    /// docstrings.
+    docstrings_cache: Mutex<Option<CachedDocstrings>>,
     /// `(generation, node_count, edge_count)` for the generation last asked
     /// about.
     ///

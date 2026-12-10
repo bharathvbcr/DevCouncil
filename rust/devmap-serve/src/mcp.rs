@@ -3797,6 +3797,38 @@ async fn recover_from_full_text_damage(
 type DispatchOutcome =
     Result<Result<anyhow::Result<Value>, tokio::task::JoinError>, tokio::time::error::Elapsed>;
 
+/// Commands that build a full-corpus `SemanticIndex` in memory.
+///
+/// Running these on Tokio's general blocking pool spreads large transient
+/// allocations across multiple worker threads; on glibc each worker retains
+/// its own malloc arena (~1.1 GiB per thread). Routing them onto one dedicated
+/// single-thread blocking executor keeps allocations on a single arena and
+/// keeps lightweight MCP calls from queueing behind them.
+fn is_heavy_command(command: &IpcCommand) -> bool {
+    matches!(
+        command,
+        IpcCommand::Ask { .. }
+            | IpcCommand::AskEvidence { .. }
+            | IpcCommand::Search { semantic: true, .. }
+    )
+}
+
+/// Dedicated single-thread blocking runtime for heavy semantic/ask MCP calls.
+fn heavy_blocking_runtime() -> Option<&'static tokio::runtime::Runtime> {
+    static RUNTIME: std::sync::OnceLock<Option<tokio::runtime::Runtime>> =
+        std::sync::OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(1)
+                .thread_keep_alive(Duration::from_secs(3600))
+                .thread_name("devmap-mcp-heavy")
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
 /// Run one request on the blocking pool under `budget`.
 ///
 /// The cancel flag is what stops the traversal when the budget runs out;
@@ -3810,9 +3842,19 @@ async fn run_dispatch(
 ) -> DispatchOutcome {
     let worker_cancel = cancel.clone();
     let unapplied = crate::protocol::UnappliedEdits::default();
-    let handle = tokio::task::spawn_blocking(move || {
+    let heavy = is_heavy_command(&request.command);
+    let task = move || {
         dispatch_with_stacked_overlay(&engine, &attr_root, request, &worker_cancel, &unapplied)
-    });
+    };
+    let handle = if heavy {
+        if let Some(rt) = heavy_blocking_runtime() {
+            rt.spawn_blocking(task)
+        } else {
+            tokio::task::spawn_blocking(task)
+        }
+    } else {
+        tokio::task::spawn_blocking(task)
+    };
     tokio::time::timeout(budget, handle).await
 }
 
@@ -5849,5 +5891,130 @@ mod cache_open_stat_and_poison_tests {
         let after_mid = slot.get().expect("fresh store after recover_from_poison");
         assert!(!Arc::ptr_eq(&before_mid, &after_mid));
         assert!(!after_mid.is_poisoned());
+    }
+
+    #[tokio::test]
+    async fn heavy_mcp_commands_reuse_single_dedicated_worker_and_recover_from_panic() {
+        use crate::IpcCommand;
+        assert!(super::is_heavy_command(&IpcCommand::Ask {
+            query: "q".into(),
+            budget: 1000,
+            min_confidence: 1.0,
+            paths: vec![],
+            languages: vec![],
+        }));
+        assert!(super::is_heavy_command(&IpcCommand::AskEvidence {
+            query: "q".into(),
+            budget: 1000,
+            min_confidence: 1.0,
+            paths: vec![],
+            languages: vec![],
+        }));
+        assert!(super::is_heavy_command(&IpcCommand::Search {
+            query: "q".into(),
+            budget: 1000,
+            semantic: true,
+            paths: vec![],
+            languages: vec![],
+            kinds: vec![],
+        }));
+        assert!(!super::is_heavy_command(&IpcCommand::Search {
+            query: "q".into(),
+            budget: 1000,
+            semantic: false,
+            paths: vec![],
+            languages: vec![],
+            kinds: vec![],
+        }));
+        assert!(!super::is_heavy_command(&IpcCommand::Status));
+
+        let rt = super::heavy_blocking_runtime().expect("heavy blocking runtime");
+        let mut thread_ids = Vec::new();
+        for _ in 0..4 {
+            let (tid, name) = rt
+                .spawn_blocking(|| {
+                    (
+                        std::thread::current().id(),
+                        std::thread::current().name().unwrap_or("").to_string(),
+                    )
+                })
+                .await
+                .expect("heavy task join");
+            assert_eq!(name, "devmap-mcp-heavy");
+            thread_ids.push(tid);
+        }
+        assert!(
+            thread_ids.iter().all(|id| *id == thread_ids[0]),
+            "all sequential heavy MCP tasks must reuse one worker thread: {thread_ids:?}"
+        );
+
+        // Verify panic recovery on the dedicated single-thread executor.
+        let panicked = rt
+            .spawn_blocking(|| {
+                panic!("deliberate heavy worker panic");
+            })
+            .await;
+        assert!(
+            panicked
+                .as_ref()
+                .is_err_and(tokio::task::JoinError::is_panic),
+            "panic must be surfaced as JoinError::is_panic: {panicked:?}"
+        );
+        let recovered = rt
+            .spawn_blocking(|| 42usize)
+            .await
+            .expect("worker recovered");
+        assert_eq!(recovered, 42);
+    }
+
+    #[tokio::test]
+    async fn sequential_ask_evidence_calls_hit_store_docstring_cache() {
+        let scratch_dir = scratch("ask-evidence-cache");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = build_generations(&root, 1);
+        let slot = Arc::new(StoreSlot::new(&db));
+
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_ask_evidence",
+                "arguments": {"query": "alpha", "budget": 2000}
+            }
+        })
+        .to_string();
+
+        // Four sequential calls must all succeed on the same cached store.
+        let first_reply = handle_line(&slot, &frame).await.expect("call 1");
+        assert_eq!(
+            first_reply["result"]["isError"],
+            json!(false),
+            "{first_reply}"
+        );
+        let cached_store = slot.get().expect("cached store");
+        let cached_docs_before = cached_store
+            .latest_docstrings_until(&mut || false)
+            .unwrap()
+            .expect("cached docstrings");
+
+        for i in 2..=4 {
+            let reply = handle_line(&slot, &frame).await.expect("sequential call");
+            assert_eq!(
+                reply["result"]["isError"],
+                json!(false),
+                "call {i} failed: {reply}"
+            );
+            assert_eq!(reply["result"]["content"], first_reply["result"]["content"]);
+        }
+
+        let cached_docs_after = cached_store
+            .latest_docstrings_until(&mut || false)
+            .unwrap()
+            .expect("cached docstrings after");
+        assert!(
+            Arc::ptr_eq(&cached_docs_before, &cached_docs_after),
+            "sequential ask_evidence calls must reuse the cached generation docstrings"
+        );
     }
 }

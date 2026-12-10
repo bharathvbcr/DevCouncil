@@ -238,6 +238,22 @@ fn restore_default_sigpipe() {
 #[cfg(not(unix))]
 fn restore_default_sigpipe() {}
 
+/// Bound glibc's malloc arena count to 1 for persistent MCP servers on Linux.
+///
+/// Without this, glibc creates a separate arena per Tokio blocking worker
+/// thread and retains transient `SemanticIndex` allocations in each arena.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn bound_mcp_malloc_arenas() {
+    // SAFETY: `mallopt(M_ARENA_MAX, 1)` is a process-wide glibc tuning knob
+    // called once during MCP startup before worker threads perform queries.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 1);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn bound_mcp_malloc_arenas() {}
+
 /// Clap's generated command builder reserves nearly 1 MiB in debug builds.
 /// Both argument parsing and capability introspection use it, so both need a
 /// bounded larger stack than Windows' executable entry stack. Keep command I/O
@@ -361,6 +377,9 @@ async fn main() -> std::process::ExitCode {
     });
     if !cli.command.serves() {
         restore_default_sigpipe();
+    }
+    if matches!(cli.command, Commands::Mcp(ref args) if !args.print_config) {
+        bound_mcp_malloc_arenas();
     }
     let progress = matches!(cli.command, Commands::Build(_))
         .then(|| ProgressReporter::new(cli.progress, cli.json, cli.verbose));
