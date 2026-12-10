@@ -969,7 +969,7 @@ and select with repo_path.",
                     ));
                 }
             }
-            let attr = store_for_repo_path(raw)?;
+            let attr = store_for_repo_path(raw).map_err(|err| err.to_string())?;
             let lease = self.cache_checkout(&attr.store, budget, cancel).await?;
             return Ok((lease, attr));
         }
