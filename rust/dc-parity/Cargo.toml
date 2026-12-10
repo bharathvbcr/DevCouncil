@@ -27,3 +27,7 @@ devmap-resolve = { path = "../devmap-resolve", default-features = false }
 devmap-store = { path = "../devmap-store", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+# Internal cross-repo schema parity helper; not shipped via cargo-dist.
+[package.metadata.dist]
+dist = false
