@@ -90,18 +90,21 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         }
         WorkspaceAction::List {
             allow_external_roots,
+            check_freshness,
         } => {
             // Through the one guarded loader, as `search`, `links` and
             // `federate` are: read-only, symlinks refused, roots confined unless
             // the registry is trusted. This opened each store with the writer
             // path and no guard, beside three commands that refused the same
             // entries.
-            // `list` reports health, so it walks each tree as `status` does.
-            let workspace = open_own_registry(
-                &root,
-                *allow_external_roots,
-                devmap_query::Freshness::WalkTree,
-            )?;
+            // Defaults to `GenerationOnly` with lightweight SQLite counts;
+            // pass `--check-freshness` to walk each repository's working tree.
+            let freshness = if *check_freshness {
+                devmap_query::Freshness::WalkTree
+            } else {
+                devmap_query::Freshness::GenerationOnly
+            };
+            let workspace = open_own_registry(&root, *allow_external_roots, freshness)?;
             let rows = workspace.status_rows();
             if cli.json {
                 let repos: Vec<serde_json::Value> = rows
@@ -312,6 +315,10 @@ pub(crate) enum WorkspaceAction {
         /// the registry is not trusted (tracked by Git, or Git could not say).
         #[arg(long, default_value_t = false)]
         allow_external_roots: bool,
+        /// Walk each repository's working tree to verify freshness against its
+        /// indexed generation (slower on large workspaces).
+        #[arg(long, default_value_t = false)]
+        check_freshness: bool,
     },
     /// Search every registered repository at once.
     Search {
