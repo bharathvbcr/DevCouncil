@@ -2164,29 +2164,26 @@ fn split_csv(raw: &Option<String>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Suggested source-file write set, or `None` for a full generation write.
+/// Suggested source-file write set, or `None` for a full resolution pass.
 ///
-/// Resolution reads two global maps — the symbol index and the type/method
-/// index — and both are keyed by symbol *name*. A source file's edges can
-/// change if its own content changed, or if a name it mentions was defined or
-/// removed elsewhere. The closure is the changed files plus every file
-/// mentioning such a name.
+/// Resolution reads global cross-file facts beyond bare symbol names — barrel
+/// re-exports, Rust `impl` targets, return types, heritage, package headers,
+/// `js_objects`, `go_facts`, `jvm_decls`, `rust_scope_facts`, and import/using
+/// directives. Narrowing resolution reuse is only sound when every changed file
+/// modified strictly function-body content and left all non-body semantic facts
+/// identical to its prior stored [`devmap_extract::model::Extraction`].
 ///
-/// A resolution input is the exception. `tsconfig` `paths`, a `go.mod`
-/// replace, and the other manifests [`devmap_extract::is_resolution_input_name`]
-/// names change where importers bind without changing a symbol name and
-/// without changing the importer's bytes. Reusing those files would keep the
-/// old edge. Any such change is a full write.
+/// A resolution input manifest (`tsconfig` `paths`, `go.mod` replace, etc.,
+/// named by [`devmap_extract::is_resolution_input_name`]) also forces `None`.
 ///
-/// Analysis always receives every edge. This set narrows the store write and
-/// which files are resolved again. A file outside it is reused when its
-/// content hash matches a cached pre-pass resolution. The store still checks
-/// content and row digests before carrying a row forward.
+/// Analysis always receives every edge. When this returns `Some(changed)`,
+/// unmodified files reuse cached pre-pass resolutions; when it returns `None`,
+/// incremental extraction stays active, all files are resolved in parallel,
+/// fresh reuse blobs are persisted for every file, and the store writes the
+/// generation without re-parsing unchanged sources.
 ///
-/// Returns `None` (meaning "write everything") whenever the cheap, safe
-/// answer is unavailable: no previous generation, a file added or deleted, or
-/// a closure so large that narrowing it saves nothing. Falling back to a full
-/// write is always correct; the danger is only ever narrowing too far.
+/// Falling back to `None` is always correct; the danger is only ever narrowing
+/// too far.
 fn affected_closure(
     store: &Store,
     extractions: &[devmap_extract::model::Extraction],
@@ -2233,168 +2230,510 @@ fn affected_closure(
     if changed.is_empty() {
         return Ok(Some(BTreeSet::new()));
     }
-    // Manifest bytes are inputs to other files' resolution. The name closure
-    // below cannot see that, and a narrowed write would carry the old edges
-    // forward. Full write, full resolve.
+    // Manifest bytes are inputs to other files' resolution. Full resolve.
     if changed.iter().any(|path| {
         devmap_extract::is_resolution_input_name(path.rsplit(['/', '\\']).next().unwrap_or(path))
     }) {
         return Ok(None);
     }
 
-    // Names the changed files define now, against the names they defined
-    // before. The symmetric difference is every name whose definition moved.
-    let previous_symbols = store.latest_symbol_names_by_file()?;
-    let mut changed_names: BTreeSet<String> = BTreeSet::new();
-    let mut current_symbols: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for extraction in extractions {
-        current_symbols.insert(
-            extraction.file_path.as_str(),
-            extraction
-                .symbols
-                .iter()
-                .map(|symbol| symbol.name.as_str())
-                .collect(),
-        );
-    }
-    for file in &changed {
-        let empty = BTreeSet::new();
-        let before = previous_symbols.get(file).unwrap_or(&empty);
-        let after = current_symbols
-            .get(file.as_str())
-            .cloned()
-            .unwrap_or_default();
-        for name in before {
-            if !after.contains(name.as_str()) {
-                changed_names.insert(name.clone());
-            }
-        }
-        for name in after {
-            if !before.contains(name) {
-                changed_names.insert(name.to_string());
-            }
-        }
-    }
-
-    let mut affected = changed.clone();
-    // Adding, removing, or retargeting a `mod foo;` / `#[path = "..."] mod foo;`
-    // changes the crate membership and `pub(super)`/`pub(crate)` visibility of
-    // the target module without changing any symbol names in the declaring file.
+    // Strict local-only check: compare every non-body semantic field of each
+    // changed file against its prior stored extraction. If any declaration,
+    // import, export, package header, return type, heritage, or language fact
+    // outside function bodies changed, fall back to a full resolution pass so
+    // no unmodified file can reuse stale cached edges.
     let by_path: BTreeMap<&str, &devmap_extract::model::Extraction> = extractions
         .iter()
         .map(|ext| (ext.file_path.as_str(), ext))
         .collect();
-    let mut mod_targets: Vec<String> = Vec::new();
-    for file in changed.iter().filter(|path| path.ends_with(".rs")) {
-        let current_mods = by_path
-            .get(file.as_str())
-            .map(|ext| rust_mod_decls_of(ext))
-            .unwrap_or_default();
-        let previous_mods = store
-            .latest_extraction_for_path(file)?
-            .map(|ext| rust_mod_decls_of(&ext))
-            .unwrap_or_default();
-        if current_mods == previous_mods {
-            continue;
-        }
-        for (mod_name, spec) in current_mods
-            .symmetric_difference(&previous_mods)
-            .chain(current_mods.iter())
-        {
-            for candidate in rust_mod_target_candidates(file, mod_name, spec) {
-                if by_path.contains_key(candidate.as_str()) {
-                    mod_targets.push(candidate);
-                }
-            }
-        }
-    }
-    for target in mod_targets {
-        if affected.insert(target.clone()) {
-            if let Some(names) = current_symbols.get(target.as_str()) {
-                changed_names.extend(names.iter().map(|s| (*s).to_string()));
-            }
-        }
-    }
-    if !changed_names.is_empty() {
-        for extraction in extractions {
-            if affected.contains(&extraction.file_path) {
-                continue;
-            }
-            let mentions = extraction
-                .calls
-                .iter()
-                .any(|call| changed_names.contains(&call.callee_name))
-                || extraction
-                    .references
-                    .iter()
-                    .any(|reference| changed_names.contains(&reference.name))
-                || extraction.imports.iter().any(|import| {
-                    import
-                        .imported_names
-                        .iter()
-                        .any(|name| changed_names.contains(name))
-                });
-            if mentions {
-                affected.insert(extraction.file_path.clone());
-            }
+    for file in &changed {
+        let Some(current) = by_path.get(file.as_str()) else {
+            return Ok(None);
+        };
+        let Some(previous) = store.latest_extraction_for_path(file)? else {
+            return Ok(None);
+        };
+        if !extraction_non_body_fields_equal(&previous, current) {
+            return Ok(None);
         }
     }
 
     // Narrowing only pays when it actually narrows.
-    if affected.len() * 2 >= extractions.len() {
+    if changed.len() * 2 >= extractions.len() {
         return Ok(None);
     }
-    Ok(Some(affected))
+    Ok(Some(changed))
 }
 
-fn rust_mod_decls_of(
-    ext: &devmap_extract::model::Extraction,
-) -> std::collections::BTreeSet<(String, String)> {
-    ext.imports
+/// Returns `true` iff `before` and `after` agree on every non-body semantic
+/// field that can affect another file's resolution.
+///
+/// Exhaustively destructures [`devmap_extract::model::Extraction`] so any new
+/// field added to `Extraction` must be explicitly classified as body-only or
+/// non-body.
+fn extraction_non_body_fields_equal(
+    before: &devmap_extract::model::Extraction,
+    after: &devmap_extract::model::Extraction,
+) -> bool {
+    use devmap_extract::model::{
+        ExtractedExport, ExtractedImport, ExtractedMiddleware, ExtractedReference, ExtractedRoute,
+        ExtractedSymbol, Extraction, ReferenceKind, RustMacroFacts, RustMethodImpl, RustScopeFacts,
+        SymbolKind, WiringAnnotation,
+    };
+
+    let Extraction {
+        file_path: _,
+        language: b_language,
+        content_hash: _,
+        engine: b_engine,
+        parse_outcome: b_parse_outcome,
+        symbols: b_symbols,
+        imports: b_imports,
+        calls: _,
+        exports: b_exports,
+        references: b_references,
+        diagnostics: _,
+        routes: b_routes,
+        wiring: b_wiring,
+        go_package: b_go_package,
+        jvm_package: b_jvm_package,
+        scope_receivers: _,
+        swift_type_aliases: b_swift_type_aliases,
+        go_build_constrained: b_go_build_constrained,
+        go_interface_methods: b_go_interface_methods,
+        go_method_params: b_go_method_params,
+        go_member_names: b_go_member_names,
+        go_facts: b_go_facts,
+        scope_locals: b_scope_locals,
+        rust_inline_modules: b_rust_inline_modules,
+        rust_scope_facts: b_rust_scope_facts,
+        rust_deref_targets: b_rust_deref_targets,
+        rust_blanket_impl_params: b_rust_blanket_impl_params,
+        rust_implicit_calls: _,
+        rust_try_conversions: _,
+        local_bindings: _,
+        source_code: _,
+        literals: _,
+        js_objects: b_js_objects,
+        jvm_decls: b_jvm_decls,
+        package_scopes: b_package_scopes,
+        local_extents: _,
+        decl_gaps: b_decl_gaps,
+        recovered_decl_ranges: b_recovered_decl_ranges,
+        dynamic_dispatch: _,
+        tu_private_statics: b_tu_private_statics,
+        java_facts: b_java_facts,
+        cpp_usings: b_cpp_usings,
+        cpp_namespace_scopes: b_cpp_namespace_scopes,
+        cpp_using_extracted: b_cpp_using_extracted,
+        csharp_usings: b_csharp_usings,
+        csharp_namespace_scopes: b_csharp_namespace_scopes,
+        csharp_using_extracted: b_csharp_using_extracted,
+    } = before;
+
+    let Extraction {
+        file_path: _,
+        language: a_language,
+        content_hash: _,
+        engine: a_engine,
+        parse_outcome: a_parse_outcome,
+        symbols: a_symbols,
+        imports: a_imports,
+        calls: _,
+        exports: a_exports,
+        references: a_references,
+        diagnostics: _,
+        routes: a_routes,
+        wiring: a_wiring,
+        go_package: a_go_package,
+        jvm_package: a_jvm_package,
+        scope_receivers: _,
+        swift_type_aliases: a_swift_type_aliases,
+        go_build_constrained: a_go_build_constrained,
+        go_interface_methods: a_go_interface_methods,
+        go_method_params: a_go_method_params,
+        go_member_names: a_go_member_names,
+        go_facts: a_go_facts,
+        scope_locals: a_scope_locals,
+        rust_inline_modules: a_rust_inline_modules,
+        rust_scope_facts: a_rust_scope_facts,
+        rust_deref_targets: a_rust_deref_targets,
+        rust_blanket_impl_params: a_rust_blanket_impl_params,
+        rust_implicit_calls: _,
+        rust_try_conversions: _,
+        local_bindings: _,
+        source_code: _,
+        literals: _,
+        js_objects: a_js_objects,
+        jvm_decls: a_jvm_decls,
+        package_scopes: a_package_scopes,
+        local_extents: _,
+        decl_gaps: a_decl_gaps,
+        recovered_decl_ranges: a_recovered_decl_ranges,
+        dynamic_dispatch: _,
+        tu_private_statics: a_tu_private_statics,
+        java_facts: a_java_facts,
+        cpp_usings: a_cpp_usings,
+        cpp_namespace_scopes: a_cpp_namespace_scopes,
+        cpp_using_extracted: a_cpp_using_extracted,
+        csharp_usings: a_csharp_usings,
+        csharp_namespace_scopes: a_csharp_namespace_scopes,
+        csharp_using_extracted: a_csharp_using_extracted,
+    } = after;
+
+    if b_language != a_language
+        || b_engine != a_engine
+        || b_parse_outcome != a_parse_outcome
+        || b_go_package != a_go_package
+        || b_jvm_package != a_jvm_package
+        || b_swift_type_aliases != a_swift_type_aliases
+        || b_go_build_constrained != a_go_build_constrained
+        || b_go_interface_methods != a_go_interface_methods
+        || b_go_method_params != a_go_method_params
+        || b_go_member_names != a_go_member_names
+        || b_rust_inline_modules != a_rust_inline_modules
+        || b_rust_deref_targets != a_rust_deref_targets
+        || b_rust_blanket_impl_params != a_rust_blanket_impl_params
+        || b_tu_private_statics != a_tu_private_statics
+        || b_cpp_using_extracted != a_cpp_using_extracted
+        || b_csharp_using_extracted != a_csharp_using_extracted
+    {
+        return false;
+    }
+
+    // Conservatively fall back when either version carries declaration gaps or
+    // recovered declaration ranges.
+    if !b_decl_gaps.is_empty()
+        || !a_decl_gaps.is_empty()
+        || !b_recovered_decl_ranges.is_empty()
+        || !a_recovered_decl_ranges.is_empty()
+    {
+        return false;
+    }
+
+    // Symbols: compare every non-body field, ignoring `span`, `body_signature`,
+    // and in-memory-only `declaration_hash`.
+    let symbol_eq = |b: &ExtractedSymbol, a: &ExtractedSymbol| {
+        b.name == a.name
+            && b.qualified_name == a.qualified_name
+            && b.kind == a.kind
+            && b.is_exported == a.is_exported
+            && b.docstring == a.docstring
+            && b.signature == a.signature
+            && b.parent_symbol == a.parent_symbol
+            && b.return_type == a.return_type
+    };
+    if b_symbols.len() != a_symbols.len()
+        || !b_symbols
+            .iter()
+            .zip(a_symbols)
+            .all(|(b, a)| symbol_eq(b, a))
+    {
+        return false;
+    }
+
+    // Imports (ignoring spans, which shift on edits above an import).
+    let import_eq = |b: &ExtractedImport, a: &ExtractedImport| {
+        b.raw_import == a.raw_import
+            && b.module_specifier == a.module_specifier
+            && b.imported_names == a.imported_names
+            && b.local_names == a.local_names
+            && b.alias == a.alias
+            && b.path_load == a.path_load
+    };
+    if b_imports.len() != a_imports.len()
+        || !b_imports
+            .iter()
+            .zip(a_imports)
+            .all(|(b, a)| import_eq(b, a))
+    {
+        return false;
+    }
+
+    // Exports (ignoring spans).
+    let export_eq = |b: &ExtractedExport, a: &ExtractedExport| {
+        b.exported_name == a.exported_name
+            && b.local_name == a.local_name
+            && b.module_specifier == a.module_specifier
+    };
+    if b_exports.len() != a_exports.len()
+        || !b_exports
+            .iter()
+            .zip(a_exports)
+            .all(|(b, a)| export_eq(b, a))
+    {
+        return false;
+    }
+
+    // Declaration-level references: all heritage references, plus type/decorator
+    // references outside callable bodies (e.g., struct/class field types and
+    // module-level type annotations).
+    let callable_names: std::collections::BTreeSet<&str> = a_symbols
         .iter()
-        .filter_map(|imp| {
-            let name = devmap_extract::model::rust_mod_declaration_name(&imp.raw_import)?;
-            Some((name.to_string(), imp.module_specifier.clone()))
-        })
-        .collect()
-}
+        .filter(|sym| matches!(sym.kind, SymbolKind::Function | SymbolKind::Method))
+        .map(|sym| sym.qualified_name.as_str())
+        .collect();
+    let is_non_body_ref = |r: &ExtractedReference| match r.kind {
+        ReferenceKind::Heritage | ReferenceKind::HeritageInterface => true,
+        ReferenceKind::Type | ReferenceKind::TypeQualifier | ReferenceKind::Decorator => r
+            .enclosing_symbol
+            .as_deref()
+            .is_none_or(|enclosing| !callable_names.contains(enclosing)),
+        ReferenceKind::Call
+        | ReferenceKind::Constructor
+        | ReferenceKind::JsxTag
+        | ReferenceKind::Name
+        | ReferenceKind::Selector
+        | ReferenceKind::EntryName => false,
+    };
+    fn ref_key(
+        r: &ExtractedReference,
+    ) -> (
+        &str,
+        ReferenceKind,
+        Option<&str>,
+        Option<&str>,
+        Option<&str>,
+    ) {
+        (
+            r.name.as_str(),
+            r.kind,
+            r.enclosing_symbol.as_deref(),
+            r.assigned_to.as_deref(),
+            r.receiver_expr.as_deref(),
+        )
+    }
+    let b_decl_refs = b_references
+        .iter()
+        .filter(|r| is_non_body_ref(r))
+        .map(ref_key);
+    let a_decl_refs = a_references
+        .iter()
+        .filter(|r| is_non_body_ref(r))
+        .map(ref_key);
+    if !b_decl_refs.eq(a_decl_refs) {
+        return false;
+    }
 
-fn rust_mod_target_candidates(declarer: &str, mod_name: &str, spec: &str) -> Vec<String> {
-    let dir = declarer.rsplit_once('/').map_or("", |(d, _)| d);
-    let file_name = declarer.rsplit('/').next().unwrap_or(declarer);
-    let join = |base: &str, rel: &str| {
-        let mut parts: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
-        for seg in rel.split('/') {
-            match seg {
-                "" | "." => {}
-                ".." => {
-                    parts.pop();
+    // Routes (ignoring spans).
+    let middleware_eq = |b: &ExtractedMiddleware, a: &ExtractedMiddleware| {
+        b.name == a.name
+            && b.qualifier == a.qualifier
+            && b.expression == a.expression
+            && b.scope == a.scope
+    };
+    let route_eq = |b: &ExtractedRoute, a: &ExtractedRoute| {
+        b.framework == a.framework
+            && b.http_method == a.http_method
+            && b.path_pattern == a.path_pattern
+            && b.handler_name == a.handler_name
+            && b.handler_inline == a.handler_inline
+            && match (&b.middleware, &a.middleware) {
+                (None, None) => true,
+                (Some(bm), Some(am)) => {
+                    bm.len() == am.len() && bm.iter().zip(am).all(|(x, y)| middleware_eq(x, y))
                 }
-                s => parts.push(s),
+                _ => false,
+            }
+    };
+    if b_routes.len() != a_routes.len()
+        || !b_routes.iter().zip(a_routes).all(|(b, a)| route_eq(b, a))
+    {
+        return false;
+    }
+
+    // Wiring annotations.
+    let wiring_eq = |b: &WiringAnnotation, a: &WiringAnnotation| {
+        b.kind == a.kind && b.target_symbol == a.target_symbol && b.details == a.details
+    };
+    if b_wiring.len() != a_wiring.len()
+        || !b_wiring.iter().zip(a_wiring).all(|(b, a)| wiring_eq(b, a))
+    {
+        return false;
+    }
+
+    // File-level markers stored in `scope_locals` (e.g., CJS withheld exports,
+    // Java file-level type-parameter marker), ignoring callable-local bindings.
+    let b_markers = b_scope_locals
+        .iter()
+        .filter(|(_, name)| name.starts_with('\u{1}'));
+    let a_markers = a_scope_locals
+        .iter()
+        .filter(|(_, name)| name.starts_with('\u{1}'));
+    if !b_markers.eq(a_markers) {
+        return false;
+    }
+
+    // Go declaration facts (types, package vars, and function/method signatures
+    // without byte spans), ignoring body-level locals and call sites.
+    match (b_go_facts, a_go_facts) {
+        (None, None) => {}
+        (Some(b), Some(a)) => {
+            if b.types != a.types || b.vars != a.vars || b.truncated != a.truncated {
+                return false;
+            }
+            if b.funcs.len() != a.funcs.len()
+                || !b.funcs.iter().zip(&a.funcs).all(|(bf, af)| {
+                    bf.qualified_name == af.qualified_name
+                        && bf.name == af.name
+                        && bf.recv == af.recv
+                        && bf.type_params == af.type_params
+                        && bf.params == af.params
+                        && bf.results == af.results
+                })
+            {
+                return false;
             }
         }
-        parts.join("/")
-    };
-    let mut out = Vec::new();
-    let tail = spec.strip_prefix("self::").unwrap_or(spec);
-    if tail.contains('/') || tail.ends_with(".rs") || tail.starts_with('.') {
-        out.push(join(dir, tail));
-        return out;
+        _ => return false,
     }
-    let is_mod_root = matches!(file_name, "lib.rs" | "main.rs" | "mod.rs");
-    let base = if is_mod_root {
-        dir.to_string()
-    } else {
-        let stem = file_name.strip_suffix(".rs").unwrap_or(file_name);
-        if dir.is_empty() {
-            stem.to_string()
-        } else {
-            format!("{dir}/{stem}")
-        }
+
+    // Rust scope and impl facts (ignoring byte spans and body-level call sites).
+    let rust_method_eq = |b: &RustMethodImpl, a: &RustMethodImpl| {
+        b.owner == a.owner
+            && b.method_name == a.method_name
+            && b.kind == a.kind
+            && b.module == a.module
+            && b.specialized == a.specialized
     };
-    out.push(join(&base, &format!("{mod_name}.rs")));
-    out.push(join(&base, &format!("{mod_name}/mod.rs")));
-    out
+    let rust_macros_eq = |b: &RustMacroFacts, a: &RustMacroFacts| {
+        b.facts_version == a.facts_version
+            && b.defined == a.defined
+            && b.macro_use == a.macro_use
+            && b.extern_crates == a.extern_crates
+            && b.macro_use_mods == a.macro_use_mods
+            && b.no_std == a.no_std
+            && b.no_implicit_prelude == a.no_implicit_prelude
+            && b.attrs.len() == a.attrs.len()
+            && b.attrs
+                .iter()
+                .zip(&a.attrs)
+                .all(|(ba, aa)| ba.name == aa.name)
+    };
+    let rust_scope_eq = |b: &RustScopeFacts, a: &RustScopeFacts| {
+        b.item_macros == a.item_macros
+            && b.cfg_spans.len() == a.cfg_spans.len()
+            && b.cfg_attr_spans.len() == a.cfg_attr_spans.len()
+            && b.scopes.len() == a.scopes.len()
+            && b.scopes
+                .iter()
+                .zip(&a.scopes)
+                .all(|(bs, as_)| bs.kind == as_.kind && bs.name == as_.name)
+            && b.restricted_visibility.len() == a.restricted_visibility.len()
+            && b.restricted_visibility
+                .iter()
+                .zip(&a.restricted_visibility)
+                .all(|((_, bv), (_, av))| bv == av)
+            && b.method_impls.len() == a.method_impls.len()
+            && b.method_impls
+                .iter()
+                .zip(&a.method_impls)
+                .all(|(bm, am)| rust_method_eq(bm, am))
+            && match (&b.macros, &a.macros) {
+                (None, None) => true,
+                (Some(bm), Some(am)) => rust_macros_eq(bm, am),
+                _ => false,
+            }
+    };
+    match (b_rust_scope_facts, a_rust_scope_facts) {
+        (None, None) => {}
+        (Some(b), Some(a)) if rust_scope_eq(b, a) => {}
+        _ => return false,
+    }
+
+    // JS/TS module-scope object facts (ignoring `start_byte`).
+    if b_js_objects.len() != a_js_objects.len()
+        || !b_js_objects.iter().zip(a_js_objects).all(|(b, a)| {
+            b.name == a.name
+                && b.declaration == a.declaration
+                && b.in_callable == a.in_callable
+                && b.conditional == a.conditional
+                && b.alias_of == a.alias_of
+                && b.parts == a.parts
+        })
+    {
+        return false;
+    }
+
+    // JVM declaration facts (ignoring byte spans).
+    if b_jvm_decls.len() != a_jvm_decls.len()
+        || !b_jvm_decls.iter().zip(a_jvm_decls).all(|(b, a)| {
+            b.qualified_name == a.qualified_name
+                && b.kind == a.kind
+                && b.modifiers == a.modifiers
+                && b.type_params == a.type_params
+                && b.alias_target == a.alias_target
+                && b.companion_name == a.companion_name
+        })
+    {
+        return false;
+    }
+
+    // Scala/C# package scopes (ignoring spans).
+    if b_package_scopes.len() != a_package_scopes.len()
+        || !b_package_scopes
+            .iter()
+            .zip(a_package_scopes)
+            .all(|(b, a)| b.name == a.name)
+    {
+        return false;
+    }
+
+    // Java semantic facts (member visibility / interface statics; spans live in
+    // body-sensitive side tables).
+    match (b_java_facts, a_java_facts) {
+        (None, None) => {}
+        (Some(b), Some(a))
+            if b.private_members == a.private_members
+                && b.interface_static_methods == a.interface_static_methods => {}
+        _ => return false,
+    }
+
+    // C++ using directives and namespace scopes (ignoring byte spans).
+    if b_cpp_usings.len() != a_cpp_usings.len()
+        || !b_cpp_usings.iter().zip(a_cpp_usings).all(|(b, a)| {
+            b.kind == a.kind
+                && b.enclosing_namespace == a.enclosing_namespace
+                && b.leading_global == a.leading_global
+                && b.target_path == a.target_path
+                && b.local_name == a.local_name
+                && b.in_class_scope == a.in_class_scope
+        })
+    {
+        return false;
+    }
+    if b_cpp_namespace_scopes.len() != a_cpp_namespace_scopes.len()
+        || !b_cpp_namespace_scopes
+            .iter()
+            .zip(a_cpp_namespace_scopes)
+            .all(|(b, a)| {
+                b.path == a.path && b.is_anonymous == a.is_anonymous && b.is_inline == a.is_inline
+            })
+    {
+        return false;
+    }
+
+    // C# using directives and namespace scopes (ignoring byte spans).
+    if b_csharp_usings.len() != a_csharp_usings.len()
+        || !b_csharp_usings.iter().zip(a_csharp_usings).all(|(b, a)| {
+            b.kind == a.kind
+                && b.target == a.target
+                && b.alias == a.alias
+                && b.is_global == a.is_global
+        })
+    {
+        return false;
+    }
+    if b_csharp_namespace_scopes.len() != a_csharp_namespace_scopes.len()
+        || !b_csharp_namespace_scopes
+            .iter()
+            .zip(a_csharp_namespace_scopes)
+            .all(|(b, a)| b.path == a.path)
+    {
+        return false;
+    }
+
+    true
 }
 
 /// The summary rows for calls the resolver could not tie to a definition.
@@ -2933,19 +3272,12 @@ mod tests {
             devmap_extract::extract_file("src/lib.rs", "#[path = \"alt.rs\"] mod sub;\n");
         let mut exts_v2 = vec![ext_lib_v2];
         exts_v2.extend(exts_v2_rest);
-        let affected = affected_closure(&store, &exts_v2)
-            .unwrap()
-            .expect("narrowed closure");
+        let affected = affected_closure(&store, &exts_v2).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert!(affected.contains("src/lib.rs"), "{affected:?}");
         assert!(
-            affected.contains("src/sub.rs"),
-            "previous mod target must be invalidated: {affected:?}"
-        );
-        assert!(
-            affected.contains("src/alt.rs"),
-            "new #[path] mod target must be invalidated: {affected:?}"
+            affected.is_none(),
+            "retargeting a #[path] mod alters imports and must fall back to full resolution: {affected:?}"
         );
     }
 }

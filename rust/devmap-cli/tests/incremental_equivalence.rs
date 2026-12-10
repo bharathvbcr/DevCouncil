@@ -1767,3 +1767,341 @@ fn a_legacy_binding_with_only_created_at_resolves_every_file() {
     assert_matches_cold(&root);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// ---------------------------------------------------------------------------
+// Semantic non-body edits must bypass resolution reuse and re-resolve all
+// files while preserving incremental extraction and clean reuse on subsequent
+// pure function-body edits.
+// ---------------------------------------------------------------------------
+
+fn build_json(root: &std::path::Path) -> serde_json::Value {
+    let out = Command::new(devmap())
+        .args(["--json", "build", "."])
+        .current_dir(root)
+        .output()
+        .expect("devmap --json build");
+    assert!(
+        out.status.success(),
+        "build --json failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("build --json emitted valid JSON")
+}
+
+/// Changing a TypeScript barrel re-export target alters `exports` without
+/// changing any bare symbol name. The incremental build must re-resolve every
+/// file (while still serving unchanged files from the extraction cache), match
+/// a cold build, and persist fresh reuse blobs so a subsequent body-only edit
+/// reuses the clean cache without inheriting stale edges.
+#[test]
+fn ts_barrel_reexport_change_reresolves_all_and_subsequent_body_edit_reuses_clean_cache() {
+    let root = scratch("ts-barrel-reexport");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("a.ts"),
+        "export function run(): number { return 1; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("b.ts"),
+        "export function run(): number { return 2; }\n",
+    )
+    .unwrap();
+    std::fs::write(src.join("barrel.ts"), "export { run } from './a';\n").unwrap();
+    std::fs::write(
+        src.join("consumer.ts"),
+        "import { run } from './barrel';\nexport function main(): number { return run(); }\n",
+    )
+    .unwrap();
+    for i in 0..10 {
+        std::fs::write(
+            src.join(format!("filler_{i}.ts")),
+            format!(
+                "export function first_{i}(): number {{ return {i}; }}\n\
+                 export function second_{i}(): number {{ return first_{i}(); }}\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    build(&root);
+    let before_edges = graph(&root);
+    assert!(
+        before_edges
+            .iter()
+            .any(|row| row.contains("src/consumer.ts::main") && row.contains("src/a.ts::run")),
+        "fixture precondition: consumer initially binds to a.ts::run: {before_edges:?}"
+    );
+
+    // Retarget barrel re-export from ./a to ./b (zero symbols in barrel.ts).
+    std::fs::write(src.join("barrel.ts"), "export { run } from './b';\n").unwrap();
+    let semantic = build_json(&root);
+    assert_eq!(
+        semantic["files_resolved"].as_u64(),
+        Some(14),
+        "re-export change must resolve all 14 files: {semantic}"
+    );
+    assert_eq!(
+        semantic["file_progress"]["extraction"]["cache_hits"].as_u64(),
+        Some(13),
+        "unchanged files must remain served from the extraction cache: {semantic}"
+    );
+    let after_edges = graph(&root);
+    assert!(
+        after_edges
+            .iter()
+            .any(|row| row.contains("src/consumer.ts::main") && row.contains("src/b.ts::run")),
+        "consumer must now bind to b.ts::run: {after_edges:?}"
+    );
+    assert!(
+        !after_edges
+            .iter()
+            .any(|row| row.contains("src/consumer.ts::main") && row.contains("src/a.ts::run")),
+        "stale edge to a.ts::run must not survive: {after_edges:?}"
+    );
+
+    // Subsequent pure function-body edit (including extra lines that shift the
+    // byte offsets of `second_0` below it) must reuse cached blobs for all
+    // unmodified files and must not resurrect the stale edge.
+    std::fs::write(
+        src.join("filler_0.ts"),
+        "export function first_0(): number {\n  const x = 1 + 2;\n  return x;\n}\n\
+         export function second_0(): number { return first_0(); }\n",
+    )
+    .unwrap();
+    let body_only = build_text(&root);
+    assert!(
+        body_only.contains("Resolved 1 of 14 files"),
+        "pure TS function-body edit must reuse cached blobs for unmodified files; output was:\n{body_only}"
+    );
+    assert_matches_cold(&root);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Moving a Rust `impl` block to a different target type keeps the same bare
+/// method name (`work`) while changing `rust_scope_facts.method_impls` and
+/// `symbols.parent_symbol`/`qualified_name`. Incremental build must re-resolve
+/// all files and match cold, and a later pure body edit must reuse the cache.
+#[test]
+fn rust_impl_target_move_reresolves_all_and_body_edit_reuses_cache() {
+    let root = scratch("rust-impl-move");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "pub mod types;\npub mod impls;\npub mod caller;\n",
+    )
+    .unwrap();
+    std::fs::write(src.join("types.rs"), "pub struct Foo;\npub struct Bar;\n").unwrap();
+    std::fs::write(
+        src.join("impls.rs"),
+        "use crate::types::{Foo, Bar};\nimpl Foo {\n    pub fn work(&self) -> i32 { 1 }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("caller.rs"),
+        "use crate::types::{Foo, Bar};\n\
+         pub fn use_foo(f: &Foo) -> i32 { f.work() }\n\
+         pub fn use_bar(b: &Bar) -> i32 { b.work() }\n",
+    )
+    .unwrap();
+    for i in 0..10 {
+        std::fs::write(
+            src.join(format!("filler_{i}.rs")),
+            format!(
+                "pub fn helper_{i}() -> i32 {{ {i} }}\n\
+                 pub fn entry_{i}() -> i32 {{ helper_{i}() }}\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    build(&root);
+
+    // Move `impl Foo` -> `impl Bar` (bare method name `work` is unchanged).
+    std::fs::write(
+        src.join("impls.rs"),
+        "use crate::types::{Foo, Bar};\nimpl Bar {\n    pub fn work(&self) -> i32 { 1 }\n}\n",
+    )
+    .unwrap();
+    let moved = build_text(&root);
+    assert!(
+        moved.contains("Resolved 14 of 14 files"),
+        "moving a Rust impl target must trigger full resolution; output was:\n{moved}"
+    );
+    let cold_scratch = scratch("rust-impl-move-cold");
+    assert_eq!(
+        generation(&root),
+        cold_generation(&root, &cold_scratch),
+        "incremental build after Rust impl target move must match cold"
+    );
+
+    // Pure function-body edit in a Rust filler file (with extra lines shifting
+    // the second function's byte span) must reuse cached blobs.
+    std::fs::write(
+        src.join("filler_0.rs"),
+        "pub fn helper_0() -> i32 {\n    let v = 40 + 2;\n    v\n}\n\
+         pub fn entry_0() -> i32 { helper_0() }\n",
+    )
+    .unwrap();
+    let body_only = build_text(&root);
+    assert!(
+        body_only.contains("Resolved 1 of 14 files"),
+        "pure Rust function-body edit must reuse cached blobs; output was:\n{body_only}"
+    );
+    assert_matches_cold(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&cold_scratch);
+}
+
+/// Changing a factory function's return type keeps the same bare symbol name
+/// (`make`) while changing `ExtractedSymbol::return_type`. Incremental build
+/// must re-resolve all files so callers re-bind receiver method calls to the
+/// new return type.
+#[test]
+fn return_type_change_reresolves_all_and_matches_cold() {
+    let root = scratch("return-type-change");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("models.ts"),
+        "export class Alpha { act(): number { return 1; } }\n\
+         export class Beta { act(): number { return 2; } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("factory.ts"),
+        "import { Alpha, Beta } from './models';\n\
+         export function make(): Alpha { return new Alpha(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("caller.ts"),
+        "import { make } from './factory';\n\
+         export function run(): number { const x = make(); return x.act(); }\n",
+    )
+    .unwrap();
+    for i in 0..10 {
+        std::fs::write(
+            src.join(format!("filler_{i}.ts")),
+            format!("export function f_{i}(): number {{ return {i}; }}\n"),
+        )
+        .unwrap();
+    }
+
+    build(&root);
+    let before_edges = graph(&root);
+    assert!(
+        before_edges
+            .iter()
+            .any(|row| row.contains("src/caller.ts::run") && row.contains("Alpha.act")),
+        "fixture precondition: caller initially binds to Alpha.act: {before_edges:?}"
+    );
+
+    // Change return type of `make` from Alpha to Beta (bare name unchanged).
+    std::fs::write(
+        src.join("factory.ts"),
+        "import { Alpha, Beta } from './models';\n\
+         export function make(): Beta { return new Beta(); }\n",
+    )
+    .unwrap();
+    let changed = build_text(&root);
+    assert!(
+        changed.contains("Resolved 13 of 13 files"),
+        "return type change must trigger full resolution; output was:\n{changed}"
+    );
+    let after_edges = graph(&root);
+    assert!(
+        after_edges
+            .iter()
+            .any(|row| row.contains("src/caller.ts::run") && row.contains("Beta.act")),
+        "caller must now bind to Beta.act: {after_edges:?}"
+    );
+    assert!(
+        !after_edges
+            .iter()
+            .any(|row| row.contains("src/caller.ts::run") && row.contains("Alpha.act")),
+        "stale edge to Alpha.act must not survive: {after_edges:?}"
+    );
+    assert_matches_cold(&root);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Renaming a Go `package` header keeps the same bare symbol names while
+/// changing `Extraction::go_package`. Incremental build must re-resolve all
+/// files and match cold, and a later pure Go function-body edit must still
+/// reuse cached blobs.
+#[test]
+fn go_package_rename_reresolves_all_and_body_edit_reuses_cache() {
+    let root = scratch("go-package-rename");
+    let alpha = root.join("alpha");
+    let filler = root.join("filler");
+    std::fs::create_dir_all(&alpha).unwrap();
+    std::fs::create_dir_all(&filler).unwrap();
+    std::fs::write(root.join("go.mod"), "module example.com/demo\n\ngo 1.22\n").unwrap();
+    std::fs::write(
+        alpha.join("def.go"),
+        "package alpha\n\nfunc Helper() int {\n\treturn 1\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        alpha.join("use.go"),
+        "package alpha\n\nfunc Use() int {\n\treturn Helper()\n}\n",
+    )
+    .unwrap();
+    for i in 0..10 {
+        std::fs::write(
+            filler.join(format!("f_{i}.go")),
+            format!(
+                "package filler\n\nfunc First_{i}() int {{\n\treturn {i}\n}}\n\n\
+                 func Second_{i}() int {{\n\treturn First_{i}()\n}}\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    build(&root);
+    let before_edges = graph(&root);
+    assert!(
+        before_edges
+            .iter()
+            .any(|row| row.contains("alpha/use.go::Use") && row.contains("alpha/def.go::Helper")),
+        "fixture precondition: alpha/use.go::Use initially calls alpha/def.go::Helper: {before_edges:?}"
+    );
+
+    // Rename Go package in alpha/def.go without changing symbol name `Helper`.
+    std::fs::write(
+        alpha.join("def.go"),
+        "package beta\n\nfunc Helper() int {\n\treturn 1\n}\n",
+    )
+    .unwrap();
+    let renamed = build_text(&root);
+    assert!(
+        renamed.contains("Resolved 13 of 13 files"),
+        "Go package rename must trigger full resolution; output was:\n{renamed}"
+    );
+    let cold_scratch = scratch("go-package-rename-cold");
+    assert_eq!(
+        generation(&root),
+        cold_generation(&root, &cold_scratch),
+        "incremental build after Go package rename must match cold"
+    );
+
+    // Pure Go function-body edit (adding lines that shift `Second_0` span) must
+    // reuse cached blobs for all unmodified files.
+    std::fs::write(
+        filler.join("f_0.go"),
+        "package filler\n\nfunc First_0() int {\n\tx := 1 + 2\n\treturn x\n}\n\n\
+         func Second_0() int {\n\treturn First_0()\n}\n",
+    )
+    .unwrap();
+    let body_only = build_text(&root);
+    assert!(
+        body_only.contains("Resolved 1 of 13 files"),
+        "pure Go function-body edit must reuse cached blobs; output was:\n{body_only}"
+    );
+    assert_matches_cold(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&cold_scratch);
+}
