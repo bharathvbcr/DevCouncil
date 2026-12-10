@@ -1743,15 +1743,137 @@ pub enum SyncTarget {
     NoLease,
 }
 
+/// Default TTL for the stat-gated `unsynced_paths` freshness cache on a cached
+/// `StackedStore`. Short enough that unstaged edits to tracked files surface
+/// promptly while steady-state bursts of warm MCP queries run zero git
+/// subprocesses.
+pub const DEFAULT_FRESHNESS_TTL: Duration = Duration::from_secs(2);
+
+struct BaseFileHandles {
+    /// The lane's own `base.sqlite`, held open: the connection, a materialize
+    /// and any re-check all go through this descriptor, never a name. `None`
+    /// only after [`StackedStore::release_stack_handles`], once the lane is a store.
+    base_file: Option<File>,
+    csr_file: Option<File>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FreshnessMetaKey {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FreshnessMetaKey {
+    fn of_path(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            })
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FreshnessStamp {
+    git_index: Option<FreshnessMetaKey>,
+    git_head: Option<FreshnessMetaKey>,
+    delta: Option<FreshnessMetaKey>,
+    delta_wal: Option<FreshnessMetaKey>,
+}
+
+struct FreshnessCacheEntry {
+    stamp: FreshnessStamp,
+    checked_at: Instant,
+    unsynced: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileDigestKey {
+    mtime_ns: i128,
+    len: u64,
+    ino: u64,
+}
+
+impl FileDigestKey {
+    fn of_metadata(meta: &fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+            Some(Self {
+                mtime_ns,
+                len: meta.len(),
+                ino: meta.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let modified = meta.modified().ok()?;
+            let mtime_ns = match modified.duration_since(UNIX_EPOCH) {
+                Ok(d) => d.as_nanos() as i128,
+                Err(e) => -(e.duration().as_nanos() as i128),
+            };
+            Some(Self {
+                mtime_ns,
+                len: meta.len(),
+                ino: 0,
+            })
+        }
+    }
+}
+
+/// Resolve the git directory holding `HEAD` and `index` for `worktree_root`.
+/// Handles both a main checkout (`.git` directory) and a linked worktree
+/// (`.git` file with `gitdir: <path>`).
+fn resolve_worktree_git_dir(worktree_root: &Path) -> Option<PathBuf> {
+    let dot_git = worktree_root.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    if meta.is_dir() {
+        return Some(dot_git);
+    }
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let text = fs::read_to_string(&dot_git).ok()?;
+    let gitdir_spec = text
+        .lines()
+        .find_map(|line| line.strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|spec| !spec.is_empty() && !spec.contains('\0'))?;
+    Some(worktree_root.join(gitdir_spec))
+}
+
+fn wal_sidecar_path(db_path: &Path) -> PathBuf {
+    let mut name = db_path.as_os_str().to_owned();
+    name.push("-wal");
+    PathBuf::from(name)
+}
+
 pub struct StackedStore {
     worktree_root: PathBuf,
     lease: StackLease,
-    /// The lane's own `base.sqlite`, held open: the connection, a materialize
-    /// and any re-check all go through this descriptor, never a name. `None`
-    /// only after [`Self::release_stack_handles`], once the lane is a store.
-    base_file: Option<File>,
-    csr_file: Option<File>,
-    base: Store,
+    base_handles: Arc<BaseFileHandles>,
+    base: Arc<Store>,
     /// `None` until `delta.sqlite` exists. A read path (hook, MCP, status) never
     /// creates or migrates it: a missing delta reads as an empty one.
     delta: Option<DeltaStore>,
@@ -1761,6 +1883,11 @@ pub struct StackedStore {
     /// The base edge index merged with the delta's edges, built on first use and
     /// dropped whenever the overlay is rebuilt. Unused while the delta is empty.
     merged_edges: Mutex<Option<(u32, Arc<GenerationEdges>)>>,
+    /// Stat-gated and TTL-bounded cache for [`Self::unsynced_paths`].
+    freshness_cache: Mutex<Option<FreshnessCacheEntry>>,
+    freshness_ttl: Duration,
+    /// Per-file `(mtime_ns, len, ino)` digest cache for [`Self::delta_covers`].
+    file_digests: Mutex<HashMap<PathBuf, (FileDigestKey, String)>>,
 }
 
 impl std::fmt::Debug for StackedStore {
@@ -1838,15 +1965,75 @@ impl StackedStore {
         Ok(Self {
             worktree_root: wt_canon,
             lease,
-            base_file: Some(base_file),
-            csr_file,
-            base,
+            base_handles: Arc::new(BaseFileHandles {
+                base_file: Some(base_file),
+                csr_file,
+            }),
+            base: Arc::new(base),
             delta,
             delta_writable: false,
             delta_extraction_schema_version,
             overlay,
             merged_edges: Mutex::new(None),
+            freshness_cache: Mutex::new(None),
+            freshness_ttl: DEFAULT_FRESHNESS_TTL,
+            file_digests: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Rebuild only the delta overlay on top of the retained base `Store`,
+    /// keeping the open base connection, its reader memory settings, its sealed
+    /// file descriptors, and its cached base `Arc<GenerationEdges>`.
+    pub fn refresh_delta(&self) -> Result<Self> {
+        self.refresh_delta_within(DEFAULT_READ_WAIT)
+    }
+
+    /// [`Self::refresh_delta`] with a total lock-wait budget matching [`Self::open_within`].
+    pub fn refresh_delta_within(&self, wait: Duration) -> Result<Self> {
+        let deadline = Instant::now() + wait;
+        let wt_root_str = self.worktree_root.to_string_lossy().into_owned();
+        let delta = DeltaStore::open_read_only_within(
+            stack_delta_path(&self.worktree_root),
+            deadline.saturating_duration_since(Instant::now()),
+        )?;
+        if let Some(delta) = &delta {
+            delta.limit_wait(deadline.saturating_duration_since(Instant::now()))?;
+        }
+        let (overlay, delta_extraction_schema_version) = build_overlay_from_delta(
+            &wt_root_str,
+            self.lease.generation_id,
+            self.base.as_ref(),
+            delta.as_ref(),
+        )?;
+        Ok(Self {
+            worktree_root: self.worktree_root.clone(),
+            lease: self.lease.clone(),
+            base_handles: Arc::clone(&self.base_handles),
+            base: Arc::clone(&self.base),
+            delta,
+            delta_writable: false,
+            delta_extraction_schema_version,
+            overlay,
+            merged_edges: Mutex::new(None),
+            freshness_cache: Mutex::new(None),
+            freshness_ttl: self.freshness_ttl,
+            file_digests: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Override the TTL used by the stat-gated `unsynced_paths` freshness cache.
+    /// Setting `Duration::ZERO` disables caching and always runs live git checks.
+    pub fn with_freshness_ttl(mut self, ttl: Duration) -> Self {
+        self.freshness_ttl = ttl;
+        self
+    }
+
+    /// Clear any cached `unsynced_paths` freshness verdict so the next check
+    /// runs live `git status` and `git diff`.
+    pub fn invalidate_freshness_cache(&self) {
+        if let Ok(mut guard) = self.freshness_cache.lock() {
+            *guard = None;
+        }
     }
 
     /// `None` when the lane has no lease. A read path: it deletes nothing, so a
@@ -1898,7 +2085,7 @@ impl StackedStore {
     }
 
     pub fn base_store(&self) -> &Store {
-        &self.base
+        self.base.as_ref()
     }
 
     pub fn delta_store(&self) -> Option<&DeltaStore> {
@@ -2213,7 +2400,8 @@ impl StackedStore {
         // takes the store lock under it: delta, then store). Not taken by any
         // read path.
         let _delta_lock = lock_delta_writer_at(&self.worktree_root, Store::WRITER_LOCK_WAIT)?;
-        let changed_paths = git_changed_paths_against_head(&self.worktree_root, &self.base)?;
+        let changed_paths =
+            git_changed_paths_against_head(&self.worktree_root, self.base.as_ref())?;
         let policy = devmap_extract::PathPolicy::for_root(&self.worktree_root);
         let existing_delta: BTreeSet<String> = match &self.delta {
             Some(delta) => delta
@@ -2284,6 +2472,10 @@ impl StackedStore {
     /// yet cover. The delta is synced by a detached hook, so it lags by design;
     /// a reader that answers from the base needs to know by how much. Every git
     /// failure is an `Err`: "could not ask" is not "nothing is pending".
+    ///
+    /// Uses a stat-gated and TTL-bounded freshness cache keyed on `.git/index`,
+    /// `.git/HEAD`, and `delta.sqlite` (plus `-wal`) metadata. Call
+    /// [`Self::unsynced_paths_live`] to bypass the cache.
     pub fn unsynced_paths(&self) -> Result<BTreeSet<String>> {
         self.unsynced_paths_within(GIT_BOUNDS.deadline)
     }
@@ -2291,7 +2483,44 @@ impl StackedStore {
     /// [`Self::unsynced_paths`] with each of its two git calls bounded by
     /// `deadline` (never more than the 10 s default), for callers with a budget.
     pub fn unsynced_paths_within(&self, deadline: std::time::Duration) -> Result<BTreeSet<String>> {
-        let changed = git_changed_paths_within(&self.worktree_root, &self.base, deadline)?;
+        let stamp = (!self.freshness_ttl.is_zero())
+            .then(|| self.freshness_stamp())
+            .flatten();
+        if let Some(stamp) = stamp {
+            if let Ok(guard) = self.freshness_cache.lock() {
+                if let Some(entry) = guard.as_ref() {
+                    if entry.stamp == stamp && entry.checked_at.elapsed() < self.freshness_ttl {
+                        return Ok(entry.unsynced.clone());
+                    }
+                }
+            }
+        }
+        self.unsynced_paths_live_with_stamp(deadline, stamp)
+    }
+
+    /// Live `git status` + `git diff` check for unsynced paths, bypassing the
+    /// freshness TTL cache (used by explicit status checks and diagnostics).
+    pub fn unsynced_paths_live(&self) -> Result<BTreeSet<String>> {
+        self.unsynced_paths_live_within(GIT_BOUNDS.deadline)
+    }
+
+    /// [`Self::unsynced_paths_live`] bounded by `deadline`.
+    pub fn unsynced_paths_live_within(
+        &self,
+        deadline: std::time::Duration,
+    ) -> Result<BTreeSet<String>> {
+        let stamp = (!self.freshness_ttl.is_zero())
+            .then(|| self.freshness_stamp())
+            .flatten();
+        self.unsynced_paths_live_with_stamp(deadline, stamp)
+    }
+
+    fn unsynced_paths_live_with_stamp(
+        &self,
+        deadline: std::time::Duration,
+        stamp_before: Option<FreshnessStamp>,
+    ) -> Result<BTreeSet<String>> {
+        let changed = git_changed_paths_within(&self.worktree_root, self.base.as_ref(), deadline)?;
         let policy = devmap_extract::PathPolicy::for_root(&self.worktree_root);
         let mut pending: BTreeSet<String> = changed
             .iter()
@@ -2312,7 +2541,27 @@ impl StackedStore {
                 pending.insert(p.to_string());
             }
         }
+        if let Some(stamp) = stamp_before {
+            if let Ok(mut guard) = self.freshness_cache.lock() {
+                *guard = Some(FreshnessCacheEntry {
+                    stamp,
+                    checked_at: Instant::now(),
+                    unsynced: pending.clone(),
+                });
+            }
+        }
         Ok(pending)
+    }
+
+    fn freshness_stamp(&self) -> Option<FreshnessStamp> {
+        let git_dir = resolve_worktree_git_dir(&self.worktree_root)?;
+        let delta_path = stack_delta_path(&self.worktree_root);
+        Some(FreshnessStamp {
+            git_index: FreshnessMetaKey::of_path(&git_dir.join("index")),
+            git_head: FreshnessMetaKey::of_path(&git_dir.join("HEAD")),
+            delta: FreshnessMetaKey::of_path(&delta_path),
+            delta_wal: FreshnessMetaKey::of_path(&wal_sidecar_path(&delta_path)),
+        })
     }
 
     /// Whether the delta row for `rel_path` is the file as it is now: a
@@ -2337,9 +2586,30 @@ impl StackedStore {
             return false;
         }
         match self.overlay.modified_files.get(path) {
-            Some(recorded) => fs::read(&full)
-                .map(|bytes| blake3_hash(&bytes) == *recorded)
-                .unwrap_or(false),
+            Some(recorded) => {
+                let digest_key = fs::metadata(&full)
+                    .ok()
+                    .and_then(|meta| FileDigestKey::of_metadata(&meta));
+                if let Some(key) = digest_key {
+                    if let Ok(guard) = self.file_digests.lock() {
+                        if let Some((cached_key, cached_digest)) = guard.get(path) {
+                            if *cached_key == key {
+                                return cached_digest == recorded;
+                            }
+                        }
+                    }
+                }
+                let Ok(bytes) = fs::read(&full) else {
+                    return false;
+                };
+                let digest = blake3_hash(&bytes);
+                if let Some(key) = digest_key {
+                    if let Ok(mut guard) = self.file_digests.lock() {
+                        guard.insert(path.to_path_buf(), (key, digest.clone()));
+                    }
+                }
+                digest == *recorded
+            }
             None => false,
         }
     }
@@ -2401,14 +2671,26 @@ impl StackedStore {
     fn release_stack_handles(&mut self) -> Result<()> {
         self.delta = None;
         self.delta_writable = false;
-        self.csr_file = None;
-        self.base_file = None;
+        self.base_handles = Arc::new(BaseFileHandles {
+            base_file: None,
+            csr_file: None,
+        });
         *self
             .merged_edges
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        self.base = Store::open_in_memory()
-            .context("cannot release the lane's base connection after materializing")?;
+        *self
+            .freshness_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.file_digests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.base = Arc::new(
+            Store::open_in_memory()
+                .context("cannot release the lane's base connection after materializing")?,
+        );
         Ok(())
     }
 
@@ -2432,12 +2714,12 @@ impl StackedStore {
         }
         // Checked after the store, so a second materialize of one value is
         // refused for the store it placed, the reason that matters.
-        let base_file = self.base_file.as_ref().context(
+        let base_file = self.base_handles.base_file.as_ref().context(
             "this lane's base was released by an earlier materialize; reopen the worktree",
         )?;
         let lease_path = stack_lease_path(&self.worktree_root);
         check_identity(base_file, &self.lease.base, "base snapshot", &lease_path)?;
-        if let (Some(file), Some(record)) = (&self.csr_file, &self.lease.csr) {
+        if let (Some(file), Some(record)) = (&self.base_handles.csr_file, &self.lease.csr) {
             check_identity(file, record, "CSR sidecar", &lease_path)?;
             verify_csr_content(file, record)?;
             // Readers take a CSR on its generation alone, and the placed store
@@ -2464,7 +2746,7 @@ impl StackedStore {
                 remove_file_if_present(&sidecar(&target_db, suffix))?;
             }
             promote_immutable_base_to_store(base_file, &target_db, &self.worktree_root)?;
-            if let Some(csr_file) = &self.csr_file {
+            if let Some(csr_file) = &self.base_handles.csr_file {
                 clone_or_copy_file(csr_file, &dst_csr)?;
                 set_file_writable(&dst_csr)?;
             }
@@ -2663,7 +2945,7 @@ impl StackedStore {
         let built = Arc::new(merge_generation_edges(
             &base_index,
             &self.overlay,
-            &self.base,
+            self.base.as_ref(),
             generation,
             cancel,
         )?);
@@ -2688,15 +2970,19 @@ impl StackedStore {
             return Ok(None);
         };
         let mut edges = Vec::new();
-        let mut inbound_edges = 0usize;
-        for id in 0..index.len() as u32 {
-            if !index.admits(id, min_confidence) {
-                continue;
+        if let Some((_, ids)) = index.files(false).find(|(p, _)| *p == file.path) {
+            for &id in ids {
+                if index.admits(id, min_confidence) {
+                    edges.push(index.stored_edge(id));
+                }
             }
-            if index.source_file(id) == file.path {
-                edges.push(index.stored_edge(id));
-            } else if index.target_file(id) == file.path {
-                inbound_edges += 1;
+        }
+        let mut inbound_edges = 0usize;
+        if let Some((_, ids)) = index.files(true).find(|(p, _)| *p == file.path) {
+            for &id in ids {
+                if index.admits(id, min_confidence) && index.source_file(id) != file.path {
+                    inbound_edges += 1;
+                }
             }
         }
         edges.sort_by(|a, b| {
@@ -2808,6 +3094,73 @@ impl StackedStore {
                  full-text parser reads the query as a C string, so no escaping \
                  can carry one through"
             );
+        }
+        let trimmed = query.trim();
+        if filter.is_none() && !trimmed.is_empty() {
+            let phrases: Vec<Vec<String>> = trimmed
+                .split_whitespace()
+                .flat_map(|word| word.split("::"))
+                .filter(|term| !term.is_empty())
+                .map(fts_unicode61_tokens)
+                .collect();
+            if !phrases.is_empty() && !phrases.iter().any(Vec::is_empty) {
+                let fetch_limit = pool.saturating_add(512);
+                let Some(mut page) = self.base.search_page(trimmed, fetch_limit)? else {
+                    return Ok(None);
+                };
+                if page.total as usize == page.rows.len() {
+                    page.rows.retain(|sym| {
+                        let p = Path::new(&sym.path);
+                        !self.overlay.is_file_tombstoned(p)
+                            && !self.overlay.modified_files.contains_key(p)
+                            && !self.overlay.is_symbol_tombstoned(&sym.qualified_name)
+                    });
+                    let mut dirty_paths: Vec<&String> =
+                        self.overlay.added_extractions.keys().collect();
+                    dirty_paths.sort();
+                    for path in dirty_paths {
+                        if let Some(ext) = self.overlay.added_extractions.get(path) {
+                            let path_tokens = fts_unicode61_tokens(path);
+                            for sym in &ext.symbols {
+                                let name_tokens = fts_unicode61_tokens(&sym.name);
+                                let qual_tokens = fts_unicode61_tokens(&sym.qualified_name);
+                                let matched = phrases.iter().all(|phrase| {
+                                    phrase_matches_tokens(&name_tokens, phrase)
+                                        || phrase_matches_tokens(&qual_tokens, phrase)
+                                        || phrase_matches_tokens(&path_tokens, phrase)
+                                });
+                                if matched {
+                                    page.rows.push(StoredSymbol {
+                                        name: sym.name.clone(),
+                                        qualified_name: sym.qualified_name.clone(),
+                                        kind: sym.kind.as_str().to_string(),
+                                        path: path.clone(),
+                                        span_start: sym.span.start_byte,
+                                        span_end: sym.span.end_byte,
+                                        is_exported: sym.is_exported,
+                                        content_hash: ext.content_hash,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    page.repo_root = Some(self.worktree_root.to_string_lossy().into_owned());
+                    page.total = u32::try_from(page.rows.len()).unwrap_or(u32::MAX);
+                    page.rows.sort_by(|a, b| {
+                        let exact_a = a.name.eq_ignore_ascii_case(trimmed);
+                        let exact_b = b.name.eq_ignore_ascii_case(trimmed);
+                        exact_b
+                            .cmp(&exact_a)
+                            .then_with(|| a.name.len().cmp(&b.name.len()))
+                            .then_with(|| a.path.cmp(&b.path))
+                            .then_with(|| a.qualified_name.cmp(&b.qualified_name))
+                    });
+                    if page.rows.len() > pool {
+                        page.rows.truncate(pool);
+                    }
+                    return Ok(Some(page));
+                }
+            }
         }
         let Some((mut page, (_, root, all_files))) = self.merged_corpus()? else {
             return Ok(None);
@@ -3214,7 +3567,7 @@ impl StackedStore {
         let (overlay, delta_extraction_schema_version) = build_overlay_from_delta(
             &wt_str,
             self.lease.generation_id,
-            &self.base,
+            self.base.as_ref(),
             self.delta.as_ref(),
         )?;
         self.overlay = overlay;
@@ -3224,6 +3577,14 @@ impl StackedStore {
             .merged_edges
             .get_mut()
             .map_err(|_| anyhow::anyhow!("StackedStore merged_edges mutex poisoned"))? = None;
+        *self
+            .freshness_cache
+            .get_mut()
+            .map_err(|_| anyhow::anyhow!("StackedStore freshness_cache mutex poisoned"))? = None;
+        self.file_digests
+            .get_mut()
+            .map_err(|_| anyhow::anyhow!("StackedStore file_digests mutex poisoned"))?
+            .clear();
         Ok(())
     }
 }
@@ -5574,7 +5935,9 @@ mod tests {
         let placed = stacked.materialize_seeded_store().unwrap();
         assert!(placed.is_file());
         assert!(
-            stacked.base_file.is_none() && stacked.csr_file.is_none() && stacked.delta.is_none(),
+            stacked.base_handles.base_file.is_none()
+                && stacked.base_handles.csr_file.is_none()
+                && stacked.delta.is_none(),
             "a materialize left handles open in stack/"
         );
         let canon = lane.canonicalize().unwrap();
@@ -10857,6 +11220,206 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "ENOTDIR-removed base file must be tombstoned"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn refresh_delta_retains_base_store_and_cached_base_edges_while_updating_overlay() {
+        let root = temp_repo_dir("refresh-delta-retains-base");
+        let anchor = root.join("anchor");
+        seed_indexed_git_repo(&anchor);
+        let lane = add_lane(&anchor, &root, "lane");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        let s1 = StackedStore::open(&lane).unwrap();
+        let (_, base_edges_1) = s1
+            .base_store()
+            .generation_edges_with_id()
+            .unwrap()
+            .expect("base edges present");
+        let base_ptr_1 = s1.base_store() as *const Store;
+
+        // Sync a new file into delta.sqlite via an external writer (like `devmap seed --sync-delta`).
+        fs::write(
+            lane.join("src/new_delta.rs"),
+            "pub fn freshly_synced_symbol() -> i32 { 42 }\n",
+        )
+        .unwrap();
+        {
+            let mut writer = StackedStore::open(&lane).unwrap();
+            writer.sync_worktree().unwrap();
+        }
+
+        let s2 = s1.refresh_delta().unwrap();
+        assert_eq!(
+            s2.base_store() as *const Store,
+            base_ptr_1,
+            "refresh_delta must retain the same base Store connection"
+        );
+        let (_, base_edges_2) = s2
+            .base_store()
+            .generation_edges_with_id()
+            .unwrap()
+            .expect("base edges present");
+        assert!(
+            Arc::ptr_eq(&base_edges_1, &base_edges_2),
+            "refresh_delta must retain the cached base Arc<GenerationEdges> without reloading SQLite"
+        );
+        assert!(
+            s2.symbols_for_file("src/new_delta.rs")
+                .unwrap()
+                .iter()
+                .any(|sym| sym.name == "freshly_synced_symbol"),
+            "refreshed overlay must serve newly synced delta symbols"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn unsynced_paths_freshness_cache_skips_git_within_ttl_and_bypasses_on_live() {
+        let root = temp_repo_dir("freshness-ttl");
+        let anchor = root.join("anchor");
+        seed_indexed_git_repo(&anchor);
+        let lane = add_lane(&anchor, &root, "lane");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        let stacked = StackedStore::open(&lane)
+            .unwrap()
+            .with_freshness_ttl(Duration::from_secs(30));
+        // Cold call populates the freshness cache with real git.
+        let initial = stacked.unsynced_paths().unwrap();
+        assert!(initial.is_empty());
+
+        // Within TTL and with unchanged .git/index, .git/HEAD, delta.sqlite:
+        // fake failing git must NEVER be invoked.
+        let warm = with_fake_git(&root, "echo should-not-run >&2; exit 99", || {
+            stacked.unsynced_paths()
+        })
+        .expect("warm unsynced_paths within TTL must hit freshness cache without spawning git");
+        assert!(warm.is_empty());
+
+        // Explicit live check must bypass the freshness TTL and invoke git.
+        let live_err = with_fake_git(&root, "echo live-bypass >&2; exit 99", || {
+            stacked.unsynced_paths_live()
+        })
+        .expect_err("unsynced_paths_live must bypass freshness TTL");
+        assert!(
+            format!("{live_err:#}").contains("live-bypass"),
+            "unexpected error: {live_err:#}"
+        );
+
+        // After TTL expires, unsynced_paths must run git again.
+        let short_ttl = StackedStore::open(&lane)
+            .unwrap()
+            .with_freshness_ttl(Duration::from_millis(50));
+        assert!(short_ttl.unsynced_paths().unwrap().is_empty());
+        std::thread::sleep(Duration::from_millis(80));
+        let expired_err = with_fake_git(&root, "echo ttl-expired >&2; exit 99", || {
+            short_ttl.unsynced_paths()
+        })
+        .expect_err("unsynced_paths after TTL expiration must invoke git");
+        assert!(
+            format!("{expired_err:#}").contains("ttl-expired"),
+            "unexpected error: {expired_err:#}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn delta_covers_caches_file_digest_and_detects_edits() {
+        let root = temp_repo_dir("delta-covers-digest-cache");
+        let anchor = root.join("anchor");
+        seed_indexed_git_repo(&anchor);
+        let lane = add_lane(&anchor, &root, "lane");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        let rel = "src/digest_cached.rs";
+        fs::write(lane.join(rel), "pub fn v1() -> i32 { 1 }\n").unwrap();
+        {
+            let mut writer = StackedStore::open(&lane).unwrap();
+            writer.sync_worktree().unwrap();
+        }
+
+        let stacked = StackedStore::open(&lane).unwrap();
+        assert!(stacked.delta_covers(rel));
+        assert_eq!(stacked.file_digests.lock().unwrap().len(), 1);
+        // Second call hits the (mtime_ns, len, ino) digest cache.
+        assert!(stacked.delta_covers(rel));
+
+        // Modifying the file changes length/mtime and must invalidate the cached digest.
+        fs::write(
+            lane.join(rel),
+            "pub fn v2_changed_content() -> i32 { 200 }\n",
+        )
+        .unwrap();
+        assert!(
+            !stacked.delta_covers(rel),
+            "delta_covers must detect modified file content"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn file_edges_uses_adjacency_runs_without_counting_self_edges_as_inbound() {
+        let root = temp_repo_dir("file-edges-adjacency");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        fs::write(
+            anchor.join("src/callee.rs"),
+            "pub fn target_helper() -> i32 { 7 }\n",
+        )
+        .unwrap();
+        fs::write(
+            anchor.join("src/caller.rs"),
+            "pub fn entry() -> i32 { target_helper() }\n",
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["src/callee.rs", "src/caller.rs"]);
+
+        let lane = add_lane(&anchor, &root, "lane");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+        fs::write(
+            lane.join("src/caller.rs"),
+            "fn local_step() -> i32 { 1 }\npub fn entry() -> i32 { local_step() + target_helper() }\n",
+        )
+        .unwrap();
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+        assert!(stacked.has_delta_changes());
+
+        let cancel = crate::cancel::Cancel::new();
+        let caller_edges = stacked
+            .file_edges("src/caller.rs", 0.0, &cancel)
+            .unwrap()
+            .expect("caller file edges");
+        assert!(
+            !caller_edges.edges.is_empty(),
+            "caller must have outbound edges"
+        );
+        assert_eq!(
+            caller_edges.inbound_edges, 0,
+            "intra-file edges in caller.rs must not be counted as inbound_edges"
+        );
+
+        let callee_edges = stacked
+            .file_edges("src/callee.rs", 0.0, &cancel)
+            .unwrap()
+            .expect("callee file edges");
+        assert!(
+            callee_edges.inbound_edges >= 1,
+            "callee.rs must count inbound call edge from caller.rs"
         );
 
         let _ = remove_readonly_tree(&root);

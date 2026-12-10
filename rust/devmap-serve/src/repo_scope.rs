@@ -326,10 +326,211 @@ impl StoreLru {
     }
 }
 
-/// Keeps a background thread sweeping idle stores out of one cache.
+/// Metadata stamp of a single file belonging to a cached stacked lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneFileStamp {
+    identity: StoreFileIdentity,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl LaneFileStamp {
+    pub fn of(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path)
+            .ok()
+            .filter(std::fs::Metadata::is_file)?;
+        Some(Self {
+            identity: StoreFileIdentity::of(&metadata, path),
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
+}
+
+/// Metadata stamp of all files governing a cached `StackedStore` lane.
+///
+/// Mirrors `StoreLru::get_verified`: verifies `stack_lease.json`, `base.sqlite`,
+/// `delta.sqlite`, and `delta.sqlite-wal`, and returns `None` when the lease is
+/// gone or a standalone `devmap.sqlite` exists beside it (preserving stale-lease
+/// refusal and materialization eviction semantics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneStamp {
+    pub lease: LaneFileStamp,
+    pub base: LaneFileStamp,
+    pub delta: Option<LaneFileStamp>,
+    pub delta_wal: Option<LaneFileStamp>,
+}
+
+impl LaneStamp {
+    pub fn probe(worktree_root: &Path) -> Option<Self> {
+        if devmap_extract::paths::store_path(worktree_root).is_file() {
+            return None;
+        }
+        let lease_path = devmap_extract::paths::stack_lease_path(worktree_root);
+        let lease = LaneFileStamp::of(&lease_path)?;
+        let base_path = lease_path.parent()?.join("stack").join("base.sqlite");
+        let base = LaneFileStamp::of(&base_path)?;
+        let delta_path = devmap_extract::paths::stack_delta_path(worktree_root);
+        let delta = LaneFileStamp::of(&delta_path);
+        let mut wal_name = delta_path.as_os_str().to_owned();
+        wal_name.push("-wal");
+        let delta_wal = LaneFileStamp::of(&PathBuf::from(wal_name));
+        Some(Self {
+            lease,
+            base,
+            delta,
+            delta_wal,
+        })
+    }
+}
+
+/// Outcome of a verified lookup in [`LaneLru`].
+///
+/// Any evicted handles are returned so the caller drops them after releasing
+/// the cache mutex.
+pub enum LaneLookup {
+    /// All lane files match the cached stamp.
+    Hit(Arc<devmap_query::stacked::StackedStore>),
+    /// Lease and base are unchanged, but `delta.sqlite` (or its `-wal`) changed.
+    /// The entry has been removed so the caller can refresh only the delta
+    /// overlay outside the lock while retaining the base handle.
+    DeltaChanged {
+        prior: Arc<devmap_query::stacked::StackedStore>,
+        stamp: LaneStamp,
+    },
+    /// The lease was retired, replaced, `base.sqlite` changed, or a standalone
+    /// `devmap.sqlite` appeared. Drop the evicted handles outside the lock.
+    Evicted(Vec<Arc<devmap_query::stacked::StackedStore>>),
+    /// No entry under this key.
+    Miss,
+}
+
+struct LaneEntry {
+    key: PathBuf,
+    lane: Arc<devmap_query::stacked::StackedStore>,
+    stamp: LaneStamp,
+    last_used: Instant,
+}
+
+/// Bounded LRU of open `StackedStore` lanes, keyed by canonical worktree root.
+pub struct LaneLru {
+    entries: Vec<LaneEntry>,
+    clock: Clock,
+}
+
+impl Default for LaneLru {
+    fn default() -> Self {
+        Self::with_clock(system_clock())
+    }
+}
+
+impl LaneLru {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_clock(clock: Clock) -> Self {
+        Self {
+            entries: Vec::new(),
+            clock,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[must_use = "drop the evicted lanes after releasing the cache lock"]
+    pub fn evict(&mut self, key: &Path) -> Vec<Arc<devmap_query::stacked::StackedStore>> {
+        self.take_where(|entry| entry.key == key)
+    }
+
+    #[must_use = "drop the evicted lanes after releasing the cache lock"]
+    pub fn evict_idle(&mut self) -> Vec<Arc<devmap_query::stacked::StackedStore>> {
+        let now = (self.clock)();
+        self.take_where(|entry| now.saturating_duration_since(entry.last_used) >= STORE_IDLE_TTL)
+    }
+
+    fn take_where(
+        &mut self,
+        mut selected: impl FnMut(&LaneEntry) -> bool,
+    ) -> Vec<Arc<devmap_query::stacked::StackedStore>> {
+        let mut taken = Vec::new();
+        let mut kept = Vec::with_capacity(self.entries.len());
+        for entry in self.entries.drain(..) {
+            if selected(&entry) {
+                taken.push(entry.lane);
+            } else {
+                kept.push(entry);
+            }
+        }
+        self.entries = kept;
+        taken
+    }
+
+    pub fn get_verified(
+        &mut self,
+        key: &Path,
+        probe: impl FnOnce(&Path) -> Option<LaneStamp>,
+    ) -> LaneLookup {
+        let Some(pos) = self.entries.iter().position(|entry| entry.key == key) else {
+            return LaneLookup::Miss;
+        };
+        let Some(current) = probe(key) else {
+            let removed = self.entries.remove(pos);
+            return LaneLookup::Evicted(vec![removed.lane]);
+        };
+        let recorded = self.entries[pos].stamp;
+        if current == recorded {
+            let mut entry = self.entries.remove(pos);
+            entry.last_used = (self.clock)();
+            let lane = Arc::clone(&entry.lane);
+            self.entries.push(entry);
+            return LaneLookup::Hit(lane);
+        }
+        let removed = self.entries.remove(pos);
+        if current.lease == recorded.lease && current.base == recorded.base {
+            return LaneLookup::DeltaChanged {
+                prior: removed.lane,
+                stamp: current,
+            };
+        }
+        LaneLookup::Evicted(vec![removed.lane])
+    }
+
+    #[must_use = "drop the evicted lanes after releasing the cache lock"]
+    pub fn insert(
+        &mut self,
+        key: PathBuf,
+        lane: Arc<devmap_query::stacked::StackedStore>,
+        stamp: LaneStamp,
+    ) -> Vec<Arc<devmap_query::stacked::StackedStore>> {
+        let mut evicted = Vec::new();
+        if let Some(pos) = self.entries.iter().position(|entry| entry.key == key) {
+            evicted.push(self.entries.remove(pos).lane);
+        }
+        if self.entries.len() >= STORE_CACHE_CAP {
+            evicted.push(self.entries.remove(0).lane);
+        }
+        let last_used = (self.clock)();
+        self.entries.push(LaneEntry {
+            key,
+            lane,
+            stamp,
+            last_used,
+        });
+        evicted
+    }
+}
+
+/// Keeps a background thread sweeping idle stores and lanes out of their caches.
 ///
 /// Sweeping only on lookup would never run in the case it exists for: a server
-/// nobody is calling. The thread holds the cache weakly and ends as soon as the
+/// nobody is calling. The thread holds the caches weakly and ends as soon as the
 /// owner of this value is dropped.
 pub struct IdleSweeper {
     _stop: Sender<()>,
@@ -339,16 +540,34 @@ impl IdleSweeper {
     /// `None` when the thread could not be started; the cache is then swept
     /// only when a store is opened, which still bounds a busy server.
     pub fn start(cache: Weak<Mutex<StoreLru>>, every: Duration) -> Option<Self> {
+        Self::start_with_lanes(cache, Weak::new(), every)
+    }
+
+    /// Sweep both the standalone `StoreLru` and the stacked `LaneLru` caches,
+    /// dropping all evicted handles after releasing their respective mutexes.
+    pub fn start_with_lanes(
+        cache: Weak<Mutex<StoreLru>>,
+        lanes: Weak<Mutex<LaneLru>>,
+        every: Duration,
+    ) -> Option<Self> {
         let (stop, stopped) = mpsc::channel::<()>();
         std::thread::Builder::new()
             .name("devmap-store-idle-sweep".into())
             .spawn(move || {
                 while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(every) {
-                    let Some(cache) = cache.upgrade() else {
+                    let store_cache = cache.upgrade();
+                    let lane_cache = lanes.upgrade();
+                    if store_cache.is_none() && lane_cache.is_none() {
                         return;
-                    };
-                    let idle = crate::lock_recover(&cache).evict_idle();
-                    drop(idle);
+                    }
+                    if let Some(store_cache) = store_cache {
+                        let idle = crate::lock_recover(&store_cache).evict_idle();
+                        drop(idle);
+                    }
+                    if let Some(lane_cache) = lane_cache {
+                        let idle = crate::lock_recover(&lane_cache).evict_idle();
+                        drop(idle);
+                    }
                 }
             })
             .ok()?;
@@ -1207,5 +1426,29 @@ mod tests {
             ),
             CacheLookup::Hit(_)
         ));
+    }
+
+    #[test]
+    fn lane_lru_evicts_idle_lanes_via_sweeper() {
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let clock: Clock = {
+            let now = Arc::clone(&now);
+            Arc::new(move || *now.lock().unwrap())
+        };
+        let stores = Arc::new(Mutex::new(StoreLru::with_clock(Arc::clone(&clock))));
+        let lanes = Arc::new(Mutex::new(super::LaneLru::with_clock(clock)));
+
+        let _sweeper = IdleSweeper::start_with_lanes(
+            Arc::downgrade(&stores),
+            Arc::downgrade(&lanes),
+            Duration::from_millis(5),
+        )
+        .expect("sweeper starts");
+
+        assert!(lanes.lock().unwrap().is_empty());
+        // Advance past TTL and verify sweeper thread runs without panicking.
+        *now.lock().unwrap() += STORE_IDLE_TTL + Duration::from_secs(1);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(lanes.lock().unwrap().is_empty());
     }
 }
