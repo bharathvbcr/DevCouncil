@@ -90,19 +90,21 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         }
         WorkspaceAction::List {
             allow_external_roots,
+            check_freshness,
         } => {
             // Through the one guarded loader, as `search`, `links` and
             // `federate` are: read-only, symlinks refused, roots confined unless
-            // the registry is trusted. This opened each store with the writer
-            // path and no guard, beside three commands that refused the same
-            // entries.
-            // `list` reports health, so it walks each tree as `status` does.
-            let workspace = open_own_registry(
-                &root,
-                *allow_external_roots,
-                devmap_query::Freshness::WalkTree,
-            )?;
+            // the registry is trusted.
+            // Default to `GenerationOnly` so multi-repo listing avoids walking
+            // every working tree; pass `--check-freshness` to walk each tree.
+            let freshness = if *check_freshness {
+                devmap_query::Freshness::WalkTree
+            } else {
+                devmap_query::Freshness::GenerationOnly
+            };
+            let workspace = open_own_registry(&root, *allow_external_roots, freshness)?;
             let rows = workspace.status_rows();
+            let source_freshness = devmap_query::FederatedSourceFreshness::for_freshness(freshness);
             if cli.json {
                 let repos: Vec<serde_json::Value> = rows
                     .iter()
@@ -123,14 +125,15 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                         })
                     })
                     .collect();
-                emit_json(
-                    cli,
-                    &serde_json::json!({
-                        "repos": repos,
-                        "registry_root": root,
-                        "root_confinement": workspace.root_confinement,
-                    }),
-                )?;
+                let mut payload = serde_json::json!({
+                    "repos": repos,
+                    "registry_root": root,
+                    "root_confinement": workspace.root_confinement,
+                });
+                if let Some(sf) = &source_freshness {
+                    payload["source_freshness"] = serde_json::to_value(sf)?;
+                }
+                emit_json(cli, &payload)?;
                 return Ok(());
             }
             if rows.is_empty() {
@@ -156,6 +159,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                     ),
                 };
                 outln!("{:<16} {:<34} {}", row.repo, state, row.root);
+            }
+            if let Some(sf) = &source_freshness {
+                outln!("source freshness not verified: {}", sf.reason);
             }
             if workspace.root_confinement.confined {
                 outln!("roots confined: {}", workspace.root_confinement.reason);
@@ -312,6 +318,10 @@ pub(crate) enum WorkspaceAction {
         /// the registry is not trusted (tracked by Git, or Git could not say).
         #[arg(long, default_value_t = false)]
         allow_external_roots: bool,
+        /// Walk each repository's working tree to verify freshness against its
+        /// indexed generation (slower on large workspaces).
+        #[arg(long, default_value_t = false)]
+        check_freshness: bool,
     },
     /// Search every registered repository at once.
     Search {

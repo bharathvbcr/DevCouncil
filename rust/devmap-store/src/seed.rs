@@ -833,6 +833,18 @@ pub fn strip_staged_literals(staged: &Path) -> Result<()> {
             }
         }
 
+        let has_payload_symbol_refs: i64 = tx.query_row(
+            "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'payload_symbol_refs'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_payload_symbol_refs > 0 {
+            tx.execute(
+                "DELETE FROM payload_symbol_refs WHERE ref_kind = 'EntryName'",
+                [],
+            )?;
+        }
+
         let has_file_payloads: i64 = tx.query_row(
             "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'file_payloads'",
             [],

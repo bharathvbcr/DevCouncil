@@ -12,11 +12,11 @@ use devmap_analyze::model::{
     AnalysisDisclosure, DeadEvidence, DeadSymbolReport, ExcludedPopulation,
 };
 use devmap_analyze::DeadClusterScan;
-use devmap_extract::model::{Extraction, SymbolKind};
+use devmap_extract::model::{Extraction, ReferenceKind, SymbolKind, WiringAnnotation, WiringKind};
 use rusqlite::types::ToSql;
 use rusqlite::OptionalExtension;
 use rusqlite::{params, params_from_iter, Connection, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 impl Store {
     pub fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<(String, String, String)>> {
@@ -1979,4 +1979,654 @@ fn dead_evidence_from(
             .and_then(|byte| u32::try_from(byte).ok()),
         first_line: None,
     }))
+}
+
+/// Normalized tail name used as the `bare_name` index key in `payload_exports`
+/// and `payload_symbol_refs`.
+///
+/// Trims whitespace and returns the non-empty segment after the last `::`, `.`,
+/// or `/` separator (or the trimmed input if none). For every candidate `c`,
+/// `name_matches_target(c, full_target, bare)` implies
+/// `payload_bare_name(c) == payload_bare_name(bare)`, so indexed equality
+/// lookups on `bare_name` have zero false negatives.
+pub fn payload_bare_name(raw: &str) -> &str {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b'.' | b'/' => {
+                if i + 1 < bytes.len() {
+                    return &s[i + 1..];
+                }
+            }
+            b':' if i > 0 && bytes[i - 1] == b':' => {
+                if i + 1 < bytes.len() {
+                    return &s[i + 1..];
+                }
+                i -= 1;
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
+pub(crate) fn reference_kind_as_str(kind: ReferenceKind) -> &'static str {
+    match kind {
+        ReferenceKind::Call => "Call",
+        ReferenceKind::Constructor => "Constructor",
+        ReferenceKind::Type => "Type",
+        ReferenceKind::TypeQualifier => "TypeQualifier",
+        ReferenceKind::Heritage => "Heritage",
+        ReferenceKind::HeritageInterface => "HeritageInterface",
+        ReferenceKind::Decorator => "Decorator",
+        ReferenceKind::JsxTag => "JsxTag",
+        ReferenceKind::Name => "Name",
+        ReferenceKind::Selector => "Selector",
+        ReferenceKind::EntryName => "EntryName",
+    }
+}
+
+pub(super) fn reference_kind_from_str(s: &str) -> Option<ReferenceKind> {
+    match s {
+        "Call" => Some(ReferenceKind::Call),
+        "Constructor" => Some(ReferenceKind::Constructor),
+        "Type" => Some(ReferenceKind::Type),
+        "TypeQualifier" => Some(ReferenceKind::TypeQualifier),
+        "Heritage" => Some(ReferenceKind::Heritage),
+        "HeritageInterface" => Some(ReferenceKind::HeritageInterface),
+        "Decorator" => Some(ReferenceKind::Decorator),
+        "JsxTag" => Some(ReferenceKind::JsxTag),
+        "Name" => Some(ReferenceKind::Name),
+        "Selector" => Some(ReferenceKind::Selector),
+        "EntryName" => Some(ReferenceKind::EntryName),
+        _ => None,
+    }
+}
+
+/// One non-path-load, non-relative import row for `workspace links`.
+#[derive(Debug, Clone)]
+pub struct IndexedLinkImport {
+    pub file_path: String,
+    pub module_specifier: String,
+}
+
+/// One Metal shader entry point declared in the latest generation.
+#[derive(Debug, Clone)]
+pub struct IndexedMetalEntryPoint {
+    pub file_path: String,
+    pub name: String,
+    pub qualified_name: String,
+}
+
+/// One `ReferenceKind::EntryName` reference in the latest generation.
+#[derive(Debug, Clone)]
+pub struct IndexedEntryNameRef {
+    pub file_path: String,
+    pub name: String,
+    pub enclosing_symbol: Option<String>,
+    pub assigned_to: Option<String>,
+}
+
+/// One symbol or export definition candidate for `federate impact`.
+#[derive(Debug, Clone)]
+pub struct IndexedImpactDef {
+    pub file_path: String,
+    pub language: String,
+    pub symbol_name: String,
+    pub qualified_name: String,
+    pub kind: String,
+    pub is_exported: bool,
+    pub is_export_row: bool,
+}
+
+/// One non-path-load import row for `federate impact`.
+#[derive(Debug, Clone)]
+pub struct IndexedImpactImport {
+    pub file_path: String,
+    pub language: String,
+    pub module_specifier: String,
+    pub imported_names: Vec<String>,
+    pub local_names: Vec<String>,
+    pub alias: Option<String>,
+    pub span_start: usize,
+    pub span_end: usize,
+}
+
+/// One call or non-call reference row matching the target or a local alias.
+#[derive(Debug, Clone)]
+pub struct IndexedImpactRef {
+    pub file_path: String,
+    pub language: String,
+    pub is_call: bool,
+    pub name: String,
+    pub ref_kind: ReferenceKind,
+    pub enclosing_symbol: Option<String>,
+    pub span_start: usize,
+    pub span_end: usize,
+}
+
+/// Indexed per-repository data needed by `federate_impact_in`, read from
+/// normalized v31 SQLite tables without decompressing `file_payloads`.
+#[derive(Debug, Clone, Default)]
+pub struct IndexedImpactRepoData {
+    pub definitions: Vec<IndexedImpactDef>,
+    pub imports: Vec<IndexedImpactImport>,
+    pub dynamic_import_count: usize,
+    pub reexport_counts: BTreeMap<String, usize>,
+    pub refs: Vec<IndexedImpactRef>,
+}
+
+fn name_matches_target_indexed(candidate: &str, full_target: &str, bare: &str) -> bool {
+    let c = candidate.trim();
+    if c.is_empty() {
+        return false;
+    }
+    if c == full_target || c == bare {
+        return true;
+    }
+    c.strip_suffix(bare).is_some_and(|prefix| {
+        prefix.ends_with("::") || prefix.ends_with('.') || prefix.ends_with('/')
+    })
+}
+
+fn decode_string_vec(json: &str, context: &str) -> Result<Vec<String>> {
+    if json == "[]" || json.is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(json)
+        .map_err(|error| refusal(format!("stored {context} is invalid JSON: {error}")))
+}
+
+impl Store {
+    /// Non-path-load, non-relative imports of the latest generation, read from
+    /// `payload_imports` without decompressing `file_payloads`.
+    pub fn latest_link_imports_until(
+        &self,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Vec<IndexedLinkImport>>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(Some(Vec::new()));
+        };
+        if stop() {
+            return Ok(None);
+        }
+        let mut stmt = snapshot.prepare(
+            "SELECT pa.path, i.module_specifier
+               FROM file_rows r
+               JOIN paths pa ON pa.id = r.file_id
+               JOIN payload_imports i ON i.payload_id = r.payload_id
+              WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                AND i.is_path_load = 0
+                AND length(trim(i.module_specifier)) > 0
+                AND substr(trim(i.module_specifier), 1, 1) <> '.'",
+        )?;
+        let mut rows = stmt.query(params![gen])?;
+        let mut out = Vec::new();
+        let mut count = 0usize;
+        while let Some(row) = rows.next()? {
+            count += 1;
+            if count.is_multiple_of(256) && stop() {
+                return Ok(None);
+            }
+            let file_path: String = row.get(0)?;
+            let module_specifier: String = row.get(1)?;
+            out.push(IndexedLinkImport {
+                file_path,
+                module_specifier,
+            });
+        }
+        Ok(Some(out))
+    }
+
+    /// Metal shader entry points of the latest generation, read from
+    /// `file_payloads.entry_wiring_json` and `payload_nodes` without
+    /// decompressing `file_payloads.extraction_json`.
+    pub fn latest_metal_entry_points_until(
+        &self,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Vec<IndexedMetalEntryPoint>>> {
+        use crate::payload_codec::{decode_value, entry_wiring_of_document};
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(Some(Vec::new()));
+        };
+        if stop() {
+            return Ok(None);
+        }
+        let mut stmt = snapshot.prepare(
+            "SELECT r.payload_id, pa.path, fp.entry_wiring_json,
+                    CASE WHEN fp.entry_wiring_json IS NULL THEN fp.extraction_json END
+               FROM file_rows r
+               JOIN paths pa ON pa.id = r.file_id
+               JOIN file_payloads fp ON fp.payload_id = r.payload_id
+              WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                AND lower(pa.path) LIKE '%.metal'
+                AND (fp.entry_wiring_json IS NULL OR fp.entry_wiring_json <> '[]')",
+        )?;
+        let mut node_stmt = snapshot.prepare(
+            "SELECT name, qualified_name
+               FROM payload_nodes
+              WHERE payload_id = ?1
+              ORDER BY ord_in_file",
+        )?;
+        let mut rows = stmt.query(params![gen])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            if stop() {
+                return Ok(None);
+            }
+            let payload_id: i64 = row.get(0)?;
+            let path: String = row.get(1)?;
+            if devmap_extract::languages::detect_extractor_id(std::path::Path::new(&path))
+                != Some(devmap_extract::languages::ExtractorId::Metal)
+            {
+                continue;
+            }
+            let json = match row.get::<_, Option<String>>(2)? {
+                Some(json) => json,
+                None => {
+                    let document = decode_value(row.get_ref(3)?, &path)?;
+                    entry_wiring_of_document(&document, &path)?
+                }
+            };
+            let wiring: Vec<WiringAnnotation> = serde_json::from_str(&json).map_err(|error| {
+                refusal(format!("stored wiring for {path} is invalid: {error}"))
+            })?;
+            let targets: Vec<String> = wiring
+                .into_iter()
+                .filter(|annotation| annotation.kind == WiringKind::RuntimeEntryPoint)
+                .map(|annotation| annotation.target_symbol)
+                .collect();
+            if targets.is_empty() {
+                continue;
+            }
+            let nodes: Vec<(String, String)> = node_stmt
+                .query_map(params![payload_id], |nrow| Ok((nrow.get(0)?, nrow.get(1)?)))?
+                .collect::<Result<_>>()?;
+            for target in targets {
+                if let Some((name, qualified_name)) =
+                    nodes.iter().find(|(_, qname)| *qname == target)
+                {
+                    out.push(IndexedMetalEntryPoint {
+                        file_path: path.clone(),
+                        name: name.clone(),
+                        qualified_name: qualified_name.clone(),
+                    });
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// `ReferenceKind::EntryName` references of the latest generation, read
+    /// from `payload_symbol_refs` via `idx_payload_symbol_refs_entry_name`.
+    pub fn latest_entry_name_refs_until(
+        &self,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Vec<IndexedEntryNameRef>>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(Some(Vec::new()));
+        };
+        if stop() {
+            return Ok(None);
+        }
+        let mut stmt = snapshot.prepare(
+            "SELECT pa.path, s.name, s.enclosing_symbol, s.assigned_to
+               FROM payload_symbol_refs s
+               JOIN file_rows r ON r.payload_id = s.payload_id
+               JOIN paths pa ON pa.id = r.file_id
+              WHERE s.is_call = 0
+                AND s.ref_kind = 'EntryName'
+                AND r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)",
+        )?;
+        let mut rows = stmt.query(params![gen])?;
+        let mut out = Vec::new();
+        let mut count = 0usize;
+        while let Some(row) = rows.next()? {
+            count += 1;
+            if count.is_multiple_of(256) && stop() {
+                return Ok(None);
+            }
+            out.push(IndexedEntryNameRef {
+                file_path: row.get(0)?,
+                name: row.get(1)?,
+                enclosing_symbol: row.get(2)?,
+                assigned_to: row.get(3)?,
+            });
+        }
+        Ok(Some(out))
+    }
+
+    /// `ReferenceKind::EntryName` references of the latest generation whose
+    /// `name` is in `names`, queried via `idx_payload_symbol_refs_entry_name`.
+    pub fn latest_entry_name_refs_for_names_until(
+        &self,
+        names: &[&str],
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Vec<IndexedEntryNameRef>>> {
+        if names.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(Some(Vec::new()));
+        };
+        let mut out = Vec::new();
+        for chunk in names.chunks(500) {
+            if stop() {
+                return Ok(None);
+            }
+            let placeholders = (0..chunk.len())
+                .map(|idx| format!("?{}", idx + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT pa.path, s.name, s.enclosing_symbol, s.assigned_to
+                   FROM payload_symbol_refs s
+                   JOIN file_rows r ON r.payload_id = s.payload_id
+                   JOIN paths pa ON pa.id = r.file_id
+                  WHERE s.is_call = 0
+                    AND s.ref_kind = 'EntryName'
+                    AND s.name IN ({placeholders})
+                    AND r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)"
+            );
+            let mut stmt = snapshot.prepare(&sql)?;
+            let mut bind: Vec<&dyn ToSql> = Vec::with_capacity(1 + chunk.len());
+            bind.push(&gen);
+            for name in chunk {
+                bind.push(name);
+            }
+            let mut rows = stmt.query(params_from_iter(bind.iter()))?;
+            let mut count = 0usize;
+            while let Some(row) = rows.next()? {
+                count += 1;
+                if count.is_multiple_of(256) && stop() {
+                    return Ok(None);
+                }
+                out.push(IndexedEntryNameRef {
+                    file_path: row.get(0)?,
+                    name: row.get(1)?,
+                    enclosing_symbol: row.get(2)?,
+                    assigned_to: row.get(3)?,
+                });
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// Indexed per-repository impact scan for `federate_impact_in`, executed
+    /// inside a single generation snapshot without decompressing
+    /// `file_payloads.extraction_json`.
+    pub fn latest_impact_repo_data_until(
+        &self,
+        target: &str,
+        bare: &str,
+        find_definitions: bool,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<IndexedImpactRepoData>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(Some(IndexedImpactRepoData::default()));
+        };
+        if stop() {
+            return Ok(None);
+        }
+
+        let bare_key = payload_bare_name(bare);
+        let mut data = IndexedImpactRepoData::default();
+
+        // 1. Definitions from `payload_nodes` and `payload_exports` (only when needed).
+        if find_definitions {
+            let mut node_stmt = snapshot.prepare(
+                "SELECT pa.path, fp.language, n.name, n.qualified_name, n.kind, n.is_exported
+                   FROM file_rows r
+                   JOIN file_payloads fp ON fp.payload_id = r.payload_id
+                   JOIN paths pa ON pa.id = r.file_id
+                   JOIN payload_nodes n ON n.payload_id = r.payload_id
+                  WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                    AND (n.is_exported = 1 OR fp.language = 'python')
+                    AND (n.name = ?2 OR n.name = ?3 OR n.qualified_name = ?3
+                         OR instr(n.name, ?2) > 0 OR instr(n.qualified_name, ?2) > 0)",
+            )?;
+            let mut rows = node_stmt.query(params![gen, bare, target])?;
+            let mut count = 0usize;
+            while let Some(row) = rows.next()? {
+                count += 1;
+                if count.is_multiple_of(256) && stop() {
+                    return Ok(None);
+                }
+                let file_path: String = row.get(0)?;
+                let language: String = row.get(1)?;
+                let name: String = row.get(2)?;
+                let qualified_name: String = row.get(3)?;
+                let kind: String = row.get(4)?;
+                let is_exported = row.get::<_, i32>(5)? != 0;
+                if name_matches_target_indexed(&name, target, bare)
+                    || name_matches_target_indexed(&qualified_name, target, bare)
+                {
+                    data.definitions.push(IndexedImpactDef {
+                        file_path,
+                        language,
+                        symbol_name: name,
+                        qualified_name,
+                        kind,
+                        is_exported,
+                        is_export_row: false,
+                    });
+                }
+            }
+            if stop() {
+                return Ok(None);
+            }
+            let mut exp_stmt = snapshot.prepare(
+                "SELECT pa.path, fp.language, e.exported_name
+                   FROM payload_exports e
+                   JOIN file_rows r ON r.payload_id = e.payload_id
+                   JOIN file_payloads fp ON fp.payload_id = r.payload_id
+                   JOIN paths pa ON pa.id = r.file_id
+                  WHERE e.bare_name = ?2
+                    AND r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)",
+            )?;
+            let mut exp_rows = exp_stmt.query(params![gen, bare_key])?;
+            while let Some(row) = exp_rows.next()? {
+                let file_path: String = row.get(0)?;
+                let language: String = row.get(1)?;
+                let exported_name: String = row.get(2)?;
+                if name_matches_target_indexed(&exported_name, target, bare) {
+                    let qualified_name = format!("{file_path}::{exported_name}");
+                    data.definitions.push(IndexedImpactDef {
+                        file_path,
+                        language,
+                        symbol_name: exported_name,
+                        qualified_name,
+                        kind: "Export".to_string(),
+                        is_exported: true,
+                        is_export_row: true,
+                    });
+                }
+            }
+        }
+
+        if stop() {
+            return Ok(None);
+        }
+
+        // 2. Dynamic import count (`is_path_load = 1`).
+        let dyn_count: i64 = snapshot.query_row(
+            "SELECT COUNT(*)
+               FROM file_rows r
+               JOIN payload_imports i ON i.payload_id = r.payload_id
+              WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                AND i.is_path_load = 1",
+            params![gen],
+            |row| row.get(0),
+        )?;
+        data.dynamic_import_count = usize::try_from(dyn_count).unwrap_or(0);
+
+        if stop() {
+            return Ok(None);
+        }
+
+        // 3. Non-path-load imports, collecting local aliases for `target`/`bare`.
+        let mut alias_keys: BTreeSet<String> = BTreeSet::new();
+        alias_keys.insert(bare_key.to_string());
+        {
+            let mut imp_stmt = snapshot.prepare(
+                "SELECT pa.path, fp.language, i.module_specifier, i.imported_names_json,
+                        i.local_names_json, i.alias, i.span_start, i.span_end
+                   FROM file_rows r
+                   JOIN file_payloads fp ON fp.payload_id = r.payload_id
+                   JOIN paths pa ON pa.id = r.file_id
+                   JOIN payload_imports i ON i.payload_id = r.payload_id
+                  WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                    AND i.is_path_load = 0",
+            )?;
+            let mut imp_rows = imp_stmt.query(params![gen])?;
+            let mut count = 0usize;
+            while let Some(row) = imp_rows.next()? {
+                count += 1;
+                if count.is_multiple_of(256) && stop() {
+                    return Ok(None);
+                }
+                let file_path: String = row.get(0)?;
+                let language: String = row.get(1)?;
+                let module_specifier: String = row.get(2)?;
+                let imported_names_json: String = row.get(3)?;
+                let local_names_json: String = row.get(4)?;
+                let alias: Option<String> = row.get(5)?;
+                let span_start = usize::try_from(row.get::<_, i64>(6)?).unwrap_or(0);
+                let span_end = usize::try_from(row.get::<_, i64>(7)?).unwrap_or(0);
+
+                let imported_names = decode_string_vec(&imported_names_json, "imported_names")?;
+                let local_names = decode_string_vec(&local_names_json, "local_names")?;
+
+                let imports_target_name = imported_names
+                    .iter()
+                    .any(|n| name_matches_target_indexed(n, target, bare))
+                    || name_matches_target_indexed(module_specifier.trim(), target, bare);
+                if imports_target_name {
+                    for (orig, local) in imported_names.iter().zip(local_names.iter()) {
+                        if name_matches_target_indexed(orig, target, bare)
+                            && !local.is_empty()
+                            && local != bare
+                        {
+                            alias_keys.insert(payload_bare_name(local).to_string());
+                        }
+                    }
+                    if let Some(a) = &alias {
+                        if !a.is_empty() && a != bare {
+                            alias_keys.insert(payload_bare_name(a).to_string());
+                        }
+                    }
+                }
+
+                data.imports.push(IndexedImpactImport {
+                    file_path,
+                    language,
+                    module_specifier,
+                    imported_names,
+                    local_names,
+                    alias,
+                    span_start,
+                    span_end,
+                });
+            }
+        }
+
+        if stop() {
+            return Ok(None);
+        }
+
+        // 4. Re-export counts per file (`module_specifier IS NOT NULL` and matching target or `*`).
+        {
+            let mut reexp_stmt = snapshot.prepare(
+                "SELECT pa.path, e.exported_name
+                   FROM payload_exports e
+                   JOIN file_rows r ON r.payload_id = e.payload_id
+                   JOIN paths pa ON pa.id = r.file_id
+                  WHERE e.bare_name IN (?2, '*')
+                    AND e.module_specifier IS NOT NULL
+                    AND r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)",
+            )?;
+            let mut reexp_rows = reexp_stmt.query(params![gen, bare_key])?;
+            while let Some(row) = reexp_rows.next()? {
+                let file_path: String = row.get(0)?;
+                let exported_name: String = row.get(1)?;
+                if exported_name == "*" || name_matches_target_indexed(&exported_name, target, bare)
+                {
+                    *data.reexport_counts.entry(file_path).or_insert(0) += 1;
+                }
+            }
+        }
+
+        if stop() {
+            return Ok(None);
+        }
+
+        // 5. Calls and non-call references matching `bare_key` or any discovered local alias.
+        let keys: Vec<String> = alias_keys.into_iter().collect();
+        for chunk in keys.chunks(500) {
+            if stop() {
+                return Ok(None);
+            }
+            let placeholders = (0..chunk.len())
+                .map(|idx| format!("?{}", idx + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT pa.path, fp.language, s.is_call, s.name, s.ref_kind,
+                        s.enclosing_symbol, s.span_start, s.span_end
+                   FROM payload_symbol_refs s
+                   JOIN file_rows r ON r.payload_id = s.payload_id
+                   JOIN file_payloads fp ON fp.payload_id = r.payload_id
+                   JOIN paths pa ON pa.id = r.file_id
+                  WHERE s.bare_name IN ({placeholders})
+                    AND s.is_receiver_slot = 0
+                    AND r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                  ORDER BY pa.path, s.is_call DESC, s.ord_in_file"
+            );
+            let mut stmt = snapshot.prepare(&sql)?;
+            let mut bind: Vec<&dyn ToSql> = Vec::with_capacity(1 + chunk.len());
+            bind.push(&gen);
+            for k in chunk {
+                bind.push(k);
+            }
+            let mut rows = stmt.query(params_from_iter(bind.iter()))?;
+            let mut count = 0usize;
+            while let Some(row) = rows.next()? {
+                count += 1;
+                if count.is_multiple_of(256) && stop() {
+                    return Ok(None);
+                }
+                let file_path: String = row.get(0)?;
+                let language: String = row.get(1)?;
+                let is_call = row.get::<_, i32>(2)? != 0;
+                let name: String = row.get(3)?;
+                let ref_kind_str: String = row.get(4)?;
+                let ref_kind = reference_kind_from_str(&ref_kind_str).ok_or_else(|| {
+                    refusal(format!("unknown stored reference kind {ref_kind_str:?}"))
+                })?;
+                let enclosing_symbol: Option<String> = row.get(5)?;
+                let span_start = usize::try_from(row.get::<_, i64>(6)?).unwrap_or(0);
+                let span_end = usize::try_from(row.get::<_, i64>(7)?).unwrap_or(0);
+                data.refs.push(IndexedImpactRef {
+                    file_path,
+                    language,
+                    is_call,
+                    name,
+                    ref_kind,
+                    enclosing_symbol,
+                    span_start,
+                    span_end,
+                });
+            }
+        }
+
+        Ok(Some(data))
+    }
 }

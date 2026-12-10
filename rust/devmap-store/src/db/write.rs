@@ -13,14 +13,16 @@ use crate::payload_codec::{
 use crate::schema::BUILD_HISTORY_RETENTION;
 #[cfg(feature = "parse")]
 use devmap_analyze::model::AnalysisSummary;
+use devmap_extract::model::Extraction;
 #[cfg(feature = "parse")]
-use devmap_extract::model::{confidence_millis, EdgeKind, Extraction};
+use devmap_extract::model::{confidence_millis, EdgeKind};
 #[cfg(feature = "parse")]
 use devmap_resolve::model::ResolutionResult;
 #[cfg(feature = "parse")]
 use rusqlite::OptionalExtension;
+use rusqlite::{params, Connection, Result};
 #[cfg(feature = "parse")]
-use rusqlite::{params, params_from_iter, Connection, Result, ToSql};
+use rusqlite::{params_from_iter, ToSql};
 #[cfg(feature = "parse")]
 use std::collections::BTreeMap;
 #[cfg(feature = "parse")]
@@ -637,6 +639,128 @@ impl Store {
     /// the file vanish from the generation that reuses it. A count that
     /// disagrees rewrites the rows from the extraction in hand, which equals
     /// the one the payload was made from.
+    /// Writes the v31 normalized payload tables (`payload_imports`,
+    /// `payload_exports`, `payload_symbol_refs`) for one payload.
+    ///
+    /// Shared by [`Self::write_payload_rows`] and [`Self::migrate_to_v31`], so
+    /// it is compiled even without the `parse` feature. Uses `INSERT OR IGNORE`
+    /// so re-entering migration on an already-populated payload is idempotent.
+    pub(super) fn write_payload_v31_rows(
+        tx: &Connection,
+        payload_id: i64,
+        extraction: &Extraction,
+    ) -> Result<()> {
+        if !extraction.imports.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO payload_imports
+                    (payload_id, ord_in_file, module_specifier, imported_names_json,
+                     local_names_json, alias, span_start, span_end, is_path_load)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?;
+            for (ord_in_file, imp) in extraction.imports.iter().enumerate() {
+                let imported_names_json = if imp.imported_names.is_empty() {
+                    std::borrow::Cow::Borrowed("[]")
+                } else {
+                    std::borrow::Cow::Owned(serde_json::to_string(&imp.imported_names).map_err(
+                        |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)),
+                    )?)
+                };
+                let local_names_json = if imp.local_names.is_empty() {
+                    std::borrow::Cow::Borrowed("[]")
+                } else {
+                    std::borrow::Cow::Owned(serde_json::to_string(&imp.local_names).map_err(
+                        |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)),
+                    )?)
+                };
+                stmt.execute(params![
+                    payload_id,
+                    ord_in_file as i64,
+                    imp.module_specifier,
+                    imported_names_json.as_ref(),
+                    local_names_json.as_ref(),
+                    imp.alias,
+                    i64::try_from(imp.span.start_byte).unwrap_or(i64::MAX),
+                    i64::try_from(imp.span.end_byte).unwrap_or(i64::MAX),
+                    imp.path_load.is_some() as i32,
+                ])?;
+            }
+        }
+        if !extraction.exports.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO payload_exports
+                    (payload_id, ord_in_file, exported_name, bare_name, local_name,
+                     module_specifier, span_start, span_end)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for (ord_in_file, exp) in extraction.exports.iter().enumerate() {
+                let bare = super::payload_bare_name(&exp.exported_name);
+                stmt.execute(params![
+                    payload_id,
+                    ord_in_file as i64,
+                    exp.exported_name,
+                    bare,
+                    exp.local_name,
+                    exp.module_specifier,
+                    i64::try_from(exp.span.start_byte).unwrap_or(i64::MAX),
+                    i64::try_from(exp.span.end_byte).unwrap_or(i64::MAX),
+                ])?;
+            }
+        }
+        if !extraction.calls.is_empty() || !extraction.references.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO payload_symbol_refs
+                    (payload_id, is_call, ord_in_file, name, bare_name, ref_kind,
+                     enclosing_symbol, assigned_to, span_start, span_end, is_receiver_slot)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?;
+            for (ord_in_file, call) in extraction.calls.iter().enumerate() {
+                let bare = super::payload_bare_name(&call.callee_name);
+                stmt.execute(params![
+                    payload_id,
+                    1i32,
+                    ord_in_file as i64,
+                    call.callee_name,
+                    bare,
+                    "Call",
+                    call.caller_symbol,
+                    Option::<&str>::None,
+                    i64::try_from(call.span.start_byte).unwrap_or(i64::MAX),
+                    i64::try_from(call.span.end_byte).unwrap_or(i64::MAX),
+                    0i32,
+                ])?;
+            }
+            for (ord_in_file, reference) in extraction
+                .references
+                .iter()
+                .filter(|r| extraction.durable_reference_kept(r))
+                .enumerate()
+            {
+                let bare = super::payload_bare_name(&reference.name);
+                let is_recv = devmap_extract::model::is_receiver_slot(reference) as i32;
+                let assigned_to =
+                    if reference.kind == devmap_extract::model::ReferenceKind::EntryName {
+                        reference.assigned_to.as_deref()
+                    } else {
+                        None
+                    };
+                stmt.execute(params![
+                    payload_id,
+                    0i32,
+                    ord_in_file as i64,
+                    reference.name,
+                    bare,
+                    super::reference_kind_as_str(reference.kind),
+                    reference.enclosing_symbol,
+                    assigned_to,
+                    i64::try_from(reference.span.start_byte).unwrap_or(i64::MAX),
+                    i64::try_from(reference.span.end_byte).unwrap_or(i64::MAX),
+                    is_recv,
+                ])?;
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "parse")]
     fn write_payload_rows(
         tx: &Connection,
@@ -646,10 +770,31 @@ impl Store {
         spent: &mut WriteBreakdown,
     ) -> Result<()> {
         if state == PayloadState::Reused {
-            let stored: i64 = tx
+            let stored_nodes: i64 = tx
                 .prepare_cached("SELECT COUNT(*) FROM payload_nodes WHERE payload_id = ?1")?
                 .query_row(params![payload_id], |row| row.get(0))?;
-            if usize::try_from(stored).ok() == Some(extraction.symbols.len()) {
+            let stored_imports: i64 = tx
+                .prepare_cached("SELECT COUNT(*) FROM payload_imports WHERE payload_id = ?1")?
+                .query_row(params![payload_id], |row| row.get(0))?;
+            let stored_exports: i64 = tx
+                .prepare_cached("SELECT COUNT(*) FROM payload_exports WHERE payload_id = ?1")?
+                .query_row(params![payload_id], |row| row.get(0))?;
+            let stored_refs: i64 = tx
+                .prepare_cached("SELECT COUNT(*) FROM payload_symbol_refs WHERE payload_id = ?1")?
+                .query_row(params![payload_id], |row| row.get(0))?;
+            if usize::try_from(stored_nodes).ok() == Some(extraction.symbols.len())
+                && usize::try_from(stored_imports).ok() == Some(extraction.imports.len())
+                && usize::try_from(stored_exports).ok() == Some(extraction.exports.len())
+                && usize::try_from(stored_refs).ok()
+                    == Some(
+                        extraction.calls.len()
+                            + extraction
+                                .references
+                                .iter()
+                                .filter(|r| extraction.durable_reference_kept(r))
+                                .count(),
+                    )
+            {
                 return Ok(());
             }
             Self::delete_payload_rows(tx, payload_id)?;
@@ -711,25 +856,28 @@ impl Store {
                 single_stmt.execute(params![rowid, name, qname, extraction.file_path])?;
             }
         }
-        let _charge = charge(&mut spent.literals);
-        for lit in &extraction.literals {
-            if lit.value.is_empty() || lit.value.as_bytes().contains(&0) {
-                continue;
+        {
+            let _charge = charge(&mut spent.literals);
+            for lit in &extraction.literals {
+                if lit.value.is_empty() || lit.value.as_bytes().contains(&0) {
+                    continue;
+                }
+                tx.prepare_cached(
+                    "INSERT OR IGNORE INTO payload_literals
+                        (payload_id, line, span_start, value, qualified_name, symbol_name)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?
+                .execute(params![
+                    payload_id,
+                    i64::from(lit.line),
+                    i64::try_from(lit.start_byte).unwrap_or(i64::MAX),
+                    lit.value,
+                    lit.enclosing_qualified_name,
+                    lit.enclosing_name,
+                ])?;
             }
-            tx.prepare_cached(
-                "INSERT OR IGNORE INTO payload_literals
-                    (payload_id, line, span_start, value, qualified_name, symbol_name)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?
-            .execute(params![
-                payload_id,
-                i64::from(lit.line),
-                i64::try_from(lit.start_byte).unwrap_or(i64::MAX),
-                lit.value,
-                lit.enclosing_qualified_name,
-                lit.enclosing_name,
-            ])?;
         }
+        Self::write_payload_v31_rows(tx, payload_id, extraction)?;
         Ok(())
     }
 

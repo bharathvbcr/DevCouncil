@@ -589,6 +589,12 @@ impl Store {
             .execute(params![payload_id])?;
         tx.prepare_cached("DELETE FROM payload_literals WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
+        tx.prepare_cached("DELETE FROM payload_imports WHERE payload_id = ?1")?
+            .execute(params![payload_id])?;
+        tx.prepare_cached("DELETE FROM payload_exports WHERE payload_id = ?1")?
+            .execute(params![payload_id])?;
+        tx.prepare_cached("DELETE FROM payload_symbol_refs WHERE payload_id = ?1")?
+            .execute(params![payload_id])?;
         Ok(fts)
     }
 

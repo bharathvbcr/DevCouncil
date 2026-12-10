@@ -30,8 +30,10 @@ pub use csr::{
 };
 pub use db::{
     checked_min_confidence, current_git_head, BuildHistoryRow, CallersPage, DeadPage, FileEdges,
-    FileSymbolsPage, GenerationWriteOpts, KeywordNarrowing, LiteralPage, PageSizeConversion,
-    PendingClaim, PendingEnqueueReport, PendingReconcile, PendingSupersede, PendingWatermark,
+    FileSymbolsPage, GenerationWriteOpts, IndexedEntryNameRef, IndexedImpactDef,
+    IndexedImpactImport, IndexedImpactRef, IndexedImpactRepoData, IndexedLinkImport,
+    IndexedMetalEntryPoint, KeywordNarrowing, LiteralPage, PageSizeConversion, PendingClaim,
+    PendingEnqueueReport, PendingReconcile, PendingSupersede, PendingWatermark,
     QuerySourceFreshness, ReaderMemory, ResolverStamp, SearchNarrowing, SearchPage,
     SourceTreeDelta, Store, StoreStatus, StoredEdge, StoredFile, StoredLiteral, StoredSymbol,
     UnresolvedSiteRow, UnresolvedSitesByName, UnsupportedSchema, VacuumAction, VacuumOutcome,

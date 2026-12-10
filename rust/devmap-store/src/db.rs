@@ -20,6 +20,11 @@ mod migrate;
 mod open;
 mod pending;
 mod query;
+pub(crate) use query::reference_kind_as_str;
+pub use query::{
+    payload_bare_name, IndexedEntryNameRef, IndexedImpactDef, IndexedImpactImport,
+    IndexedImpactRef, IndexedImpactRepoData, IndexedLinkImport, IndexedMetalEntryPoint,
+};
 mod write;
 
 /// A refusal this store raises itself — a future schema, a read-only file, a
@@ -2963,6 +2968,49 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "value",
             "qualified_name",
             "symbol_name",
+        ],
+    ),
+    (
+        "payload_imports",
+        &[
+            "payload_id",
+            "ord_in_file",
+            "module_specifier",
+            "imported_names_json",
+            "local_names_json",
+            "alias",
+            "span_start",
+            "span_end",
+            "is_path_load",
+        ],
+    ),
+    (
+        "payload_exports",
+        &[
+            "payload_id",
+            "ord_in_file",
+            "exported_name",
+            "bare_name",
+            "local_name",
+            "module_specifier",
+            "span_start",
+            "span_end",
+        ],
+    ),
+    (
+        "payload_symbol_refs",
+        &[
+            "payload_id",
+            "is_call",
+            "ord_in_file",
+            "name",
+            "bare_name",
+            "ref_kind",
+            "enclosing_symbol",
+            "assigned_to",
+            "span_start",
+            "span_end",
+            "is_receiver_slot",
         ],
     ),
     (

@@ -473,17 +473,17 @@ fn a_store_whose_extractions_will_not_decode_is_a_link_candidates_gap() {
             "package store\n\nfunc Open(p string) error {\n\treturn nil\n}\n",
         )],
     );
-    build_repo(&damaged, &[("lib.py", "def lib():\n    return 2\n")]);
+    build_repo(
+        &damaged,
+        &[("lib.py", "import os\ndef lib():\n    return 2\n")],
+    );
     let db = devmap_extract::paths::store_path(&damaged);
     {
         let conn = rusqlite::Connection::open(&db).unwrap();
         let changed = conn
-            .execute(
-                "UPDATE file_payloads SET extraction_json = 'not an extraction'",
-                [],
-            )
+            .execute("UPDATE payload_imports SET module_specifier = X'FF'", [])
             .unwrap();
-        assert!(changed > 0, "the fixture has a payload to damage");
+        assert!(changed > 0, "the fixture has an import row to damage");
     }
 
     let workspace = registry(&[
@@ -583,5 +583,161 @@ fn a_store_whose_search_fails_is_recorded_in_unavailable_not_aborting_healthy_re
             answer.unavailable
         );
     }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// CLI `workspace list`, `federate status`, and `federate impact` default to
+/// `Freshness::GenerationOnly` (returning cached counts and disclosing unverified
+/// working-tree freshness) and walk working trees when `--check-freshness` is passed.
+#[test]
+fn cli_workspace_list_and_federate_default_to_generation_only_and_honor_check_freshness() {
+    let base = scratch("cli-freshness-flag");
+    let lib = base.join("lib");
+    let svc = base.join("svc");
+    build_repo(
+        &lib,
+        &[
+            ("go.mod", "module acme.dev/lib\n\ngo 1.22\n"),
+            (
+                "lib.go",
+                "package lib\n\nfunc SharedOp() int { return 7 }\n",
+            ),
+        ],
+    );
+    build_repo(
+        &svc,
+        &[
+            ("go.mod", "module acme.dev/svc\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\nimport \"acme.dev/lib\"\n\nfunc Run() int { return lib.SharedOp() }\n",
+            ),
+        ],
+    );
+
+    let ws_path = devmap_query::workspace::workspace_path(&lib);
+    std::fs::create_dir_all(ws_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &ws_path,
+        serde_json::json!({
+            "version": 1,
+            "repos": [
+                {"name": "lib", "root": lib},
+                {"name": "svc", "root": svc},
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Mutate svc/main.go on disk after indexing so a tree walk detects staleness,
+    // while GenerationOnly does not walk the tree.
+    std::fs::write(
+        svc.join("main.go"),
+        "package main\n\nimport \"acme.dev/lib\"\n\nfunc Run() int { return lib.SharedOp() + 1 }\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_devmap");
+    let run_json = |args: &[&str]| -> serde_json::Value {
+        let out = std::process::Command::new(bin)
+            .args(args)
+            .current_dir(&lib)
+            .output()
+            .expect("invoke devmap");
+        assert!(
+            out.status.success(),
+            "devmap {:?} failed: stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "invalid json from {:?}: {e}\nstdout={}",
+                args,
+                String::from_utf8_lossy(&out.stdout)
+            )
+        })
+    };
+
+    // 1. Default `workspace list --json` uses GenerationOnly, returns cached counts,
+    //    and discloses `source_freshness.verified_by_tree_walk == false`.
+    let list_default = run_json(&["--json", "workspace", "list", "--allow-external-roots"]);
+    assert_eq!(
+        list_default["source_freshness"]["verified_by_tree_walk"],
+        serde_json::json!(false),
+        "default workspace list must disclose unverified freshness: {list_default}"
+    );
+    let repos = list_default["repos"].as_array().unwrap();
+    assert_eq!(repos.len(), 2);
+    assert!(
+        repos.iter().all(|r| r["symbols"].as_u64().unwrap_or(0) > 0),
+        "default workspace list must report cached symbol counts: {list_default}"
+    );
+
+    // 2. `workspace list --check-freshness --json` walks trees, omits unverified disclosure,
+    //    and flags `svc` as stale.
+    let list_checked = run_json(&[
+        "--json",
+        "workspace",
+        "list",
+        "--allow-external-roots",
+        "--check-freshness",
+    ]);
+    assert!(
+        list_checked.get("source_freshness").is_none(),
+        "--check-freshness should not report unverified freshness: {list_checked}"
+    );
+    let svc_row = list_checked["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "svc")
+        .unwrap();
+    assert_eq!(svc_row["healthy"], serde_json::json!(false));
+
+    // 3. `federate status --json` default vs `--check-freshness`.
+    let status_default = run_json(&["--json", "federate", "status", "--allow-external-roots"]);
+    assert_eq!(
+        status_default["source_freshness"]["verified_by_tree_walk"],
+        serde_json::json!(false)
+    );
+    assert_eq!(status_default["walk_incomplete"], serde_json::json!(false));
+
+    let status_checked = run_json(&[
+        "--json",
+        "federate",
+        "status",
+        "--allow-external-roots",
+        "--check-freshness",
+    ]);
+    assert!(status_checked.get("source_freshness").is_none());
+    assert_eq!(status_checked["walk_incomplete"], serde_json::json!(true));
+
+    // 4. `federate impact SharedOp --json` default vs `--check-freshness`.
+    let impact_default = run_json(&[
+        "--json",
+        "federate",
+        "impact",
+        "SharedOp",
+        "--allow-external-roots",
+    ]);
+    assert_eq!(
+        impact_default["source_freshness"]["verified_by_tree_walk"],
+        serde_json::json!(false)
+    );
+    assert_eq!(impact_default["repos_queried"], serde_json::json!(2));
+
+    let impact_checked = run_json(&[
+        "--json",
+        "federate",
+        "impact",
+        "SharedOp",
+        "--allow-external-roots",
+        "--check-freshness",
+    ]);
+    assert!(impact_checked.get("source_freshness").is_none());
+    assert_eq!(impact_checked["walk_incomplete"], serde_json::json!(true));
+
     let _ = std::fs::remove_dir_all(&base);
 }
