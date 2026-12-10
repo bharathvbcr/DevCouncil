@@ -72,18 +72,18 @@ func TestOnDiskSpellingReportsTheStoredName(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "Config", "Keys", "Deploy.TXT"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got, differs := onDiskSpelling(root, "Config/Keys/Deploy.TXT"); differs {
-		t.Errorf("exact spelling reported as different: %q", got)
+	if got, differs, incomplete := onDiskSpelling(root, "Config/Keys/Deploy.TXT"); incomplete != "" || differs {
+		t.Errorf("exact spelling reported as different/incomplete: %q (incomplete=%q)", got, incomplete)
 	}
-	if got, differs := onDiskSpelling(root, "Config/Keys/new.txt"); differs || got != "Config/Keys/new.txt" {
-		t.Errorf("a path that does not exist has no stored spelling: %q %v", got, differs)
+	if got, differs, incomplete := onDiskSpelling(root, "Config/Keys/new.txt"); incomplete != "" || differs || got != "Config/Keys/new.txt" {
+		t.Errorf("a path that does not exist has no stored spelling: %q %v (incomplete=%q)", got, differs, incomplete)
 	}
 	if _, err := os.Lstat(filepath.Join(root, "config")); err != nil {
 		t.Skip("case-sensitive volume: no second spelling of an existing path exists to test")
 	}
-	got, differs := onDiskSpelling(root, "config/KEYS/deploy.txt")
-	if !differs || got != "Config/Keys/Deploy.TXT" {
-		t.Errorf("onDiskSpelling = %q (differs %v), want Config/Keys/Deploy.TXT", got, differs)
+	got, differs, incomplete := onDiskSpelling(root, "config/KEYS/deploy.txt")
+	if incomplete != "" || !differs || got != "Config/Keys/Deploy.TXT" {
+		t.Errorf("onDiskSpelling = %q (differs %v, incomplete %q), want Config/Keys/Deploy.TXT", got, differs, incomplete)
 	}
 }
 
