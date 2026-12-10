@@ -1505,6 +1505,14 @@ impl Resolver {
         // `Readonly<T>`. Multi-type unions (`A | B`) and container generics
         // (`Array<T>`, `Map<K, V>`, unawaited `Promise<T>`) are refused.
         s = Self::normalize_ts_nominal_wrappers(s)?;
+        // C# awaitable wrappers (`Task<T>` and `ValueTask<T>`, including
+        // `System.Threading.Tasks.`-qualified spellings and nullable `T?`):
+        // an awaited call returning `Task<Order>` or `ValueTask<Order>` yields
+        // `Order`. Collection generics (`List<Order>`, `IEnumerable<Order>`)
+        // and multi-argument generics are NOT unwrapped and stay refused below.
+        if let Some(awaited) = Self::unwrap_csharp_awaitable(s) {
+            s = awaited;
+        }
         // A Rust trait object or opaque type, `dyn Render` / `impl Render`: the
         // value is "some Render", so the trait is the type a method on it is
         // looked up in — which reaches the trait's declaration of the method,
@@ -1701,6 +1709,41 @@ impl Resolver {
             }
         }
         (depth == 0).then_some(inner.trim())
+    }
+
+    /// Unwrap a single-argument C# `Task<T>` or `ValueTask<T>` wrapper (with
+    /// optional `System.Threading.Tasks.` / `global::` prefix and optional
+    /// nullable `?` suffix on the wrapper or inner type). Returns `None` for
+    /// any other generic (including `List<T>`, `IEnumerable<T>`, or multi-arg
+    /// generics).
+    fn unwrap_csharp_awaitable(raw: &str) -> Option<&str> {
+        let text = raw.trim().trim_end_matches('?').trim();
+        let open = text.find('<')?;
+        let inner = text.strip_suffix('>')?.get(open + 1..)?;
+        let outer = text
+            .get(..open)?
+            .trim()
+            .strip_prefix("global::")
+            .unwrap_or_else(|| text.get(..open).unwrap_or("").trim());
+        let bare_outer = outer.rsplit('.').next()?.rsplit("::").next()?.trim();
+        if !matches!(bare_outer, "Task" | "ValueTask") {
+            return None;
+        }
+        // Reject multi-argument generics (`Task<A, B>`).
+        let mut depth = 0i32;
+        for ch in inner.chars() {
+            match ch {
+                '<' => depth += 1,
+                '>' => depth -= 1,
+                ',' if depth == 0 => return None,
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        let inner = inner.trim().trim_end_matches('?').trim();
+        (!inner.is_empty()).then_some(inner)
     }
 
     pub(super) fn lookup_declared_type_name(

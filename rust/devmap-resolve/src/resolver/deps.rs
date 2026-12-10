@@ -327,7 +327,7 @@ pub(super) enum TableId {
     CSharpNsTypes = 118,
     CSharpTypeByFqn = 119,
     CSharpTypeMembers = 120,
-    CSharpHasGlobalUsing = 121,
+    CSharpProjectGlobalUsings = 121,
     RustCrateDepRoots = 122,
     PyFactsExtracted = 123,
     PyLocalRebindings = 124,
@@ -341,6 +341,8 @@ pub(super) enum TableId {
     PyParametrizedParams = 132,
     KotlinFnFacts = 133,
     KotlinBindingTypeArgs = 134,
+    CSharpFileProjectRoot = 135,
+    CSharpProjects = 136,
 }
 
 #[inline]

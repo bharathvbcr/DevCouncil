@@ -48,6 +48,17 @@ impl Resolver {
         self.ts_projects.replace(projects);
         self.ts_workspaces.replace(manifests.ts_workspaces.clone());
         self.ts_projects_fresh = true;
+        let mut csharp_projects = manifests.csharp_projects.clone();
+        // Deepest first: the nearest enclosing `.csproj` governs each `.cs` file.
+        csharp_projects.sort_by(|left, right| {
+            Self::dir_depth(&right.dir)
+                .cmp(&Self::dir_depth(&left.dir))
+                .then_with(|| right.dir.len().cmp(&left.dir.len()))
+                .then_with(|| left.dir.cmp(&right.dir))
+                .then_with(|| left.path.cmp(&right.path))
+        });
+        self.csharp_projects.replace(csharp_projects);
+        self.csharp_projects_fresh = true;
         if self.fingerprints_built {
             self.rust_manifest_crates
                 .write_debug_fingerprint(&mut self.bucket_fingerprints);
@@ -60,6 +71,8 @@ impl Resolver {
             self.ts_projects
                 .write_debug_fingerprint(&mut self.bucket_fingerprints);
             self.ts_workspaces
+                .write_debug_fingerprint(&mut self.bucket_fingerprints);
+            self.csharp_projects
                 .write_debug_fingerprint(&mut self.bucket_fingerprints);
         }
     }

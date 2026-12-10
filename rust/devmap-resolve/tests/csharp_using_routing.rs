@@ -410,8 +410,9 @@ fn global_using_and_pre_extraction_payloads_fail_closed_to_unmodelled() {
         "    }\n",
         "}\n",
     );
-    // 1. Cross-file `global using` causes unresolved bare calls in sibling files
-    //    to fail closed cleanly to Unmodelled rather than bind UniqueGlobal 0.9.
+    // 1. Cross-file `global using static External.GlobalTools;` is modeled as
+    //    an external project-scoped global using, blocking UniqueGlobal 0.9
+    //    fallback cleanly with an External reason.
     let global_usings_cs = "global using static External.GlobalTools;\n";
     let app_cs = concat!(
         "namespace App {\n",
@@ -427,7 +428,7 @@ fn global_using_and_pre_extraction_payloads_fail_closed_to_unmodelled() {
     ]);
     assert!(
         calls_from(&global_res, "App/Runner.cs").is_empty(),
-        "`global using` must fail closed instead of binding UniqueGlobal: {:?}",
+        "`global using static External.GlobalTools;` must block UniqueGlobal: {:?}",
         calls_from(&global_res, "App/Runner.cs")
     );
     let g_rows = unresolved_from(&global_res, "App/Runner.cs", "UniqueHelper");
@@ -435,8 +436,8 @@ fn global_using_and_pre_extraction_payloads_fail_closed_to_unmodelled() {
     match g_rows[0].resolution.as_ref() {
         Resolution::Unresolved { reason } => {
             assert!(
-                reason.contains("global using") && reason.contains("unmodelled"),
-                "expected exact global-using unmodelled reason, got: {reason}"
+                reason.contains("External.GlobalTools") && reason.contains("external"),
+                "expected external global-using reason blocking UniqueGlobal, got: {reason}"
             );
         }
         other => panic!("expected Resolution::Unresolved, got {other:?}"),
@@ -511,5 +512,361 @@ fn csharp_using_round_trips_through_store_json_identically() {
             "MyNs/Util.cs::Util.Add".to_string(),
             "ImportScoped".to_string(),
         )]
+    );
+}
+
+fn resolve_with_projects(files: &[(&str, &str)], csprojs: &[(&str, &str)]) -> ResolutionResult {
+    let projects: Vec<devmap_extract::CSharpProjectManifest> = csprojs
+        .iter()
+        .map(|(path, xml)| devmap_extract::parse_csproj(path, xml))
+        .collect();
+    let mut exts: Vec<Extraction> = files.iter().map(|(p, s)| extract_file(p, s)).collect();
+    devmap_extract::associate_csharp_projects(&mut exts, &projects);
+    let mut resolver = Resolver::new();
+    resolver.index_project_manifests(&devmap_extract::ProjectManifests {
+        csharp_projects: projects,
+        ..Default::default()
+    });
+    resolver.index_extractions(&exts);
+    resolver.resolve_all(&exts).expect("resolve")
+}
+
+#[test]
+fn global_using_is_isolated_to_owning_csproj_project() {
+    let shared_cs = concat!(
+        "namespace SharedA {\n",
+        "    public class Widget {\n",
+        "        public Widget() {}\n",
+        "    }\n",
+        "    public static class MathOps {\n",
+        "        public static int Double(int x) { return x * 2; }\n",
+        "    }\n",
+        "}\n",
+    );
+    let global_a = concat!(
+        "global using SharedA;\n",
+        "global using static SharedA.MathOps;\n",
+    );
+    let service_a = concat!(
+        "namespace ProjectA {\n",
+        "    public class ServiceA {\n",
+        "        public int Run() {\n",
+        "            Widget w = new Widget();\n",
+        "            return Double(21);\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+    let service_b = concat!(
+        "namespace ProjectB {\n",
+        "    public class ServiceB {\n",
+        "        public int Run() {\n",
+        "            Widget w = new Widget();\n",
+        "            return Double(21);\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+
+    let res = resolve_with_projects(
+        &[
+            ("ProjectA/Shared.cs", shared_cs),
+            ("ProjectA/GlobalUsings.cs", global_a),
+            ("ProjectA/ServiceA.cs", service_a),
+            ("ProjectB/ServiceB.cs", service_b),
+        ],
+        &[
+            (
+                "ProjectA/ProjectA.csproj",
+                r#"<Project Sdk="Microsoft.NET.Sdk"></Project>"#,
+            ),
+            (
+                "ProjectB/ProjectB.csproj",
+                r#"<Project Sdk="Microsoft.NET.Sdk"></Project>"#,
+            ),
+        ],
+    );
+
+    let calls_a = calls_from(&res, "ProjectA/ServiceA.cs");
+    assert!(
+        calls_a.iter().any(|(src, dst, kind)| {
+            src == "ProjectA/ServiceA.cs::ServiceA.Run"
+                && dst == "ProjectA/Shared.cs::MathOps.Double"
+                && kind == "ImportScoped"
+        }),
+        "ProjectA must resolve global using static SharedA.MathOps.Double: {calls_a:?}"
+    );
+    assert!(
+        type_refs_from(&res, "ProjectA/ServiceA.cs")
+            .iter()
+            .any(|(f, sym, kind)| {
+                f == "ProjectA/Shared.cs"
+                    && sym == "ProjectA/Shared.cs::SharedA.Widget"
+                    && kind == "ImportScoped"
+            }),
+        "ProjectA must resolve bare Widget via global using SharedA: {:?}",
+        type_refs_from(&res, "ProjectA/ServiceA.cs")
+    );
+
+    let calls_b = calls_from(&res, "ProjectB/ServiceB.cs");
+    assert!(
+        !calls_b
+            .iter()
+            .any(|(_, dst, kind)| dst == "ProjectA/Shared.cs::MathOps.Double"
+                && kind == "ImportScoped"),
+        "ProjectB must NOT inherit ProjectA's global usings: {calls_b:?}"
+    );
+    assert!(
+        !type_refs_from(&res, "ProjectB/ServiceB.cs")
+            .iter()
+            .any(|(_, sym, kind)| sym == "ProjectA/Shared.cs::SharedA.Widget"
+                && kind == "ImportScoped"),
+        "ProjectB must NOT inherit ProjectA's global using SharedA for Widget: {:?}",
+        type_refs_from(&res, "ProjectB/ServiceB.cs")
+    );
+}
+
+#[test]
+fn csproj_using_and_implicit_usings_resolve_and_block_external_collisions() {
+    let domain_cs = concat!(
+        "namespace Domain {\n",
+        "    public class Invoice {}\n",
+        "    public static class Calc {\n",
+        "        public static int Total() { return 10; }\n",
+        "    }\n",
+        "}\n",
+    );
+    let decoy_cs = concat!(
+        "namespace Decoy {\n",
+        "    public class ExternalOnly {}\n",
+        "    public static class DecoyTools {\n",
+        "        public static int ExternalHelper() { return 0; }\n",
+        "    }\n",
+        "}\n",
+    );
+    let app_cs = concat!(
+        "namespace App {\n",
+        "    public class Billing {\n",
+        "        public int Compute(Inv invoice, ExternalOnly ext) {\n",
+        "            return Total() + ExternalHelper();\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+    let csproj = r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <Using Include="Domain.Invoice" Alias="Inv" />
+    <Using Include="Domain.Calc" Static="true" />
+    <Using Include="External.Tools" Static="true" />
+  </ItemGroup>
+</Project>"#;
+
+    let res = resolve_with_projects(
+        &[
+            ("App/Domain.cs", domain_cs),
+            ("Decoy/Decoy.cs", decoy_cs),
+            ("App/Billing.cs", app_cs),
+        ],
+        &[("App/App.csproj", csproj)],
+    );
+
+    let calls = calls_from(&res, "App/Billing.cs");
+    assert!(
+        calls
+            .iter()
+            .any(|(_, dst, kind)| { dst == "App/Domain.cs::Calc.Total" && kind == "ImportScoped" }),
+        "csproj <Using Static=\"true\" /> must resolve Total(): {calls:?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|(_, dst, _)| dst == "Decoy/Decoy.cs::DecoyTools.ExternalHelper"),
+        "external csproj <Using Static=\"true\" /> must block UniqueGlobal to DecoyTools.ExternalHelper: {calls:?}"
+    );
+    let helper_unres = unresolved_from(&res, "App/Billing.cs", "ExternalHelper");
+    assert_eq!(helper_unres.len(), 1);
+    assert_eq!(
+        helper_unres[0].class,
+        UnresolvedClass::External {
+            module: "External.Tools".to_string()
+        }
+    );
+
+    let type_refs = type_refs_from(&res, "App/Billing.cs");
+    assert!(
+        type_refs.iter().any(|(_, sym, kind)| {
+            sym == "App/Domain.cs::Domain.Invoice" && kind == "ImportScoped"
+        }),
+        "csproj <Using Alias=\"Inv\" /> must resolve Inv to Domain.Invoice: {type_refs:?}"
+    );
+    assert!(
+        !type_refs
+            .iter()
+            .any(|(_, sym, _)| sym == "Decoy/Decoy.cs::Decoy.ExternalOnly"),
+        "ImplicitUsings (System.*) must block UniqueGlobal to Decoy.ExternalOnly: {type_refs:?}"
+    );
+}
+
+#[test]
+fn csproj_malformed_xml_and_dynamic_msbuild_fail_closed_only_in_owning_project() {
+    let other_cs = concat!(
+        "namespace Other {\n",
+        "    public static class OtherUtil {\n",
+        "        public static int UniqueFn() { return 1; }\n",
+        "    }\n",
+        "}\n",
+    );
+    let healthy_shared = concat!(
+        "namespace HealthyNs {\n",
+        "    public static class Tools {\n",
+        "        public static int HealthyFn() { return 2; }\n",
+        "    }\n",
+        "}\n",
+    );
+    let caller = concat!(
+        "namespace Caller {\n",
+        "    public class C {\n",
+        "        public int Go() { return UniqueFn(); }\n",
+        "    }\n",
+        "}\n",
+    );
+    let healthy_caller = concat!(
+        "namespace HealthyApp {\n",
+        "    public class H {\n",
+        "        public int Go() { return HealthyFn(); }\n",
+        "    }\n",
+        "}\n",
+    );
+
+    let res = resolve_with_projects(
+        &[
+            ("Other/OtherUtil.cs", other_cs),
+            ("BadXml/Caller.cs", caller),
+            ("DynamicChoose/Caller.cs", caller),
+            ("DynamicImport/Caller.cs", caller),
+            ("Healthy/Tools.cs", healthy_shared),
+            ("Healthy/Caller.cs", healthy_caller),
+        ],
+        &[
+            ("BadXml/BadXml.csproj", "<Project><PropertyGroup></Project>"),
+            (
+                "DynamicChoose/DynamicChoose.csproj",
+                r#"<Project Sdk="Microsoft.NET.Sdk"><Choose><When Condition="true"></When></Choose></Project>"#,
+            ),
+            (
+                "DynamicImport/DynamicImport.csproj",
+                r#"<Project Sdk="Microsoft.NET.Sdk"><Import Project="../Directory.Build.props" /></Project>"#,
+            ),
+            (
+                "Healthy/Healthy.csproj",
+                r#"<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><Using Include="HealthyNs.Tools" Static="true" /></ItemGroup></Project>"#,
+            ),
+        ],
+    );
+
+    for bad_file in [
+        "BadXml/Caller.cs",
+        "DynamicChoose/Caller.cs",
+        "DynamicImport/Caller.cs",
+    ] {
+        assert!(
+            calls_from(&res, bad_file).is_empty(),
+            "{bad_file} must fail closed instead of binding UniqueGlobal: {:?}",
+            calls_from(&res, bad_file)
+        );
+        let unres = unresolved_from(&res, bad_file, "UniqueFn");
+        assert_eq!(unres.len(), 1, "expected 1 unresolved row for {bad_file}");
+        assert_eq!(
+            unres[0].class,
+            UnresolvedClass::Unresolved,
+            "expected fail-closed Unresolved class for {bad_file}, got: {:?}",
+            unres[0]
+        );
+        match &unres[0].resolution {
+            Resolution::Unresolved { reason } => {
+                assert!(
+                    reason.contains("unmodelled"),
+                    "expected unmodelled reason for {bad_file}, got: {reason}"
+                );
+            }
+            other => panic!("expected Resolution::Unresolved for {bad_file}, got: {other:?}"),
+        }
+    }
+
+    assert_eq!(
+        calls_from(&res, "Healthy/Caller.cs"),
+        vec![(
+            "Healthy/Caller.cs::H.Go".to_string(),
+            "Healthy/Tools.cs::Tools.HealthyFn".to_string(),
+            "ImportScoped".to_string(),
+        )],
+        "sibling healthy project must still resolve normally"
+    );
+}
+
+#[test]
+fn csharp_awaitable_task_and_valuetask_unwrap_while_collections_refuse() {
+    let order_cs = concat!(
+        "namespace Shop {\n",
+        "    public class Order {\n",
+        "        public void Process() {}\n",
+        "        public void Archive() {}\n",
+        "    }\n",
+        "    public class OrderRepo {\n",
+        "        public Task<Order> FindAsync() { return null; }\n",
+        "        public ValueTask<Order> PeekAsync() { return default; }\n",
+        "        public List<Order> ListAll() { return null; }\n",
+        "        public IEnumerable<Order> StreamAll() { return null; }\n",
+        "    }\n",
+        "}\n",
+    );
+    let handler_cs = concat!(
+        "namespace Shop {\n",
+        "    public record OrderHandler(OrderRepo repo) {\n",
+        "        public async Task HandleAsync() {\n",
+        "            var order = await repo.FindAsync();\n",
+        "            order.Process();\n",
+        "            var peeked = await repo.PeekAsync();\n",
+        "            peeked.Archive();\n",
+        "        }\n",
+        "        public void BadCollections() {\n",
+        "            var list = repo.ListAll();\n",
+        "            list.Process();\n",
+        "            var seq = repo.StreamAll();\n",
+        "            seq.Archive();\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+
+    let res = resolve(&[
+        ("Shop/Order.cs", order_cs),
+        ("Shop/OrderHandler.cs", handler_cs),
+    ]);
+
+    let calls = calls_from(&res, "Shop/OrderHandler.cs");
+    assert!(
+        calls.iter().any(|(src, dst, _)| {
+            src == "Shop/OrderHandler.cs::OrderHandler.HandleAsync"
+                && dst == "Shop/Order.cs::Order.Process"
+        }),
+        "Task<Order> return type must unwrap to Order for order.Process(): {calls:?}"
+    );
+    assert!(
+        calls.iter().any(|(src, dst, _)| {
+            src == "Shop/OrderHandler.cs::OrderHandler.HandleAsync"
+                && dst == "Shop/Order.cs::Order.Archive"
+        }),
+        "ValueTask<Order> return type must unwrap to Order for peeked.Archive(): {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|(src, dst, _)| {
+            src == "Shop/OrderHandler.cs::OrderHandler.BadCollections"
+                && (dst == "Shop/Order.cs::Order.Process" || dst == "Shop/Order.cs::Order.Archive")
+        }),
+        "List<Order> and IEnumerable<Order> must NOT unwrap to Order: {calls:?}"
     );
 }

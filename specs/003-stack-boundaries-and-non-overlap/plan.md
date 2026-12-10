@@ -26,7 +26,7 @@
                                      v                              v
 +-----------------------------------------------------------------------------------+
 |                      DevCouncil (Canonical Component & Schema Core)               |
-|  - `devmap-*` (21 MCP tools, Schema 30, extract 114, `devmap integrate`)          |
+|  - `devmap-*` (21 MCP tools, Schema 30, extract 115, `devmap integrate`)          |
 |  - `dc-store` (`SCHEMA_VERSION` 11, `WORKBENCH_SCHEMA` 17)                        |
 |  - `dc-verify` / `dcverify`, `dc-proc`, `dc-grep`, `dc-redact`, `dc-glob`, Gusset |
 |  - Go `policy` / `gate` / `grants`, 8 shared `devcouncil_*` tools, `contracts/`   |

@@ -56,7 +56,12 @@ use super::*;
 /// 12: virtual dispatch fan-out (`overriding_methods` -> `dispatch_through_interface`)
 /// and cross-file field typing (`field_type_through`) extended to Java, C#,
 /// C++ (`CStyle`), PHP, and Ruby. (Its branch stamped 10; the merge takes 12.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "12";
+/// 13: project-scoped C# compilation model: `.csproj` `<Using>` / `<ImplicitUsings>`
+/// parsing and project-partitioned `global using` resolution (replacing the
+/// repo-wide fail-closed flag), plus C# `Task<T>` / `ValueTask<T>` awaitable
+/// return-type unwrapping and typed-local factory receiver resolution.
+/// (Its branch stamped 10; the merge takes 13.)
+pub const RESOLUTION_REUSE_EPOCH: &str = "13";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

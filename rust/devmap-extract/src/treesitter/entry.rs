@@ -1506,6 +1506,7 @@ pub(super) fn extract_treesitter_before_deadline(
                     csharp_namespace_scopes: csharp_using_extraction.namespace_scopes,
                     csharp_using_extracted,
                     py_facts: py_facts.py_facts,
+                    csharp_project_root: None,
                 };
                 if lang == "java" {
                     extraction.java_facts =

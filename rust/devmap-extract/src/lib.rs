@@ -8,6 +8,7 @@ pub mod cache;
 pub mod clonesig;
 #[cfg(feature = "parse")]
 mod cmacro;
+pub mod csproj;
 pub mod deref;
 #[cfg(feature = "parse")]
 mod entry_names;
@@ -137,6 +138,10 @@ use std::path::{Path, PathBuf};
 // frontend is compiled in, so `scan_tree` needs rayon in both shapes.
 use rayon::prelude::*;
 
+pub use csproj::{
+    associate_csharp_projects, is_csproj_name, nearest_csharp_project_dir, parse_csproj,
+    CSharpProjectManifest,
+};
 pub use gomod::{
     collect_go_modules, collect_project_manifests, collect_project_manifests_cancellable,
     git_worktree_root, go_dirs_with_unindexed_files, is_resolution_input_name, owning_rust_crate,

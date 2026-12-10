@@ -790,6 +790,10 @@ pub struct Resolver {
     ts_projects_fresh: bool,
     /// Workspace packages by the name an importer spells them, sorted by name.
     ts_workspaces: TrackedVec<devmap_extract::workspaces::WorkspacePackage>,
+    /// C# `.csproj` project manifests, deepest directory first.
+    csharp_projects: TrackedVec<devmap_extract::CSharpProjectManifest>,
+    /// The `go_modules_fresh` contract, for `csharp_projects`.
+    csharp_projects_fresh: bool,
     /// file_path → Go package identifier (`pkg` in `package pkg`).
     go_package_by_file: TrackedMap<String, String>,
     /// X45. `(directory, package clause, bare name)` → the **package-level**
@@ -1179,6 +1183,8 @@ impl Resolver {
             ts_projects: TrackedVec::new(TableId::TsProjects),
             ts_projects_fresh: false,
             ts_workspaces: TrackedVec::new(TableId::TsWorkspaces),
+            csharp_projects: TrackedVec::new(TableId::CSharpProjects),
+            csharp_projects_fresh: false,
             go_package_by_file: TrackedMap::new(TableId::GoPackageByFile),
             go_package_symbols: TrackedMap::new(TableId::GoPackageSymbols),
             go_package_methods: TrackedMap::new(TableId::GoPackageMethods),
@@ -1340,6 +1346,7 @@ impl Resolver {
         self.go_modules.write_debug_fingerprint(&mut out);
         self.ts_projects.write_debug_fingerprint(&mut out);
         self.ts_workspaces.write_debug_fingerprint(&mut out);
+        self.csharp_projects.write_debug_fingerprint(&mut out);
         self.go_package_by_file.write_fingerprints(&mut out);
         self.go_package_symbols.write_fingerprints(&mut out);
         self.go_package_methods.write_fingerprints(&mut out);

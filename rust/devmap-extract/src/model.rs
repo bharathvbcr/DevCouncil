@@ -2521,6 +2521,11 @@ pub struct Extraction {
     /// languages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub py_facts: Option<PythonFacts>,
+    /// Nearest enclosing `.csproj` root directory for this C# file (e.g. `"Api"`
+    /// for `Api/Api.csproj`, `""` for a repo-root `.csproj`, or `None` when no
+    /// `.csproj` has been associated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csharp_project_root: Option<String>,
 }
 
 /// Cap on each side-table vector in [`JavaFacts`], matching the per-file

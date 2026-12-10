@@ -77,6 +77,7 @@ pub(super) fn unparsed_extraction(
         csharp_namespace_scopes: Vec::new(),
         csharp_using_extracted: false,
         py_facts: None,
+        csharp_project_root: None,
     }
 }
 
@@ -344,6 +345,7 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
         csharp_namespace_scopes: Vec::new(),
         csharp_using_extracted: false,
         py_facts: None,
+        csharp_project_root: None,
     }
 }
 

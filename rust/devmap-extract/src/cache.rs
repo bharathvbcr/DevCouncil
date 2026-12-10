@@ -993,7 +993,17 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `kotlin_call_type_args` (explicit type arguments and `T::class.java`
 /// arguments), `LocalBinding::lambda_param_of`, and expression-body return
 /// types for Kotlin constructor-returning functions.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "114";
+///
+/// v115 is the project-scoped C# compilation model: dedicated `langdecl/csharp`
+/// (`record` / `record struct` declarations and exact `enclosing_emitted_symbol`
+/// scope keys for struct/record/interface methods), C# binding extraction for
+/// parameters, typed locals, `foreach`, and `declaration_pattern` (with
+/// `generic_name` and `qualified_name` in `nominal_type_name`), C# method
+/// `returns` extraction, and the additive `Extraction::csharp_project_root`
+/// metadata field for `.csproj`-scoped resolution. A v114 row lacks C# local
+/// parameter/pattern types, method `return_type`, and record scope keys.
+/// (Its branch stamped 110; the merge takes 115.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "115";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
