@@ -120,7 +120,7 @@ pub fn with_guard() {
 
 #[test]
 fn method_impls_survive_durable_store_and_old_payloads_default_empty() {
-    assert_eq!(EXTRACTION_SCHEMA_VERSION, "112");
+    assert_eq!(EXTRACTION_SCHEMA_VERSION, "113");
 
     let source = "impl crate::m::Tr for m::Store<i32> { fn run(&self) {} }\n";
     let extraction = extract_file("src/lib.rs", source);

@@ -50,6 +50,16 @@ impl Resolver {
         self.python_dynamic_all.clear();
         self.python_scoped_import_bindings.clear();
         self.python_ambiguous_scoped_imports.clear();
+        self.py_facts_extracted.clear();
+        self.py_local_rebindings.clear();
+        self.py_multi_bound_locals.clear();
+        self.py_callable_params.clear();
+        self.py_attr_assigns.clear();
+        self.py_tuple_unpacks.clear();
+        self.py_return_shapes.clear();
+        self.py_fixtures.clear();
+        self.py_fixture_functions.clear();
+        self.py_parametrized_params.clear();
         self.subtypes.clear();
         self.import_bindings.clear();
         self.cstyle_included_files.clear();
@@ -1684,6 +1694,71 @@ impl Resolver {
                         .entry(key)
                         .or_default()
                         .push(encloser);
+                }
+                if let Some(facts) = ext.py_facts.as_ref().filter(|f| !f.capped) {
+                    self.py_facts_extracted.insert(ext.file_path.clone());
+                    for item in &facts.local_rebindings {
+                        self.py_local_rebindings.insert((
+                            ext.file_path.clone(),
+                            item.scope.clone(),
+                            item.name.clone(),
+                        ));
+                    }
+                    for item in &facts.multi_bound_locals {
+                        self.py_multi_bound_locals.insert((
+                            ext.file_path.clone(),
+                            item.scope.clone(),
+                            item.name.clone(),
+                        ));
+                    }
+                    for item in &facts.callable_params {
+                        self.py_callable_params.insert((
+                            ext.file_path.clone(),
+                            item.scope.clone(),
+                            item.name.clone(),
+                        ));
+                    }
+                    for item in &facts.attr_assigns {
+                        if let Some(scope) = &item.scope {
+                            self.py_attr_assigns
+                                .entry((ext.file_path.clone(), scope.clone(), item.target.clone()))
+                                .or_default()
+                                .push((item.receiver.clone(), item.attribute.clone()));
+                        }
+                    }
+                    for item in &facts.tuple_unpacks {
+                        if let Some(scope) = &item.scope {
+                            let arity = item.targets.len();
+                            for (index, target) in item.targets.iter().enumerate() {
+                                self.py_tuple_unpacks
+                                    .entry((ext.file_path.clone(), scope.clone(), target.clone()))
+                                    .or_default()
+                                    .push((item.callee.clone(), index, arity));
+                            }
+                        }
+                    }
+                    for item in &facts.return_shapes {
+                        self.py_return_shapes
+                            .entry((ext.file_path.clone(), item.function_qname.clone()))
+                            .or_default()
+                            .push(item.clone());
+                    }
+                    for item in &facts.pytest_fixtures {
+                        self.py_fixtures
+                            .entry((ext.file_path.clone(), item.fixture_name.clone()))
+                            .or_default()
+                            .push(item.function_qname.clone());
+                        self.py_fixture_functions
+                            .insert((ext.file_path.clone(), item.function_qname.clone()));
+                    }
+                    for item in &facts.pytest_parametrize {
+                        let entry = self
+                            .py_parametrized_params
+                            .entry((ext.file_path.clone(), item.target_qname.clone()))
+                            .or_insert_with(|| (BTreeSet::new(), false));
+                        entry.0.extend(item.param_names.iter().cloned());
+                        entry.1 |= item.opaque;
+                    }
                 }
             }
             // X42. The supertype table, read from the heritage references the

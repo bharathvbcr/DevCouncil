@@ -977,7 +977,13 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// type positions, bumping `RUST_MACRO_FACTS_VERSION` to 3. A v111 row
 /// stripped heritage qualifiers (so `impl std::fmt::Display` arrived as bare
 /// `Display`) and omitted field/return/local `TypeQualifier` records.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "112";
+///
+/// v113 populates `Extraction::py_facts` (`pyfacts::collect`) with sorted,
+/// deduplicated Python side-table facts: local alias rebinding / multi-bound
+/// locals, attribute-read `assigned_to` links, pytest fixtures with
+/// `@pytest.mark.parametrize` overrides, and tuple-unpack / return shapes.
+/// A v112 row carries an empty `py_facts`.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "113";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

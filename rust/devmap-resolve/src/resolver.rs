@@ -284,6 +284,12 @@ impl Fingerprint for PySearchPath {
     }
 }
 
+impl Fingerprint for devmap_extract::model::PyReturnFact {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        deps::fingerprint_debug(self, h);
+    }
+}
+
 impl Fingerprint for PythonImportBind {
     fn fingerprint(&self, h: &mut deps::DetHasher) {
         deps::fingerprint_debug(self, h);
@@ -568,6 +574,27 @@ pub struct Resolver {
     /// does not import: the flat table holds one of them, so a read that no
     /// function's own scope answers has no binding.
     python_ambiguous_scoped_imports: TrackedSet<(String, String)>,
+    /// Files for which uncapped `Extraction::py_facts` (schema v113+) was indexed.
+    py_facts_extracted: TrackedSet<String>,
+    /// `(file, scope, name)` for non-import local bindings inside a Python callable.
+    py_local_rebindings: TrackedSet<(String, String, String)>,
+    /// `(file, scope, name)` for locals with >1 binding site in a Python callable.
+    py_multi_bound_locals: TrackedSet<(String, String, String)>,
+    /// `(file, scope, name)` for parameter names declared on each Python callable.
+    py_callable_params: TrackedSet<(String, String, String)>,
+    /// `(file, scope, target)` -> `[(receiver, attribute)]` for `target = receiver.attribute`.
+    py_attr_assigns: TrackedMap<(String, String, String), Vec<(String, String)>>,
+    /// `(file, scope, target)` -> `[(callee, index, arity)]` for `a, b = callee(...)`.
+    #[allow(clippy::type_complexity)]
+    py_tuple_unpacks: TrackedMap<(String, String, String), Vec<(String, usize, usize)>>,
+    /// `(file, function_qname)` -> direct `return`/`yield` shapes.
+    py_return_shapes: TrackedMap<(String, String), Vec<devmap_extract::model::PyReturnFact>>,
+    /// `(file, fixture_name)` -> `[function_qname]` for `@pytest.fixture` definitions.
+    py_fixtures: TrackedMap<(String, String), Vec<String>>,
+    /// `(file, function_qname)` for callables decorated with `@pytest.fixture`.
+    py_fixture_functions: TrackedSet<(String, String)>,
+    /// `(file, target_qname)` -> `(param_names, opaque)` for `@pytest.mark.parametrize`.
+    py_parametrized_params: TrackedMap<(String, String), (BTreeSet<String>, bool)>,
     /// Reverse of [`Self::supertypes`]: `(family, type name)` → indexed subtypes.
     ///
     /// Built from the same heritage rows. X42's virtual-`self` guard walks this
@@ -1092,6 +1119,16 @@ impl Resolver {
             python_dynamic_all: TrackedSet::new(TableId::PythonDynamicAll),
             python_scoped_import_bindings: TrackedMap::new(TableId::PythonScopedImportBindings),
             python_ambiguous_scoped_imports: TrackedSet::new(TableId::PythonAmbiguousScopedImports),
+            py_facts_extracted: TrackedSet::new(TableId::PyFactsExtracted),
+            py_local_rebindings: TrackedSet::new(TableId::PyLocalRebindings),
+            py_multi_bound_locals: TrackedSet::new(TableId::PyMultiBoundLocals),
+            py_callable_params: TrackedSet::new(TableId::PyCallableParams),
+            py_attr_assigns: TrackedMap::new(TableId::PyAttrAssigns),
+            py_tuple_unpacks: TrackedMap::new(TableId::PyTupleUnpacks),
+            py_return_shapes: TrackedMap::new(TableId::PyReturnShapes),
+            py_fixtures: TrackedMap::new(TableId::PyFixtures),
+            py_fixture_functions: TrackedSet::new(TableId::PyFixtureFunctions),
+            py_parametrized_params: TrackedMap::new(TableId::PyParametrizedParams),
             subtypes: TrackedMap::new(TableId::Subtypes),
             import_bindings: TrackedMap::new(TableId::ImportBindings),
             cstyle_included_files: TrackedMap::new(TableId::CstyleIncludedFiles),
@@ -1243,6 +1280,16 @@ impl Resolver {
             .write_fingerprints(&mut out);
         self.python_ambiguous_scoped_imports
             .write_fingerprints(&mut out);
+        self.py_facts_extracted.write_fingerprints(&mut out);
+        self.py_local_rebindings.write_fingerprints(&mut out);
+        self.py_multi_bound_locals.write_fingerprints(&mut out);
+        self.py_callable_params.write_fingerprints(&mut out);
+        self.py_attr_assigns.write_fingerprints(&mut out);
+        self.py_tuple_unpacks.write_fingerprints(&mut out);
+        self.py_return_shapes.write_fingerprints(&mut out);
+        self.py_fixtures.write_fingerprints(&mut out);
+        self.py_fixture_functions.write_fingerprints(&mut out);
+        self.py_parametrized_params.write_fingerprints(&mut out);
         self.subtypes.write_fingerprints(&mut out);
         self.import_bindings.write_fingerprints(&mut out);
         self.cstyle_included_files.write_fingerprints(&mut out);

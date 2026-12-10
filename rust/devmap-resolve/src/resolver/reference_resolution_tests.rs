@@ -173,10 +173,10 @@ fn call_confidence_reflects_how_the_callee_was_found() {
         "a same-file callee is a fact, not an inference"
     );
 
-    // A unique global match is strong but not certain.
+    // A unique global match in a classic JS script is strong but not certain.
     let unique = resolve(&[
-        ("u.py", "def use():\n    return only()\n"),
-        ("x.py", "def only():\n    pass\n"),
+        ("u.js", "function use() { return only(); }\n"),
+        ("x.js", "function only() {}\n"),
     ]);
     let unique_edges: Vec<_> = unique
         .edges
@@ -185,6 +185,19 @@ fn call_confidence_reflects_how_the_callee_was_found() {
         .collect();
     assert_eq!(unique_edges.len(), 1);
     assert_eq!(unique_edges[0].confidence, Confidence::HIGH);
+
+    // An unimported cross-file bare Python call abstains instead of binding via UniqueGlobal.
+    let py_unimported = resolve(&[
+        ("u.py", "def use():\n    return only()\n"),
+        ("x.py", "def only():\n    pass\n"),
+    ]);
+    assert!(
+        py_unimported
+            .edges
+            .iter()
+            .all(|edge| edge.edge_kind != EdgeKind::Calls),
+        "unimported Python bare call must not bind cross-file via UniqueGlobal"
+    );
 
     // Several candidates are not a call to any of them: no edge, and the
     // site's ledger row carries the complete list (S2).

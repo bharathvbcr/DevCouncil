@@ -2216,16 +2216,16 @@
       "expected_edge_rows": 79,
       "forbid_any_tier_rows": 30,
       "forbid_rows": 44,
-      "high_edges_correct": 64,
+      "high_edges_correct": 69,
       "high_edges_false": 0,
       "honest_miss": {
-        "absent": 5,
-        "rate": 1.0,
-        "recorded": 5
+        "absent": 0,
+        "rate": null,
+        "recorded": 0
       },
       "precision_at_0.9": 1.0,
-      "present": 74,
-      "recall": 0.937
+      "present": 79,
+      "recall": 1.0
     },
     "ruby": {
       "dead": {

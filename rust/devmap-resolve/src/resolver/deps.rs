@@ -329,6 +329,16 @@ pub(super) enum TableId {
     CSharpTypeMembers = 120,
     CSharpHasGlobalUsing = 121,
     RustCrateDepRoots = 122,
+    PyFactsExtracted = 123,
+    PyLocalRebindings = 124,
+    PyMultiBoundLocals = 125,
+    PyCallableParams = 126,
+    PyAttrAssigns = 127,
+    PyTupleUnpacks = 128,
+    PyReturnShapes = 129,
+    PyFixtures = 130,
+    PyFixtureFunctions = 131,
+    PyParametrizedParams = 132,
 }
 
 #[inline]

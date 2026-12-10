@@ -412,12 +412,13 @@ fn a_bare_call_does_not_reach_an_instance_method_in_another_file_either() {
         calls(&result)
     );
 
-    // Positive control: a top-level function in another file still resolves.
+    // Positive control: a top-level function in another file still resolves
+    // when imported in Python or via global scope in a classic JS script.
     let reachable = resolve(&[
-        ("caller.py", "def invoke():\n    return handle()\n"),
-        ("owner.py", "def handle():\n    return 1\n"),
+        ("caller.js", "function invoke() { return handle(); }\n"),
+        ("owner.js", "function handle() { return 1; }\n"),
     ]);
-    assert_eq!(calls(&reachable), ["caller.py::invoke->owner.py::handle"]);
+    assert_eq!(calls(&reachable), ["caller.js::invoke->owner.js::handle"]);
 }
 
 /// R-4: a route whose handler did not bind must say so.

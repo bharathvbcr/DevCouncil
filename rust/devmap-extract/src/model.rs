@@ -2422,6 +2422,14 @@ pub struct Extraction {
     /// assume the file has zero `using` directives.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub csharp_using_extracted: bool,
+    /// Typed Python side-table facts collected by `pyfacts::collect` (schema v113+).
+    ///
+    /// Presence of `Some(facts)` with `!facts.capped` proves Python fact
+    /// extraction ran to completion for this file; pre-v113 payloads
+    /// deserialize as `None` and fail closed. Empty (`None`) for all other
+    /// languages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub py_facts: Option<PythonFacts>,
 }
 
 /// Cap on each side-table vector in [`JavaFacts`], matching the per-file
@@ -2770,6 +2778,117 @@ pub struct DynamicDispatch {
     /// is `name_prefix` and not a family.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub name_is_literal: bool,
+}
+
+/// Hard cap on each Python side-table vector per file to bound memory and time.
+pub const MAX_PY_FACTS_PER_FILE: usize = 4096;
+
+/// One local name bound inside a Python callable scope.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PyLocalRebind {
+    pub scope: String,
+    pub name: String,
+}
+
+/// One simple Python attribute-read assignment `target = receiver.attribute`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PyAttrAssign {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    pub target: String,
+    pub receiver: String,
+    pub attribute: String,
+    pub start_byte: usize,
+}
+
+/// One `@pytest.fixture` declaration.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PyFixtureFact {
+    pub function_qname: String,
+    pub fixture_name: String,
+    pub start_byte: usize,
+}
+
+/// One `@pytest.mark.parametrize` decorator on a test function or class.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PyParametrizeFact {
+    pub target_qname: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_names: Vec<String>,
+    /// `true` when the parameter names argument was not a static string or
+    /// tuple/list of strings, so the resolver must abstain on every fixture
+    /// parameter of `target_qname`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opaque: bool,
+    pub start_byte: usize,
+}
+
+/// One Python tuple-unpack assignment `a, b = callee(...)`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PyTupleUnpack {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    pub targets: Vec<String>,
+    pub callee: String,
+    pub start_byte: usize,
+}
+
+/// One element of a Python `return` or `yield` expression.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PyReturnExpr {
+    /// A plain local variable name (`return table, other`).
+    Local(String),
+    /// A direct call expression (`return Engine(5)`, `return make_engine()`).
+    Call(String),
+    /// Anything else that cannot be statically typed.
+    Opaque,
+}
+
+/// One direct `return` or `yield` statement of a Python callable.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PyReturnFact {
+    pub function_qname: String,
+    pub elements: Vec<PyReturnExpr>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_tuple: bool,
+    pub start_byte: usize,
+}
+
+/// Typed Python side-table facts collected by `pyfacts::collect` (schema v113+).
+///
+/// Every list is sorted and deduplicated before emission.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PythonFacts {
+    /// Non-import local bindings inside a Python callable scope: parameters,
+    /// assignments, annotated/augmented assignments, `for` targets,
+    /// `with ... as`, `except ... as`, walrus `:=`, `del`, nested `def`/`class`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_rebindings: Vec<PyLocalRebind>,
+    /// Local names with more than one binding site in a callable scope.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multi_bound_locals: Vec<PyLocalRebind>,
+    /// Parameter names declared on each Python callable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub callable_params: Vec<PyLocalRebind>,
+    /// Simple attribute-read assignments `target = receiver.attribute`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attr_assigns: Vec<PyAttrAssign>,
+    /// `@pytest.fixture` declarations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pytest_fixtures: Vec<PyFixtureFact>,
+    /// `@pytest.mark.parametrize` overrides on functions or classes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pytest_parametrize: Vec<PyParametrizeFact>,
+    /// Tuple-unpack assignments `a, b = callee(...)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tuple_unpacks: Vec<PyTupleUnpack>,
+    /// Direct `return` / `yield` expression shapes of Python callables.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub return_shapes: Vec<PyReturnFact>,
+    /// `true` if extraction hit the per-file deadline or item cap.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub capped: bool,
 }
 
 /// One statement that decides what members a JS/TS module-scope object has.
