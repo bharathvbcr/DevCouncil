@@ -857,7 +857,7 @@ func (c *Client) Status(ctx context.Context) (*Status, error) {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	if m.client == c && m.status != nil {
+	if m.client == c && m.status != nil && (!isCLIStatusOnly(ctx) || m.status.HostContractVersion > 0) {
 		cached := *m.status
 		return &cached, nil
 	}

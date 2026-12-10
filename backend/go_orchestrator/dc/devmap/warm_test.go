@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"syscall"
@@ -62,6 +63,10 @@ func TestWarmMCPHelperProcess(t *testing.T) {
 	if !isMCP {
 		appendLine("cli")
 		if len(args) >= 2 && args[1] == "status" {
+			if strings.HasPrefix(mode, "missing-store-") {
+				_, _ = fmt.Fprintf(os.Stdout, `{"db_path":%q,"generation_id":null,"node_count":0,"edge_count":0,"is_fresh":false,"host_contract_version":1,"schema_version":null,"expected_schema_version":19,"schema_relation":"missing","reader_ready":false,"query_ready":false,"capabilities":{"explore":true}}`+"\n", filepath.Join(repoRoot, "db.sqlite"))
+				os.Exit(0)
+			}
 			_, _ = fmt.Fprintf(os.Stdout, `{"db_path":%q,"generation_id":3,"node_count":42,"edge_count":19,"is_fresh":true,"host_contract_version":1,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`+"\n", filepath.Join(repoRoot, "db.sqlite"))
 			os.Exit(0)
 		}
@@ -156,6 +161,30 @@ func TestWarmMCPHelperProcess(t *testing.T) {
 			var structured map[string]any
 			switch toolName {
 			case "devmap_status":
+				if strings.HasPrefix(mode, "missing-store-") {
+					var errText string
+					switch mode {
+					case "missing-store-repo-path":
+						errText = fmt.Sprintf("repo_path %s: no readable DevMap store at %s/.devcouncil/codeintel/devmap.sqlite. This call will not fall back to another repository.", repoRoot, repoRoot)
+					case "missing-store-resolve":
+						errText = fmt.Sprintf("could not resolve a DevMap store: --root %s has no readable store at %s/.devcouncil/codeintel/devmap.sqlite.", repoRoot, repoRoot)
+					case "missing-store-index":
+						errText = fmt.Sprintf("no devmap index at %s/.devcouncil/codeintel/devmap.sqlite — run `devmap build` first.", repoRoot)
+					default:
+						errText = "no DevMap store found"
+					}
+					writeJSON(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      id,
+						"result": map[string]any{
+							"isError": true,
+							"content": []map[string]any{
+								{"type": "text", "text": errText},
+							},
+						},
+					})
+					continue
+				}
 				structured = map[string]any{
 					"generation_id":     3,
 					"node_count":        42,
@@ -531,20 +560,74 @@ func TestWarmMCPLiveContractMatchesCLI(t *testing.T) {
 	cold := New(bin, root)
 	cold.Timeout = 60 * time.Second
 	ctx := context.Background()
-	if _, err := cold.Build(ctx, 2*time.Minute); err != nil {
-		t.Fatalf("build: %v", err)
-	}
 
 	warm := NewWarm(bin, root)
 	warm.Timeout = 60 * time.Second
 	defer warm.Close()
 
-	st, err := warm.Available(WithCall(ctx))
+	// Before Build, warm MCP must fall back cleanly to CLI `devmap status` on an unbuilt repo.
+	unbuiltSt, err := warm.Status(ctx)
+	if err != nil {
+		t.Fatalf("warm status on unbuilt repo should fall back to CLI, got: %v", err)
+	}
+	if unbuiltSt.HostContractVersion != 1 || unbuiltSt.ReaderReady || unbuiltSt.QueryReady || unbuiltSt.SchemaRelation != "missing" {
+		t.Fatalf("unexpected unbuilt warm status: %+v", unbuiltSt)
+	}
+
+	if _, err := cold.Build(ctx, 2*time.Minute); err != nil {
+		t.Fatalf("build: %v", err)
+	}
+
+	coldSt, err := cold.Status(ctx)
+	if err != nil {
+		t.Fatalf("cold status: %v", err)
+	}
+
+	callCtx := WithCall(ctx)
+	st, err := warm.Available(callCtx)
 	if err != nil {
 		t.Fatalf("warm available: %v", err)
 	}
 	if st.GenerationID <= 0 || st.NodeCount <= 0 || st.DBPath == "" {
 		t.Fatalf("unexpected warm status: %+v", st)
+	}
+	if st.HostContractVersion != 1 || st.HostContractVersion != coldSt.HostContractVersion {
+		t.Fatalf("HostContractVersion mismatch: warm=%d cold=%d", st.HostContractVersion, coldSt.HostContractVersion)
+	}
+	if st.BinaryVersion == "" || st.BinaryVersion != coldSt.BinaryVersion {
+		t.Fatalf("BinaryVersion mismatch: warm=%q cold=%q", st.BinaryVersion, coldSt.BinaryVersion)
+	}
+	if st.SchemaRelation != "current" || st.SchemaRelation != coldSt.SchemaRelation {
+		t.Fatalf("SchemaRelation mismatch: warm=%q cold=%q", st.SchemaRelation, coldSt.SchemaRelation)
+	}
+	if !st.ReaderReady || st.ReaderReady != coldSt.ReaderReady {
+		t.Fatalf("ReaderReady mismatch: warm=%t cold=%t", st.ReaderReady, coldSt.ReaderReady)
+	}
+	if !st.QueryReady || st.QueryReady != coldSt.QueryReady {
+		t.Fatalf("QueryReady mismatch: warm=%t cold=%t", st.QueryReady, coldSt.QueryReady)
+	}
+	if st.SchemaVersion <= 0 || st.SchemaVersion != coldSt.SchemaVersion {
+		t.Fatalf("SchemaVersion mismatch: warm=%d cold=%d", st.SchemaVersion, coldSt.SchemaVersion)
+	}
+	if st.ExpectedSchemaVersion <= 0 || st.ExpectedSchemaVersion != coldSt.ExpectedSchemaVersion {
+		t.Fatalf("ExpectedSchemaVersion mismatch: warm=%d cold=%d", st.ExpectedSchemaVersion, coldSt.ExpectedSchemaVersion)
+	}
+	if len(st.Capabilities) == 0 || !reflect.DeepEqual(st.Capabilities, coldSt.Capabilities) {
+		t.Fatalf("Capabilities mismatch: warm=%+v cold=%+v", st.Capabilities, coldSt.Capabilities)
+	}
+
+	// Advanced() inside the SAME WithCall scope must succeed without status-cache poisoning.
+	adv, err := warm.Advanced(callCtx, AdvancedQuery{
+		Kind:          QueryExplore,
+		Query:         "Alpha",
+		Depth:         2,
+		MinConfidence: 0,
+	})
+	if err != nil {
+		t.Fatalf("warm Advanced(explore) inside WithCall: %v", err)
+	}
+	if err := ValidateAdvancedResult(QueryExplore, adv); err != nil {
+		t.Fatalf("ValidateAdvancedResult: %v", err)
 	}
 
 	coldSearch, err := cold.Search(WithCall(ctx), "Alpha")
@@ -570,19 +653,77 @@ func TestWarmMCPLiveContractMatchesCLI(t *testing.T) {
 	if len(warmDeps.Items) != len(coldDeps.Items) || len(warmDeps.Items) == 0 {
 		t.Fatalf("warm vs cold deps mismatch: warm=%+v cold=%+v", warmDeps.Items, coldDeps.Items)
 	}
+}
 
-	// Advanced() must still populate CLI-only status readiness fields on a NewWarm client.
-	adv, err := warm.Advanced(ctx, AdvancedQuery{
-		Kind:          QueryExplore,
-		Query:         "Alpha",
-		Depth:         2,
-		MinConfidence: 0,
-	})
+func TestWarmMCPWithCallBypassesIncompleteWarmStatusForCLIStatusOnly(t *testing.T) {
+	root := t.TempDir()
+	countFile := filepath.Join(t.TempDir(), "spawns.log")
+	bin := writeWarmHelperWrapper(t, "normal", root, countFile)
+	c := NewWarm(bin, root)
+	defer c.Close()
+
+	// The helper's warm devmap_status omits host_contract_version (simulating an older binary).
+	callCtx := WithCall(context.Background())
+	warmSt, err := c.Available(callCtx)
 	if err != nil {
-		t.Fatalf("warm Advanced(explore): %v", err)
+		t.Fatalf("warm Available: %v", err)
 	}
-	if err := ValidateAdvancedResult(QueryExplore, adv); err != nil {
-		t.Fatalf("ValidateAdvancedResult: %v", err)
+	if warmSt.HostContractVersion != 0 {
+		t.Fatalf("expected legacy warm status with HostContractVersion=0, got %+v", warmSt)
+	}
+
+	// A CLI-only status caller in the same WithCall scope must bypass the incomplete cache
+	// and fetch the full status from CLI.
+	cliSt, err := c.Status(withCLIStatus(callCtx))
+	if err != nil {
+		t.Fatalf("CLI-only Status inside WithCall: %v", err)
+	}
+	if cliSt.HostContractVersion != 1 || !cliSt.ReaderReady || !cliSt.QueryReady {
+		t.Fatalf("expected full CLI status, got %+v", cliSt)
+	}
+	if got := countSpawns(t, countFile)["cli"]; got != 1 {
+		t.Fatalf("expected 1 CLI fallback status call, got %d", got)
+	}
+
+	// Subsequent CLI-only Status in the same WithCall scope should reuse the upgraded cache.
+	cliSt2, err := c.Status(withCLIStatus(callCtx))
+	if err != nil {
+		t.Fatalf("second CLI-only Status inside WithCall: %v", err)
+	}
+	if cliSt2.HostContractVersion != 1 {
+		t.Fatalf("expected upgraded cached status, got %+v", cliSt2)
+	}
+	if got := countSpawns(t, countFile)["cli"]; got != 1 {
+		t.Fatalf("expected upgraded cache reuse (still 1 CLI call), got %d", got)
+	}
+}
+
+func TestWarmMCPMissingStoreErrorVariantsFallbackToCLI(t *testing.T) {
+	modes := []string{
+		"missing-store-repo-path",
+		"missing-store-resolve",
+		"missing-store-index",
+		"missing-store-legacy",
+	}
+	for _, mode := range modes {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			countFile := filepath.Join(t.TempDir(), "spawns.log")
+			bin := writeWarmHelperWrapper(t, mode, root, countFile)
+			c := NewWarm(bin, root)
+			defer c.Close()
+
+			st, err := c.Status(context.Background())
+			if err != nil {
+				t.Fatalf("expected CLI fallback for %s, got error: %v", mode, err)
+			}
+			if st.HostContractVersion != 1 || st.ReaderReady || st.QueryReady || st.SchemaRelation != "missing" {
+				t.Fatalf("unexpected fallback status for %s: %+v", mode, st)
+			}
+			if got := countSpawns(t, countFile)["cli"]; got != 1 {
+				t.Fatalf("expected 1 CLI fallback call for %s, got %d", mode, got)
+			}
+		})
 	}
 }
 
