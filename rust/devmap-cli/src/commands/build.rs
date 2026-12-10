@@ -229,6 +229,7 @@ pub(crate) fn build_staged_seed_store(
         progress: crate::cli::ProgressMode::Never,
         verbose: false,
         no_freshness_walk: false,
+        no_daemon: true,
         command: crate::cli::Commands::Build(args.clone()),
     };
     let reporter = ProgressReporter::new(crate::cli::ProgressMode::Never, false, false);

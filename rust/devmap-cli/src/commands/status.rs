@@ -1,6 +1,7 @@
 use devmap_store::Store;
 
 use crate::cli::Cli;
+use crate::daemon_client::{try_query, DaemonQueryOutcome};
 use crate::output::emit_json;
 use crate::{on_command_stack, write_stdout_raw};
 
@@ -17,6 +18,61 @@ pub(crate) struct Args {
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let Args { auto_rebuild } = args;
+    if !*auto_rebuild {
+        if let DaemonQueryOutcome::Answered(serde_json::Value::Object(mut payload)) = try_query(
+            cli,
+            serde_json::json!({
+                "version": devmap_serve::PROTOCOL_VERSION,
+                "cmd": "status",
+            }),
+        ) {
+            let db = cli.db();
+            let generation_u32 = payload
+                .get("generation_id")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok());
+            let generation_i64 = payload
+                .get("generation_id")
+                .and_then(serde_json::Value::as_i64);
+            let search_index_damaged = payload
+                .get("search_index_damaged")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            payload.insert(
+                "db_path".into(),
+                serde_json::json!(db.display().to_string()),
+            );
+            payload.insert(
+                "artifacts".into(),
+                serde_json::to_value(devmap_query::ArtifactCurrency::of(
+                    devmap_query::ArtifactStamp::read(
+                        &crate::commands::manifest::artifact_stamp_path(&db),
+                    )
+                    .as_ref(),
+                    generation_u32,
+                ))?,
+            );
+            payload.insert("schema_outdated".into(), serde_json::json!(false));
+            payload.insert(
+                "schema_version".into(),
+                serde_json::json!(devmap_store::CURRENT_SCHEMA_VERSION),
+            );
+            payload.insert(
+                "expected_schema_version".into(),
+                serde_json::json!(devmap_store::CURRENT_SCHEMA_VERSION),
+            );
+            payload.insert("capabilities".into(), kernel_capabilities());
+            attach_rebuild_fields(&mut payload, false);
+            payload.extend(host_contract_fields(
+                Some(devmap_store::CURRENT_SCHEMA_VERSION),
+                generation_i64,
+                search_index_damaged,
+            ));
+            attach_session_log_warning(&mut payload, &db);
+            emit_json(cli, &serde_json::Value::Object(payload))?;
+            return Ok(());
+        }
+    }
     // Answers even with no store, but never creates one. The client
     // treats a missing store as "not built yet"; creating it here made
     // that a race (see `Store::open_existing`).
