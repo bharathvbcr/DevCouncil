@@ -591,8 +591,12 @@ func canonicalRepoRoot(p string) string {
 }
 
 func (c *Client) decodeWarmMCP(ctx context.Context, into any, timeout time.Duration, args ...string) (bool, error) {
+	return c.decodeWarmMCPWithStdin(ctx, into, timeout, nil, args...)
+}
+
+func (c *Client) decodeWarmMCPWithStdin(ctx context.Context, into any, timeout time.Duration, stdin []byte, args ...string) (bool, error) {
 	if c.warmShared && c.probeParent != nil {
-		return c.probeParent.decodeWarmMCP(ctx, into, timeout, args...)
+		return c.probeParent.decodeWarmMCPWithStdin(ctx, into, timeout, stdin, args...)
 	}
 
 	c.warmMu.Lock()
@@ -608,7 +612,7 @@ func (c *Client) decodeWarmMCP(ctx context.Context, into any, timeout time.Durat
 		return false, nil
 	}
 
-	toolName, toolArgs, ok := c.mapWarmToolArgs(ctx, args)
+	toolName, toolArgs, ok := c.mapWarmToolArgs(ctx, stdin, args)
 	if !ok {
 		return false, nil
 	}
@@ -706,7 +710,7 @@ func (c *Client) dropWarmSession(target *mcpSession) {
 	}
 }
 
-func (c *Client) mapWarmToolArgs(ctx context.Context, args []string) (string, map[string]any, bool) {
+func (c *Client) mapWarmToolArgs(ctx context.Context, stdin []byte, args []string) (string, map[string]any, bool) {
 	switch args[0] {
 	case "status":
 		if len(args) != 1 || isCLIStatusOnly(ctx) {
@@ -899,6 +903,250 @@ func (c *Client) mapWarmToolArgs(ctx context.Context, args []string) (string, ma
 			"budget":    budget,
 			"depth":     depth,
 		}, true
+
+	case "ask":
+		// Expected CLI shape: ["ask", "--evidence", "--budget", "<N>", ("--min-confidence", "<F>",)? "--", "<query>"]
+		if len(args) < 6 || args[1] != "--evidence" || args[2] != "--budget" {
+			return "", nil, false
+		}
+		budget, err := strconv.Atoi(args[3])
+		if err != nil || budget < 1 || budget > mcpMaxBudget {
+			return "", nil, false
+		}
+		idx := 4
+		toolArgs := map[string]any{
+			"repo_path": c.Root,
+			"budget":    budget,
+		}
+		if idx+2 < len(args) && args[idx] == "--min-confidence" {
+			minConf, ok := parseWarmConfidence(args[idx+1])
+			if !ok {
+				return "", nil, false
+			}
+			toolArgs["min_confidence"] = minConf
+			idx += 2
+		}
+		if idx+2 != len(args) || args[idx] != "--" || args[idx+1] == "" || len(args[idx+1]) > mcpMaxTargetBytes {
+			return "", nil, false
+		}
+		toolArgs["query"] = args[idx+1]
+		return "devmap_ask_evidence", toolArgs, true
+
+	case "blast":
+		// Expected CLI shape: ["blast", ("--since"|"--at", "<val>"), ("--depth", "<D>")?]
+		if len(args) != 3 && len(args) != 5 {
+			return "", nil, false
+		}
+		toolArgs := map[string]any{"repo_path": c.Root}
+		switch args[1] {
+		case "--since":
+			if args[2] == "" || len(args[2]) > mcpMaxTargetBytes {
+				return "", nil, false
+			}
+			toolArgs["since"] = args[2]
+		case "--at":
+			if args[2] == "" || len(args[2]) > mcpMaxTargetBytes {
+				return "", nil, false
+			}
+			toolArgs["at"] = args[2]
+		default:
+			return "", nil, false
+		}
+		if len(args) == 5 {
+			if args[3] != "--depth" {
+				return "", nil, false
+			}
+			depth, err := strconv.Atoi(args[4])
+			if err != nil || depth < 1 || depth > mcpMaxTraversalDepth {
+				return "", nil, false
+			}
+			toolArgs["depth"] = depth
+		}
+		return "devmap_blast", toolArgs, true
+
+	case "suspects":
+		// Expected CLI shape: ["suspects", "--since", "<rev>", ("--depth", "<D>",)? "--", "<symptom>"]
+		if len(args) < 5 || args[1] != "--since" || args[2] == "" || len(args[2]) > mcpMaxTargetBytes {
+			return "", nil, false
+		}
+		toolArgs := map[string]any{
+			"repo_path": c.Root,
+			"since":     args[2],
+		}
+		idx := 3
+		if idx+2 < len(args) && args[idx] == "--depth" {
+			depth, err := strconv.Atoi(args[idx+1])
+			if err != nil || depth < 1 || depth > mcpMaxTraversalDepth {
+				return "", nil, false
+			}
+			toolArgs["depth"] = depth
+			idx += 2
+		}
+		if idx+2 != len(args) || args[idx] != "--" || args[idx+1] == "" || len(args[idx+1]) > mcpMaxTargetBytes {
+			return "", nil, false
+		}
+		toolArgs["symptom"] = args[idx+1]
+		return "devmap_suspects", toolArgs, true
+
+	case "skeleton":
+		// Expected CLI shape: ["skeleton", "--budget", "<N>", "--", "<file>"]
+		if len(args) != 5 || args[1] != "--budget" || args[3] != "--" {
+			return "", nil, false
+		}
+		budget, err := strconv.Atoi(args[2])
+		if err != nil || budget < 1 || budget > mcpMaxBudget || args[4] == "" || len(args[4]) > mcpMaxTargetBytes {
+			return "", nil, false
+		}
+		return "devmap_skeleton", map[string]any{
+			"repo_path": c.Root,
+			"file":      args[4],
+			"budget":    budget,
+		}, true
+
+	case "literals":
+		// Expected CLI shape: ["literals", ("--exact",)? "--budget", "<N>", "--", "<query>"]
+		idx := 1
+		exact := false
+		if idx < len(args) && args[idx] == "--exact" {
+			exact = true
+			idx++
+		}
+		if idx+4 != len(args) || args[idx] != "--budget" || args[idx+2] != "--" {
+			return "", nil, false
+		}
+		budget, err := strconv.Atoi(args[idx+1])
+		if err != nil || budget < 1 || budget > mcpMaxBudget || args[idx+3] == "" || len(args[idx+3]) > mcpMaxTargetBytes {
+			return "", nil, false
+		}
+		toolArgs := map[string]any{
+			"repo_path": c.Root,
+			"query":     args[idx+3],
+			"budget":    budget,
+		}
+		if exact {
+			toolArgs["exact"] = true
+		}
+		return "devmap_literals", toolArgs, true
+
+	case "doc-drift":
+		// Expected CLI shape: ["doc-drift", "--budget", "<N>", ("--", "<p1>", ...)?]
+		if len(args) < 3 || args[1] != "--budget" {
+			return "", nil, false
+		}
+		budget, err := strconv.Atoi(args[2])
+		if err != nil || budget < 1 || budget > mcpMaxBudget {
+			return "", nil, false
+		}
+		toolArgs := map[string]any{
+			"repo_path": c.Root,
+			"budget":    budget,
+		}
+		if len(args) > 3 {
+			if args[3] != "--" {
+				return "", nil, false
+			}
+			paths := args[4:]
+			if len(paths) > maxDocDriftTargets {
+				return "", nil, false
+			}
+			for _, p := range paths {
+				if p == "" || len(p) > mcpMaxTargetBytes {
+					return "", nil, false
+				}
+			}
+			if len(paths) > 0 {
+				toolArgs["paths"] = paths
+			}
+		}
+		return "devmap_doc_drift", toolArgs, true
+
+	case "routes":
+		// Expected CLI shape: ["routes", "--budget", "<N>", ("--filter", "<F>")?]
+		if len(args) != 3 && len(args) != 5 {
+			return "", nil, false
+		}
+		if args[1] != "--budget" {
+			return "", nil, false
+		}
+		budget, err := strconv.Atoi(args[2])
+		if err != nil || budget < 1 || budget > mcpMaxBudget {
+			return "", nil, false
+		}
+		toolArgs := map[string]any{
+			"repo_path": c.Root,
+			"budget":    budget,
+		}
+		if len(args) == 5 {
+			if args[3] != "--filter" || args[4] == "" || len(args[4]) > mcpMaxTargetBytes {
+				return "", nil, false
+			}
+			toolArgs["filter"] = args[4]
+		}
+		return "devmap_routes", toolArgs, true
+
+	case "api-impact":
+		// Expected CLI shape: ["api-impact", "--", "<route>"]
+		if len(args) != 3 || args[1] != "--" || args[2] == "" || len(args[2]) > mcpMaxTargetBytes {
+			return "", nil, false
+		}
+		return "devmap_api_impact", map[string]any{
+			"repo_path": c.Root,
+			"route":     args[2],
+		}, true
+
+	case "cypher":
+		// Expected CLI shape: ["cypher", ("--limit", "<L>",)? "--", "<query>"]
+		idx := 1
+		toolArgs := map[string]any{
+			"repo_path": c.Root,
+		}
+		if idx+2 < len(args) && args[idx] == "--limit" {
+			limit, err := strconv.Atoi(args[idx+1])
+			if err != nil || limit < 1 || limit > maxCypherLimit {
+				return "", nil, false
+			}
+			toolArgs["limit"] = limit
+			idx += 2
+		}
+		if idx+2 != len(args) || args[idx] != "--" || args[idx+1] == "" || len(args[idx+1]) > mcpMaxTargetBytes {
+			return "", nil, false
+		}
+		toolArgs["query"] = args[idx+1]
+		return "devmap_cypher", toolArgs, true
+
+	case "preview":
+		// Expected CLI shape: ["preview", "--file", "<file>", "--content", "-", "--budget", "<N>", ("--min-confidence", "<F>")?]
+		if len(args) != 7 && len(args) != 9 {
+			return "", nil, false
+		}
+		if args[1] != "--file" || args[2] == "" || len(args[2]) > mcpMaxTargetBytes ||
+			args[3] != "--content" || args[4] != "-" || args[5] != "--budget" {
+			return "", nil, false
+		}
+		if len(stdin) == 0 || len(stdin) > maxPreviewContentBytes {
+			return "", nil, false
+		}
+		budget, err := strconv.Atoi(args[6])
+		if err != nil || budget < 1 || budget > mcpMaxBudget {
+			return "", nil, false
+		}
+		toolArgs := map[string]any{
+			"repo_path": c.Root,
+			"file":      args[2],
+			"content":   string(stdin),
+			"budget":    budget,
+		}
+		if len(args) == 9 {
+			if args[7] != "--min-confidence" {
+				return "", nil, false
+			}
+			minConf, ok := parseWarmConfidence(args[8])
+			if !ok {
+				return "", nil, false
+			}
+			toolArgs["min_confidence"] = minConf
+		}
+		return "devmap_preview", toolArgs, true
 
 	default:
 		return "", nil, false

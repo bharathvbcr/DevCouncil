@@ -1185,10 +1185,14 @@ func assertShape[T any](command string, items []T) error {
 // complete. Callers that have nothing to say about stderr ignore it; the ones
 // that do run it through readNotices.
 func (c *Client) decode(ctx context.Context, into any, timeout time.Duration, args ...string) (said, error) {
-	if handled, err := c.decodeWarmMCP(ctx, into, timeout, args...); handled {
+	return c.decodeWithStdin(ctx, into, timeout, nil, args...)
+}
+
+func (c *Client) decodeWithStdin(ctx context.Context, into any, timeout time.Duration, stdin []byte, args ...string) (said, error) {
+	if handled, err := c.decodeWarmMCPWithStdin(ctx, into, timeout, stdin, args...); handled {
 		return said{}, err
 	}
-	out, err := c.invoke(ctx, timeout, nil, args...)
+	out, err := c.invoke(ctx, timeout, stdin, args...)
 	if err != nil {
 		return said{}, err
 	}
