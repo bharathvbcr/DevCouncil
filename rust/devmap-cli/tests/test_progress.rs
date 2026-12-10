@@ -1847,10 +1847,13 @@ fn update_profiles_separate_work_and_do_not_invent_skipped_phases() {
                 "{expected} must exist exactly when it ran: {stage}"
             );
         }
+        // `affected:changes` since PR #114: the per-file reuse check replaced
+        // the closure with the changed-file state, which is still computed
+        // only by a narrowing build.
         assert_eq!(
-            names.contains(&"affected:closure"),
+            names.contains(&"affected:changes"),
             extracts && !full,
-            "a full build bypasses the closure; an unchanged build skips it: {stage}"
+            "a full build bypasses the changed-file state; an unchanged build skips it: {stage}"
         );
         let mut sum = 0.0;
         for part in parts {
