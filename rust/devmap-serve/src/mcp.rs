@@ -6475,6 +6475,8 @@ mod cache_open_stat_and_poison_tests {
             "truncated": false,
             "tokens_used": 1000,
             "resolution": "Available",
+            "index_state": "ready",
+            "source_freshness": {"fresh": null, "reason": "not verified in this unit test"},
         });
         let medium_res = tool_success("devmap_search", medium, &attribution, &[], true);
         assert_eq!(medium_res["isError"], json!(false), "{medium_res}");
@@ -6509,6 +6511,8 @@ mod cache_open_stat_and_poison_tests {
             "truncated": false,
             "tokens_used": 99_000,
             "resolution": "Available",
+            "index_state": "ready",
+            "source_freshness": {"fresh": null, "reason": "not verified in this unit test"},
         });
         let huge_res = tool_success("devmap_search", huge, &attribution, &[], true);
         assert_eq!(huge_res["isError"], json!(false), "{huge_res}");
