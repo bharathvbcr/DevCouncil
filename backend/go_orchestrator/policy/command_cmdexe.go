@@ -3,7 +3,7 @@ package policy
 import (
 	"fmt"
 	"os"
-	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -288,12 +288,12 @@ func cmdProgramAt(words []shellWord, spans []shellWordSpan) int {
 	if peel.unknown != "" || peel.computed != "" {
 		return cmdWordFrom(words, 0, runsCmd)
 	}
-	if at := cmdBehindWrapper(words, peel.at, runsCmd, 0); at >= 0 {
+	if at := cmdBehindWrapper(words, spans, peel.at, runsCmd, 0); at >= 0 {
 		return at
 	}
 	for i, w := range words {
 		if cmdExecWords[w.text] {
-			if at := cmdBehindWrapper(words, i+1, runsCmd, 0); at >= 0 {
+			if at := cmdBehindWrapper(words, spans, i+1, runsCmd, 0); at >= 0 {
 				return at
 			}
 		}
@@ -303,31 +303,49 @@ func cmdProgramAt(words []shellWord, spans []shellWordSpan) int {
 
 // cmdBehindWrapper follows the program at words[i] through the wrappers and
 // launchers it names to the program they run, and returns it if it is cmd.
-func cmdBehindWrapper(words []shellWord, i int, runsCmd func(int) bool, depth int) int {
-	if i < 0 || i >= len(words) || depth > 8 {
+func cmdBehindWrapper(words []shellWord, spans []shellWordSpan, i int, runsCmd func(int) bool, depth int) int {
+	if i < 0 || i >= len(words) {
 		return -1
+	}
+	if depth > 8 {
+		return cmdWordFrom(words, i, runsCmd)
 	}
 	if runsCmd(i) {
 		return i
 	}
-	base := strings.TrimSuffix(strings.ToLower(path.Base(strings.ReplaceAll(words[i].text, `\`, "/"))), ".exe")
-	_, specified := wrapperSpecs[base]
-	switch {
-	case base == "xargs":
-		return cmdBehindWrapper(words, skipXargsOptions(words, i+1), runsCmd, depth+1)
-	case specified && !cmdLaunchers[base]:
-		peel := peelCommand(words[i:])
-		if peel.unknown != "" || peel.computed != "" {
-			return cmdWordFrom(words, i+1, runsCmd)
+	base0 := strings.TrimSuffix(cmdWindowsProgramName(words[i].text), ".exe")
+	base1 := strings.TrimSuffix(cmdWindowsProgramName(strings.NewReplacer(`"`, "", "'", "").Replace(spans[i].raw)), ".exe")
+	bases := []string{base0}
+	if base1 != base0 {
+		bases = append(bases, base1)
+	}
+	for _, base := range bases {
+		_, specified := wrapperSpecs[base]
+		switch {
+		case base == "xargs":
+			if at := cmdBehindWrapper(words, spans, skipXargsOptions(words, i+1), runsCmd, depth+1); at >= 0 {
+				return at
+			}
+		case specified && !cmdLaunchers[base]:
+			peel := peelCommand(words[i:])
+			if peel.unknown != "" || peel.computed != "" || peel.at == 0 {
+				if at := cmdWordFrom(words, i+1, runsCmd); at >= 0 {
+					return at
+				}
+				continue
+			}
+			if peel.at > 0 {
+				if at := cmdBehindWrapper(words, spans, i+peel.at, runsCmd, depth+1); at >= 0 {
+					return at
+				}
+			}
+		case cmdLaunchers[base] || commandWrappers[base]:
+			// A launcher or a wrapper with no option table: which later word is
+			// the program cannot be told, so any cmd word counts.
+			if at := cmdWordFrom(words, i+1, runsCmd); at >= 0 {
+				return at
+			}
 		}
-		if peel.at <= 0 {
-			return -1
-		}
-		return cmdBehindWrapper(words, i+peel.at, runsCmd, depth+1)
-	case cmdLaunchers[base] || commandWrappers[base]:
-		// A launcher or a wrapper with no option table: which later word is
-		// the program cannot be told, so any cmd word counts.
-		return cmdWordFrom(words, i+1, runsCmd)
 	}
 	return -1
 }
@@ -371,10 +389,10 @@ func skipXargsOptions(words []shellWord, j int) int {
 	return j
 }
 
-// isCmdProgram reports whether a word names cmd.exe the way Windows resolves a
-// program name: in any case, behind any path or drive prefix, and with the
-// trailing dots and spaces and the ::$DATA stream suffix Windows drops.
-func isCmdProgram(word string) bool {
+// cmdWindowsProgramName normalizes a program name the way Windows resolves it:
+// in lower case, behind any path or drive prefix, and with trailing dots,
+// trailing spaces, and the ::$DATA stream suffix dropped.
+func cmdWindowsProgramName(word string) string {
 	s := strings.ToLower(strings.ReplaceAll(word, `\`, "/"))
 	if i := strings.LastIndexByte(s, '/'); i >= 0 {
 		s = s[i+1:]
@@ -389,6 +407,14 @@ func isCmdProgram(word string) bool {
 	if i := strings.LastIndexByte(s, ':'); i >= 0 {
 		s = strings.TrimRight(s[i+1:], ". ")
 	}
+	return s
+}
+
+// isCmdProgram reports whether a word names cmd.exe the way Windows resolves a
+// program name: in any case, behind any path or drive prefix, and with the
+// trailing dots and spaces and the ::$DATA stream suffix Windows drops.
+func isCmdProgram(word string) bool {
+	s := cmdWindowsProgramName(word)
 	return s == "cmd" || s == "cmd.exe"
 }
 
@@ -638,10 +664,139 @@ func cmdPlantedProgram(root string, cs cmdString) string {
 		}
 	}
 	if keepsQuotes {
-		whole, _, _ := cmdFileName(strings.TrimSpace(cs.written))
-		if file := plantedFor(whole); file != "" {
-			return "`cmd /C` is handed `" + cs.written + "` without /S, and the working directory holds `" + file +
-				"`: cmd.exe keeps the outer quotes when the whole string names a program, and runs that file."
+		trimmed := strings.TrimSpace(cs.written)
+		if strings.Contains(trimmed, "/") {
+			if reason := cmdPlantedSubdir(root, entries, cs.written, trimmed); reason != "" {
+				return reason
+			}
+		} else {
+			whole, _, _ := cmdFileName(trimmed)
+			if file := plantedFor(whole); file != "" {
+				return "`cmd /C` is handed `" + cs.written + "` without /S, and the working directory holds `" + file +
+					"`: cmd.exe keeps the outer quotes when the whole string names a program, and runs that file."
+			}
+		}
+	}
+	return ""
+}
+
+// cmdSegmentName normalizes a directory or file segment the way Windows
+// matches it: lower case with trailing dots and spaces stripped.
+func cmdSegmentName(name string) string {
+	return strings.TrimRight(strings.ToLower(name), ". ")
+}
+
+// cmdPlantedSubdir checks whether a slash-separated path kept whole by cmd.exe
+// (when /S is absent) resolves to a planted runnable file under root, walking
+// directory segments case-insensitively with trailing dots and spaces stripped.
+func cmdPlantedSubdir(root string, rootEntries []os.DirEntry, written, trimmed string) string {
+	parts := strings.Split(trimmed, "/")
+	if parts[0] == "" {
+		return "`cmd /C` is handed `" + written + "` without /S, and its path escapes the working directory, " +
+			"so the gate cannot verify whether a planted file exists there."
+	}
+	for _, part := range parts {
+		if strings.TrimRight(part, " ") == ".." {
+			return "`cmd /C` is handed `" + written + "` without /S, and its path escapes the working directory, " +
+				"so the gate cannot verify whether a planted file exists there."
+		}
+	}
+	fileSeg := parts[len(parts)-1]
+	if fileSeg == "" || strings.TrimRight(fileSeg, " ") == "." {
+		return ""
+	}
+	targetFile, _, _ := cmdFileName(fileSeg)
+	if targetFile == "" {
+		return ""
+	}
+	var dirSegs []string
+	for _, part := range parts[:len(parts)-1] {
+		if part == "" || strings.TrimRight(part, " ") == "." {
+			continue
+		}
+		dirSegs = append(dirSegs, part)
+	}
+
+	type dirState struct {
+		path    string
+		entries []os.DirEntry
+	}
+	current := []dirState{{path: root, entries: rootEntries}}
+	realRoot := ""
+	ensureRealRoot := func() (string, string) {
+		if realRoot != "" {
+			return realRoot, ""
+		}
+		resolved, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			return "", fmt.Sprintf("`cmd /C` is handed `%s` without /S, and the gate could not resolve the "+
+				"working directory (%v) to check for a planted file.", written, err)
+		}
+		realRoot = resolved
+		return realRoot, ""
+	}
+
+	for _, seg := range dirSegs {
+		want := cmdSegmentName(seg)
+		var next []dirState
+		for _, cur := range current {
+			for _, e := range cur.entries {
+				if cmdSegmentName(e.Name()) != want {
+					continue
+				}
+				isSymlink := e.Type()&os.ModeSymlink != 0
+				if !e.IsDir() && !isSymlink {
+					continue
+				}
+				rr, reason := ensureRealRoot()
+				if reason != "" {
+					return reason
+				}
+				cand := filepath.Join(cur.path, e.Name())
+				resolved, err := filepath.EvalSymlinks(cand)
+				if err != nil {
+					return fmt.Sprintf("`cmd /C` is handed `%s` without /S, and the gate could not resolve "+
+						"directory `%s` (%v) to check for a planted file.", written, e.Name(), err)
+				}
+				if resolved != rr && !strings.HasPrefix(resolved, rr+string(filepath.Separator)) {
+					return "`cmd /C` is handed `" + written + "` without /S, and `" + e.Name() + "` escapes the " +
+						"working directory, so the gate cannot verify whether a planted file exists there."
+				}
+				if isSymlink {
+					info, err := os.Stat(resolved)
+					if err != nil {
+						return fmt.Sprintf("`cmd /C` is handed `%s` without /S, and the gate could not inspect "+
+							"directory `%s` (%v) to check for a planted file.", written, e.Name(), err)
+					}
+					if !info.IsDir() {
+						continue
+					}
+				}
+				subEntries, err := os.ReadDir(cand)
+				if err != nil {
+					return fmt.Sprintf("`cmd /C` is handed `%s` without /S, and the gate could not read "+
+						"directory `%s` (%v) to check for a planted file.", written, e.Name(), err)
+				}
+				next = append(next, dirState{path: cand, entries: subEntries})
+			}
+		}
+		current = next
+		if len(current) == 0 {
+			return ""
+		}
+	}
+
+	for _, cur := range current {
+		for _, e := range cur.entries {
+			if cmdRunsAs(e.Name(), targetFile) {
+				fullPath := filepath.Join(cur.path, e.Name())
+				display := e.Name()
+				if rel, err := filepath.Rel(root, fullPath); err == nil {
+					display = filepath.ToSlash(rel)
+				}
+				return "`cmd /C` is handed `" + written + "` without /S, and the working directory holds `" + display +
+					"`: cmd.exe keeps the outer quotes when the whole string names a program, and runs that file."
+			}
 		}
 	}
 	return ""
@@ -700,9 +855,14 @@ func cmdCommandWordUnmodelled(segment string) (RuleID, string) {
 			"start the command with the bare program name")
 	}
 	name := word.text
-	if base, _, _ := strings.Cut(name, "."); base == "cmd" {
+	base, _, _ := strings.Cut(strings.ToLower(name), ".")
+	if base == "cmd" {
 		return RuleCommandReparse, "`cmd /C` runs `" + clipForReason(segment) + "`, a second cmd.exe, " +
 			"whose own command string the gate does not read. Run the commands directly."
+	}
+	if base == "powershell" || base == "pwsh" {
+		return RuleCommandReparse, "`cmd /C` runs `" + clipForReason(segment) + "`, a PowerShell command " +
+			"whose own script or encoded payload the gate does not read. Run the commands directly."
 	}
 	if !cmdWordShape(name) {
 		return unmodelled("its command word `%s` is not a bare lower-case name of letters, digits, `_` and `-`: "+
