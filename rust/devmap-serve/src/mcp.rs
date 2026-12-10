@@ -1239,264 +1239,12 @@ pub fn tool_for_command(tag: &str) -> Option<&'static str> {
         .find_map(|(name, command)| (*command == tag).then_some(*name))
 }
 
-/// The declared tool surface, as `(mcp tool name, ipc cmd tag)`.
-///
-/// A single array so the two lists cannot fall out of step: `tool_specs` builds
-/// its entries from it and `to_ipc_command` resolves through it, so a tool that
-/// is declared is by construction a tool that can be called. Ordered, not a
-/// hash map — `tools/list` output is a wire artifact and R4 forbids hash
-/// iteration reaching one.
-const TOOLS: &[(&str, &str)] = &[
-    ("devmap_status", "status"),
-    ("devmap_search", "search"),
-    ("devmap_ask", "ask"),
-    ("devmap_ask_evidence", "ask_evidence"),
-    ("devmap_dependencies", "deps"),
-    ("devmap_impact", "impact"),
-    ("devmap_trace", "trace"),
-    ("devmap_neighbors", "neighbors"),
-    ("devmap_dead_symbols", "dead"),
-    ("devmap_skeleton", "skeleton"),
-    ("devmap_clones", "clones"),
-    ("devmap_preview", "preview"),
-    ("devmap_explore", "explore"),
-    ("devmap_literals", "literals"),
-    ("devmap_doc_drift", "doc_drift"),
-    ("devmap_affected_tests", "affected"),
-    ("devmap_suspects", "suspects"),
-    ("devmap_blast", "blast"),
-    ("devmap_routes", "routes"),
-    ("devmap_api_impact", "api_impact"),
-    ("devmap_cypher", "cypher"),
-    ("devmap_workspace_search", "workspace_search"),
-    ("devmap_workspace_links", "workspace_links"),
-    ("devmap_federate_impact", "federate_impact"),
-];
-
-/// The declared tool names, in published order.
-///
-/// Exposed so a caller — a test, or anything else counting coverage — measures
-/// against the list this server actually publishes rather than against a number
-/// someone typed. "Nine tools were checked" is only a coverage claim if nine is
-/// read from the same array `tools/list` is built from.
-pub const TOOL_NAMES: &[&str] = &{
-    let mut names = [""; TOOLS.len()];
-    let mut index = 0;
-    while index < TOOLS.len() {
-        names[index] = TOOLS[index].0;
-        index += 1;
-    }
-    names
+pub use devmap_mcp_contract::{
+    instructions_for, with_repo_path_guidance, ToolSet, CORE_TOOL_NAMES, TOOLS, TOOL_NAMES,
 };
 
-/// The tools a server lists in `tools/list` and answers in `tools/call`.
-///
-/// A host that defers tool schemas still puts every tool's name, and the
-/// server's instructions, in each session's prompt. Measured 2026-11-29 on
-/// Claude Code 2.1.332 (benchmarks/agenttokens, PREREG.md "MCP and skills
-/// trim"): the 21 tools of that build cost 339 prompt tokens more than these
-/// 7, in every session, whether or not a tool was called. The three
-/// workspace tools have joined the full set since. The Dev Map plugin serves
-/// [`ToolSet::Core`]; `devmap mcp` serves [`ToolSet::All`] unless told
-/// otherwise, so a host registered any other way is unchanged.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ToolSet {
-    /// Every tool in [`TOOL_NAMES`].
-    #[default]
-    All,
-    /// [`CORE_TOOL_NAMES`]: the navigation questions the agent guide names,
-    /// plus status for an index that answers nothing.
-    Core,
-}
-
-/// The tools [`ToolSet::Core`] serves. Every one is in [`TOOL_NAMES`]; a test
-/// holds that.
-pub const CORE_TOOL_NAMES: &[&str] = &[
-    "devmap_status",
-    "devmap_search",
-    "devmap_ask_evidence",
-    "devmap_impact",
-    "devmap_explore",
-    "devmap_trace",
-    "devmap_affected_tests",
-];
-
-impl ToolSet {
-    /// Whether this set lists and answers `name`.
-    pub fn serves(self, name: &str) -> bool {
-        match self {
-            Self::All => TOOL_NAMES.contains(&name),
-            Self::Core => CORE_TOOL_NAMES.contains(&name),
-        }
-    }
-}
-
-fn budget_prop(default: u32) -> Value {
-    json!({
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 100_000,
-        "default": default,
-        "description": "Token budget for the answer. The response reports shown/hidden/total \
-    and whether it was truncated, so a small budget yields a short answer that still says how much \
-    it withheld."
-    })
-}
-
-/// The budget property for the one tool that spends it more than once.
-///
-/// `neighbors` hands the number it is given to the traversal once per target and
-/// once per direction, so with the declared maximum of
-/// [`devmap_query::MAX_NEIGHBOR_TARGETS`] targets a caller receives up to 32
-/// times what it asked for. That is the right *engine* behaviour — a per-target
-/// budget is what makes each entry in a fan-out individually useful, and
-/// trimming a shared budget across targets would silently starve the last ones —
-/// but it made the shared description false for this tool alone.
-///
-/// A budget is the only control an agent has over how much of its context a call
-/// will consume, so being wrong about it by 32x in the overrunning direction is
-/// not a documentation nicety. This is the same defect the `depth` default on
-/// this same tool already had: a published number that the code does not use.
-fn fan_out_budget_prop(default: u32) -> Value {
-    let fan_out = devmap_query::MAX_NEIGHBOR_TARGETS * 2;
-    json!({
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 100_000,
-        "default": default,
-        "description": format!(
-            "Token budget **per target, per direction** — not for the answer as a whole. This \
-    tool walks callers and callees separately for each target, and spends this budget on each walk, \
-    so a call over the maximum {} targets can return up to {fan_out}x the number given ({fan_out} x \
-    {default} tokens at the default). Size it by what one target's callers are worth to you, then \
-    multiply by 2x the number of targets to predict the total. Every other tool here spends its \
-    budget once.",
-            devmap_query::MAX_NEIGHBOR_TARGETS
-        )
-    })
-}
-
-fn depth_prop(default: u32) -> Value {
-    json!({
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 64,
-        "default": default,
-        "description": "Maximum traversal depth. A walk stopped by this cap sets \
-    walk_incomplete in the response — an empty result from a capped walk means 'we stopped looking', \
-    not 'nothing is there'."
-    })
-}
-
-fn confidence_prop() -> Value {
-    confidence_prop_defaulting(0.0)
-}
-
-/// The confidence property, stating a default the caller supplies.
-///
-/// Exists because `preview` is the one command whose serde default is not zero.
-/// The default is passed in rather than restated so the declaration is read from
-/// the same constant the parser applies.
-fn confidence_prop_defaulting(default: f32) -> Value {
-    json!({
-        "type": "number",
-        "minimum": 0.0,
-        "maximum": 1.0,
-        "default": default,
-        "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather \
-    than coerced."
-    })
-}
-
-/// The `tools/list` payload. Deterministic: built from literals and [`TOOLS`],
-/// with no map iteration and no dependence on process or filesystem state.
-/// The `min_rung` property: a named floor on the resolution ladder.
-///
-/// The enum is read from [`devmap_query::Rung::ALL`] rather than restated, so
-/// the names a client is offered are the names `Rung::parse` accepts —
-/// `check_constraints` refuses anything else before serde sees it, and
-/// `validate_request` refuses it again behind that. There is no `default`:
-/// absent means no floor, which is not a rung, and publishing one would make
-/// `every_published_default_is_the_default_that_is_applied` compare a floored
-/// answer with an unfloored one.
-fn rung_prop() -> Value {
-    let names: Vec<&str> = devmap_query::Rung::ALL
-        .iter()
-        .map(|rung| rung.label())
-        .collect();
-    json!({
-        "type": "string",
-        "enum": names,
-        "description": "Admit only edges at or above this rung of the resolution ladder: \
-    `deterministic` (one answer the evidence admits — same file, import binding, typed receiver), \
-    `high` (adds a unique global match), `speculative` (everything, including `AmbiguousGlobal` \
-    fan-out). Omit for no floor. Prefer this to a float `min_confidence`: the rung is the boundary \
-    the resolver states. The answer's `rungs` histogram counts the population before the cut, so \
-    `filtered_out` says how much this narrowed it. Any other name is refused, never ignored."
-    })
-}
-
-/// The `paths` property of the three ranking tools.
-///
-/// `ranking` names what is narrowed, so `devmap_search` can say it applies
-/// only with `semantic`. The bound is [`devmap_query::MAX_SCOPE_PATHS`], read
-/// rather than restated, so the published `maxItems` is the one the engine
-/// enforces.
-fn scope_paths_prop(ranking: &str) -> Value {
-    json!({
-        "type": "array",
-        "items": {"type": "string", "minLength": 1, "maxLength": 4096},
-        "minItems": 1,
-        "maxItems": devmap_query::MAX_SCOPE_PATHS,
-        "description": format!(
-            "Restrict {ranking} to files under these repository-relative path prefixes \
-    (`frontend/`, `src/app.tsx`); an absolute path inside the repository is accepted. A prefix \
-    matches at a path segment, so `frontend` does not admit `frontend2/`. Applied before ranking, so \
-    term weights and the call graph are the scope's own. A prefix that matches no indexed file is \
-    refused, never answered empty. The answer's `scope` reports the scoped and whole corpus sizes."
-        )
-    })
-}
-
-/// The `languages` property of the three ranking tools; see
-/// [`scope_paths_prop`].
-fn scope_languages_prop(ranking: &str) -> Value {
-    json!({
-        "type": "array",
-        "items": {"type": "string", "minLength": 1, "maxLength": 64},
-        "minItems": 1,
-        "maxItems": devmap_query::MAX_SCOPE_LANGUAGES,
-        "description": format!(
-            "Restrict {ranking} to files in these languages, as the index labels them \
-    (`go`, `python`, `typescript`, `tsx` — `.tsx` is its own label). Combined with `paths`, a file \
-    must satisfy both. A language no indexed file has is refused, and the refusal lists the ones \
-    there are."
-        )
-    })
-}
-
-/// Symbol kinds a name query may keep. Case is folded later; the schema
-/// accepts the spelling a caller types.
-fn scope_kinds_prop() -> Value {
-    json!({
-        "type": "array",
-        "items": {"type": "string", "minLength": 1, "maxLength": 64},
-        "minItems": 1,
-        "maxItems": devmap_query::MAX_SCOPE_KINDS,
-        "description": "Restrict the name query to these symbol kinds (`function`, `struct`, \
-    `method`). Matched ignoring case and echoed in canonical spelling. One unknown entry refuses \
-    the call and lists the known kinds. Combined with paths and languages, a symbol must pass all \
-    three. total counts only matches that pass."
-    })
-}
-
-fn singular_filter_prop(description: &str) -> Value {
-    json!({
-        "type": "string",
-        "minLength": 1,
-        "maxLength": 4096,
-        "description": description
-    })
+fn describe(cmd: &str) -> (&'static str, Value) {
+    devmap_mcp_contract::describe_command(cmd)
 }
 
 /// Fold `path` / `language` / `kind` into the plural lists serde knows.
@@ -1533,566 +1281,6 @@ fn fold_one_alias(
         Some(_) => return Err(format!("{plural} must be an array of strings")),
     }
     Ok(())
-}
-
-/// The description and input schema for one command tag.
-///
-/// The single owner of both. `tool_specs` publishes what this returns and
-/// `schema_properties` checks against what this returns, so a tool cannot
-/// advertise an argument it will not accept.
-fn describe(cmd: &str) -> (&'static str, Value) {
-    let (description, schema) = match cmd {
-        "status" => (
-            "Index health for this repository: generation id, node and edge counts, how \
-many files are pending, any degraded reason, and the build-time resolution_rate (per-language \
-attribution coverage). Call this first when another tool returns an empty or surprising answer — \
-a zero node_count means the index is not built, which is a different fact from 'the symbol does \
-not exist'. When resolution_rate is null the rate was not recorded; that is not a rate of zero.",
-            json!({"type": "object", "properties": {}, "additionalProperties": false}),
-        ),
-        "search" => (
-            "Find symbols by name. This does not find string literals; use devmap_literals \
-for a value such as an event action, IPC command or config key. Pass path, language and kind \
-(or paths, languages and kinds) to narrow a common name such as record or run. The answer's \
-scope echoes the filters that were applied, and total counts only matches that pass them.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "maxLength": 4096,
-                        "description": "Symbol name or prefix to search for."},
-                    "budget": budget_prop(2000),
-                    "semantic": {"type": "boolean", "default": false,
-                        "description": "Rank by name similarity instead of FTS prefix matching."},
-                    "path": singular_filter_prop(
-                        "One repository-relative path prefix. Same as a single entry of paths."),
-                    "paths": scope_paths_prop("the name query"),
-                    "language": singular_filter_prop(
-                        "One language, as the index labels it. Same as a single entry of languages."),
-                    "languages": scope_languages_prop("the name query"),
-                    "kind": singular_filter_prop(
-                        "One symbol kind, ignoring case (function, struct). Same as a single entry of kinds."),
-                    "kinds": scope_kinds_prop()
-                },
-                "required": ["query"],
-                "additionalProperties": false
-            }),
-        ),
-        "ask" => (
-            "Plain-language find over the call graph. Seeds with TF-IDF over symbol names \
-plus docstrings when present, then re-ranks with personalized PageRank over stored call edges. \
-Use this for a question about behaviour; use `devmap_search` (optionally with `semantic`) for \
-a name. A query that shares no terms with any name or docstring returns nothing — not the whole \
-corpus at zero. Pass `paths` / `languages` to answer from one subtree or language only. Default `min_confidence` is the deterministic rung; lower it to include weaker \
-edges. When every edge among the seeds sits below the floor, the answer is empty with a line that \
-says the matches were withheld for confidence rather than absent.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "maxLength": 4096,
-                        "description": "A plain-language question or description of behaviour."},
-                    "budget": budget_prop(2000),
-                    "min_confidence": confidence_prop_defaulting(devmap_query::ASK_DEFAULT_MIN_CONFIDENCE),
-                    "paths": scope_paths_prop("the question"),
-                    "languages": scope_languages_prop("the question")
-                },
-                "required": ["query"],
-                "additionalProperties": false
-            }),
-        ),
-        "ask_evidence" => (
-            "The `devmap_ask` answer shaped for reading, so the first reads are already done. \
-Three quarters of `budget` go to the hits, in `devmap_ask`'s order; a hit whose lines an earlier \
-hit already prints costs only its lead, so the pack holds every hit `devmap_ask` would at that \
-budget and sometimes more. A quarter goes to `related_tests`: test files that reach the implementation hits over \
-inbound call edges (depth 3), nearest first. The hits are grouped into `files` in rank \
-order. Each unit has a `role`: `test` when its file is a test path or a test runner invokes it (`#[test]`, \
-pytest `test_*`, JUnit `@Test`), else `implementation`; a file is `test` when its path is or all its \
-units are. Each file lists its `units` in line order: \
-the hit with its verbatim source, `qualified_name`, `calls` / `called_by` naming other hits joined \
-by admitted call edges at the same `min_confidence`, and `contained_in` when its lines are already \
-shown by an enclosing hit. Use it for a behaviour question in unfamiliar code; use `devmap_search` \
-for a known name. Pass `paths` / `languages` to rank within one subtree or language; \
-`related_tests` is then restricted to it too, and `scope.related_tests_outside_scope` counts what that left out.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "maxLength": 4096,
-                        "description": "A plain-language question or description of behaviour."},
-                    "budget": budget_prop(2000),
-                    "min_confidence": confidence_prop_defaulting(devmap_query::ASK_DEFAULT_MIN_CONFIDENCE),
-                    "paths": scope_paths_prop("the question"),
-                    "languages": scope_languages_prop("the question")
-                },
-                "required": ["query"],
-                "additionalProperties": false
-            }),
-        ),
-        "deps" => (
-            "What the target depends on — its outbound edges. Accepts a file path or a \
-symbol name. An empty list is complete: read `note` for the inbound edges it left out.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "target": {"type": "string", "maxLength": 4096,
-                        "description": "File path or symbol name."},
-                    "budget": budget_prop(2000),
-                    "min_confidence": confidence_prop(),
-                    "min_rung": rung_prop()
-                },
-                "required": ["target"],
-                "additionalProperties": false
-            }),
-        ),
-        "impact" => (
-            "Blast radius: what reaches the target, walked in reverse to a depth cap. Use \
-before deleting or changing a symbol. `items` mixes every hop; pass layers=true to get \
-`blast_radius` banded by distance, where depth 1 is the direct callers. `unresolved_namesakes` \
-lists call sites that name the target but were not bound to it (untyped receiver, module \
-loaded by file path) — candidates to verify, not callers. A result carrying walk_incomplete \
-is a partial blast radius, not a complete one. `layers` and `min_rung` are refused together: the \
-distance bands are walked without a rung floor, so honouring both would return two halves that \
-describe different graphs.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "target": {"type": "string", "maxLength": 4096,
-                        "description": "File path or symbol name."},
-                    "budget": budget_prop(2000),
-                    "depth": depth_prop(3),
-                    "min_rung": rung_prop(),
-                    "layers": {"type": "boolean", "default": false,
-                        "description": "Also band the reached symbols by hop distance \
-            (`blast_radius.layers`). The budget is split between the bands and the edge list."}
-                },
-                "required": ["target"],
-                "additionalProperties": false
-            }),
-        ),
-        "trace" => (
-            "Forward call paths from a symbol, or the paths between two symbols when 'to' \
-is supplied.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "from": {"type": "string", "maxLength": 4096,
-                        "description": "Origin symbol or file."},
-                    "to": {"type": "string", "maxLength": 4096,
-                        "description": "Optional destination; when set, returns paths between the two."},
-                    "budget": budget_prop(2000),
-                    "depth": depth_prop(3),
-                    "min_rung": rung_prop()
-                },
-                "required": ["from"],
-                "additionalProperties": false
-            }),
-        ),
-        "neighbors" => (
-            "Callers and callees for up to 16 targets in one exchange. Prefer this over \
-separate dependencies+impact calls: it is one round trip and it detects when the index moved \
-underneath the answer.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "targets": {
-                        "type": "array",
-                        "items": {"type": "string", "maxLength": 4096},
-                        "minItems": 1,
-                        "maxItems": devmap_query::MAX_NEIGHBOR_TARGETS,
-                        "description": "Symbols or file paths. More than the maximum is refused, never silently trimmed."
-                    },
-                    // Not `budget_prop`: this is the one tool that spends the
-                    // budget more than once, and the shared description says it
-                    // is spent once.
-                    "budget": fan_out_budget_prop(2000),
-                    // 3, not 1. `IpcCommand::Neighbors::depth` carries
-                    // `#[serde(default = "default_depth")]`, and that function
-                    // returns 3. Declaring 1 told an agent it had asked for
-                    // immediate neighbours while handing it a three-hop
-                    // transitive closure — and an agent that read the schema,
-                    // saw the default it wanted, and therefore omitted the
-                    // field could not get the answer the schema described.
-                    "depth": depth_prop(3),
-                    "min_confidence": confidence_prop(),
-                    "min_rung": rung_prop()
-                },
-                "required": ["targets"],
-                "additionalProperties": false
-            }),
-        ),
-        "dead" => (
-            "Dead-symbol candidates with per-row confidence — not one flat delete list. \
-0.9 means no inbound evidence after the call walk *and* a language that has earned the confident \
-tier against its labelled fixture and corpus record; any other language's would-be 0.9 row is \
-published at 0.4 with a reason starting `confident_tier_unproven`. `only_ambiguous_callers`, \
-unresolved-namesake, `external_supertype` / `object_literal_member` (something outside the graph \
-may call it by name) and `exported_unreferenced` (an export the manifest or the language proves \
-module-private) rows sit at 0.4 \
-(unconfirmed); each 0.4 row's `evidence` counts the unbound sites naming it and gives the first \
-`first_path`/`first_line` to check. `excluded` counts, per language, the uncalled symbols never \
-examined — spared by visibility (`not_examined`) or by a recorded reason (`exempt`, `by_reason`) — \
-so a short list over a mostly-exported corpus is not read as no dead code. \
-`NoNamesake` sites are explained gaps in the unresolved ledger, not dead findings. \
-Read `walk_incomplete` before treating an empty or short list as complete; a partial \
-corpus caps findings below the confident tier. `items` comes from a one-hop inbound join, which \
-cannot see a subsystem whose functions only call each other; `dead_clusters` is the component \
-pass that can — groups of symbols reached by nothing outside the group. An empty \
-`dead_clusters` is a finding (the pass ran and found none); an absent one means it was not \
-measured, and `dead_clusters_incomplete` says why when the pass refused. \
-`dead_clusters_truncated` counts clusters the producer's cap left out. Always pass `repo_path`.",
-            json!({
-                "type": "object",
-                "properties": {"budget": budget_prop(2000)},
-                "additionalProperties": false
-            }),
-        ),
-        "skeleton" => (
-            "Definitions in one file as signature plus span — never the body. When a \
-signature was not extracted the span is still returned and the row says so. An empty file \
-and a path the index does not contain are different envelopes (`presence`: `indexed`, \
-`empty`, `not_in_index`). Always pass `repo_path`.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "file": {"type": "string", "maxLength": 4096,
-                        "description": "Repository-relative path, or an absolute path under the indexed root."},
-                    "budget": budget_prop(2000)
-                },
-                "required": ["file"],
-                "additionalProperties": false
-            }),
-        ),
-        "clones" => (
-            "Duplicate and structurally similar code groups.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "budget": budget_prop(2000),
-                    "kind": {"type": "string", "enum": ["exact", "structural"],
-                        "description": "Restrict to one clone kind. Omit for both."},
-                    "min_nodes": {"type": "integer", "minimum": 1,
-                        "description": "Ignore groups whose members are smaller than this AST node count."},
-                    "path": {"type": "string", "minLength": 1, "maxLength": 4096,
-                        "description": "Repository-relative file or directory (an absolute path under the \
-indexed root is read as the relative path it denotes): only the groups holding a symbol from it, each \
-with every member listed. Omit for the whole corpus. Refused, never answered empty: a path naming the \
-whole repository, a `..` component, an absolute path outside the root, and a path no indexed file is \
-under."}
-                },
-                "additionalProperties": false
-            }),
-        ),
-        "preview" => (
-            "Speculative edit preview: given replacement content for a file, report which \
-callers the edit would break before it is written. Reads the index and the supplied content; \
-writes nothing.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "file": {"type": "string", "maxLength": 4096,
-                        "description": "Repository-relative path of the file being edited."},
-                    "content": {"type": "string",
-                        "description": "Proposed full replacement content for that file."},
-                    "budget": budget_prop(2000),
-                    // Read from the constant the parser uses, not restated.
-                    // `IpcCommand::Preview::min_confidence` defaults to
-                    // `PREVIEW_CALLER_MIN_CONFIDENCE`, and this is the "which
-                    // callers would my edit break" tool: declaring the filter
-                    // off while it silently drops every caller below the
-                    // threshold turns a shortened breakage list into "this edit
-                    // breaks nothing".
-                    "min_confidence": confidence_prop_defaulting(
-                        devmap_query::PREVIEW_CALLER_MIN_CONFIDENCE
-                    )
-                },
-                "required": ["file", "content"],
-                "additionalProperties": false
-            }),
-        ),
-        "explore" => (
-            "Definitions matching a name, each with its source, its callers, its callees and a layered blast radius — the whole neighbourhood in one call. Pass path, language and kind (or paths, languages and kinds) to narrow a common name. scope echoes the filters, and definitions.total counts only matches that pass them. Name search does not find string literals; use devmap_literals for those. Prefer this over search followed by dependencies and impact: it is one round trip, and the budget division across the four parts is reported in `budget`.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "maxLength": 4096,
-                        "description": "Symbol name or fragment to explore around."},
-                    "path": singular_filter_prop(
-                        "One repository-relative path prefix. Same as a single entry of paths."),
-                    "paths": scope_paths_prop("the name query"),
-                    "language": singular_filter_prop(
-                        "One language, as the index labels it. Same as a single entry of languages."),
-                    "languages": scope_languages_prop("the name query"),
-                    "kind": singular_filter_prop(
-                        "One symbol kind, ignoring case. Same as a single entry of kinds."),
-                    "kinds": scope_kinds_prop(),
-                    // Bound and default both read from the parser's own
-                    // constants: 20 is `protocol::default_explore_limit`, and
-                    // the maximum is the value `validate_request` refuses above.
-                    "limit": {"type": "integer", "minimum": 1,
-                        "maximum": crate::protocol::MAX_EXPLORE_LIMIT, "default": 20,
-                        "description": "Maximum definitions to expand. Echoed in the response so a \
-            short list is attributable to the cap rather than to the index."},
-                    // Not `budget_prop`: this budget is divided across four
-                    // parts rather than spent once, and the shared description
-                    // says it is spent once.
-                    "budget": {
-                        "type": "integer", "minimum": 1, "maximum": 100_000,
-                        "default": devmap_query::Budget::EXPLORE,
-                        "description": "Token budget for the whole answer, divided across \
-            definitions, both edge directions and the blast radius. The division actually used is reported in \
-            the response's `budget`."
-                    },
-                    "depth": depth_prop(3),
-                    "min_confidence": confidence_prop()
-                },
-                "required": ["query"],
-                "additionalProperties": false
-            }),
-        ),
-        "affected" => (
-            "Test files reachable through the inbound blast radius of some symbols — which tests to run for a change. Ranked nearest-first, so a budget-trimmed list keeps the tests closest to the change. Targets that match nothing are named in the response rather than dropped, because a target that resolved to nothing and a target with no tests are different facts.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "targets": {
-                        "type": "array",
-                        "items": {"type": "string", "maxLength": 4096},
-                        "minItems": 1,
-                        // Declared because it is enforced: `validate_request`
-                        // refuses a longer list rather than trimming it.
-                        "maxItems": devmap_query::MAX_NEIGHBOR_TARGETS,
-                        "description": "Symbols or file paths the change touches. More than the \
-            maximum is refused, never silently trimmed."
-                    },
-                    "budget": budget_prop(2000),
-                    "depth": depth_prop(3),
-                    "min_confidence": confidence_prop()
-                },
-                "required": ["targets"],
-                "additionalProperties": false
-            }),
-        ),
-        "suspects" => (
-            "Which commits since a known-good revision could have caused a symptom. Runs the graph first and git second: the symptom names a symbol, the graph names everything that symbol transitively *depends on*, and only the byte spans of those symbols are blamed — a file's other lines cannot have caused this failure. The direction is deliberate and is the opposite of `devmap_blast`: a symptom is caused by its own body or by what it calls, never by its callers. An empty `suspects` with `complete: true` is a finding; with `complete: false` it is not, and `unavailable` says what could not be examined.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "symptom": {"type": "string", "maxLength": 4096,
-                        "description": "A symbol name, a `file::symbol` node id, or a file path."},
-                    "since": {"type": "string", "maxLength": 4096,
-                        "description": "The last known-good revision. Commits after it are the \
-            candidates. An empty value is refused rather than read as all of history."},
-                    "depth": depth_prop(dc_regress::DEFAULT_CONE_DEPTH)
-                },
-                "required": ["symptom", "since"],
-                "additionalProperties": false
-            }),
-        ),
-        "blast" => (
-            "What a change affects: the symbols, files, modules and test files downstream of the lines it touched. The mirror of `devmap_suspects` — this walks **inbound** call edges, because a change breaks what calls it, never what it calls. The post-image is always the revision the index was built at, since that is the only content the graph's byte offsets describe. Changed lines that land in no symbol — imports, top-level constants, attributes, macro invocations — are reported in `unattributed` and make `complete` false: a change to a module's central constant must never read as a change that affects nothing. For an uncommitted buffer use `devmap_preview` instead.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "since": {"type": "string", "maxLength": 4096,
-                        "description": "The revision the change is measured from; the change is \
-            everything between it and the indexed head. Give this or `at`, never both."},
-                    "at": {"type": "string", "maxLength": 4096,
-                        "description": "An explicit location instead of a diff: `path:start-end`, \
-            `path:line`, or a bare `path` for the whole file, read at the indexed head. For \"what depends on \
-            the line I am looking at\". Give this or `since`, never both."},
-                    "depth": depth_prop(dc_regress::DEFAULT_BLAST_DEPTH)
-                },
-                // Neither is required by the schema because exactly one is:
-                // JSON Schema can express that with `oneOf`, but a client that
-                // does not evaluate `oneOf` would then send both and get a
-                // server refusal it could not have predicted. The refusal is
-                // stated in both descriptions and enforced in `dispatch`.
-                "additionalProperties": false
-            }),
-        ),
-        "routes" => (
-            "HTTP routes the index holds, each with its handlers, its middleware, and the client call sites that reach it. Routes come from route nodes (Express, Go routers, Flask/FastAPI, Django, Axum); client call sites from a bounded pattern scan of the files the graph names, so read `scan.complete` before treating an empty `consumers` list as 'nothing calls this route'. `middleware` is null where no producer ran for the route's framework (Flask, FastAPI, Django, Axum) — unknown, never none — and a list in run order where one did (Express, Go), each entry's `symbol.resolution` saying whether it bound to a repository symbol. `capabilities` carries the counts behind every null. `count` is every route the graph holds; `total` is what the filter kept and `shown` what fit the budget.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "filter": {"type": "string", "maxLength": 4096,
-                        "description": "Only routes whose path or id contains this, or whose path \
-            matches it with parameters normalised (`/users/:id` matches `/users/42`)."},
-                    "budget": budget_prop(2000)
-                },
-                "additionalProperties": false
-            }),
-        ),
-        "api_impact" => (
-            "What changing one HTTP route reaches: the client call sites that hit it, the response keys they read that its handler does not return, its middleware, and a risk band with its reason. `found: false` means no route matched the name — a different fact from a route nothing calls, which is `found: true` with no consumers. The risk band is `unknown`, never `none`, whenever the handler source or the scan could not be read in full.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "route": {"type": "string", "minLength": 1, "maxLength": 4096,
-                        "description": "The route path (`/api/users/:id`) or its `VERB /path` id."}
-                },
-                "required": ["route"],
-                "additionalProperties": false
-            }),
-        ),
-        "cypher" => (
-            "A small openCypher subset over the call graph, for questions by edge kind that the other tools do not ask: `MATCH (a)-[r:calls|imports|routes_to|registers|…]->(b) WHERE … RETURN a, b LIMIT n`, with `contains(a.name, '…')` and `starts with(b.path, '…')` joined by `AND`. Anything outside the subset — another clause, an unknown relationship type, a WHERE term it cannot evaluate — is refused as an error, never answered with every row. The answer carries `shown` and `total`, and `limit_capped` when a LIMIT above the ceiling was cut.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "minLength": 1, "maxLength": 4096,
-                        "description": "The query, e.g. `MATCH (a)-[r:registers]->(b) RETURN a, b`."},
-                    "limit": {"type": "integer", "minimum": 1,
-                        "maximum": devmap_query::cypher::MAX_ROW_LIMIT,
-                        "default": crate::protocol::DEFAULT_CYPHER_LIMIT,
-                        "description": "Rows to return when the query states no LIMIT."}
-                },
-                "required": ["query"],
-                "additionalProperties": false
-            }),
-        ),
-        "workspace_search" => (
-            "Search every repository this repository's own workspace registry declares (`devmap workspace add` writes it), ranked across all of them. The one family of tools that reads outside the calling repository: only the repositories its registry names, each store opened read-only and guarded, roots confined to this repository's directory when Git tracks the registry. `registry_root` names whose registry was read; every item carries `repository.root`. Read `unavailable` before treating a missing repository's silence as 'no match' — a refused store, an unreadable one, or one the call's time budget did not reach is listed there with the reason, and `complete` is false. `stale` names repositories whose index is behind their tree. No registry is an error, never an empty answer.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "minLength": 1, "maxLength": 4096,
-                        "description": "Symbol name or prefix, as for `devmap_search`."},
-                    "budget": budget_prop(2000)
-                },
-                "required": ["query"],
-                "additionalProperties": false
-            }),
-        ),
-        "workspace_links" => (
-            "Candidate links between the repositories this repository's own workspace registry declares: an import in one that another declares the module for (a go.mod module path, a Python package, a package.json name) or reaches through a Cargo `path` dependency, and strings naming another repository's Metal entry point. Candidates with evidence, not resolved edges — `evidence_tiers` says what each kind proves. Every link carries `from_repository` and `to_repository` with their roots. `total` is every candidate and `shown` what `limit` kept. `unavailable` names each repository whose imports were not examined, and why.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "limit": {"type": "integer", "minimum": 1,
-                        "maximum": crate::workspace_tools::MAX_WORKSPACE_ROWS,
-                        "default": crate::workspace_tools::DEFAULT_WORKSPACE_ROWS,
-                        "description": "Links to return; `total` still counts all of them."}
-                },
-                "additionalProperties": false
-            }),
-        ),
-        "federate_impact" => (
-            "Where the repositories in this repository's own workspace registry use a symbol: which declare it, and the imports, calls and references to it elsewhere, each with a confidence and the evidence for it. A call is proven (0.85-0.90) only when its file imports the package or module that holds a definition; an import of the defining repository that misses the defining module is the lower `defining_repo_*` tier (0.6), and a bare name match is a namesake (0.45-0.5) — `evidence_tiers` spells them out. Every hit carries `repository.root`. Read `unavailable` and `walk_incomplete_reasons` before treating an empty `hits` as unused.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "symbol": {"type": "string", "minLength": 1, "maxLength": 4096,
-                        "description": "Exported symbol, bare or qualified (`CalculateTotal`, `pkg::Foo`)."},
-                    "source_repo": {"type": "string", "maxLength": 4096,
-                        "description": "The registered repository to treat as the symbol's origin. \
-            Absent, every registered repository is searched for definitions."},
-                    "limit": {"type": "integer", "minimum": 1,
-                        "maximum": crate::workspace_tools::MAX_WORKSPACE_ROWS,
-                        "default": crate::workspace_tools::DEFAULT_WORKSPACE_ROWS,
-                        "description": "Hits to return; `total` still counts all of them."}
-                },
-                "required": ["symbol"],
-                "additionalProperties": false
-            }),
-        ),
-        "literals" => (
-            "Where a string constant is written. Matches the literal text, not a symbol name. \
-By default the value contains the query anywhere, so sky-time matches --sky-time and session. \
-matches session.spawn; pass exact for equality. Comparison is \
-case-sensitive. Each site is the file, the 1-based line, the value, and the enclosing \
-qualified symbol. A Rust module-level const's value is also reported at each use of that \
-const. Budgeted: read shown, hidden and total. walk_incomplete means the page cap cut the \
-read before the budget did.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "minLength": 1, "maxLength": 4096,
-                        "description": "The literal text. Matched anywhere in a value unless exact is true."},
-                    "exact": {"type": "boolean", "default": false,
-                        "description": "Require equality instead of a substring match."},
-                    "budget": budget_prop(2000)
-                },
-                "required": ["query"],
-                "additionalProperties": false
-            }),
-        ),
-        "doc_drift" => (
-            "Markdown documentation that references code which no longer exists or has moved. \
-Deterministic, no model: links, backticked paths (with :N line suffixes) and symbol-shaped names \
-in the indexed Markdown files are resolved against the latest generation and the working tree. \
-Findings are missing_file, line_out_of_range, missing_anchor, symbol_moved and missing_symbol, \
-each with the doc, the 1-based line and the reference. Ambiguous spans (plain words, ALL_CAPS, \
-flags) are counted under skipped and never checked. Read walk_incomplete before treating an \
-empty findings list as clean, and available before anything else: false means no generation \
-exists and nothing was checked.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "paths": {
-                        "type": "array",
-                        "items": {"type": "string", "maxLength": 4096},
-                        "maxItems": crate::protocol::MAX_DOC_DRIFT_PREFIXES,
-                        "description": "Repo-relative Markdown files or directory prefixes to scan. Omit for every indexed Markdown file."
-                    },
-                    "exclude": {
-                        "type": "array",
-                        "items": {"type": "string", "maxLength": 4096},
-                        "maxItems": crate::protocol::MAX_DOC_DRIFT_PREFIXES,
-                        "description": "Repo-relative prefixes to leave out."
-                    },
-                    "default_excludes": {"type": "boolean", "default": true,
-                        "description": "Leave out docs/archive, which records what was true then, unless a path names something inside it. False scans it too. The report names the exclusion in default_excludes when it applied."},
-                    "budget": budget_prop(2000)
-                },
-                "additionalProperties": false
-            }),
-        ),
-        other => unreachable!("command tag {other} has no schema"),
-    };
-    (description, with_repo_scope_args(schema))
-}
-
-fn repo_scope_arg_schema() -> Value {
-    json!({
-        "type": "string",
-        "description": "Absolute path to the git repository this call is about. \
-    Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call \
-    and check `repository.root` in the answer.",
-        "minLength": 1,
-        "maxLength": 4096
-    })
-}
-
-fn with_repo_scope_args(mut schema: Value) -> Value {
-    let Some(object) = schema.as_object_mut() else {
-        return schema;
-    };
-    let properties = object.entry("properties").or_insert_with(|| json!({}));
-    if let Some(properties) = properties.as_object_mut() {
-        let spec = repo_scope_arg_schema();
-        properties.insert("repo_path".into(), spec.clone());
-        let mut alias = spec;
-        if let Some(description) = alias.get_mut("description") {
-            *description = json!("Alias of repo_path.");
-        }
-        properties.insert("root".into(), alias);
-    }
-    schema
-}
-
-/// Tool prose that a host may cache independently of `inputSchema`.
-///
-/// Cursor has been measured serving an empty `devmap_status` schema after a
-/// binary upgrade. The argument still exists; a description that names it is
-/// the one field that still reaches the model when the property list does not.
-fn with_repo_path_guidance(description: &str) -> String {
-    if description.contains("repo_path") {
-        description.to_string()
-    } else {
-        format!(
-            "{description} Always pass `repo_path` with the absolute repository path and check `repository.root` in the answer — Cursor shares one process across tabs."
-        )
-    }
 }
 
 /// The budget envelope every ranked answer is wrapped in.
@@ -2990,10 +2178,12 @@ pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcComman
     // so the promise and the enforcement cannot disagree.
     let (_, schema) = describe(cmd);
     let known = schema_properties(name);
+    // `root` is omitted from published schemas in favour of `repo_path`, but
+    // kept as a silent runtime fallback in `devmap-serve` for legacy callers.
     let mut unknown: Vec<&str> = object
         .keys()
         .map(String::as_str)
-        .filter(|key| !known.iter().any(|known| known == key))
+        .filter(|key| *key != "root" && !known.iter().any(|known| known == key))
         .collect();
     if !unknown.is_empty() {
         // Sorted: the message is compared in tests and read by an agent, and
@@ -3041,7 +2231,12 @@ pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcComman
     // indistinguishable from "these symbols have no callers or callees".
     if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
         for (key, value) in object.iter() {
-            let Some(rules) = properties.get(key) else {
+            let rules_key = if key == "root" {
+                "repo_path"
+            } else {
+                key.as_str()
+            };
+            let Some(rules) = properties.get(rules_key) else {
                 continue;
             };
             if let Err(reason) = check_constraints(key, value, rules) {
@@ -3216,7 +2411,7 @@ fn negotiate(requested: Option<&str>) -> &'static str {
     }
 }
 
-fn initialize_result(params: Option<&Value>) -> Value {
+fn initialize_result(params: Option<&Value>, tool_set: ToolSet) -> Value {
     let requested = params
         .and_then(|p| p.get("protocolVersion"))
         .and_then(Value::as_str);
@@ -3231,7 +2426,7 @@ fn initialize_result(params: Option<&Value>) -> Value {
             "tools": {"listChanged": true}
         },
         "serverInfo": server_info(),
-        "instructions": INSTRUCTIONS
+        "instructions": instructions_for(tool_set)
     })
 }
 
@@ -3445,11 +2640,11 @@ pub fn tools_list_changed_notification() -> Value {
 /// tells a client that supports both eras to probe with `server/discover`
 /// *before any other request*, so refusing it there would make this server look
 /// legacy to every modern client that followed the specification.
-fn discover_result() -> Value {
+fn discover_result(tool_set: ToolSet) -> Value {
     json!({
         "supportedVersions": MODERN_PROTOCOL_VERSIONS,
         "capabilities": {"tools": {"listChanged": true}},
-        "instructions": INSTRUCTIONS,
+        "instructions": instructions_for(tool_set),
         // Required fields: `DiscoverResult` extends `CacheableResult`. Whether a
         // given client reads them is a property of that client's revision, not a
         // reason to omit them.
@@ -3457,21 +2652,6 @@ fn discover_result() -> Value {
         "cacheScope": "private"
     })
 }
-
-/// Guidance handed to the model on connect. One copy, used by both eras.
-///
-/// Every session pays for this text whether or not it calls a tool, so it
-/// carries only the rules a call cannot work without: the repository scope
-/// (Cursor shares one process across tabs), the budget fields, the unbuilt
-/// index, and the gap rule. Which tool answers which question is in each
-/// tool's own description. The previous text cost 203 more prompt tokens per
-/// session on Claude Code 2.1.332 (benchmarks/agenttokens, PREREG.md "MCP and
-/// skills trim").
-const INSTRUCTIONS: &str = "DevMap answers code-structure questions from a local index. Pass \
-the absolute `repo_path` on every devmap_* call and check `repository.root` in the answer: \
-Cursor shares one process across workspace tabs. Check `truncated` and `walk_incomplete` \
-before reading an empty list as absence; if every answer is empty, call devmap_status. When \
-DevMap cannot answer, record a gap rather than switching tools.";
 
 /// Run one JSON-RPC method against the store.
 ///
@@ -4478,7 +3658,7 @@ server also serves {}.",
             ));
         }
         "initialize" => {
-            let result = initialize_result(params.as_ref());
+            let result = initialize_result(params.as_ref(), store.tool_set());
             store.set_client_has_roots(client_advertises_roots(params.as_ref()));
             result
         }
@@ -4492,7 +3672,7 @@ server also serves {}.",
         // `roots/list` answer arrives. `serve_streams` re-sends `roots/list`.
         "notifications/roots/list_changed" => json!({}),
         "ping" => json!({}),
-        "server/discover" => discover_result(),
+        "server/discover" => discover_result(store.tool_set()),
         "tools/list" => list_tools(params.as_ref(), store.tool_set())?,
         "tools/call" => call_tool(store, params, cancel).await?,
         other => {
@@ -6079,5 +5259,103 @@ mod cache_open_stat_and_poison_tests {
         let after_mid = slot.get().expect("fresh store after recover_from_poison");
         assert!(!Arc::ptr_eq(&before_mid, &after_mid));
         assert!(!after_mid.is_poisoned());
+    }
+
+    #[test]
+    fn contract_schema_bounds_match_live_engine_constants() {
+        let schema = |name: &str| {
+            devmap_mcp_contract::tool_input_schema(name)
+                .unwrap_or_else(|| panic!("missing contract schema for {name}"))
+        };
+        assert_eq!(
+            schema("devmap_neighbors")["properties"]["targets"]["maxItems"],
+            json!(devmap_query::MAX_NEIGHBOR_TARGETS)
+        );
+        assert_eq!(
+            schema("devmap_affected_tests")["properties"]["targets"]["maxItems"],
+            json!(devmap_query::MAX_NEIGHBOR_TARGETS)
+        );
+        assert_eq!(
+            schema("devmap_search")["properties"]["paths"]["maxItems"],
+            json!(devmap_query::MAX_SCOPE_PATHS)
+        );
+        assert_eq!(
+            schema("devmap_search")["properties"]["languages"]["maxItems"],
+            json!(devmap_query::MAX_SCOPE_LANGUAGES)
+        );
+        assert_eq!(
+            schema("devmap_search")["properties"]["kinds"]["maxItems"],
+            json!(devmap_query::MAX_SCOPE_KINDS)
+        );
+        assert_eq!(
+            schema("devmap_ask")["properties"]["min_confidence"]["default"],
+            json!(devmap_query::ASK_DEFAULT_MIN_CONFIDENCE)
+        );
+        assert_eq!(
+            schema("devmap_ask_evidence")["properties"]["min_confidence"]["default"],
+            json!(devmap_query::ASK_DEFAULT_MIN_CONFIDENCE)
+        );
+        assert_eq!(
+            schema("devmap_preview")["properties"]["min_confidence"]["default"],
+            json!(devmap_query::PREVIEW_CALLER_MIN_CONFIDENCE)
+        );
+        assert_eq!(
+            schema("devmap_explore")["properties"]["limit"]["maximum"],
+            json!(crate::protocol::MAX_EXPLORE_LIMIT)
+        );
+        assert_eq!(
+            schema("devmap_explore")["properties"]["budget"]["default"],
+            json!(devmap_query::Budget::EXPLORE)
+        );
+        assert_eq!(
+            schema("devmap_cypher")["properties"]["limit"]["maximum"],
+            json!(devmap_query::cypher::MAX_ROW_LIMIT)
+        );
+        assert_eq!(
+            schema("devmap_cypher")["properties"]["limit"]["default"],
+            json!(crate::protocol::DEFAULT_CYPHER_LIMIT)
+        );
+        assert_eq!(
+            schema("devmap_doc_drift")["properties"]["paths"]["maxItems"],
+            json!(crate::protocol::MAX_DOC_DRIFT_PREFIXES)
+        );
+        assert_eq!(
+            schema("devmap_suspects")["properties"]["depth"]["default"],
+            json!(dc_regress::DEFAULT_CONE_DEPTH)
+        );
+        assert_eq!(
+            schema("devmap_blast")["properties"]["depth"]["default"],
+            json!(dc_regress::DEFAULT_BLAST_DEPTH)
+        );
+        assert_eq!(
+            schema("devmap_workspace_links")["properties"]["limit"]["maximum"],
+            json!(crate::workspace_tools::MAX_WORKSPACE_ROWS)
+        );
+        assert_eq!(
+            schema("devmap_workspace_links")["properties"]["limit"]["default"],
+            json!(crate::workspace_tools::DEFAULT_WORKSPACE_ROWS)
+        );
+        let rungs: Vec<&str> = devmap_query::Rung::ALL.iter().map(|r| r.label()).collect();
+        assert_eq!(
+            schema("devmap_dependencies")["properties"]["min_rung"]["enum"],
+            json!(rungs)
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_and_discover_serve_toolset_aware_production_instructions() {
+        for tool_set in [super::ToolSet::All, super::ToolSet::Core] {
+            let slot = Arc::new(StoreSlot::new("unused").with_tool_set(tool_set));
+            let init = super::handle_method(&slot, "initialize", None)
+                .await
+                .expect("initialize");
+            let discover = super::handle_method(&slot, "server/discover", None)
+                .await
+                .expect("server/discover");
+            let expected = super::instructions_for(tool_set);
+            assert_eq!(init["instructions"], json!(expected));
+            assert_eq!(discover["instructions"], json!(expected));
+            assert!(!expected.contains("record a gap rather than switching tools"));
+        }
     }
 }
