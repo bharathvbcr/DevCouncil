@@ -21,7 +21,8 @@
     "rust_free_self": 91,
     "rust_non_self": 46,
     "swift": 80,
-    "kotlin": 60
+    "kotlin": 60,
+    "c": 60
   },
   "recall_targets_percent": {
     "go": 95,
@@ -30,7 +31,8 @@
     "rust_free_self": 95,
     "rust_non_self": 75,
     "swift": 90,
-    "kotlin": 85
+    "kotlin": 85,
+    "c": 85
   },
   "_comment_must_include": "A record row counts only when measured by a DevMap that contains every commit below: S2 (bare-name rung only with no other evidence, AmbiguousGlobal ledger-only) and the merge of each language lane. The runner refuses to run otherwise and stamps the list into each measurement as includes_commits; a row without it is reported stale in record.json open_gates.",
   "record_must_include": [

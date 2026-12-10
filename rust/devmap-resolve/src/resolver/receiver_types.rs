@@ -983,18 +983,30 @@ impl Resolver {
         None
     }
 
-    pub(super) fn admissible_nominal_type(raw: &str) -> Option<String> {
-        let mut s = raw.trim();
+    fn strip_type_prefixes(mut s: &str) -> &str {
         loop {
+            s = s.trim();
             let next = s
                 .strip_prefix('&')
                 .or_else(|| s.strip_prefix('*'))
-                .or_else(|| s.strip_prefix("mut "));
+                .or_else(|| {
+                    ["mut", "const", "struct", "class", "union", "enum"]
+                        .into_iter()
+                        .find_map(|kw| {
+                            s.strip_prefix(kw)
+                                .filter(|rest| rest.starts_with(char::is_whitespace))
+                        })
+                });
             match next {
                 Some(rest) => s = rest.trim_start(),
                 None => break,
             }
         }
+        s.trim_end_matches(['*', '&']).trim_end()
+    }
+
+    pub(super) fn admissible_nominal_type(raw: &str) -> Option<String> {
+        let s = Self::strip_type_prefixes(raw);
         // A deref-transparent wrapper is not a generic this needs to refuse:
         // `shared_ptr<Service>` *is* a `Service` as far as member access goes.
         //
@@ -1011,7 +1023,8 @@ impl Resolver {
         // two enforcement points cannot come to disagree about which wrappers
         // are transparent. `Vec<Service>` is still refused here, exactly as
         // before, because `Vec` is not in that list.
-        s = devmap_extract::deref::strip_deref_transparent(s);
+        let s = devmap_extract::deref::strip_deref_transparent(s);
+        let s = Self::strip_type_prefixes(s);
         // A Rust trait object or opaque type, `dyn Render` / `impl Render`: the
         // value is "some Render", so the trait is the type a method on it is
         // looked up in — which reaches the trait's declaration of the method,

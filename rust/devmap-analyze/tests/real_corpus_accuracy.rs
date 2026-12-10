@@ -73,7 +73,7 @@ const HIGH_MILLIS: i64 = 900;
 const UNIQUE_GLOBAL_PRECISION_FLOOR: f64 = 0.95;
 
 /// The recall keys `corpora.json` must carry, floor and target alike.
-const RECALL_KEYS: [&str; 7] = [
+const RECALL_KEYS: [&str; 8] = [
     "go",
     "python",
     "typescript",
@@ -81,13 +81,14 @@ const RECALL_KEYS: [&str; 7] = [
     "rust_non_self",
     "swift",
     "kotlin",
+    "c",
 ];
 
 /// The lowest each recall *floor* (the E3 baseline: today's measurement minus
 /// two points) may ever be. A language card raises its floor in its own
 /// change; nothing lowers one. Lowering `corpora.json` below this fails
 /// `no_recall_floor_or_card_target_is_ever_lowered`.
-const MIN_RECALL_FLOORS_PERCENT: [(&str, f64); 7] = [
+const MIN_RECALL_FLOORS_PERCENT: [(&str, f64); 8] = [
     ("go", 95.0),
     ("python", 78.0),
     ("typescript", 67.0),
@@ -95,11 +96,12 @@ const MIN_RECALL_FLOORS_PERCENT: [(&str, f64); 7] = [
     ("rust_non_self", 46.0),
     ("swift", 80.0),
     ("kotlin", 60.0),
+    ("c", 60.0),
 ];
 
 /// The recall each language card claims (audit 2026-10-13). These are gated
 /// absolutely: below target, or unmeasured, fails.
-const MIN_RECALL_TARGETS_PERCENT: [(&str, f64); 7] = [
+const MIN_RECALL_TARGETS_PERCENT: [(&str, f64); 8] = [
     ("go", 95.0),
     ("python", 88.0),
     ("typescript", 85.0),
@@ -107,6 +109,7 @@ const MIN_RECALL_TARGETS_PERCENT: [(&str, f64); 7] = [
     ("rust_non_self", 75.0),
     ("swift", 90.0),
     ("kotlin", 85.0),
+    ("c", 85.0),
 ];
 
 fn accuracy_root() -> PathBuf {

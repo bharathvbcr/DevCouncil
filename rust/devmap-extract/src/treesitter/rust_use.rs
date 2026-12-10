@@ -1590,7 +1590,7 @@ pub(super) fn c_param_name(node: Node, source: &str, depth: usize) -> Option<Str
 
 /// Bare type name for a C-family parameter type, unwrapping pointers and
 /// references so `S *` / `S&` / `const S` dispatch on `S`.
-pub(super) fn c_type_name(node: Node, source: &str, depth: usize) -> Option<String> {
+pub(crate) fn c_type_name(node: Node, source: &str, depth: usize) -> Option<String> {
     if depth > 16 {
         return None;
     }
@@ -1600,8 +1600,10 @@ pub(super) fn c_type_name(node: Node, source: &str, depth: usize) -> Option<Stri
             (!text.is_empty()).then_some(text)
         }
         "type_descriptor" | "qualified_identifier" | "scoped_type_identifier" => {
-            if let Some(name) = get_child_text(node, "name", source).filter(|n| !n.is_empty()) {
-                return Some(name);
+            if let Some(name_node) = node.child_by_field_name("name") {
+                if let Some(name) = c_type_name(name_node, source, depth + 1) {
+                    return Some(name);
+                }
             }
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {

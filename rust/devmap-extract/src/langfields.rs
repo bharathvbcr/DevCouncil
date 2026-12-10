@@ -89,10 +89,17 @@ pub(crate) fn extract_field_type(
     let java_binding =
         lang == "java" && node.kind() != "field_declaration" && !java_is_record_component(node);
     let enclosing = if matches!(lang, "c" | "cpp" | "cuda") {
-        let owner = crate::treesitter::c_enclosing_type(node, source)?;
-        match crate::treesitter::c_enclosing_namespace(node, source) {
-            Some(ns) => format!("{file_symbol_name}::{ns}.{owner}"),
-            None => format!("{file_symbol_name}::{owner}"),
+        if node.kind() == "declaration" {
+            if !c_is_in_function(node) {
+                return None;
+            }
+            crate::langcalls::scope::enclosing_emitted_symbol(node, source, lang, file_symbol_name)?
+        } else {
+            let owner = crate::treesitter::c_enclosing_type(node, source)?;
+            match crate::treesitter::c_enclosing_namespace(node, source) {
+                Some(ns) => format!("{file_symbol_name}::{ns}.{owner}"),
+                None => format!("{file_symbol_name}::{owner}"),
+            }
         }
     } else {
         match owning_type_name(node, source).filter(|_| !java_binding) {
@@ -241,7 +248,8 @@ fn field_node_kinds(lang: &str) -> Option<&'static [&'static str]> {
     Some(match lang {
         // Metal borrows the `cpp` grammar and arrives here as `cpp`, exactly as
         // it does in `langimports`.
-        "c" | "cpp" | "cuda" | "go" | "rust" => &["field_declaration"],
+        "c" | "cpp" | "cuda" => &["field_declaration", "declaration"],
+        "go" | "rust" => &["field_declaration"],
         // A Java binding is typed where it is written: a field, a method
         // parameter (which is also a record component when it sits in a record
         // header), a typed local, a loop variable and a type pattern.
@@ -317,12 +325,9 @@ fn field_of(lang: &str, node: Node, source: &str) -> Option<FieldType> {
                 qualifier: type_node.and_then(|ty| go_type_qualifier(ty, source, 0)),
             })
         }
-        // `declarator:` is the name itself, not a wrapper around it.
-        "c" | "cpp" | "cuda" => plain(
-            node.child_by_field_name("declarator")
-                .and_then(|d| declarator_name(d, source, 0)),
-            node.child_by_field_name("type"),
-        ),
+        // C/C++/CUDA fields and function-scoped local declarations; smart
+        // pointers unwrap through `CPP_DEREF_TRANSPARENT` via `c_type_name`.
+        "c" | "cpp" | "cuda" => c_field(node, source),
         // C# wraps a field's name and type together in `variable_declaration`;
         // a property states both directly.
         "csharp" => {
@@ -431,6 +436,108 @@ fn field_of(lang: &str, node: Node, source: &str) -> Option<FieldType> {
         }
         _ => None,
     }
+}
+
+/// A C/C++/CUDA field or function-scoped local declaration.
+///
+/// Smart pointers in `crate::deref::CPP_DEREF_TRANSPARENT` (`unique_ptr`,
+/// `shared_ptr`) unwrap to their inner type via `c_type_name`, while
+/// non-transparent templates (`std::vector<T>`, `std::weak_ptr<T>`) keep their
+/// head. Primitives, `auto`, arrays, and function prototypes are refused.
+fn c_field(node: Node, source: &str) -> Option<FieldType> {
+    let name = node
+        .child_by_field_name("declarator")
+        .and_then(|d| c_declarator_name(d, source, 0))?;
+    let type_node = node.child_by_field_name("type")?;
+    if c_type_is_refused(type_node, source) {
+        return None;
+    }
+    Some(FieldType {
+        name,
+        type_name: crate::treesitter::c_type_name(type_node, source, 0),
+        qualifier: None,
+    })
+}
+
+/// Whether a C/C++/CUDA type node names no nominal user type: builtins,
+/// `auto`, anonymous aggregates, or a deref-transparent wrapper around one.
+fn c_type_is_refused(ty: Node, source: &str) -> bool {
+    match ty.kind() {
+        "primitive_type" | "sized_type_specifier" | "placeholder_type_specifier" => true,
+        "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier" => {
+            ty.child_by_field_name("name").is_none()
+        }
+        "qualified_identifier" | "scoped_type_identifier" => ty
+            .child_by_field_name("name")
+            .is_some_and(|name| c_type_is_refused(name, source)),
+        "template_type" => {
+            let is_transparent = ty
+                .child_by_field_name("name")
+                .map(|name| get_node_text(name, source))
+                .map(|text| text.rsplit("::").next().unwrap_or(&text).trim().to_string())
+                .is_some_and(|bare| crate::deref::CPP_DEREF_TRANSPARENT.contains(&bare.as_str()));
+            if !is_transparent {
+                return false;
+            }
+            let Some(args) = ty.child_by_field_name("arguments") else {
+                return false;
+            };
+            let mut cursor = args.walk();
+            let named: Vec<Node> = args.named_children(&mut cursor).collect();
+            match named.as_slice() {
+                [only] => {
+                    let inner = only.child_by_field_name("type").unwrap_or(*only);
+                    c_type_is_refused(inner, source)
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Bare name of a C/C++/CUDA declarator, refusing array and function
+/// declarators so arrays and forward prototypes emit no receiver type.
+fn c_declarator_name(node: Node, source: &str, depth: usize) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    match node.kind() {
+        "array_declarator" | "function_declarator" => None,
+        "identifier" | "field_identifier" | "type_identifier" => {
+            let text = get_node_text(node, source);
+            (!text.is_empty()).then_some(text)
+        }
+        "init_declarator" => node
+            .child_by_field_name("declarator")
+            .and_then(|inner| c_declarator_name(inner, source, depth + 1)),
+        "pointer_declarator" | "reference_declarator" | "attributed_declarator" => {
+            if let Some(inner) = node.child_by_field_name("declarator") {
+                c_declarator_name(inner, source, depth + 1)
+            } else {
+                node.named_children(&mut node.walk())
+                    .find_map(|child| c_declarator_name(child, source, depth + 1))
+            }
+        }
+        "parenthesized_declarator" => node
+            .named_children(&mut node.walk())
+            .find_map(|child| c_declarator_name(child, source, depth + 1)),
+        _ => None,
+    }
+}
+
+/// Whether a C/C++/CUDA `declaration` sits inside a `function_definition`
+/// rather than at file or namespace scope.
+fn c_is_in_function(node: Node) -> bool {
+    let mut ancestor = bounded_parent(node);
+    while let Some(parent) = ancestor {
+        match parent.kind() {
+            "function_definition" => return true,
+            "translation_unit" => return false,
+            _ => ancestor = bounded_parent(parent),
+        }
+    }
+    false
 }
 
 /// A Java binding and the type it is written with: a field, a parameter, a typed
