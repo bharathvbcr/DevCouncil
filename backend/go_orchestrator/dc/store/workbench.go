@@ -34,6 +34,7 @@ func WorkbenchMethods() []string {
 		"workspaces.list", "workspaces.get", "workspaces.put", "workspaces.delete",
 		"repositories.list", "repositories.get", "repositories.put", "repositories.relink",
 		"items.list", "items.get", "items.brief.get", "items.put", "items.delete", "items.restore", "items.history",
+		"agent.propose_item", "agent.update_item",
 		"events.list",
 		"attention.list", "attention.get", "attention.update",
 		"notifications.settings.get", "notifications.settings.put", "notifications.pending.list",
