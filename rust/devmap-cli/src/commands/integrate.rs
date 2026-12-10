@@ -144,7 +144,7 @@ fn run_remove(
         integrate::remove_registered_in_scope(host, scope, root, &names, only, dry_run, check)?;
     // Still registered after this run: only a run that wrote nothing leaves
     // entries behind it found.
-    let pending = (dry_run || check) && removals.iter().any(|r| !r.removed.is_empty());
+    let pending = (dry_run || check) && removals.iter().any(|r| r.changed || !r.removed.is_empty());
     let retained = "guides, skills, agents, hook and plugin files are not removed by --remove: \
         AGENTS.md and CLAUDE.md are shared by every host, and the receipts \
         (.devcouncil-skills.json and .devcouncil-agents.json) list what to delete by hand";
@@ -158,6 +158,7 @@ fn run_remove(
                 "removed": removals.iter().map(|r| serde_json::json!({
                     "path": r.path.display().to_string(),
                     "servers": r.removed,
+                    "changed": r.changed,
                     "deleted": r.deleted,
                     "note": r.note,
                 })).collect::<Vec<_>>(),

@@ -179,12 +179,16 @@ func Remove(opts RemoveOptions) (*RemoveReceipt, error) {
 	}
 	receipt := &RemoveReceipt{Host: host, Mode: string(mode), Files: map[string]string{}}
 	state := map[Mode]string{ModeCheck: "present", ModeDryRun: "would_remove", ModeApply: "removed"}[mode]
+	leftInPlace := false
 	for _, doc := range report.Removed {
-		if len(doc.Servers) > 0 {
+		if len(doc.Servers) > 0 || doc.Changed {
 			receipt.Files[devmap.RelativeTo(root, doc.Path)] = state
 		}
 		if doc.Note != "" {
 			receipt.Notes = append(receipt.Notes, doc.Note)
+			if len(doc.Servers) == 0 || strings.Contains(doc.Note, "left in place") {
+				leftInPlace = true
+			}
 		}
 	}
 	receipt.Notes = append(receipt.Notes, report.Notes...)
@@ -195,7 +199,10 @@ func Remove(opts RemoveOptions) (*RemoveReceipt, error) {
 		}
 	}
 	if mode == ModeApply {
-		if err := repo.Remove(receiptRel(host)); err != nil {
+		if leftInPlace {
+			receipt.Notes = append(receipt.Notes,
+				fmt.Sprintf("%s: kept on disk because an entry was left in place; inspect the reported file and retry --remove", receiptRel(host)))
+		} else if err := repo.Remove(receiptRel(host)); err != nil {
 			return receipt, fmt.Errorf("%s: %w", receiptRel(host), err)
 		}
 	}

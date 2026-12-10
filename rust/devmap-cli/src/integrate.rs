@@ -1565,6 +1565,9 @@ pub struct McpRemoval {
     /// The server names that were registered there (and, unless this is a dry
     /// run or a check, are now gone).
     pub removed: Vec<String>,
+    /// Whether the document itself changed (e.g. a server entry or OpenCode
+    /// plugin reference was removed).
+    pub changed: bool,
     /// The document held nothing but our entries and was deleted.
     pub deleted: bool,
     pub note: String,
@@ -1595,6 +1598,7 @@ pub fn remove_registered_in_scope(
 ) -> anyhow::Result<Vec<McpRemoval>> {
     // `(path, format, container, is_user_doc)`
     let mut documents: Vec<(PathBuf, DocFormat, Option<&'static str>, bool)> = Vec::new();
+    let mut opencode_plugin: Option<String> = None;
     if scope != IntegrateScope::User {
         let root = root
             .ok_or_else(|| anyhow!("project root is required for --scope {}", scope.as_str()))?
@@ -1607,6 +1611,9 @@ pub fn remove_registered_in_scope(
             project.container,
             false,
         ));
+        if host == Host::OpenCode && names.iter().any(|name| name == MCP_SERVER_NAME) {
+            opencode_plugin = Some(opencode_plugin_ref(&root)?);
+        }
         for site in project_mcp_sites(host, &root) {
             documents.push((site.path, DocFormat::Json, Some("mcpServers"), false));
         }
@@ -1644,8 +1651,13 @@ pub fn remove_registered_in_scope(
         }) else {
             continue;
         };
+        let plugin_ref = if host == Host::OpenCode && !is_user_doc {
+            opencode_plugin.as_deref()
+        } else {
+            None
+        };
         let (updated, removed, note) = match format {
-            DocFormat::Json => cut_json_servers(&path, &text, container, names)?,
+            DocFormat::Json => cut_json_servers(&path, &text, container, names, plugin_ref)?,
             DocFormat::Toml => cut_toml_servers(
                 &path,
                 &text,
@@ -1653,12 +1665,14 @@ pub fn remove_registered_in_scope(
                 names,
             )?,
         };
-        if removed.is_empty() && note.is_none() {
+        let changed = updated.is_some();
+        if !changed && removed.is_empty() && note.is_none() {
             continue;
         }
         planned.push((
             McpRemoval {
                 path,
+                changed,
                 deleted: matches!(&updated, Some(t) if t.trim().is_empty() && format == DocFormat::Toml),
                 removed,
                 note: note.unwrap_or_default(),
@@ -1691,6 +1705,7 @@ fn cut_json_servers(
     text: &str,
     container: Option<&str>,
     names: &[String],
+    opencode_plugin: Option<&str>,
 ) -> anyhow::Result<Cut> {
     if text.trim().is_empty() {
         return Ok((None, Vec::new(), None));
@@ -1701,31 +1716,54 @@ fn cut_json_servers(
             path.display()
         )
     })?;
+    let mut removed = Vec::new();
+    let mut note = None;
     let servers = match container {
         None => document.as_object_mut(),
         Some(key) => document.get_mut(key).and_then(Value::as_object_mut),
     };
-    let Some(servers) = servers else {
-        return Ok((None, Vec::new(), None));
-    };
-    let mut removed = Vec::new();
-    let mut note = None;
-    for name in names {
-        match servers.get(name) {
-            None => {}
-            Some(entry) if name == MCP_SERVER_NAME && !is_owned_devmap_entry(entry) => {
-                note = Some(format!(
-                    "{}: a `devmap` entry this installer did not write was left in place",
-                    path.display()
-                ));
-            }
-            Some(_) => {
-                servers.remove(name);
-                removed.push(name.clone());
+    if let Some(servers) = servers {
+        for name in names {
+            match servers.get(name) {
+                None => {}
+                Some(entry) if name == MCP_SERVER_NAME && !is_owned_devmap_entry(entry) => {
+                    note = Some(format!(
+                        "{}: a `devmap` entry this installer did not write was left in place",
+                        path.display()
+                    ));
+                }
+                Some(_) => {
+                    servers.remove(name);
+                    removed.push(name.clone());
+                }
             }
         }
     }
-    if removed.is_empty() {
+    let mut plugin_removed = false;
+    if let (Some(ours), Some(object)) = (opencode_plugin, document.as_object_mut()) {
+        match object.get_mut("plugin") {
+            Some(Value::String(one)) if is_our_plugin_ref(one, ours) => {
+                object.remove("plugin");
+                plugin_removed = true;
+            }
+            Some(Value::Array(many)) => {
+                let before = many.len();
+                many.retain(|entry| {
+                    !entry
+                        .as_str()
+                        .is_some_and(|text| is_our_plugin_ref(text, ours))
+                });
+                if many.len() != before {
+                    plugin_removed = true;
+                    if many.is_empty() {
+                        object.remove("plugin");
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if removed.is_empty() && !plugin_removed {
         return Ok((None, removed, note));
     }
     let mut updated = serde_json::to_string_pretty(&document)?;
@@ -2108,6 +2146,19 @@ export const DevMapOpenCodeHook = async () => ({{
     ))
 }
 
+fn opencode_plugin_ref(root: &Path) -> anyhow::Result<String> {
+    let plugin_abs = devmap_extract::paths::state_dir(root)
+        .join("integrations")
+        .join(OPENCODE_PLUGIN_FILE);
+    // Listed relative to the repository root: `opencode.json` is committed in
+    // some projects, and an absolute path there names one developer's machine.
+    let plugin_rel = plugin_abs
+        .strip_prefix(root)
+        .map(|rel| rel.to_path_buf())
+        .unwrap_or_else(|_| plugin_abs.clone());
+    Ok(claude::utf8_path("the opencode plugin path", &plugin_rel)?.replace('\\', "/"))
+}
+
 /// Install the OpenCode plugin and list it in `opencode.json`.
 ///
 /// Two files, and both must agree: the module on disk, and the `plugin` entry
@@ -2122,13 +2173,7 @@ pub fn merge_opencode_plugin(
     let plugin_abs = devmap_extract::paths::state_dir(root)
         .join("integrations")
         .join(OPENCODE_PLUGIN_FILE);
-    // Listed relative to the repository root: `opencode.json` is committed in
-    // some projects, and an absolute path there names one developer's machine.
-    let plugin_rel = plugin_abs
-        .strip_prefix(root)
-        .map(|rel| rel.to_path_buf())
-        .unwrap_or_else(|_| plugin_abs.clone());
-    let plugin_ref = claude::utf8_path("the opencode plugin path", &plugin_rel)?.replace('\\', "/");
+    let plugin_ref = opencode_plugin_ref(root)?;
 
     let source = opencode_plugin_source(executable)?;
     // Plan pass included: a linked `integrations` directory (or a linked
@@ -2506,11 +2551,15 @@ pub fn offer_project_mcp(
 }
 
 fn is_owned_devmap_entry(entry: &Value) -> bool {
-    let Some(args) = entry.get("args").and_then(Value::as_array) else {
-        return false;
-    };
-    // Owned shapes: `["mcp"]` or `["--db", <path>, "mcp"]` with optional type/command.
-    args.last().and_then(Value::as_str) == Some("mcp")
+    if let Some(args) = entry.get("args").and_then(Value::as_array) {
+        // Owned shapes: `["mcp"]` or `["--db", <path>, "mcp"]` with optional type/command.
+        return args.last().and_then(Value::as_str) == Some("mcp");
+    }
+    if let Some(command) = entry.get("command").and_then(Value::as_array) {
+        // Owned argv-form shapes (OpenCode): `[<bin>, ..., "mcp"]`.
+        return command.len() >= 2 && command.last().and_then(Value::as_str) == Some("mcp");
+    }
+    false
 }
 
 fn project_root_from_mcp_path(path: &Path) -> anyhow::Result<PathBuf> {
@@ -4889,6 +4938,209 @@ command = \"x\"\n";
             again.check_ok,
             "a current install reported drift: {again:?}"
         );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn is_owned_devmap_entry_recognizes_argv_form_and_rejects_foreign() {
+        assert!(is_owned_devmap_entry(&json!({
+            "type": "local",
+            "command": ["/opt/devmap/bin/devmap", "--root", "/repo", "mcp"],
+            "enabled": true,
+        })));
+        assert!(is_owned_devmap_entry(&json!({
+            "type": "local",
+            "command": ["/opt/devmap/bin/devmap", "mcp"],
+        })));
+        assert!(is_owned_devmap_entry(&json!({
+            "command": "/opt/devmap/bin/devmap",
+            "args": ["--root", "/repo", "mcp"],
+        })));
+        assert!(!is_owned_devmap_entry(&json!({
+            "type": "local",
+            "command": ["mcp"],
+        })));
+        assert!(!is_owned_devmap_entry(&json!({
+            "type": "local",
+            "command": ["/opt/other/devmap", "serve"],
+        })));
+        assert!(!is_owned_devmap_entry(&json!({
+            "command": "/opt/devmap/bin/devmap",
+        })));
+    }
+
+    #[test]
+    fn opencode_remove_strips_devmap_and_plugin_while_preserving_unrelated_entries() {
+        let root = scratch("opencode-remove");
+        let exe = fixture_exe("/opt/devmap/bin/devmap");
+        let config = root.join("opencode.json");
+        fs::write(
+            &config,
+            serde_json::to_string_pretty(&json!({
+                "$schema": "https://opencode.ai/config.json",
+                "mcp": {
+                    "other": {
+                        "type": "local",
+                        "command": ["/usr/bin/other", "serve"]
+                    }
+                },
+                "plugin": ["other-plugin"]
+            }))
+            .unwrap()
+                + "\n",
+        )
+        .unwrap();
+
+        merge_host_mcp(Host::OpenCode, &root, &exe, false).unwrap();
+        merge_opencode_plugin(&root, &exe, false).unwrap();
+        let installed = read(&config);
+        assert!(installed["mcp"].get("devmap").is_some());
+        assert_eq!(installed["plugin"].as_array().unwrap().len(), 2);
+
+        let removals = remove_registered_in_scope(
+            Host::OpenCode,
+            IntegrateScope::Project,
+            Some(&root),
+            &[MCP_SERVER_NAME.to_string()],
+            std::slice::from_ref(&config),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(removals.len(), 1);
+        assert_eq!(removals[0].removed, vec!["devmap"]);
+        assert!(removals[0].changed);
+        assert!(removals[0].note.is_empty());
+
+        let after = read(&config);
+        assert_eq!(after["$schema"], json!("https://opencode.ai/config.json"));
+        assert!(after["mcp"].get("devmap").is_none());
+        assert!(after["mcp"].get("other").is_some());
+        assert_eq!(after["plugin"], json!(["other-plugin"]));
+
+        // String plugin spellings (`./` and `file://`) and sole-element arrays
+        // drop the `plugin` key cleanly when removed.
+        let ours = opencode_plugin_ref(&root).unwrap();
+        for plugin_value in [
+            json!(format!("./{ours}")),
+            json!(format!("file://{ours}")),
+            json!([ours]),
+        ] {
+            fs::write(
+                &config,
+                serde_json::to_string_pretty(&json!({
+                    "$schema": "https://opencode.ai/config.json",
+                    "plugin": plugin_value,
+                }))
+                .unwrap()
+                    + "\n",
+            )
+            .unwrap();
+            let removals = remove_registered_in_scope(
+                Host::OpenCode,
+                IntegrateScope::Project,
+                Some(&root),
+                &[MCP_SERVER_NAME.to_string()],
+                std::slice::from_ref(&config),
+                false,
+                false,
+            )
+            .unwrap();
+            assert_eq!(removals.len(), 1);
+            assert!(removals[0].changed);
+            assert!(removals[0].removed.is_empty());
+            let cleaned = read(&config);
+            assert!(cleaned.get("plugin").is_none(), "{cleaned}");
+            assert_eq!(cleaned["$schema"], json!("https://opencode.ai/config.json"));
+        }
+
+        // Foreign `devmap` entry whose `command` does not end in `"mcp"` is left in place.
+        fs::write(
+            &config,
+            serde_json::to_string_pretty(&json!({
+                "mcp": {
+                    "devmap": {
+                        "type": "local",
+                        "command": ["/opt/custom/devmap", "serve"]
+                    }
+                }
+            }))
+            .unwrap()
+                + "\n",
+        )
+        .unwrap();
+        let foreign = remove_registered_in_scope(
+            Host::OpenCode,
+            IntegrateScope::Project,
+            Some(&root),
+            &[MCP_SERVER_NAME.to_string()],
+            std::slice::from_ref(&config),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(foreign.len(), 1);
+        assert!(foreign[0].removed.is_empty());
+        assert!(!foreign[0].changed);
+        assert!(foreign[0].note.contains("left in place"));
+        assert!(read(&config)["mcp"].get("devmap").is_some());
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn opencode_remove_check_reports_pending_when_only_plugin_remains() {
+        let root = scratch("opencode-remove-check");
+        let exe = fixture_exe("/opt/devmap/bin/devmap");
+        let config = root.join("opencode.json");
+
+        merge_opencode_plugin(&root, &exe, false).unwrap();
+        let before = read(&config);
+        assert!(before.get("mcp").is_none());
+        assert!(before.get("plugin").is_some());
+
+        let check = remove_registered_in_scope(
+            Host::OpenCode,
+            IntegrateScope::Project,
+            Some(&root),
+            &[MCP_SERVER_NAME.to_string()],
+            std::slice::from_ref(&config),
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(check.len(), 1);
+        assert!(check[0].changed);
+        assert!(check[0].removed.is_empty());
+        assert!(check[0].note.is_empty());
+        assert_eq!(read(&config), before, "--check must not modify the file");
+
+        let applied = remove_registered_in_scope(
+            Host::OpenCode,
+            IntegrateScope::Project,
+            Some(&root),
+            &[MCP_SERVER_NAME.to_string()],
+            std::slice::from_ref(&config),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(applied.len(), 1);
+        assert!(applied[0].changed);
+        assert!(read(&config).get("plugin").is_none());
+
+        let clean = remove_registered_in_scope(
+            Host::OpenCode,
+            IntegrateScope::Project,
+            Some(&root),
+            &[MCP_SERVER_NAME.to_string()],
+            std::slice::from_ref(&config),
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(clean.is_empty(), "expected clean check, got {clean:?}");
+
         fs::remove_dir_all(&root).ok();
     }
 }
