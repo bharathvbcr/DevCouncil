@@ -298,6 +298,17 @@ pub fn candidates(rule: &ImportPathRule, importing_dir: &str, specifier: &str) -
     if !forms.contains(&substituted) {
         forms.push(substituted);
     }
+    // PHP PSR-4 heuristic: single-segment prefixes (`App\Foo\Bar` -> `Foo/Bar`)
+    // are appended *after* the full namespace forms so an exact layout match
+    // (`src/App/Foo/Bar.php`) always wins over a stripped heuristic match
+    // (`src/Foo/Bar.php`).
+    if rule.langs.contains(&"php") {
+        if let Some(stripped) = php_strip_leading_namespace(spec) {
+            if !forms.contains(&stripped) {
+                forms.push(stripped);
+            }
+        }
+    }
 
     // A specifier written relative is *only* relative: resolving `./util.h`
     // against the repository root as well would let a same-named file
@@ -431,6 +442,25 @@ pub fn source_set_candidates(
         }
     }
     out
+}
+
+/// Strip a single leading PSR-4 namespace segment from a non-relative PHP
+/// specifier (for example, `App\Foo\Bar` -> `Foo/Bar`).
+///
+/// Restricted to non-relative specifiers that contain at least one `\` and do
+/// not end in `.php`, and only ever tried after the full namespace path so an
+/// exact layout (`src/App/Foo/Bar.php`) always wins over a heuristic match.
+pub fn php_strip_leading_namespace(specifier: &str) -> Option<String> {
+    let spec = specifier.trim().trim_matches(|c| c == '"' || c == '\'');
+    if spec.is_empty() || is_relative_specifier(spec) || spec.to_ascii_lowercase().ends_with(".php")
+    {
+        return None;
+    }
+    let (head, tail) = spec.split_once('\\')?;
+    if head.is_empty() || tail.is_empty() {
+        return None;
+    }
+    Some(tail.replace('\\', "/"))
 }
 
 /// Strip a Dart `package:<name>/` prefix, which names a pubspec package rather

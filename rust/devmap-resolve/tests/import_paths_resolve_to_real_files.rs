@@ -219,6 +219,72 @@ fn a_php_use_resolves_under_psr4_and_a_require_resolves_as_a_path() {
 }
 
 #[test]
+fn a_php_dir_require_and_psr4_prefix_stripping_resolve() {
+    assert_imports(
+        &[
+            (
+                "src/App.php",
+                "<?php\nnamespace App;\n\nuse App\\Foo\\Bar;\nuse App\\Sub\\{One, Two as AliasTwo};\nrequire __DIR__ . '/util.php';\nrequire_once dirname(__FILE__) . '/extra.php';\n\nclass App {}\n",
+            ),
+            ("src/Foo/Bar.php", "<?php\nnamespace App\\Foo;\nclass Bar {}\n"),
+            ("app/Sub/One.php", "<?php\nnamespace App\\Sub;\nclass One {}\n"),
+            ("app/Sub/Two.php", "<?php\nnamespace App\\Sub;\nclass Two {}\n"),
+            ("src/util.php", "<?php\nfunction util() { return 1; }\n"),
+            ("src/extra.php", "<?php\nfunction extra() { return 2; }\n"),
+        ],
+        &[
+            ("src/App.php", "app/Sub/One.php"),
+            ("src/App.php", "app/Sub/Two.php"),
+            ("src/App.php", "src/Foo/Bar.php"),
+            ("src/App.php", "src/extra.php"),
+            ("src/App.php", "src/util.php"),
+        ],
+    );
+}
+
+#[test]
+fn a_php_full_namespace_path_wins_over_stripped_psr4_match() {
+    assert_imports(
+        &[
+            (
+                "src/App.php",
+                "<?php\nnamespace App;\nuse App\\Foo\\Bar;\nclass App {}\n",
+            ),
+            (
+                "src/App/Foo/Bar.php",
+                "<?php\nnamespace App\\Foo;\nclass Bar {}\n",
+            ),
+            ("src/Foo/Bar.php", "<?php\nnamespace Foo;\nclass Bar {}\n"),
+        ],
+        &[("src/App.php", "src/App/Foo/Bar.php")],
+    );
+}
+
+#[test]
+fn php_prefix_stripping_respects_guardrails() {
+    use devmap_resolve::importpath::{normalize_rel, php_strip_leading_namespace};
+
+    assert_eq!(
+        php_strip_leading_namespace("App\\Foo\\Bar").as_deref(),
+        Some("Foo/Bar")
+    );
+    assert_eq!(
+        php_strip_leading_namespace("App\\Bar").as_deref(),
+        Some("Bar")
+    );
+    // Relative, no backslash, .php-suffixed, or leading-backslash specifiers are not stripped.
+    assert_eq!(php_strip_leading_namespace(".\\App\\Foo"), None);
+    assert_eq!(php_strip_leading_namespace("..\\App\\Foo"), None);
+    assert_eq!(php_strip_leading_namespace("Bar"), None);
+    assert_eq!(php_strip_leading_namespace("App\\Foo\\Bar.php"), None);
+    assert_eq!(php_strip_leading_namespace("\\App\\Foo\\Bar"), None);
+
+    // normalize_rel stays strict for leading / and \.
+    assert_eq!(normalize_rel("src", "/util.php"), None);
+    assert_eq!(normalize_rel("src", "\\util.php"), None);
+}
+
+#[test]
 fn a_lua_require_resolves_a_dotted_module_path() {
     assert_imports(
         &[

@@ -195,3 +195,51 @@ fn two_declarations_of_one_name_abstain_rather_than_guess() {
         "a local with a written type outranks any file-wide disagreement, got {targets:?}"
     );
 }
+
+#[test]
+fn php_typed_parameters_promoted_properties_and_qualified_names_resolve_calls() {
+    let source = r#"<?php
+class Lease {
+    public function tick() {}
+}
+
+class Store {
+    public function save() {}
+}
+
+class Runner {
+    public function go() {}
+}
+
+class Controller {
+    public function __construct(private \App\Foo\Store $store) {
+        $store->save();
+    }
+
+    public function handle(\App\Foo\Lease $lease) {
+        $lease->tick();
+    }
+}
+
+function run(\App\Foo\Runner $runner) {
+    $runner->go();
+}
+"#;
+    let ctor_targets = calls_from(&[("a.php", source)], "a.php::Controller.__construct");
+    assert!(
+        ctor_targets.iter().any(|t| t.ends_with("Store.save")),
+        "promoted constructor property receiver should resolve: {ctor_targets:?}"
+    );
+
+    let handle_targets = calls_from(&[("a.php", source)], "a.php::Controller.handle");
+    assert!(
+        handle_targets.iter().any(|t| t.ends_with("Lease.tick")),
+        "qualified method parameter receiver should resolve: {handle_targets:?}"
+    );
+
+    let fn_targets = calls_from(&[("a.php", source)], "a.php::run");
+    assert!(
+        fn_targets.iter().any(|t| t.ends_with("Runner.go")),
+        "qualified function parameter receiver should resolve: {fn_targets:?}"
+    );
+}

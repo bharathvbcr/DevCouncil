@@ -394,16 +394,43 @@ fn a_computed_r_source_is_refused() {
 }
 
 /// PHP's concatenation stays transparent on purpose: `__DIR__ . '/util.php'`
-/// is the idiomatic form and the string in it really is the path. A call in the
-/// same position is not.
+/// and `dirname(__FILE__) . '/util.php'` are the idiomatic forms and normalise
+/// to `./`-prefixed relative specifiers. A call in the same position is not.
 #[test]
 fn php_sees_through_concatenation_but_not_through_a_call() {
     assert_specifiers(
         "src/a.php",
         "<?php\nrequire __DIR__ . '/util.php';\n",
-        &["/util.php"],
+        &["./util.php"],
+    );
+    assert_specifiers(
+        "src/dir.php",
+        "<?php\nrequire_once dirname(__FILE__) . '/util.php';\ninclude(__DIR__ . '/sub/helper.php');\n",
+        &["./util.php", "./sub/helper.php"],
     );
     assert_specifiers("src/b.php", "<?php\nrequire resolve('util.php');\n", &[]);
+}
+
+#[test]
+fn php_grouped_use_prepends_prefix_and_records_aliases() {
+    let extraction = extract_file(
+        "src/a.php",
+        "<?php\nuse A\\B\\{C, D as AliasD, Sub\\E};\nuse App\\Foo\\Bar as AliasBar;\n",
+    );
+    let actual: Vec<(&str, Option<&str>)> = extraction
+        .imports
+        .iter()
+        .map(|imp| (imp.module_specifier.as_str(), imp.alias.as_deref()))
+        .collect();
+    assert_eq!(
+        actual,
+        vec![
+            ("A\\B\\C", None),
+            ("A\\B\\D", Some("AliasD")),
+            ("A\\B\\Sub\\E", None),
+            ("App\\Foo\\Bar", Some("AliasBar")),
+        ]
+    );
 }
 
 // ---------------------------------------------------------------------------

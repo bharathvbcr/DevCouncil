@@ -97,14 +97,17 @@ pub(crate) fn extract_field_type(
     } else {
         match owning_type_name(node, source).filter(|_| !java_binding) {
             Some(owner) => format!("{file_symbol_name}::{owner}"),
-            // A Kotlin parameter, or a typed local, is the enclosing function's: the
-            // owner walk stops at a callable, and the binding is that callable's.
-            None if lang == "kotlin" => crate::langcalls::scope::enclosing_emitted_symbol(
-                node,
-                source,
-                lang,
-                file_symbol_name,
-            )?,
+            // A Kotlin or PHP parameter (or typed local) is the enclosing
+            // callable's: the owner walk stops at a callable, and the binding
+            // is that callable's.
+            None if matches!(lang, "kotlin" | "php") => {
+                crate::langcalls::scope::enclosing_emitted_symbol(
+                    node,
+                    source,
+                    lang,
+                    file_symbol_name,
+                )?
+            }
             None if java_binding && java_binding_is_in_a_callable(node) => {
                 crate::langcalls::scope::enclosing_emitted_symbol(
                     node,
@@ -256,7 +259,12 @@ fn field_node_kinds(lang: &str) -> Option<&'static [&'static str]> {
         "csharp" => &["field_declaration", "property_declaration"],
         "dart" => &["declaration"],
         "kotlin" => &["property_declaration", "class_parameter", "parameter"],
-        "php" | "swift" => &["property_declaration"],
+        "php" => &[
+            "property_declaration",
+            "property_promotion_parameter",
+            "simple_parameter",
+        ],
+        "swift" => &["property_declaration"],
         "objc" => &["struct_declaration"],
         "pascal" => &["declField"],
         // Python has no field declaration; an annotated assignment is one.
@@ -367,17 +375,34 @@ fn field_of(lang: &str, node: Node, source: &str) -> Option<FieldType> {
         // Kotlin pairs them positionally inside `variable_declaration`, and a
         // parameter pairs its name and type as two bare siblings.
         "kotlin" => kotlin_field(node, source),
-        // PHP's name is a `$`-sigil variable inside a `property_element`, and
-        // the sigil is part of how every receiver in the language is spelled.
-        "php" => {
-            let element = node
-                .named_children(&mut node.walk())
-                .find(|child| child.kind() == "property_element")?;
-            plain(
-                get_child_text(element, "name", source),
-                node.child_by_field_name("type"),
-            )
-        }
+        // PHP's name is a `$`-sigil variable: inside a `property_element` for
+        // class properties, or directly on `name:` for regular and promoted
+        // constructor parameters. The sigil is part of how every receiver in
+        // the language is spelled.
+        "php" => match kind {
+            "property_declaration" => {
+                let element = node
+                    .named_children(&mut node.walk())
+                    .find(|child| child.kind() == "property_element")?;
+                plain(
+                    get_child_text(element, "name", source),
+                    node.child_by_field_name("type"),
+                )
+            }
+            "property_promotion_parameter" | "simple_parameter" => {
+                let name = node
+                    .child_by_field_name("name")
+                    .map(|n| {
+                        get_node_text(n, source)
+                            .trim_start_matches('&')
+                            .trim()
+                            .to_string()
+                    })
+                    .filter(|s| !s.is_empty());
+                plain(name, node.child_by_field_name("type"))
+            }
+            _ => None,
+        },
         "scala" => plain(
             get_child_text(node, "pattern", source),
             node.child_by_field_name("type"),
@@ -654,8 +679,12 @@ fn nominal_type_name(node: Node, source: &str, depth: usize) -> Option<String> {
                     })
                     .and_then(recurse)
             }),
-        // `std::vector<Lease>` — the scope is not the type, the name is.
-        "qualified_identifier" | "scoped_type_identifier" | "scoped_identifier" => node
+        // `std::vector<Lease>` and `\App\Foo\Lease` — the scope is not the
+        // type, the name is.
+        "qualified_identifier"
+        | "scoped_type_identifier"
+        | "scoped_identifier"
+        | "qualified_name" => node
             .child_by_field_name("name")
             .and_then(recurse)
             .or_else(|| bare_leaf(node, source)),
@@ -699,6 +728,7 @@ fn bare_leaf(node: Node, source: &str) -> Option<String> {
     let text = get_node_text(node, source);
     let bare = text.rsplit("::").next().unwrap_or(&text);
     let bare = bare.rsplit('.').next().unwrap_or(bare);
+    let bare = bare.rsplit('\\').next().unwrap_or(bare);
     let bare = bare.split('<').next().unwrap_or(bare).trim();
     (!bare.is_empty()).then(|| bare.to_string())
 }
@@ -750,11 +780,17 @@ fn owning_type_name(node: Node, source: &str) -> Option<String> {
                 // the walk must refuse. The annotation is on `self`, which is
                 // what makes it a field and not a local — `field_of` already
                 // required that shape before this walk runs.
-                if parent.kind() == "function_definition"
+                if (parent.kind() == "function_definition"
                     && node.kind() == "assignment"
                     && node
                         .child_by_field_name("left")
-                        .is_some_and(|left| left.kind() == "attribute")
+                        .is_some_and(|left| left.kind() == "attribute"))
+                    || (parent.kind() == "method_declaration"
+                        && (node.kind() == "property_promotion_parameter"
+                            || (node.kind() == "simple_parameter"
+                                && node
+                                    .named_children(&mut node.walk())
+                                    .any(|child| child.kind() == "visibility_modifier"))))
                 {
                     ancestor = bounded_parent(parent);
                     continue;

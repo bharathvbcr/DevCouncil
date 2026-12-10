@@ -618,3 +618,66 @@ fn a_swift_wrapped_type_nested_in_the_wrapper_or_the_user_is_not_the_fields_type
         "a Client nested in the using type is R.Client, not the wrapper's"
     );
 }
+
+#[test]
+fn php_parameters_promoted_properties_and_qualified_names_state_their_types() {
+    let source = r#"<?php
+class Controller {
+    private \App\Foo\Lease $prop;
+
+    public function __construct(
+        private \App\Foo\Store $store,
+        ?\App\Foo\Clock $clock,
+    ) {}
+
+    public function handle(Lease $lease, int $count) {}
+}
+
+function run(\App\Foo\Runner $runner) {}
+"#;
+    let found = field_types("a.php", source);
+    assert!(
+        found.contains(&(
+            "Lease".to_string(),
+            "$prop".to_string(),
+            "a.php::Controller".to_string(),
+        )),
+        "qualified property type missing: {found:?}"
+    );
+    assert!(
+        found.contains(&(
+            "Store".to_string(),
+            "$store".to_string(),
+            "a.php::Controller".to_string(),
+        )),
+        "promoted constructor property missing: {found:?}"
+    );
+    assert!(
+        found.contains(&(
+            "Clock".to_string(),
+            "$clock".to_string(),
+            "a.php::Controller.__construct".to_string(),
+        )),
+        "nullable qualified constructor parameter missing: {found:?}"
+    );
+    assert!(
+        found.contains(&(
+            "Lease".to_string(),
+            "$lease".to_string(),
+            "a.php::Controller.handle".to_string(),
+        )),
+        "method parameter missing: {found:?}"
+    );
+    assert!(
+        found.contains(&(
+            "Runner".to_string(),
+            "$runner".to_string(),
+            "a.php::run".to_string(),
+        )),
+        "function parameter missing: {found:?}"
+    );
+    assert!(
+        !found.iter().any(|(_, name, _)| name == "$count"),
+        "primitive PHP parameter must not emit a Type ref: {found:?}"
+    );
+}
