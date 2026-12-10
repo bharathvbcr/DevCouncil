@@ -226,6 +226,48 @@ fn unsupported_schema_error(store: &str, found: i32) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(Box::new(UnsupportedSchema::new(store, found)))
 }
 
+/// Typed refusal when one or more declared indexes are missing from a store.
+///
+/// Carried inside `rusqlite::Error::ToSqlConversionFailure` so existing
+/// `Result` signatures stay one type, while callers can downcast instead of
+/// matching substrings of the Display text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingDeclaredIndexes {
+    pub indexes: Vec<String>,
+    message: String,
+}
+
+impl MissingDeclaredIndexes {
+    fn new(indexes: Vec<String>) -> Self {
+        let message = if indexes.len() == 1 {
+            format!(
+                "required index {} is missing; the store would answer correctly and scan for \
+                 every answer — run `devmap build` to recreate missing indexes",
+                indexes[0]
+            )
+        } else {
+            format!(
+                "required indexes {} are missing; the store would answer correctly and scan for \
+                 every answer — run `devmap build` to recreate missing indexes",
+                indexes.join(", ")
+            )
+        };
+        Self { indexes, message }
+    }
+}
+
+impl std::fmt::Display for MissingDeclaredIndexes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for MissingDeclaredIndexes {}
+
+fn missing_declared_indexes_error(indexes: Vec<String>) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(MissingDeclaredIndexes::new(indexes)))
+}
+
 /// The head a build or drain stamps when `git rev-parse HEAD` cannot be read.
 ///
 /// The one spelling of it: `devmap build`, the daemon's drain, the manifest and
