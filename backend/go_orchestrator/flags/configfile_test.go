@@ -233,14 +233,14 @@ func TestAnUnknownKeyInHarnessNamespaceIsRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.WriteFile(path, []byte("llm.local.modle: x\n"), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte("policy.file.modle: x\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	_, err := LoadConfigFile(r, path)
 	if err == nil {
 		t.Fatal("a misspelled key was accepted")
 	}
-	if !strings.Contains(err.Error(), "llm.local.modle") {
+	if !strings.Contains(err.Error(), "policy.file.modle") {
 		t.Errorf("error = %v, want it to name the key", err)
 	}
 	if !strings.Contains(err.Error(), path) {
@@ -263,9 +263,16 @@ gates:
 verification:
   rigor:
     enabled: true
+harness:
+  posture: strict
 llm:
   local:
     model: qwen3.8:27b-mlx
+agents:
+  max_fanout: 4
+mcp:
+  enabled: true
+max_steps: 250
 `
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(path, []byte(doc), 0o644); err != nil {
@@ -279,16 +286,19 @@ llm:
 		t.Fatal("config file was not found")
 	}
 
-	// Verify MANVI setting was loaded
-	model, _, err := r.String(LLMLocalModel)
-	if err != nil || model != "qwen3.8:27b-mlx" {
-		t.Errorf("llm.local.model = %q, want qwen3.8:27b-mlx", model)
+	// Verify DevCouncil gate setting was loaded while Manvi-only namespaces
+	// (llm.*, agents.*, mcp.*, max_steps) were treated as foreign.
+	posture, _, err := r.String(HarnessPosture)
+	if err != nil || posture != PostureStrict {
+		t.Errorf("harness.posture = %q, want strict", posture)
+	}
+	if _, ok := r.Def("llm.local.model"); ok {
+		t.Error("llm.local.model should not be defined in DevCouncil's catalog")
 	}
 
 	// The verification.* block is DevCouncil core config consumed outside this
 	// tree, and loading cleanly means passing over it — not mirroring one of
-	// its keys onto a harness flag that no code here reads. That mirror was
-	// what let the docs tell teams enforcement was theirs to switch on.
+	// its keys onto a harness flag that no code here reads.
 	if _, ok := r.Def("verify.rigor.enabled"); ok {
 		t.Error("verification.rigor.enabled is being mirrored onto a harness flag again")
 	}

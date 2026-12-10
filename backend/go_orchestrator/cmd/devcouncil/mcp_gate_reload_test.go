@@ -56,7 +56,7 @@ func allowed(t *testing.T, out any) (verdict bool, answered bool) {
 // MCP host never printed, so an env override was invisible.
 func TestMCPGateAnnouncesWeakenedFlagsAndRefusals(t *testing.T) {
 	t.Run("operator env override is named with its origin", func(t *testing.T) {
-		t.Setenv(flags.EnvKey(flags.PolicyHardRules), "false")
+		t.Setenv(flags.EnvKeyFor(flags.DefaultEnvPrefix, flags.PolicyHardRules), "false")
 		var out bytes.Buffer
 		g, err := openAnnouncedGate(gateRepo(t, nil), &out, "devcouncil mcp")
 		if err != nil || g == nil {
@@ -163,7 +163,7 @@ func TestMCPPolicyCheckDoesNotRebuildAnUnchangedConfig(t *testing.T) {
 // runMCP serves newMCPRegistry's registry, which builds the gate before the
 // first request: the weakened-flag line is on stderr at startup.
 func TestMCPStartupBuildsTheGateAndAnnouncesIt(t *testing.T) {
-	t.Setenv(flags.EnvKey(flags.PolicyHardRules), "false")
+	t.Setenv(flags.EnvKeyFor(flags.DefaultEnvPrefix, flags.PolicyHardRules), "false")
 	var out bytes.Buffer
 	newMCPRegistry(gateRepo(t, nil), nil, &out)
 	if !strings.Contains(out.String(), "devcouncil mcp: write gate running with weakened safety flags") ||
@@ -174,7 +174,7 @@ func TestMCPStartupBuildsTheGateAndAnnouncesIt(t *testing.T) {
 
 // The dev tool path builds the same announced gate.
 func TestToolPathAnnouncesWeakenedFlagsToo(t *testing.T) {
-	t.Setenv(flags.EnvKey(flags.PolicyHardRules), "false")
+	t.Setenv(flags.EnvKeyFor(flags.DefaultEnvPrefix, flags.PolicyHardRules), "false")
 	stderr, restore := swapStderr(t)
 	answer := callToolInProcess(gateRepo(t, nil), "devcouncil_policy_check_write", map[string]any{"path": ".env"})
 	restore()
