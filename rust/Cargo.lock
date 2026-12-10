@@ -304,6 +304,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "dc-parity"
+version = "0.2.5"
+dependencies = [
+ "dc-evidence",
+ "dc-grep",
+ "dc-proc",
+ "dc-store",
+ "dc-verify",
+ "devmap-extract",
+ "devmap-query",
+ "devmap-resolve",
+ "devmap-store",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "dc-proc"
 version = "0.2.5"
 dependencies = [

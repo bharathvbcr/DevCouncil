@@ -23,10 +23,10 @@ pub mod rigor;
 pub mod stub_ast;
 pub mod substance;
 
-use std::fmt;
-
-/// The wire schema this crate speaks for `dcverify` JSON-on-stdio responses.
+/// The wire schema version spoken by `dcverify`.
 pub const SCHEMA_VERSION: u32 = 1;
+
+use std::fmt;
 
 /// How a file was changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

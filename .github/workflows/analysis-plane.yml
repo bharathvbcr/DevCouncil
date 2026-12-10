@@ -26,6 +26,7 @@ on:
       # policy's contract tests read these, including the CHECKSUMS check
       # that fails when a contract changes without its manifest.
       - "backend/contracts/**"
+      - "protocols/schema-versions/**"
       - ".github/workflows/analysis-plane.yml"
       - ".github/actions/setup-gusset/**"
       - ".github/actions/setup-rust/**"
@@ -37,6 +38,7 @@ on:
       # policy's contract tests read these, including the CHECKSUMS check
       # that fails when a contract changes without its manifest.
       - "backend/contracts/**"
+      - "protocols/schema-versions/**"
       - ".github/workflows/analysis-plane.yml"
       - ".github/actions/setup-gusset/**"
       - ".github/actions/setup-rust/**"
@@ -87,7 +89,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --locked -p dc-glob -p dc-proc -p dc-redact -p dc-redact-cli -p dc-grep -p dc-store -p dc-verify -p dc-evidence --all-targets -- -D warnings
+        run: cargo clippy --locked -p dc-glob -p dc-proc -p dc-redact -p dc-redact-cli -p dc-grep -p dc-store -p dc-verify -p dc-evidence -p dc-parity --all-targets -- -D warnings
 
       # dc-store compiles SQLite from source (rusqlite "bundled"), so a failure
       # here is a C toolchain or portability problem rather than a test problem.
@@ -102,7 +104,7 @@ jobs:
       # dc-verify's stub detection links the Rust, Go, Python and TypeScript
       # grammars unconditionally.
       - name: Build
-        run: cargo build --locked -p dc-glob -p dc-proc -p dc-redact -p dc-redact-cli -p dc-grep -p dc-store -p dc-verify -p dc-evidence --all-targets
+        run: cargo build --locked -p dc-glob -p dc-proc -p dc-redact -p dc-redact-cli -p dc-grep -p dc-store -p dc-verify -p dc-evidence -p dc-parity --all-targets
 
       # dc-verify's json_contract runs the host's `--json` commands as real
       # processes and fails if it cannot find the binary. The module's only
@@ -119,7 +121,18 @@ jobs:
         run: go build -o bin/ ./cmd/devcouncil
 
       - name: Test
-        run: cargo test --locked -p dc-glob -p dc-proc -p dc-redact -p dc-redact-cli -p dc-grep -p dc-store -p dc-verify -p dc-evidence --no-fail-fast
+        run: cargo test --locked -p dc-glob -p dc-proc -p dc-redact -p dc-redact-cli -p dc-grep -p dc-store -p dc-verify -p dc-evidence -p dc-parity --no-fail-fast
+
+      - name: Schema parity (dc-parity)
+        shell: bash
+        run: |
+          set -euo pipefail
+          suffix=""
+          if [[ "$RUNNER_OS" == "Windows" ]]; then suffix=".exe"; fi
+          "target/debug/dc-parity$suffix" --json --devcouncil .. \
+            --dcstore-bin "target/debug/dcstore$suffix" \
+            --dcverify-bin "target/debug/dcverify$suffix" \
+            --dcgrep-bin "target/debug/dcgrep$suffix"
 
   go:
     name: clients (${{ matrix.os }})
