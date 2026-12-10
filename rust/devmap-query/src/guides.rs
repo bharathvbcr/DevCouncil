@@ -25,8 +25,105 @@
 //! same rule the rest of the kernel follows for budgets and truncation: a check
 //! that could not run must never read like a check that ran and passed.
 
+use serde::Deserialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// Shared DevMap tool catalog manifest (`protocols/devmap/tools.v1.json`).
+#[derive(Debug, Deserialize)]
+struct ToolManifest {
+    #[allow(dead_code)]
+    schema_version: u32,
+    guide_recommended: Vec<String>,
+    tools: Vec<ToolManifestEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolManifestEntry {
+    name: String,
+    #[allow(dead_code)]
+    ipc_cmd: String,
+    cli: String,
+    profiles: Vec<String>,
+    #[allow(dead_code)]
+    key_params: Vec<String>,
+}
+
+fn tool_manifest() -> &'static ToolManifest {
+    static MANIFEST: OnceLock<ToolManifest> = OnceLock::new();
+    MANIFEST.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../protocols/devmap/tools.v1.json"))
+            .expect("protocols/devmap/tools.v1.json must be valid JSON")
+    })
+}
+
+fn join_backticked(items: &[&str]) -> String {
+    items
+        .iter()
+        .map(|s| format!("`{s}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn join_backticked_with_and(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => format!("`{only}`"),
+        [init @ .., last] => format!("{} and `{last}`", join_backticked(init)),
+    }
+}
+
+fn manifest_recommended_mcp_list() -> String {
+    let manifest = tool_manifest();
+    let names: Vec<&str> = manifest
+        .guide_recommended
+        .iter()
+        .map(String::as_str)
+        .collect();
+    join_backticked(&names)
+}
+
+fn manifest_recommended_cli_list() -> String {
+    let manifest = tool_manifest();
+    let cmds: Vec<&str> = manifest
+        .guide_recommended
+        .iter()
+        .filter_map(|name| {
+            manifest
+                .tools
+                .iter()
+                .find(|entry| entry.name == *name)
+                .map(|entry| entry.cli.as_str())
+        })
+        .collect();
+    join_backticked(&cmds)
+}
+
+fn manifest_core_nav_mcp_list() -> String {
+    let manifest = tool_manifest();
+    let names: Vec<&str> = manifest
+        .tools
+        .iter()
+        .filter(|entry| entry.name != "devmap_status" && entry.profiles.iter().any(|p| p == "core"))
+        .map(|entry| entry.name.as_str())
+        .collect();
+    join_backticked(&names)
+}
+
+fn manifest_core_profile_caveat() -> String {
+    let manifest = tool_manifest();
+    let core_names: Vec<&str> = manifest
+        .tools
+        .iter()
+        .filter(|entry| entry.profiles.iter().any(|p| p == "core"))
+        .map(|entry| entry.name.as_str())
+        .collect();
+    format!(
+        "The Dev Map plugin serves only {} (`DEVMAP_MCP_TOOLS=core`); the CLI answers the rest.",
+        join_backticked_with_and(&core_names)
+    )
+}
 
 /// The marker that says a guide is ours to rewrite.
 ///
@@ -499,10 +596,11 @@ or reading files:"
     lines.extend(NAVIGATION_COMMANDS.iter().map(|line| line.to_string()));
     lines.extend([
         String::new(),
-        "The MCP tools answer the same questions (`devmap_impact`, `devmap_search`, \
-`devmap_ask_evidence`, `devmap_explore`, `devmap_trace`, `devmap_affected_tests`); pass the \
-absolute `repo_path` on every call and check `repository.root` in the answer."
-            .to_string(),
+        format!(
+            "The MCP tools answer the same questions ({}); pass the \
+absolute `repo_path` on every call and check `repository.root` in the answer.",
+            manifest_core_nav_mcp_list()
+        ),
         String::new(),
         READING_ANSWERS.to_string(),
         String::new(),
@@ -574,13 +672,8 @@ tool config; how many were left out, and why, is in `liveness_meta.unwired.exclu
 empty list means nothing is unwired rather than that the filter swallowed the repository."
             .to_string(),
         format!(
-            "8. Prefer DevMap MCP tools (`devmap_explore`, `devmap_search`, `devmap_ask_evidence`, `devmap_impact`, \
-`devmap_trace`, `devmap_neighbors`, `devmap_dead_symbols`, `devmap_affected_tests`, \
-`devmap_blast`, `devmap_suspects`) \
-or the matching `devmap` CLI commands: `devmap explore <name>`, `devmap search`, \
-`devmap ask --evidence \"<question>\"`, \
-`devmap impact`, `devmap trace <a> <b>`, `devmap dead`, `devmap affected <target>`, \
-`devmap blast --since <rev>`, `devmap suspects <symptom> --since <rev>`. \
+            "8. Prefer DevMap MCP tools ({recommended_mcp}) \
+or the matching `devmap` CLI commands: {recommended_cli}. \
 `ask_evidence` is for a behaviour whose name you do not know: it returns the ranked \
 files with their source, the call edges between the hits, and the tests that reach \
 them, in one answer. \
@@ -594,14 +687,15 @@ On an `impact` answer read `unresolved_namesakes` before trusting the caller lis
 call sites that name the target but were never bound to it — an untyped receiver, a \
 module loaded by file path — are listed there as candidates to verify, and pass \
 `layers: true` to separate the direct callers (band 1) from the rest of the walk. \
-The Dev Map plugin serves only `devmap_explore`, `devmap_search`, `devmap_ask_evidence`, \
-`devmap_impact`, `devmap_trace`, `devmap_affected_tests` and `devmap_status` \
-(`DEVMAP_MCP_TOOLS=core`); the CLI answers the rest. \
+{core_caveat} \
 Always pass `repo_path` (the absolute repository path) on every `devmap_*` call, and \
 check `repository.root` in the envelope before trusting the answer — Cursor shares one \
 MCP process across workspace tabs. \
 Read `truncated` and `total` on every envelope before treating a list as complete. \
-{GAP_RECORD_RULE}"
+{GAP_RECORD_RULE}",
+            recommended_mcp = manifest_recommended_mcp_list(),
+            recommended_cli = manifest_recommended_cli_list(),
+            core_caveat = manifest_core_profile_caveat(),
         ),
         format!(
             "9. The store (`{store_rel}`) is canonical — prefer `devmap` commands when \
@@ -658,7 +752,7 @@ alwaysApply: true\n\
 \n\
 Use `{map_rel}` as the primary file index for this workspace. Run `devmap paths --json` and `devmap status --json` before relying on graph answers. Generated state is per-worktree and is not copied by Git; if the store or map is missing, run `devmap build --manifest` from this worktree's root.\n\
 \n\
-Prefer DevMap MCP tools (`devmap_explore`, `devmap_search`, `devmap_ask_evidence`, `devmap_impact`, `devmap_trace`, `devmap_neighbors`, `devmap_dead_symbols`, `devmap_affected_tests`, `devmap_blast`, `devmap_suspects`) or the matching `devmap` CLI commands. For a behaviour whose name you do not know, start with `devmap_ask_evidence`: ranked files, their source and the tests that reach them in one answer. `devmap_blast` answers what a change affects and `devmap_suspects` what could have caused a symptom; they walk opposite directions and a `blast` report's `unattributed` list must be read before its `impacted` one, because changed lines inside no symbol make the impact a lower bound. An `impact` answer's `unresolved_namesakes` lists call sites that name the target but were never bound to it — candidates to verify before trusting the caller list — and `layers: true` separates the direct callers (band 1) from the rest of the walk. Always pass `repo_path` (the absolute repository path) on every `devmap_*` call, and check `repository.root` in the envelope before trusting the answer — Cursor shares one MCP process across workspace tabs. Read `truncated` and `total` on every envelope before treating a list as complete. {gap_record}\n\
+Prefer DevMap MCP tools ({recommended_mcp}) or the matching `devmap` CLI commands. For a behaviour whose name you do not know, start with `devmap_ask_evidence`: ranked files, their source and the tests that reach them in one answer. `devmap_blast` answers what a change affects and `devmap_suspects` what could have caused a symptom; they walk opposite directions and a `blast` report's `unattributed` list must be read before its `impacted` one, because changed lines inside no symbol make the impact a lower bound. An `impact` answer's `unresolved_namesakes` lists call sites that name the target but were never bound to it — candidates to verify before trusting the caller list — and `layers: true` separates the direct callers (band 1) from the rest of the walk. {core_caveat} Always pass `repo_path` (the absolute repository path) on every `devmap_*` call, and check `repository.root` in the envelope before trusting the answer — Cursor shares one MCP process across workspace tabs. Read `truncated` and `total` on every envelope before treating a list as complete. {gap_record}\n\
 \n\
 Before editing a symbol, run impact analysis. Before committing, review the diff and query affected tests. Neither the index nor a skill replaces source review and the repository's required verification commands.\n\
 \n\
@@ -667,6 +761,8 @@ Before editing a symbol, run impact analysis. Before committing, review the diff
 {rules}\n",
         map_rel = map_rel,
         waylode = WAYLODE_STEP,
+        recommended_mcp = manifest_recommended_mcp_list(),
+        core_caveat = manifest_core_profile_caveat(),
         gap_record = GAP_RECORD_RULE,
         delegation = DELEGATION_RULE,
         rules = crate::hygiene::AGENT_RULES
@@ -2513,5 +2609,70 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn guides_and_cursor_rule_are_generated_from_shared_tool_manifest() {
+        let manifest = tool_manifest();
+        assert_eq!(manifest.schema_version, 1);
+        assert_eq!(
+            manifest.tools.len(),
+            24,
+            "manifest must declare all 24 tools"
+        );
+
+        let core_count = manifest
+            .tools
+            .iter()
+            .filter(|t| t.profiles.iter().any(|p| p == "core"))
+            .count();
+        assert_eq!(core_count, 7, "core profile must stay at 7 tools");
+
+        let impact = manifest
+            .tools
+            .iter()
+            .find(|t| t.name == "devmap_impact")
+            .expect("devmap_impact in manifest");
+        assert!(
+            impact.key_params.iter().any(|p| p == "layers"),
+            "devmap_impact must declare layers in key_params"
+        );
+
+        let reference = agent_reference_text(
+            &serde_json::json!({}),
+            ".devmap/repo_map.json",
+            ".devmap/code_graph.json",
+            ".devmap/devmap.sqlite",
+        );
+        let cursor = cursor_rule_text(".devmap/repo_map.json");
+        let compact = agent_guide_text(
+            &serde_json::json!({}),
+            ".devmap/repo_map.json",
+            ".devmap/code_graph.json",
+            ".devmap/devmap.sqlite",
+        );
+
+        let recommended = manifest_recommended_mcp_list();
+        let caveat = manifest_core_profile_caveat();
+        assert!(
+            reference.contains(&recommended),
+            "agent reference must contain manifest recommended tool list"
+        );
+        assert!(
+            cursor.contains(&recommended),
+            "cursor rule must contain manifest recommended tool list"
+        );
+        assert!(
+            reference.contains(&caveat),
+            "agent reference must contain manifest core profile caveat"
+        );
+        assert!(
+            cursor.contains(&caveat),
+            "cursor rule must contain manifest core profile caveat"
+        );
+        assert!(
+            compact.contains(&manifest_core_nav_mcp_list()),
+            "compact agent guide must contain manifest core navigation tools"
+        );
     }
 }

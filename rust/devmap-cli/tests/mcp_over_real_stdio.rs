@@ -310,15 +310,36 @@ fn the_core_tool_set_lists_and_answers_only_the_core_tools() {
     core.sort();
     assert_eq!(listed, core, "the core server lists exactly the core tools");
 
-    // A tool the full server has and this one did not list.
+    // A tool the full server has and this one did not list: returns an in-band
+    // isError: true tool result with the manifest's CLI fallback command.
     let reply = server.request(
         json!(3),
         "tools/call",
         json!({"name": "devmap_dead_symbols", "arguments": {}}),
         "tools/call devmap_dead_symbols",
     );
+    assert!(
+        reply.get("error").is_none(),
+        "an unlisted manifest tool returns an in-band tool error, not a JSON-RPC error: {reply}"
+    );
+    assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+    let message = reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("tool error missing text content: {reply}"));
+    assert!(
+        message.contains("devmap dead"),
+        "fallback hint must include the manifest CLI command: {message}"
+    );
+
+    // A name that does not appear in the manifest stays a JSON-RPC -32602 error.
+    let reply = server.request(
+        json!(30),
+        "tools/call",
+        json!({"name": "devmap_nonexistent", "arguments": {}}),
+        "tools/call devmap_nonexistent",
+    );
     let message = reply["error"]["message"].as_str().unwrap_or_else(|| {
-        panic!("an unlisted tool is a request fault, not a tool answer: {reply}")
+        panic!("an unknown tool is a request fault, not a tool answer: {reply}")
     });
     assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
     assert!(message.contains("unknown tool"), "{message}");
