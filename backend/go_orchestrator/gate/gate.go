@@ -630,6 +630,60 @@ func (g *Gate) record(decision policy.Decision) policy.Decision {
 	return decision
 }
 
+// MergeFrom folds a child gate's recorded decisions, exact tallies, and applied
+// grant IDs into g. Used when an isolated worktree sub-agent exits so its
+// policy outcomes are reflected in the parent gate's Report and Strict status.
+//
+// Child state is snapshotted under child.mu and released before acquiring g.mu
+// so concurrent fan-outs never hold two gate locks at once.
+func (g *Gate) MergeFrom(child *Gate) {
+	if g == nil || child == nil || g == child {
+		return
+	}
+
+	child.mu.Lock()
+	decisions := child.decisionsLocked()
+	ct := child.tally
+	var used []string
+	if len(child.grantsUsed) > 0 {
+		used = make([]string, 0, len(child.grantsUsed))
+		for id := range child.grantsUsed {
+			used = append(used, id)
+		}
+	}
+	child.mu.Unlock()
+
+	if ct.total == 0 && len(decisions) == 0 && len(used) == 0 {
+		return
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, d := range decisions {
+		if len(g.decided) < maxRecordedDecisions {
+			g.decided = append(g.decided, d)
+		} else {
+			g.decided[g.next] = d
+			g.next = (g.next + 1) % maxRecordedDecisions
+		}
+	}
+	g.tally.total += ct.total
+	g.tally.clean += ct.clean
+	g.tally.granted += ct.granted
+	g.tally.demoted += ct.demoted
+	g.tally.widened += ct.widened
+	g.tally.denied += ct.denied
+	g.tally.degraded += ct.degraded
+	if len(used) > 0 {
+		if g.grantsUsed == nil {
+			g.grantsUsed = make(map[string]bool, len(used))
+		}
+		for _, id := range used {
+			g.grantsUsed[id] = true
+		}
+	}
+}
+
 // RequestOverride issues a grant that would clear a decision, on the given
 // authority. It is the single entry point for both surfaces: a human answering
 // a prompt and an agent calling a tool reach the same code and the same limits.
