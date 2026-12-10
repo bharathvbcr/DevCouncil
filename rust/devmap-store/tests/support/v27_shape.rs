@@ -13,6 +13,13 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
+/// v31's two generation-keyed precomputed tables and partial indexes.
+pub const REDUCE_V31_TO_V30: &str = "DROP INDEX IF EXISTS idx_file_payloads_unconverted;
+     DROP INDEX IF EXISTS idx_edge_rows_confidence_mismatch;
+     DROP INDEX IF EXISTS idx_edge_rows_missing_resolution;
+     DROP TABLE IF EXISTS generation_edge_snapshots;
+     DROP TABLE IF EXISTS generation_status_summary;";
+
 /// v30's one column on `generations`.
 pub const REDUCE_V30_TO_V29: &str = "ALTER TABLE generations DROP COLUMN policy_rule_set;";
 

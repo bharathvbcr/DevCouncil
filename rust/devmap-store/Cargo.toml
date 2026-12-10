@@ -213,3 +213,9 @@ required-features = ["parse"]
 [[test]]
 name = "c_header_reparse_and_statics_roundtrip"
 required-features = ["parse"]
+
+# v31: persisted GenerationEdges binary snapshot, status summary row, O(1) partial-index
+# guards, and single-pass analysis_json status parsing.
+[[test]]
+name = "v31_edge_snapshot_and_status_summary"
+required-features = ["parse"]

@@ -700,6 +700,14 @@ impl Store {
                 "DELETE FROM generation_dead_symbols WHERE generation_id = ?1",
                 params![old_gen],
             )?;
+            tx.execute(
+                "DELETE FROM generation_edge_snapshots WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_status_summary WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
             tx.execute("DELETE FROM generations WHERE id = ?1", params![old_gen])?;
             pruned_count += 1;
         }
