@@ -451,6 +451,10 @@ pub(crate) enum Commands {
     /// re-ranks with personalized PageRank over stored call edges. Distinct
     /// from `--semantic` search, which ranks names only.
     Ask(commands::ask::Args),
+    /// Alias for `ask --evidence` matching MCP `devmap_ask_evidence`.
+    #[command(name = "ask-evidence")]
+    AskEvidence(commands::ask::Args),
+    #[command(alias = "dependencies")]
     Deps(commands::deps::Args),
     Impact(commands::impact::Args),
     /// Callers and callees for several targets in one invocation.
@@ -470,6 +474,7 @@ pub(crate) enum Commands {
     /// explained gaps in the unresolved ledger, not dead findings — they do
     /// not appear here. Read `walk_incomplete` before treating an empty or
     /// short list as complete coverage.
+    #[command(alias = "dead-symbols")]
     Dead(commands::dead::Args),
     /// Definitions in one file as signature plus span — never the body.
     ///
@@ -549,6 +554,7 @@ pub(crate) enum Commands {
     ///
     /// Ranked nearest-first: a budget-trimmed list keeps the tests closest to
     /// the change. Targets that match nothing are named rather than dropped.
+    #[command(alias = "affected-tests")]
     Affected(commands::affected::Args),
     /// Ask what an unsaved edit would do to the graph, without writing it.
     ///
@@ -869,6 +875,11 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             budget,
             min_confidence,
             ..
+        })
+        | Commands::AskEvidence(commands::ask::Args {
+            budget,
+            min_confidence,
+            ..
         }) => {
             check_budget(*budget)?;
             check_confidence(*min_confidence)
@@ -1111,6 +1122,7 @@ impl Commands {
         Some(match self {
             Commands::Search(_) => "search",
             Commands::Ask(args) if args.evidence => "ask_evidence",
+            Commands::AskEvidence(_) => "ask_evidence",
             Commands::Ask(_) => "ask",
             Commands::Deps(_) => "deps",
             Commands::Impact(_) => "impact",
@@ -1307,5 +1319,45 @@ mod tests {
             commands::tool_label_for_tag("cli_only_probe"),
             "devmap_cli_only_probe"
         );
+    }
+
+    #[test]
+    fn neighbors_defaults_match_devmap_query_params() {
+        let parsed = Cli::try_parse_from(["devmap", "neighbors", "foo"]).expect("parse neighbors");
+        match parsed.command {
+            Commands::Neighbors(args) => {
+                assert_eq!(args.depth, devmap_query::params::DEFAULT_WALK_DEPTH);
+                assert_eq!(args.budget, devmap_query::params::DEFAULT_TOKEN_BUDGET);
+            }
+            _ => panic!("expected Neighbors command"),
+        }
+    }
+
+    #[test]
+    fn mcp_aligned_aliases_and_short_names_both_parse() {
+        for (argv, expected_tag) in [
+            (&["devmap", "deps", "foo"][..], "deps"),
+            (&["devmap", "dependencies", "foo"][..], "deps"),
+            (&["devmap", "dead"][..], "dead"),
+            (&["devmap", "dead-symbols"][..], "dead"),
+            (&["devmap", "affected", "foo"][..], "affected"),
+            (&["devmap", "affected-tests", "foo"][..], "affected"),
+            (
+                &["devmap", "ask", "--evidence", "where is auth"][..],
+                "ask_evidence",
+            ),
+            (
+                &["devmap", "ask-evidence", "where is auth"][..],
+                "ask_evidence",
+            ),
+        ] {
+            let parsed = Cli::try_parse_from(argv)
+                .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+            assert_eq!(
+                parsed.command.query_tag(),
+                Some(expected_tag),
+                "{argv:?} query_tag"
+            );
+        }
     }
 }

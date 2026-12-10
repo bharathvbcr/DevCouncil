@@ -250,11 +250,11 @@ fn default_workspace_rows() -> u32 {
 }
 
 fn default_budget() -> u32 {
-    2_000
+    devmap_query::params::DEFAULT_TOKEN_BUDGET
 }
 
 fn default_depth() -> usize {
-    3
+    devmap_query::params::DEFAULT_WALK_DEPTH
 }
 
 /// Walk depth for the two git-joined directions.
@@ -430,9 +430,14 @@ pub enum IpcCommand {
         query: String,
         #[serde(default = "default_budget")]
         budget: u32,
-        /// Minimum call-edge confidence. Defaults to the deterministic rung.
-        #[serde(default = "default_ask_confidence")]
-        min_confidence: f32,
+        /// Minimum call-edge confidence. Defaults to the deterministic rung
+        /// (`ASK_DEFAULT_MIN_CONFIDENCE`) when neither `min_confidence` nor
+        /// `min_rung` is given.
+        #[serde(default)]
+        min_confidence: Option<f32>,
+        /// Optional named rung floor on the resolution ladder.
+        #[serde(default)]
+        min_rung: Option<String>,
         /// Path prefixes to rank within; see `scope_of`.
         #[serde(default)]
         paths: Vec<String>,
@@ -447,8 +452,10 @@ pub enum IpcCommand {
         query: String,
         #[serde(default = "default_budget")]
         budget: u32,
-        #[serde(default = "default_ask_confidence")]
-        min_confidence: f32,
+        #[serde(default)]
+        min_confidence: Option<f32>,
+        #[serde(default)]
+        min_rung: Option<String>,
         #[serde(default)]
         paths: Vec<String>,
         #[serde(default)]
@@ -477,6 +484,8 @@ pub enum IpcCommand {
         budget: u32,
         #[serde(default = "default_depth")]
         depth: usize,
+        #[serde(default)]
+        min_confidence: f32,
         /// See `Deps::min_rung`. `impact` and `trace` took no threshold at all
         /// before this, so the two queries a refactor actually runs were the
         /// two that could not be narrowed.
@@ -499,6 +508,8 @@ pub enum IpcCommand {
         budget: u32,
         #[serde(default = "default_depth")]
         depth: usize,
+        #[serde(default)]
+        min_confidence: f32,
         /// See `Deps::min_rung`.
         #[serde(default)]
         min_rung: Option<String>,
@@ -551,6 +562,8 @@ pub enum IpcCommand {
         depth: usize,
         #[serde(default)]
         min_confidence: f32,
+        #[serde(default)]
+        min_rung: Option<String>,
         /// Path prefixes, applied to the definition search before it is cut.
         #[serde(default)]
         paths: Vec<String>,
@@ -600,6 +613,8 @@ pub enum IpcCommand {
         depth: usize,
         #[serde(default)]
         min_confidence: f32,
+        #[serde(default)]
+        min_rung: Option<String>,
     },
     /// Which commits since `since` could have caused a symptom.
     ///
@@ -814,10 +829,14 @@ fn parsed_min_rung(min_rung: &Option<String>) -> Option<devmap_query::Rung> {
 /// parameter and forgets the validation is one edit, not two.
 fn request_min_rung(command: &IpcCommand) -> Option<&str> {
     match command {
-        IpcCommand::Deps { min_rung, .. }
+        IpcCommand::Ask { min_rung, .. }
+        | IpcCommand::AskEvidence { min_rung, .. }
+        | IpcCommand::Deps { min_rung, .. }
         | IpcCommand::Impact { min_rung, .. }
         | IpcCommand::Trace { min_rung, .. }
-        | IpcCommand::Neighbors { min_rung, .. } => min_rung.as_deref(),
+        | IpcCommand::Neighbors { min_rung, .. }
+        | IpcCommand::Explore { min_rung, .. }
+        | IpcCommand::Affected { min_rung, .. } => min_rung.as_deref(),
         _ => None,
     }
 }
@@ -1031,7 +1050,7 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             budget,
             min_confidence,
             ..
-        } => (query.as_str(), *budget, 1, Some(*min_confidence)),
+        } => (query.as_str(), *budget, 1, *min_confidence),
         IpcCommand::Deps {
             target,
             budget,
@@ -1042,13 +1061,15 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             target,
             budget,
             depth,
+            min_confidence,
             ..
-        } => (target.as_str(), *budget, *depth, None),
+        } => (target.as_str(), *budget, *depth, Some(*min_confidence)),
         IpcCommand::Trace {
             from,
             to,
             budget,
             depth,
+            min_confidence,
             ..
         } => {
             if to
@@ -1057,7 +1078,7 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             {
                 return Err(format!("trace destination exceeds {MAX_QUERY_BYTES} bytes"));
             }
-            (from.as_str(), *budget, *depth, None)
+            (from.as_str(), *budget, *depth, Some(*min_confidence))
         }
         IpcCommand::Neighbors {
             targets,
@@ -1143,6 +1164,7 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             budget,
             depth,
             min_confidence,
+            ..
         } => {
             if targets.len() > devmap_query::MAX_NEIGHBOR_TARGETS {
                 return Err(format!(
@@ -1748,14 +1770,21 @@ pub(crate) fn dispatch_with_stacked(
             query,
             budget,
             min_confidence,
+            min_rung,
             paths,
             languages,
         } => {
             let scope = scope_from(&paths, &languages, true).map_err(anyhow::Error::msg)?;
+            let effective_confidence = match (min_confidence, parsed_min_rung(&min_rung)) {
+                (Some(conf), Some(_)) => conf.max(rung_floor(&min_rung)),
+                (Some(conf), None) => conf,
+                (None, Some(_)) => rung_floor(&min_rung),
+                (None, None) => default_ask_confidence(),
+            };
             Ok(serde_json::to_value(engine.ask_scoped(
                 &query,
                 budget,
-                min_confidence,
+                effective_confidence,
                 scope.as_ref(),
             )?)?)
         }
@@ -1763,14 +1792,21 @@ pub(crate) fn dispatch_with_stacked(
             query,
             budget,
             min_confidence,
+            min_rung,
             paths,
             languages,
         } => {
             let scope = scope_from(&paths, &languages, true).map_err(anyhow::Error::msg)?;
+            let effective_confidence = match (min_confidence, parsed_min_rung(&min_rung)) {
+                (Some(conf), Some(_)) => conf.max(rung_floor(&min_rung)),
+                (Some(conf), None) => conf,
+                (None, Some(_)) => rung_floor(&min_rung),
+                (None, None) => default_ask_confidence(),
+            };
             Ok(serde_json::to_value(engine.ask_evidence_scoped(
                 &query,
                 budget,
-                min_confidence,
+                effective_confidence,
                 scope.as_ref(),
             )?)?)
         }
@@ -1799,6 +1835,7 @@ pub(crate) fn dispatch_with_stacked(
             target,
             budget,
             depth,
+            min_confidence,
             min_rung,
             layers: true,
         } => {
@@ -1808,7 +1845,7 @@ pub(crate) fn dispatch_with_stacked(
             Ok(serde_json::to_value(engine.impact_layered(Request {
                 query: target,
                 token_budget: budget,
-                min_confidence: 0.0,
+                min_confidence,
                 max_depth: depth,
             })?)?)
         }
@@ -1816,13 +1853,14 @@ pub(crate) fn dispatch_with_stacked(
             target,
             budget,
             depth,
+            min_confidence,
             min_rung,
             layers: false,
         } => Ok(serde_json::to_value(engine.impact_at_rung(
             Request {
                 query: target,
                 token_budget: budget,
-                min_confidence: 0.0,
+                min_confidence,
                 max_depth: depth,
             },
             parsed_min_rung(&min_rung),
@@ -1832,6 +1870,7 @@ pub(crate) fn dispatch_with_stacked(
             to,
             budget,
             depth,
+            min_confidence,
             min_rung,
         } => {
             let response = if let Some(destination) = to {
@@ -1843,7 +1882,7 @@ pub(crate) fn dispatch_with_stacked(
                 engine.trace_between(Request {
                     query: (from, destination),
                     token_budget: budget,
-                    min_confidence: rung_floor(&min_rung),
+                    min_confidence: min_confidence.max(rung_floor(&min_rung)),
                     max_depth: depth,
                 })?
             } else {
@@ -1851,7 +1890,7 @@ pub(crate) fn dispatch_with_stacked(
                     Request {
                         query: from,
                         token_budget: budget,
-                        min_confidence: 0.0,
+                        min_confidence,
                         max_depth: depth,
                     },
                     parsed_min_rung(&min_rung),
@@ -1884,17 +1923,19 @@ pub(crate) fn dispatch_with_stacked(
             budget,
             depth,
             min_confidence,
+            min_rung,
             paths,
             languages,
             kinds,
         } => {
             let filter = devmap_query::NameQueryFilter::new(&paths, &languages, &kinds)
                 .map_err(anyhow::Error::msg)?;
+            let effective_confidence = min_confidence.max(rung_floor(&min_rung));
             Ok(serde_json::to_value(engine.explore_filtered(
                 &query,
                 limit,
                 budget,
-                min_confidence,
+                effective_confidence,
                 depth,
                 filter.as_ref(),
             )?)?)
@@ -1922,10 +1963,11 @@ pub(crate) fn dispatch_with_stacked(
             budget,
             depth,
             min_confidence,
+            min_rung,
         } => Ok(serde_json::to_value(engine.affected_tests(
             &targets,
             budget,
-            min_confidence,
+            min_confidence.max(rung_floor(&min_rung)),
             depth,
         )?)?),
         IpcCommand::Suspects {
@@ -2952,6 +2994,7 @@ mod tests {
                 budget: 8_000,
                 depth: 2,
                 min_confidence: 0.0,
+                min_rung: None,
                 paths: Vec::new(),
                 languages: Vec::new(),
                 kinds: Vec::new(),
@@ -3059,7 +3102,8 @@ mod tests {
             command: IpcCommand::Ask {
                 query: "widget".to_string(),
                 budget: 2_000,
-                min_confidence: devmap_query::ASK_DEFAULT_MIN_CONFIDENCE,
+                min_confidence: Some(devmap_query::ASK_DEFAULT_MIN_CONFIDENCE),
+                min_rung: None,
                 paths: vec!["frontend".to_string()],
                 languages: Vec::new(),
             },
@@ -3181,6 +3225,7 @@ mod tests {
                 budget: 2_000,
                 depth: 2,
                 min_confidence: 0.0,
+                min_rung: None,
             },
         };
         let value = dispatch(
@@ -3221,6 +3266,7 @@ mod tests {
                 budget: 2_000,
                 depth: 1,
                 min_confidence: 0.0,
+                min_rung: None,
                 paths: Vec::new(),
                 languages: Vec::new(),
                 kinds: Vec::new(),
@@ -3236,6 +3282,7 @@ mod tests {
                 budget: 2_000,
                 depth: 1,
                 min_confidence: 0.0,
+                min_rung: None,
             },
         };
         assert!(validate_request(&affected(devmap_query::MAX_NEIGHBOR_TARGETS)).is_ok());
@@ -3250,6 +3297,7 @@ mod tests {
                 budget: 2_000,
                 depth: 1,
                 min_confidence: 0.0,
+                min_rung: None,
             },
         };
         assert!(validate_request(&oversized).is_err());
@@ -3497,6 +3545,7 @@ mod tests {
                 target: "a.go::T.m".to_string(),
                 budget: 10,
                 depth,
+                min_confidence: 0.0,
                 min_rung: None,
                 layers: false,
             },
@@ -3512,6 +3561,7 @@ mod tests {
                 to: Some(to),
                 budget: 10,
                 depth: 1,
+                min_confidence: 0.0,
                 min_rung: None,
             },
         };
@@ -3538,6 +3588,7 @@ mod tests {
                 target: "a.py::f".to_string(),
                 budget: 10,
                 depth: 2,
+                min_confidence: 0.0,
                 min_rung: min_rung.map(str::to_string),
                 layers,
             },
@@ -4154,6 +4205,7 @@ mod tests {
                 to: Some(destination),
                 budget: 2_000,
                 depth: 3,
+                min_confidence: 0.0,
                 min_rung: None,
             },
         };

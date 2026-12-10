@@ -1335,7 +1335,7 @@ fn budget_prop(default: u32) -> Value {
     json!({
         "type": "integer",
         "minimum": 1,
-        "maximum": 100_000,
+        "maximum": devmap_query::params::MAX_TOKEN_BUDGET,
         "default": default,
         "description": "Token budget for the answer. The response reports shown/hidden/total \
     and whether it was truncated, so a small budget yields a short answer that still says how much \
@@ -1358,11 +1358,11 @@ fn budget_prop(default: u32) -> Value {
 /// not a documentation nicety. This is the same defect the `depth` default on
 /// this same tool already had: a published number that the code does not use.
 fn fan_out_budget_prop(default: u32) -> Value {
-    let fan_out = devmap_query::MAX_NEIGHBOR_TARGETS * 2;
+    let fan_out = devmap_query::params::NEIGHBOR_FAN_OUT_MULTIPLIER;
     json!({
         "type": "integer",
         "minimum": 1,
-        "maximum": 100_000,
+        "maximum": devmap_query::params::MAX_TOKEN_BUDGET,
         "default": default,
         "description": format!(
             "Token budget **per target, per direction** — not for the answer as a whole. This \
@@ -1380,7 +1380,7 @@ fn depth_prop(default: u32) -> Value {
     json!({
         "type": "integer",
         "minimum": 1,
-        "maximum": 64,
+        "maximum": devmap_query::params::MAX_TRAVERSAL_DEPTH,
         "default": default,
         "description": "Maximum traversal depth. A walk stopped by this cap sets \
     walk_incomplete in the response — an empty result from a capped walk means 'we stopped looking', \
@@ -1389,7 +1389,7 @@ fn depth_prop(default: u32) -> Value {
 }
 
 fn confidence_prop() -> Value {
-    confidence_prop_defaulting(0.0)
+    confidence_prop_defaulting(devmap_query::params::DEFAULT_MIN_CONFIDENCE)
 }
 
 /// The confidence property, stating a default the caller supplies.
@@ -1420,13 +1420,9 @@ fn confidence_prop_defaulting(default: f32) -> Value {
 /// `every_published_default_is_the_default_that_is_applied` compare a floored
 /// answer with an unfloored one.
 fn rung_prop() -> Value {
-    let names: Vec<&str> = devmap_query::Rung::ALL
-        .iter()
-        .map(|rung| rung.label())
-        .collect();
     json!({
         "type": "string",
-        "enum": names,
+        "enum": devmap_query::params::RUNG_LABELS,
         "description": "Admit only edges at or above this rung of the resolution ladder: \
     `deterministic` (one answer the evidence admits — same file, import binding, typed receiver), \
     `high` (adds a unique global match), `speculative` (everything, including `AmbiguousGlobal` \
@@ -1475,18 +1471,34 @@ fn scope_languages_prop(ranking: &str) -> Value {
     })
 }
 
-/// Symbol kinds a name query may keep. Case is folded later; the schema
-/// accepts the spelling a caller types.
+/// Symbol kinds a name query may keep. Publishes canonical lowercase labels
+/// from `devmap_query::params::SYMBOL_KIND_LABELS` while matching remains
+/// case-insensitive at runtime.
 fn scope_kinds_prop() -> Value {
     json!({
         "type": "array",
-        "items": {"type": "string", "minLength": 1, "maxLength": 64},
+        "items": {
+            "type": "string",
+            "enum": devmap_query::params::SYMBOL_KIND_LABELS,
+            "minLength": 1,
+            "maxLength": 64
+        },
         "minItems": 1,
         "maxItems": devmap_query::MAX_SCOPE_KINDS,
         "description": "Restrict the name query to these symbol kinds (`function`, `struct`, \
     `method`). Matched ignoring case and echoed in canonical spelling. One unknown entry refuses \
     the call and lists the known kinds. Combined with paths and languages, a symbol must pass all \
     three. total counts only matches that pass."
+    })
+}
+
+fn singular_kind_prop(description: &str) -> Value {
+    json!({
+        "type": "string",
+        "enum": devmap_query::params::SYMBOL_KIND_LABELS,
+        "minLength": 1,
+        "maxLength": 64,
+        "description": description
     })
 }
 
@@ -1560,7 +1572,7 @@ scope echoes the filters that were applied, and total counts only matches that p
                 "properties": {
                     "query": {"type": "string", "maxLength": 4096,
                         "description": "Symbol name or prefix to search for."},
-                    "budget": budget_prop(2000),
+                    "budget": budget_prop(devmap_query::params::DEFAULT_TOKEN_BUDGET),
                     "semantic": {"type": "boolean", "default": false,
                         "description": "Rank by name similarity instead of FTS prefix matching."},
                     "path": singular_filter_prop(
@@ -1569,7 +1581,7 @@ scope echoes the filters that were applied, and total counts only matches that p
                     "language": singular_filter_prop(
                         "One language, as the index labels it. Same as a single entry of languages."),
                     "languages": scope_languages_prop("the name query"),
-                    "kind": singular_filter_prop(
+                    "kind": singular_kind_prop(
                         "One symbol kind, ignoring case (function, struct). Same as a single entry of kinds."),
                     "kinds": scope_kinds_prop()
                 },
@@ -1590,9 +1602,14 @@ says the matches were withheld for confidence rather than absent.",
                 "properties": {
                     "query": {"type": "string", "maxLength": 4096,
                         "description": "A plain-language question or description of behaviour."},
-                    "budget": budget_prop(2000),
-                    "min_confidence": confidence_prop_defaulting(devmap_query::ASK_DEFAULT_MIN_CONFIDENCE),
+                    "budget": budget_prop(devmap_query::params::DEFAULT_TOKEN_BUDGET),
+                    "min_confidence": confidence_prop_defaulting(devmap_query::params::ASK_DEFAULT_MIN_CONFIDENCE),
+                    "min_rung": rung_prop(),
+                    "path": singular_filter_prop(
+                        "One repository-relative path prefix. Same as a single entry of paths."),
                     "paths": scope_paths_prop("the question"),
+                    "language": singular_filter_prop(
+                        "One language, as the index labels it. Same as a single entry of languages."),
                     "languages": scope_languages_prop("the question")
                 },
                 "required": ["query"],
@@ -1611,16 +1628,21 @@ units are. Each file lists its `units` in line order: \
 the hit with its verbatim source, `qualified_name`, `calls` / `called_by` naming other hits joined \
 by admitted call edges at the same `min_confidence`, and `contained_in` when its lines are already \
 shown by an enclosing hit. Use it for a behaviour question in unfamiliar code; use `devmap_search` \
-for a known name. Pass `paths` / `languages` to rank within one subtree or language; \
+for a known name. Pass `path`/`paths` or `language`/`languages` to rank within one subtree or language; \
 `related_tests` is then restricted to it too, and `scope.related_tests_outside_scope` counts what that left out.",
             json!({
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "maxLength": 4096,
                         "description": "A plain-language question or description of behaviour."},
-                    "budget": budget_prop(2000),
-                    "min_confidence": confidence_prop_defaulting(devmap_query::ASK_DEFAULT_MIN_CONFIDENCE),
+                    "budget": budget_prop(devmap_query::params::DEFAULT_TOKEN_BUDGET),
+                    "min_confidence": confidence_prop_defaulting(devmap_query::params::ASK_DEFAULT_MIN_CONFIDENCE),
+                    "min_rung": rung_prop(),
+                    "path": singular_filter_prop(
+                        "One repository-relative path prefix. Same as a single entry of paths."),
                     "paths": scope_paths_prop("the question"),
+                    "language": singular_filter_prop(
+                        "One language, as the index labels it. Same as a single entry of languages."),
                     "languages": scope_languages_prop("the question")
                 },
                 "required": ["query"],
@@ -1634,8 +1656,8 @@ symbol name. An empty list is complete: read `note` for the inbound edges it lef
                 "type": "object",
                 "properties": {
                     "target": {"type": "string", "maxLength": 4096,
-                        "description": "File path or symbol name."},
-                    "budget": budget_prop(2000),
+                        "description": "File path, symbol name, or `file::symbol` to disambiguate a common name."},
+                    "budget": budget_prop(devmap_query::params::DEFAULT_TOKEN_BUDGET),
                     "min_confidence": confidence_prop(),
                     "min_rung": rung_prop()
                 },
@@ -1656,9 +1678,10 @@ describe different graphs.",
                 "type": "object",
                 "properties": {
                     "target": {"type": "string", "maxLength": 4096,
-                        "description": "File path or symbol name."},
-                    "budget": budget_prop(2000),
-                    "depth": depth_prop(3),
+                        "description": "File path, symbol name, or `file::symbol` to disambiguate a common name."},
+                    "budget": budget_prop(devmap_query::params::DEFAULT_TOKEN_BUDGET),
+                    "depth": depth_prop(devmap_query::params::DEFAULT_WALK_DEPTH as u32),
+                    "min_confidence": confidence_prop(),
                     "min_rung": rung_prop(),
                     "layers": {"type": "boolean", "default": false,
                         "description": "Also band the reached symbols by hop distance \
@@ -1675,11 +1698,12 @@ is supplied.",
                 "type": "object",
                 "properties": {
                     "from": {"type": "string", "maxLength": 4096,
-                        "description": "Origin symbol or file."},
+                        "description": "Origin symbol, file path, or `file::symbol` to disambiguate a common name."},
                     "to": {"type": "string", "maxLength": 4096,
-                        "description": "Optional destination; when set, returns paths between the two."},
-                    "budget": budget_prop(2000),
-                    "depth": depth_prop(3),
+                        "description": "Optional destination symbol, file path, or `file::symbol`; when set, returns paths between the two."},
+                    "budget": budget_prop(devmap_query::params::DEFAULT_TOKEN_BUDGET),
+                    "depth": depth_prop(devmap_query::params::DEFAULT_WALK_DEPTH as u32),
+                    "min_confidence": confidence_prop(),
                     "min_rung": rung_prop()
                 },
                 "required": ["from"],
@@ -1698,12 +1722,12 @@ underneath the answer.",
                         "items": {"type": "string", "maxLength": 4096},
                         "minItems": 1,
                         "maxItems": devmap_query::MAX_NEIGHBOR_TARGETS,
-                        "description": "Symbols or file paths. More than the maximum is refused, never silently trimmed."
+                        "description": "Symbols, file paths, or `file::symbol` IDs to disambiguate common names. More than the maximum is refused, never silently trimmed."
                     },
                     // Not `budget_prop`: this is the one tool that spends the
                     // budget more than once, and the shared description says it
                     // is spent once.
-                    "budget": fan_out_budget_prop(2000),
+                    "budget": fan_out_budget_prop(devmap_query::params::DEFAULT_TOKEN_BUDGET),
                     // 3, not 1. `IpcCommand::Neighbors::depth` carries
                     // `#[serde(default = "default_depth")]`, and that function
                     // returns 3. Declaring 1 told an agent it had asked for
@@ -1711,7 +1735,7 @@ underneath the answer.",
                     // transitive closure — and an agent that read the schema,
                     // saw the default it wanted, and therefore omitted the
                     // field could not get the answer the schema described.
-                    "depth": depth_prop(3),
+                    "depth": depth_prop(devmap_query::params::DEFAULT_WALK_DEPTH as u32),
                     "min_confidence": confidence_prop(),
                     "min_rung": rung_prop()
                 },
@@ -1821,28 +1845,29 @@ writes nothing.",
                     "language": singular_filter_prop(
                         "One language, as the index labels it. Same as a single entry of languages."),
                     "languages": scope_languages_prop("the name query"),
-                    "kind": singular_filter_prop(
+                    "kind": singular_kind_prop(
                         "One symbol kind, ignoring case. Same as a single entry of kinds."),
                     "kinds": scope_kinds_prop(),
                     // Bound and default both read from the parser's own
                     // constants: 20 is `protocol::default_explore_limit`, and
                     // the maximum is the value `validate_request` refuses above.
                     "limit": {"type": "integer", "minimum": 1,
-                        "maximum": crate::protocol::MAX_EXPLORE_LIMIT, "default": 20,
+                        "maximum": crate::protocol::MAX_EXPLORE_LIMIT, "default": devmap_query::params::DEFAULT_EXPLORE_LIMIT,
                         "description": "Maximum definitions to expand. Echoed in the response so a \
             short list is attributable to the cap rather than to the index."},
                     // Not `budget_prop`: this budget is divided across four
                     // parts rather than spent once, and the shared description
                     // says it is spent once.
                     "budget": {
-                        "type": "integer", "minimum": 1, "maximum": 100_000,
+                        "type": "integer", "minimum": 1, "maximum": devmap_query::params::MAX_TOKEN_BUDGET,
                         "default": devmap_query::Budget::EXPLORE,
                         "description": "Token budget for the whole answer, divided across \
             definitions, both edge directions and the blast radius. The division actually used is reported in \
             the response's `budget`."
                     },
-                    "depth": depth_prop(3),
-                    "min_confidence": confidence_prop()
+                    "depth": depth_prop(devmap_query::params::DEFAULT_WALK_DEPTH as u32),
+                    "min_confidence": confidence_prop(),
+                    "min_rung": rung_prop()
                 },
                 "required": ["query"],
                 "additionalProperties": false
@@ -1860,12 +1885,13 @@ writes nothing.",
                         // Declared because it is enforced: `validate_request`
                         // refuses a longer list rather than trimming it.
                         "maxItems": devmap_query::MAX_NEIGHBOR_TARGETS,
-                        "description": "Symbols or file paths the change touches. More than the \
+                        "description": "Symbols, file paths, or `file::symbol` IDs the change touches. More than the \
             maximum is refused, never silently trimmed."
                     },
-                    "budget": budget_prop(2000),
-                    "depth": depth_prop(3),
-                    "min_confidence": confidence_prop()
+                    "budget": budget_prop(devmap_query::params::DEFAULT_TOKEN_BUDGET),
+                    "depth": depth_prop(devmap_query::params::DEFAULT_WALK_DEPTH as u32),
+                    "min_confidence": confidence_prop(),
+                    "min_rung": rung_prop()
                 },
                 "required": ["targets"],
                 "additionalProperties": false
@@ -3061,6 +3087,12 @@ pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcComman
         if let Err(reason) = fold_name_query_aliases(&mut object) {
             return Err(RpcError::tool_input(codes::INVALID_PARAMS, reason));
         }
+    } else if matches!(cmd, "ask" | "ask_evidence") {
+        if let Err(reason) = fold_one_alias(&mut object, "path", "paths")
+            .and_then(|()| fold_one_alias(&mut object, "language", "languages"))
+        {
+            return Err(RpcError::tool_input(codes::INVALID_PARAMS, reason));
+        }
     }
 
     object.insert("cmd".to_string(), Value::String(cmd.to_string()));
@@ -3166,6 +3198,17 @@ nothing.",
                 ));
             }
         }
+        if let Some(item_rules) = rules.get("items") {
+            let case_insensitive = key == "kinds";
+            for (index, item) in items.iter().enumerate() {
+                check_item_enum(
+                    &format!("{key}[{index}]"),
+                    item,
+                    item_rules,
+                    case_insensitive,
+                )?;
+            }
+        }
     }
     if let Some(text) = value.as_str() {
         if let Some(minimum) = rules.get("minLength").and_then(Value::as_u64) {
@@ -3185,8 +3228,28 @@ nothing.",
             }
         }
     }
+    check_item_enum(key, value, rules, key == "kind")?;
+    Ok(())
+}
+
+fn check_item_enum(
+    key: &str,
+    value: &Value,
+    rules: &Value,
+    case_insensitive: bool,
+) -> Result<(), String> {
     if let Some(allowed) = rules.get("enum").and_then(Value::as_array) {
-        if !allowed.contains(value) {
+        let matched = if case_insensitive {
+            match value.as_str() {
+                Some(text) => allowed
+                    .iter()
+                    .any(|entry| entry.as_str().is_some_and(|a| a.eq_ignore_ascii_case(text))),
+                None => allowed.contains(value),
+            }
+        } else {
+            allowed.contains(value)
+        };
+        if !matched {
             let names: Vec<String> = allowed.iter().map(|v| v.to_string()).collect();
             return Err(format!(
                 "{key} must be one of {}, got {value}",
@@ -6080,5 +6143,166 @@ mod cache_open_stat_and_poison_tests {
         let after_mid = slot.get().expect("fresh store after recover_from_poison");
         assert!(!Arc::ptr_eq(&before_mid, &after_mid));
         assert!(!after_mid.is_poisoned());
+    }
+
+    #[test]
+    fn parameter_contracts_match_devmap_query_constants() {
+        let specs = super::tool_specs();
+        let find = |name: &str| {
+            specs
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"))
+                .clone()
+        };
+
+        // 1. ask and ask_evidence advertise min_confidence default 1.0, min_rung enum, and singular path/language aliases.
+        for tool_name in ["devmap_ask", "devmap_ask_evidence"] {
+            let props = &find(tool_name)["inputSchema"]["properties"];
+            assert_eq!(
+                props["min_confidence"]["default"],
+                json!(devmap_query::params::ASK_DEFAULT_MIN_CONFIDENCE),
+                "{tool_name} min_confidence default"
+            );
+            assert_eq!(
+                props["min_rung"]["enum"],
+                json!(devmap_query::params::RUNG_LABELS),
+                "{tool_name} min_rung enum"
+            );
+            assert!(props["path"].is_object(), "{tool_name} missing path alias");
+            assert!(
+                props["language"].is_object(),
+                "{tool_name} missing language alias"
+            );
+        }
+
+        // 2. search and explore publish SYMBOL_KIND_LABELS on kind and kinds.items.
+        for tool_name in ["devmap_search", "devmap_explore"] {
+            let props = &find(tool_name)["inputSchema"]["properties"];
+            assert_eq!(
+                props["kind"]["enum"],
+                json!(devmap_query::params::SYMBOL_KIND_LABELS),
+                "{tool_name} kind enum"
+            );
+            assert_eq!(
+                props["kinds"]["items"]["enum"],
+                json!(devmap_query::params::SYMBOL_KIND_LABELS),
+                "{tool_name} kinds.items enum"
+            );
+        }
+
+        // 3. Traversal tools expose both min_confidence and min_rung and document file::symbol.
+        for (tool_name, target_key) in [
+            ("devmap_dependencies", "target"),
+            ("devmap_impact", "target"),
+            ("devmap_trace", "from"),
+            ("devmap_neighbors", "targets"),
+            ("devmap_affected_tests", "targets"),
+        ] {
+            let props = &find(tool_name)["inputSchema"]["properties"];
+            assert_eq!(
+                props["min_confidence"]["default"],
+                json!(devmap_query::params::DEFAULT_MIN_CONFIDENCE),
+                "{tool_name} min_confidence default"
+            );
+            assert_eq!(
+                props["min_rung"]["enum"],
+                json!(devmap_query::params::RUNG_LABELS),
+                "{tool_name} min_rung enum"
+            );
+            let desc = props[target_key]["description"]
+                .as_str()
+                .expect("target description");
+            assert!(
+                desc.contains("file::symbol"),
+                "{tool_name}.{target_key} description must document file::symbol: {desc}"
+            );
+        }
+
+        // 4. neighbors advertises 100,000 budget cap, 2,000 default, and 32x fan-out warning.
+        let neighbors_budget = &find("devmap_neighbors")["inputSchema"]["properties"]["budget"];
+        assert_eq!(
+            neighbors_budget["default"],
+            json!(devmap_query::params::DEFAULT_TOKEN_BUDGET)
+        );
+        assert_eq!(
+            neighbors_budget["maximum"],
+            json!(devmap_query::params::MAX_TOKEN_BUDGET)
+        );
+        assert!(
+            neighbors_budget["description"]
+                .as_str()
+                .unwrap()
+                .contains("32x"),
+            "neighbors budget must warn about 32x fan-out: {neighbors_budget}"
+        );
+    }
+
+    #[test]
+    fn schema_validation_enforces_rung_and_kind_enums_and_folds_ask_aliases() {
+        // Invalid min_rung fails with the exact allowed list on traversal tools.
+        for (tool, args) in [
+            (
+                "devmap_dependencies",
+                json!({"target": "foo", "min_rung": "bogus"}),
+            ),
+            (
+                "devmap_impact",
+                json!({"target": "foo", "min_rung": "bogus"}),
+            ),
+            ("devmap_trace", json!({"from": "foo", "min_rung": "bogus"})),
+            (
+                "devmap_neighbors",
+                json!({"targets": ["foo"], "min_rung": "bogus"}),
+            ),
+        ] {
+            let err = super::to_ipc_command(tool, Some(&args))
+                .expect_err("invalid min_rung must be refused");
+            for label in devmap_query::params::RUNG_LABELS {
+                assert!(
+                    err.message.contains(label),
+                    "{tool} error should list {label}: {}",
+                    err.message
+                );
+            }
+        }
+
+        // kind and kinds remain case-insensitive at runtime while rejecting unknown kinds.
+        assert!(super::to_ipc_command(
+            "devmap_search",
+            Some(&json!({"query": "foo", "kind": "Function"}))
+        )
+        .is_ok());
+        assert!(super::to_ipc_command(
+            "devmap_search",
+            Some(&json!({"query": "foo", "kinds": ["Struct", "function"]}))
+        )
+        .is_ok());
+        let bad_kind = super::to_ipc_command(
+            "devmap_search",
+            Some(&json!({"query": "foo", "kinds": ["not_a_kind"]})),
+        )
+        .expect_err("unknown kind in kinds array must be refused");
+        assert!(
+            bad_kind.message.contains("function"),
+            "{}",
+            bad_kind.message
+        );
+
+        // Singular path and language fold on ask_evidence.
+        let cmd = super::to_ipc_command(
+            "devmap_ask_evidence",
+            Some(&json!({"query": "where is auth", "path": "src/auth", "language": "rust"})),
+        )
+        .expect("ask_evidence singular aliases must succeed");
+        match cmd {
+            crate::protocol::IpcCommand::AskEvidence {
+                paths, languages, ..
+            } => {
+                assert_eq!(paths, vec!["src/auth".to_string()]);
+                assert_eq!(languages, vec!["rust".to_string()]);
+            }
+            other => panic!("expected AskEvidence, got {other:?}"),
+        }
     }
 }
