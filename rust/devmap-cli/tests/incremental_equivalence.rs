@@ -1767,3 +1767,203 @@ fn a_legacy_binding_with_only_created_at_resolves_every_file() {
     assert_matches_cold(&root);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn incremental_ts_reexport_edit_matches_full_build() {
+    let root = scratch("ts-reexport-edit");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.ts"), "export function target() { return 1; }\n").unwrap();
+    std::fs::write(src.join("b.ts"), "export function target() { return 2; }\n").unwrap();
+    std::fs::write(src.join("barrel.ts"), "export { target } from './a';\n").unwrap();
+    std::fs::write(
+        src.join("consumer.ts"),
+        "import { target } from './barrel';\nexport function run() { return target(); }\n",
+    )
+    .unwrap();
+    for i in 0..8 {
+        std::fs::write(
+            src.join(format!("filler_{i}.ts")),
+            format!("export function filler_{i}() {{ return {i}; }}\n"),
+        )
+        .unwrap();
+    }
+
+    build_text(&root);
+    std::fs::write(src.join("barrel.ts"), "export { target } from './b';\n").unwrap();
+    let edited = build_text(&root);
+    assert!(
+        !edited.contains("Resolved 12 of 12 files"),
+        "unrelated filler files should be reused from cache; output was:\n{edited}"
+    );
+    let edges = graph(&root);
+    assert!(
+        edges.iter().any(|e| e.contains("src/consumer.ts")
+            && e.contains("src/b.ts")
+            && e.contains("target")),
+        "consumer.ts must now resolve target to src/b.ts; edges:\n{edges:#?}"
+    );
+    assert_matches_cold(&root);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn incremental_rust_impl_target_move_matches_full_build() {
+    let root = scratch("rust-impl-move");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "pub mod types;\npub mod impls;\npub mod caller;\n",
+    )
+    .unwrap();
+    std::fs::write(src.join("types.rs"), "pub struct Foo;\npub struct Bar;\n").unwrap();
+    std::fs::write(
+        src.join("impls.rs"),
+        "use crate::types::{Foo, Bar};\nimpl Foo { pub fn work(&self) {} }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("caller.rs"),
+        "use crate::types::{Foo, Bar};\npub fn use_foo(f: Foo) { f.work(); }\npub fn use_bar(b: Bar) { b.work(); }\n",
+    )
+    .unwrap();
+    for i in 0..8 {
+        std::fs::write(
+            src.join(format!("filler_{i}.rs")),
+            format!("pub fn filler_{i}() -> usize {{ {i} }}\n"),
+        )
+        .unwrap();
+    }
+
+    build_text(&root);
+    std::fs::write(
+        src.join("impls.rs"),
+        "use crate::types::{Foo, Bar};\nimpl Bar { pub fn work(&self) {} }\n",
+    )
+    .unwrap();
+    let edited = build_text(&root);
+    assert!(
+        !edited.contains("Resolved 12 of 12 files"),
+        "unrelated filler files should be reused from cache; output was:\n{edited}"
+    );
+    assert_matches_cold(&root);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn incremental_return_type_edit_matches_full_build() {
+    let root = scratch("return-type-edit");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("models.ts"),
+        "export class Alpha { run() { return 1; } }\nexport class Beta { run() { return 2; } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("factory.ts"),
+        "import { Alpha, Beta } from './models';\nexport function make(): Alpha { return new Alpha(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("caller.ts"),
+        "import { make } from './factory';\nexport function go() { const x = make(); return x.run(); }\n",
+    )
+    .unwrap();
+    for i in 0..8 {
+        std::fs::write(
+            src.join(format!("filler_{i}.ts")),
+            format!("export function filler_{i}() {{ return {i}; }}\n"),
+        )
+        .unwrap();
+    }
+
+    build_text(&root);
+    std::fs::write(
+        src.join("factory.ts"),
+        "import { Alpha, Beta } from './models';\nexport function make(): Beta { return new Beta(); }\n",
+    )
+    .unwrap();
+    let edited = build_text(&root);
+    assert!(
+        !edited.contains("Resolved 11 of 11 files"),
+        "unrelated filler files should be reused from cache; output was:\n{edited}"
+    );
+    let edges = graph(&root);
+    assert!(
+        edges
+            .iter()
+            .any(|e| e.contains("src/caller.ts") && e.contains("Beta.run")),
+        "caller.ts must now resolve x.run() to Beta.run; edges:\n{edges:#?}"
+    );
+    assert_matches_cold(&root);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn incremental_go_package_rename_matches_full_build() {
+    let root = scratch("go-pkg-rename");
+    let pkg = root.join("pkg");
+    let cmd = root.join("cmd");
+    let other = root.join("other");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::create_dir_all(&cmd).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(root.join("go.mod"), "module example.com/demo\n\ngo 1.22\n").unwrap();
+    std::fs::write(
+        pkg.join("lib.go"),
+        "package foo\n\nfunc Helper() int { return 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("peer.go"),
+        "package foo\n\nfunc Use() int { return Helper() }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cmd.join("main.go"),
+        "package main\n\nimport \"example.com/demo/pkg\"\n\nfunc main() { _ = foo.Helper() }\n",
+    )
+    .unwrap();
+    for i in 0..8 {
+        std::fs::write(
+            other.join(format!("filler_{i}.go")),
+            format!("package other\n\nfunc Filler{i}() int {{ return {i} }}\n"),
+        )
+        .unwrap();
+    }
+
+    build_text(&root);
+    std::fs::write(
+        pkg.join("lib.go"),
+        "package bar\n\nfunc Helper() int { return 1 }\n",
+    )
+    .unwrap();
+    build_text(&root);
+    assert_matches_cold(&root);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn old_zst_format_reuse_directory_is_removed_on_build() {
+    let root = scratch("zst-to-zst2-cleanup");
+    write_independent_tree(&root);
+    let old_zst = devmap_extract::paths::state_dir(&root).join(format!(
+        "resolution-reuse-{}-zst",
+        devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH
+    ));
+    std::fs::create_dir_all(&old_zst).unwrap();
+    std::fs::write(old_zst.join("stale.json.zst"), b"stale").unwrap();
+
+    build_text(&root);
+    assert!(
+        reuse_dir(&root).is_dir(),
+        "new zst2 reuse directory must exist"
+    );
+    assert!(
+        !old_zst.exists(),
+        "prior zst format reuse directory must be removed by remove_old_reuse_epochs"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -948,6 +948,7 @@ impl Resolver {
 
     /// Every JVM declaration spelled `fqn` (`package.Container.name`).
     pub fn jvm_decls(&self, fqn: &str) -> Vec<&JvmDecl> {
+        deps::record_bucket(deps::whole_bucket_id(deps::TableId::JvmTables));
         self.jvm_decl_by_fqn.get(fqn).map_or_else(Vec::new, |rows| {
             rows.iter().map(|row| &self.jvm_decl_rows[row]).collect()
         })
@@ -955,16 +956,19 @@ impl Resolver {
 
     /// The declaration with this identity.
     pub fn jvm_decl(&self, id: &DeclId) -> Option<&JvmDecl> {
+        deps::record_bucket(deps::whole_bucket_id(deps::TableId::JvmTables));
         self.jvm_row_of(id).map(|row| &self.jvm_decl_rows[row])
     }
 
     /// The row of the declaration with this identity.
     pub(super) fn jvm_row_of(&self, id: &DeclId) -> Option<usize> {
+        deps::record_bucket(deps::whole_bucket_id(deps::TableId::JvmTables));
         self.jvm_decl_index.get(&id.file)?.get(&id.path).copied()
     }
 
     /// The members named `name` that `owner` declares directly.
     pub fn jvm_members(&self, owner: &Owner, name: &str) -> Vec<&JvmDecl> {
+        deps::record_bucket(deps::whole_bucket_id(deps::TableId::JvmTables));
         let Owner::Decl(id) = owner else {
             return Vec::new();
         };
@@ -981,6 +985,7 @@ impl Resolver {
     /// A package one of whose files was not cleanly parsed, or whose nesting
     /// passed the cap: it may declare names no row records.
     pub fn jvm_package_is_unsure(&self, package: &Package) -> bool {
+        deps::record_bucket(deps::whole_bucket_id(deps::TableId::JvmTables));
         self.jvm_unsure_packages.contains(package.as_str())
     }
 }

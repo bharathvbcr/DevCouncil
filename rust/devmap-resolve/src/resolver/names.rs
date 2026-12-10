@@ -134,6 +134,7 @@ impl Resolver {
         if !matches!(site.language, "kotlin" | "java") {
             return NameVerdict::Unmodelled;
         }
+        deps::record_bucket(deps::whole_bucket_id(deps::TableId::JvmTables));
         let package = match self
             .jvm_package_by_file
             .get(site.file)
