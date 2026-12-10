@@ -158,8 +158,8 @@ fn adv_binary_symlink_target_is_not_in_the_reply() {
         !reply.contains(sentinel),
         "a binary symlink target was read"
     );
-    let refused = (reply.contains("stub_ast_degraded\":[")
-        && !reply.contains("stub_ast_degraded\":[]"))
+    let refused = (reply.contains("binary_scan_degraded\":[")
+        && !reply.contains("binary_scan_degraded\":[]"))
         || reply.contains("\"ok\":false");
     assert!(refused, "a binary symlink was a clean scan");
 }
@@ -181,8 +181,8 @@ fn a_planned_binary_symlink_is_not_followed() {
         !reply.contains(&key),
         "a symlink target's bytes were quoted"
     );
-    let refused = reply.contains("stub_ast_degraded\":[")
-        && !reply.contains("stub_ast_degraded\":[]")
+    let refused = reply.contains("binary_scan_degraded\":[")
+        && !reply.contains("binary_scan_degraded\":[]")
         || reply.contains("\"ok\":false");
     assert!(
         refused,
@@ -203,7 +203,7 @@ fn a_deleted_binary_path_is_not_an_unreadable_read() {
         "the check did not run: {reply}"
     );
     assert!(
-        reply.contains("\"stub_ast_degraded\":[]"),
+        reply.contains("\"stub_ast_degraded\":[]") && reply.contains("\"binary_scan_degraded\":[]"),
         "a deleted binary has no bytes to read, and was reported as a degraded read: {reply}"
     );
     assert!(!reply.contains("\"gate\":\"secret_scan\""), "{reply}");
@@ -221,7 +221,10 @@ fn a_deleted_binary_with_a_git_binary_patch_is_not_an_unreadable_read() {
         reply.contains("\"ok\":true"),
         "the check did not run: {reply}"
     );
-    assert!(reply.contains("\"stub_ast_degraded\":[]"), "{reply}");
+    assert!(
+        reply.contains("\"stub_ast_degraded\":[]") && reply.contains("\"binary_scan_degraded\":[]"),
+        "{reply}"
+    );
 }
 
 #[cfg(unix)]
@@ -236,10 +239,19 @@ fn a_binary_scan_that_could_not_read_says_it_was_the_secret_scan() {
         "{TEXT}diff --git a/secret.bin b/secret.bin\nBinary files a/secret.bin and b/secret.bin differ\n"
     );
     let reply = check(&root.0, "secret.bin", &diff);
-    assert!(
-        reply.contains("secret.bin: secret scan skipped (binary file not read: "),
-        "the degraded entry does not say the secret scan skipped the file: {reply}"
+    let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    let entries = parsed["binary_scan_degraded"].as_array().unwrap();
+    assert_eq!(
+        entries.len(),
+        1,
+        "expected 1 binary_scan_degraded entry: {reply}"
     );
+    assert_eq!(entries[0]["path"], "secret.bin");
+    assert!(
+        !entries[0]["reason"].as_str().unwrap_or("").is_empty(),
+        "missing degradation reason: {reply}"
+    );
+    assert_eq!(parsed["stub_ast_degraded"].as_array().unwrap().len(), 0);
 }
 
 #[cfg(unix)]
@@ -263,8 +275,10 @@ fn a_symlinked_directory_in_a_binary_path_is_not_followed() {
         !reply.contains("\"gate\":\"secret_scan\""),
         "a file behind a symlinked directory was read: {reply}"
     );
+    let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    let entries = parsed["binary_scan_degraded"].as_array().unwrap();
     assert!(
-        reply.contains("d/secret.bin: secret scan skipped"),
+        entries.iter().any(|e| e["path"] == "d/secret.bin"),
         "a symlinked directory was not refused: {reply}"
     );
 }
@@ -374,18 +388,21 @@ fn adv_missing_binary_backslash_file_reports_degraded_not_clean() {
         reply.contains("\"ok\":true"),
         "the check did not run: {reply}"
     );
-    // Must report degraded, NOT a clean scan
-    assert!(
-        reply.contains("stub_ast_degraded\":[") && !reply.contains("stub_ast_degraded\":[]"),
+    // Must report degraded in binary_scan_degraded, NOT a clean scan
+    let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    let entries = parsed["binary_scan_degraded"].as_array().unwrap();
+    assert_eq!(
+        entries.len(),
+        1,
         "missing backslash binary was treated as a clean scan: {reply}"
     );
-    assert!(
-        reply.contains("secret scan skipped (binary file not read: "),
-        "degraded reason did not report secret scan skipped: {reply}"
+    assert_eq!(
+        entries[0]["path"], spelled,
+        "degraded entry did not name the backslash binary path: {reply}"
     );
     assert!(
-        reply.contains("assets\\\\missing_ghost.bin"),
-        "degraded entry did not name the backslash binary path: {reply}"
+        !entries[0]["reason"].as_str().unwrap_or("").is_empty(),
+        "degraded entry missing reason: {reply}"
     );
     assert!(
         !reply.contains("\"gate\":\"secret_scan\""),

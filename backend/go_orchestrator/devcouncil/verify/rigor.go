@@ -210,20 +210,21 @@ func runDiffRigorGates(ctx context.Context, in Input, taskID string, planned []s
 		applied:          result.GatesRun(),
 		coverageMeasured: result.Coverage().Measured,
 	}
-	stubDegraded, binaryScanDegraded := dcverify.SplitDegraded(result.StubASTDegraded)
+	stubDegraded := result.StubASTDegraded
 	if len(stubDegraded) > 0 {
 		out.degradedReasons = append(out.degradedReasons, "stub detection read "+itoa(len(stubDegraded))+
 			" file(s) with the weaker line checks because the syntax tree could not analyse them: "+
 			strings.Join(stubDegraded, "; "))
 	}
-	if len(binaryScanDegraded) > 0 {
+	if len(result.BinaryScanDegraded) > 0 {
 		// A different check from the stub fallback above, named as itself: these
 		// binary files carry no bytes in the diff, and the secret scan could not
 		// read them from the working tree. They have not been scanned for
 		// credentials.
-		out.degradedReasons = append(out.degradedReasons, "secret scan did not read "+itoa(len(binaryScanDegraded))+
+		formatted := formatBinaryScanDegraded(result.BinaryScanDegraded)
+		out.degradedReasons = append(out.degradedReasons, "secret scan did not read "+itoa(len(formatted))+
 			" binary file(s), so they have not been scanned for credentials: "+
-			strings.Join(binaryScanDegraded, "; "))
+			strings.Join(formatted, "; "))
 	}
 	if out.coverageMeasured {
 		cov := result.Coverage()
@@ -298,9 +299,10 @@ func addToolStateSecretScan(ctx context.Context, in Input, taskID string, out ri
 		ran = true
 		// A binary file dcverify was told about but could not read (too large, a
 		// link, gone) was not scanned, and is not the stub fallback.
-		if _, unread := dcverify.SplitDegraded(result.StubASTDegraded); len(unread) > 0 {
-			out.degradedReasons = append(out.degradedReasons, "tool state: secret scan did not read "+itoa(len(unread))+
-				" binary file(s): "+strings.Join(unread, "; "))
+		if len(result.BinaryScanDegraded) > 0 {
+			formatted := formatBinaryScanDegraded(result.BinaryScanDegraded)
+			out.degradedReasons = append(out.degradedReasons, "tool state: secret scan did not read "+itoa(len(formatted))+
+				" binary file(s): "+strings.Join(formatted, "; "))
 		}
 		var secrets []dcverify.Finding
 		for _, f := range result.Findings {
@@ -336,6 +338,14 @@ func addToolStateSecretScan(ctx context.Context, in Input, taskID string, out ri
 // and one too small to judge. Those are different facts, but neither is a gap,
 // and inventing a gap for "too small to measure" would put a row in the report
 // for almost every small change.
+func formatBinaryScanDegraded(entries []dcverify.BinaryScanDegradedEntry) []string {
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, e.Path+": "+e.Reason)
+	}
+	return out
+}
+
 func gapFromSubstance(taskID string, s dcverify.Substance) (Gap, bool) {
 	if !s.Judged || !s.Low {
 		return Gap{}, false

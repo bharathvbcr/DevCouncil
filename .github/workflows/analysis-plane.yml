@@ -26,6 +26,9 @@ on:
       # policy's contract tests read these, including the CHECKSUMS check
       # that fails when a contract changes without its manifest.
       - "backend/contracts/**"
+      - "protocols/dcverify/**"
+      - "protocols/schema-versions/**"
+      - "scripts/gen-dcverify-wire.mjs"
       - ".github/workflows/analysis-plane.yml"
       - ".github/actions/setup-gusset/**"
       - ".github/actions/setup-rust/**"
@@ -37,6 +40,9 @@ on:
       # policy's contract tests read these, including the CHECKSUMS check
       # that fails when a contract changes without its manifest.
       - "backend/contracts/**"
+      - "protocols/dcverify/**"
+      - "protocols/schema-versions/**"
+      - "scripts/gen-dcverify-wire.mjs"
       - ".github/workflows/analysis-plane.yml"
       - ".github/actions/setup-gusset/**"
       - ".github/actions/setup-rust/**"
@@ -103,6 +109,23 @@ jobs:
       # grammars unconditionally.
       - name: Build
         run: cargo build --locked -p dc-glob -p dc-proc -p dc-redact -p dc-redact-cli -p dc-grep -p dc-store -p dc-verify -p dc-evidence --all-targets
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "20"
+
+      - name: Verify dcverify wire bindings and live schema
+        working-directory: .
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/gen-dcverify-wire.mjs --check
+          bin="rust/target/debug/dcverify"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            bin="rust/target/debug/dcverify.exe"
+          fi
+          node scripts/gen-dcverify-wire.mjs --validate-live "$bin"
 
       # dc-verify's json_contract runs the host's `--json` commands as real
       # processes and fails if it cannot find the binary. The module's only
