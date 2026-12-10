@@ -20,6 +20,47 @@ use crate::output::{emit_json, ensure_parent};
 use crate::progress;
 use crate::reporter::ProgressReporter;
 
+/// Typed DTO for one resolution cap carried forward on an unchanged build.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct CarriedResolutionCap<'a> {
+    pub(crate) limit: &'a str,
+    pub(crate) reason: &'a str,
+    pub(crate) carried_from_generation: u32,
+}
+
+/// Typed DTO for the `file_progress` sub-object on an unchanged build.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct UnchangedFileProgress<'a, S: serde::Serialize, D: serde::Serialize> {
+    #[schemars(with = "serde_json::Value")]
+    pub(crate) scan: &'a S,
+    pub(crate) extraction: Option<serde_json::Value>,
+    #[schemars(with = "serde_json::Value")]
+    pub(crate) delta: &'a D,
+}
+
+/// Typed DTO for `devmap --json build` when no source files changed.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct UnchangedBuildResponse<
+    'a,
+    S: serde::Serialize = serde_json::Value,
+    D: serde::Serialize = serde_json::Value,
+    O: serde::Serialize = serde_json::Value,
+> {
+    pub(crate) unchanged: bool,
+    pub(crate) file_progress: UnchangedFileProgress<'a, S, D>,
+    pub(crate) files: usize,
+    pub(crate) discovery_refused_files: usize,
+    pub(crate) discovery_refusals: &'a serde_json::Value,
+    #[schemars(with = "Vec<serde_json::Value>")]
+    pub(crate) over_limit_files: &'a [O],
+    pub(crate) resolution_budget: &'a [CarriedResolutionCap<'a>],
+    pub(crate) generation: u32,
+    pub(crate) reclaim: String,
+    pub(crate) timings: serde_json::Value,
+    pub(crate) progress_output: serde_json::Value,
+    pub(crate) manifest: Option<&'a serde_json::Value>,
+}
+
 #[derive(Clone, clap::Args)]
 #[group(id = "Build")]
 pub(crate) struct Args {
@@ -713,14 +754,12 @@ fn run_build(
             // gap rows, which carry the sentence the capped build wrote, so the
             // structured counts are not re-derived on this path.
             let kept_cap = store.latest_resolution_budget_gaps()?;
-            let kept_cap_json: Vec<serde_json::Value> = kept_cap
+            let kept_cap_entries: Vec<CarriedResolutionCap<'_>> = kept_cap
                 .iter()
-                .map(|gap| {
-                    serde_json::json!({
-                        "limit": gap.path.trim_prefix("resolve:"),
-                        "reason": gap.reason,
-                        "carried_from_generation": generation,
-                    })
+                .map(|gap| CarriedResolutionCap {
+                    limit: gap.path.trim_prefix("resolve:"),
+                    reason: &gap.reason,
+                    carried_from_generation: generation,
                 })
                 .collect();
             drop(_writer);
@@ -729,8 +768,8 @@ fn run_build(
                 return Ok(());
             }
             if cli.json {
-                // Built through `serde_json` and carrying `timings`,
-                // like every other build result.
+                // Typed DTO serialized via `serde_json` and mirrored in
+                // `protocols/devmap/stdio.v1.schema.json`.
                 //
                 // This was a hand-written format string with no
                 // timings key at all — so the *most frequent* build in
@@ -740,33 +779,35 @@ fn run_build(
                 // hashes every file in the tree to prove nothing
                 // changed, and it runs the reclaim decision, both of
                 // which are already timed stages.
-                emit_json(
-                    cli,
-                    &serde_json::json!({
-                            "unchanged": true,
-                            "file_progress": { "scan": scan_snapshot, "extraction": null, "delta": file_delta },
-                            "files": file_count,
-                            // Recomputed by this scan, not carried over: a
-                            // build that proves nothing changed has just
-                            // re-asked discovery the same question, and the
-                            // answer is part of what it proved.
-                            "discovery_refused_files": refused_count,
-                    "discovery_refusals": refusals_doc,
-                            "over_limit_files": over_limit_files,
-                            // The kept generation's resolution caps, restated
-                            // as the refusals are. Always an array, like every
-                            // other build's `resolution_budget`.
-                            "resolution_budget": kept_cap_json,
-                            "generation": generation,
-                            "reclaim": reclaim_note(&vacuum),
-                            "timings": progress.timings_json(),
-                            "progress_output": progress.display.output_json(),
-                            // `null` when `--manifest` was not asked for,
-                            // never an empty object: a caller must be able
-                            // to tell "not requested" from "wrote nothing".
-                            "manifest": manifest.as_ref().map(|manifest| &manifest.json),
-                        }),
-                )?;
+                let response = UnchangedBuildResponse {
+                    unchanged: true,
+                    file_progress: UnchangedFileProgress {
+                        scan: &scan_snapshot,
+                        extraction: None,
+                        delta: &file_delta,
+                    },
+                    files: file_count,
+                    // Recomputed by this scan, not carried over: a
+                    // build that proves nothing changed has just
+                    // re-asked discovery the same question, and the
+                    // answer is part of what it proved.
+                    discovery_refused_files: refused_count,
+                    discovery_refusals: &refusals_doc,
+                    over_limit_files: &over_limit_files,
+                    // The kept generation's resolution caps, restated
+                    // as the refusals are. Always an array, like every
+                    // other build's `resolution_budget`.
+                    resolution_budget: &kept_cap_entries,
+                    generation,
+                    reclaim: reclaim_note(&vacuum),
+                    timings: progress.timings_json(),
+                    progress_output: progress.display.output_json(),
+                    // `null` when `--manifest` was not asked for,
+                    // never an empty object: a caller must be able
+                    // to tell "not requested" from "wrote nothing".
+                    manifest: manifest.as_ref().map(|manifest| &manifest.json),
+                };
+                emit_json(cli, &serde_json::to_value(&response)?)?;
             } else {
                 let mut lines = vec![format!(
                     "No source changes; generation #{generation} still current \

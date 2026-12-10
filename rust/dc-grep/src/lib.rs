@@ -182,7 +182,7 @@ pub const MAX_LINE_BYTES_CEILING: usize = 64 * 1024;
 const ALWAYS_EXCLUDED: &[&str] = &[".git", ".devcouncil"];
 
 /// One search, as the Go execution plane asked for it.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct Request {
     /// The regular expression (or literal string when `fixed_strings` is true)
     /// to find. Required, and never empty.
@@ -238,7 +238,7 @@ pub struct Request {
 }
 
 /// One matching line.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct Hit {
     /// Repository-relative, forward-slashed on every platform.
     pub path: String,
@@ -247,6 +247,7 @@ pub struct Hit {
     pub line: String,
     /// Set when `line` is shorter than the line in the file.
     #[serde(skip_serializing_if = "is_false")]
+    #[schemars(default)]
     pub line_truncated: bool,
 }
 
@@ -267,7 +268,7 @@ pub struct Hit {
 /// vary run to run. This is written down rather than tidied away because a
 /// caller deciding whether to warn about coverage needs to know which of these
 /// numbers is a fact about the repository and which is a fact about the run.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, schemars::JsonSchema)]
 pub struct Skipped {
     /// Files at or over `max_file_bytes`.
     pub too_large: u64,
@@ -299,7 +300,7 @@ pub struct Skipped {
 }
 
 /// The answer to one `Request`.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct Response {
     /// Always true on this type. A failure is a different shape entirely —
     /// `{"ok":false,"error":...}` — so no caller can read a zero count out of
@@ -310,6 +311,7 @@ pub struct Response {
     pub matches: Vec<Hit>,
     /// Set when the match limit stopped the walk early.
     #[serde(skip_serializing_if = "is_false")]
+    #[schemars(default)]
     pub truncated: bool,
     /// The limit that did the stopping, present whenever `truncated` is.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -328,6 +330,7 @@ pub struct Response {
     /// caller reading `files_searched` alone against a repository's file
     /// count would otherwise conclude the search had gone blind.
     #[serde(skip_serializing_if = "is_zero")]
+    #[schemars(default)]
     pub files_pruned: u64,
     /// Candidate-index use, including exact filtering and stale-file counts.
     pub index: SearchIndex,
@@ -688,7 +691,7 @@ pub fn search(request: &Request) -> Result<Response, String> {
 }
 
 /// One file listing, as the Go execution plane asked for it.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct ListRequest {
     /// The repository root. Every path is relative to it.
     pub root: PathBuf,
@@ -730,12 +733,13 @@ pub struct ListRequest {
 }
 
 /// The answer to one `ListRequest`.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ListResponse {
     pub ok: bool,
     pub count: usize,
     pub paths: Vec<String>,
     #[serde(skip_serializing_if = "is_false")]
+    #[schemars(default)]
     pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,

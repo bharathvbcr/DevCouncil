@@ -12,16 +12,112 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use dc_proc::cli::{collect_args, quote, version_object, wants_version};
+use dc_proc::cli::{collect_args, quote, wants_version};
 use dc_verify::bounded::{MAX_CHECK_BYTES, decode_lossy, read_bounded};
 use dc_verify::rigor::{
     Finding, Severity, Strength, detect_lean_tcb_report_with_root, detect_runner_hijack_with,
     detect_stubs_report, intersect_coverage, scan_secrets,
 };
 use dc_verify::{classify_scope, normalize_candidate, parse_unified};
+use schemars::JsonSchema;
+use serde::Serialize;
 
 #[path = "../evidence_cli.rs"]
 mod evidence_cli;
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct ErrorEnvelope<'a> {
+    ok: bool,
+    error: &'a str,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct VersionResponse<'a> {
+    ok: bool,
+    id: &'a str,
+    component: &'a str,
+    version: &'a str,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct HealthResponse<'a> {
+    ok: bool,
+    id: &'a str,
+    component: &'a str,
+    version: &'a str,
+    verifier: &'a str,
+    schema_version: u32,
+    evidence_schema_versions: Vec<u32>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct SubstanceFileDto<'a> {
+    path: &'a str,
+    added_lines: usize,
+    substantive_lines: usize,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct SubstanceDto<'a> {
+    added_lines: usize,
+    substantive_lines: usize,
+    trivial: usize,
+    moved: usize,
+    repeated: usize,
+    generated: usize,
+    judged: bool,
+    low: bool,
+    files: Vec<SubstanceFileDto<'a>>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct FindingDto<'a> {
+    gate: &'static str,
+    severity: &'static str,
+    strength: &'static str,
+    path: &'a str,
+    line: u32,
+    evidence: &'a str,
+    message: &'a str,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct CoverageGapDto<'a> {
+    path: &'a str,
+    added_lines: usize,
+    uncovered_lines: &'a [u32],
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct CheckResponse<'a> {
+    ok: bool,
+    files: usize,
+    stub_ast_parsed_files: usize,
+    runner_hijack_checked: bool,
+    lean_tcb_checked: bool,
+    in_scope: &'a [String],
+    orphans: &'a [String],
+    untouched_planned: &'a [String],
+    findings: Vec<FindingDto<'a>>,
+    coverage_unmeasured: &'a [String],
+    coverage_gaps: Vec<CoverageGapDto<'a>>,
+    coverage_skipped_by_type: &'a [String],
+    substance: SubstanceDto<'a>,
+    stub_ast_degraded: Vec<String>,
+}
+
+fn render_json<T: Serialize>(value: &T) -> Result<String, String> {
+    serde_json::to_string(value)
+        .map_err(|err| format!("result could not be rendered as JSON: {err}"))
+}
+
+fn render_error(message: &str) -> String {
+    serde_json::to_string(&ErrorEnvelope {
+        ok: false,
+        error: message,
+    })
+    .unwrap_or_else(|_| format!("{{\"ok\":false,\"error\":{}}}", quote(message)))
+}
 
 /// Replaces the default panic hook, which prints the panic message.
 ///
@@ -60,7 +156,7 @@ fn main() -> ExitCode {
     let args = match collect_args() {
         Ok(args) => args,
         Err(message) => {
-            dc_proc::respond!("{{\"ok\":false,\"error\":{}}}", quote(&message));
+            dc_proc::respond!("{}", render_error(&message));
             return ExitCode::from(2);
         }
     };
@@ -70,7 +166,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(message) => {
-            dc_proc::respond!("{{\"ok\":false,\"error\":{}}}", quote(&message));
+            dc_proc::respond!("{}", render_error(&message));
             ExitCode::from(2)
         }
     }
@@ -83,12 +179,12 @@ const SCHEMA_VERSION: u32 = 1;
 
 fn run(args: &[String]) -> Result<String, String> {
     if wants_version(args) {
-        return Ok(version_object(
-            COMPONENT_ID,
-            IDENTITY,
-            env!("CARGO_PKG_VERSION"),
-            &[],
-        ));
+        return render_json(&VersionResponse {
+            ok: true,
+            id: COMPONENT_ID,
+            component: IDENTITY,
+            version: env!("CARGO_PKG_VERSION"),
+        });
     }
     if args.first().is_some_and(|arg| arg == "evidence-check") {
         return evidence_cli::run(&args[1..]);
@@ -136,14 +232,15 @@ fn run(args: &[String]) -> Result<String, String> {
     }
 
     match positional.first().copied() {
-        Some("health") => Ok(format!(
-            "{{\"ok\":true,\"id\":{},\"component\":{},\"version\":{},\"verifier\":{},\"schema_version\":{},\"evidence_schema_versions\":[1]}}",
-            quote(COMPONENT_ID),
-            quote(IDENTITY),
-            quote(env!("CARGO_PKG_VERSION")),
-            quote(IDENTITY),
-            SCHEMA_VERSION
-        )),
+        Some("health") => render_json(&HealthResponse {
+            ok: true,
+            id: COMPONENT_ID,
+            component: IDENTITY,
+            version: env!("CARGO_PKG_VERSION"),
+            verifier: IDENTITY,
+            schema_version: SCHEMA_VERSION,
+            evidence_schema_versions: vec![1],
+        }),
         Some("check") | None => check(
             &planned,
             coverage_path.as_deref(),
@@ -274,41 +371,39 @@ fn check(
     // could not run and therefore no `substance_skipped_reason` to invent.
     let substance = dc_verify::substance::measure(&files);
 
-    Ok(format!(
-        "{{\"ok\":true,\"files\":{},\"stub_ast_parsed_files\":{},\"runner_hijack_checked\":true,\"lean_tcb_checked\":{},\"in_scope\":{},\"orphans\":{},\
-         \"untouched_planned\":{},\"findings\":{},\"coverage_unmeasured\":{},\"coverage_gaps\":{},\
-         \"coverage_skipped_by_type\":{},\"substance\":{},\"stub_ast_degraded\":{}}}",
+    // Files the tree could not analyse, which took the weaker substring
+    // checks. Additive: a host that does not read it sees the reply it
+    // always did.
+    let mut degraded: Vec<String> = stubs
+        .unparsed
+        .iter()
+        .map(|u| format!("{}: {}", u.path, u.reason))
+        .collect();
+    degraded.extend(binary_degraded);
+
+    render_json(&CheckResponse {
+        ok: true,
         // Changed paths, not diff entries: a rename is two, and scope
         // classification judged both.
-        dc_verify::changed_paths(&files).count(),
+        files: dc_verify::changed_paths(&files).count(),
         // The skipped- and assert-free-test checks run only on parsed files;
         // the host names them as applied only when this is above zero.
-        stubs.parsed_files,
-        lean_checked_files > 0,
-        string_array(&scope.in_scope),
-        string_array(&scope.orphans),
-        string_array(&scope.untouched_planned),
-        findings_array(&findings),
-        string_array(&coverage.unmeasured),
-        coverage_gaps(&coverage),
+        stub_ast_parsed_files: stubs.parsed_files,
+        runner_hijack_checked: true,
+        lean_tcb_checked: lean_checked_files > 0,
+        in_scope: &scope.in_scope,
+        orphans: &scope.orphans,
+        untouched_planned: &scope.untouched_planned,
+        findings: build_findings(&findings),
+        coverage_unmeasured: &coverage.unmeasured,
+        coverage_gaps: build_coverage_gaps(&coverage),
         // Reported even though nothing blocks on it. A file the gate did not
         // ask about used to leave the reply with no trace, which reads exactly
         // like a file that was measured and clean.
-        string_array(&coverage.skipped_by_type),
-        substance_object(&substance),
-        // Files the tree could not analyse, which took the weaker substring
-        // checks. Additive: a host that does not read it sees the reply it
-        // always did.
-        string_array(&{
-            let mut degraded: Vec<String> = stubs
-                .unparsed
-                .iter()
-                .map(|u| format!("{}: {}", u.path, u.reason))
-                .collect();
-            degraded.extend(binary_degraded);
-            degraded
-        }),
-    ))
+        coverage_skipped_by_type: &coverage.skipped_by_type,
+        substance: build_substance(&substance),
+        stub_ast_degraded: degraded,
+    })
 }
 
 /// Coverage file, bounded by [`MAX_CHECK_BYTES`]. The length of a regular
@@ -704,7 +799,7 @@ fn read_post_image(
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Renders the substance measurement.
+/// Builds the typed substance measurement DTO.
 ///
 /// `judged` is on the wire beside the counts rather than left for the caller to
 /// re-derive from `added_lines`. The threshold that decides it is this crate's
@@ -713,82 +808,206 @@ fn read_post_image(
 ///
 /// No ratio: see `SubstanceReport`. The five class counts sum to `added_lines`,
 /// which is what lets a reader check the arithmetic rather than trust it.
-fn substance_object(report: &dc_verify::substance::SubstanceReport) -> String {
-    let files: Vec<String> = report
-        .files
-        .iter()
-        .map(|f| {
-            format!(
-                "{{\"path\":{},\"added_lines\":{},\"substantive_lines\":{}}}",
-                quote(&f.path),
-                f.added_lines,
-                f.substantive_lines
-            )
-        })
-        .collect();
-    format!(
-        "{{\"added_lines\":{},\"substantive_lines\":{},\"trivial\":{},\"moved\":{},\
-         \"repeated\":{},\"generated\":{},\"judged\":{},\"low\":{},\"files\":[{}]}}",
-        report.added_lines,
-        report.substantive_lines,
-        report.trivial,
-        report.moved,
-        report.repeated,
-        report.generated,
-        report.judged(),
-        report.is_low(),
-        files.join(","),
-    )
+fn build_substance(report: &dc_verify::substance::SubstanceReport) -> SubstanceDto<'_> {
+    SubstanceDto {
+        added_lines: report.added_lines,
+        substantive_lines: report.substantive_lines,
+        trivial: report.trivial,
+        moved: report.moved,
+        repeated: report.repeated,
+        generated: report.generated,
+        judged: report.judged(),
+        low: report.is_low(),
+        files: report
+            .files
+            .iter()
+            .map(|f| SubstanceFileDto {
+                path: &f.path,
+                added_lines: f.added_lines,
+                substantive_lines: f.substantive_lines,
+            })
+            .collect(),
+    }
 }
 
-/// Renders findings, each carrying both axes: how much it matters and how the
-/// gate knows.
+/// Builds typed finding DTOs, each carrying both axes: how much it matters and
+/// how the gate knows.
 ///
 /// `strength` is additive, so `schema_version` stays 1 — the same rule dcgrep's
 /// `index` object followed. A client that does not read the field sees exactly
 /// what it saw before; one that does can stop treating a prefix match and an
 /// executed profile as the same kind of evidence.
-fn findings_array(findings: &[Finding]) -> String {
-    let items: Vec<String> = findings
+fn build_findings(findings: &[Finding]) -> Vec<FindingDto<'_>> {
+    findings
         .iter()
-        .map(|f| {
-            format!(
-                "{{\"gate\":{},\"severity\":{},\"strength\":{},\"path\":{},\"line\":{},\
-                 \"evidence\":{},\"message\":{}}}",
-                quote(f.gate),
-                quote(match f.severity {
-                    Severity::Blocking => "blocking",
-                    Severity::Advisory => "advisory",
-                }),
-                quote(f.strength.as_str()),
-                quote(&f.path),
-                f.line,
-                quote(&f.evidence),
-                quote(&f.message),
-            )
+        .map(|f| FindingDto {
+            gate: f.gate,
+            severity: match f.severity {
+                Severity::Blocking => "blocking",
+                Severity::Advisory => "advisory",
+            },
+            strength: f.strength.as_str(),
+            path: &f.path,
+            line: f.line,
+            evidence: &f.evidence,
+            message: &f.message,
         })
-        .collect();
-    format!("[{}]", items.join(","))
+        .collect()
 }
 
-fn coverage_gaps(report: &dc_verify::rigor::CoverageReport) -> String {
-    let items: Vec<String> = report
+fn build_coverage_gaps(report: &dc_verify::rigor::CoverageReport) -> Vec<CoverageGapDto<'_>> {
+    report
         .gaps
         .iter()
-        .map(|g| {
-            let lines: Vec<String> = g.uncovered_lines.iter().map(|n| n.to_string()).collect();
-            format!(
-                "{{\"path\":{},\"added_lines\":{},\"uncovered_lines\":[{}]}}",
-                quote(&g.path),
-                g.added_lines,
-                lines.join(",")
-            )
+        .map(|g| CoverageGapDto {
+            path: &g.path,
+            added_lines: g.added_lines,
+            uncovered_lines: &g.uncovered_lines,
         })
-        .collect();
-    format!("[{}]", items.join(","))
+        .collect()
 }
 
-fn string_array(values: &[String]) -> String {
-    let items: Vec<String> = values.iter().map(|v| quote(v)).collect();
-    format!("[{}]", items.join(","))
+#[cfg(test)]
+mod stdio_schema_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[derive(JsonSchema)]
+    #[serde(rename_all = "snake_case")]
+    #[allow(dead_code)]
+    enum EvidenceVerdictDto {
+        Passed,
+        Failed,
+        Incomplete,
+    }
+
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct EvidenceCriterionResultDto {
+        id: String,
+        required: bool,
+        verdict: EvidenceVerdictDto,
+        reason: String,
+    }
+
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct EvidenceIssueDto {
+        code: String,
+        verdict: EvidenceVerdictDto,
+    }
+
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct EvidenceCheckResponseDto {
+        ok: bool,
+        evidence_schema_version: u32,
+        verdict: EvidenceVerdictDto,
+        contract_sha256: String,
+        bundle_sha256: String,
+        run_id: String,
+        criteria: Vec<EvidenceCriterionResultDto>,
+        issues: Vec<EvidenceIssueDto>,
+    }
+
+    /// Canonical Draft 2020-12 schema root covering every `dcverify` stdio
+    /// command response envelope.
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct DcverifyStdioV1Contract {
+        health: HealthResponse<'static>,
+        version: VersionResponse<'static>,
+        check: CheckResponse<'static>,
+        evidence_check: EvidenceCheckResponseDto,
+        error_envelope: ErrorEnvelope<'static>,
+    }
+
+    fn sort_json(value: serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut entries: Vec<(String, serde_json::Value)> =
+                    map.into_iter().map(|(k, v)| (k, sort_json(v))).collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut sorted = serde_json::Map::new();
+                for (k, v) in entries {
+                    sorted.insert(k, v);
+                }
+                serde_json::Value::Object(sorted)
+            }
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.into_iter().map(sort_json).collect())
+            }
+            other => other,
+        }
+    }
+
+    fn render_schema() -> String {
+        let generator = schemars::generate::SchemaSettings::draft2020_12().into_generator();
+        let mut value =
+            serde_json::to_value(generator.into_root_schema_for::<DcverifyStdioV1Contract>())
+                .expect("schema serializes to JSON Value");
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "$id".to_string(),
+                serde_json::Value::String(
+                    "https://devcouncil.local/protocols/dcverify/stdio.v1.schema.json".to_string(),
+                ),
+            );
+            obj.insert(
+                "$comment".to_string(),
+                serde_json::Value::String(
+                    "Generated from Rust wire types in rust/dc-verify by stdio_schema_matches_rust_types; regenerate with DC_UPDATE_SCHEMA=1. Additive-only within v1."
+                        .to_string(),
+                ),
+            );
+            obj.insert(
+                "title".to_string(),
+                serde_json::Value::String("DevCouncil dcverify stdio v1 contract".to_string()),
+            );
+        }
+        let sorted = sort_json(value);
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&sorted).expect("schema formats cleanly")
+        )
+    }
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+    }
+
+    #[test]
+    fn stdio_schema_matches_rust_types() {
+        let generated = render_schema();
+        let root = repo_root();
+        let targets = [
+            root.join("protocols/dcverify/stdio.v1.schema.json"),
+            root.join("backend/contracts/dcverify.stdio.v1.schema.json"),
+        ];
+        if std::env::var("DC_UPDATE_SCHEMA").as_deref() == Ok("1") {
+            for target in &targets {
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent).expect("create schema parent dir");
+                }
+                std::fs::write(target, &generated).expect("write generated schema");
+            }
+            return;
+        }
+        for target in &targets {
+            let existing = std::fs::read_to_string(target).unwrap_or_else(|err| {
+                panic!(
+                    "missing {}: {err}. Regenerate with DC_UPDATE_SCHEMA=1 cargo test -p dc-verify --bin dcverify stdio_schema_matches_rust_types",
+                    target.display()
+                )
+            });
+            assert_eq!(
+                existing,
+                generated,
+                "{} is out of date with Rust wire types. Regenerate with DC_UPDATE_SCHEMA=1 cargo test -p dc-verify --bin dcverify stdio_schema_matches_rust_types",
+                target.display()
+            );
+        }
+    }
 }

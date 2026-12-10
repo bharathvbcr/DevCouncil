@@ -101,6 +101,7 @@ sha2 = "0.10.9"
 # Arc<T> serializes as the inner T, so the wire form is unchanged.
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
+schemars = "1.2"
 toml = { version = "1.1", default-features = false, features = ["parse", "preserve_order", "serde", "std"] }
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 # Only for `signal(2)` in the CLI: one-shot commands restore the default

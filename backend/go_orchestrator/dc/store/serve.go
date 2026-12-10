@@ -43,6 +43,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -52,6 +53,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
@@ -67,6 +69,14 @@ const (
 	// a short decimal number; a peer sending more than this is one that will
 	// never send the newline being waited for.
 	serveHeaderLimit = 32
+
+	// serveFramingVersion is the length-prefixed framing protocol version
+	// negotiated on the first line of a `dcstore serve` session.
+	serveFramingVersion = 1
+
+	// serveVersionPrefix opens both the client's framing handshake line and
+	// the server's acknowledgement line (`dcstore-serve/<version>\n`).
+	serveVersionPrefix = "dcstore-serve/"
 
 	// serveStderrLimit bounds what is retained from a child's stderr. The
 	// stream is drained regardless of this cap — a child that blocks writing
@@ -118,6 +128,28 @@ var errStoreFatal = errors.New("the store reported a failure")
 // path.
 var errServeUnsupported = errors.New("the store binary does not support serve")
 
+// errPreHandshakeServe reports that the binary understands `serve` but predates
+// the `dcstore-serve/<version>` framing handshake. The pool falls back to
+// sending requests without a handshake header on a fresh child.
+var errPreHandshakeServe = errors.New("the store binary speaks pre-handshake serve framing")
+
+// FramingVersionError reports an incompatible `dcstore serve` framing protocol
+// version between the Go host and the `dcstore` binary.
+type FramingVersionError struct {
+	ClientVersion int
+	ServerVersion int
+	Message       string
+}
+
+func (e *FramingVersionError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("store: serve framing version mismatch (client=%d, server=%d): %s",
+			e.ClientVersion, e.ServerVersion, e.Message)
+	}
+	return fmt.Sprintf("store: serve framing version mismatch (client=%d, server=%d)",
+		e.ClientVersion, e.ServerVersion)
+}
+
 // servedChild is one persistent dcstore process.
 type servedChild struct {
 	// dbID is the identity (device and inode) of the database file as it was
@@ -138,6 +170,11 @@ type servedChild struct {
 	// idleSince is when the pool last parked this child. Written by put and
 	// read by take and reap, all under the pool's mutex.
 	idleSince time.Time
+
+	// handshaked records whether this child has already completed the
+	// `dcstore-serve/<version>` framing handshake (or is running in legacy
+	// pre-handshake mode).
+	handshaked bool
 
 	closeOnce sync.Once
 }
@@ -307,6 +344,118 @@ func readHeader(r *bufio.Reader) (string, error) {
 	}
 }
 
+// readFramedBody reads the length header and body after status ("ok" or "err")
+// has already been consumed from c.stdout.
+func (c *servedChild) readFramedBody(status string) serveResult {
+	lengthHeader, err := readHeader(c.stdout)
+	if err != nil {
+		return serveResult{transport: c.streamError("reading the reply length", err)}
+	}
+	length, err := strconv.Atoi(strings.TrimSpace(lengthHeader))
+	if err != nil || length < 0 {
+		return serveResult{transport: fmt.Errorf(
+			"store: the served reply declared a length of %q, which is not a byte count", lengthHeader)}
+	}
+	if length > maxOutput {
+		// Reported the way an over-cap one-shot reply is reported, and the
+		// child is not read past: the stream position is now unknown, so this
+		// connection is retired by the caller rather than reused.
+		return serveResult{overflow: true, transport: nil}
+	}
+
+	body := make([]byte, length)
+	if _, err := io.ReadFull(c.stdout, body); err != nil {
+		return serveResult{transport: c.streamError("reading the reply body", err)}
+	}
+	return serveResult{body: body, fatal: status == "err", stderr: []byte(c.diagnostics())}
+}
+
+// negotiateHandshake performs the `dcstore-serve/<version>` framing handshake
+// on a newly started child. It returns nil when the handshake succeeded and the
+// caller should proceed to send the request, or a non-nil serveResult when the
+// child rejected the handshake, is a pre-serve binary, is a pre-handshake serve
+// binary, or answered directly (e.g. a test double).
+func (c *servedChild) negotiateHandshake(version int) *serveResult {
+	line := fmt.Sprintf("%s%d\n", serveVersionPrefix, version)
+	writeErr := error(nil)
+	if _, err := io.WriteString(c.stdin, line); err != nil {
+		writeErr = err
+	}
+
+	first, err := c.stdout.Peek(1)
+	if err != nil {
+		if writeErr != nil {
+			res := serveResult{transport: fmt.Errorf("store: writing handshake: %w", writeErr)}
+			return &res
+		}
+		res := serveResult{transport: c.streamError("reading the handshake reply", err)}
+		return &res
+	}
+	if first[0] == '{' {
+		res := serveResult{transport: errServeUnsupported}
+		return &res
+	}
+
+	header, err := readHeader(c.stdout)
+	if err != nil {
+		res := serveResult{transport: c.streamError("reading the handshake header", err)}
+		return &res
+	}
+	if rest, ok := strings.CutPrefix(header, serveVersionPrefix); ok {
+		serverVersion, parseErr := strconv.Atoi(strings.TrimSpace(rest))
+		if parseErr != nil {
+			res := serveResult{transport: fmt.Errorf(
+				"store: the served handshake opened with %q, which is not a valid framing version", header)}
+			return &res
+		}
+		if serverVersion != version {
+			res := serveResult{transport: &FramingVersionError{
+				ClientVersion: version,
+				ServerVersion: serverVersion,
+				Message:       fmt.Sprintf("server acknowledged framing version %d", serverVersion),
+			}}
+			return &res
+		}
+		c.handshaked = true
+		return nil
+	}
+
+	switch header {
+	case "ok", "err":
+		res := c.readFramedBody(header)
+		if res.transport != nil || res.overflow {
+			return &res
+		}
+		if header == "err" {
+			var env struct {
+				Code          string `json:"code"`
+				Error         string `json:"error"`
+				ServerVersion int    `json:"server_version"`
+				ClientVersion int    `json:"client_version"`
+			}
+			if json.Unmarshal(res.body, &env) == nil {
+				if env.Code == "framing_version_mismatch" {
+					mismatch := serveResult{transport: &FramingVersionError{
+						ClientVersion: version,
+						ServerVersion: env.ServerVersion,
+						Message:       env.Error,
+					}}
+					return &mismatch
+				}
+				if strings.Contains(env.Error, "argument count") {
+					legacy := serveResult{transport: errPreHandshakeServe}
+					return &legacy
+				}
+			}
+		}
+		return &res
+	default:
+		res := serveResult{transport: fmt.Errorf(
+			"store: the served reply opened with %q, which is not a status or handshake", header)}
+		return &res
+	}
+}
+
 // exchange sends one request and reads one reply.
 //
 // It attempts the read even when the write failed, because the one write
@@ -314,7 +463,13 @@ func readHeader(r *bufio.Reader) (string, error) {
 // command from argv, prints its refusal, and exits without reading, so the
 // write lands on a closed pipe and the explanation is already waiting on
 // stdout.
-func (c *servedChild) exchange(args []string) serveResult {
+func (c *servedChild) exchange(args []string, handshakeVersion int) serveResult {
+	if !c.handshaked && handshakeVersion > 0 {
+		if early := c.negotiateHandshake(handshakeVersion); early != nil {
+			return *early
+		}
+	}
+
 	writeErr := writeRequest(c.stdin, args)
 
 	// A binary that predates serve answers argv rather than the protocol: it
@@ -346,27 +501,7 @@ func (c *servedChild) exchange(args []string) serveResult {
 			"store: the served reply opened with %q, which is not a status", status)}
 	}
 
-	lengthHeader, err := readHeader(c.stdout)
-	if err != nil {
-		return serveResult{transport: c.streamError("reading the reply length", err)}
-	}
-	length, err := strconv.Atoi(strings.TrimSpace(lengthHeader))
-	if err != nil || length < 0 {
-		return serveResult{transport: fmt.Errorf(
-			"store: the served reply declared a length of %q, which is not a byte count", lengthHeader)}
-	}
-	if length > maxOutput {
-		// Reported the way an over-cap one-shot reply is reported, and the
-		// child is not read past: the stream position is now unknown, so this
-		// connection is retired by the caller rather than reused.
-		return serveResult{overflow: true, transport: nil}
-	}
-
-	body := make([]byte, length)
-	if _, err := io.ReadFull(c.stdout, body); err != nil {
-		return serveResult{transport: c.streamError("reading the reply body", err)}
-	}
-	return serveResult{body: body, fatal: status == "err", stderr: []byte(c.diagnostics())}
+	return c.readFramedBody(status)
 }
 
 // streamError explains a broken stream with whatever the child said about it.
@@ -418,6 +553,14 @@ type servePool struct {
 	// closed makes the pool terminal: put ends a child returned after Close
 	// instead of parking it, and the reaper is not re-armed.
 	closed bool
+
+	// legacyFraming is latched when the binary speaks `serve` but predates the
+	// `dcstore-serve/<version>` handshake, so subsequent children skip it.
+	legacyFraming atomic.Bool
+
+	// handshakeVersion overrides serveFramingVersion when non-zero (used by
+	// tests to exercise version mismatch rejection).
+	handshakeVersion int
 }
 
 func (p *servePool) ttl() time.Duration {
@@ -623,47 +766,62 @@ func (p *servePool) closeAll() {
 // is not reading, or a read from one that is not answering, is otherwise
 // outside every bound this client advertises.
 func (c *Client) runServed(ctx context.Context, command string, args []string) (serveResult, error) {
-	child, err := c.pool.take(ctx, c.Binary, c.DB)
-	if err != nil {
-		return serveResult{}, err
-	}
-
-	done := make(chan serveResult, 1)
-	go func() { done <- child.exchange(args) }()
-
-	select {
-	case result := <-done:
-		switch {
-		case errors.Is(result.transport, errServeUnsupported):
-			// Not a fault, and not this child's fault either: retire it so the
-			// next caller does not pay for the same discovery.
-			c.pool.retire(child)
-			return serveResult{}, errServeUnsupported
-		case result.transport != nil:
-			// The stream is broken. This is reported as the transport failure
-			// it is, rather than handed on as a reply: an empty body decoded as
-			// one would reach the caller as "the store returned unparseable
-			// output", naming the store for a fault that was the connection's.
-			c.pool.retire(child)
-			return serveResult{}, result.transport
-		case result.overflow:
-			// A reportable outcome — the caller is told the reply was over the
-			// cap — but the document was left unread, so this connection's
-			// stream position is no longer known and it cannot be reused.
-			c.pool.retire(child)
-			return result, nil
-		default:
-			c.pool.put(child)
-			return result, nil
+	for attempt := 0; attempt < 2; attempt++ {
+		child, err := c.pool.take(ctx, c.Binary, c.DB)
+		if err != nil {
+			return serveResult{}, err
 		}
-	case <-ctx.Done():
-		// The reply may still arrive. A child whose stream holds an unread
-		// document would answer the next caller with this caller's reply, so
-		// it is destroyed rather than returned.
-		c.pool.retire(child)
-		return serveResult{}, fmt.Errorf("store: %s did not return within %s: %w",
-			command, c.timeout(), ctx.Err())
+
+		handshakeVersion := c.pool.handshakeVersion
+		if handshakeVersion == 0 {
+			handshakeVersion = serveFramingVersion
+		}
+		if c.pool.legacyFraming.Load() {
+			handshakeVersion = 0
+		}
+
+		done := make(chan serveResult, 1)
+		go func() { done <- child.exchange(args, handshakeVersion) }()
+
+		select {
+		case result := <-done:
+			switch {
+			case errors.Is(result.transport, errPreHandshakeServe):
+				c.pool.retire(child)
+				c.pool.legacyFraming.Store(true)
+				continue
+			case errors.Is(result.transport, errServeUnsupported):
+				// Not a fault, and not this child's fault either: retire it so the
+				// next caller does not pay for the same discovery.
+				c.pool.retire(child)
+				return serveResult{}, errServeUnsupported
+			case result.transport != nil:
+				// The stream is broken. This is reported as the transport failure
+				// it is, rather than handed on as a reply: an empty body decoded as
+				// one would reach the caller as "the store returned unparseable
+				// output", naming the store for a fault that was the connection's.
+				c.pool.retire(child)
+				return serveResult{}, result.transport
+			case result.overflow:
+				// A reportable outcome — the caller is told the reply was over the
+				// cap — but the document was left unread, so this connection's
+				// stream position is no longer known and it cannot be reused.
+				c.pool.retire(child)
+				return result, nil
+			default:
+				c.pool.put(child)
+				return result, nil
+			}
+		case <-ctx.Done():
+			// The reply may still arrive. A child whose stream holds an unread
+			// document would answer the next caller with this caller's reply, so
+			// it is destroyed rather than returned.
+			c.pool.retire(child)
+			return serveResult{}, fmt.Errorf("store: %s did not return within %s: %w",
+				command, c.timeout(), ctx.Err())
+		}
 	}
+	return serveResult{}, errPreHandshakeServe
 }
 
 // Close ends the persistent store processes this client is holding.
