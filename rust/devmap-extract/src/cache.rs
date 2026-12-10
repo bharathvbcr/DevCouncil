@@ -957,7 +957,12 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// them are removed. The grammar identity in the cache key already moves
 /// with the crate; the number moves too because the repair pass a v108 row
 /// went through no longer exists.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "109";
+///
+/// v110 adds dedicated buildfile declaration scanners (`buildfiles.rs`) for
+/// `Makefile*`/`.mk`/`.mak` targets and `.github/workflows/*.y(a)ml` jobs.
+/// Unchanged workflow YAML files cached at v109 carry zero symbols and would
+/// stay unscanned without bumping the extraction schema version.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "110";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
