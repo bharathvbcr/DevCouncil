@@ -65,6 +65,8 @@ use unicode_normalization::UnicodeNormalization;
 mod git;
 mod index;
 mod lexical;
+#[cfg(any(test, feature = "schema"))]
+pub mod schema;
 pub use index::{IndexRequest, IndexResponse, LeftOut, SearchIndex, build_index};
 pub use lexical::{
     RankedHit, RankedRequest, RankedResponse, ranked_engines, ranked_search, ranked_vocabularies,
@@ -181,8 +183,58 @@ pub const MAX_LINE_BYTES_CEILING: usize = 64 * 1024;
 /// would have walked straight past it.
 const ALWAYS_EXCLUDED: &[&str] = &[".git", ".devcouncil"];
 
+/// Ceilings reported by `dcgrep health` so clients do not hard-code stale copies.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
+pub struct HealthLimits {
+    pub max_results: usize,
+    pub max_list_results: usize,
+}
+
+/// Optional request flags supported by this `dcgrep` binary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
+pub struct HealthCapabilities {
+    pub fixed_strings: bool,
+    pub include_hidden: bool,
+    pub preserve_whitespace: bool,
+    pub include_oversized: bool,
+    pub include_symlinks: bool,
+    pub precompose_unicode: bool,
+    pub include_devcouncil: bool,
+    pub ignore_dot_ignore: bool,
+    pub include_git_tracked: bool,
+}
+
+/// The answer to `dcgrep health`.
+#[derive(Debug, Serialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
+pub struct HealthResponse {
+    pub ok: bool,
+    pub id: &'static str,
+    pub component: &'static str,
+    pub version: &'static str,
+    pub searcher: &'static str,
+    pub schema_version: u32,
+    pub engine: &'static str,
+    pub index_engine: &'static str,
+    pub ranked_engines: Vec<&'static str>,
+    pub ranked_vocabularies: Vec<&'static str>,
+    pub limits: HealthLimits,
+    pub capabilities: HealthCapabilities,
+}
+
+/// The error envelope emitted on stdout when a command fails (exit code 2).
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
+pub struct ErrorResponse {
+    pub ok: bool,
+    pub error: String,
+}
+
 /// One search, as the Go execution plane asked for it.
 #[derive(Debug, Default, Deserialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 pub struct Request {
     /// The regular expression (or literal string when `fixed_strings` is true)
     /// to find. Required, and never empty.
@@ -239,6 +291,7 @@ pub struct Request {
 
 /// One matching line.
 #[derive(Debug, Serialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 pub struct Hit {
     /// Repository-relative, forward-slashed on every platform.
     pub path: String,
@@ -268,6 +321,7 @@ pub struct Hit {
 /// caller deciding whether to warn about coverage needs to know which of these
 /// numbers is a fact about the repository and which is a fact about the run.
 #[derive(Debug, Default, Serialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 pub struct Skipped {
     /// Files at or over `max_file_bytes`.
     pub too_large: u64,
@@ -300,11 +354,13 @@ pub struct Skipped {
 
 /// The answer to one `Request`.
 #[derive(Debug, Serialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 pub struct Response {
     /// Always true on this type. A failure is a different shape entirely —
     /// `{"ok":false,"error":...}` — so no caller can read a zero count out of
     /// a search that never ran.
     pub ok: bool,
+    pub schema_version: u32,
     pub pattern: String,
     pub count: usize,
     pub matches: Vec<Hit>,
@@ -674,6 +730,7 @@ pub fn search(request: &Request) -> Result<Response, String> {
 
     Ok(Response {
         ok: true,
+        schema_version: SCHEMA_VERSION,
         pattern: request.pattern.clone(),
         count: matches.len(),
         matches,
@@ -689,6 +746,7 @@ pub fn search(request: &Request) -> Result<Response, String> {
 
 /// One file listing, as the Go execution plane asked for it.
 #[derive(Debug, Default, Deserialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 pub struct ListRequest {
     /// The repository root. Every path is relative to it.
     pub root: PathBuf,
@@ -731,8 +789,10 @@ pub struct ListRequest {
 
 /// The answer to one `ListRequest`.
 #[derive(Debug, Serialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 pub struct ListResponse {
     pub ok: bool,
+    pub schema_version: u32,
     pub count: usize,
     pub paths: Vec<String>,
     #[serde(skip_serializing_if = "is_false")]
@@ -791,6 +851,7 @@ pub fn list_files(request: &ListRequest) -> Result<ListResponse, String> {
     if apply_ignore_rules && has_git_root && target_inside_nested_git(&root, &target) {
         return Ok(ListResponse {
             ok: true,
+            schema_version: SCHEMA_VERSION,
             count: 0,
             paths: Vec::new(),
             truncated: false,
@@ -868,6 +929,7 @@ pub fn list_files(request: &ListRequest) -> Result<ListResponse, String> {
 
     Ok(ListResponse {
         ok: true,
+        schema_version: SCHEMA_VERSION,
         count: paths.len(),
         paths,
         truncated,
