@@ -103,6 +103,16 @@ var fallbackRules = []fallbackRule{
 		re:          regexp.MustCompile(`(^|[^A-Za-z0-9])hf_[A-Za-z0-9]{24,}`),
 		replacement: "${1}[REDACTED:hf-token]",
 	},
+	{
+		name:        "jwe_token",
+		re:          regexp.MustCompile(`(^|[^A-Za-z0-9])e[yw][A-Za-z0-9_-]{8,}={0,2}\.[A-Za-z0-9_-]*={0,2}\.[A-Za-z0-9_-]{10,}={0,2}\.[A-Za-z0-9_-]+={0,2}\.[A-Za-z0-9_-]{10,}={0,2}`),
+		replacement: "${1}[REDACTED:jwt]",
+	},
+	{
+		name:        "jwt_token",
+		re:          regexp.MustCompile(`(^|[^A-Za-z0-9])e[yw][A-Za-z0-9_-]{8,}={0,2}\.e[yw][A-Za-z0-9_-]{8,}={0,2}\.[A-Za-z0-9_-]{10,}={0,2}`),
+		replacement: "${1}[REDACTED:jwt]",
+	},
 }
 
 const maxFallbackPasses = 8
