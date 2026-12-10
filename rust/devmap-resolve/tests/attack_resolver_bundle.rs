@@ -606,9 +606,10 @@ fn py_sibling_package_same_module_name() {
             "def check():\n    from . import m as cr\n    return cr.CONST\n",
         ),
     ]);
-    // A function-local alias read is not bound (blocked on extract-v98: the
-    // extraction cannot show the alias was not rebound), so only a wrong
-    // binding fails here.
+    assert!(
+        has(&e, "pkg/sub/use.py::check", "pkg/sub/m.py::CONST"),
+        "expected function-local relative import to resolve sibling module: {e:?}"
+    );
     assert!(
         !has(&e, "pkg/sub/use.py::check", "pkg/m.py::CONST"),
         "{e:?}"
@@ -736,6 +737,120 @@ fn py_nested_function_reads_outer_import() {
         &[],
     );
     println!("{e:?}");
+    assert!(
+        has(&e, "pkg/use.py::check.inner", "pkg/m.py::CONST"),
+        "nested function should resolve outer function-scoped import: {e:?}"
+    );
+}
+
+#[test]
+fn py_function_scoped_attribute_read_resolves() {
+    for (import_stmt, expr) in [
+        ("from . import m as cr", "cr.CONST"),
+        ("from . import m", "m.CONST"),
+        ("import pkg.m as cr", "cr.CONST"),
+    ] {
+        let user = format!("def check():\n    {import_stmt}\n    return {expr}\n");
+        let e = py_one(&user, &[]);
+        assert!(
+            has(&e, "pkg/use.py::check", "pkg/m.py::CONST"),
+            "expected attribute read via `{import_stmt}` to resolve: {e:?}"
+        );
+    }
+}
+
+#[test]
+fn py_function_scoped_member_call_resolves() {
+    let m_src = "CONST = 1\ndef helper():\n    return 42\n";
+    for (import_stmt, expr) in [
+        ("from . import m as cr", "cr.helper()"),
+        ("from . import m", "m.helper()"),
+        ("import pkg.m as cr", "cr.helper()"),
+    ] {
+        let user = format!("def check():\n    {import_stmt}\n    return {expr}\n");
+        let e = calls(&[
+            ("pkg/__init__.py", ""),
+            ("pkg/m.py", m_src),
+            ("pkg/use.py", &user),
+        ]);
+        assert!(
+            has(&e, "pkg/use.py::check", "pkg/m.py::helper"),
+            "expected member call via `{import_stmt}` to resolve: {e:?}"
+        );
+    }
+}
+
+#[test]
+fn py_nested_function_calls_outer_import_and_respects_shadowing() {
+    let m_src = "def helper():\n    return 42\n";
+    let unshadowed = calls(&[
+        ("pkg/__init__.py", ""),
+        ("pkg/m.py", m_src),
+        (
+            "pkg/use.py",
+            "def check():\n    from . import m as cr\n    def inner():\n        return cr.helper()\n    return inner\n",
+        ),
+    ]);
+    assert!(
+        has(&unshadowed, "pkg/use.py::check.inner", "pkg/m.py::helper"),
+        "nested function should resolve outer function-scoped import call: {unshadowed:?}"
+    );
+
+    let shadowed = calls(&[
+        ("pkg/__init__.py", ""),
+        ("pkg/m.py", m_src),
+        (
+            "pkg/use.py",
+            "def check():\n    from . import m as cr\n    def inner(cr):\n        return cr.helper()\n    return inner\n",
+        ),
+    ]);
+    assert!(
+        !has(&shadowed, "pkg/use.py::check.inner", "pkg/m.py::helper"),
+        "nested parameter should shadow outer function-scoped import call: {shadowed:?}"
+    );
+}
+
+#[test]
+fn py_rebinding_forms_abstain_on_member_calls() {
+    let m_src = "def helper():\n    return 42\n";
+    let forms = [
+        "    for cr in range(3):\n        pass\n    return cr.helper()\n",
+        "    with open('f') as cr:\n        pass\n    return cr.helper()\n",
+        "    cr, other = pair()\n    return cr.helper()\n",
+        "    (cr := other())\n    return cr.helper()\n",
+        "    try:\n        pass\n    except Exception as cr:\n        pass\n    return cr.helper()\n",
+        "    def cr():\n        pass\n    return cr.helper()\n",
+        "    class cr:\n        def helper():\n            pass\n    return cr.helper()\n",
+        "    return [cr.helper() for cr in mods]\n",
+        "    return list(map(lambda cr: cr.helper(), mods))\n",
+        "    return {cr.helper() for cr in mods}\n",
+        "    import os as cr\n    return cr.helper()\n",
+        "    cr += 1\n    return cr.helper()\n",
+        "    cr: int = 3\n    return cr.helper()\n",
+        "    del cr\n    return cr.helper()\n",
+        "    for x in range(3):\n        cr = x\n    return cr.helper()\n",
+        "    [cr] = pair()\n    return cr.helper()\n",
+        "    *cr, y = pair()\n    return cr.helper()\n",
+        "    match pair():\n        case cr:\n            pass\n    return cr.helper()\n",
+        "    global cr\n    return cr.helper()\n",
+    ];
+    let mut bad = vec![];
+    for (i, body) in forms.iter().enumerate() {
+        let user = format!("def check():\n    from . import m as cr\n{body}");
+        let e = calls(&[
+            ("pkg/__init__.py", ""),
+            ("pkg/m.py", m_src),
+            ("pkg/use.py", &user),
+        ]);
+        if has(&e, "pkg/use.py::check", "pkg/m.py::helper") {
+            bad.push(i);
+            println!("BOUND call form {i}:\n{user}");
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "forms that rebind cr but still bound member call: {bad:?}"
+    );
 }
 
 #[test]

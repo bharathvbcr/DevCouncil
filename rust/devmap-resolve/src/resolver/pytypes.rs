@@ -221,22 +221,29 @@ impl Resolver {
     /// the callable `scope`, which shadows an import or module-level binding of
     /// that name for every read written in it.
     fn python_nested_declares(&self, file: &str, scope: &str, name: &str) -> bool {
-        self.symbol_index
-            .get(name)
-            .into_iter()
-            .flatten()
-            .any(|(path, kind, family, identity)| {
-                path == file
-                    && *family == LangFamily::Python
-                    && matches!(
-                        kind,
-                        SymbolKind::Function | SymbolKind::Method | SymbolKind::Class
-                    )
-                    && self
-                        .symbol_parents
-                        .get(&(file.to_string(), identity.to_string()))
-                        .is_some_and(|parent| parent == scope)
-            })
+        let nested_class = self
+            .python_class_enclosers
+            .get(&(file.to_string(), name.to_string()))
+            .is_some_and(|enclosers| {
+                enclosers
+                    .iter()
+                    .any(|(enclosing, is_callable)| *is_callable && enclosing == scope)
+            });
+        nested_class
+            || self.symbol_index.get(name).into_iter().flatten().any(
+                |(path, kind, family, identity)| {
+                    path == file
+                        && *family == LangFamily::Python
+                        && matches!(
+                            kind,
+                            SymbolKind::Function | SymbolKind::Method | SymbolKind::Class
+                        )
+                        && self
+                            .symbol_parents
+                            .get(&(file.to_string(), identity.to_string()))
+                            .is_some_and(|parent| parent == scope)
+                },
+            )
     }
 
     /// The bare type name `type_methods` and `supertypes` key a class by.
@@ -1218,17 +1225,17 @@ impl Resolver {
             }
             own_body = false;
             if class_tail.is_none() {
+                if self.scope_declares_local(file, &current, root)
+                    || self.python_nested_declares(file, &current, root)
+                {
+                    return Some(ScopeHit::Local);
+                }
                 if let Some(bound) = self
                     .python_scoped_import_bindings
                     .get(&(file.to_string(), current.clone()))
                     .and_then(|names| names.get(root))
                 {
                     return Some(ScopeHit::Import(bound.as_ref()));
-                }
-                if self.scope_declares_local(file, &current, root)
-                    || self.python_nested_declares(file, &current, root)
-                {
-                    return Some(ScopeHit::Local);
                 }
             }
             callable = false;
