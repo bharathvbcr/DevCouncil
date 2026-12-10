@@ -41,8 +41,7 @@ use std::path::{Path, PathBuf};
 
 use dc_regress::history::HistoryRefusal;
 use dc_regress::{
-    AffectedTestFile, BlobIdentity, BlobReader, CodeGraph, ConeEntry, GraphSymbol,
-    WalkCompleteness,
+    AffectedTestFile, BlobIdentity, BlobReader, CodeGraph, ConeEntry, GraphSymbol, WalkCompleteness,
 };
 use devmap_query::model::{Request, ResolutionAvailability};
 use devmap_query::{StackedStore, StoreQueryEngine};
@@ -391,7 +390,10 @@ mod completeness_mapping_tests {
             },
         );
         assert!(!c.capped);
-        assert_eq!(c.resolution_unavailable, vec!["no target matched".to_string()]);
+        assert_eq!(
+            c.resolution_unavailable,
+            vec!["no target matched".to_string()]
+        );
     }
 }
 
@@ -959,7 +961,10 @@ mod tests {
 
             // Cone from delta symptom reaches committed target_fn.
             let (cone, completeness) = graph.cone("src/delta_caller.rs::delta_symptom", 3);
-            assert!(completeness.is_complete(), "unexpected completeness: {completeness:?}");
+            assert!(
+                completeness.is_complete(),
+                "unexpected completeness: {completeness:?}"
+            );
             assert!(
                 cone.iter()
                     .any(|e| e.qualified_name == "src/lib.rs::target_fn"),

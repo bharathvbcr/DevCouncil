@@ -4204,8 +4204,7 @@ against nothing and no symbol can be reported as removed; this is not a clean de
             };
             let degraded_reason =
                 devmap_analyze::combine_reasons(degraded_reason, caller_gap.clone());
-            let mut broken_callers =
-                budget_take(callers, token_budget, |_| PREVIEW_CALLER_TOKENS);
+            let mut broken_callers = budget_take(callers, token_budget, |_| PREVIEW_CALLER_TOKENS);
             broken_callers.walk_incomplete = caller_gap;
 
             Ok(PreviewReport {

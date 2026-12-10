@@ -638,9 +638,7 @@ fn blast_change_inner<G: CodeGraph>(
     let mut coverage_reasons = combined_gaps.graph_gaps;
     if !combined_gaps.unmatched_targets.is_empty() {
         let count = combined_gaps.unmatched_targets.len();
-        coverage_reasons.push(format!(
-            "{count} walk target(s) matched no indexed symbol"
-        ));
+        coverage_reasons.push(format!("{count} walk target(s) matched no indexed symbol"));
     }
     if !coverage_reasons.is_empty() {
         unavailable.push(Unavailable::GraphCoverageGap {

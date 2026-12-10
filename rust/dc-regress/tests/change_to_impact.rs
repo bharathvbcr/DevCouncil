@@ -132,10 +132,7 @@ impl CodeGraph for FakeGraph {
         _seeds: &[String],
         _depth: u32,
     ) -> (Vec<AffectedTestFile>, dc_regress::WalkCompleteness) {
-        (
-            self.tests.clone(),
-            dc_regress::WalkCompleteness::complete(),
-        )
+        (self.tests.clone(), dc_regress::WalkCompleteness::complete())
     }
     fn resolve_symptom(&self, _symptom: &str) -> Vec<String> {
         Vec::new()
@@ -687,7 +684,11 @@ fn typed_completeness_emits_graph_gap_and_resolution_unavailable_without_impact_
                 self.basis.clone(),
             )
         }
-        fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, dc_regress::WalkCompleteness) {
+        fn cone(
+            &self,
+            _symbol: &str,
+            _depth: u32,
+        ) -> (Vec<ConeEntry>, dc_regress::WalkCompleteness) {
             (Vec::new(), dc_regress::WalkCompleteness::complete())
         }
         fn impacted(
@@ -715,7 +716,9 @@ fn typed_completeness_emits_graph_gap_and_resolution_unavailable_without_impact_
         basis: blob_of(&repo, &head, "src/lib.rs"),
         impact_completeness: dc_regress::WalkCompleteness {
             capped: false,
-            graph_gaps: vec!["main.tf (`terraform`) is in a language with no call extractor".into()],
+            graph_gaps: vec![
+                "main.tf (`terraform`) is in a language with no call extractor".into(),
+            ],
             unmatched_targets: vec!["src/lib.rs::missing".into()],
             resolution_unavailable: vec!["no persisted generation is available".into()],
         },

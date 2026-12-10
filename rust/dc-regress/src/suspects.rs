@@ -177,9 +177,7 @@ pub fn suspects_bounded<G: CodeGraph>(
     let mut cone_coverage_reasons = cone_completeness.graph_gaps;
     if !cone_completeness.unmatched_targets.is_empty() {
         let count = cone_completeness.unmatched_targets.len();
-        cone_coverage_reasons.push(format!(
-            "{count} walk target(s) matched no indexed symbol"
-        ));
+        cone_coverage_reasons.push(format!("{count} walk target(s) matched no indexed symbol"));
     }
     if !cone_coverage_reasons.is_empty() {
         unavailable.push(Unavailable::GraphCoverageGap {

@@ -330,9 +330,9 @@ impl Unavailable {
                 "the affected-test walk was trimmed at {found} test file(s); the test list is \
                  a lower bound"
             ),
-            Unavailable::GraphCoverageGap { reason } => format!(
-                "the code graph has a coverage gap: {reason}; the report is a lower bound"
-            ),
+            Unavailable::GraphCoverageGap { reason } => {
+                format!("the code graph has a coverage gap: {reason}; the report is a lower bound")
+            }
             Unavailable::GraphResolutionUnavailable { reason } => format!(
                 "code graph resolution was unavailable: {reason}; the report is a lower bound"
             ),

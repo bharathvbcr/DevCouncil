@@ -107,7 +107,10 @@ impl CodeGraph for FakeGraph {
         &self,
         _seeds: &[String],
         _depth: u32,
-    ) -> (Vec<dc_regress::AffectedTestFile>, dc_regress::WalkCompleteness) {
+    ) -> (
+        Vec<dc_regress::AffectedTestFile>,
+        dc_regress::WalkCompleteness,
+    ) {
         (Vec::new(), dc_regress::WalkCompleteness::complete())
     }
     fn resolve_symptom(&self, _symptom: &str) -> Vec<String> {
