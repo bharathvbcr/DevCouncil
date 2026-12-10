@@ -128,9 +128,9 @@ pub(crate) fn emit_store_answer(
             .to_json()
         });
     }
-    let result = emit_json(cli, &answer);
-    remember_answer(answer);
-    result
+    let fitted = emit_json_value(cli, answer)?;
+    remember_answer(fitted);
+    Ok(())
 }
 
 /// The last JSON answer `emit_store_answer` printed, kept for the query log's
@@ -148,12 +148,27 @@ pub(crate) fn take_answered() -> Option<serde_json::Value> {
     ANSWERED.lock().ok().and_then(|mut slot| slot.take())
 }
 
-pub(crate) fn emit_json(cli: &Cli, payload: &serde_json::Value) -> anyhow::Result<()> {
+fn emit_json_value(cli: &Cli, payload: serde_json::Value) -> anyhow::Result<serde_json::Value> {
     if cli.json {
-        outln!("{}", serde_json::to_string(payload)?);
+        if cli.max_json_bytes == 0 {
+            anyhow::bail!("--max-json-bytes must be at least 1");
+        }
+        let fitted = devmap_wire_budget::fit_json(
+            Some(cli.command_budget_name()),
+            payload,
+            cli.max_json_bytes,
+        )
+        .map_err(anyhow::Error::msg)?;
+        outln!("{}", serde_json::to_string(&fitted)?);
+        Ok(fitted)
     } else {
-        outln!("{}", serde_json::to_string_pretty(payload)?);
+        outln!("{}", serde_json::to_string_pretty(&payload)?);
+        Ok(payload)
     }
+}
+
+pub(crate) fn emit_json(cli: &Cli, payload: &serde_json::Value) -> anyhow::Result<()> {
+    let _ = emit_json_value(cli, payload.clone())?;
     Ok(())
 }
 

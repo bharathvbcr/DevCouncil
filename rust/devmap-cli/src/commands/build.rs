@@ -226,6 +226,7 @@ pub(crate) fn build_staged_seed_store(
         db: Some(staged_db.to_path_buf()),
         root: Some(root.to_path_buf()),
         json: false,
+        max_json_bytes: devmap_wire_budget::DEFAULT_CLI_JSON_BYTES,
         progress: crate::cli::ProgressMode::Never,
         verbose: false,
         no_freshness_walk: false,
