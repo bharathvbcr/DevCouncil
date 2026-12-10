@@ -1147,8 +1147,10 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // (`ExtractedCall::receiver_chain`) for Java and C# and Ruby
     // `@field = Type.new` instance-variable constructor assignments (stamped 110
     // on its branch).
+    // v117 repairs PHP require/use/parameter extraction alongside Composer
+    // manifest discovery (unbumped on its branch).
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "116",
+        EXTRACTION_SCHEMA_VERSION, "117",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

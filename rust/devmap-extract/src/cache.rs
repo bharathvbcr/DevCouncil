@@ -1011,7 +1011,17 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// (`@field = Type.new`) for cross-file field resolution. A v115 row carries no
 /// `receiver_chain` and no Ruby `@ivar` constructor types.
 /// (Its branch stamped 110; the merge takes 116.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "116";
+///
+/// v117 is the PHP extraction repair that rides with Composer PSR-4/PSR-0
+/// manifest discovery: `require`/`include` of `__DIR__ . '/x.php'` and
+/// `dirname(__FILE__) . '/x.php'` emit `./`-relative specifiers, grouped `use`
+/// clauses keep their parent namespace prefix and record aliases, and PHP
+/// `simple_parameter` / promoted `property_promotion_parameter` declarations
+/// (with `qualified_name` / `\`-namespaced types) emit field Type refs. A v116
+/// row carries the leading-slash require specifiers, prefix-less grouped
+/// `use` names and no PHP parameter types. (Its branch did not bump; the merge
+/// takes 117.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "117";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

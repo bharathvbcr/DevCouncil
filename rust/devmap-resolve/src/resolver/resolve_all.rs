@@ -69,7 +69,12 @@ use super::*;
 /// types. It replaces 12's base-class `overriding_methods` fan-out for those
 /// five families, which stays Kotlin-only. (Its branch stamped 10; the merge
 /// takes 14.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "14";
+/// 15: Composer `composer.json` PSR-4 / PSR-0 autoload manifests rewrite PHP
+/// namespace imports to candidate files (nearest manifest, longest prefix
+/// first) ahead of the static PHP roots, and PHP `$this->prop->m()` /
+/// `$param->m()` receivers type through `$`-sigil property and parameter
+/// fields. (Its branch did not bump; the merge takes 15.)
+pub const RESOLUTION_REUSE_EPOCH: &str = "15";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

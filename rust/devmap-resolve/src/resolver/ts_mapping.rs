@@ -37,6 +37,15 @@ impl Resolver {
         gradle_dirs.sort();
         gradle_dirs.dedup();
         self.gradle_module_dirs.replace(gradle_dirs);
+        let mut composer_manifests = manifests.composer_manifests.clone();
+        // Deepest first: the nearest composer.json governs.
+        composer_manifests.sort_by(|left, right| {
+            Self::dir_depth(&right.dir)
+                .cmp(&Self::dir_depth(&left.dir))
+                .then_with(|| right.dir.len().cmp(&left.dir.len()))
+                .then_with(|| left.dir.cmp(&right.dir))
+        });
+        self.composer_manifests.replace(composer_manifests);
         let mut projects = manifests.ts_projects.clone();
         // Deepest first, whatever order arrived: the nearest config governs.
         projects.sort_by(|left, right| {
@@ -67,6 +76,8 @@ impl Resolver {
             self.swift_targets
                 .write_debug_fingerprint(&mut self.bucket_fingerprints);
             self.gradle_module_dirs
+                .write_debug_fingerprint(&mut self.bucket_fingerprints);
+            self.composer_manifests
                 .write_debug_fingerprint(&mut self.bucket_fingerprints);
             self.ts_projects
                 .write_debug_fingerprint(&mut self.bucket_fingerprints);

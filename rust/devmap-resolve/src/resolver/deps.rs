@@ -344,6 +344,7 @@ pub(super) enum TableId {
     CSharpFileProjectRoot = 135,
     CSharpProjects = 136,
     RubyMixinIncluders = 137,
+    ComposerManifests = 138,
 }
 
 #[inline]

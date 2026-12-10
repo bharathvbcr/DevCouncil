@@ -2527,6 +2527,15 @@ impl Resolver {
 
     /// Whether `owner` declares `field` as a typed or initialized member.
     fn has_type_field(&self, file: &str, owner: &str, field: &str) -> bool {
+        if self.has_type_field_exact(file, owner, field) {
+            return true;
+        }
+        !field.starts_with('$')
+            && self.family_of_file(file) == Some(LangFamily::Php)
+            && self.has_type_field_exact(file, owner, &format!("${field}"))
+    }
+
+    fn has_type_field_exact(&self, file: &str, owner: &str, field: &str) -> bool {
         [
             format!("{file}:{file}::{owner}:{field}"),
             format!("{file}:{owner}:{field}"),

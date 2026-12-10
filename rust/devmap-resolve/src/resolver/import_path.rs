@@ -384,6 +384,24 @@ impl Resolver {
                     spec,
                 ));
             }
+            if lang == "php" && !crate::importpath::is_relative_specifier(spec) {
+                let composer = self.php_composer_candidates(current_file, spec);
+                if !composer.is_empty() {
+                    let mut merged: Vec<String> = Vec::with_capacity(
+                        (composer.len() + candidates.len())
+                            .min(crate::importpath::MAX_CANDIDATES_PER_SPECIFIER),
+                    );
+                    for candidate in composer.into_iter().chain(candidates) {
+                        if merged.len() >= crate::importpath::MAX_CANDIDATES_PER_SPECIFIER {
+                            break;
+                        }
+                        if !merged.contains(&candidate) {
+                            merged.push(candidate);
+                        }
+                    }
+                    candidates = merged;
+                }
+            }
             for candidate in &candidates {
                 if self.file_symbols.contains_key(candidate) {
                     return Some(candidate.clone());
@@ -412,5 +430,107 @@ impl Resolver {
         }
 
         None
+    }
+
+    /// Candidate PHP file paths rewritten through governing `composer.json`
+    /// PSR-4 and PSR-0 mappings, ordered deepest-manifest-first and
+    /// longest-prefix-first, bounded by `MAX_CANDIDATES_PER_SPECIFIER`.
+    fn php_composer_candidates(&self, current_file: &str, specifier: &str) -> Vec<String> {
+        use devmap_extract::composer::ComposerAutoloadStandard;
+
+        if self.composer_manifests.is_empty() {
+            return Vec::new();
+        }
+        let spec = specifier.trim().trim_start_matches('\\');
+        if spec.is_empty() || spec.contains('/') || spec.ends_with(".php") {
+            return Vec::new();
+        }
+
+        let mut out: Vec<String> = Vec::new();
+        for manifest in &self.composer_manifests {
+            let governs = manifest.dir.is_empty()
+                || current_file
+                    .strip_prefix(manifest.dir.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'));
+            if !governs {
+                continue;
+            }
+
+            let mut matched: Vec<(
+                usize,
+                usize,
+                &devmap_extract::composer::ComposerAutoloadEntry,
+            )> = Vec::new();
+            for (index, entry) in manifest.entries.iter().enumerate() {
+                let is_match = match entry.standard {
+                    ComposerAutoloadStandard::Psr4 => {
+                        entry.prefix.is_empty()
+                            || spec
+                                .strip_prefix(entry.prefix.as_str())
+                                .is_some_and(|rest| !rest.is_empty())
+                    }
+                    ComposerAutoloadStandard::Psr0 => {
+                        entry.prefix.is_empty()
+                            || (spec.starts_with(entry.prefix.as_str())
+                                && (entry.prefix.ends_with(['\\', '_'])
+                                    || spec[entry.prefix.len()..].starts_with(['\\', '_'])))
+                    }
+                };
+                if is_match {
+                    matched.push((entry.prefix.len(), index, entry));
+                }
+            }
+
+            matched.sort_by(|left, right| {
+                right
+                    .0
+                    .cmp(&left.0)
+                    .then_with(|| left.2.standard.cmp(&right.2.standard))
+                    .then_with(|| left.1.cmp(&right.1))
+            });
+
+            for (_, _, entry) in matched {
+                let rel_path = match entry.standard {
+                    ComposerAutoloadStandard::Psr4 => {
+                        let remainder = if entry.prefix.is_empty() {
+                            spec
+                        } else {
+                            let Some(rest) = spec.strip_prefix(entry.prefix.as_str()) else {
+                                continue;
+                            };
+                            rest
+                        };
+                        let remainder = remainder.trim_start_matches('\\');
+                        if remainder.is_empty() {
+                            continue;
+                        }
+                        format!("{}.php", remainder.replace('\\', "/"))
+                    }
+                    ComposerAutoloadStandard::Psr0 => {
+                        let rel = match spec.rsplit_once('\\') {
+                            Some((ns, class_name)) => format!(
+                                "{}/{}",
+                                ns.replace('\\', "/"),
+                                class_name.replace('_', "/")
+                            ),
+                            None => spec.replace('_', "/"),
+                        };
+                        format!("{rel}.php")
+                    }
+                };
+
+                for base_dir in &entry.paths {
+                    if out.len() >= crate::importpath::MAX_CANDIDATES_PER_SPECIFIER {
+                        return out;
+                    }
+                    if let Some(candidate) = Self::normalize_rel(base_dir, &rel_path) {
+                        if !candidate.is_empty() && !out.contains(&candidate) {
+                            out.push(candidate);
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 }
