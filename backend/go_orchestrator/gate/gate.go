@@ -380,6 +380,30 @@ func (g *Gate) EvaluateCommand(command string, task *dc.Task) (policy.Decision, 
 	return g.settle(decision, mode, modeOrigin, flags.PolicyCommandMode), nil
 }
 
+// EvaluateMCP runs the structured MCP policy gate through the same three seams
+// as EvaluateCommand (policy ladder, grant ledger, and gate mode), evaluating
+// operation kind, server name, tool name, and raw resource URI directly against
+// allowlists without shell command-chain splitting or redirect parsing.
+func (g *Gate) EvaluateMCP(req policy.MCPRequest, task *dc.Task) (policy.Decision, error) {
+	mode, modeOrigin, err := flags.EffectiveGateMode(g.Flags, flags.PolicyCommandMode)
+	if err != nil {
+		return policy.Decision{}, err
+	}
+	hardRules, _, err := flags.EffectiveHardRules(g.Flags)
+	if err != nil {
+		return policy.Decision{}, err
+	}
+
+	decision := policy.CommandGate{
+		GlobalAllowedCommands: g.GlobalAllowedCommands,
+		HardRules:             hardRules,
+		Matcher:               g.Matcher,
+		Root:                  g.Root,
+	}.EvaluateMCP(req, task)
+
+	return g.settle(decision, mode, modeOrigin, flags.PolicyCommandMode), nil
+}
+
 // WriteEvaluator judges one file the command would write — a redirection
 // target or a file a command writes through its arguments — as the write it
 // actually is. Every such file is judged as a write (dc.OpWrite in the gate's
