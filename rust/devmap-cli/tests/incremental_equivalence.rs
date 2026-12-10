@@ -295,13 +295,19 @@ fn age_payloads(conn: &rusqlite::Connection, analyzer: Option<&str>) -> usize {
         .unwrap();
 
     // What nothing points at goes, with the rows derived from it: since v28 a
-    // payload owns its symbols, literals and full-text entries.
+    // payload owns its symbols, literals and full-text entries — both indexes
+    // since v32 (`nodes_fts` and the BM25 `ask_fts`), keyed by the same rowid.
+    // Leaving an `ask_fts` row behind for a retired payload is a state the
+    // store's own retention never produces, and the next payload to reuse
+    // that id would collide with it.
     const ORPHAN: &str = "payload_id NOT IN (SELECT payload_id FROM file_rows)";
-    conn.execute(
-        &format!("DELETE FROM nodes_fts WHERE (rowid >> 24) IN (SELECT payload_id FROM file_payloads WHERE {ORPHAN})"),
-        [],
-    )
-    .unwrap();
+    for fts in ["nodes_fts", "ask_fts"] {
+        conn.execute(
+            &format!("DELETE FROM {fts} WHERE (rowid >> 24) IN (SELECT payload_id FROM file_payloads WHERE {ORPHAN})"),
+            [],
+        )
+        .unwrap();
+    }
     for table in ["payload_nodes", "payload_literals", "file_payloads"] {
         conn.execute(&format!("DELETE FROM {table} WHERE {ORPHAN}"), [])
             .unwrap();
@@ -1531,13 +1537,18 @@ fn atk_a_v99_generation_with_an_unreadable_insert_is_not_served_at_v100() {
 // generation it was written for.
 // ---------------------------------------------------------------------------
 
-/// The independent tree plus `src/user.py`, which calls `later_defined`, a name
-/// nothing defines yet.
+/// The independent tree plus `src/user.py`, which imports and calls
+/// `later_defined` from `mod_5`, a name nothing defines yet.
+///
+/// The import is what makes the binding Python's own: an unimported bare name
+/// in another module is not a global in Python, and the resolver abstains on
+/// it (PR #186), so a cold build would bind nothing and the test would compare
+/// two empty answers.
 fn write_tree_with_an_unresolved_caller(root: &std::path::Path) {
     write_independent_tree(root);
     std::fs::write(
         root.join("src/user.py"),
-        "def use():\n    return later_defined()\n",
+        "from mod_5 import later_defined\n\n\ndef use():\n    return later_defined()\n",
     )
     .unwrap();
 }
