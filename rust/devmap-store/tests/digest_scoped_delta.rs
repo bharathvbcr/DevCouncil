@@ -1222,7 +1222,7 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
         "expected unresolved_texts lookup to use its UNIQUE(text) autoindex, got: {text_lookup_plan}"
     );
 
-    // Confirm v31 store maintains v30 reader compatibility floor.
+    // Confirm a v31+ store maintains the v30 reader compatibility floor.
     let version: i32 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
@@ -1233,7 +1233,7 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, 31);
+    assert_eq!(version, 32);
     assert_eq!(floor, 30);
 
     let _ = fs::remove_dir_all(&dir);

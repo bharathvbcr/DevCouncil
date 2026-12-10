@@ -189,6 +189,8 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
+        // MIGRATION_V31_TO_V32: `ask_fts` virtual table.
+        32 => v27_shape::REDUCE_V32_TO_V31,
         // MIGRATION_V30_TO_V31: the live-source index and the partial
         // `source_symbol` index on `unresolved_rows`.
         31 => {
@@ -415,10 +417,11 @@ fn schema_objects(conn: &Connection) -> BTreeMap<String, String> {
     })
     .unwrap()
     .map(Result::unwrap)
-    // `nodes_fts` is an FTS5 virtual table; SQLite creates and owns
-    // `nodes_fts_data`, `_idx`, `_content`, `_docsize` and `_config` beneath it,
-    // and their presence follows from the virtual table alone.
+    // `nodes_fts` and `ask_fts` are FTS5 virtual tables; SQLite creates and owns
+    // their `_data`, `_idx`, `_content`, `_docsize` and `_config` shadow tables
+    // beneath them, and their presence follows from the virtual tables alone.
     .filter(|(_, name, _)| !name.starts_with("nodes_fts_") || name == "nodes_fts_map")
+    .filter(|(_, name, _)| !name.starts_with("ask_fts_"))
     .map(|(kind, name, sql)| (format!("{kind}:{name}"), normalise_sql(&sql)))
     .collect()
 }

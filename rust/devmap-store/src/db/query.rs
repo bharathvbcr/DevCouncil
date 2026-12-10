@@ -1,10 +1,11 @@
 use super::{
     append_kinds, append_languages, append_narrowing, append_paths, checked_min_confidence,
     checked_span, decode_stored_outcome, distinct_kinds, fts_match_query, literal_predicate,
-    lock_conn, refusal, sqlite_limit, stored_symbol_from_row, CallersPage, DeadPage, EdgeSide,
-    FileEdges, IndexedFiles, KeywordNarrowing, LiteralPage, PathRanks, SearchNarrowing, SearchPage,
-    Store, StoredEdge, StoredFile, StoredLiteral, StoredSymbol, StoredSymbolDefinition,
-    FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
+    lock_conn, refusal, sqlite_limit, stored_symbol_from_row, AskFtsCandidate, AskFtsPage,
+    CallersPage, DeadPage, EdgeSide, FileEdges, IndexedFiles, KeywordNarrowing, LiteralPage,
+    PathRanks, SearchNarrowing, SearchPage, Store, StoredEdge, StoredFile, StoredLiteral,
+    StoredSymbol, StoredSymbolDefinition, ASK_FTS_ORD_SQL, ASK_FTS_PAYLOAD_SQL, FTS_ORD_SQL,
+    FTS_PAYLOAD_SQL, LITERAL_SITES,
 };
 use crate::edge_index::{EdgeOrder, GenerationEdges, GenerationEdgesBuilder};
 use devmap_analyze::clones::CloneCandidate;
@@ -2234,6 +2235,479 @@ impl Store {
              this search could not run and its empty result is not an answer \
              about the repository; rebuild the index with `devmap repair --fts`"
         )))
+    }
+
+    /// The latest generation's `(generation_id, repo_root, files)` without
+    /// loading symbol rows or payloads — used by scoped `ask` to resolve
+    /// [`SymbolScope`] before querying `ask_fts`.
+    pub fn latest_generation_files(&self) -> Result<Option<(u32, Option<String>, IndexedFiles)>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot_paused(&conn)? else {
+            return Ok(None);
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT p.path, f.language
+               FROM generation_files f
+               JOIN paths p ON p.id = f.file_id
+              WHERE f.generation_id = ?1
+              ORDER BY p.path",
+        )?;
+        let files = stmt
+            .query_map(params![generation], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<(String, String)>>>()?;
+        let repo_root = self.generation_repo_root_in(&snapshot, generation)?;
+        Ok(Some((generation, repo_root, files)))
+    }
+
+    /// Seed `devmap ask` candidates directly from `ask_fts` using SQLite BM25,
+    /// bypassing full-corpus `file_payloads` deserialization and in-memory
+    /// TF-IDF index construction.
+    ///
+    /// - `query_terms`: pre-tokenized terms to match (OR-ed in `ask_fts`).
+    /// - `coverage_probe_terms`: stopword-filtered query terms whose corpus
+    ///   presence is probed for `coverage_note`.
+    /// - `limit`: maximum number of top-ranked candidates to return.
+    /// - `allowed_paths`: when `Some`, restricts both candidates and BM25 IDF
+    ///   scoring / term-presence probes to the scoped file set.
+    /// - `need_bm25_stats`: when `true` (stacked worktree delta merging),
+    ///   populates `doc_freqs` and `avg_doc_len` so delta candidates can be
+    ///   scored on the same BM25 scale.
+    pub fn ask_fts_candidates(
+        &self,
+        query_terms: &[String],
+        coverage_probe_terms: &[String],
+        limit: usize,
+        allowed_paths: Option<&std::collections::HashSet<String>>,
+        need_bm25_stats: bool,
+    ) -> Result<Option<AskFtsPage>> {
+        use crate::ask_fts::{
+            bm25_score_columns, build_ask_match_query, build_single_term_match_query,
+            positive_bm25_score, ASK_FTS_BM25_WEIGHT_DOCSTRING, ASK_FTS_BM25_WEIGHT_NAME,
+            ASK_FTS_BM25_WEIGHT_QUALIFIED_NAME,
+        };
+        use std::collections::HashMap;
+
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot_paused(&conn)? else {
+            return Ok(None);
+        };
+        let repo_root = self.generation_repo_root_in(&snapshot, generation)?;
+        let analysis = Self::analysis_disclosure_in(&snapshot, generation)?;
+
+        let (corpus_symbols, scoped_symbols) = if let Some(paths) = allowed_paths {
+            let mut stmt = snapshot.prepare(
+                "SELECT p.path, COUNT(*)
+                   FROM generations g
+                   JOIN file_rows r
+                     ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                   JOIN payload_nodes n ON n.payload_id = r.payload_id
+                   JOIN paths p ON p.id = r.file_id
+                  WHERE g.id = ?1
+                  GROUP BY p.path",
+            )?;
+            let mut corpus: u64 = 0;
+            let mut scoped: u64 = 0;
+            let rows = stmt.query_map(params![generation], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (path, count) = row?;
+                let c = u64::try_from(count).unwrap_or(0);
+                corpus = corpus.saturating_add(c);
+                if paths.contains(&path) {
+                    scoped = scoped.saturating_add(c);
+                }
+            }
+            (
+                u32::try_from(corpus).unwrap_or(u32::MAX),
+                u32::try_from(scoped).unwrap_or(u32::MAX),
+            )
+        } else {
+            let count: i64 = snapshot.query_row(
+                "SELECT COUNT(*)
+                   FROM generations g
+                   JOIN file_rows r
+                     ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                   JOIN payload_nodes n ON n.payload_id = r.payload_id
+                  WHERE g.id = ?1",
+                params![generation],
+                |row| row.get(0),
+            )?;
+            let c = u32::try_from(count).unwrap_or(u32::MAX);
+            (c, c)
+        };
+
+        if corpus_symbols == 0 || scoped_symbols == 0 || limit == 0 {
+            return Ok(Some(AskFtsPage {
+                generation,
+                total_matches: 0,
+                corpus_symbols,
+                scoped_symbols,
+                candidates: Vec::new(),
+                repo_root,
+                analysis,
+                present_terms: BTreeSet::new(),
+                doc_freqs: HashMap::new(),
+                avg_doc_len: 12.0,
+            }));
+        }
+
+        let Some(match_query) = build_ask_match_query(query_terms) else {
+            return Ok(Some(AskFtsPage {
+                generation,
+                total_matches: 0,
+                corpus_symbols,
+                scoped_symbols,
+                candidates: Vec::new(),
+                repo_root,
+                analysis,
+                present_terms: BTreeSet::new(),
+                doc_freqs: HashMap::new(),
+                avg_doc_len: 12.0,
+            }));
+        };
+
+        let read = || -> Result<AskFtsPage> {
+            let mut present_terms = BTreeSet::new();
+            let mut doc_freqs: HashMap<String, f64> = HashMap::new();
+            let mut avg_doc_len = 12.0f64;
+
+            if let Some(paths) = allowed_paths {
+                // Scoped path: stream matching ask_fts rows in the generation,
+                // filter to `paths`, compute scoped document frequencies so IDF
+                // reflects the scoped corpus, then score with BM25.
+                let mut stmt = snapshot.prepare(&format!(
+                    "SELECT n.name, n.qualified_name, n.kind, p.path,
+                            n.span_start, n.span_end, n.is_exported, fp.content_hash,
+                            ask_fts.name, ask_fts.qualified_name, ask_fts.docstring
+                       FROM ask_fts
+                       CROSS JOIN file_rows r
+                         ON r.payload_id = {ASK_FTS_PAYLOAD_SQL}
+                        AND ?1 >= r.valid_from
+                        AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                       JOIN payload_nodes n
+                         ON n.payload_id = {ASK_FTS_PAYLOAD_SQL}
+                        AND n.ord_in_file = {ASK_FTS_ORD_SQL}
+                       JOIN file_payloads fp ON fp.payload_id = r.payload_id
+                       JOIN paths p ON p.id = r.file_id
+                      WHERE ask_fts MATCH ?2
+                      ORDER BY ask_fts.rowid ASC"
+                ))?;
+
+                let mut unique_query_terms: Vec<&str> =
+                    query_terms.iter().map(String::as_str).collect();
+                unique_query_terms.sort_unstable();
+                unique_query_terms.dedup();
+                let mut unique_probe_terms: Vec<&str> =
+                    coverage_probe_terms.iter().map(String::as_str).collect();
+                unique_probe_terms.sort_unstable();
+                unique_probe_terms.dedup();
+
+                let mut in_scope_rows: Vec<(StoredSymbol, String, String, String)> = Vec::new();
+                let mut total_matches: u32 = 0;
+                let mut total_tokens: u64 = 0;
+
+                let mut rows = stmt.query(params![generation, match_query])?;
+                while let Some(row) = rows.next()? {
+                    let path: String = row.get(3)?;
+                    if !paths.contains(&path) {
+                        continue;
+                    }
+                    let name: String = row.get(0)?;
+                    let (span_start, span_end) =
+                        checked_span(&path, &name, row.get(4)?, row.get(5)?)?;
+                    let symbol = StoredSymbol {
+                        name,
+                        qualified_name: row.get(1)?,
+                        kind: row.get(2)?,
+                        path,
+                        span_start,
+                        span_end,
+                        is_exported: row.get::<_, i64>(6)? != 0,
+                        content_hash: row.get::<_, i64>(7)? as u64,
+                    };
+                    let name_tokens: String = row.get(8)?;
+                    let qualified_name_tokens: String = row.get(9)?;
+                    let docstring_tokens: String = row.get(10)?;
+
+                    total_matches = total_matches.saturating_add(1);
+                    let mut doc_term_set: std::collections::HashSet<&str> =
+                        std::collections::HashSet::new();
+                    for col in [&name_tokens, &qualified_name_tokens, &docstring_tokens] {
+                        for tok in col.split_whitespace() {
+                            total_tokens = total_tokens.saturating_add(1);
+                            doc_term_set.insert(tok);
+                        }
+                    }
+                    for &term in &unique_query_terms {
+                        if doc_term_set.contains(term) {
+                            *doc_freqs.entry(term.to_string()).or_insert(0.0) += 1.0;
+                        }
+                    }
+                    for &term in &unique_probe_terms {
+                        if doc_term_set.contains(term) {
+                            present_terms.insert(term.to_string());
+                        }
+                    }
+                    // Cap retained in-scope candidates before final BM25 sort
+                    // to keep heap bounded even under a very broad scope.
+                    if in_scope_rows.len() < limit.saturating_mul(8).max(4096) {
+                        in_scope_rows.push((
+                            symbol,
+                            name_tokens,
+                            qualified_name_tokens,
+                            docstring_tokens,
+                        ));
+                    }
+                }
+                drop(rows);
+                drop(stmt);
+
+                if total_matches > 0 {
+                    avg_doc_len = (total_tokens as f64 / f64::from(total_matches)).max(1.0);
+                }
+
+                // Probe any coverage term not already found in the query-matched rows.
+                let mut probe_stmt = snapshot.prepare(&format!(
+                    "SELECT p.path
+                       FROM ask_fts
+                       CROSS JOIN file_rows r
+                         ON r.payload_id = {ASK_FTS_PAYLOAD_SQL}
+                        AND ?1 >= r.valid_from
+                        AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                       JOIN paths p ON p.id = r.file_id
+                      WHERE ask_fts MATCH ?2"
+                ))?;
+                for &term in &unique_probe_terms {
+                    if present_terms.contains(term) {
+                        continue;
+                    }
+                    if let Some(single_q) = build_single_term_match_query(term) {
+                        let mut probe_rows = probe_stmt.query(params![generation, single_q])?;
+                        while let Some(prow) = probe_rows.next()? {
+                            let p: String = prow.get(0)?;
+                            if paths.contains(&p) {
+                                present_terms.insert(term.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                let mut candidates: Vec<AskFtsCandidate> = in_scope_rows
+                    .into_iter()
+                    .enumerate()
+                    .map(
+                        |(idx, (symbol, name_tokens, qualified_name_tokens, docstring_tokens))| {
+                            let score = bm25_score_columns(
+                                query_terms,
+                                &name_tokens,
+                                &qualified_name_tokens,
+                                &docstring_tokens,
+                                f64::from(scoped_symbols),
+                                avg_doc_len,
+                                &doc_freqs,
+                            );
+                            (
+                                idx,
+                                AskFtsCandidate {
+                                    symbol,
+                                    score,
+                                    name_tokens,
+                                    qualified_name_tokens,
+                                    docstring_tokens,
+                                },
+                            )
+                        },
+                    )
+                    .filter(|(_, c)| c.score > 0.0)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|(_, c)| c)
+                    .collect();
+
+                candidates.sort_by(|a, b| {
+                    b.score
+                        .partial_cmp(&a.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.symbol.path.cmp(&b.symbol.path))
+                        .then_with(|| a.symbol.qualified_name.cmp(&b.symbol.qualified_name))
+                });
+                if candidates.len() > limit {
+                    candidates.truncate(limit);
+                }
+
+                return Ok(AskFtsPage {
+                    generation,
+                    total_matches,
+                    corpus_symbols,
+                    scoped_symbols,
+                    candidates,
+                    repo_root,
+                    analysis,
+                    present_terms,
+                    doc_freqs,
+                    avg_doc_len,
+                });
+            }
+
+            // Unscoped path: let SQLite FTS5 evaluate `bm25()` and return the
+            // top `limit` candidates directly.
+            let mut stmt = snapshot.prepare(&format!(
+                "SELECT n.name, n.qualified_name, n.kind, p.path,
+                        n.span_start, n.span_end, n.is_exported, fp.content_hash,
+                        bm25(ask_fts, ?3, ?4, ?5) AS rank,
+                        ask_fts.name, ask_fts.qualified_name, ask_fts.docstring
+                   FROM ask_fts
+                   CROSS JOIN file_rows r
+                     ON r.payload_id = {ASK_FTS_PAYLOAD_SQL}
+                    AND ?1 >= r.valid_from
+                    AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                   JOIN payload_nodes n
+                     ON n.payload_id = {ASK_FTS_PAYLOAD_SQL}
+                    AND n.ord_in_file = {ASK_FTS_ORD_SQL}
+                   JOIN file_payloads fp ON fp.payload_id = r.payload_id
+                   JOIN paths p ON p.id = r.file_id
+                  WHERE ask_fts MATCH ?2
+                  ORDER BY rank ASC, ask_fts.rowid ASC
+                  LIMIT ?6"
+            ))?;
+            let rows = stmt.query_map(
+                params![
+                    generation,
+                    match_query,
+                    ASK_FTS_BM25_WEIGHT_NAME,
+                    ASK_FTS_BM25_WEIGHT_QUALIFIED_NAME,
+                    ASK_FTS_BM25_WEIGHT_DOCSTRING,
+                    sqlite_limit(limit),
+                ],
+                |row| {
+                    let name: String = row.get(0)?;
+                    let path: String = row.get(3)?;
+                    let (span_start, span_end) =
+                        checked_span(&path, &name, row.get(4)?, row.get(5)?)?;
+                    let raw_bm25: f64 = row.get(8)?;
+                    Ok(AskFtsCandidate {
+                        symbol: StoredSymbol {
+                            name,
+                            qualified_name: row.get(1)?,
+                            kind: row.get(2)?,
+                            path,
+                            span_start,
+                            span_end,
+                            is_exported: row.get::<_, i64>(6)? != 0,
+                            content_hash: row.get::<_, i64>(7)? as u64,
+                        },
+                        score: positive_bm25_score(raw_bm25),
+                        name_tokens: row.get(9)?,
+                        qualified_name_tokens: row.get(10)?,
+                        docstring_tokens: row.get(11)?,
+                    })
+                },
+            )?;
+            let mut candidates = Vec::new();
+            let mut token_sum: u64 = 0;
+            for r in rows {
+                let c = r?;
+                token_sum = token_sum.saturating_add(
+                    (c.name_tokens.split_whitespace().count()
+                        + c.qualified_name_tokens.split_whitespace().count()
+                        + c.docstring_tokens.split_whitespace().count()) as u64,
+                );
+                candidates.push(c);
+            }
+            drop(stmt);
+
+            if !candidates.is_empty() {
+                avg_doc_len = (token_sum as f64 / candidates.len() as f64).max(1.0);
+            }
+
+            let total_matches = if candidates.len() < limit {
+                u32::try_from(candidates.len()).unwrap_or(u32::MAX)
+            } else {
+                let count: i64 = snapshot.query_row(
+                    &format!(
+                        "SELECT COUNT(*)
+                           FROM ask_fts
+                           CROSS JOIN file_rows r
+                             ON r.payload_id = {ASK_FTS_PAYLOAD_SQL}
+                            AND ?1 >= r.valid_from
+                            AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                          WHERE ask_fts MATCH ?2"
+                    ),
+                    params![generation, match_query],
+                    |row| row.get(0),
+                )?;
+                u32::try_from(count).unwrap_or(u32::MAX)
+            };
+
+            // Fast term-presence probes for `coverage_note`.
+            let mut probe_stmt = snapshot.prepare(&format!(
+                "SELECT 1
+                   FROM ask_fts
+                   CROSS JOIN file_rows r
+                     ON r.payload_id = {ASK_FTS_PAYLOAD_SQL}
+                    AND ?1 >= r.valid_from
+                    AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                  WHERE ask_fts MATCH ?2
+                  LIMIT 1"
+            ))?;
+            let mut seen_probes = BTreeSet::new();
+            for term in coverage_probe_terms {
+                if !seen_probes.insert(term.as_str()) {
+                    continue;
+                }
+                if let Some(single_q) = build_single_term_match_query(term) {
+                    let found: Option<i64> = probe_stmt
+                        .query_row(params![generation, single_q], |row| row.get(0))
+                        .optional()?;
+                    if found.is_some() {
+                        present_terms.insert(term.clone());
+                    }
+                }
+            }
+            drop(probe_stmt);
+
+            if need_bm25_stats {
+                let mut df_stmt = snapshot.prepare(&format!(
+                    "SELECT COUNT(*)
+                       FROM ask_fts
+                       CROSS JOIN file_rows r
+                         ON r.payload_id = {ASK_FTS_PAYLOAD_SQL}
+                        AND ?1 >= r.valid_from
+                        AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                      WHERE ask_fts MATCH ?2"
+                ))?;
+                let mut seen_df = BTreeSet::new();
+                for term in query_terms {
+                    if !seen_df.insert(term.as_str()) {
+                        continue;
+                    }
+                    if let Some(single_q) = build_single_term_match_query(term) {
+                        let df: i64 =
+                            df_stmt.query_row(params![generation, single_q], |row| row.get(0))?;
+                        doc_freqs.insert(term.clone(), (df as f64).max(0.0));
+                    }
+                }
+            }
+
+            Ok(AskFtsPage {
+                generation,
+                total_matches,
+                corpus_symbols,
+                scoped_symbols,
+                candidates,
+                repo_root,
+                analysis,
+                present_terms,
+                doc_freqs,
+                avg_doc_len,
+            })
+        };
+
+        read()
+            .map_err(|error| Self::fts_verdict(&snapshot, error))
+            .map(Some)
     }
 }
 

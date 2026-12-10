@@ -1396,7 +1396,22 @@ impl Store {
         // them; a page-by-page scan of each is a fraction of the whole check's
         // per-symbol lookups. Both depths run it, so `status` and `build` can
         // never disagree about a page one of them can read.
-        for shadow in ["nodes_fts_content", "nodes_fts_docsize"] {
+        for shadow in [
+            "nodes_fts_content",
+            "nodes_fts_docsize",
+            "ask_fts_content",
+            "ask_fts_docsize",
+        ] {
+            let exists = snapshot
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    [shadow],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                continue;
+            }
             if let Err(error) =
                 snapshot.query_row(&format!("SELECT COUNT(*) FROM {shadow}"), [], |row| {
                     row.get::<_, i64>(0)

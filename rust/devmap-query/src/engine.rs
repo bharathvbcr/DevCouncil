@@ -3801,7 +3801,60 @@ impl<'a> StoreQueryEngine<'a> {
     )> {
         self.cancel.check()?;
         let min_confidence = devmap_store::checked_min_confidence(min_confidence)?;
-        let Some((snapshot, resolved)) = self.ranking_corpus(scope)? else {
+
+        let wt_root = self
+            .stacked
+            .map(|s| s.worktree_root().to_string_lossy().into_owned());
+
+        let mut resolved = if let Some(symbol_scope) = scope {
+            let files_opt = if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
+                stacked.latest_merged_files()?
+            } else {
+                self.store.latest_generation_files()?
+            };
+            let Some((_, base_root, files)) = files_opt else {
+                return Ok((
+                    unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: "no persisted generation is available".to_string(),
+                    }),
+                    Vec::new(),
+                    None,
+                ));
+            };
+            let root = wt_root.as_deref().or(base_root.as_deref());
+            Some(symbol_scope.resolve(&files, root)?)
+        } else {
+            None
+        };
+
+        let query_terms = crate::ask::question_terms(query);
+        let probe_terms = crate::semantic::coverage_note_terms(query);
+        let candidate_limit =
+            crate::ask::ASK_FTS_CANDIDATE_LIMIT.max(search_page_size(token_budget));
+        let allowed_paths = resolved.as_ref().map(|r| r.files());
+
+        let page_opt = if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
+            stacked.ask_fts_candidates(
+                &query_terms,
+                &probe_terms,
+                candidate_limit,
+                allowed_paths,
+            )?
+        } else {
+            let mut page = self.store.ask_fts_candidates(
+                &query_terms,
+                &probe_terms,
+                candidate_limit,
+                allowed_paths,
+                false,
+            )?;
+            if let (Some(ref mut p), Some(root)) = (&mut page, wt_root) {
+                p.repo_root = Some(root);
+            }
+            page
+        };
+
+        let Some(page) = page_opt else {
             return Ok((
                 unavailable_response(ResolutionAvailability::Unavailable {
                     reason: "no persisted generation is available".to_string(),
@@ -3810,79 +3863,105 @@ impl<'a> StoreQueryEngine<'a> {
                 None,
             ));
         };
+
+        if let Some(ref mut r) = resolved {
+            r.report.symbols = page.scoped_symbols;
+            r.report.corpus_symbols = page.corpus_symbols;
+        }
+
         let (mut response, qualified) = self.ask_ranked_over(
             query,
             token_budget,
             min_confidence,
             shape,
-            snapshot,
+            page,
+            &probe_terms,
             resolved.as_ref(),
         )?;
         response.scope = resolved.as_ref().map(|resolved| resolved.report.clone());
         Ok((response, qualified, resolved))
     }
 
-    /// [`Self::ask_ranked`] over an already loaded — and, under a scope,
-    /// already narrowed — corpus.
+    /// [`Self::ask_ranked`] over `ask_fts` BM25 candidates — bypassing both
+    /// `latest_extractions_until` and `SemanticIndex::build`.
+    #[allow(clippy::too_many_arguments)]
     fn ask_ranked_over(
         &self,
         query: &str,
         token_budget: u32,
         min_confidence: f32,
         shape: crate::ask::AskShape,
-        snapshot: devmap_store::SearchPage,
+        page: devmap_store::AskFtsPage,
+        probe_terms: &[String],
         scope: Option<&crate::scope::ResolvedScope>,
     ) -> anyhow::Result<(Response<SymbolHit>, Vec<String>)> {
-        let coverage_gap = search_coverage_gap(analysis_status_gap(snapshot.analysis.as_ref()));
-        let symbols = snapshot.rows;
-        if symbols.is_empty() || query.trim().is_empty() {
+        let coverage_gap = search_coverage_gap(analysis_status_gap(page.analysis.as_ref()));
+        if page.scoped_symbols == 0 || query.trim().is_empty() {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
             response.walk_incomplete = coverage_gap;
             return Ok((response, Vec::new()));
         }
 
-        // The docstring read streams a minimal projection on cold miss (and
-        // hits the generation cache on warm calls), checking cancellation
-        // before every decoded row. Drop the temporary text buffers as soon as
-        // `SemanticIndex::build` finishes so intermediates never stay live
-        // alongside scoring and graph re-ranking.
         self.cancel.check()?;
-        let index = {
-            let texts: Vec<String> =
-                if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
-                    let docstrings = stacked.merged_docstrings_cancellable(&self.cancel)?;
-                    symbols
-                        .iter()
-                        .map(|symbol| {
-                            crate::ask::seed_text(
-                                &symbol.name,
-                                &symbol.qualified_name,
-                                docstrings.get(&symbol.path, &symbol.qualified_name),
-                            )
-                        })
-                        .collect()
-                } else {
-                    let docstrings = latest_docstrings_cancellable(self.store, &self.cancel)?;
-                    symbols
-                        .iter()
-                        .map(|symbol| {
-                            crate::ask::seed_text(
-                                &symbol.name,
-                                &symbol.qualified_name,
-                                docstrings.get(&symbol.qualified_name).map(String::as_str),
-                            )
-                        })
-                        .collect()
-                };
-            crate::semantic::SemanticIndex::build(&texts, &self.cancel)?
-        };
-        let scored = index.score_terms(&crate::ask::question_terms(query), &self.cancel)?;
-        if scored.is_empty() {
+        if page.candidates.is_empty() {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
             response.walk_incomplete =
                 devmap_analyze::combine_reasons(coverage_gap, empty_ask_gap(query));
             return Ok((response, Vec::new()));
         }
+
+        let total_matches = page.total_matches;
+        let repo_root = page.repo_root;
+
+        // Compute `coverage_note` on the BM25 head before graph re-ranking,
+        // using FTS5 term-presence probes (`page.present_terms`) and the
+        // pre-tokenized columns already returned for the top candidates.
+        let coverage_note = if probe_terms.is_empty() {
+            None
+        } else {
+            let (present, absent): (Vec<&String>, Vec<&String>) = probe_terms
+                .iter()
+                .partition(|term| page.present_terms.contains(term.as_str()));
+            let head_len = page.candidates.len().min(crate::ask::ASK_COVERAGE_HEAD);
+            let best = page
+                .candidates
+                .iter()
+                .take(head_len)
+                .map(|cand| {
+                    let mut doc_terms: std::collections::HashSet<&str> =
+                        std::collections::HashSet::new();
+                    for col in [
+                        &cand.name_tokens,
+                        &cand.qualified_name_tokens,
+                        &cand.docstring_tokens,
+                    ] {
+                        for tok in col.split_whitespace() {
+                            doc_terms.insert(tok);
+                        }
+                    }
+                    present
+                        .iter()
+                        .filter(|term| doc_terms.contains(term.as_str()))
+                        .count()
+                })
+                .max()
+                .unwrap_or(0);
+            crate::semantic::coverage_note_from_parts(
+                probe_terms,
+                &present,
+                &absent,
+                best,
+                head_len,
+            )
+        };
+
+        let mut symbols: Vec<StoredSymbol> = Vec::with_capacity(page.candidates.len());
+        let mut scored: Vec<(usize, f32)> = Vec::with_capacity(page.candidates.len());
+        for (pos, cand) in page.candidates.into_iter().enumerate() {
+            symbols.push(cand.symbol);
+            scored.push((pos, cand.score));
+        }
+
         // The evidence shape puts implementation ahead of tests on both paths
         // below (`crate::ask::implementation_first`); plain `ask` keeps score
         // order and needs no test set.
@@ -3895,31 +3974,21 @@ impl<'a> StoreQueryEngine<'a> {
             None => ordered,
         };
 
-        // Judged on the TF-IDF head, before the graph re-rank can move it: the
-        // note is about whether any name answers the question, which the call
-        // graph has no say in.
-        let coverage_note = index.coverage_note(
-            query,
-            &scored
-                .iter()
-                .take(crate::ask::ASK_COVERAGE_HEAD)
-                .map(|(position, _)| *position)
-                .collect::<Vec<_>>(),
-        );
         let seed_positions: Vec<usize> = scored.iter().map(|(position, _)| *position).collect();
-        let seed_names: std::collections::HashSet<&str> = seed_positions
+        let seed_names: Vec<String> = seed_positions
             .iter()
-            .map(|&position| symbols[position].qualified_name.as_str())
+            .map(|&position| symbols[position].qualified_name.clone())
             .collect();
 
         let Some(edges) = self.generation_edges()? else {
             // Seeds matched, but there is no edge index to re-rank over. Surface
-            // the TF-IDF order rather than inventing a graph walk.
+            // the BM25 order rather than inventing a graph walk.
             let ordered = shaped(scored);
             return self.ask_hits_from_seeds(
                 &symbols,
                 &ordered,
-                snapshot.repo_root.as_deref(),
+                total_matches,
+                repo_root.as_deref(),
                 token_budget,
                 coverage_gap,
                 coverage_note,
@@ -3927,42 +3996,14 @@ impl<'a> StoreQueryEngine<'a> {
             );
         };
 
-        // Node set: every seed, plus every endpoint of an admitted Calls edge.
-        // Seeds that never appear on an edge still keep their personalization
-        // mass; endpoints outside the seed set exist so mass can flow along
-        // the graph before we re-rank the seed set alone.
-        //
-        // Under a scope, only edges with both ends in scope add nodes, so mass
-        // cannot leave the scope and come back through code the caller
-        // excluded. `call_adjacency` joins by node, so those edges are then
-        // absent from the walk too.
-        let mut nodes: Vec<String> = seed_positions
-            .iter()
-            .map(|&position| symbols[position].qualified_name.clone())
-            .collect();
-        // Membership through a set: the linear scan this replaced was
-        // O(nodes × edges) — every admitted edge searched the whole list twice.
-        let mut known: std::collections::HashSet<String> = nodes.iter().cloned().collect();
-        for id in 0..edges.len() as u32 {
-            self.cancel.check_every(id as usize)?;
-            if edges.kind(id) != EdgeKind::Calls || !edges.admits(id, min_confidence) {
-                continue;
-            }
-            if scope.is_some_and(|scope| {
-                !scope.contains(edges.source_file(id)) || !scope.contains(edges.target_file(id))
-            }) {
-                continue;
-            }
-            for name in [edges.source_symbol(id), edges.target_symbol(id)] {
-                if !known.contains(name) {
-                    known.insert(name.to_string());
-                    nodes.push(name.to_string());
-                }
-            }
-        }
-
-        let (outbound, any_call_touched_seed, admitted_call_touched_seed) =
-            crate::ask::call_adjacency(&edges, &nodes, &seed_names, min_confidence);
+        let (nodes, outbound, any_call_touched_seed, admitted_call_touched_seed) =
+            crate::ask::call_neighborhood_adjacency(
+                &edges,
+                &seed_names,
+                scope,
+                min_confidence,
+                &self.cancel,
+            )?;
 
         if any_call_touched_seed && !admitted_call_touched_seed {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
@@ -4028,7 +4069,8 @@ impl<'a> StoreQueryEngine<'a> {
         self.ask_hits_from_seeds(
             &symbols,
             &ordered,
-            snapshot.repo_root.as_deref(),
+            total_matches,
+            repo_root.as_deref(),
             token_budget,
             coverage_gap,
             coverage_note,
@@ -4041,13 +4083,14 @@ impl<'a> StoreQueryEngine<'a> {
         &self,
         symbols: &[StoredSymbol],
         ordered: &[(usize, f32)],
+        total_matches: u32,
         repo_root: Option<&str>,
         token_budget: u32,
         coverage_gap: Option<String>,
         extra_gap: Option<String>,
         fold_aware: bool,
     ) -> anyhow::Result<(Response<SymbolHit>, Vec<String>)> {
-        let total = u32::try_from(ordered.len()).unwrap_or(u32::MAX);
+        let total = total_matches.max(u32::try_from(ordered.len()).unwrap_or(u32::MAX));
         let mut hits = Vec::new();
         let mut qualified = Vec::new();
         for &(position, score) in ordered.iter().take(search_page_size(token_budget)) {
@@ -4855,17 +4898,6 @@ fn latest_extractions_cancellable(
 ) -> anyhow::Result<Vec<Extraction>> {
     store
         .latest_extractions_until(&mut || cancel.check().is_err())?
-        .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))
-}
-
-/// Trimmed non-empty docstrings of the latest generation (cached per
-/// generation on `Store`), abandoned between rows once `cancel` is tripped.
-fn latest_docstrings_cancellable(
-    store: &Store,
-    cancel: &Cancel,
-) -> anyhow::Result<std::sync::Arc<std::collections::HashMap<String, String>>> {
-    store
-        .latest_docstrings_until(&mut || cancel.check().is_err())?
         .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))
 }
 

@@ -2515,6 +2515,46 @@ pub(crate) const FTS_PAYLOAD_SQL: &str = "(nodes_fts.rowid >> 24)";
 /// [`FTS_PAYLOAD_SQL`].
 pub(crate) const FTS_ORD_SQL: &str = "(nodes_fts.rowid & 16777215)";
 
+/// The payload an `ask_fts` rowid names, as SQL.
+pub(crate) const ASK_FTS_PAYLOAD_SQL: &str = "(ask_fts.rowid >> 24)";
+
+/// The symbol's place in its payload for `ask_fts`, as SQL.
+pub(crate) const ASK_FTS_ORD_SQL: &str = "(ask_fts.rowid & 16777215)";
+
+/// One candidate symbol returned by `ask_fts` BM25 seeding.
+#[derive(Debug, Clone)]
+pub struct AskFtsCandidate {
+    pub symbol: StoredSymbol,
+    /// Positive lexical relevance score (higher is better).
+    pub score: f32,
+    /// Pre-tokenized `name` terms from `ask_fts`.
+    pub name_tokens: String,
+    /// Pre-tokenized `qualified_name` terms from `ask_fts`.
+    pub qualified_name_tokens: String,
+    /// Pre-tokenized `docstring` terms from `ask_fts`.
+    pub docstring_tokens: String,
+}
+
+/// Candidate page and corpus-level term presence returned by `ask_fts`.
+#[derive(Debug, Clone)]
+pub struct AskFtsPage {
+    pub generation: u32,
+    pub total_matches: u32,
+    pub corpus_symbols: u32,
+    pub scoped_symbols: u32,
+    pub candidates: Vec<AskFtsCandidate>,
+    pub repo_root: Option<String>,
+    pub analysis: Option<AnalysisDisclosure>,
+    /// Subset of `coverage_probe_terms` present in at least one in-scope
+    /// symbol of the generation.
+    pub present_terms: BTreeSet<String>,
+    /// Document frequencies in the base generation for the queried terms,
+    /// together with total document count and average document length, used
+    /// when merging stacked worktree delta candidates on the same BM25 scale.
+    pub doc_freqs: std::collections::HashMap<String, f64>,
+    pub avg_doc_len: f64,
+}
+
 fn distinct_kinds(
     conn: &Connection,
     generation: u32,
@@ -3040,6 +3080,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     ),
     ("nodes_fts", &["name", "qualified_name", "path"]),
     ("nodes_fts_map", &["rowid_ref", "generation_id"]),
+    ("ask_fts", &["name", "qualified_name", "docstring"]),
     (
         "build_history",
         &[

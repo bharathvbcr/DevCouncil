@@ -46,6 +46,21 @@ const FTS_50_SQL: &str = concat!(
     "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?)"
 );
 
+#[cfg(feature = "parse")]
+const ASK_FTS_50_SQL: &str = concat!(
+    "INSERT INTO ask_fts (rowid, name, qualified_name, docstring) VALUES ",
+    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
+    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
+    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
+    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
+    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
+    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
+    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
+    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
+    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
+    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?)"
+);
+
 /// How many extractions may be handed to the serializer threads, per thread,
 /// ahead of the one being inserted. The window of a write is this times the
 /// threads it started.
@@ -655,6 +670,8 @@ impl Store {
             Self::delete_payload_rows(tx, payload_id)?;
         }
         let mut fts_chunk: Vec<(i64, &str, &str)> = Vec::with_capacity(FTS_CHUNK_SIZE);
+        let mut ask_fts_chunk: Vec<(i64, String, String, String)> =
+            Vec::with_capacity(FTS_CHUNK_SIZE);
         for (ord_in_file, sym) in extraction.symbols.iter().enumerate() {
             let fts_rowid = Self::fts_rowid(payload_id, ord_in_file)?;
             {
@@ -687,6 +704,19 @@ impl Store {
                 ])?;
             }
             fts_chunk.push((fts_rowid, sym.name.as_str(), sym.qualified_name.as_str()));
+            let ask_name = crate::ask_fts::tokenize_for_fts(&sym.name, None);
+            let ask_qname = crate::ask_fts::tokenize_for_fts(&sym.qualified_name, None);
+            let ask_doc = sym
+                .docstring
+                .as_deref()
+                .map(|doc| {
+                    crate::ask_fts::tokenize_for_fts(
+                        doc,
+                        Some(crate::ask_fts::MAX_ASK_FTS_DOCSTRING_TOKENS),
+                    )
+                })
+                .unwrap_or_default();
+            ask_fts_chunk.push((fts_rowid, ask_name, ask_qname, ask_doc));
             if fts_chunk.len() == FTS_CHUNK_SIZE {
                 let _charge = charge(&mut spent.fts);
                 let mut params_vec: Vec<&dyn ToSql> = Vec::with_capacity(FTS_CHUNK_SIZE * 4);
@@ -699,6 +729,17 @@ impl Store {
                 tx.prepare_cached(FTS_50_SQL)?
                     .execute(params_from_iter(params_vec.iter()))?;
                 fts_chunk.clear();
+
+                let mut ask_params: Vec<&dyn ToSql> = Vec::with_capacity(FTS_CHUNK_SIZE * 4);
+                for item in &ask_fts_chunk {
+                    ask_params.push(&item.0);
+                    ask_params.push(&item.1);
+                    ask_params.push(&item.2);
+                    ask_params.push(&item.3);
+                }
+                tx.prepare_cached(ASK_FTS_50_SQL)?
+                    .execute(params_from_iter(ask_params.iter()))?;
+                ask_fts_chunk.clear();
             }
         }
         if !fts_chunk.is_empty() {
@@ -709,6 +750,13 @@ impl Store {
             )?;
             for (rowid, name, qname) in fts_chunk.drain(..) {
                 single_stmt.execute(params![rowid, name, qname, extraction.file_path])?;
+            }
+            let mut single_ask_stmt = tx.prepare_cached(
+                "INSERT INTO ask_fts (rowid, name, qualified_name, docstring)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (rowid, name, qname, doc) in ask_fts_chunk.drain(..) {
+                single_ask_stmt.execute(params![rowid, name, qname, doc])?;
             }
         }
         let _charge = charge(&mut spent.literals);

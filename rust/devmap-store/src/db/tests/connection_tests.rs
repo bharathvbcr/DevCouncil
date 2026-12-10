@@ -226,9 +226,10 @@ fn the_schema_gate_names_every_relation_the_current_schema_creates() {
         .expect("relations");
     let missing: Vec<&String> = actual
         .iter()
-        // FTS5 owns four shadow tables beneath `nodes_fts`; their existence
-        // follows from the virtual table and is not this schema's to declare.
+        // FTS5 owns shadow tables beneath `nodes_fts` and `ask_fts`; their existence
+        // follows from the virtual tables and is not this schema's to declare.
         .filter(|name| !name.starts_with("nodes_fts_") || *name == "nodes_fts_map")
+        .filter(|name| !name.starts_with("ask_fts_"))
         .filter(|name| !required.contains(name.as_str()))
         // Named, with the reason, beside REQUIRED_SCHEMA — never silently.
         .filter(|name| !crate::db::OPTIONAL_RELATIONS.contains(&name.as_str()))

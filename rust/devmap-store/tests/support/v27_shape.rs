@@ -13,6 +13,10 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
+/// v32's `ask_fts` virtual table.
+#[allow(dead_code)]
+pub const REDUCE_V32_TO_V31: &str = "DROP TABLE IF EXISTS ask_fts;";
+
 /// v30's one column on `generations`.
 pub const REDUCE_V30_TO_V29: &str = "ALTER TABLE generations DROP COLUMN policy_rule_set;";
 
