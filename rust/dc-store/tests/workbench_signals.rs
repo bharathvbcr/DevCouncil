@@ -329,7 +329,7 @@ fn every_field_is_bounded_and_a_refusal_records_nothing() {
     let seen = events(&s);
     let long = |n: usize| format!("\"{}\"", "x".repeat(n));
     let cases: Vec<(&str, String)> = vec![
-        ("source", "\"gitlab\"".into()),
+        ("source", "\"jenkins\"".into()),
         ("source", "null".into()),
         ("external_id", "\"has space\"".into()),
         ("external_id", long(129)),
@@ -885,4 +885,30 @@ fn compaction_keeps_the_event_a_signal_notice_points_at() {
         &signal("poll-much-later", "run", "t", ""),
     );
     assert!(num(&s, &again, "$.recorded") == 0);
+}
+
+#[test]
+fn gitlab_and_bitbucket_sources_are_accepted_and_deduplicated_independently() {
+    let (s, _) = fixture();
+    ended(&s, "run", "t");
+    let base = signal("gl-1", "run", "t", "");
+    let gitlab = replace(&base, "source", "\"gitlab\"");
+    let gl_out = call(&s, "signals.record", &gitlab);
+    assert_eq!(text(&s, &gl_out, "$.item.signal.source"), "gitlab");
+    assert_eq!(num(&s, &gl_out, "$.recorded"), 1);
+
+    // Same external_id and conclusion on bitbucket is a distinct source.
+    let bitbucket = replace(
+        &replace(&base, "request_id", "\"bb-1\""),
+        "source",
+        "\"bitbucket\"",
+    );
+    let bb_out = call(&s, "signals.record", &bitbucket);
+    assert_eq!(text(&s, &bb_out, "$.item.signal.source"), "bitbucket");
+    assert_eq!(num(&s, &bb_out, "$.recorded"), 1);
+
+    // Repeating gitlab with a new request_id is deduplicated.
+    let gitlab_repeat = replace(&gitlab, "request_id", "\"gl-2\"");
+    let gl_again = call(&s, "signals.record", &gitlab_repeat);
+    assert_eq!(num(&s, &gl_again, "$.recorded"), 0);
 }
