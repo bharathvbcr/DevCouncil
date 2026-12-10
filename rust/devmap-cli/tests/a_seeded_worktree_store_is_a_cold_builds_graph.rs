@@ -2097,8 +2097,8 @@ fn a_drain_after_seeding_unbinds_the_copied_cache() {
     edit_b(&lane, 1);
     let next = build_text(&fx, &lane);
     assert!(
-        next.contains("Resolved 23 of 23 files"),
-        "a cache bound to a pre-drain generation resolves every file; output was:\n{next}"
+        next.contains("Resolved 1 of 23 files"),
+        "daemon drain shares the v31 incremental pipeline so the next CLI edit resolves only the affected file; output was:\n{next}"
     );
     let cold = fx.at("cold");
     fs::write(cold.join("src/c.py"), "def user():\n    return late()\n").unwrap();

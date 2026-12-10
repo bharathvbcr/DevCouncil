@@ -190,7 +190,7 @@ pub const DEAD_CLUSTER_MAX_NODES: usize = 400_000;
 /// edges connect file nodes only, liveness never reports a `SymbolKind::File`,
 /// and "a cluster of files" is not the claim this pass makes. It also shrinks
 /// the graph Tarjan walks by one node per file plus every import edge.
-fn is_symbol_edge(edge: &ResolvedEdge) -> bool {
+pub(crate) fn is_symbol_edge(edge: &ResolvedEdge) -> bool {
     !matches!(
         edge.edge_kind,
         EdgeKind::Contains | EdgeKind::Defines | EdgeKind::MemberOf | EdgeKind::Imports
@@ -203,7 +203,7 @@ fn is_symbol_edge(edge: &ResolvedEdge) -> bool {
 /// a guess is a finding silently suppressed. They are not *forgotten*, though —
 /// see [`qualifying_symbols`], which is where the same evidence that demotes a
 /// single symbol reaches the component verdict.
-fn is_reaching_edge(edge: &ResolvedEdge) -> bool {
+pub(crate) fn is_reaching_edge(edge: &ResolvedEdge) -> bool {
     if !is_symbol_edge(edge) {
         return false;
     }
@@ -569,6 +569,145 @@ pub fn dead_clusters_with(
     // clusters that were found, not on the ones that fit in the report. Basing
     // it on the truncated list would make a file's reachability depend on how
     // many other clusters happened to exist.
+    let unreachable_files = files_wholly_inside_clusters(extractions, &clustered_symbols);
+
+    DeadClusterScan {
+        clusters: found,
+        unreachable_files,
+        truncated_clusters,
+        refused_oversized_graph: false,
+    }
+}
+
+pub(crate) fn dead_clusters_from_summary(
+    extractions: &[Extraction],
+    summary: &crate::contributions::MergedGraphSummary<'_>,
+    exempt: &BTreeSet<String>,
+    unresolved_names: &BTreeSet<String>,
+) -> DeadClusterScan {
+    let mut id_of: HashMap<&str, u32> = HashMap::new();
+    let mut names: Vec<&str> = Vec::new();
+    let mut reaching: Vec<(u32, u32)> = Vec::new();
+
+    for &(source, target) in &summary.reaching_edges {
+        let source_id = match id_of.get(source) {
+            Some(existing) => *existing,
+            None => {
+                if names.len() >= DEAD_CLUSTER_MAX_NODES {
+                    return DeadClusterScan {
+                        refused_oversized_graph: true,
+                        ..Default::default()
+                    };
+                }
+                let id = names.len() as u32;
+                names.push(source);
+                id_of.insert(source, id);
+                id
+            }
+        };
+        let target_id = match id_of.get(target) {
+            Some(existing) => *existing,
+            None => {
+                if names.len() >= DEAD_CLUSTER_MAX_NODES {
+                    return DeadClusterScan {
+                        refused_oversized_graph: true,
+                        ..Default::default()
+                    };
+                }
+                let id = names.len() as u32;
+                names.push(target);
+                id_of.insert(target, id);
+                id
+            }
+        };
+        reaching.push((source_id, target_id));
+    }
+
+    if names.is_empty() {
+        return DeadClusterScan::default();
+    }
+
+    let mut adjacency: Vec<Vec<u32>> = vec![Vec::new(); names.len()];
+    for (source, target) in &reaching {
+        adjacency[*source as usize].push(*target);
+    }
+
+    let components = strongly_connected_components(&adjacency);
+
+    let mut component_of: Vec<u32> = vec![u32::MAX; names.len()];
+    for (component_id, members) in components.iter().enumerate() {
+        for member in members {
+            component_of[*member as usize] = component_id as u32;
+        }
+    }
+
+    let mut has_external_inbound = vec![false; components.len()];
+    for (source, target) in &reaching {
+        let from = component_of[*source as usize];
+        let into = component_of[*target as usize];
+        if from != into {
+            has_external_inbound[into as usize] = true;
+        }
+    }
+
+    let externally_reachable = externally_reachable_symbols(extractions, exempt);
+    let mut qualifying: BTreeSet<&str> = summary.qualifying_targets.clone();
+    qualifying.extend(unresolved_names.iter().map(String::as_str));
+
+    let mut clustered_symbols: BTreeSet<String> = BTreeSet::new();
+    let mut found: Vec<DeadClusterReport> = Vec::new();
+    for (component_id, members) in components.iter().enumerate() {
+        let is_cycle = members.len() > 1
+            || members
+                .first()
+                .is_some_and(|node| adjacency[*node as usize].contains(node));
+        if !is_cycle || has_external_inbound[component_id] {
+            continue;
+        }
+
+        let mut member_names: Vec<String> = members
+            .iter()
+            .map(|id| names[*id as usize].to_string())
+            .collect();
+        member_names.sort();
+
+        if member_names
+            .iter()
+            .any(|name| externally_reachable.contains(name))
+        {
+            continue;
+        }
+
+        clustered_symbols.extend(member_names.iter().cloned());
+        let size = member_names.len();
+        let shown = size.min(DEAD_CLUSTER_MEMBER_CAP);
+        let qualified = component_is_qualified(&member_names, &qualifying);
+        found.push(DeadClusterReport {
+            cluster_id: component_id as u32,
+            members: member_names.into_iter().take(shown).collect(),
+            size,
+            confidence: if qualified {
+                DEAD_CLUSTER_QUALIFIED_CONFIDENCE
+            } else {
+                DEAD_CLUSTER_CONFIDENCE
+            },
+            reason: if qualified {
+                qualified_cluster_reason(size, shown)
+            } else {
+                cluster_reason(size, shown)
+            },
+        });
+    }
+
+    found.sort_by(|left, right| {
+        right
+            .size
+            .cmp(&left.size)
+            .then_with(|| left.cluster_id.cmp(&right.cluster_id))
+    });
+    let truncated_clusters = found.len().saturating_sub(DEAD_CLUSTER_CAP);
+    found.truncate(DEAD_CLUSTER_CAP);
+
     let unreachable_files = files_wholly_inside_clusters(extractions, &clustered_symbols);
 
     DeadClusterScan {

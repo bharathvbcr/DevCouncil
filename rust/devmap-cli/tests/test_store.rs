@@ -81,6 +81,7 @@ fn test_deletion_reconciliation_and_incremental_write() -> anyhow::Result<()> {
             discovery_refusals: None,
             over_limit: None,
             verify_every_row: false,
+            ..GenerationWriteOpts::default()
         },
     )?;
     assert_eq!(gen2, 2);

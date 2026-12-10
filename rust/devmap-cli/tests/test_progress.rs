@@ -1524,7 +1524,6 @@ fn the_persist_write_phase_reports_what_each_relation_cost() {
         persist_parts,
         vec![
             "persist:write",
-            "persist:reuse_cache",
             "persist:prune_generations",
             "persist:prune_extractions",
             "persist:vacuum",
@@ -1840,18 +1839,21 @@ fn update_profiles_separate_work_and_do_not_invent_skipped_phases() {
         ] {
             assert!(names.contains(&expected), "missing {expected}: {stage}");
         }
-        for expected in ["extract:files", "resolver:index"] {
-            assert_eq!(
-                names.contains(&expected),
-                extracts,
-                "{expected} must exist exactly when it ran: {stage}"
-            );
-        }
         assert_eq!(
-            names.contains(&"affected:closure"),
-            extracts && !full,
-            "a full build bypasses the closure; an unchanged build skips it: {stage}"
+            names.contains(&"extract:files"),
+            extracts,
+            "extract:files must exist exactly when it ran: {stage}"
         );
+        let resolve_stage = payload["timings"]["stages"].get(1);
+        let has_resolve_pipeline = resolve_stage
+            .and_then(|s| s["sub"].as_array())
+            .is_some_and(|subs| subs.iter().any(|p| p["stage"] == "resolve:pipeline"));
+        assert_eq!(
+            has_resolve_pipeline,
+            extracts,
+            "resolve:pipeline must exist on stage 2 exactly when extraction ran: {payload}"
+        );
+        let _ = full;
         let mut sum = 0.0;
         for part in parts {
             let seconds = part["seconds"].as_f64().expect("numeric duration");

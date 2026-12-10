@@ -5,7 +5,7 @@ use devmap_resolve::resolver::{
     resolution_reuse_dir_name, ResolutionBudgetUsage, ResolveReuse, ReuseBudgetReceipt,
     ReusedFileResolution,
 };
-use devmap_resolve::{LimitPolicy, ResolutionLimits, Resolver, UnresolvedClass};
+use devmap_resolve::{LimitPolicy, ResolutionLimits, Resolver};
 use devmap_store::{current_git_head, GenerationWriteOpts, Store, GENERATION_RETENTION};
 
 use crate::cli::{
@@ -795,6 +795,62 @@ fn run_build(
         }
     }
 
+    let explicit_affected = split_csv(affected_flag);
+    let explicit_deleted = split_csv(deleted);
+    let limits: ResolutionLimits = (*resolve_limits).into();
+    let payload_is_current = store.latest_generation_payload_is_current()?;
+    let disabled_rung = Resolver::new()
+        .degraded_reason()
+        .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
+
+    // Compute changed and deleted paths from scanned hashes vs previous generation.
+    let mut changed_paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut deleted_paths: std::collections::BTreeSet<String> =
+        explicit_deleted.iter().cloned().collect();
+    if !previous.is_empty() {
+        let current_hashes: std::collections::BTreeMap<String, u64> = scanned
+            .file_hashes()
+            .into_iter()
+            .map(|(p, h)| (p.to_string(), h))
+            .collect();
+        for (file_path, hash) in &current_hashes {
+            if previous.get(file_path) != Some(hash) {
+                changed_paths.insert(file_path.clone());
+            }
+        }
+        for prev_path in previous.keys() {
+            if !current_hashes.contains_key(prev_path) {
+                deleted_paths.insert(prev_path.clone());
+            }
+        }
+        // `devmap build` intentionally re-extracts previously budget-refused files
+        // that are still in the tree so a transient parse-budget refusal recovers.
+        for refused_path in store.latest_budget_refused_paths()? {
+            if current_hashes.contains_key(&refused_path) && !deleted_paths.contains(&refused_path)
+            {
+                changed_paths.insert(refused_path);
+            }
+        }
+    }
+
+    let eligible_for_incremental_extract = !*full
+        && !*lsp
+        && explicit_affected.is_empty()
+        && !previous.is_empty()
+        && payload_is_current
+        && !disabled_rung
+        && !devmap_serve::incremental::has_custom_budget_cap(&limits)
+        && store.latest_resolution_budget_json()?.is_none()
+        && store.latest_resolution_budget_gaps()?.is_empty()
+        && store
+            .latest_analysis_status()?
+            .is_none_or(|status| !previous_resolution_disabled_rung(&status))
+        && !changed_paths
+            .iter()
+            .chain(deleted_paths.iter())
+            .any(|p| devmap_serve::incremental::is_manifest_path(p))
+        && (changed_paths.len() + deleted_paths.len()) * 2 < previous.len();
+
     // Only now, with the tree known to have moved, is extraction worth
     // its cost.
     //
@@ -803,9 +859,14 @@ fn run_build(
     // returns the payload this build is trying to reproduce from
     // source, so a "full" rebuild that used it would recommit exactly
     // the rows the operator is asking to replace.
+    let extract_count = if eligible_for_incremental_extract {
+        changed_paths.len()
+    } else {
+        scanned.sources.len()
+    };
     progress.display.detail(&format!(
         "extracting {}",
-        progress::count(scanned.sources.len(), "file")
+        progress::count(extract_count, "file")
     ));
     let extraction_progress =
         std::sync::Arc::new(devmap_extract::progress::FileProgress::default());
@@ -817,7 +878,7 @@ fn run_build(
     // run for minutes uninterrupted; past it `settle` hands SIGINT back to
     // exiting the process.
     let interrupt = crate::interrupt::InterruptWatch::install();
-    let extractions = progress.timed("extract:files", || {
+    let (extractions, fresh_is_complete_corpus) = progress.timed("extract:files", || {
         if *full {
             let refs: Vec<devmap_extract::FileRef<'_>> = scanned
                 .sources
@@ -836,14 +897,35 @@ fn run_build(
             if report.was_cancelled() {
                 return Err(anyhow::Error::new(devmap_extract::BuildCancelled));
             }
-            Ok(extractions)
+            Ok((extractions, true))
+        } else if eligible_for_incremental_extract {
+            let refs: Vec<devmap_extract::FileRef<'_>> = scanned
+                .sources
+                .iter()
+                .filter(|(file, _)| changed_paths.contains(file.as_str()))
+                .map(|(file, source)| devmap_extract::FileRef {
+                    path: file.as_str(),
+                    source: source.as_str(),
+                })
+                .collect();
+            let (extractions, report) = devmap_extract::extract_all_with_budgets(
+                &refs,
+                Some(&extraction_progress),
+                devmap_extract::ParseBudgets::default(),
+                Some(interrupt.cancel().flag()),
+            );
+            if report.was_cancelled() {
+                return Err(anyhow::Error::new(devmap_extract::BuildCancelled));
+            }
+            Ok((extractions, false))
         } else {
-            devmap_store::extract_scanned_for_generation(
+            let extractions = devmap_store::extract_scanned_for_generation(
                 &store,
                 &scanned,
                 Some(&extraction_progress),
                 Some(interrupt.cancel().flag()),
-            )
+            )?;
+            Ok((extractions, true))
         }
     })?;
     // A cancel that landed after the last file is still a cancel: nothing has
@@ -900,92 +982,34 @@ fn run_build(
         None
     };
 
-    // `affected` narrows what this generation *writes*. Analysis still
-    // receives every edge. Handing it only the files just resolved is the
-    // measured failure: one edited file produced 433 dead-code candidates
-    // instead of 14, because liveness and community detection are global.
-    //
-    // Files outside the closure are reused from the pre-pass cache when
-    // their content hash matches, and only while the cache's generation.json
-    // binding names the store's latest generation row (a drain, or a replaced
-    // store, unbinds it; no binding resolves every file). The post-pass
-    // (package membership, inert values) runs again on the union, so a reused
-    // file is not a stale edge list. A miss, a corrupt blob, a budget that the
-    // reused files were not charged against, or a previous generation that was
-    // itself capped, resolves the file. The unchanged tick returned above and
-    // does not read or write this cache.
-    // K4: `--full` writes a full generation. An empty affected set *is*
-    // the full-rewrite signal to the store, so the closure — whose only
-    // job is to narrow the write — is not computed at all.
-    let affected = if *full {
-        None
-    } else {
-        progress.timed("affected:closure", || {
-            affected_closure(&store, &extractions)
-        })?
-    };
-
-    let mut resolver = Resolver::new();
-    progress.timed("resolver:index", || {
-        resolver.index_project_manifests(&manifests);
-        resolver.index_extractions(&extractions);
-        // After `index_extractions`, which resets the set this extends.
-        resolver.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
-            path,
-            extractions.iter().map(|ext| ext.file_path.as_str()),
-        ));
-        Ok::<(), !>(())
-    })?;
     progress.stage(
         2,
-        format_args!("resolving {}", progress::count(extractions.len(), "file")),
+        format_args!("resolving {}", progress::count(extract_count, "file")),
     );
-    let limits: ResolutionLimits = (*resolve_limits).into();
-    let disabled_rung = resolver
-        .degraded_reason()
-        .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
-    let mut loaded = load_resolution_reuse(
-        path,
-        &store,
-        &extractions,
-        affected.as_ref(),
-        *full,
-        *lsp,
-        disabled_rung,
-        &limits,
-    )?;
-    for line in &loaded.diagnostics {
+    let mut pipeline_output = progress.timed("resolve:pipeline", || {
+        devmap_serve::incremental::run_incremental_or_full(
+            devmap_serve::incremental::IncrementalBuildInput {
+                root: path,
+                store: &store,
+                manifests: &manifests,
+                discovery: discovery_inventory.coverage(),
+                fresh_extractions: extractions,
+                fresh_is_complete_corpus,
+                changed_paths,
+                deleted_paths,
+                force_full: *full,
+                lsp_enabled: *lsp,
+                explicit_affected: (!explicit_affected.is_empty()).then_some(explicit_affected.clone()),
+                limits,
+                previous_hashes: Some(previous),
+            },
+        )
+    })?;
+    for line in &pipeline_output.diagnostics {
         progress.display.diagnostic(format_args!("{line}"));
     }
-    let mut outcome =
-        resolver.resolve_all_with_limits_reusing(&extractions, limits, &loaded.files)?;
-    if reuse_must_fall_back(&loaded.files, loaded.usage.as_ref(), &outcome, &limits) {
-        let why = if outcome.result.budget_gaps().is_empty() {
-            "reused files were not charged against the budget, and the last full \
-             resolve plus this edit can exceed it"
-        } else {
-            "a budget gap appeared while some files were reused"
-        };
-        progress.display.diagnostic(format_args!(
-            "resolution reuse: {why}, so every file is resolved again"
-        ));
-        loaded.files.clear();
-        outcome = resolver.resolve_all_with_limits_reusing(&extractions, limits, &loaded.files)?;
-    }
-    let files_resolved = outcome.produced.len();
-    let produced = outcome.produced;
-    let full_resolve = loaded.files.is_empty();
-    let usage = outcome.budget;
-    let mut resolution = outcome.result;
-    // A budget that degraded candidate lists is said out loud, here and in the
-    // JSON result, as well as stored as a coverage gap: a capped graph must not
-    // read as a complete one to whoever ran the build.
-    let budget_gaps = resolution.budget_gaps();
-    for gap in &budget_gaps {
-        progress
-            .display
-            .diagnostic(format_args!("resolution capped: {}", gap.describe()));
-    }
+    let files_resolved = pipeline_output.files_resolved;
+    let budget_gaps = pipeline_output.resolution.budget_gaps();
     let resolution_budget_json: Vec<serde_json::Value> = budget_gaps
         .iter()
         .map(|gap| {
@@ -1010,9 +1034,9 @@ fn run_build(
             Ok::<_, anyhow::Error>(
                 devmap_resolve::lsp::enrich_with_language_servers_with_sources(
                     path,
-                    &extractions,
+                    &pipeline_output.write_extractions,
                     &sources,
-                    &mut resolution,
+                    &mut pipeline_output.resolution,
                     &cancel,
                 ),
             )
@@ -1022,50 +1046,42 @@ fn run_build(
         }
         lsp_report = Some(report);
         drop(sources);
+        // Re-run analysis and per-file contributions after LSP enrichment.
+        pipeline_output.analysis_contributions =
+            devmap_analyze::build_contributions_from_resolution(
+                &pipeline_output.write_extractions,
+                &pipeline_output.resolution,
+            );
+        let mut taxonomy = devmap_analyze::resolution_rate::UnresolvedTaxonomy::default();
+        for c in &pipeline_output.analysis_contributions {
+            taxonomy.merge(&c.taxonomy);
+        }
+        pipeline_output.unresolved_taxonomy = taxonomy;
+        let mut enriched_analysis = devmap_analyze::analyze_with_discovery(
+            &pipeline_output.write_extractions,
+            &pipeline_output.resolution,
+            discovery_inventory.coverage(),
+        );
+        if let Some(reason) = Resolver::new().degraded_reason() {
+            enriched_analysis.qualify(&reason);
+        }
+        pipeline_output.analysis = enriched_analysis;
     }
+    let extractions = pipeline_output.write_extractions;
+    let resolution = pipeline_output.resolution;
+    let analysis = pipeline_output.analysis;
+    let unresolved_taxonomy = pipeline_output.unresolved_taxonomy;
     progress.stage(
         3,
         format_args!(
             "analyzing {}",
-            progress::count(resolution.edges.len(), "resolved edge")
+            progress::count(analysis.total_edges, "resolved edge")
         ),
     );
-    // The refusal count reaches the analysis, not just stderr. A file
-    // discovery turned away has no `Extraction`, so nothing computed
-    // from that slice can see it — and the one thing that most needs to
-    // is the dead-code pass, because the file never read may hold the
-    // only call to a symbol this build is about to call dead. The
-    // persisted `AnalysisSummary` carries the degraded status onward, so
-    // a later `devmap manifest` reading the store inherits it rather
-    // than recomputing a clean answer. The inventory is the one taken
-    // beside the scan, manifests included.
-    let mut analysis = devmap_analyze::analyze_with_discovery(
-        &extractions,
-        &resolution,
-        discovery_inventory.coverage(),
-    );
-    // What the resolver knows about its own run and the analysis cannot see: a
-    // rung switched off (`DEVMAP_DISABLE_RUNG`) makes a measurement, not a map,
-    // and Rust files that carry payloads from before the scope facts abstain.
-    // The persisted status says so, so neither can pass as a complete store.
-    if let Some(reason) = resolver.degraded_reason() {
-        progress.display.diagnostic(format_args!("{reason}"));
-        analysis.qualify(&reason);
-    }
 
     let opts = GenerationWriteOpts {
-        affected_paths: match (&affected, split_csv(affected_flag)) {
-            // `--full` overrides both: an empty list is the
-            // full-rewrite signal and must not be narrowed by a stale
-            // `--affected` from the caller.
-            _ if *full => Vec::new(),
-            // An explicit --affected list wins; otherwise use the
-            // computed closure. Empty means a full rewrite.
-            (_, explicit) if !explicit.is_empty() => explicit,
-            (Some(set), _) => set.iter().cloned().collect(),
-            (None, _) => Vec::new(),
-        },
-        deleted_paths: split_csv(deleted),
+        affected_paths: pipeline_output.affected_paths,
+        deleted_paths: pipeline_output.deleted_paths,
         // Canonical, so a query process resolves node paths against a
         // real absolute root rather than whatever `.` meant at build time.
         repo_root: path
@@ -1076,6 +1092,9 @@ fn run_build(
         discovery_refusals: Some(discovery_inventory.refusals),
         over_limit: Some(discovery_inventory.over_limit),
         verify_every_row: *verify_rows,
+        spliced_resolution: pipeline_output.spliced_resolution,
+        analysis_contributions: Some(pipeline_output.analysis_contributions),
+        resolution_budget_json: pipeline_output.resolution_budget_json,
     };
     let head_sha =
         current_git_head(path).unwrap_or_else(|_| devmap_store::UNAVAILABLE_HEAD.to_string());
@@ -1086,28 +1105,6 @@ fn run_build(
             analysis.total_symbols, analysis.total_edges
         ),
     );
-    // Persistence is timed in four parts rather than one. It is the
-    // third-largest phase of a cold build after extraction and
-    // resolution (28% on a 4,089-file corpus), but it is larger on an
-    // *incremental* build than on a cold one — 2,448 ms against
-    // 1,490 ms on this repository — which is backwards on its face and
-    // is the visible edge of B3. A single "persisting" span could not
-    // say which of the write, the two prunes, or the VACUUM was
-    // responsible, and they have nothing in common as fixes.
-    //
-    // These four sub-phases were the only trustworthy part of the old
-    // breakdown: they are measured by `timed`, which brackets its own
-    // work, while the top-level stages were shifted by one until K8.
-    // An earlier version of this comment called persistence "the
-    // largest phase of a build" — that was read off the shifted
-    // attribution and was never true.
-    // Split by relation, because the phase as one number cannot be
-    // acted on: v18 put the edges and the unresolved ledger on validity
-    // ranges and left the nodes, the full-text map, the file rows, the
-    // dead symbols and the coverage gaps as full per-generation copies,
-    // and those have nothing in common as fixes. The store measures the
-    // split — the node and full-text inserts are one interleaved loop,
-    // so nothing out here can separate them.
     let gen_id = progress.timed_split("persist:write", || {
         store
             .save_generation_timed_with_policy(
@@ -1128,40 +1125,10 @@ fn run_build(
                 (gen_id, parts)
             })
     })?;
-    // The generation is committed. A cache write that fails must not fail it:
-    // the next edit resolves every file the cache cannot prove, which is the
-    // same graph. The diagnostic carries the error text.
-    //
-    // Timed as its own sub-phase. It writes one JSON blob per resolved file,
-    // 168 MB for this repository's 1,297 files, and as an untimed span it
-    // showed up only as 0.9-1.0 s that "persisting" took beyond its parts.
-    if disabled_rung {
-        // Never write or bind degraded blobs from a `DEVMAP_DISABLE_RUNG` run
-        // into the reuse cache; unbind any prior binding so the next build
-        // resolves every file cleanly.
-        let binding = reuse_binding_path(&reuse_dir(path));
-        if let Err(error) = std::fs::remove_file(&binding) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                progress.display.diagnostic(format_args!(
-                    "resolution reuse: could not unbind reuse cache during degraded build: {error}"
-                ));
-            }
-        }
-    } else if let Err(error) = progress.timed("persist:reuse_cache", || {
-        persist_resolution_reuse(
-            path,
-            &store,
-            gen_id,
-            &extractions,
-            &produced,
-            full_resolve,
-            &limits,
-            usage,
-        )
-    }) {
-        progress.display.diagnostic(format_args!(
-            "resolution reuse: the generation was committed but the reuse cache was not updated: {error}"
-        ));
+    // Clean up any legacy pre-v31 `resolution-reuse-<other>` directories when a
+    // full build runs, without reading or writing `.json.zst` reuse blobs.
+    if !pipeline_output.spliced_resolution {
+        let _ = remove_old_reuse_epochs(&devmap_extract::paths::state_dir(path));
     }
 
     // Every generation carries a full carry-forward copy of the
@@ -1228,34 +1195,17 @@ fn run_build(
         progress.note(format_args!("reclaim: {}", reclaim_note(&vacuum)));
     }
 
-    // SC18: report the tiers separately. One undifferentiated count
-    // made 380k structurally-unresolvable calls — language builtins,
-    // runtime-supplied globals, values the calling function declares
-    // itself, and names an import proves are outside the corpus —
-    // indistinguishable from the failures that indicate a real defect.
-    // Only `unattributed` is worth acting on.
-    let mut builtin_calls = 0usize;
-    let mut host_global_calls = 0usize;
-    let mut local_binding_calls = 0usize;
-    let mut external_calls = 0usize;
-    let mut uninferred_receiver_calls = 0usize;
-    let mut unresolved_member_calls = 0usize;
-    let mut no_namesake_calls = 0usize;
-    let mut module_path_calls = 0usize;
-    let mut unattributed_calls = 0usize;
-    for reference in &resolution.unresolved {
-        match reference.class {
-            UnresolvedClass::Builtin => builtin_calls += 1,
-            UnresolvedClass::HostGlobal { .. } => host_global_calls += 1,
-            UnresolvedClass::LocalBinding => local_binding_calls += 1,
-            UnresolvedClass::External { .. } => external_calls += 1,
-            UnresolvedClass::UninferredReceiver => uninferred_receiver_calls += 1,
-            UnresolvedClass::UnresolvedMember => unresolved_member_calls += 1,
-            UnresolvedClass::NoNamesake => no_namesake_calls += 1,
-            UnresolvedClass::ModulePath => module_path_calls += 1,
-            UnresolvedClass::Unresolved => unattributed_calls += 1,
-        }
-    }
+    // SC18: report the tiers separately from the global corpus taxonomy so both
+    // spliced incremental builds and full builds report identical corpus counts.
+    let builtin_calls = unresolved_taxonomy.builtin;
+    let host_global_calls = unresolved_taxonomy.host_global;
+    let local_binding_calls = unresolved_taxonomy.local_binding;
+    let external_calls = unresolved_taxonomy.external;
+    let uninferred_receiver_calls = unresolved_taxonomy.uninferred_receiver;
+    let unresolved_member_calls = unresolved_taxonomy.unresolved_member;
+    let no_namesake_calls = unresolved_taxonomy.no_namesake;
+    let module_path_calls = unresolved_taxonomy.module_path;
+    let unattributed_calls = unresolved_taxonomy.unresolved;
 
     let store = if let Some(staged) = staged_seed.take() {
         // The staged store holds this lane's own generation, so its CSR is
@@ -1381,7 +1331,7 @@ fn run_build(
             ),
             format!(
                 "  Resolved {files_resolved} of {}",
-                progress::count(extractions.len(), "file")
+                progress::count(analysis.total_files, "file")
             ),
         ];
         if extraction_snapshot.failed > 0 {
@@ -1449,7 +1399,7 @@ fn run_build(
     // `Drop` with an effect — so the OS reclaims them at exit instead.
     // The store still drops normally: closing it releases its locks and
     // checkpoints the WAL. A/B and probe in docs/archive/devmap/BENCHMARK_HARDENING_AUDIT.md.
-    std::mem::forget((resolution, resolver, extractions, analysis));
+    std::mem::forget((resolution, extractions, analysis));
     Ok(())
 }
 

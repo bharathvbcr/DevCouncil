@@ -17,7 +17,7 @@
 //!   regression golden files structurally cannot catch.
 
 use devmap_extract::model::{EdgeKind, Extraction};
-use devmap_extract::wiring::is_vendored_path;
+pub(crate) use devmap_extract::wiring::is_vendored_path;
 use devmap_resolve::model::{
     Resolution, ResolutionResult, ResolvedEdge, UnresolvedClass, UnresolvedReference,
 };
@@ -75,6 +75,18 @@ impl UnresolvedTaxonomy {
             UnresolvedClass::ModulePath => self.module_path += 1,
             UnresolvedClass::Unresolved => self.unresolved += 1,
         }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.builtin += other.builtin;
+        self.host_global += other.host_global;
+        self.local_binding += other.local_binding;
+        self.external += other.external;
+        self.uninferred_receiver += other.uninferred_receiver;
+        self.unresolved_member += other.unresolved_member;
+        self.no_namesake += other.no_namesake;
+        self.module_path += other.module_path;
+        self.unresolved += other.unresolved;
     }
 
     pub fn total(&self) -> usize {
@@ -262,7 +274,7 @@ where
 /// resolution ladder ran for them, so counting them as resolved would mean a
 /// repository's rate rose with its number of declarations. Liveness excludes
 /// exactly this set for exactly this reason.
-fn is_attribution(kind: EdgeKind) -> bool {
+pub(crate) fn is_attribution(kind: EdgeKind) -> bool {
     !matches!(
         kind,
         EdgeKind::Contains | EdgeKind::Defines | EdgeKind::MemberOf
@@ -325,13 +337,13 @@ fn resolved_sites_by_language<'a>(
 }
 
 /// Whether this miss has affirmative evidence that no edge was ever findable.
-fn is_explained(row: &UnresolvedReference) -> bool {
+pub(crate) fn is_explained(row: &UnresolvedReference) -> bool {
     row.class.is_explained()
 }
 
 /// Whether a grammar (or notebook kernel) read the file, as opposed to prose
 /// and data formats that attempt no attribution.
-fn is_grammar_read(ext: &Extraction) -> bool {
+pub(crate) fn is_grammar_read(ext: &Extraction) -> bool {
     matches!(
         ext.engine,
         devmap_extract::model::ExtractionEngine::TreeSitter { .. }
@@ -340,8 +352,12 @@ fn is_grammar_read(ext: &Extraction) -> bool {
 }
 
 /// The key `ext` is reported under. See [`devmap_extract::languages::report_language`].
-fn reported(ext: &Extraction) -> &str {
+pub(crate) fn reported_language(ext: &Extraction) -> &str {
     devmap_extract::languages::report_language(&ext.file_path, &ext.language)
+}
+
+fn reported(ext: &Extraction) -> &str {
+    reported_language(ext)
 }
 
 /// Compute the rate over one generation's resolution.
@@ -504,6 +520,150 @@ pub fn resolution_rate(
         ),
         by_language,
         vendored_sites: vendored_resolved + vendored_unresolved,
+        vendored_files,
+        call_blind_sites,
+        measured_resolved_sites: measured_resolved,
+        measured_unresolved_sites: measured_unresolved,
+        measured_explained_sites: measured_explained,
+        taxonomy: corpus_taxonomy,
+    }
+}
+
+/// Compute the corpus resolution rate by folding per-file [`crate::contributions::FileAnalysisContribution`]s.
+pub(crate) fn resolution_rate_from_contributions(
+    contributions: &[&crate::contributions::FileAnalysisContribution],
+) -> ResolutionRate {
+    let mut resolved_sites = 0usize;
+    let mut unresolved_sites = 0usize;
+    let mut explained_sites = 0usize;
+    let mut vendored_sites = 0usize;
+    let mut vendored_files = 0usize;
+
+    let mut resolved_by_language: BTreeMap<String, usize> = BTreeMap::new();
+    let mut unresolved_by_language: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut taxonomy_by_language: BTreeMap<String, UnresolvedTaxonomy> = BTreeMap::new();
+    let mut capabilities_by_language: BTreeMap<String, devmap_extract::languages::Capabilities> =
+        BTreeMap::new();
+    let mut present: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    for c in contributions {
+        resolved_sites += c.resolved_sites;
+        unresolved_sites += c.unresolved_sites;
+        explained_sites += c.explained_sites;
+
+        let cap_entry = capabilities_by_language
+            .entry(c.reported_language.clone())
+            .or_insert(devmap_extract::languages::Capabilities::NONE);
+        *cap_entry = cap_entry.union(c.analysis_extraction.capabilities());
+
+        if c.is_vendored {
+            vendored_sites += c.resolved_sites + c.unresolved_sites;
+            if c.is_grammar_read {
+                vendored_files += 1;
+            }
+            continue;
+        }
+
+        if c.is_grammar_read {
+            present.insert(c.reported_language.clone());
+        }
+        if c.resolved_sites > 0 {
+            *resolved_by_language
+                .entry(c.reported_language.clone())
+                .or_default() += c.resolved_sites;
+            present.insert(c.reported_language.clone());
+        }
+        if c.unresolved_sites > 0 {
+            let entry = unresolved_by_language
+                .entry(c.reported_language.clone())
+                .or_default();
+            entry.0 += c.unresolved_sites;
+            entry.1 += c.explained_sites;
+            let tax = taxonomy_by_language
+                .entry(c.reported_language.clone())
+                .or_default();
+            tax.builtin += c.taxonomy.builtin;
+            tax.host_global += c.taxonomy.host_global;
+            tax.local_binding += c.taxonomy.local_binding;
+            tax.external += c.taxonomy.external;
+            tax.uninferred_receiver += c.taxonomy.uninferred_receiver;
+            tax.unresolved_member += c.taxonomy.unresolved_member;
+            tax.no_namesake += c.taxonomy.no_namesake;
+            tax.module_path += c.taxonomy.module_path;
+            tax.unresolved += c.taxonomy.unresolved;
+            present.insert(c.reported_language.clone());
+        }
+    }
+
+    let mut by_language: BTreeMap<String, LanguageResolution> = BTreeMap::new();
+    for language in present {
+        let resolved = resolved_by_language.get(&language).copied().unwrap_or(0);
+        let (unresolved, explained) = unresolved_by_language
+            .get(&language)
+            .copied()
+            .unwrap_or((0, 0));
+        let taxonomy = taxonomy_by_language.remove(&language).unwrap_or_default();
+        let capabilities = capabilities_by_language
+            .get(&language)
+            .copied()
+            .unwrap_or_else(|| devmap_extract::languages::capabilities_for_language(&language));
+        let extracts_calls = capabilities.contains(devmap_extract::languages::Capability::Calls);
+        let blind_to: Vec<String> = capabilities
+            .missing()
+            .map(|capability| capability.label().to_string())
+            .collect();
+        by_language.insert(
+            language,
+            LanguageResolution {
+                extracts_calls,
+                blind_to,
+                resolved_sites: resolved,
+                unresolved_sites: unresolved,
+                explained_sites: explained,
+                taxonomy,
+                gross_permille: extracts_calls
+                    .then(|| permille(resolved, resolved + unresolved))
+                    .flatten(),
+                net_permille: extracts_calls
+                    .then(|| permille(resolved, resolved + unresolved.saturating_sub(explained)))
+                    .flatten(),
+            },
+        );
+    }
+
+    let (mut measured_resolved, mut measured_unresolved, mut measured_explained) = (0, 0, 0);
+    let mut call_blind_sites = 0usize;
+    let mut corpus_taxonomy = UnresolvedTaxonomy::default();
+    for row in by_language.values() {
+        if row.extracts_calls {
+            measured_resolved += row.resolved_sites;
+            measured_unresolved += row.unresolved_sites;
+            measured_explained += row.explained_sites;
+            corpus_taxonomy.builtin += row.taxonomy.builtin;
+            corpus_taxonomy.host_global += row.taxonomy.host_global;
+            corpus_taxonomy.local_binding += row.taxonomy.local_binding;
+            corpus_taxonomy.external += row.taxonomy.external;
+            corpus_taxonomy.uninferred_receiver += row.taxonomy.uninferred_receiver;
+            corpus_taxonomy.unresolved_member += row.taxonomy.unresolved_member;
+            corpus_taxonomy.no_namesake += row.taxonomy.no_namesake;
+            corpus_taxonomy.module_path += row.taxonomy.module_path;
+            corpus_taxonomy.unresolved += row.taxonomy.unresolved;
+        } else {
+            call_blind_sites += row.resolved_sites + row.unresolved_sites;
+        }
+    }
+
+    ResolutionRate {
+        resolved_sites,
+        unresolved_sites,
+        explained_sites,
+        gross_permille: permille(measured_resolved, measured_resolved + measured_unresolved),
+        net_permille: permille(
+            measured_resolved,
+            measured_resolved + measured_unresolved.saturating_sub(measured_explained),
+        ),
+        by_language,
+        vendored_sites,
         vendored_files,
         call_blind_sites,
         measured_resolved_sites: measured_resolved,

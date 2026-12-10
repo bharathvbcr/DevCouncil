@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use tracing::{debug, info, warn};
 
-use devmap_analyze::analyze_with_discovery;
 use devmap_extract::{
     collect_project_manifests, collect_sources_with_report, extract_file, source_identity,
     DiscoverySkipReason, PathPolicy, MAX_SOURCE_BYTES,
@@ -979,9 +978,13 @@ impl Daemon {
     ) -> anyhow::Result<PendingDelta> {
         let policy = PathPolicy::for_root(root);
         let verdicts = DrainVerdicts::none(self.ignore_verdicts);
+        let previous_paths: std::collections::BTreeSet<String> = previous
+            .iter()
+            .map(|ext| ext.file_path.clone())
+            .collect();
         self.collect_pending_path_with_policy(
             root,
-            previous,
+            &previous_paths,
             pending,
             &policy,
             &verdicts,
@@ -1005,9 +1008,13 @@ impl Daemon {
     ) -> anyhow::Result<PendingDelta> {
         let policy = PathPolicy::for_root(root);
         let verdicts = DrainVerdicts::none(self.ignore_verdicts);
+        let previous_paths: std::collections::BTreeSet<String> = previous
+            .iter()
+            .map(|ext| ext.file_path.clone())
+            .collect();
         self.collect_pending_path_with_policy(
             root,
-            previous,
+            &previous_paths,
             pending,
             &policy,
             &verdicts,
@@ -1051,7 +1058,7 @@ impl Daemon {
     fn collect_pending_path_with_policy(
         &self,
         root: &std::path::Path,
-        previous: &[devmap_extract::Extraction],
+        previous_paths: &std::collections::BTreeSet<String>,
         pending: &str,
         policy: &PathPolicy,
         verdicts: &DrainVerdicts,
@@ -1105,10 +1112,10 @@ impl Daemon {
             // refuses as a silent drop.
             devmap_extract::CandidateKind::LinkedDirectory => {
                 let under = format!("{relative}/");
-                for extraction in previous {
-                    if extraction.file_path.starts_with(&under) {
-                        delta.affected.insert(extraction.file_path.clone());
-                        delta.deleted.insert(extraction.file_path.clone());
+                for path in previous_paths {
+                    if path.starts_with(&under) {
+                        delta.affected.insert(path.clone());
+                        delta.deleted.insert(path.clone());
                     }
                 }
                 delta.affected.insert(relative.clone());
@@ -1169,10 +1176,10 @@ impl Daemon {
                          this tree would, rather than indexing it"
                     );
                     let under = format!("{relative}/");
-                    for extraction in previous {
-                        if extraction.file_path.starts_with(&under) {
-                            delta.affected.insert(extraction.file_path.clone());
-                            delta.deleted.insert(extraction.file_path.clone());
+                    for path in previous_paths {
+                        if path.starts_with(&under) {
+                            delta.affected.insert(path.clone());
+                            delta.deleted.insert(path.clone());
                         }
                     }
                     return Ok(delta);
@@ -1263,13 +1270,13 @@ impl Daemon {
                 delta.affected.insert(path.clone());
                 delta.fresh.push(extract_file(&path, &source));
             }
-            for extraction in previous {
-                if (prefix.is_empty() || extraction.file_path.starts_with(&prefix))
-                    && !live_under_directory.contains(&extraction.file_path)
-                    && !refused.contains(&extraction.file_path)
+            for path in previous_paths {
+                if (prefix.is_empty() || path.starts_with(&prefix))
+                    && !live_under_directory.contains(path)
+                    && !refused.contains(path)
                 {
-                    delta.affected.insert(extraction.file_path.clone());
-                    delta.deleted.insert(extraction.file_path.clone());
+                    delta.affected.insert(path.clone());
+                    delta.deleted.insert(path.clone());
                 }
             }
             return Ok(delta);
@@ -1561,7 +1568,9 @@ impl Daemon {
         // such failures quarantined the entire batch, which is precisely the
         // count of permanently stuck rows measured on this repository's store.
 
-        let previous = self.store.latest_extractions()?;
+        let stored_hashes = self.store.latest_file_hashes()?;
+        let previous_paths: std::collections::BTreeSet<String> =
+            stored_hashes.keys().cloned().collect();
         let mut affected = std::collections::BTreeSet::new();
         let mut deleted = std::collections::BTreeSet::new();
         // Paths this batch met and discovery refused, with their verdicts. A
@@ -1629,7 +1638,7 @@ impl Daemon {
             }
             match self.collect_pending_path_with_policy(
                 &root,
-                &previous,
+                &previous_paths,
                 pending,
                 &policy,
                 &verdicts,
@@ -1741,121 +1750,123 @@ impl Daemon {
             .latest_policy_rule_set()?
             .as_deref()
             .is_none_or(|stamp| stamp == policy_rule_set.as_str());
-        let (mut extractions, write_scope, inventory, excluded_by_policy) =
-            if payload_is_current && !head_moved && policy_stamp_matches {
-                let mut carried: Vec<_> = previous
-                    .into_iter()
-                    .filter(|extraction| !affected.contains(&extraction.file_path))
-                    .collect();
-                carried.extend(fresh.iter().cloned());
-                // This branch never re-walks discovery, so it cannot re-decide the
-                // whole tree — but it does not have to. The previous generation
-                // decided every path in it, and a path this batch did not touch is
-                // still what it was: the watcher would have reported a change.
-                // Every path this batch *did* touch has just been re-decided by
-                // `candidate_kind`/`classify_pending_entry`, so its old verdict is
-                // dropped and this batch's answer stands in its place — which is
-                // how a repaired file leaves the inventory on the very drain that
-                // reads it.
-                let stored = self.store.latest_discovery_inventory()?;
-                let mut inventory: std::collections::BTreeMap<String, String> = stored
-                    .refusals
-                    .into_iter()
-                    .filter(|refusal| !affected.contains(&refusal.path))
-                    // A manifest only the manifest pass reads is re-decided by
-                    // every pass, never by the watcher, so its old row goes once
-                    // the pass above has read it.
-                    .filter(|refusal| !manifests.repaired(&refusal.path))
-                    .map(|refusal| (refusal.path, refusal.reason))
-                    .collect();
-                inventory.extend(refused.clone());
-                devmap_store::add_manifest_refusals(&mut inventory, &manifests);
-                // The over-limit half by the same rule: carried minus every path
-                // this batch re-decided, plus what it found over the limit — so a
-                // file that shrank back leaves the list on the drain that reads it.
-                let mut carried_over_limit: std::collections::BTreeMap<String, String> = stored
-                    .over_limit
-                    .into_iter()
-                    .filter(|row| !affected.contains(&row.path))
-                    .map(|row| (row.path, row.reason))
-                    .collect();
-                carried_over_limit.extend(over_limit.clone());
-                let row = |(path, reason)| devmap_store::DiscoveryRefusal { path, reason };
-                (
-                    carried,
-                    DrainWriteScope::Batch,
-                    devmap_store::DiscoveryInventory {
-                        refusals: inventory.into_iter().map(row).collect(),
-                        over_limit: carried_over_limit.into_iter().map(row).collect(),
-                    },
-                    None,
-                )
-            } else {
-                // `Some(hashes)` when the stored rows are reusable and only HEAD
-                // moved: the hashes the scan is diffed against below.
-                let (scanned, previous_hashes) =
-                    if payload_is_current && head_moved && policy_stamp_matches {
-                        let scanned = devmap_extract::scan_tree(&self.root)?;
-                        let hashes = self.store.latest_file_hashes()?;
-                        let stored = self.store.latest_discovery_inventory()?;
-                        let excluded = devmap_store::excluded_by_policy_inventory(&scanned.report);
-                        if scanned.matches_file_hashes(&hashes)
-                            && devmap_store::DiscoveryInventory::of(&scanned.report, &manifests)
-                                == stored
-                            && excluded == self.store.latest_excluded_by_policy()?
-                            && self.store.latest_policy_rule_set()?.as_deref()
-                                == Some(policy_rule_set.as_str())
-                        {
-                            self.store.restamp_latest_head(&head.sha)?;
-                            self.store.clear_claimed_pending_paths(&succeeded)?;
-                            return Ok(succeeded.len());
-                        }
-                        warn!(
-                    "git HEAD moved since the last generation; re-reading {:?} and writing \
-                     the files whose hashes changed",
-                    self.root
-                );
-                        (scanned, Some(hashes))
-                    } else {
-                        (devmap_extract::scan_tree(&self.root)?, None)
-                    };
-                // The branch that actually walks the tree is the one that can
-                // measure it. This report was discarded as `_report`, which is what
-                // made a full re-extraction the *most* confident thing the daemon
-                // did and the least entitled to be.
-                // `build_cancel` is the shutdown flag: a retry in flight stops at
-                // its next file and the drain returns `BuildCancelled` with the
-                // claimed paths still queued (nothing acknowledged or persisted).
-                let whole_tree = devmap_store::extract_scanned_for_generation(
-                    &self.store,
-                    &scanned,
-                    None,
-                    Some(self.build_cancel.flag()),
-                )?;
-                let report = scanned.report;
-                let excluded = devmap_store::excluded_by_policy_inventory(&report);
-                // A moved HEAD over current payloads is a scan, never a
-                // carry-forward (B5) — and the scan has just measured exactly which
-                // files differ. Handing the store an empty affected set here threw
-                // that away: empty is its full-rewrite signal, which turns off the
-                // per-file digest scope and reads every live edge and ledger row in
-                // the repository back to change one file. A stale payload identity
-                // is the one case that must stay a full write, because nothing
-                // stored may be reused at all.
-                let write_scope = match previous_hashes {
-                    Some(hashes) => scanned_write_scope(&hashes, &whole_tree),
-                    None => DrainWriteScope::Full,
+        let (
+            fresh_extractions,
+            fresh_is_complete_corpus,
+            write_scope,
+            inventory,
+            excluded_by_policy,
+        ) = if payload_is_current && !head_moved && policy_stamp_matches {
+            // This branch never re-walks discovery, so it cannot re-decide the
+            // whole tree — but it does not have to. The previous generation
+            // decided every path in it, and a path this batch did not touch is
+            // still what it was: the watcher would have reported a change.
+            // Every path this batch *did* touch has just been re-decided by
+            // `candidate_kind`/`classify_pending_entry`, so its old verdict is
+            // dropped and this batch's answer stands in its place — which is
+            // how a repaired file leaves the inventory on the very drain that
+            // reads it.
+            let stored = self.store.latest_discovery_inventory()?;
+            let mut inventory: std::collections::BTreeMap<String, String> = stored
+                .refusals
+                .into_iter()
+                .filter(|refusal| !affected.contains(&refusal.path))
+                // A manifest only the manifest pass reads is re-decided by
+                // every pass, never by the watcher, so its old row goes once
+                // the pass above has read it.
+                .filter(|refusal| !manifests.repaired(&refusal.path))
+                .map(|refusal| (refusal.path, refusal.reason))
+                .collect();
+            inventory.extend(refused.clone());
+            devmap_store::add_manifest_refusals(&mut inventory, &manifests);
+            // The over-limit half by the same rule: carried minus every path
+            // this batch re-decided, plus what it found over the limit — so a
+            // file that shrank back leaves the list on the drain that reads it.
+            let mut carried_over_limit: std::collections::BTreeMap<String, String> = stored
+                .over_limit
+                .into_iter()
+                .filter(|row| !affected.contains(&row.path))
+                .map(|row| (row.path, row.reason))
+                .collect();
+            carried_over_limit.extend(over_limit.clone());
+            let row = |(path, reason)| devmap_store::DiscoveryRefusal { path, reason };
+            (
+                fresh,
+                false,
+                DrainWriteScope::Batch,
+                devmap_store::DiscoveryInventory {
+                    refusals: inventory.into_iter().map(row).collect(),
+                    over_limit: carried_over_limit.into_iter().map(row).collect(),
+                },
+                None,
+            )
+        } else {
+            // `Some(hashes)` when the stored rows are reusable and only HEAD
+            // moved: the hashes the scan is diffed against below.
+            let (scanned, previous_hashes) =
+                if payload_is_current && head_moved && policy_stamp_matches {
+                    let scanned = devmap_extract::scan_tree(&self.root)?;
+                    let hashes = self.store.latest_file_hashes()?;
+                    let stored = self.store.latest_discovery_inventory()?;
+                    let excluded = devmap_store::excluded_by_policy_inventory(&scanned.report);
+                    if scanned.matches_file_hashes(&hashes)
+                        && devmap_store::DiscoveryInventory::of(&scanned.report, &manifests)
+                            == stored
+                        && excluded == self.store.latest_excluded_by_policy()?
+                        && self.store.latest_policy_rule_set()?.as_deref()
+                            == Some(policy_rule_set.as_str())
+                    {
+                        self.store.restamp_latest_head(&head.sha)?;
+                        self.store.clear_claimed_pending_paths(&succeeded)?;
+                        return Ok(succeeded.len());
+                    }
+                    warn!(
+                        "git HEAD moved since the last generation; re-reading {:?} and writing \
+                         the files whose hashes changed",
+                        self.root
+                    );
+                    (scanned, Some(hashes))
+                } else {
+                    (devmap_extract::scan_tree(&self.root)?, None)
                 };
-                // A full walk replaces the inventory outright rather than merging
-                // into it: it re-decided every path in the tree, so a carried row
-                // could only describe a path this walk has just answered for.
-                (
-                    whole_tree,
-                    write_scope,
-                    devmap_store::DiscoveryInventory::of(&report, &manifests),
-                    Some(excluded),
-                )
+            // The branch that actually walks the tree is the one that can
+            // measure it. This report was discarded as `_report`, which is what
+            // made a full re-extraction the *most* confident thing the daemon
+            // did and the least entitled to be.
+            // `build_cancel` is the shutdown flag: a retry in flight stops at
+            // its next file and the drain returns `BuildCancelled` with the
+            // claimed paths still queued (nothing acknowledged or persisted).
+            let whole_tree = devmap_store::extract_scanned_for_generation(
+                &self.store,
+                &scanned,
+                None,
+                Some(self.build_cancel.flag()),
+            )?;
+            let report = scanned.report;
+            let excluded = devmap_store::excluded_by_policy_inventory(&report);
+            // A moved HEAD over current payloads is a scan, never a
+            // carry-forward (B5) — and the scan has just measured exactly which
+            // files differ. Handing the store an empty affected set here threw
+            // that away: empty is its full-rewrite signal, which turns off the
+            // per-file digest scope and reads every live edge and ledger row in
+            // the repository back to change one file. A stale payload identity
+            // is the one case that must stay a full write, because nothing
+            // stored may be reused at all.
+            let write_scope = match previous_hashes {
+                Some(hashes) => scanned_write_scope(&hashes, &whole_tree),
+                None => DrainWriteScope::Full,
             };
+            // A full walk replaces the inventory outright rather than merging
+            // into it: it re-decided every path in the tree, so a carried row
+            // could only describe a path this walk has just answered for.
+            (
+                whole_tree,
+                true,
+                write_scope,
+                devmap_store::DiscoveryInventory::of(&report, &manifests),
+                Some(excluded),
+            )
+        };
         // Prefer the CLI's identical-tree restamp before resolve/analyze: a
         // batch whose bytes still match the latest generation (touch,
         // rewrite-same-content, empty HEAD move already handled above) must not
@@ -1874,16 +1885,27 @@ impl Daemon {
                 )
             })
         {
-            let batch_hashes: std::collections::BTreeMap<String, u64> = extractions
-                .iter()
-                .map(|extraction| (extraction.file_path.clone(), extraction.content_hash))
-                .collect();
-            let stored_hashes = self.store.latest_file_hashes()?;
+            let hashes_match = if fresh_is_complete_corpus {
+                let batch_hashes: std::collections::BTreeMap<String, u64> = fresh_extractions
+                    .iter()
+                    .map(|extraction| (extraction.file_path.clone(), extraction.content_hash))
+                    .collect();
+                batch_hashes == stored_hashes
+            } else {
+                let mut merged = stored_hashes.clone();
+                for path in &deleted {
+                    merged.remove(path);
+                }
+                for ext in &fresh_extractions {
+                    merged.insert(ext.file_path.clone(), ext.content_hash);
+                }
+                merged == stored_hashes
+            };
             let excluded_matches = match &excluded_by_policy {
                 Some(excluded) => *excluded == self.store.latest_excluded_by_policy()?,
                 None => true,
             };
-            if batch_hashes == stored_hashes
+            if hashes_match
                 && inventory == self.store.latest_discovery_inventory()?
                 && excluded_matches
             {
@@ -1893,61 +1915,55 @@ impl Daemon {
             }
         }
         let discovery = inventory.coverage();
-        extractions.sort_by(|left, right| left.file_path.cmp(&right.file_path));
-        let mut resolver = Resolver::new();
-        resolver.index_project_manifests(&manifests);
-        resolver.index_extractions(&extractions);
-        // After `index_extractions`, which resets the set this extends.
-        resolver.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
-            &self.root,
-            extractions.iter().map(|ext| ext.file_path.as_str()),
-        ));
-        let resolution = resolver.resolve_all(&extractions)?;
-        let mut analysis = analyze_with_discovery(&extractions, &resolution, discovery);
-        // What `devmap build` records about its own resolver run, recorded the
-        // same way: this resolver read `DEVMAP_DISABLE_RUNG` too, and meets the
-        // same old payloads.
-        if let Some(reason) = resolver.degraded_reason() {
-            analysis.qualify(&reason);
-        }
+        let (changed_for_pipeline, deleted_for_pipeline, force_full_pipeline) = match write_scope {
+            DrainWriteScope::Batch => {
+                let changed_non_deleted: std::collections::BTreeSet<String> = affected
+                    .into_iter()
+                    .filter(|p| !deleted.contains(p))
+                    .collect();
+                (changed_non_deleted, deleted, false)
+            }
+            DrainWriteScope::Scanned {
+                affected: scanned_affected,
+                deleted: scanned_deleted,
+            } => (scanned_affected, scanned_deleted, false),
+            DrainWriteScope::Full => (
+                std::collections::BTreeSet::new(),
+                std::collections::BTreeSet::new(),
+                true,
+            ),
+        };
+        let output = crate::incremental::run_incremental_or_full(
+            crate::incremental::IncrementalBuildInput {
+                root: &self.root,
+                store: &self.store,
+                manifests: &manifests,
+                discovery,
+                fresh_extractions,
+                fresh_is_complete_corpus,
+                changed_paths: changed_for_pipeline,
+                deleted_paths: deleted_for_pipeline,
+                force_full: force_full_pipeline,
+                lsp_enabled: false,
+                explicit_affected: None,
+                limits: devmap_resolve::model::ResolutionLimits::default(),
+                previous_hashes: Some(stored_hashes),
+            },
+        )?;
         // The reading the carry-forward decision was made against, not a fresh
         // one: a checkout that landed while the resolve above was running must
         // leave the generation stamped at the HEAD it actually describes, so
         // the next drain still sees a difference and rebuilds. See
         // `head_for_drain`.
         let head_sha = head.sha;
-        // What the store is handed, per scope. A batch carries its unaffected
-        // rows from the previous generation, so it hands over only what it
-        // re-read. A scan re-read the whole tree, so it hands over all of it
-        // and names the changed subset; the store carries every other file
-        // after checking its content hash and payload identity itself. A full
-        // rebuild declares nothing affected: an empty affected set *is* the
-        // full-rewrite signal, and every row it needs is in the extractions.
-        let (write_input, affected_paths, deleted_paths): (&[devmap_extract::Extraction], _, _) =
-            match write_scope {
-                DrainWriteScope::Batch => (
-                    &fresh,
-                    affected.into_iter().collect(),
-                    deleted.into_iter().collect(),
-                ),
-                DrainWriteScope::Scanned {
-                    affected: scanned_affected,
-                    deleted: scanned_deleted,
-                } => (
-                    &extractions,
-                    scanned_affected.into_iter().collect(),
-                    scanned_deleted.into_iter().collect(),
-                ),
-                DrainWriteScope::Full => (&extractions, Vec::new(), Vec::new()),
-            };
         // Writer ownership has been held since before the base snapshot was read.
         let (generation_id, _) = self.store.save_generation_timed_with_policy(
-            write_input,
-            &resolution,
-            &analysis,
+            &output.write_extractions,
+            &output.resolution,
+            &output.analysis,
             GenerationWriteOpts {
-                affected_paths,
-                deleted_paths,
+                affected_paths: output.affected_paths,
+                deleted_paths: output.deleted_paths,
                 repo_root: Some(root.to_string_lossy().into_owned()),
                 build_started: Some(resync_started),
                 // Always `Some` on this path: both branches above produced a
@@ -1961,6 +1977,9 @@ impl Daemon {
                 // a handful changed. A full rebuild takes the unscoped path
                 // anyway, off the empty affected set above.
                 verify_every_row: false,
+                spliced_resolution: output.spliced_resolution,
+                analysis_contributions: Some(output.analysis_contributions),
+                resolution_budget_json: output.resolution_budget_json,
             },
             &head_sha,
             excluded_by_policy.as_deref(),

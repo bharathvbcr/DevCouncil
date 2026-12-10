@@ -2021,6 +2021,19 @@ pub struct GenerationWriteOpts {
     /// digests, and every row of the relation being replaced, there is nothing
     /// to scope by — so callers of that path need not also set it.
     pub verify_every_row: bool,
+    /// When true, `resolution` contains only newly resolved edges/unresolved rows
+    /// for the affected closure (`affected_paths ∪ deleted_paths`). Unchanged
+    /// files' open `edge_rows`, `unresolved_rows`, `digest_rows`, and
+    /// `analysis_contribution_rows` are carried forward untouched by validity
+    /// ranges instead of being diffed or replaced.
+    pub spliced_resolution: bool,
+    /// Per-file analysis contributions to persist in `analysis_contribution_rows`.
+    /// On a full write, covers all files in the generation; on a spliced write,
+    /// covers the affected files (deleted files' live rows are closed).
+    pub analysis_contributions: Option<Vec<devmap_analyze::FileAnalysisContribution>>,
+    /// Optional serialized resolution budget/degradation metadata recorded on
+    /// `generations.resolution_budget_json`.
+    pub resolution_budget_json: Option<String>,
 }
 
 /// What one generation write spent, charged to the relation that spent it.
@@ -2725,6 +2738,9 @@ struct StoredPayload<'a> {
     extraction_frame: &'a [u8],
     /// `RuntimeEntryPoint` wiring, promoted out of the compressed document.
     entry_wiring_json: &'a str,
+    /// Lightweight `ExtractionIndexStub` as a zstd frame for proportional
+    /// incremental indexing.
+    index_stub_frame: &'a [u8],
     /// [`payload_digest`] of the three documents above *as text*, before the
     /// extraction was compressed: the sixth part of the payload's identity.
     payload_digest: &'a [u8],
@@ -2757,6 +2773,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "analysis_json",
             "repo_root",
             "policy_rule_set",
+            "resolution_budget_json",
         ],
     ),
     (
@@ -2825,6 +2842,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "extraction_json",
             "payload_digest",
             "entry_wiring_json",
+            "index_stub_json",
         ],
     ),
     (
@@ -2980,6 +2998,16 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "unresolved_rows",
             "unresolved_lo",
             "unresolved_hi",
+            "valid_from",
+            "valid_to",
+        ],
+    ),
+    (
+        "analysis_contribution_rows",
+        &[
+            "row_id",
+            "file_id",
+            "contribution_json",
             "valid_from",
             "valid_to",
         ],

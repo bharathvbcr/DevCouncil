@@ -1777,7 +1777,39 @@ pub const MIGRATION_V29_TO_V30: &str = r#"
 ALTER TABLE generations ADD COLUMN policy_rule_set TEXT;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 30;
+/// v31: proportional incremental resolution with store splicing and per-file
+/// analysis contributions.
+///
+/// - `file_payloads.index_stub_json`: zstd-compressed `ExtractionIndexStub`
+///   BLOB so unchanged files can be indexed into `Resolver` without decoding
+///   full `extraction_json` payloads.
+/// - `generations.resolution_budget_json`: optional serialized resolution
+///   budget metadata so incremental builds detect prior capped/degraded
+///   generations and fall back to full resolution.
+/// - `analysis_contribution_rows`: validity-ranged per-file zstd-compressed
+///   `FileAnalysisContribution` BLOBs so global `AnalysisSummary` can be
+///   recomputed from updated + stored unchanged contributions.
+/// - `idx_unresolved_rows_source`: source-file lookup index so spliced writes
+///   close/diff only affected files' unresolved rows.
+pub const MIGRATION_V30_TO_V31: &str = r#"
+ALTER TABLE file_payloads ADD COLUMN index_stub_json BLOB;
+ALTER TABLE generations ADD COLUMN resolution_budget_json TEXT;
+CREATE TABLE IF NOT EXISTS analysis_contribution_rows (
+    row_id            INTEGER PRIMARY KEY,
+    file_id           INTEGER NOT NULL REFERENCES paths(id),
+    contribution_json BLOB NOT NULL,
+    valid_from        INTEGER NOT NULL,
+    valid_to          INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_analysis_contribution_rows_file
+    ON analysis_contribution_rows(file_id) WHERE valid_to IS NULL;
+CREATE INDEX IF NOT EXISTS idx_analysis_contribution_rows_closed
+    ON analysis_contribution_rows(valid_to) WHERE valid_to IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_source
+    ON unresolved_rows(source_file_id);
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 31;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -1809,13 +1841,20 @@ pub const CURRENT_SCHEMA_VERSION: i32 = 30;
 ///
 /// Writers stay exact-match: a binary never migrates or writes a store newer
 /// than itself, whatever this floor says.
-pub const MIN_READER_SCHEMA_VERSION: i32 = 30;
+pub const MIN_READER_SCHEMA_VERSION: i32 = 31;
 
 /// `(schema, floor)` for every schema since the floor was introduced, oldest
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
 /// MIN_READER_SCHEMA_VERSION)`; a unit test holds that, so bumping the schema
 /// without deciding the new floor fails rather than silently inheriting one.
-pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[(26, 25), (27, 25), (28, 28), (29, 29), (30, 30)];
+pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
+    (26, 25),
+    (27, 25),
+    (28, 28),
+    (29, 29),
+    (30, 30),
+    (31, 31),
+];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
 ///
@@ -1894,6 +1933,9 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V28_TO_V29,
     // v30 adds `policy_rule_set` on `generations`.
     MIGRATION_V29_TO_V30,
+    // v31 adds `index_stub_json`, `resolution_budget_json`,
+    // `analysis_contribution_rows`, and `idx_unresolved_rows_source`.
+    MIGRATION_V30_TO_V31,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

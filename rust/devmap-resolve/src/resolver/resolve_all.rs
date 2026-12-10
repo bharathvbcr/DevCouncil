@@ -124,6 +124,14 @@ pub struct ResolveReuse {
     pub budget: ResolutionBudgetUsage,
 }
 
+/// Resolution output for an affected-closure subset without cloning cached rows
+/// or retaining per-file reuse snapshots.
+pub struct ResolveSubset {
+    pub result: ResolutionResult,
+    pub budget: ResolutionBudgetUsage,
+    pub files_resolved: usize,
+}
+
 impl Resolver {
     pub fn resolve_all(
         &self,
@@ -148,8 +156,37 @@ impl Resolver {
         extractions: &[Extraction],
         limits: ResolutionLimits,
     ) -> Result<ResolutionResult, ResolutionLimitError> {
-        self.resolve_all_with_limits_reusing(extractions, limits, &BTreeMap::new())
-            .map(|reuse| reuse.result)
+        self.resolve_subset_with_limits(extractions, limits)
+            .map(|subset| subset.result)
+    }
+
+    /// Resolve only `subset` (e.g. the affected closure of an incremental build)
+    /// against the full symbol/type indexes already loaded into `self`.
+    ///
+    /// Unlike [`Self::resolve_all_with_limits_reusing`], this never reads or
+    /// clones unaffected cached edges/unresolved rows and never snapshots
+    /// `produced` tuples. Preserves deterministic total emission ordering (R4)
+    /// and single-threaded [`LimitPolicy::Degrade`] fallback.
+    pub fn resolve_subset_with_limits(
+        &self,
+        subset: &[Extraction],
+        limits: ResolutionLimits,
+    ) -> Result<ResolveSubset, ResolutionLimitError> {
+        let empty = BTreeMap::new();
+        let reuse = match self.resolve_pass(subset, limits, false, &empty, false) {
+            Err(refusal) if limits.on_exceed == LimitPolicy::Degrade => {
+                let Ok(serial) = rayon::ThreadPoolBuilder::new().num_threads(1).build() else {
+                    return Err(refusal);
+                };
+                serial.install(|| self.resolve_pass(subset, limits, true, &empty, false))?
+            }
+            outcome => outcome?,
+        };
+        Ok(ResolveSubset {
+            result: reuse.result,
+            budget: reuse.budget,
+            files_resolved: subset.len(),
+        })
     }
 
     /// Resolve `extractions`, returning a cached file unchanged when `reused`
@@ -166,7 +203,7 @@ impl Resolver {
         limits: ResolutionLimits,
         reused: &BTreeMap<String, ReusedFileResolution>,
     ) -> Result<ResolveReuse, ResolutionLimitError> {
-        match self.resolve_pass(extractions, limits, false, reused) {
+        match self.resolve_pass(extractions, limits, false, reused, true) {
             Err(refusal) if limits.on_exceed == LimitPolicy::Degrade => {
                 // A pool that cannot be built cannot give the deterministic
                 // order, so the budget's own refusal stands rather than a
@@ -174,7 +211,7 @@ impl Resolver {
                 let Ok(serial) = rayon::ThreadPoolBuilder::new().num_threads(1).build() else {
                     return Err(refusal);
                 };
-                serial.install(|| self.resolve_pass(extractions, limits, true, reused))
+                serial.install(|| self.resolve_pass(extractions, limits, true, reused, true))
             }
             outcome => outcome,
         }
@@ -186,6 +223,7 @@ impl Resolver {
         limits: ResolutionLimits,
         degrade: bool,
         reused: &BTreeMap<String, ReusedFileResolution>,
+        collect_produced: bool,
     ) -> Result<ResolveReuse, ResolutionLimitError> {
         let global_candidates = Mutex::new(GlobalCandidateCache {
             degrade,
@@ -3046,7 +3084,7 @@ impl Resolver {
             let hit = reused
                 .get(&ext.file_path)
                 .is_some_and(|cached| cached.content_hash == ext.content_hash);
-            if !hit {
+            if collect_produced && !hit {
                 produced.insert(
                     ext.file_path.clone(),
                     ReusedFileResolution {

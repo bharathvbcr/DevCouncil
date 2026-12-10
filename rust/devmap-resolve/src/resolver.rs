@@ -1135,8 +1135,8 @@ mod index;
 
 mod resolve_all;
 pub use resolve_all::{
-    resolution_reuse_dir_name, ResolutionBudgetUsage, ResolveReuse, ReuseBudgetReceipt,
-    ReusedFileResolution, RESOLUTION_REUSE_EPOCH, RESOLUTION_REUSE_FORMAT,
+    resolution_reuse_dir_name, ResolutionBudgetUsage, ResolveReuse, ResolveSubset,
+    ReuseBudgetReceipt, ReusedFileResolution, RESOLUTION_REUSE_EPOCH, RESOLUTION_REUSE_FORMAT,
 };
 
 mod candidates;
