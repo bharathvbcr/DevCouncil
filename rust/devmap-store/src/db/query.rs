@@ -1209,7 +1209,11 @@ impl Store {
                 }
             }
         }
-        let Some((loaded, index)) = self.latest_edge_index_uncached()? else {
+        let loaded_pair = match self.latest_edge_snapshot_uncached()? {
+            Some(pair) => Some(pair),
+            None => self.latest_edge_index_uncached()?,
+        };
+        let Some((loaded, index)) = loaded_pair else {
             return Ok(None);
         };
         let index = std::sync::Arc::new(index);
@@ -1217,6 +1221,62 @@ impl Store {
             *cache = Some((loaded, std::sync::Arc::clone(&index)));
         }
         Ok(Some((loaded, index)))
+    }
+
+    /// Try to load and decode the precomputed `GenerationEdges` binary snapshot
+    /// for the latest generation in one snapshot transaction.
+    ///
+    /// Returns `Ok(None)` when no generation exists, when the snapshot row is
+    /// absent (e.g., an upgraded store whose generation predates v31), or when
+    /// the stored blob fails format/integrity validation — in all such cases
+    /// the caller falls back cleanly to [`Self::latest_edge_index_uncached`].
+    fn latest_edge_snapshot_uncached(&self) -> Result<Option<(u32, GenerationEdges)>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(None);
+        };
+        if !Self::relation_is_table(&snapshot, "generation_edge_snapshots")? {
+            return Ok(None);
+        }
+        // O(1) guard against out-of-band SQL mutations to `edge_rows` (using
+        // empty partial indexes on healthy stores): if any live row has a
+        // confidence mismatch or missing resolution, fall back to the live SQL
+        // scan so callers see the mutated rows rather than the stale snapshot.
+        let live_edge_anomaly: bool = snapshot.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM edge_rows WHERE {})
+                     OR EXISTS(SELECT 1 FROM edge_rows WHERE {})",
+                crate::schema::EDGE_MISSING_RESOLUTION_PREDICATE_SQL,
+                crate::schema::EDGE_CONFIDENCE_MISMATCH_PREDICATE_SQL,
+            ),
+            [],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
+        )?;
+        if live_edge_anomaly {
+            return Ok(None);
+        }
+        let row: Option<(i64, i64, Vec<u8>)> = snapshot
+            .query_row(
+                "SELECT format_version, edge_count, snapshot_blob
+                   FROM generation_edge_snapshots
+                  WHERE generation_id = ?1",
+                params![gen],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((format_version, stored_edge_count, blob)) = row else {
+            return Ok(None);
+        };
+        if format_version != i64::from(crate::edge_index::EDGE_SNAPSHOT_FORMAT_VERSION)
+            || stored_edge_count < 0
+        {
+            return Ok(None);
+        }
+        let analysis = Self::analysis_disclosure_in(&snapshot, gen)?;
+        match GenerationEdges::decode_snapshot(&blob, gen, analysis) {
+            Ok(index) if index.len() as i64 == stored_edge_count => Ok(Some((gen, index))),
+            _ => Ok(None),
+        }
     }
 
     /// Materialize and atomically write the `<db_path>.csr` zero-copy mmap sidecar

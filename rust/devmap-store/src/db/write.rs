@@ -2805,6 +2805,72 @@ impl Store {
         )?;
         drop(history_charge);
 
+        // Persist the precomputed GenerationEdges binary snapshot and
+        // per-generation status summary atomically inside the commit
+        // transaction so cold CLI reads decode one blob/row without scanning
+        // `generation_edges` or `generation_nodes`.
+        {
+            let mut snapshot_builder =
+                crate::edge_index::GenerationEdgesBuilder::with_capacity(edge_ord as usize);
+            for (index, edge) in resolution.edges.iter().enumerate() {
+                if edge_ids[index].is_none() {
+                    continue;
+                }
+                let sf = snapshot_builder.intern_file(&edge.source_file);
+                let tf = snapshot_builder.intern_file(&edge.target_file);
+                let kind_label = kind_labels[&edge.edge_kind].as_str();
+                let res_label = edge
+                    .resolution
+                    .as_deref()
+                    .map(crate::edge_index::resolution_kind_label);
+                snapshot_builder
+                    .push_ranked(
+                        sf,
+                        tf,
+                        &edge.source_symbol,
+                        &edge.target_symbol,
+                        kind_label,
+                        edge.confidence.persist_real(),
+                        res_label,
+                    )
+                    .map_err(|err| refusal(err.to_string()))?;
+            }
+            let edge_index = snapshot_builder
+                .finish_with_stored_evidence(None, crate::edge_index::EdgeOrder::ReadOrder)
+                .map_err(|err| refusal(err.to_string()))?
+                .with_generation(gen_id);
+            let snapshot_blob = edge_index.encode_snapshot(gen_id).map_err(refusal)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO generation_edge_snapshots
+                 (generation_id, format_version, edge_count, snapshot_blob)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    gen_id,
+                    i64::from(crate::edge_index::EDGE_SNAPSHOT_FORMAT_VERSION),
+                    i64::try_from(edge_index.len()).unwrap_or(i64::MAX),
+                    snapshot_blob,
+                ],
+            )?;
+            let unconverted_payloads: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM file_payloads
+                  WHERE typeof(extraction_json) <> 'blob' OR entry_wiring_json IS NULL",
+                [],
+                |row| row.get(0),
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO generation_status_summary
+                 (generation_id, node_count, edge_count, edge_confidence_mismatches, payload_encoding_clean)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    gen_id,
+                    symbols,
+                    edges,
+                    i64::try_from(edge_index.confidence_mismatches()).unwrap_or(i64::MAX),
+                    i64::from(unconverted_payloads == 0),
+                ],
+            )?;
+        }
+
         {
             let _charge = charge(&mut spent.commit);
             tx.commit()?;

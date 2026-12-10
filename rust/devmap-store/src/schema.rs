@@ -1777,7 +1777,84 @@ pub const MIGRATION_V29_TO_V30: &str = r#"
 ALTER TABLE generations ADD COLUMN policy_rule_set TEXT;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 30;
+/// Exact `WHERE` predicate shared by `idx_file_payloads_unconverted` and
+/// `Store::payload_encoding_reason_cached` so SQLite answers the clean check
+/// in O(1) from the empty partial index on healthy stores.
+pub(crate) const UNCONVERTED_PAYLOAD_PREDICATE_SQL: &str =
+    "typeof(extraction_json) <> 'blob' OR entry_wiring_json IS NULL";
+
+/// Exact `WHERE` predicate shared by `idx_edge_rows_confidence_mismatch`,
+/// `Store::edge_confidence_mismatches`, and `Store::latest_edge_snapshot_uncached`
+/// so SQLite detects out-of-band `edge_rows` confidence/resolution mutations in O(1).
+pub(crate) const EDGE_CONFIDENCE_MISMATCH_PREDICATE_SQL: &str = "\
+valid_to IS NULL AND resolution IS NOT NULL \
+AND CAST(ROUND(confidence * 1000) AS INTEGER) != CASE resolution \
+WHEN 'SameFile' THEN 1000 \
+WHEN 'SamePackage' THEN 1000 \
+WHEN 'ImportScoped' THEN 1000 \
+WHEN 'ReceiverType' THEN 1000 \
+WHEN 'LanguageServer' THEN 900 \
+WHEN 'UniqueGlobal' THEN 900 \
+WHEN 'AmbiguousGlobal' THEN 200 \
+WHEN 'LanguageServerDispatch' THEN 200 \
+WHEN 'Dispatch' THEN 400 \
+WHEN 'Unresolved' THEN 200 \
+WHEN 'Structural' THEN 1000 \
+ELSE -1 END";
+
+/// Exact `WHERE` predicate shared by `idx_edge_rows_missing_resolution` and
+/// `Store::latest_edge_snapshot_uncached` so out-of-band `resolution = NULL`
+/// edits are detected in O(1).
+pub(crate) const EDGE_MISSING_RESOLUTION_PREDICATE_SQL: &str =
+    "valid_to IS NULL AND resolution IS NULL";
+
+/// v31: persist precomputed `GenerationEdges` binary snapshots and per-generation
+/// status summary counters inside `devmap.sqlite` so cold CLI graph queries and
+/// `devmap status` avoid full `generation_edges` / `generation_nodes` / `file_payloads`
+/// scans while remaining self-contained in one database file.
+pub const MIGRATION_V30_TO_V31: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_edge_snapshots (
+    generation_id  INTEGER PRIMARY KEY,
+    format_version INTEGER NOT NULL,
+    edge_count     INTEGER NOT NULL,
+    snapshot_blob  BLOB NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS generation_status_summary (
+    generation_id              INTEGER PRIMARY KEY,
+    node_count                 INTEGER NOT NULL,
+    edge_count                 INTEGER NOT NULL,
+    edge_confidence_mismatches INTEGER NOT NULL,
+    payload_encoding_clean     INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_file_payloads_unconverted
+    ON file_payloads(payload_id)
+ WHERE typeof(extraction_json) <> 'blob' OR entry_wiring_json IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_edge_rows_confidence_mismatch
+    ON edge_rows(valid_from)
+ WHERE valid_to IS NULL AND resolution IS NOT NULL
+   AND CAST(ROUND(confidence * 1000) AS INTEGER) != CASE resolution
+       WHEN 'SameFile' THEN 1000
+       WHEN 'SamePackage' THEN 1000
+       WHEN 'ImportScoped' THEN 1000
+       WHEN 'ReceiverType' THEN 1000
+       WHEN 'LanguageServer' THEN 900
+       WHEN 'UniqueGlobal' THEN 900
+       WHEN 'AmbiguousGlobal' THEN 200
+       WHEN 'LanguageServerDispatch' THEN 200
+       WHEN 'Dispatch' THEN 400
+       WHEN 'Unresolved' THEN 200
+       WHEN 'Structural' THEN 1000
+       ELSE -1 END;
+
+CREATE INDEX IF NOT EXISTS idx_edge_rows_missing_resolution
+    ON edge_rows(valid_from)
+ WHERE valid_to IS NULL AND resolution IS NULL;
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 31;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -1815,7 +1892,8 @@ pub const MIN_READER_SCHEMA_VERSION: i32 = 30;
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
 /// MIN_READER_SCHEMA_VERSION)`; a unit test holds that, so bumping the schema
 /// without deciding the new floor fails rather than silently inheriting one.
-pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[(26, 25), (27, 25), (28, 28), (29, 29), (30, 30)];
+pub const SCHEMA_READER_FLOORS: &[(i32, i32)] =
+    &[(26, 25), (27, 25), (28, 28), (29, 29), (30, 30), (31, 30)];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
 ///
@@ -1894,6 +1972,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V28_TO_V29,
     // v30 adds `policy_rule_set` on `generations`.
     MIGRATION_V29_TO_V30,
+    // v31 adds precomputed edge snapshots and generation status summaries.
+    MIGRATION_V30_TO_V31,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
