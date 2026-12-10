@@ -13,6 +13,72 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
+/// v31's normalized `symbols` table, `source_symbol_id`, reason templates, and
+/// `idx_unresolved_rows_live_source`. Materializes `source_symbol` and expanded
+/// reason strings back into the v30 shape and drops `symbols` and the partial
+/// source-file index.
+pub const REDUCE_V31_TO_V30: &str = "INSERT OR IGNORE INTO unresolved_texts (text)
+     SELECT DISTINCT replace(replace(r.text, '{{file}}', p.path), '{{callee}}', u.callee_name)
+       FROM unresolved_rows u
+       JOIN paths p            ON p.id = u.source_file_id
+       JOIN unresolved_texts r ON r.id = u.reason_id;
+     CREATE TABLE unresolved_rows_v30 (
+         unresolved_id     INTEGER PRIMARY KEY,
+         source_file_id    INTEGER NOT NULL REFERENCES paths(id),
+         source_symbol     TEXT NOT NULL,
+         callee_name       TEXT NOT NULL,
+         reason_id         INTEGER NOT NULL REFERENCES unresolved_texts(id),
+         classification_id INTEGER NOT NULL REFERENCES unresolved_texts(id),
+         receiver          TEXT,
+         valid_from        INTEGER NOT NULL,
+         valid_to          INTEGER,
+         CHECK (valid_to IS NULL OR valid_to > valid_from)
+     );
+     INSERT INTO unresolved_rows_v30
+         (unresolved_id, source_file_id, source_symbol, callee_name,
+          reason_id, classification_id, receiver, valid_from, valid_to)
+     SELECT u.unresolved_id,
+            u.source_file_id,
+            s.name,
+            u.callee_name,
+            expanded.id,
+            u.classification_id,
+            u.receiver,
+            u.valid_from,
+            u.valid_to
+       FROM unresolved_rows u
+       JOIN paths p                   ON p.id = u.source_file_id
+       JOIN symbols s                 ON s.id = u.source_symbol_id
+       JOIN unresolved_texts r        ON r.id = u.reason_id
+       JOIN unresolved_texts expanded ON expanded.text = replace(replace(r.text, '{{file}}', p.path), '{{callee}}', u.callee_name);
+     DROP VIEW IF EXISTS generation_unresolved;
+     DROP TABLE unresolved_rows;
+     DROP TABLE symbols;
+     ALTER TABLE unresolved_rows_v30 RENAME TO unresolved_rows;
+     DELETE FROM unresolved_texts
+      WHERE id NOT IN (SELECT reason_id FROM unresolved_rows)
+        AND id NOT IN (SELECT classification_id FROM unresolved_rows);
+     CREATE INDEX idx_unresolved_rows_closed
+         ON unresolved_rows(valid_to) WHERE valid_to IS NOT NULL;
+     CREATE INDEX idx_unresolved_rows_callee
+         ON unresolved_rows(callee_name);
+     CREATE VIEW generation_unresolved AS
+     SELECT g.id             AS generation_id,
+            u.unresolved_id  AS ordinal,
+            p.path           AS source_file,
+            u.source_symbol  AS source_symbol,
+            u.callee_name    AS callee_name,
+            r.text           AS reason,
+            c.text           AS classification,
+            u.receiver       AS receiver
+       FROM unresolved_rows u
+       JOIN paths p            ON p.id = u.source_file_id
+       JOIN unresolved_texts r ON r.id = u.reason_id
+       JOIN unresolved_texts c ON c.id = u.classification_id
+       JOIN generations g
+         ON g.id >= u.valid_from
+        AND (u.valid_to IS NULL OR g.id < u.valid_to);";
+
 /// v30's one column on `generations`.
 pub const REDUCE_V30_TO_V29: &str = "ALTER TABLE generations DROP COLUMN policy_rule_set;";
 

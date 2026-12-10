@@ -119,14 +119,15 @@ fn statement_before_the_semi_join(
     format!(
         "SELECT key, path, source_symbol, receiver, class, rn, callee_name FROM (
                  SELECT {column} AS key, p.path AS path,
-                        u.source_symbol AS source_symbol, u.receiver AS receiver,
+                        s.name AS source_symbol, u.receiver AS receiver,
                         c.text AS class, u.callee_name AS callee_name,
                         ROW_NUMBER() OVER (
                             PARTITION BY {column}
-                            ORDER BY p.path, u.source_symbol, u.unresolved_id
+                            ORDER BY p.path, s.name, u.unresolved_id
                         ) AS rn
                  FROM unresolved_rows u
                  JOIN paths p            ON p.id = u.source_file_id
+                 JOIN symbols s          ON s.id = u.source_symbol_id
                  JOIN unresolved_texts c ON c.id = u.classification_id
                  WHERE {column} IN ({placeholders})
                    AND u.valid_from <= ?
@@ -246,7 +247,7 @@ fn every_keyed_read_returns_what_the_statement_it_replaced_returned() {
         (
             "unattributed_sites_within",
             LedgerKey::SourceSymbol,
-            "u.source_symbol",
+            "s.name",
             true,
             &symbols,
             Store::unattributed_sites_within,

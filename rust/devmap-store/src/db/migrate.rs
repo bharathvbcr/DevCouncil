@@ -1,16 +1,18 @@
+use super::unresolved_reason::templatize_formatted_reason;
 use super::{refusal, unsupported_schema_error, Store, UnsupportedSchema, REQUIRED_SCHEMA};
 use crate::schema::{
     declared_index_names, declared_index_statements, BUILD_HISTORY_TABLE, COVERAGE_GAPS_TABLE,
-    CREATE_SCHEMA_V3, CURRENT_SCHEMA_VERSION, MIGRATION_V10_TO_V11, MIGRATION_V11_TO_V12,
-    MIGRATION_V12_TO_V13, MIGRATION_V14_TO_V15, MIGRATION_V15_TO_V16, MIGRATION_V16_TO_V17,
-    MIGRATION_V17_TO_V18_BACKFILL_EDGES, MIGRATION_V17_TO_V18_BACKFILL_UNRESOLVED,
-    MIGRATION_V17_TO_V18_RENAME_EDGES, MIGRATION_V17_TO_V18_RENAME_UNRESOLVED,
-    MIGRATION_V18_TO_V19, MIGRATION_V19_TO_V20, MIGRATION_V20_TO_V21, MIGRATION_V21_TO_V22,
-    MIGRATION_V23_TO_V24, MIGRATION_V25_TO_V26, MIGRATION_V26_TO_V27, MIGRATION_V27_TO_V28,
-    MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30, MIGRATION_V3_TO_V4, MIGRATION_V4_TO_V5,
-    MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8,
-    MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE,
-    SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
+    CREATE_SCHEMA_V3, CURRENT_SCHEMA_VERSION, GENERATION_UNRESOLVED_VIEW_V31, MIGRATION_V10_TO_V11,
+    MIGRATION_V11_TO_V12, MIGRATION_V12_TO_V13, MIGRATION_V14_TO_V15, MIGRATION_V15_TO_V16,
+    MIGRATION_V16_TO_V17, MIGRATION_V17_TO_V18_BACKFILL_EDGES,
+    MIGRATION_V17_TO_V18_BACKFILL_UNRESOLVED, MIGRATION_V17_TO_V18_RENAME_EDGES,
+    MIGRATION_V17_TO_V18_RENAME_UNRESOLVED, MIGRATION_V18_TO_V19, MIGRATION_V19_TO_V20,
+    MIGRATION_V20_TO_V21, MIGRATION_V21_TO_V22, MIGRATION_V23_TO_V24, MIGRATION_V25_TO_V26,
+    MIGRATION_V26_TO_V27, MIGRATION_V27_TO_V28, MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30,
+    MIGRATION_V30_TO_V31, MIGRATION_V3_TO_V4, MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES,
+    MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9,
+    MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE, SEED_REBIND_TABLE,
+    UNRESOLVED_LIVE_SOURCE_INDEX_V31, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -290,6 +292,156 @@ impl Store {
             conn.execute_batch(MIGRATION_V29_TO_V30)?;
         }
         Ok(())
+    }
+
+    /// The v31 rung: intern `unresolved_rows.source_symbol` into `symbols`,
+    /// collapse path/callee-embedded reason strings in `unresolved_texts` into
+    /// static templates (preserving unrecognized legacy strings verbatim), and
+    /// add `idx_unresolved_rows_live_source`.
+    fn migrate_to_v31(conn: &Connection) -> Result<()> {
+        if !Self::has_column(conn, "unresolved_rows", "source_symbol")? {
+            return Ok(());
+        }
+        let before: i64 =
+            conn.query_row("SELECT COUNT(*) FROM unresolved_rows", [], |row| row.get(0))?;
+        if before == 0 {
+            conn.execute_batch(MIGRATION_V30_TO_V31)?;
+            return Ok(());
+        }
+
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS symbols (
+                 id   INTEGER PRIMARY KEY AUTOINCREMENT,
+                 name TEXT NOT NULL UNIQUE
+             );
+             CREATE TABLE unresolved_rows_v31 (
+                 unresolved_id     INTEGER PRIMARY KEY,
+                 source_file_id    INTEGER NOT NULL REFERENCES paths(id),
+                 source_symbol_id  INTEGER NOT NULL REFERENCES symbols(id),
+                 callee_name       TEXT NOT NULL,
+                 reason_id         INTEGER NOT NULL REFERENCES unresolved_texts(id),
+                 classification_id INTEGER NOT NULL REFERENCES unresolved_texts(id),
+                 receiver          TEXT,
+                 valid_from        INTEGER NOT NULL,
+                 valid_to          INTEGER,
+                 CHECK (valid_to IS NULL OR valid_to > valid_from)
+             );
+             INSERT OR IGNORE INTO symbols (name)
+             SELECT DISTINCT source_symbol FROM unresolved_rows ORDER BY source_symbol;",
+        )?;
+
+        let mut symbol_ids: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
+        {
+            let mut stmt = conn.prepare("SELECT id, name FROM symbols")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                symbol_ids.insert(row.get(1)?, row.get(0)?);
+            }
+        }
+
+        let mut text_ids: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+        {
+            let mut stmt = conn.prepare("SELECT id, text FROM unresolved_texts")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                text_ids.insert(row.get(1)?, row.get(0)?);
+            }
+        }
+
+        {
+            let mut select_rows = conn.prepare(
+                "SELECT u.unresolved_id, u.source_file_id, p.path, u.source_symbol,
+                        u.callee_name, r.text, u.reason_id, u.classification_id,
+                        u.receiver, u.valid_from, u.valid_to
+                   FROM unresolved_rows u
+                   JOIN paths p            ON p.id = u.source_file_id
+                   JOIN unresolved_texts r ON r.id = u.reason_id",
+            )?;
+            let mut insert_text =
+                conn.prepare("INSERT INTO unresolved_texts (text) VALUES (?1)")?;
+            let mut insert_row = conn.prepare(
+                "INSERT INTO unresolved_rows_v31
+                    (unresolved_id, source_file_id, source_symbol_id, callee_name,
+                     reason_id, classification_id, receiver, valid_from, valid_to)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?;
+
+            let mut rows = select_rows.query([])?;
+            while let Some(row) = rows.next()? {
+                let unresolved_id: i64 = row.get(0)?;
+                let source_file_id: i64 = row.get(1)?;
+                let source_file: String = row.get(2)?;
+                let source_symbol: String = row.get(3)?;
+                let callee_name: String = row.get(4)?;
+                let reason_text: String = row.get(5)?;
+                let old_reason_id: i64 = row.get(6)?;
+                let classification_id: i64 = row.get(7)?;
+                let receiver: Option<String> = row.get(8)?;
+                let valid_from: i64 = row.get(9)?;
+                let valid_to: Option<i64> = row.get(10)?;
+
+                let symbol_id = *symbol_ids.get(&source_symbol).ok_or_else(|| {
+                    refusal(format!(
+                        "v31 migration: missing interned symbol for {source_symbol:?}"
+                    ))
+                })?;
+
+                let templated =
+                    templatize_formatted_reason(&reason_text, &source_file, &callee_name);
+                let new_reason_id = if templated.as_ref() == reason_text.as_str() {
+                    old_reason_id
+                } else if let Some(&existing_id) = text_ids.get(templated.as_ref()) {
+                    existing_id
+                } else {
+                    insert_text.execute(params![templated.as_ref()])?;
+                    let id = conn.last_insert_rowid();
+                    text_ids.insert(templated.into_owned(), id);
+                    id
+                };
+
+                insert_row.execute(params![
+                    unresolved_id,
+                    source_file_id,
+                    symbol_id,
+                    callee_name,
+                    new_reason_id,
+                    classification_id,
+                    receiver,
+                    valid_from,
+                    valid_to,
+                ])?;
+            }
+        }
+
+        conn.execute_batch(
+            "DROP VIEW IF EXISTS generation_unresolved;
+             DROP TABLE unresolved_rows;
+             ALTER TABLE unresolved_rows_v31 RENAME TO unresolved_rows;
+             CREATE INDEX IF NOT EXISTS idx_unresolved_rows_closed
+                 ON unresolved_rows(valid_to) WHERE valid_to IS NOT NULL;",
+        )?;
+        conn.execute_batch(MIGRATION_V23_TO_V24)?;
+        conn.execute_batch(UNRESOLVED_LIVE_SOURCE_INDEX_V31)?;
+        conn.execute_batch(GENERATION_UNRESOLVED_VIEW_V31)?;
+
+        // Retire old per-site reason strings that were replaced by templates.
+        conn.execute(
+            "DELETE FROM unresolved_texts
+              WHERE id NOT IN (SELECT reason_id FROM unresolved_rows)
+                AND id NOT IN (SELECT classification_id FROM unresolved_rows)",
+            [],
+        )?;
+
+        let after: i64 =
+            conn.query_row("SELECT COUNT(*) FROM unresolved_rows", [], |row| row.get(0))?;
+        if before != after {
+            return Err(refusal(format!(
+                "normalizing the unresolved-call ledger to v31 lost rows: {before} before, \
+                 {after} after; the store has been left unmigrated"
+            )));
+        }
+        Self::release_free_pages(conn)
     }
 
     /// Compress every stored extraction that is still text and give every
@@ -801,6 +953,7 @@ impl Store {
             Self::migrate_to_v28(tx)?;
             Self::migrate_to_v29(tx)?;
             Self::migrate_to_v30(tx)?;
+            Self::migrate_to_v31(tx)?;
             // That rung drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -1228,6 +1381,11 @@ impl Store {
             Self::migrate_to_v30(conn)?;
             conn.execute("PRAGMA user_version = 30", [])?;
             version = 30;
+        }
+        if version == 30 {
+            Self::migrate_to_v31(conn)?;
+            conn.execute("PRAGMA user_version = 31", [])?;
+            version = 31;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

@@ -132,15 +132,13 @@ fn seed_current_store(db_path: &Path) {
              edge_kind, confidence, resolution, candidate_total, valid_from, valid_to)
         VALUES (3, 1, 'b.py::main', 'a.py::helper', 'Calls', 0.9, 'Exact', NULL, 1, NULL);
 
-        -- The ledger's three interned columns, seeded as v22 stores them. The
-        -- reason and the classification go into the pool the same statement
-        -- reads them back out of, so the reduction down to v21 has real text to
-        -- materialise rather than a dangling id.
+        -- The ledger's interned columns, seeded as v31 stores them.
+        INSERT INTO symbols (name) VALUES ('b.py::main');
         INSERT INTO unresolved_texts (text) VALUES ('no candidate'), ('unresolved');
         INSERT INTO unresolved_rows
-            (source_file_id, source_symbol, callee_name, reason_id, classification_id, receiver,
+            (source_file_id, source_symbol_id, callee_name, reason_id, classification_id, receiver,
              valid_from, valid_to)
-        VALUES (3, 'b.py::main', 'mystery',
+        VALUES (3, (SELECT id FROM symbols WHERE name = 'b.py::main'), 'mystery',
                 (SELECT id FROM unresolved_texts WHERE text = 'no candidate'),
                 (SELECT id FROM unresolved_texts WHERE text = 'unresolved'),
                 'obj', 1, NULL);
@@ -189,6 +187,9 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
+        // MIGRATION_V30_TO_V31: `symbols` table, `source_symbol_id`, reason templates,
+        // and `idx_unresolved_rows_live_source`.
+        31 => v27_shape::REDUCE_V31_TO_V30,
         // MIGRATION_V29_TO_V30: `generations.policy_rule_set`.
         30 => v27_shape::REDUCE_V30_TO_V29,
         // MIGRATION_V28_TO_V29: `entry_wiring_json`. The frames in
@@ -1447,18 +1448,27 @@ fn migrating_the_ledger_preserves_every_column_and_not_only_the_count() {
             .unwrap()
         };
 
+        let intern_symbol = |name: &str| -> i64 {
+            conn.execute("INSERT OR IGNORE INTO symbols (name) VALUES (?1)", [name])
+                .unwrap();
+            conn.query_row("SELECT id FROM symbols WHERE name = ?1", [name], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+
         for (ordinal, (file, symbol, callee, reason, class, receiver, from, to)) in
             seeded.iter().enumerate()
         {
             conn.execute(
                 "INSERT INTO unresolved_rows
-                     (unresolved_id, source_file_id, source_symbol, callee_name,
+                     (unresolved_id, source_file_id, source_symbol_id, callee_name,
                       reason_id, classification_id, receiver, valid_from, valid_to)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 rusqlite::params![
                     ordinal as i64 + 1,
                     file,
-                    symbol,
+                    intern_symbol(symbol),
                     callee,
                     intern(reason),
                     intern(class),

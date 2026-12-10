@@ -134,9 +134,12 @@ fn stored_rows(db: &Path) -> Vec<(String, String, String, String, Option<String>
     let conn = Connection::open(db).unwrap();
     let mut stmt = conn
         .prepare(
-            "SELECT p.path, u.source_symbol, u.callee_name, r.text, u.receiver
+            "SELECT p.path, s.name, u.callee_name,
+                    replace(replace(r.text, '{{file}}', p.path), '{{callee}}', u.callee_name),
+                    u.receiver
                FROM unresolved_rows u
                JOIN paths p            ON p.id = u.source_file_id
+               JOIN symbols s          ON s.id = u.source_symbol_id
                JOIN unresolved_texts r ON r.id = u.reason_id
               WHERE u.valid_to IS NULL
               ORDER BY u.unresolved_id",
@@ -426,8 +429,9 @@ fn the_ledger_carries_only_the_indexes_its_readers_use() {
         vec![
             "idx_unresolved_rows_callee".to_string(),
             "idx_unresolved_rows_closed".to_string(),
+            "idx_unresolved_rows_live_source".to_string(),
         ],
-        "the ledger should carry exactly the prune's partial index and impact's callee index"
+        "the ledger should carry exactly impact's callee index, the prune's partial index, and the writer's live source-file index"
     );
     let _ = fs::remove_dir_all(&dir);
 }
@@ -754,8 +758,9 @@ fn every_unresolved_class_keeps_its_own_label() {
     let conn = Connection::open(&db).unwrap();
     let mut stmt = conn
         .prepare(
-            "SELECT u.source_symbol, c.text
+            "SELECT s.name, c.text
                FROM unresolved_rows u
+               JOIN symbols s          ON s.id = u.source_symbol_id
                JOIN unresolved_texts c ON c.id = u.classification_id
               ORDER BY u.unresolved_id",
         )
@@ -904,8 +909,9 @@ fn expect_ledger_indexes(db: &Path) {
         vec![
             "idx_unresolved_rows_callee".to_string(),
             "idx_unresolved_rows_closed".to_string(),
+            "idx_unresolved_rows_live_source".to_string(),
         ],
-        "the finished store must still carry impact's callee index and the prune's partial index"
+        "the finished store must still carry impact's callee index, the prune's partial index, and the live source-file index"
     );
 }
 
@@ -1051,9 +1057,10 @@ fn a_cold_ledger_keeps_every_site_impact_names() {
     let conn = Connection::open(&db).unwrap();
     let blob_len: i64 = conn
         .query_row(
-            "SELECT length(cast(callee_name AS BLOB))
-               FROM unresolved_rows
-              WHERE source_symbol = ?1 AND valid_to IS NULL",
+            "SELECT length(cast(u.callee_name AS BLOB))
+               FROM unresolved_rows u
+               JOIN symbols s ON s.id = u.source_symbol_id
+              WHERE s.name = ?1 AND u.valid_to IS NULL",
             [format!("{odd_path}::sym_nul")],
             |row| row.get(0),
         )
