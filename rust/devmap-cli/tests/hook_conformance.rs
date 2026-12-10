@@ -2313,7 +2313,7 @@ fn status_reports_a_drifted_tree_and_does_not_rebuild_it() {
         serde_json::from_slice(&out.stdout).expect("status prints one JSON document");
 
     assert_eq!(
-        status.get("source_freshness"),
+        status.pointer("/source_freshness/fresh"),
         Some(&json!(false)),
         "the edit was not seen as drift: {status}"
     );

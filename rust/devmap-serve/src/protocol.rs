@@ -1243,6 +1243,43 @@ pub fn index_is_fresh(status: &StoreStatus) -> bool {
     status.is_fresh()
 }
 
+/// Convert a live `StoreStatus` freshness reading into the canonical 4-field
+/// [`devmap_query::SourceFreshness`] envelope object shared by MCP and CLI.
+pub fn status_source_freshness(status: &StoreStatus) -> devmap_query::SourceFreshness {
+    match (status.source_freshness, status.latest_generation) {
+        (Some(true), Some(gen_id)) => devmap_query::SourceFreshness {
+            fresh: Some(true),
+            generation_id: Some(gen_id),
+            reason: None,
+            verified_age_ms: Some(0),
+        },
+        (Some(false), Some(gen_id)) => devmap_query::SourceFreshness {
+            fresh: Some(false),
+            generation_id: Some(gen_id),
+            reason: status
+                .degraded_reason
+                .clone()
+                .or_else(|| Some("working tree differs from indexed generation".to_string())),
+            verified_age_ms: Some(0),
+        },
+        (Some(fresh), None) => devmap_query::SourceFreshness {
+            fresh: Some(fresh),
+            generation_id: None,
+            reason: status.degraded_reason.clone(),
+            verified_age_ms: Some(0),
+        },
+        (None, gen_id) => devmap_query::SourceFreshness {
+            fresh: None,
+            generation_id: gen_id,
+            reason: status
+                .degraded_reason
+                .clone()
+                .or_else(|| Some("source freshness was not verified".to_string())),
+            verified_age_ms: None,
+        },
+    }
+}
+
 /// Why the index is not current, when it is not.
 ///
 /// The store's own `degraded_reason` first — it knows about quarantined paths
@@ -1673,6 +1710,13 @@ pub(crate) fn dispatch_with_stacked(
     match request.command {
         IpcCommand::Status => {
             let status = store.status("daemon")?;
+            let degraded_reason = daemon_status_reason(store, &status, unapplied)?;
+            let schema_outdated = false;
+            let rebuild_reason =
+                crate::rebuild_required_reason(degraded_reason.as_deref(), schema_outdated);
+            let search_index_damaged = store.search_index_damage()?.is_some();
+            let query_ready =
+                !schema_outdated && status.latest_generation.is_some() && !search_index_damaged;
             Ok(json!({
                 "generation_id": status.latest_generation,
                 "pending_count": status.pending_count,
@@ -1683,9 +1727,13 @@ pub(crate) fn dispatch_with_stacked(
                 // a daemon that reported `index_is_fresh` alone reported an
                 // empty queue as a current index. See `UnappliedEdits`.
                 "is_fresh": daemon_index_is_fresh(&status, unapplied),
-                "source_freshness": status.source_freshness,
+                "source_freshness": status_source_freshness(&status),
                 "analyzer_freshness": status.analyzer_freshness,
-                "degraded_reason": daemon_status_reason(store, &status, unapplied)?,
+                "degraded_reason": degraded_reason,
+                "query_ready": query_ready,
+                "schema_outdated": schema_outdated,
+                "rebuild_required": rebuild_reason.is_some(),
+                "rebuild_reason": rebuild_reason,
                 // The commit this generation was built from, or `"unavailable"`
                 // when git could not say; `null` with no generation.
                 "head_sha": status.head_sha,

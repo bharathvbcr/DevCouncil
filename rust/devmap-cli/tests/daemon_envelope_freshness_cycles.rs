@@ -211,7 +211,7 @@ async fn the_daemon_envelope_never_lies_about_freshness_across_edit_rebuild_cycl
         // so the next query may say `true`, and it is what makes (1) possible.
         let status = ipc(&socket, json!({"cmd": "status"})).await;
         assert_eq!(
-            status["result"]["source_freshness"],
+            status["result"]["source_freshness"]["fresh"],
             json!(true),
             "cycle {cycle}: {status}"
         );

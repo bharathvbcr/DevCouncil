@@ -2115,6 +2115,10 @@ fn budgeted_envelope(items: &str) -> Value {
     json!({
         "type": "object",
         "properties": {
+            "source_freshness": {"type": "object",
+                "description": "Whole-tree freshness for the answered generation: `fresh` \
+    (boolean or null), `generation_id`, `reason`, and `verified_age_ms`. Never infer freshness \
+    from an empty result."},
             "items": {"type": "array", "description": items},
             "shown": {"type": "integer", "description": "Entries present in `items`."},
             "hidden": {"type": "integer",
@@ -2139,7 +2143,7 @@ fn budgeted_envelope(items: &str) -> Value {
     `deps`, an empty list over a target that has callers, or edges hidden by `min_rung`. It is \
     information, not a warning: it never means the answer is partial."}
         },
-        "required": ["items", "shown", "hidden", "total", "truncated", "tokens_used", "resolution"],
+        "required": ["source_freshness", "items", "shown", "hidden", "total", "truncated", "tokens_used", "resolution"],
         "additionalProperties": true
     })
 }
@@ -2184,6 +2188,16 @@ fn describe_output(cmd: &str) -> Value {
         from 'the symbol does not exist', and every other tool's empty answer should be read through it."},
                 "edge_count": {"type": "integer"},
                 "is_fresh": {"type": "boolean"},
+                "source_freshness": {"type": "object",
+                    "description": "Structured whole-tree freshness object (`fresh`, `generation_id`, `reason`, `verified_age_ms`)."},
+                "query_ready": {"type": "boolean",
+                    "description": "True when the store schema is current, a generation exists, and the search index is undamaged."},
+                "schema_outdated": {"type": "boolean",
+                    "description": "True when the store schema differs from this binary's expected schema version."},
+                "rebuild_required": {"type": "boolean",
+                    "description": "True when the store requires a rebuild (schema-behind or obsolete extraction payload)."},
+                "rebuild_reason": {"type": ["string", "null"],
+                    "description": "Why a rebuild is required, or null when it is not."},
                 "degraded_reason": {"type": ["string", "null"],
                     "description": "Why the index is not trustworthy, or null when it is."},
                 "quarantined_count": {"type": "integer",
@@ -2211,7 +2225,8 @@ fn describe_output(cmd: &str) -> Value {
         did not name repo_path. False when repo_path was provided — that path is authoritative."}
             },
             "required": ["generation_id", "pending_count", "node_count", "edge_count",
-                "is_fresh", "degraded_reason", "quarantined_count", "coverage_gaps"],
+                "is_fresh", "source_freshness", "query_ready", "schema_outdated",
+                "rebuild_required", "degraded_reason", "quarantined_count", "coverage_gaps"],
             "additionalProperties": true
         }),
         "search" => with_scope_output(budgeted_envelope(
@@ -2314,10 +2329,16 @@ Candidate list to verify, not a delete list.",
                 "items": {"type": "array",
                     "description": "Signature plus span per definition; `signature_note` is set when the signature was not extracted."},
                 "shown": {"type": "integer"},
+                "hidden": {"type": "integer",
+                    "description": "Definitions the token budget withheld (`shown + hidden == total`)."},
                 "total": {"type": "integer"},
-                "truncated": {"type": "boolean"}
+                "truncated": {"type": "boolean"},
+                "walk_incomplete": {"type": ["string", "null"],
+                    "description": "Present when the producer stopped early; null or absent on a complete answer."},
+                "source_freshness": {"type": "object",
+                    "description": "Whole-tree freshness for the answered generation."}
             },
-            "required": ["file", "presence", "items", "shown", "total", "truncated"],
+            "required": ["file", "presence", "items", "shown", "hidden", "total", "truncated", "source_freshness"],
             "additionalProperties": true
         }),
         "neighbors" => json!({
@@ -2649,7 +2670,8 @@ Candidate list to verify, not a delete list.",
                 "repos_queried": {"type": "integer"},
                 "repos_degraded": {"type": "array",
                     "description": "Repositories not examined, or examined from a stale index."},
-                "walk_incomplete": {"type": "boolean"},
+                "walk_incomplete": {"type": ["string", "null"],
+                    "description": "Reason why the federated walk was incomplete, or null when complete."},
                 "walk_incomplete_reasons": {"type": "array"},
                 "shown": {"type": "integer"},
                 "total": {"type": "integer"},
@@ -6079,5 +6101,106 @@ mod cache_open_stat_and_poison_tests {
         let after_mid = slot.get().expect("fresh store after recover_from_poison");
         assert!(!Arc::ptr_eq(&before_mid, &after_mid));
         assert!(!after_mid.is_poisoned());
+    }
+}
+
+#[cfg(test)]
+mod surface_contract_alignment_tests {
+    use super::*;
+
+    #[test]
+    fn budgeted_envelope_declares_and_requires_source_freshness() {
+        let schema = budgeted_envelope("test items");
+        assert_eq!(
+            schema["properties"]["source_freshness"]["type"],
+            json!("object")
+        );
+        assert_eq!(
+            schema["properties"]["walk_incomplete"]["type"],
+            json!(["string", "null"])
+        );
+        let required = schema["required"].as_array().expect("required array");
+        assert!(required.iter().any(|v| v == "source_freshness"));
+        assert!(required.iter().any(|v| v == "hidden"));
+    }
+
+    #[test]
+    fn skeleton_and_federate_impact_schemas_align_walk_incomplete_and_hidden() {
+        let skeleton = describe_output("skeleton");
+        assert_eq!(skeleton["properties"]["hidden"]["type"], json!("integer"));
+        assert_eq!(
+            skeleton["properties"]["walk_incomplete"]["type"],
+            json!(["string", "null"])
+        );
+        assert_eq!(
+            skeleton["properties"]["source_freshness"]["type"],
+            json!("object")
+        );
+
+        let fed = describe_output("federate_impact");
+        assert_eq!(
+            fed["properties"]["walk_incomplete"]["type"],
+            json!(["string", "null"])
+        );
+        // Validating a complete federated answer (walk_incomplete: null) and an
+        // incomplete one (walk_incomplete: string) both satisfy the schema.
+        let complete = json!({
+            "hits": [],
+            "shown": 0,
+            "total": 0,
+            "truncated": false,
+            "walk_incomplete": null,
+            "registry_root": "/repo",
+            "root_confinement": {"confined": true, "reason": "ok"},
+            "unavailable": [],
+            "complete": true,
+            "repository": {"root": "/repo", "store": "/repo/.devmap/codeintel/devmap.sqlite", "resolved_from": "root"}
+        });
+        assert_eq!(
+            structured_content_violation("devmap_federate_impact", &complete),
+            None
+        );
+        let partial = json!({
+            "hits": [],
+            "shown": 0,
+            "total": 0,
+            "truncated": false,
+            "walk_incomplete": "repo-b store is stale",
+            "registry_root": "/repo",
+            "root_confinement": {"confined": true, "reason": "ok"},
+            "unavailable": [],
+            "complete": false,
+            "repository": {"root": "/repo", "store": "/repo/.devmap/codeintel/devmap.sqlite", "resolved_from": "root"}
+        });
+        assert_eq!(
+            structured_content_violation("devmap_federate_impact", &partial),
+            None
+        );
+    }
+
+    #[test]
+    fn status_schema_declares_host_readiness_and_structured_source_freshness() {
+        let status = describe_output("status");
+        assert_eq!(
+            status["properties"]["query_ready"]["type"],
+            json!("boolean")
+        );
+        assert_eq!(status["properties"]["is_fresh"]["type"], json!("boolean"));
+        assert_eq!(
+            status["properties"]["rebuild_required"]["type"],
+            json!("boolean")
+        );
+        assert_eq!(
+            status["properties"]["schema_outdated"]["type"],
+            json!("boolean")
+        );
+        assert_eq!(
+            status["properties"]["degraded_reason"]["type"],
+            json!(["string", "null"])
+        );
+        assert_eq!(
+            status["properties"]["source_freshness"]["type"],
+            json!("object")
+        );
     }
 }

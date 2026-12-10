@@ -274,6 +274,19 @@ fn impact(
         .map(|row| unavailable_row(&row.repo, &row.degraded_reason, roots))
         .collect();
     let mut body = object(serde_json::to_value(&report)?)?;
+    // Normalize `walk_incomplete` on the MCP surface to `string | null` so it
+    // matches `Response<T>` and every other budgeted MCP tool.
+    let walk_incomplete_value = if report.walk_incomplete {
+        let reason = if report.walk_incomplete_reasons.is_empty() {
+            "federated impact walk was incomplete".to_string()
+        } else {
+            report.walk_incomplete_reasons.join("; ")
+        };
+        Value::String(reason)
+    } else {
+        Value::Null
+    };
+    body.insert("walk_incomplete".into(), walk_incomplete_value);
     if let Some(Value::Array(hits)) = body.get_mut("hits") {
         for hit in hits.iter_mut() {
             let name = hit["repo"].as_str().unwrap_or_default().to_string();

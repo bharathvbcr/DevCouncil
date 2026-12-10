@@ -70,6 +70,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                         "node_count": 0,
                         "edge_count": 0,
                         "is_fresh": false,
+                        "source_freshness": devmap_query::SourceFreshness::unverified(
+                            format!("stacked worktree store unreadable: {err:#}")
+                        ),
                         "db_path": cli.db().display().to_string(),
                         "degraded_reason": format!("stacked worktree store unreadable: {err:#}"),
                         "quarantined_count": 0,
@@ -99,6 +102,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             "node_count": 0,
             "edge_count": 0,
             "is_fresh": false,
+            "source_freshness": devmap_query::SourceFreshness::unverified(
+                "no devmap store at this path (run `devmap build`)"
+            ),
             "db_path": cli.db().display().to_string(),
             "degraded_reason": "no devmap store at this path (run `devmap build`)",
             "quarantined_count": 0,
@@ -136,6 +142,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             "node_count": 0,
             "edge_count": 0,
             "is_fresh": false,
+            "source_freshness": devmap_query::SourceFreshness::unverified(
+                format!("store schema is {version}, expected {}", devmap_store::CURRENT_SCHEMA_VERSION)
+            ),
             "db_path": cli.db().display().to_string(),
             // `user_version = 2` is the Python engine's `index.sqlite`, a
             // schema this kernel has no migration for. `devmap build`
@@ -385,7 +394,7 @@ fn host_contract_fields(
     };
     let reader_ready = relation == "current";
     serde_json::Map::from_iter([
-        ("host_contract_version".into(), serde_json::json!(1)),
+        ("host_contract_version".into(), serde_json::json!(2)),
         (
             "binary_version".into(),
             serde_json::json!(env!("CARGO_PKG_VERSION")),
@@ -455,7 +464,7 @@ pub(crate) fn store_status_fields(
         // Computing it here as `pending_count == 0` is what let a store with no
         // generation at all report as current.
         "is_fresh": devmap_serve::index_is_fresh(&status),
-        "source_freshness": status.source_freshness,
+        "source_freshness": devmap_serve::status_source_freshness(&status),
         "analyzer_freshness": status.analyzer_freshness,
         "db_path": status.db_path,
         "degraded_reason": degraded_reason,

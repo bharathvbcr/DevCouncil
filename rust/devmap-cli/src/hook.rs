@@ -1077,12 +1077,20 @@ fn parse_status(raw: &str) -> Option<Value> {
 /// `status --auto-rebuild`, run just before this, already owns that case. A
 /// stacked lane is excluded because its status describes the base store, not
 /// the lane's tree, and its own sync-delta path keeps it current.
+fn source_freshness_flag(status: &Value) -> Option<bool> {
+    match status.get("source_freshness")? {
+        Value::Bool(b) => Some(*b),
+        Value::Object(obj) => obj.get("fresh").and_then(Value::as_bool),
+        _ => None,
+    }
+}
+
 fn index_is_behind_the_tree(status: &Value) -> bool {
     let flag = |key: &str| status.get(key).and_then(Value::as_bool);
     flag("query_ready") == Some(true)
         && flag("rebuild_required") != Some(true)
         && status.get("stacked").is_none()
-        && (flag("source_freshness") == Some(false)
+        && (source_freshness_flag(status) == Some(false)
             || status
                 .get("pending_count")
                 .and_then(Value::as_u64)
