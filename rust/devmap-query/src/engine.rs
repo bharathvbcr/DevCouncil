@@ -57,7 +57,7 @@ use self::traversal::{
     bare_callee_name, blast_radius_from_edges, component_note, family_of_path,
     indexed_traversal_starts, indexed_traversed_edges, node_id_of, reached_by, BlastBand,
     BlastWalk, NamesakeRead, AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS,
-    EXPLORE_DEFINITION_OVERHEAD_TOKENS, TRAVERSAL_MAX_NODES,
+    EXPLORE_DEFINITION_OVERHEAD_TOKENS, NO_TARGET_MATCHED_REASON, TRAVERSAL_MAX_NODES,
 };
 pub use self::traversal::{traversal_starts, traversed_resolution_edges};
 
@@ -2336,6 +2336,11 @@ impl<'a> StoreQueryEngine<'a> {
             // Nearest first, then alphabetically — ranked before the budgeter cuts.
             tests.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.path.cmp(&b.path)));
             let mut response = budget_take(tests, list_budget, affected_test_tokens);
+            if walk.unresolved_seeds {
+                response.resolution = ResolutionAvailability::Unavailable {
+                    reason: NO_TARGET_MATCHED_REASON.to_string(),
+                };
+            }
             // A test list derived from a walk that stopped early is a lower bound,
             // and the counters above cannot say so — they describe the budget.
             response.walk_incomplete = walk.incomplete_reason();
