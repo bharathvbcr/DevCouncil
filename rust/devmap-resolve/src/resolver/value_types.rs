@@ -48,9 +48,14 @@ impl Resolver {
     /// Only a declaration the extractor read as literal is recorded. `const hook =
     /// createHook()`, `const alias = other` and `const { a } = obj` all carry a
     /// call or a name, so they stay targets: what they hold is not known.
-    pub(super) fn index_inert_values(&mut self, ext: &Extraction, family: LangFamily) {
+    pub(super) fn index_inert_values(
+        &mut self,
+        ext: &Extraction,
+        family: LangFamily,
+    ) -> Vec<String> {
+        let mut inserted = Vec::new();
         if family != LangFamily::JsTs {
-            return;
+            return inserted;
         }
         // A symbol's identity is its kind, its file and its name. The set is
         // keyed `file::name`, which a function and a variable of one name share
@@ -69,10 +74,12 @@ impl Resolver {
             }
             if symbol.signature.as_deref() == Some(devmap_extract::model::JS_LITERAL_CONSTANT)
                 && by_name.get(symbol.qualified_name.as_str()).copied() == Some(1)
+                && self.inert_values.insert(symbol.qualified_name.clone())
             {
-                self.inert_values.insert(symbol.qualified_name.clone());
+                inserted.push(symbol.qualified_name.clone());
             }
         }
+        inserted
     }
 
     pub(super) fn index_module_value_types(&mut self, ext: &Extraction, family: LangFamily) {

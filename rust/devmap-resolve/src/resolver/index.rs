@@ -107,47 +107,10 @@ impl Resolver {
         self.rust_blanket_methods.clear();
         self.cpp_index.clear();
         self.csharp_index.clear();
-        self.rust_crate_of_file = extractions
-            .iter()
-            .filter(|ext| LangFamily::from_lang(&ext.language) == LangFamily::Rust)
-            .map(|ext| {
-                (
-                    ext.file_path.clone(),
-                    super::rust_site_scope::rust_crate_key_in(
-                        &self.rust_manifest_crates,
-                        &ext.file_path,
-                    ),
-                )
-            })
-            .collect();
-        self.max_indexed_path_depth = extractions
-            .iter()
-            .map(|ext| ext.file_path.split('/').count())
-            .max()
-            .unwrap_or(0);
+        self.incremental.clear();
+        self.clear_name_memo();
+        self.max_indexed_path_depth = 0;
         self.unique_basename.clear();
-        for ext in extractions {
-            let basename = ext
-                .file_path
-                .rsplit('/')
-                .next()
-                .unwrap_or(&ext.file_path)
-                .to_string();
-            match self.unique_basename.entry(basename) {
-                std::collections::btree_map::Entry::Vacant(slot) => {
-                    slot.insert(Some(ext.file_path.clone()));
-                }
-                std::collections::btree_map::Entry::Occupied(mut slot) => {
-                    // Seen twice: poisoned, permanently. Not "the later one
-                    // wins" — the rung that reads this exists to abstain when
-                    // it cannot tell, and a winner picked by input order is
-                    // exactly the confidently-wrong edge it must not produce.
-                    if slot.get().as_deref() != Some(ext.file_path.as_str()) {
-                        slot.insert(None);
-                    }
-                }
-            }
-        }
         // `go_modules` is the one input this method does not own: it arrives
         // through `index_go_modules`, which callers may run before *or* after
         // this. Discard it unless it was supplied for this snapshot, so a
@@ -165,547 +128,591 @@ impl Resolver {
         // binding resolution must not depend on whether the importer happens
         // to precede its target in the input slice.
         for ext in extractions {
-            let family = LangFamily::from_lang(&ext.language);
-            let mut file_syms = Vec::new();
-            // Overloads: two callables of one name in one file and one
-            // container, in a language that overloads by signature.
-            let overloads_by_signature = matches!(
-                ext.language.as_str(),
-                "kotlin" | "swift" | "java" | "csharp" | "scala"
+            self.register_file_path_universe(&ext.file_path);
+            self.index_file_pass1(ext, true);
+        }
+        self.drop_kotlin_aliases_shadowing_a_declaration();
+        self.rebuild_py_package_parents();
+        self.rebuild_rust_crate_roots();
+        self.index_cpp_extractions(extractions);
+        self.index_csharp_extractions(extractions);
+        self.rebuild_rust_and_reexport_tables(extractions);
+
+        // Pass two resolves aliases and receiver hints against the complete
+        // universe built above.
+        let ctx = self.build_pass2_corpus_ctx();
+        for ext in extractions {
+            self.index_file_pass2(ext, &ctx);
+        }
+    }
+
+    pub(super) fn index_file_pass1(&mut self, ext: &Extraction, index_jvm: bool) {
+        let family = LangFamily::from_lang(&ext.language);
+        let mut journal = super::incremental::FileIndexJournal {
+            language: ext.language.clone(),
+            family,
+            has_exports: !ext.exports.is_empty(),
+            ..Default::default()
+        };
+        if family == LangFamily::Rust {
+            self.rust_crate_of_file.insert(
+                ext.file_path.clone(),
+                super::rust_site_scope::rust_crate_key_in(
+                    &self.rust_manifest_crates,
+                    &ext.file_path,
+                ),
             );
-            let mut callable_names: BTreeMap<&str, usize> = BTreeMap::new();
-            if overloads_by_signature {
-                for sym in &ext.symbols {
-                    if matches!(sym.kind, SymbolKind::Function | SymbolKind::Method) {
-                        *callable_names
-                            .entry(sym.qualified_name.as_str())
-                            .or_default() += 1;
-                    }
-                }
-            }
-            let mut file_identities: BTreeSet<(&str, Option<&str>)> = BTreeSet::new();
-            let file_names: BTreeSet<&str> = ext
-                .symbols
-                .iter()
-                .map(|symbol| symbol.qualified_name.as_str())
-                .collect();
-            let rust_scope =
-                (ext.language == "rust").then(|| super::rust_site_scope::RustFileScope::build(ext));
-            let sym_chains: BTreeMap<&str, Vec<String>> = rust_scope
-                .as_ref()
-                .map(|scope| {
-                    ext.symbols
-                        .iter()
-                        .map(|sym| {
-                            (
-                                sym.qualified_name.as_str(),
-                                scope.inline_chain_at(sym.span.start_byte),
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+        }
+        if let Some(local) = ext
+            .exports
+            .iter()
+            .find(|export| export.exported_name == "default" && export.module_specifier.is_none())
+            .and_then(|export| export.local_name.clone())
+            .filter(|local| !local.is_empty() && local != "default")
+        {
+            self.default_exports.insert(ext.file_path.clone(), local);
+        }
+        let mut file_syms = Vec::new();
+        // Overloads: two callables of one name in one file and one
+        // container, in a language that overloads by signature.
+        let overloads_by_signature = matches!(
+            ext.language.as_str(),
+            "kotlin" | "swift" | "java" | "csharp" | "scala"
+        );
+        let mut callable_names: BTreeMap<&str, usize> = BTreeMap::new();
+        if overloads_by_signature {
             for sym in &ext.symbols {
-                if family == LangFamily::Rust {
-                    if let Some(signature) = &sym.signature {
-                        self.rust_signatures.insert(
-                            (ext.file_path.clone(), sym.qualified_name.clone()),
-                            signature.clone(),
-                        );
-                    }
-                }
-                if !sym.is_exported
-                    && Self::visibility_is_enforced(family)
-                    && (family != LangFamily::JsTs || Self::is_js_module(ext))
-                {
-                    self.unexported_symbols
-                        .insert((ext.file_path.clone(), sym.qualified_name.clone()));
-                }
-                // A later `#[cfg]` copy is `base@<start>`. Callers of the bare
-                // name still mean the one function, so the lookup identity is
-                // the base when that base is also declared in the same module
-                // chain. Distinct inline modules keep their own identity.
-                let canonical =
-                    devmap_extract::model::cfg_canonical(sym.qualified_name.as_str(), &file_names);
-                let identity: Arc<str> = if canonical != sym.qualified_name
-                    && !sym_chains.is_empty()
-                    && sym_chains.get(canonical) != sym_chains.get(sym.qualified_name.as_str())
-                {
-                    Arc::from(sym.qualified_name.as_str())
-                } else {
-                    Arc::from(canonical)
-                };
-                // A Python redefinition, a Rust impl of two traits, or a local
-                // function of the same name in two different functions are not
-                // siblings of one id.
-                if overloads_by_signature
-                    && matches!(sym.kind, SymbolKind::Function | SymbolKind::Method)
-                    && callable_names.get(sym.qualified_name.as_str()) > Some(&1)
-                    && !file_identities.insert((
-                        sym.qualified_name.as_str(),
-                        Self::innermost_container(ext, sym),
-                    ))
-                {
-                    self.shared_identities
-                        .insert((ext.file_path.clone(), sym.qualified_name.clone()));
-                }
-                self.symbol_index
-                    .entry(sym.name.clone())
-                    .or_default()
-                    .push((
-                        ext.file_path.clone(),
-                        sym.kind,
-                        family,
-                        Arc::clone(&identity),
-                    ));
-                // A Swift property lives in the same per-type member index as a
-                // method, under its own key (`property_member`), so the one
-                // lookup machinery — typed receiver, implicit self, the
-                // supertype walk — serves both without a call ever meeting a
-                // property or a read ever mistaking one for the other. An enum
-                // case shares `Field` but is spelled and called like a method,
-                // so it keeps the plain key.
-                if sym.kind == SymbolKind::Method
-                    || Self::is_swift_member_property(family, sym.kind)
-                {
-                    if let Some(type_name) = sym
-                        .parent_symbol
-                        .as_deref()
-                        .and_then(|parent| parent.rsplit("::").next())
-                        .map(|tail| {
-                            if family == LangFamily::CStyle {
-                                tail.rsplit('.').next().unwrap_or(tail)
-                            } else {
-                                tail
-                            }
-                        })
-                    {
-                        let member = if sym.is_member_property() {
-                            Self::property_member(&sym.name)
-                        } else {
-                            sym.name.clone()
-                        };
-                        self.type_methods
-                            .entry((family, type_name.to_string(), member))
-                            .or_default()
-                            .push((ext.file_path.clone(), sym.qualified_name.clone()));
-                    }
-                }
-                if let Some(written) = &sym.return_type {
-                    self.return_types.insert(
-                        (ext.file_path.clone(), sym.qualified_name.clone()),
-                        written.clone(),
-                    );
-                }
-                self.symbol_index
-                    .entry(sym.qualified_name.clone())
-                    .or_default()
-                    .push((
-                        ext.file_path.clone(),
-                        sym.kind,
-                        family,
-                        Arc::clone(&identity),
-                    ));
-                // A bare spelling is only an identity when exactly one declaration
-                // owns it. Every global candidate separately retains its full identity.
-                self.qualified_names
-                    .entry((ext.file_path.clone(), sym.name.clone()))
-                    .and_modify(|known| {
-                        if known.as_deref() != Some(identity.as_ref()) {
-                            *known = None;
-                        }
-                    })
-                    .or_insert_with(|| Some(Arc::clone(&identity)));
-                // Parent links are keyed by full graph identity.
-                let parent = self
-                    .symbol_parents
-                    .entry((ext.file_path.clone(), sym.qualified_name.clone()))
-                    .or_insert_with(|| {
-                        sym.parent_symbol
-                            .clone()
-                            .unwrap_or_else(|| ext.file_path.clone())
-                    })
-                    .clone();
-                self.scope_children
-                    .entry((ext.file_path.clone(), parent, sym.name.clone()))
-                    .or_default()
-                    .push((sym.kind, Arc::clone(&identity)));
-                // The markup/stylesheet namespace, kept out of the rungs above.
-                if matches!(sym.kind, SymbolKind::MarkupAnchor | SymbolKind::StyleRule) {
-                    let declaring = self.selector_symbols.entry(sym.name.clone()).or_default();
-                    if !declaring.iter().any(|known| known.file == ext.file_path) {
-                        declaring.push(SelectorDeclaration {
-                            file: ext.file_path.clone(),
-                            in_global_sheet: is_global_stylesheet(&ext.language),
-                        });
-                    }
-                }
-                file_syms.push(sym.name.clone());
-            }
-            if family == LangFamily::CStyle {
-                for qname in &ext.tu_private_statics {
-                    let identity =
-                        devmap_extract::model::cfg_canonical(qname.as_str(), &file_names);
-                    self.unexported_symbols
-                        .insert((ext.file_path.clone(), identity.to_string()));
-                }
-                // C++ anonymous-namespace declarations (`namespace { ... }`) in
-                // non-header translation units have internal linkage and must
-                // never bind cross-file via `UniqueGlobal` or `import_bindings`.
-                if !ext.cpp_namespace_scopes.is_empty()
-                    && !cpp_using::is_cpp_header_file(&ext.file_path)
-                {
-                    for sym in &ext.symbols {
-                        if sym.kind != SymbolKind::File
-                            && ext
-                                .cpp_namespace_at(sym.span.start_byte)
-                                .is_some_and(|scope| {
-                                    scope.is_anonymous || scope.path.iter().any(|seg| seg == "anon")
-                                })
-                        {
-                            let identity = devmap_extract::model::cfg_canonical(
-                                sym.qualified_name.as_str(),
-                                &file_names,
-                            );
-                            self.unexported_symbols
-                                .insert((ext.file_path.clone(), identity.to_string()));
-                        }
-                    }
+                if matches!(sym.kind, SymbolKind::Function | SymbolKind::Method) {
+                    *callable_names
+                        .entry(sym.qualified_name.as_str())
+                        .or_default() += 1;
                 }
             }
-            self.file_symbols.insert(ext.file_path.clone(), file_syms);
-            self.index_entry_names(ext);
-            for (scope, local) in &ext.scope_locals {
-                if local.starts_with(|c: char| c.is_ascii_uppercase()) {
-                    self.uppercase_local_names
-                        .insert((ext.file_path.clone(), local.clone()));
-                }
-                self.scope_locals
-                    .insert((ext.file_path.clone(), scope.clone(), local.clone()));
-            }
-            if LangFamily::from_lang(&ext.language) == LangFamily::JsTs
-                && ext
-                    .exports
+        }
+        let mut file_identities: BTreeSet<(&str, Option<&str>)> = BTreeSet::new();
+        let file_names: BTreeSet<&str> = ext
+            .symbols
+            .iter()
+            .map(|symbol| symbol.qualified_name.as_str())
+            .collect();
+        let rust_scope =
+            (ext.language == "rust").then(|| super::rust_site_scope::RustFileScope::build(ext));
+        let sym_chains: BTreeMap<&str, Vec<String>> = rust_scope
+            .as_ref()
+            .map(|scope| {
+                ext.symbols
                     .iter()
-                    .any(|export| export.exported_name == "*" && export.module_specifier.is_some())
-            {
-                self.star_export_files.insert(ext.file_path.clone());
-            }
-            for (owner, target) in &ext.rust_deref_targets {
-                self.rust_deref_targets
-                    .entry(owner.clone())
-                    .and_modify(|known| {
-                        if known.as_deref() != Some(target.as_str()) {
-                            *known = None;
-                        }
-                    })
-                    .or_insert_with(|| Some(target.clone()));
-            }
-            if !ext.rust_blanket_impl_params.is_empty() {
-                for sym in ext
-                    .symbols
-                    .iter()
-                    .filter(|sym| sym.kind == SymbolKind::Method)
-                {
-                    let blanket = sym
-                        .parent_symbol
-                        .as_deref()
-                        .and_then(|parent| parent.rsplit("::").next())
-                        .is_some_and(|owner| {
-                            ext.rust_blanket_impl_params.iter().any(|p| p == owner)
-                        });
-                    if blanket {
-                        let hit = (ext.file_path.clone(), sym.qualified_name.clone());
-                        let hits = self
-                            .rust_blanket_methods
-                            .entry(sym.name.clone())
-                            .or_default();
-                        if !hits.contains(&hit) {
-                            hits.push(hit);
-                        }
-                    }
-                }
-            }
-            if let Some(scope) = rust_scope {
-                if !scope.is_known() {
-                    self.rust_interim_files
-                        .insert(ext.file_path.clone(), "rust_scope_facts_missing");
-                } else if let Some(facts) = ext.rust_scope_facts.as_ref() {
-                    if !facts.method_impls.is_empty() {
-                        self.rust_impl_row_files.insert(ext.file_path.clone());
-                        let by_span: BTreeMap<(usize, usize), &str> = ext
-                            .symbols
-                            .iter()
-                            .filter(|sym| sym.kind == SymbolKind::Method)
-                            .map(|sym| {
-                                (
-                                    (sym.span.start_byte, sym.span.end_byte),
-                                    sym.qualified_name.as_str(),
-                                )
-                            })
-                            .collect();
-                        for impl_entry in &facts.method_impls {
-                            let tail = impl_entry
-                                .owner
-                                .rsplit("::")
-                                .next()
-                                .unwrap_or(&impl_entry.owner)
-                                .to_string();
-                            let symbol = by_span
-                                .get(&(impl_entry.span.start_byte, impl_entry.span.end_byte))
-                                .copied()
-                                .unwrap_or("")
-                                .to_string();
-                            self.rust_method_impls
-                                .entry((
-                                    ext.file_path.clone(),
-                                    tail,
-                                    impl_entry.method_name.clone(),
-                                ))
-                                .or_default()
-                                .push(super::rust_site_scope::RustImplRecord {
-                                    owner: impl_entry.owner.clone(),
-                                    symbol,
-                                    kind: impl_entry.kind.clone(),
-                                    module: impl_entry.module.clone(),
-                                    specialized: impl_entry.specialized,
-                                });
-                        }
-                    }
-                }
-                for sym in &ext.symbols {
-                    if scope.is_under_cfg(sym.span.start_byte) {
-                        self.rust_cfg_bodies
-                            .insert((ext.file_path.clone(), sym.qualified_name.clone()));
-                    }
-                }
-                self.rust_site_scope.insert(ext.file_path.clone(), scope);
-            }
-            if !ext.rust_inline_modules.is_empty() {
-                self.rust_inline_modules.insert(
-                    ext.file_path.clone(),
-                    ext.rust_inline_modules.iter().cloned().collect(),
-                );
-            }
-            if let Some(pkg) = ext.go_package.as_deref().filter(|pkg| !pkg.is_empty()) {
-                self.go_package_by_file
-                    .insert(ext.file_path.clone(), pkg.to_string());
-                if ext.go_build_constrained {
-                    self.go_constrained_files.insert(ext.file_path.clone());
-                }
-                // X45. The package block, indexed. `parent_symbol` is the
-                // extractor's own answer for "what declares this", and a
-                // file-level parent is exactly what Go puts in the package
-                // block; a method's parent is its type, and no bare name
-                // reaches one.
-                let dir = Self::parent_dir(&ext.file_path);
-                for sym in &ext.symbols {
-                    if sym.kind == SymbolKind::File {
-                        continue;
-                    }
-                    let file_level = sym
-                        .parent_symbol
-                        .as_deref()
-                        .is_none_or(|parent| parent == ext.file_path);
-                    if !file_level {
-                        continue;
-                    }
-                    self.go_package_symbols
-                        .entry((dir.clone(), pkg.to_string(), sym.name.clone()))
-                        .or_default()
-                        .push((ext.file_path.clone(), sym.qualified_name.clone(), sym.kind));
-                }
-                for sym in &ext.symbols {
-                    if sym.kind == SymbolKind::Method && Self::go_name_is_unexported(&sym.name) {
-                        self.go_package_methods
-                            .entry((dir.clone(), pkg.to_string(), sym.name.clone()))
-                            .or_default()
-                            .push((ext.file_path.clone(), sym.qualified_name.clone()));
-                    }
-                }
-                self.go_model.index(ext, &dir, pkg);
-                for name in ext.go_member_names.iter().flatten() {
-                    self.go_package_member_vetoes.insert((
-                        dir.clone(),
-                        pkg.to_string(),
-                        name.clone(),
-                    ));
-                }
-            }
-            // Keyed on the directory, not the package clause: a file that
-            // failed to parse has no clause to key on, and it may belong to
-            // any package in its directory.
-            // A `Partial` parse vouches only because its extraction vetoes every
-            // unexported token in the file (see `go_unexported_tokens`); every
-            // other non-clean outcome contributed no member list worth trusting.
-            if ext.parse_outcome.may_have_lost_declarations() {
-                self.declaration_loss_scopes.insert(ext.file_path.clone());
-                if ext.file_path.ends_with(".go") {
-                    self.declaration_loss_scopes
-                        .insert(format!("go:{}", Self::parent_dir(&ext.file_path)));
-                }
-            }
-            if ext.file_path.ends_with(".go")
-                && (!matches!(
-                    ext.parse_outcome,
-                    ParseOutcome::Clean | ParseOutcome::Partial { .. }
-                ) || ext.go_member_names.is_none())
-            {
-                self.go_package_dirs_unvouched
-                    .insert(Self::parent_dir(&ext.file_path));
-            }
-            self.swift_type_aliases
-                .extend(ext.swift_type_aliases.iter().cloned());
-            if family == LangFamily::Swift {
-                // A generic parameter's declaration is a `Type` reference like
-                // any other: `id<Item>(_ x: Item) -> Item` has one for the
-                // clause, one for the parameter and one for the return, and
-                // `Box<Element>` has one on the type itself. What tells a
-                // parameter from a named type is therefore how many unassigned
-                // mentions a callable makes of the name (a lone one is the
-                // return type) and whether the owner type mentions it outside
-                // any member. Counted here so the resolver reads one fact.
-                let type_identities: BTreeSet<&str> = ext
-                    .symbols
-                    .iter()
-                    .filter(|sym| {
-                        matches!(
-                            sym.kind,
-                            SymbolKind::Class
-                                | SymbolKind::Struct
-                                | SymbolKind::Enum
-                                | SymbolKind::Interface
+                    .map(|sym| {
+                        (
+                            sym.qualified_name.as_str(),
+                            scope.inline_chain_at(sym.span.start_byte),
                         )
                     })
-                    .map(|sym| sym.qualified_name.as_str())
-                    .collect();
-                for reference in &ext.references {
-                    if reference.kind != ReferenceKind::Type {
-                        continue;
-                    }
-                    if let (Some(owner), None) = (
-                        reference.enclosing_symbol.as_deref(),
-                        reference.assigned_to.as_deref(),
-                    ) {
-                        let written = reference
-                            .name
-                            .rsplit('.')
-                            .next()
-                            .unwrap_or(&reference.name)
-                            .to_string();
-                        if type_identities.contains(owner) {
-                            let bare = owner.rsplit("::").next().unwrap_or(owner);
-                            let bare = bare.rsplit('.').next().unwrap_or(bare);
-                            self.swift_type_header_mentions
-                                .insert((bare.to_string(), written.clone()));
+                    .collect()
+            })
+            .unwrap_or_default();
+        for sym in &ext.symbols {
+            journal.declared_symbol_names.insert(sym.name.clone());
+            if matches!(sym.kind, SymbolKind::Class | SymbolKind::Struct) {
+                journal.declared_type_names.insert(sym.name.clone());
+            }
+            if family == LangFamily::Rust {
+                if let Some(signature) = &sym.signature {
+                    self.rust_signatures.insert(
+                        (ext.file_path.clone(), sym.qualified_name.clone()),
+                        signature.clone(),
+                    );
+                }
+            }
+            if !sym.is_exported
+                && Self::visibility_is_enforced(family)
+                && (family != LangFamily::JsTs || Self::is_js_module(ext))
+            {
+                self.unexported_symbols
+                    .insert((ext.file_path.clone(), sym.qualified_name.clone()));
+            }
+            // A later `#[cfg]` copy is `base@<start>`. Callers of the bare
+            // name still mean the one function, so the lookup identity is
+            // the base when that base is also declared in the same module
+            // chain. Distinct inline modules keep their own identity.
+            let canonical =
+                devmap_extract::model::cfg_canonical(sym.qualified_name.as_str(), &file_names);
+            let identity: Arc<str> = if canonical != sym.qualified_name
+                && !sym_chains.is_empty()
+                && sym_chains.get(canonical) != sym_chains.get(sym.qualified_name.as_str())
+            {
+                Arc::from(sym.qualified_name.as_str())
+            } else {
+                Arc::from(canonical)
+            };
+            // A Python redefinition, a Rust impl of two traits, or a local
+            // function of the same name in two different functions are not
+            // siblings of one id.
+            if overloads_by_signature
+                && matches!(sym.kind, SymbolKind::Function | SymbolKind::Method)
+                && callable_names.get(sym.qualified_name.as_str()) > Some(&1)
+                && !file_identities.insert((
+                    sym.qualified_name.as_str(),
+                    Self::innermost_container(ext, sym),
+                ))
+            {
+                self.shared_identities
+                    .insert((ext.file_path.clone(), sym.qualified_name.clone()));
+            }
+            journal.symbol_index_keys.insert(sym.name.clone());
+            self.symbol_index
+                .entry(sym.name.clone())
+                .or_default()
+                .push((
+                    ext.file_path.clone(),
+                    sym.kind,
+                    family,
+                    Arc::clone(&identity),
+                ));
+            if sym.kind == SymbolKind::Method || Self::is_swift_member_property(family, sym.kind) {
+                if let Some(type_name) = sym
+                    .parent_symbol
+                    .as_deref()
+                    .and_then(|parent| parent.rsplit("::").next())
+                    .map(|tail| {
+                        if family == LangFamily::CStyle {
+                            tail.rsplit('.').next().unwrap_or(tail)
+                        } else {
+                            tail
                         }
-                        *self
-                            .swift_unassigned_type_mentions
-                            .entry((ext.file_path.clone(), owner.to_string(), written))
-                            .or_insert(0) += 1;
+                    })
+                {
+                    let member = if sym.is_member_property() {
+                        Self::property_member(&sym.name)
+                    } else {
+                        sym.name.clone()
+                    };
+                    let tm_key = (family, type_name.to_string(), member);
+                    journal.type_methods_keys.insert(tm_key.clone());
+                    self.type_methods
+                        .entry(tm_key)
+                        .or_default()
+                        .push((ext.file_path.clone(), sym.qualified_name.clone()));
+                }
+            }
+            if let Some(written) = &sym.return_type {
+                self.return_types.insert(
+                    (ext.file_path.clone(), sym.qualified_name.clone()),
+                    written.clone(),
+                );
+            }
+            journal.symbol_index_keys.insert(sym.qualified_name.clone());
+            self.symbol_index
+                .entry(sym.qualified_name.clone())
+                .or_default()
+                .push((
+                    ext.file_path.clone(),
+                    sym.kind,
+                    family,
+                    Arc::clone(&identity),
+                ));
+            // A bare spelling is only an identity when exactly one declaration
+            // owns it. Every global candidate separately retains its full identity.
+            self.qualified_names
+                .entry((ext.file_path.clone(), sym.name.clone()))
+                .and_modify(|known| {
+                    if known.as_deref() != Some(identity.as_ref()) {
+                        *known = None;
+                    }
+                })
+                .or_insert_with(|| Some(Arc::clone(&identity)));
+            // Parent links are keyed by full graph identity.
+            let parent = self
+                .symbol_parents
+                .entry((ext.file_path.clone(), sym.qualified_name.clone()))
+                .or_insert_with(|| {
+                    sym.parent_symbol
+                        .clone()
+                        .unwrap_or_else(|| ext.file_path.clone())
+                })
+                .clone();
+            self.scope_children
+                .entry((ext.file_path.clone(), parent, sym.name.clone()))
+                .or_default()
+                .push((sym.kind, Arc::clone(&identity)));
+            // The markup/stylesheet namespace, kept out of the rungs above.
+            if matches!(sym.kind, SymbolKind::MarkupAnchor | SymbolKind::StyleRule) {
+                journal.selector_keys.insert(sym.name.clone());
+                let declaring = self.selector_symbols.entry(sym.name.clone()).or_default();
+                if !declaring.iter().any(|known| known.file == ext.file_path) {
+                    declaring.push(SelectorDeclaration {
+                        file: ext.file_path.clone(),
+                        in_global_sheet: is_global_stylesheet(&ext.language),
+                    });
+                }
+            }
+            file_syms.push(sym.name.clone());
+        }
+        if family == LangFamily::CStyle {
+            for qname in &ext.tu_private_statics {
+                let identity = devmap_extract::model::cfg_canonical(qname.as_str(), &file_names);
+                self.unexported_symbols
+                    .insert((ext.file_path.clone(), identity.to_string()));
+            }
+            // C++ anonymous-namespace declarations (`namespace { ... }`) in
+            // non-header translation units have internal linkage and must
+            // never bind cross-file via `UniqueGlobal` or `import_bindings`.
+            if !ext.cpp_namespace_scopes.is_empty()
+                && !cpp_using::is_cpp_header_file(&ext.file_path)
+            {
+                for sym in &ext.symbols {
+                    if sym.kind != SymbolKind::File
+                        && ext
+                            .cpp_namespace_at(sym.span.start_byte)
+                            .is_some_and(|scope| {
+                                scope.is_anonymous || scope.path.iter().any(|seg| seg == "anon")
+                            })
+                    {
+                        let identity = devmap_extract::model::cfg_canonical(
+                            sym.qualified_name.as_str(),
+                            &file_names,
+                        );
+                        self.unexported_symbols
+                            .insert((ext.file_path.clone(), identity.to_string()));
                     }
                 }
             }
-            if let Some(package) = ext.jvm_package.as_deref() {
-                self.jvm_package_by_file
-                    .insert(ext.file_path.clone(), package.to_string());
-                for sym in &ext.symbols {
-                    if sym.kind != SymbolKind::File {
-                        self.jvm_package_symbols
-                            .entry((package.to_string(), sym.name.clone()))
-                            .or_default()
-                            .insert(ext.file_path.clone());
+        }
+        self.file_symbols.insert(ext.file_path.clone(), file_syms);
+        for symbol in ext.metal_entry_points() {
+            journal.entry_name_keys.insert(symbol.name.clone());
+        }
+        self.index_entry_names(ext);
+        for (scope, local) in &ext.scope_locals {
+            if local.starts_with(|c: char| c.is_ascii_uppercase()) {
+                journal.pass1_uppercase_locals.insert(local.clone());
+                self.uppercase_local_names
+                    .insert((ext.file_path.clone(), local.clone()));
+            }
+            self.scope_locals
+                .insert((ext.file_path.clone(), scope.clone(), local.clone()));
+        }
+        if family == LangFamily::JsTs
+            && ext
+                .exports
+                .iter()
+                .any(|export| export.exported_name == "*" && export.module_specifier.is_some())
+        {
+            self.star_export_files.insert(ext.file_path.clone());
+        }
+        for (owner, target) in &ext.rust_deref_targets {
+            journal.rust_deref_owners.insert(owner.clone());
+            let by_file = self
+                .incremental
+                .rust_deref_by_owner
+                .entry(owner.clone())
+                .or_default();
+            by_file.insert(ext.file_path.clone(), target.clone());
+            self.rust_deref_targets
+                .entry(owner.clone())
+                .and_modify(|known| {
+                    if known.as_deref() != Some(target.as_str()) {
+                        *known = None;
+                    }
+                })
+                .or_insert_with(|| Some(target.clone()));
+        }
+        if !ext.rust_blanket_impl_params.is_empty() {
+            for sym in ext
+                .symbols
+                .iter()
+                .filter(|sym| sym.kind == SymbolKind::Method)
+            {
+                let blanket = sym
+                    .parent_symbol
+                    .as_deref()
+                    .and_then(|parent| parent.rsplit("::").next())
+                    .is_some_and(|owner| ext.rust_blanket_impl_params.iter().any(|p| p == owner));
+                if blanket {
+                    journal.rust_blanket_keys.insert(sym.name.clone());
+                    let hit = (ext.file_path.clone(), sym.qualified_name.clone());
+                    let hits = self
+                        .rust_blanket_methods
+                        .entry(sym.name.clone())
+                        .or_default();
+                    if !hits.contains(&hit) {
+                        hits.push(hit);
                     }
                 }
+            }
+        }
+        if let Some(scope) = rust_scope {
+            if !scope.is_known() {
+                self.rust_interim_files
+                    .insert(ext.file_path.clone(), "rust_scope_facts_missing");
+            } else if let Some(facts) = ext.rust_scope_facts.as_ref() {
+                if !facts.method_impls.is_empty() {
+                    self.rust_impl_row_files.insert(ext.file_path.clone());
+                    let by_span: BTreeMap<(usize, usize), &str> = ext
+                        .symbols
+                        .iter()
+                        .filter(|sym| sym.kind == SymbolKind::Method)
+                        .map(|sym| {
+                            (
+                                (sym.span.start_byte, sym.span.end_byte),
+                                sym.qualified_name.as_str(),
+                            )
+                        })
+                        .collect();
+                    for impl_entry in &facts.method_impls {
+                        let tail = impl_entry
+                            .owner
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or(&impl_entry.owner)
+                            .to_string();
+                        let symbol = by_span
+                            .get(&(impl_entry.span.start_byte, impl_entry.span.end_byte))
+                            .copied()
+                            .unwrap_or("")
+                            .to_string();
+                        self.rust_method_impls
+                            .entry((ext.file_path.clone(), tail, impl_entry.method_name.clone()))
+                            .or_default()
+                            .push(super::rust_site_scope::RustImplRecord {
+                                owner: impl_entry.owner.clone(),
+                                symbol,
+                                kind: impl_entry.kind.clone(),
+                                module: impl_entry.module.clone(),
+                                specialized: impl_entry.specialized,
+                            });
+                    }
+                }
+            }
+            for sym in &ext.symbols {
+                if scope.is_under_cfg(sym.span.start_byte) {
+                    self.rust_cfg_bodies
+                        .insert((ext.file_path.clone(), sym.qualified_name.clone()));
+                }
+            }
+            self.rust_site_scope.insert(ext.file_path.clone(), scope);
+        }
+        if !ext.rust_inline_modules.is_empty() {
+            self.rust_inline_modules.insert(
+                ext.file_path.clone(),
+                ext.rust_inline_modules.iter().cloned().collect(),
+            );
+        }
+        if let Some(pkg) = ext.go_package.as_deref().filter(|pkg| !pkg.is_empty()) {
+            self.go_package_by_file
+                .insert(ext.file_path.clone(), pkg.to_string());
+            if ext.go_build_constrained {
+                self.go_constrained_files.insert(ext.file_path.clone());
+            }
+            let dir = Self::parent_dir(&ext.file_path);
+            journal.go_package = Some((dir.clone(), pkg.to_string()));
+            for sym in &ext.symbols {
+                if sym.kind == SymbolKind::File {
+                    continue;
+                }
+                let file_level = sym
+                    .parent_symbol
+                    .as_deref()
+                    .is_none_or(|parent| parent == ext.file_path);
+                if !file_level {
+                    continue;
+                }
+                let key = (dir.clone(), pkg.to_string(), sym.name.clone());
+                journal.go_pkg_sym_keys.insert(key.clone());
+                self.go_package_symbols.entry(key).or_default().push((
+                    ext.file_path.clone(),
+                    sym.qualified_name.clone(),
+                    sym.kind,
+                ));
+            }
+            for sym in &ext.symbols {
+                if sym.kind == SymbolKind::Method && Self::go_name_is_unexported(&sym.name) {
+                    let key = (dir.clone(), pkg.to_string(), sym.name.clone());
+                    journal.go_pkg_method_keys.insert(key.clone());
+                    self.go_package_methods
+                        .entry(key)
+                        .or_default()
+                        .push((ext.file_path.clone(), sym.qualified_name.clone()));
+                }
+            }
+            self.go_model.index(ext, &dir, pkg);
+            for name in ext.go_member_names.iter().flatten() {
+                let key = (dir.clone(), pkg.to_string(), name.clone());
+                if journal.go_member_vetoes.insert(key.clone()) {
+                    super::incremental::inc_refcount(
+                        &mut self.incremental.go_member_veto_counts,
+                        &mut self.go_package_member_vetoes,
+                        key,
+                    );
+                }
+            }
+        }
+        if ext.parse_outcome.may_have_lost_declarations() {
+            self.declaration_loss_scopes.insert(ext.file_path.clone());
+            if ext.file_path.ends_with(".go") {
+                let go_dir = format!("go:{}", Self::parent_dir(&ext.file_path));
+                journal.decl_loss_go_dir = Some(go_dir.clone());
+                super::incremental::inc_refcount(
+                    &mut self.incremental.decl_loss_go_dir_counts,
+                    &mut self.declaration_loss_scopes,
+                    go_dir,
+                );
+            }
+        }
+        if ext.file_path.ends_with(".go")
+            && (!matches!(
+                ext.parse_outcome,
+                ParseOutcome::Clean | ParseOutcome::Partial { .. }
+            ) || ext.go_member_names.is_none())
+        {
+            let dir = Self::parent_dir(&ext.file_path);
+            journal.go_unvouched_dir = Some(dir.clone());
+            super::incremental::inc_refcount(
+                &mut self.incremental.go_unvouched_dir_counts,
+                &mut self.go_package_dirs_unvouched,
+                dir,
+            );
+        }
+        for alias in &ext.swift_type_aliases {
+            if journal.swift_type_aliases.insert(alias.clone()) {
+                super::incremental::inc_refcount(
+                    &mut self.incremental.swift_type_alias_counts,
+                    &mut self.swift_type_aliases,
+                    alias.clone(),
+                );
+            }
+        }
+        if family == LangFamily::Swift {
+            let type_identities: BTreeSet<&str> = ext
+                .symbols
+                .iter()
+                .filter(|sym| {
+                    matches!(
+                        sym.kind,
+                        SymbolKind::Class
+                            | SymbolKind::Struct
+                            | SymbolKind::Enum
+                            | SymbolKind::Interface
+                    )
+                })
+                .map(|sym| sym.qualified_name.as_str())
+                .collect();
+            for reference in &ext.references {
+                if reference.kind != ReferenceKind::Type {
+                    continue;
+                }
+                if let (Some(owner), None) = (
+                    reference.enclosing_symbol.as_deref(),
+                    reference.assigned_to.as_deref(),
+                ) {
+                    let written = reference
+                        .name
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(&reference.name)
+                        .to_string();
+                    if type_identities.contains(owner) {
+                        let bare = owner.rsplit("::").next().unwrap_or(owner);
+                        let bare = bare.rsplit('.').next().unwrap_or(bare);
+                        let key = (bare.to_string(), written.clone());
+                        if journal.swift_type_header_mentions.insert(key.clone()) {
+                            super::incremental::inc_refcount(
+                                &mut self.incremental.swift_type_header_counts,
+                                &mut self.swift_type_header_mentions,
+                                key,
+                            );
+                        }
+                    }
+                    *self
+                        .swift_unassigned_type_mentions
+                        .entry((ext.file_path.clone(), owner.to_string(), written))
+                        .or_insert(0) += 1;
+                }
+            }
+        }
+        if let Some(package) = ext.jvm_package.as_deref() {
+            self.jvm_package_by_file
+                .insert(ext.file_path.clone(), package.to_string());
+            for sym in &ext.symbols {
+                if sym.kind != SymbolKind::File {
+                    let key = (package.to_string(), sym.name.clone());
+                    journal.jvm_pkg_sym_keys.insert(key.clone());
+                    self.jvm_package_symbols
+                        .entry(key)
+                        .or_default()
+                        .insert(ext.file_path.clone());
+                }
+            }
+            if index_jvm {
+                if let Some(package) = Package::new(package) {
+                    self.index_jvm_decls(ext, &package);
+                }
+            }
+        } else if ext.language == "java" && index_jvm {
+            // No `package` header: the Java unnamed package. Its types are
+            // reachable by simple name from the same package, and by no import.
+            self.index_jvm_decls(ext, &Package::unnamed());
+        }
+        if ext.language == "swift" {
+            let modules = self.swift_modules_of(&ext.file_path);
+            if !modules.is_empty() {
+                journal.swift_modules = modules.clone();
+                self.swift_module_by_file
+                    .insert(ext.file_path.clone(), modules.clone());
+                for module in &modules {
+                    self.swift_module_files
+                        .entry(module.clone())
+                        .or_default()
+                        .insert(ext.file_path.clone());
+                    for sym in &ext.symbols {
+                        if sym.kind == SymbolKind::File {
+                            continue;
+                        }
+                        let file_level = sym
+                            .parent_symbol
+                            .as_deref()
+                            .is_none_or(|parent| parent == ext.file_path);
+                        if !file_level || !sym.is_exported {
+                            continue;
+                        }
+                        let key = (module.clone(), sym.name.clone());
+                        journal.swift_module_sym_keys.insert(key.clone());
+                        self.swift_module_symbols.entry(key).or_default().push((
+                            ext.file_path.clone(),
+                            sym.qualified_name.clone(),
+                            sym.kind,
+                        ));
+                    }
+                }
+            }
+        }
+        self.incremental
+            .file_journals
+            .insert(ext.file_path.clone(), journal);
+    }
+
+    pub(super) fn rebuild_jvm_tables(&mut self, extractions: &[Extraction]) {
+        self.clear_jvm_tables();
+        let jvm_symbols: usize = extractions
+            .iter()
+            .filter(|ext| ext.jvm_package.is_some() || ext.language == "java")
+            .map(|ext| ext.symbols.len())
+            .sum();
+        self.jvm_decl_rows.reserve(jvm_symbols);
+        self.jvm_decl_by_fqn.reserve(jvm_symbols);
+        self.jvm_members.reserve(jvm_symbols);
+        for ext in extractions {
+            if let Some(package) = ext.jvm_package.as_deref() {
                 if let Some(package) = Package::new(package) {
                     self.index_jvm_decls(ext, &package);
                 }
             } else if ext.language == "java" {
-                // No `package` header: the Java unnamed package. Its types are
-                // reachable by simple name from the same package, and by no import.
                 self.index_jvm_decls(ext, &Package::unnamed());
             }
-            if ext.language == "swift" {
-                let modules = self.swift_modules_of(&ext.file_path);
-                if !modules.is_empty() {
-                    self.swift_module_by_file
-                        .insert(ext.file_path.clone(), modules.clone());
-                    for module in &modules {
-                        self.swift_module_files
-                            .entry(module.clone())
-                            .or_default()
-                            .insert(ext.file_path.clone());
-                        for sym in &ext.symbols {
-                            if sym.kind == SymbolKind::File {
-                                continue;
-                            }
-                            let file_level = sym
-                                .parent_symbol
-                                .as_deref()
-                                .is_none_or(|parent| parent == ext.file_path);
-                            if !file_level {
-                                continue;
-                            }
-                            // `private` and `fileprivate` — the two levels Swift's
-                            // `is_exported` answers false for — confine a name to
-                            // its own file, so neither a sibling of the module nor
-                            // an importer can bind it. Indexing one anyway let
-                            // `import ChronosCore` put `DialDrag.swift`'s private
-                            // `forwardSpan` in scope for an app file whose struct
-                            // declares its own, and the struct's method — the real
-                            // target — was published dead (the audit's Swift row).
-                            // Same-file references never consult this index.
-                            if !sym.is_exported {
-                                continue;
-                            }
-                            self.swift_module_symbols
-                                .entry((module.clone(), sym.name.clone()))
-                                .or_default()
-                                .push((
-                                    ext.file_path.clone(),
-                                    sym.qualified_name.clone(),
-                                    sym.kind,
-                                ));
-                        }
-                    }
-                }
-            }
         }
-        self.drop_kotlin_aliases_shadowing_a_declaration();
+    }
 
-        // Group the indexed files by directory once, now that `file_symbols`
-        // holds the complete set and before pass two asks the first "what is in
-        // this directory" question. Built into a local because the loop borrows
-        // `file_symbols` for the whole walk.
-        //
-        // Each group comes out ascending — `BTreeMap::keys` yields sorted keys
-        // and the push preserves that — but the sort is explicit rather than
-        // inherited, so the ordering `go_files_in_dir` and
-        // `files_in_dir_with_extensions` promise survives a change of source.
-        let mut files_by_dir: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for path in self.file_symbols.keys() {
-            files_by_dir
-                .entry(Self::parent_dir(path))
-                .or_default()
-                .push(path.clone());
-        }
-        for files in files_by_dir.values_mut() {
-            files.sort();
-        }
-        self.files_by_dir = files_by_dir;
-        let mut py_files_by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for path in self
-            .file_symbols
-            .keys()
-            .filter(|path| path.ends_with(".py"))
-        {
-            let name = path.rsplit('/').next().unwrap_or(path);
-            py_files_by_name
-                .entry(name.to_string())
-                .or_default()
-                .push(path.clone());
-        }
-        self.py_files_by_name = py_files_by_name;
+    pub(super) fn rebuild_py_package_parents(&mut self) {
         let mut py_package_parents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for path in self.file_symbols.keys() {
             let Some(package_dir) = path.strip_suffix("/__init__.py") else {
@@ -724,11 +731,9 @@ impl Resolver {
             }
         }
         self.py_package_parents = py_package_parents;
+    }
 
-        // Which crate each indexed `src/lib.rs` or `src/main.rs` is the root
-        // of, keyed by the name a `use` would spell. Built here for the same
-        // reason `files_by_dir` is: `file_symbols` is complete and pass two is
-        // about to start asking.
+    pub(super) fn rebuild_rust_crate_roots(&mut self) {
         let mut rust_crate_roots: BTreeMap<String, Option<String>> = BTreeMap::new();
         for path in self.file_symbols.keys() {
             let Some(src_root) = path
@@ -748,9 +753,6 @@ impl Resolver {
             let root = src_root.to_string();
             Self::claim_rust_crate_name(&mut rust_crate_roots, name, root);
         }
-        // The target roots a manifest places by hand. Only indexed ones: a
-        // path the manifest names that is not in the corpus is the manifest
-        // pass's refusal row, not a root to resolve against.
         let mut declared_roots: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut declared_libs: BTreeMap<String, String> = BTreeMap::new();
         let mut shared_lib_dirs: BTreeSet<String> = BTreeSet::new();
@@ -776,13 +778,6 @@ impl Resolver {
                 }
             }
         }
-        // The names a manifest gives its roots. A package whose library is
-        // `[lib] name = "xlib"` is spelled `use xlib::…` by every caller, and
-        // its directory name is no help (GitPulse: `src-tauri`, package
-        // `gitpulse`, lib `gitpulse_lib`). Only where the crate's own root
-        // file is indexed. Two manifests claiming one name abstain, as two
-        // directories do; a manifest's name outranks a directory's guess at
-        // one, which is a convention and not a declaration.
         let mut manifest_claims: BTreeMap<String, Option<String>> = BTreeMap::new();
         for manifest in &self.rust_manifest_crates {
             let src_root = match &manifest.lib_path {
@@ -805,8 +800,6 @@ impl Resolver {
                 }
             };
             for name in &manifest.names {
-                // Two libraries rooted in one directory: the directory cannot
-                // say which root a name means.
                 if shared_lib_dirs.contains(&src_root) {
                     manifest_claims.insert(name.clone(), None);
                     continue;
@@ -821,10 +814,34 @@ impl Resolver {
         self.rust_crate_roots = rust_crate_roots;
         self.rust_declared_roots = declared_roots;
         self.rust_declared_libs = declared_libs;
-        self.index_cpp_extractions(extractions);
-        self.index_csharp_extractions(extractions);
-        // Python packages this corpus indexes, by the name an absolute import
-        // would spell: every directory holding an indexed `__init__.py`.
+    }
+
+    pub(super) fn rebuild_rust_and_reexport_tables(&mut self, extractions: &[Extraction]) {
+        self.rust_module_graph = super::rust_site_scope::RustModuleGraph::build(
+            extractions,
+            &self.rust_manifest_crates,
+            &self.rust_site_scope,
+        );
+        self.rust_restricted_claims = Self::collect_rust_restricted_claims(extractions);
+        let (chains, public_cutoff, glob_collisions) = self.compute_reexport_chains(extractions);
+        self.reexport_chains = chains;
+        self.rust_glob_collisions = glob_collisions;
+        self.demote_restricted_rust_chains();
+        let restricted = self.compute_rust_restricted_reexports(extractions);
+        self.rust_restricted_reexports = restricted.hops;
+        self.rust_restricted_module_globs = restricted.module_globs;
+        self.rust_glob_collisions = restricted.collisions;
+        self.reexport_glob_cutoff = Self::merge_glob_cutoffs(public_cutoff, restricted.cutoff);
+        self.rust_module_globs = self.compute_rust_module_globs(extractions);
+        self.rust_opaque_publishers = self.compute_rust_opaque_publishers(extractions);
+        self.rust_scope_globs = self.compute_rust_scope_globs(extractions);
+        self.rust_scope_named = self.compute_rust_scope_named(extractions);
+        self.rust_crate_macros = self.compute_rust_crate_macros(extractions);
+        self.apply_rust_macro_facts(extractions);
+        self.rust_glob_names = self.compute_rust_glob_names(extractions);
+    }
+
+    pub(super) fn build_pass2_corpus_ctx(&self) -> super::incremental::Pass2CorpusCtx {
         let python_packages: BTreeSet<String> = self
             .file_symbols
             .keys()
@@ -834,14 +851,6 @@ impl Resolver {
             })
             .collect();
         let rust_crates: BTreeSet<String> = self.rust_crate_roots.keys().cloned().collect();
-        // The directory path of every indexed JVM source file, at every suffix:
-        // `core/src/main/java/com/fx/util/A.kt` holds `util`, `fx/util`,
-        // `com/fx/util` and so on. A JVM package is its directory path, so a
-        // dotted import whose package matches one is an import into this
-        // repository, whatever the build layout puts above it.
-        // Directory names of indexed JS/TS files: a scoped specifier
-        // `@acme/shared` whose last segment names one is a workspace package
-        // of this repository, not a registry package.
         let js_dir_names: BTreeSet<String> = self
             .file_symbols
             .keys()
@@ -880,53 +889,27 @@ impl Resolver {
                 suffixes
             })
             .collect();
+        super::incremental::Pass2CorpusCtx {
+            python_packages,
+            rust_crates,
+            js_dir_names,
+            jvm_package_dirs,
+        }
+    }
 
-        // Between the passes, and necessarily so: following a barrel needs the
-        // complete symbol universe pass one builds, and pass two's import
-        // bindings need the chains.
-        self.default_exports = extractions
-            .iter()
-            .filter_map(|ext| {
-                ext.exports
-                    .iter()
-                    .find(|export| {
-                        export.exported_name == "default" && export.module_specifier.is_none()
-                    })
-                    .and_then(|export| export.local_name.clone())
-                    .filter(|local| !local.is_empty() && local != "default")
-                    .map(|local| (ext.file_path.clone(), local))
-            })
-            .collect();
-        // Build the root-down module/crate graph before reexport chains and
-        // macro passes so `resolve_import_path` and visibility checks share one model.
-        self.rust_module_graph = super::rust_site_scope::RustModuleGraph::build(
-            extractions,
-            &self.rust_manifest_crates,
-            &self.rust_site_scope,
-        );
-        self.rust_restricted_claims = Self::collect_rust_restricted_claims(extractions);
-        let (chains, public_cutoff, glob_collisions) = self.compute_reexport_chains(extractions);
-        self.reexport_chains = chains;
-        self.rust_glob_collisions = glob_collisions;
-        self.demote_restricted_rust_chains();
-        let restricted = self.compute_rust_restricted_reexports(extractions);
-        self.rust_restricted_reexports = restricted.hops;
-        self.rust_restricted_module_globs = restricted.module_globs;
-        self.rust_glob_collisions = restricted.collisions;
-        self.reexport_glob_cutoff = Self::merge_glob_cutoffs(public_cutoff, restricted.cutoff);
-        self.rust_module_globs = self.compute_rust_module_globs(extractions);
-        self.rust_opaque_publishers = self.compute_rust_opaque_publishers(extractions);
-        self.rust_scope_globs = self.compute_rust_scope_globs(extractions);
-        self.rust_scope_named = self.compute_rust_scope_named(extractions);
-        // After `rust_module_graph`: a `#[macro_use] mod m;` looks for its file
-        // beside the declaring file, wherever that was loaded from.
-        self.rust_crate_macros = self.compute_rust_crate_macros(extractions);
-        self.apply_rust_macro_facts(extractions);
-        self.rust_glob_names = self.compute_rust_glob_names(extractions);
-
-        // Pass two resolves aliases and receiver hints against the complete
-        // universe built above.
-        for ext in extractions {
+    pub(super) fn index_file_pass2(
+        &mut self,
+        ext: &Extraction,
+        ctx: &super::incremental::Pass2CorpusCtx,
+    ) {
+        let python_packages = &ctx.python_packages;
+        let rust_crates = &ctx.rust_crates;
+        let js_dir_names = &ctx.js_dir_names;
+        let jvm_package_dirs = &ctx.jvm_package_dirs;
+        let mut pass2_supertype_edges: BTreeSet<(LangFamily, String, String)> = BTreeSet::new();
+        let mut pass2_rust_aliased_names: BTreeSet<String> = BTreeSet::new();
+        let mut pass2_uppercase_locals: BTreeSet<String> = BTreeSet::new();
+        {
             let mut file_bindings = BTreeMap::new();
             let mut rust_glob_proposals: BTreeMap<String, Option<(String, String)>> =
                 BTreeMap::new();
@@ -1087,8 +1070,17 @@ impl Resolver {
                                     .flatten()
                             })
                             .unwrap_or(name.as_str());
-                        if ext.language == "rust" && local != name && local != "." && local != "_" {
-                            self.rust_aliased_names.insert(local.to_string());
+                        if ext.language == "rust"
+                            && local != name
+                            && local != "."
+                            && local != "_"
+                            && pass2_rust_aliased_names.insert(local.to_string())
+                        {
+                            super::incremental::inc_refcount(
+                                &mut self.incremental.rust_aliased_name_counts,
+                                &mut self.rust_aliased_names,
+                                local.to_string(),
+                            );
                         }
                         let spec = Self::import_spec_for_name(&imp.module_specifier, name);
                         // A Swift kinded import (`import struct Foundation.Date`)
@@ -1689,14 +1681,21 @@ impl Resolver {
                 {
                     continue;
                 }
-                self.supertypes
-                    .entry((family, subtype.to_string()))
-                    .or_default()
-                    .insert(supertype.to_string());
-                self.subtypes
-                    .entry((family, supertype.to_string()))
-                    .or_default()
-                    .insert(subtype.to_string());
+                let edge = (family, subtype.to_string(), supertype.to_string());
+                if pass2_supertype_edges.insert(edge.clone()) {
+                    let count = self.incremental.supertype_counts.entry(edge).or_insert(0);
+                    *count += 1;
+                    if *count == 1 {
+                        self.supertypes
+                            .entry((family, subtype.to_string()))
+                            .or_default()
+                            .insert(supertype.to_string());
+                        self.subtypes
+                            .entry((family, supertype.to_string()))
+                            .or_default()
+                            .insert(subtype.to_string());
+                    }
+                }
             }
             // The type-kind symbols this file declares, by name and by
             // qualified name, for `is_type_scope` below. Built once per file:
@@ -1756,6 +1755,7 @@ impl Resolver {
                 ) && !reference.name.is_empty()
                 {
                     if receiver.starts_with(|c: char| c.is_ascii_uppercase()) {
+                        pass2_uppercase_locals.insert(receiver.clone());
                         self.uppercase_local_names
                             .insert((ext.file_path.clone(), receiver.clone()));
                     }
@@ -1890,7 +1890,7 @@ impl Resolver {
                 }
             }
             self.index_module_value_types(ext, family);
-            self.index_inert_values(ext, family);
+            let inert_inserted = self.index_inert_values(ext, family);
             self.index_js_objects(ext);
             self.index_swift_environment_properties(ext);
             // A `let x = self.field` (including through `if` / `&`) takes the
@@ -1941,6 +1941,12 @@ impl Resolver {
                     format!("{file}:{caller}:{local}"),
                     &field_type,
                 );
+            }
+            if let Some(journal) = self.incremental.file_journals.get_mut(&ext.file_path) {
+                journal.supertype_edges = pass2_supertype_edges;
+                journal.rust_aliased_names = pass2_rust_aliased_names;
+                journal.inert_values = inert_inserted.into_iter().collect();
+                journal.pass2_uppercase_locals = pass2_uppercase_locals;
             }
         }
     }
@@ -1998,14 +2004,14 @@ impl Resolver {
     /// Pair<Int, Int>` beside `fun Pt(x: Int): Pt` is the fake-constructor
     /// idiom, and `Pt(3)` is a call of the function.
     fn drop_kotlin_aliases_shadowing_a_declaration(&mut self) {
-        for hits in self.symbol_index.values_mut() {
-            let kotlin_type = hits.iter().any(|(_, kind, family, _)| {
-                *family == LangFamily::Kotlin && Self::kotlin_declaration_an_alias_yields_to(*kind)
+        let keys: Vec<String> = self.symbol_index.keys().cloned().collect();
+        for key in keys {
+            let has_kotlin_alias_or_decl = self.symbol_index.get(&key).is_some_and(|hits| {
+                hits.iter()
+                    .any(|(_, _, family, _)| *family == LangFamily::Kotlin)
             });
-            if kotlin_type {
-                hits.retain(|(_, kind, family, _)| {
-                    !(*family == LangFamily::Kotlin && *kind == SymbolKind::Struct)
-                });
+            if has_kotlin_alias_or_decl {
+                self.reconcile_kotlin_aliases_for_key(&key);
             }
         }
     }

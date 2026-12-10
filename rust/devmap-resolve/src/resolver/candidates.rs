@@ -634,7 +634,12 @@ impl Resolver {
     /// supplies that fact from disk (`devmap_extract::go_dirs_with_unindexed_files`).
     /// Call it **after** [`Self::index_extractions`], which resets the set.
     pub fn mark_go_dirs_incomplete(&mut self, dirs: impl IntoIterator<Item = String>) {
-        self.go_package_dirs_unvouched.extend(dirs);
+        for dir in dirs {
+            self.incremental
+                .external_incomplete_go_dirs
+                .insert(dir.clone());
+            self.go_package_dirs_unvouched.insert(dir);
+        }
     }
 
     /// `Some` when the last [`Self::index_extractions`] stopped expanding glob

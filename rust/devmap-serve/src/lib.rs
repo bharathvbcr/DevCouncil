@@ -8,6 +8,7 @@ pub mod mcp;
 pub mod mcp_http;
 pub mod protocol;
 pub mod repo_scope;
+pub mod resident;
 pub mod root_resolve;
 pub mod session_log;
 pub mod watcher;
@@ -19,7 +20,12 @@ pub use mcp::{serve_stdio, tool_for_command, tool_specs, StoreSlot};
 pub use mcp_http::serve_http;
 pub use protocol::{
     coverage_gaps_json, freshness_degraded_reason, handle_stream, index_is_fresh,
-    source_delta_json, store_degraded_reason, IpcCommand, IpcRequest, PROTOCOL_VERSION,
+    send_ipc_build_request, source_delta_json, store_degraded_reason, IpcClientError, IpcCommand,
+    IpcRequest, PROTOCOL_VERSION,
+};
+pub use resident::{
+    DelegatedBuildRequest, IpcResolveLimits, ResidentStatsSnapshot, DEFAULT_RESIDENT_IDLE_SECS,
+    DEFAULT_RESIDENT_MAX_RSS_MB,
 };
 pub use root_resolve::{rebuild_required_reason, RootResolveInput};
 pub use watcher::start_file_watcher;

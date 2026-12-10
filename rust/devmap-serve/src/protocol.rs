@@ -31,6 +31,8 @@ const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(1);
 /// the write finishes; bounded, it answers with a structured error the caller
 /// can report instead of hanging.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound on how long one delegated incremental `build` may run over IPC.
+const BUILD_TIMEOUT: Duration = Duration::from_secs(600);
 /// Overall ceiling on reading one request frame, per connection. Per-read
 /// timeouts bound a silent peer; this bounds a peer that keeps the exchange
 /// alive without ever finishing — bytes trickling forever would otherwise
@@ -229,6 +231,11 @@ establish — run `devmap build`, or restart the daemon once the store accepts w
     }
 }
 
+/// Callback invoked when a client delegates an incremental `build` over the
+/// daemon's local IPC socket.
+pub type BuildHandler =
+    Arc<dyn Fn(crate::resident::DelegatedBuildRequest) -> anyhow::Result<Value> + Send + Sync>;
+
 /// The daemon-side state an IPC handler has to see.
 ///
 /// One object rather than a parameter per fact. Both members answer questions
@@ -239,6 +246,7 @@ establish — run `devmap build`, or restart the daemon once the store accepts w
 pub struct ServeState {
     pub activity: Activity,
     pub unapplied: UnappliedEdits,
+    pub build_handler: Option<BuildHandler>,
 }
 
 fn default_true() -> bool {
@@ -704,6 +712,18 @@ pub enum IpcCommand {
         /// symbol from it. Absent for every group.
         #[serde(default)]
         path: Option<String>,
+    },
+    /// Delegated incremental build executed in-process against the daemon's
+    /// resident resolver index.
+    Build {
+        #[serde(default)]
+        affected: Vec<String>,
+        #[serde(default)]
+        deleted: Vec<String>,
+        #[serde(default)]
+        verify_rows: bool,
+        #[serde(default)]
+        resolve_limits: Option<crate::resident::IpcResolveLimits>,
     },
 }
 
@@ -1191,6 +1211,19 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                 }
             }
             (path.as_deref().unwrap_or(""), *budget, 1, None)
+        }
+        IpcCommand::Build {
+            affected, deleted, ..
+        } => {
+            for (what, list) in [("affected", affected), ("deleted", deleted)] {
+                if let Some(oversized) = list.iter().find(|p| p.len() > MAX_QUERY_BYTES) {
+                    return Err(format!(
+                        "build {what} entry exceeds {MAX_QUERY_BYTES} bytes: {} bytes",
+                        oversized.len()
+                    ));
+                }
+            }
+            return Ok(());
         }
     };
     if text.len() > MAX_QUERY_BYTES {
@@ -2074,6 +2107,9 @@ pub(crate) fn dispatch_with_stacked(
                 path.as_deref(),
             )?)?)
         }
+        IpcCommand::Build { .. } => {
+            anyhow::bail!("delegated build is only supported over the daemon IPC socket")
+        }
     }
 }
 
@@ -2260,19 +2296,172 @@ where
             Err(error) => failure("invalid_parameters", error),
             Ok(()) => {
                 state.activity.touch();
-                dispatch_with_timeout(
-                    Arc::clone(&store),
-                    request,
-                    QUERY_TIMEOUT,
-                    devmap_query::Cancel::new(),
-                    &state.unapplied,
-                )
-                .await
+                match request.command {
+                    IpcCommand::Build {
+                        affected,
+                        deleted,
+                        verify_rows,
+                        resolve_limits,
+                    } => {
+                        if let Some(handler) = state.build_handler.as_ref().map(Arc::clone) {
+                            let build_req = crate::resident::DelegatedBuildRequest {
+                                affected,
+                                deleted,
+                                verify_rows,
+                                resolve_limits,
+                            };
+                            dispatch_build_with_timeout(handler, build_req, BUILD_TIMEOUT).await
+                        } else {
+                            failure(
+                                "build_unavailable",
+                                "delegated build is not enabled on this IPC endpoint",
+                            )
+                        }
+                    }
+                    _ => {
+                        dispatch_with_timeout(
+                            Arc::clone(&store),
+                            request,
+                            QUERY_TIMEOUT,
+                            devmap_query::Cancel::new(),
+                            &state.unapplied,
+                        )
+                        .await
+                    }
+                }
             }
         },
         Err(error) => failure("invalid_request", error.to_string()),
     };
     write_envelope(&mut stream, &envelope).await
+}
+
+async fn dispatch_build_with_timeout(
+    handler: BuildHandler,
+    request: crate::resident::DelegatedBuildRequest,
+    limit: Duration,
+) -> Envelope {
+    let dispatched =
+        tokio::time::timeout(limit, tokio::task::spawn_blocking(move || handler(request))).await;
+    match dispatched {
+        Err(_) => failure(
+            "build_timeout",
+            format!("delegated build exceeded {limit:?}"),
+        ),
+        Ok(Err(error)) => failure("internal_error", format!("build task failed: {error}")),
+        Ok(Ok(Ok(result))) => success(result),
+        Ok(Ok(Err(error))) => failure("build_failed", format!("{error:#}")),
+    }
+}
+
+/// Result of attempting to delegate an incremental build to a running daemon.
+#[derive(Debug)]
+pub enum IpcClientError {
+    /// No live daemon is listening, the socket could not be reached, or the
+    /// daemon predates delegated builds — callers should fall back cleanly to
+    /// the local build path.
+    Unavailable(String),
+    /// The daemon accepted and ran the build request, which failed.
+    Failed { code: String, message: String },
+}
+
+impl std::fmt::Display for IpcClientError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(reason) => write!(formatter, "daemon unavailable: {reason}"),
+            Self::Failed { code, message } => write!(formatter, "daemon build {code}: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for IpcClientError {}
+
+/// Send a delegated incremental `build` request to a running daemon at
+/// `ipc_path` and return its JSON result payload.
+pub fn send_ipc_build_request(
+    ipc_path: &std::path::Path,
+    request: &crate::resident::DelegatedBuildRequest,
+) -> Result<Value, IpcClientError> {
+    #[cfg(unix)]
+    {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+
+        if !ipc_path.exists() {
+            return Err(IpcClientError::Unavailable(format!(
+                "IPC socket {} does not exist",
+                ipc_path.display()
+            )));
+        }
+        let mut stream = UnixStream::connect(ipc_path).map_err(|err| {
+            IpcClientError::Unavailable(format!(
+                "could not connect to {}: {err}",
+                ipc_path.display()
+            ))
+        })?;
+        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(BUILD_TIMEOUT + Duration::from_secs(5)));
+
+        let wire = json!({
+            "version": PROTOCOL_VERSION,
+            "cmd": "build",
+            "affected": request.affected,
+            "deleted": request.deleted,
+            "verify_rows": request.verify_rows,
+            "resolve_limits": request.resolve_limits,
+        });
+        let mut bytes = serde_json::to_vec(&wire).map_err(|err| {
+            IpcClientError::Unavailable(format!("could not serialize build request: {err}"))
+        })?;
+        bytes.push(b'\n');
+        stream.write_all(&bytes).map_err(|err| {
+            IpcClientError::Unavailable(format!("could not write build request: {err}"))
+        })?;
+        let _ = stream.flush();
+
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).map_err(|err| {
+            IpcClientError::Unavailable(format!("could not read build response: {err}"))
+        })?;
+        if read == 0 {
+            return Err(IpcClientError::Unavailable(
+                "daemon closed IPC connection before answering".to_string(),
+            ));
+        }
+        let response: Value = serde_json::from_str(line.trim_end()).map_err(|err| {
+            IpcClientError::Unavailable(format!("could not decode build response: {err}"))
+        })?;
+        if response.get("ok").and_then(Value::as_bool) == Some(true) {
+            return response.get("result").cloned().ok_or_else(|| {
+                IpcClientError::Unavailable("daemon returned ok without result".to_string())
+            });
+        }
+        let code = response
+            .pointer("/error/code")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let message = response
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("delegated build failed")
+            .to_string();
+        // An older daemon that does not recognize `cmd: "build"` returns
+        // `invalid_request`, and an endpoint without a build handler returns
+        // `build_unavailable`; both fall back cleanly to the local build path.
+        if matches!(code.as_str(), "build_unavailable" | "invalid_request") {
+            return Err(IpcClientError::Unavailable(message));
+        }
+        Err(IpcClientError::Failed { code, message })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (ipc_path, request);
+        Err(IpcClientError::Unavailable(
+            "delegated IPC build is only supported on Unix sockets".to_string(),
+        ))
+    }
 }
 
 /// Run one request on the blocking pool, bounded by `limit`.
