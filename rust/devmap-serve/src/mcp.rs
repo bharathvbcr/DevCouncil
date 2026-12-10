@@ -1578,13 +1578,16 @@ scope echoes the filters that were applied, and total counts only matches that p
             }),
         ),
         "ask" => (
-            "Plain-language find over the call graph. Seeds with TF-IDF over symbol names \
-plus docstrings when present, then re-ranks with personalized PageRank over stored call edges. \
-Use this for a question about behaviour; use `devmap_search` (optionally with `semantic`) for \
-a name. A query that shares no terms with any name or docstring returns nothing — not the whole \
-corpus at zero. Pass `paths` / `languages` to answer from one subtree or language only. Default `min_confidence` is the deterministic rung; lower it to include weaker \
-edges. When every edge among the seeds sits below the floor, the answer is empty with a line that \
-says the matches were withheld for confidence rather than absent.",
+            "Plain-language find over the call graph returning ranked symbol pointers without \
+source bodies. Seeds with TF-IDF over symbol names plus docstrings when present, then re-ranks \
+with personalized PageRank over stored call edges. Use `devmap_ask` when you only want lightweight \
+ranked locations; use `devmap_ask_evidence` instead when you want verbatim source excerpts and \
+related tests packed in one call, and `devmap_search` (optionally with `semantic`) for a known \
+name. A query that shares no terms with any name or docstring returns nothing — not the whole \
+corpus at zero. Pass `paths` / `languages` to answer from one subtree or language only. Default \
+`min_confidence` is the deterministic rung; lower it to include weaker edges. When every edge \
+among the seeds sits below the floor, the answer is empty with a line that says the matches were \
+withheld for confidence rather than absent.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1600,19 +1603,22 @@ says the matches were withheld for confidence rather than absent.",
             }),
         ),
         "ask_evidence" => (
-            "The `devmap_ask` answer shaped for reading, so the first reads are already done. \
-Three quarters of `budget` go to the hits, in `devmap_ask`'s order; a hit whose lines an earlier \
-hit already prints costs only its lead, so the pack holds every hit `devmap_ask` would at that \
-budget and sometimes more. A quarter goes to `related_tests`: test files that reach the implementation hits over \
-inbound call edges (depth 3), nearest first. The hits are grouped into `files` in rank \
-order. Each unit has a `role`: `test` when its file is a test path or a test runner invokes it (`#[test]`, \
-pytest `test_*`, JUnit `@Test`), else `implementation`; a file is `test` when its path is or all its \
-units are. Each file lists its `units` in line order: \
-the hit with its verbatim source, `qualified_name`, `calls` / `called_by` naming other hits joined \
-by admitted call edges at the same `min_confidence`, and `contained_in` when its lines are already \
-shown by an enclosing hit. Use it for a behaviour question in unfamiliar code; use `devmap_search` \
-for a known name. Pass `paths` / `languages` to rank within one subtree or language; \
-`related_tests` is then restricted to it too, and `scope.related_tests_outside_scope` counts what that left out.",
+            "Plain-language behaviour query packed with verbatim source excerpts and related \
+tests, so the first reads are already done. Prefer `devmap_ask_evidence` over `devmap_ask` when \
+exploring unfamiliar behaviour and you want code + tests in one round trip; use `devmap_ask` when \
+you only need lightweight ranked symbol pointers without source bodies, and `devmap_search` for a \
+known name. Three quarters of `budget` go to the hits, in `devmap_ask`'s order; a hit whose lines \
+an earlier hit already prints costs only its lead, so the pack holds every hit `devmap_ask` would \
+at that budget and sometimes more. A quarter goes to `related_tests`: test files that reach the \
+implementation hits over inbound call edges (depth 3), nearest first. The hits are grouped into \
+`files` in rank order. Each unit has a `role`: `test` when its file is a test path or a test \
+runner invokes it (`#[test]`, pytest `test_*`, JUnit `@Test`), else `implementation`; a file is \
+`test` when its path is or all its units are. Each file lists its `units` in line order: the hit \
+with its verbatim source, `qualified_name`, `calls` / `called_by` naming other hits joined by \
+admitted call edges at the same `min_confidence`, and `contained_in` when its lines are already \
+shown by an enclosing hit. Pass `paths` / `languages` to rank within one subtree or language; \
+`related_tests` is then restricted to it too, and `scope.related_tests_outside_scope` counts what \
+that left out.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1628,8 +1634,11 @@ for a known name. Pass `paths` / `languages` to rank within one subtree or langu
             }),
         ),
         "deps" => (
-            "What the target depends on — its outbound edges. Accepts a file path or a \
-symbol name. An empty list is complete: read `note` for the inbound edges it left out.",
+            "Direct outbound edges (imports, calls, references) from one file path or symbol \
+name. Use `devmap_dependencies` for immediate outbound dependencies; use `devmap_trace` instead \
+for multi-hop forward call paths or paths between two symbols (`from` -> `to`), and \
+`devmap_neighbors` for both callers and callees across multiple targets. An empty list is \
+complete: read `note` for the inbound edges it left out.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1644,14 +1653,16 @@ symbol name. An empty list is complete: read `note` for the inbound edges it lef
             }),
         ),
         "impact" => (
-            "Blast radius: what reaches the target, walked in reverse to a depth cap. Use \
-before deleting or changing a symbol. `items` mixes every hop; pass layers=true to get \
-`blast_radius` banded by distance, where depth 1 is the direct callers. `unresolved_namesakes` \
-lists call sites that name the target but were not bound to it (untyped receiver, module \
-loaded by file path) — candidates to verify, not callers. A result carrying walk_incomplete \
-is a partial blast radius, not a complete one. `layers` and `min_rung` are refused together: the \
-distance bands are walked without a rung floor, so honouring both would return two halves that \
-describe different graphs.",
+            "Reverse inbound blast radius for one known symbol or file, walked to a depth cap. \
+Use before deleting or changing a known symbol. Use `devmap_blast` instead for a git diff \
+(`since`) or file line range (`at`), `devmap_neighbors` for batch callers+callees across up to 16 \
+targets, and `devmap_explore` when searching by name and you also want source definitions and \
+callees. `items` mixes every hop; pass layers=true to get `blast_radius` banded by distance, \
+where depth 1 is the direct callers. `unresolved_namesakes` lists call sites that name the target \
+but were not bound to it (untyped receiver, module loaded by file path) — candidates to verify, \
+not callers. A result carrying walk_incomplete is a partial blast radius, not a complete one. \
+`layers` and `min_rung` are refused together: the distance bands are walked without a rung floor, \
+so honouring both would return two halves that describe different graphs.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1669,8 +1680,10 @@ describe different graphs.",
             }),
         ),
         "trace" => (
-            "Forward call paths from a symbol, or the paths between two symbols when 'to' \
-is supplied.",
+            "Multi-hop forward call paths from a symbol, or connecting call paths between two \
+symbols when `to` is supplied. Use `devmap_dependencies` instead for direct outbound edges \
+(including imports and references) of a file or symbol, and `devmap_impact` for reverse (inbound) \
+callers.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1687,9 +1700,11 @@ is supplied.",
             }),
         ),
         "neighbors" => (
-            "Callers and callees for up to 16 targets in one exchange. Prefer this over \
-separate dependencies+impact calls: it is one round trip and it detects when the index moved \
-underneath the answer.",
+            "Batch callers and callees for up to 16 known symbols or files in one exchange. \
+Prefer this over separate `devmap_dependencies` + `devmap_impact` calls: it is one round trip and \
+it detects when the index moved underneath the answer. Use `devmap_impact` instead for a layered \
+reverse blast radius of one target, `devmap_blast` for a git diff or line range, and \
+`devmap_explore` when searching by name and you also want source definitions.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1738,7 +1753,7 @@ cannot see a subsystem whose functions only call each other; `dead_clusters` is 
 pass that can — groups of symbols reached by nothing outside the group. An empty \
 `dead_clusters` is a finding (the pass ran and found none); an absent one means it was not \
 measured, and `dead_clusters_incomplete` says why when the pass refused. \
-`dead_clusters_truncated` counts clusters the producer's cap left out. Always pass `repo_path`.",
+`dead_clusters_truncated` counts clusters the producer's cap left out.",
             json!({
                 "type": "object",
                 "properties": {"budget": budget_prop(2000)},
@@ -1749,7 +1764,7 @@ measured, and `dead_clusters_incomplete` says why when the pass refused. \
             "Definitions in one file as signature plus span — never the body. When a \
 signature was not extracted the span is still returned and the row says so. An empty file \
 and a path the index does not contain are different envelopes (`presence`: `indexed`, \
-`empty`, `not_in_index`). Always pass `repo_path`.",
+`empty`, `not_in_index`).",
             json!({
                 "type": "object",
                 "properties": {
@@ -1809,7 +1824,16 @@ writes nothing.",
             }),
         ),
         "explore" => (
-            "Definitions matching a name, each with its source, its callers, its callees and a layered blast radius — the whole neighbourhood in one call. Pass path, language and kind (or paths, languages and kinds) to narrow a common name. scope echoes the filters, and definitions.total counts only matches that pass them. Name search does not find string literals; use devmap_literals for those. Prefer this over search followed by dependencies and impact: it is one round trip, and the budget division across the four parts is reported in `budget`.",
+            "Definitions matching a name, each with its source, its callers, its callees and a \
+layered blast radius — the whole neighbourhood in one call. Pass path, language and kind (or \
+paths, languages and kinds) to narrow a common name. scope echoes the filters, and \
+definitions.total counts only matches that pass them. Name search does not find string literals; \
+use devmap_literals for those. Prefer `devmap_explore` over `devmap_search` followed by \
+`devmap_dependencies` and `devmap_impact` when starting from a symbol name: it is one round trip, \
+and the budget division across the four parts is reported in `budget`. Use `devmap_impact` \
+instead for deeper inbound-only blast radius of a known target, `devmap_neighbors` for batch \
+callers+callees across multiple known targets without source, and `devmap_blast` for a git diff \
+or line range.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1888,7 +1912,16 @@ writes nothing.",
             }),
         ),
         "blast" => (
-            "What a change affects: the symbols, files, modules and test files downstream of the lines it touched. The mirror of `devmap_suspects` — this walks **inbound** call edges, because a change breaks what calls it, never what it calls. The post-image is always the revision the index was built at, since that is the only content the graph's byte offsets describe. Changed lines that land in no symbol — imports, top-level constants, attributes, macro invocations — are reported in `unattributed` and make `complete` false: a change to a module's central constant must never read as a change that affects nothing. For an uncommitted buffer use `devmap_preview` instead.",
+            "Diff or line-range blast radius: the symbols, files, modules and test files \
+downstream of a git diff (`since`) or explicit file location (`at`). The mirror of \
+`devmap_suspects` — this walks **inbound** call edges, because a change breaks what calls it, \
+never what it calls. Use `devmap_impact` instead for one known symbol or file, `devmap_neighbors` \
+for batch callers+callees, `devmap_explore` for name search + source + neighborhood, and \
+`devmap_preview` for an uncommitted buffer. The post-image is always the revision the index was \
+built at, since that is the only content the graph's byte offsets describe. Changed lines that \
+land in no symbol — imports, top-level constants, attributes, macro invocations — are reported in \
+`unattributed` and make `complete` false: a change to a module's central constant must never read \
+as a change that affects nothing.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2069,13 +2102,20 @@ fn with_repo_scope_args(mut schema: Value) -> Value {
     };
     let properties = object.entry("properties").or_insert_with(|| json!({}));
     if let Some(properties) = properties.as_object_mut() {
-        let spec = repo_scope_arg_schema();
-        properties.insert("repo_path".into(), spec.clone());
-        let mut alias = spec;
-        if let Some(description) = alias.get_mut("description") {
-            *description = json!("Alias of repo_path.");
+        properties.insert("repo_path".into(), repo_scope_arg_schema());
+    }
+    match object.get_mut("required") {
+        Some(Value::Array(required)) => {
+            if !required
+                .iter()
+                .any(|entry| entry.as_str() == Some("repo_path"))
+            {
+                required.push(json!("repo_path"));
+            }
         }
-        properties.insert("root".into(), alias);
+        _ => {
+            object.insert("required".into(), json!(["repo_path"]));
+        }
     }
     schema
 }
@@ -2086,7 +2126,7 @@ fn with_repo_scope_args(mut schema: Value) -> Value {
 /// binary upgrade. The argument still exists; a description that names it is
 /// the one field that still reaches the model when the property list does not.
 fn with_repo_path_guidance(description: &str) -> String {
-    if description.contains("repo_path") {
+    if description.contains("repository.root") && description.contains("Cursor") {
         description.to_string()
     } else {
         format!(
@@ -2990,10 +3030,13 @@ pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcComman
     // so the promise and the enforcement cannot disagree.
     let (_, schema) = describe(cmd);
     let known = schema_properties(name);
+    // `root` is kept as a silent runtime alias for legacy callers even though
+    // `with_repo_scope_args` omits it from published `inputSchema` for parity
+    // with `waylode-mcp` (`additionalProperties: false`).
     let mut unknown: Vec<&str> = object
         .keys()
         .map(String::as_str)
-        .filter(|key| !known.iter().any(|known| known == key))
+        .filter(|key| *key != "root" && !known.iter().any(|known| known == key))
         .collect();
     if !unknown.is_empty() {
         // Sorted: the message is compared in tests and read by an agent, and
@@ -3041,7 +3084,11 @@ pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcComman
     // indistinguishable from "these symbols have no callers or callees".
     if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
         for (key, value) in object.iter() {
-            let Some(rules) = properties.get(key) else {
+            let Some(rules) = properties.get(key).or_else(|| {
+                (key == "root")
+                    .then(|| properties.get("repo_path"))
+                    .flatten()
+            }) else {
                 continue;
             };
             if let Err(reason) = check_constraints(key, value, rules) {
@@ -3216,7 +3263,7 @@ fn negotiate(requested: Option<&str>) -> &'static str {
     }
 }
 
-fn initialize_result(params: Option<&Value>) -> Value {
+fn initialize_result(params: Option<&Value>, tool_set: ToolSet) -> Value {
     let requested = params
         .and_then(|p| p.get("protocolVersion"))
         .and_then(Value::as_str);
@@ -3231,7 +3278,7 @@ fn initialize_result(params: Option<&Value>) -> Value {
             "tools": {"listChanged": true}
         },
         "serverInfo": server_info(),
-        "instructions": INSTRUCTIONS
+        "instructions": instructions_for(tool_set)
     })
 }
 
@@ -3445,11 +3492,11 @@ pub fn tools_list_changed_notification() -> Value {
 /// tells a client that supports both eras to probe with `server/discover`
 /// *before any other request*, so refusing it there would make this server look
 /// legacy to every modern client that followed the specification.
-fn discover_result() -> Value {
+fn discover_result(tool_set: ToolSet) -> Value {
     json!({
         "supportedVersions": MODERN_PROTOCOL_VERSIONS,
         "capabilities": {"tools": {"listChanged": true}},
-        "instructions": INSTRUCTIONS,
+        "instructions": instructions_for(tool_set),
         // Required fields: `DiscoverResult` extends `CacheableResult`. Whether a
         // given client reads them is a property of that client's revision, not a
         // reason to omit them.
@@ -3458,20 +3505,43 @@ fn discover_result() -> Value {
     })
 }
 
-/// Guidance handed to the model on connect. One copy, used by both eras.
+/// Guidance handed to the model on connect. One copy per [`ToolSet`], used by
+/// both eras (`initialize` and `server/discover`).
 ///
-/// Every session pays for this text whether or not it calls a tool, so it
-/// carries only the rules a call cannot work without: the repository scope
-/// (Cursor shares one process across tabs), the budget fields, the unbuilt
-/// index, and the gap rule. Which tool answers which question is in each
-/// tool's own description. The previous text cost 203 more prompt tokens per
-/// session on Claude Code 2.1.332 (benchmarks/agenttokens, PREREG.md "MCP and
-/// skills trim").
-const INSTRUCTIONS: &str = "DevMap answers code-structure questions from a local index. Pass \
-the absolute `repo_path` on every devmap_* call and check `repository.root` in the answer: \
-Cursor shares one process across workspace tabs. Check `truncated` and `walk_incomplete` \
-before reading an empty list as absence; if every answer is empty, call devmap_status. When \
-DevMap cannot answer, record a gap rather than switching tools.";
+/// Kept compact (under 250 tokens for the full 24-tool set) because hosts
+/// inject `instructions` into every session prompt whether or not a tool is
+/// called.
+const INSTRUCTIONS_ALL: &str = "DevMap queries a local code index. Pass absolute repo_path on \
+every call and check repository.root (Cursor shares one process across tabs).\n\
+Tools:\n\
+- Navigation: devmap_search (name), devmap_literals (strings), devmap_skeleton (outline), \
+devmap_ask (behavior hits) vs devmap_ask_evidence (hits+source+tests), devmap_explore \
+(neighborhood), devmap_dependencies (outbound), devmap_trace (call paths).\n\
+- Impact: devmap_impact (callers), devmap_neighbors (batch callers+callees), \
+devmap_affected_tests (tests), devmap_preview (unsaved edit).\n\
+- Diff/audit: devmap_blast (diff/line impact), devmap_suspects (regression commits), \
+devmap_dead_symbols, devmap_clones, devmap_doc_drift, devmap_cypher.\n\
+- Routes: devmap_routes, devmap_api_impact.\n\
+- Workspace: devmap_workspace_search, devmap_workspace_links, devmap_federate_impact.\n\
+Check truncated and walk_incomplete before reading empty results as absence; if empty or \
+missing, inspect devmap_status and read source files directly.";
+
+/// Shorter connect-time guidance for `DEVMAP_MCP_TOOLS=core`.
+const INSTRUCTIONS_CORE: &str = "DevMap answers code-structure questions from a local index. Pass \
+absolute repo_path on every call and verify repository.root (Cursor shares one process across \
+tabs).\n\
+Core tools: devmap_search (name), devmap_ask_evidence (behavior+source+tests), devmap_explore \
+(symbol+neighborhood), devmap_impact (callers), devmap_trace (call paths), devmap_affected_tests \
+(tests).\n\
+Check truncated and walk_incomplete before treating empty results as absence; if answers are \
+empty or missing, inspect devmap_status and read source files directly.";
+
+fn instructions_for(tool_set: ToolSet) -> &'static str {
+    match tool_set {
+        ToolSet::All => INSTRUCTIONS_ALL,
+        ToolSet::Core => INSTRUCTIONS_CORE,
+    }
+}
 
 /// Run one JSON-RPC method against the store.
 ///
@@ -4478,7 +4548,7 @@ server also serves {}.",
             ));
         }
         "initialize" => {
-            let result = initialize_result(params.as_ref());
+            let result = initialize_result(params.as_ref(), store.tool_set());
             store.set_client_has_roots(client_advertises_roots(params.as_ref()));
             result
         }
@@ -4492,7 +4562,7 @@ server also serves {}.",
         // `roots/list` answer arrives. `serve_streams` re-sends `roots/list`.
         "notifications/roots/list_changed" => json!({}),
         "ping" => json!({}),
-        "server/discover" => discover_result(),
+        "server/discover" => discover_result(store.tool_set()),
         "tools/list" => list_tools(params.as_ref(), store.tool_set())?,
         "tools/call" => call_tool(store, params, cancel).await?,
         other => {
