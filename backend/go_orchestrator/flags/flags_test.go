@@ -44,7 +44,7 @@ func TestInvalidValueIsAnError(t *testing.T) {
 func TestLayerPrecedenceAndOrigin(t *testing.T) {
 	r := testRegistry(t)
 	r.envLookup = func(key string) (string, bool) {
-		if key == EnvKey(PolicyFileMode) {
+		if key == r.EnvKey(PolicyFileMode) {
 			return ModeAdvisory, true
 		}
 		return "", false
@@ -77,21 +77,28 @@ func TestLayerPrecedenceAndOrigin(t *testing.T) {
 }
 
 func TestEnvKey(t *testing.T) {
-	if got := EnvKey("policy.file.mode"); got != "MANVI_POLICY_FILE_MODE" {
-		t.Fatalf("EnvKey = %q", got)
+	if got := EnvKeyFor(DefaultEnvPrefix, "policy.file.mode"); got != "DEVCOUNCIL_POLICY_FILE_MODE" {
+		t.Fatalf("EnvKeyFor = %q", got)
+	}
+	r := New(WithEnvPrefix("CUSTOM_"))
+	if got := r.EnvKey("policy.file.mode"); got != "CUSTOM_POLICY_FILE_MODE" {
+		t.Fatalf("r.EnvKey = %q", got)
 	}
 }
 
 func TestBadEnvValueIsReportedNotIgnored(t *testing.T) {
-	r := testRegistry(t)
+	r := New(WithEnvPrefix("CUSTOM_"))
+	if err := DefineHarnessFlags(r); err != nil {
+		t.Fatal(err)
+	}
 	r.envLookup = func(key string) (string, bool) {
-		if key == EnvKey(AgentsMaxFanout) {
-			return "lots", true
+		if key == r.EnvKey(GrantsAgentMaxTTL) {
+			return "not-a-duration", true
 		}
 		return "", false
 	}
 	err := r.LoadEnv()
-	if err == nil || !strings.Contains(err.Error(), "MANVI_AGENTS_MAX_FANOUT") {
+	if err == nil || !strings.Contains(err.Error(), "CUSTOM_GRANTS_AGENT_MAX_TTL") {
 		t.Fatalf("error = %v, want the env var named", err)
 	}
 }
@@ -156,7 +163,7 @@ func TestWeakenedReportsOnlyMovedSafetyFlags(t *testing.T) {
 	}
 
 	// A non-safety flag moving is not a weakening.
-	if err := r.Set(Human, AgentsMaxFanout, "4"); err != nil {
+	if err := r.Set(Human, GrantsEnabled, "false"); err != nil {
 		t.Fatal(err)
 	}
 	if len(r.Weakened()) != 0 {
@@ -195,38 +202,20 @@ func TestEverySafetyFlagDeclaresASafestValue(t *testing.T) {
 
 func TestTypedAccessors(t *testing.T) {
 	r := testRegistry(t)
+	if err := r.Define(Def{Key: "probe.limit", Kind: KindInt, Default: "2", Mutable: HumanOnly}); err != nil {
+		t.Fatal(err)
+	}
 	if d, _, err := r.Duration(GrantsAgentMaxTTL); err != nil || d != 15*time.Minute {
 		t.Fatalf("agent TTL = %v, %v", d, err)
 	}
-	if n, _, err := r.Int(AgentsMaxSpawnDepth); err != nil || n != 2 {
-		t.Fatalf("spawn depth = %v, %v", n, err)
+	if n, _, err := r.Int("probe.limit"); err != nil || n != 2 {
+		t.Fatalf("probe.limit = %v, %v", n, err)
 	}
 	if b, _, err := r.Bool(PolicyHardRules); err != nil || !b {
 		t.Fatalf("hard rules = %v, %v", b, err)
 	}
 	if _, _, err := r.Bool("nope.not.here"); err == nil {
 		t.Fatal("an unknown key must error rather than return false silently")
-	}
-}
-
-// TestProviderBaseURLsMatchVerifiedDocs pins the endpoints to what each
-// vendor's current documentation says. They were deliberately blank until
-// verified; a default that looks like a fact but was written from memory is
-// worse than no default, because it fails as a 404 rather than a missing
-// setting.
-func TestProviderBaseURLsMatchVerifiedDocs(t *testing.T) {
-	r := testRegistry(t)
-	for key, want := range map[string]string{
-		LLMXAIBaseURL:    "https://api.x.ai/v1",
-		LLMGeminiBaseURL: "https://generativelanguage.googleapis.com/v1beta",
-	} {
-		got, _, err := r.String(key)
-		if err != nil {
-			t.Fatalf("%s: %v", key, err)
-		}
-		if got != want {
-			t.Errorf("%s = %q, want %q", key, got, want)
-		}
 	}
 }
 
@@ -295,156 +284,54 @@ func TestEffectiveGateModeIsWhatTheGateActuallyRuns(t *testing.T) {
 	}
 }
 
-// The rename from devharness to manvi renamed every variable with it. A stale
-// export has to be reported, because the alternative is a run that quietly took
-// the default — including for the safety flags, whose whole purpose is to be
-// reported when they are off their default.
+// A caller that renamed its environment prefix can configure WithLegacyEnvPrefix
+// so stale exports are reported rather than silently ignored.
 func TestStaleEnvNamesTheReplacement(t *testing.T) {
-	stale := StaleEnv([]string{
+	r := New(WithEnvPrefix("NEWAPP_"), WithLegacyEnvPrefix("OLDAPP_"))
+	stale := r.StaleEnv([]string{
 		"PATH=/usr/bin",
-		"DEVHARNESS_POLICY_FILE_MODE=report",
-		"MANVI_POLICY_FILE_MODE=enforce",
-		"DEVHARNESS_COVERAGE=/tmp/cover.out",
+		"OLDAPP_POLICY_FILE_MODE=report",
+		"NEWAPP_POLICY_FILE_MODE=enforce",
+		"OLDAPP_COVERAGE=/tmp/cover.out",
 		"MALFORMED",
 	})
 	if len(stale) != 2 {
 		t.Fatalf("found %d stale variables, want 2: %+v", len(stale), stale)
 	}
 	// Sorted, so the message an operator reads is stable between runs.
-	if stale[0].Old != "DEVHARNESS_COVERAGE" || stale[0].New != "MANVI_COVERAGE" {
+	if stale[0].Old != "OLDAPP_COVERAGE" || stale[0].New != "NEWAPP_COVERAGE" {
 		t.Fatalf("first rename is %+v", stale[0])
 	}
-	if stale[1].Old != "DEVHARNESS_POLICY_FILE_MODE" || stale[1].New != EnvKey("policy.file.mode") {
-		t.Fatalf("second rename is %+v; New should be exactly what EnvKey now returns", stale[1])
+	if stale[1].Old != "OLDAPP_POLICY_FILE_MODE" || stale[1].New != r.EnvKey("policy.file.mode") {
+		t.Fatalf("second rename is %+v; New should be exactly what r.EnvKey returns", stale[1])
 	}
-	if len(StaleEnv([]string{"MANVI_COVERAGE=x", "HOME=/home/x"})) != 0 {
+	if len(r.StaleEnv([]string{"NEWAPP_COVERAGE=x", "HOME=/home/x"})) != 0 {
 		t.Fatal("a clean environment reported stale variables")
 	}
-}
-
-// TestEffortIsUnsetByDefaultAndReadsFromEnv covers the flag that decides whether
-// a reasoning field is sent at all. The default has to be empty rather than a
-// tier: any non-empty value here would be the harness choosing a thinking level
-// for every model an operator ever configures, and a level chosen for them is
-// spent tokens they did not ask for.
-func TestEffortIsUnsetByDefaultAndReadsFromEnv(t *testing.T) {
-	r := testRegistry(t)
-	value, err := r.Lookup(LLMEffort)
-	if err != nil {
-		t.Fatalf("lookup: %v", err)
-	}
-	if value.Raw != "" {
-		t.Fatalf("llm.effort defaults to %q; an unset effort must omit the field entirely", value.Raw)
-	}
-	if value.Origin != OriginDefault {
-		t.Fatalf("origin = %q, want default", value.Origin)
-	}
-
-	r.envLookup = func(key string) (string, bool) {
-		if key == "MANVI_LLM_EFFORT" {
-			return "high", true
-		}
-		return "", false
-	}
-	if err := r.LoadEnv(); err != nil {
-		t.Fatalf("load env: %v", err)
-	}
-	got, origin, err := r.String(LLMEffort)
-	if err != nil || got != "high" || origin != OriginEnv {
-		t.Fatalf("String(llm.effort) = %q, %q, %v", got, origin, err)
-	}
-}
-
-// TestEffortIsNotAnEnum: the accepted levels differ per model, so a fixed list
-// in the catalogue would refuse a value some model genuinely serves. Anthropic's
-// xhigh is the case that proves it — it is legal on two models in this repo's
-// catalogue and on no Gemini model.
-func TestEffortIsNotAnEnum(t *testing.T) {
-	r := testRegistry(t)
-	if err := r.Set(Human, LLMEffort, "xhigh"); err != nil {
-		t.Fatalf("Set(llm.effort, xhigh) = %v; the flag layer must not gate on a per-model vocabulary", err)
-	}
-}
-
-// TestLocalSamplingDefaultsMatchWhatModelsShip guards the defaults against
-// drifting back to values that contradict the model's own configuration.
-func TestLocalSamplingDefaultsMatchWhatModelsShip(t *testing.T) {
-	r := testRegistry(t)
-	for _, tc := range []struct{ key, want, why string }{
-		{LLMLocalTemperature, "0.7",
-			"0.1 approximates greedy decoding, which thinking models document as a cause of repetition loops"},
-		{LLMLocalTopK, "20",
-			"Qwen3's shipped generation_config declares top_k 20 and the harness could not send it at all"},
-		{LLMLocalTopP, "0.95", "matches the shipped generation_config"},
-		{LLMLocalRepetitionPenalty, "", "not part of any shipped configuration; unset omits the field"},
-		{LLMLocalSeed, "", "unset means the server picks; setting it makes a run reproducible"},
-	} {
-		val, err := r.Lookup(tc.key)
-		if err != nil {
-			t.Fatalf("lookup %s: %v", tc.key, err)
-		}
-		if val.Raw != tc.want {
-			t.Errorf("%s default = %q, want %q — %s", tc.key, val.Raw, tc.want, tc.why)
-		}
-	}
-}
-
-func TestLocalLLMFlagsMinPAndStop(t *testing.T) {
-	r := testRegistry(t)
-	minPVal, err := r.Lookup(LLMLocalMinP)
-	if err != nil {
-		t.Fatalf("lookup LLMLocalMinP: %v", err)
-	}
-	// Empty by default, deliberately. min_p is not part of the sampling
-	// configuration open-weight models ship beside their weights — Qwen3
-	// declares temperature, top_k and top_p and says nothing about min_p — so
-	// sending a value nobody tuned for is a change to the model's behaviour
-	// that no one asked for. Empty omits the field; the operator can set it.
-	if minPVal.Raw != "" {
-		t.Errorf("expected min_p to default to unset, got %q", minPVal.Raw)
-	}
-
-	stopVal, err := r.Lookup(LLMLocalStop)
-	if err != nil {
-		t.Fatalf("lookup LLMLocalStop: %v", err)
-	}
-	if stopVal.Raw != "" {
-		t.Errorf("expected default stop '', got %q", stopVal.Raw)
-	}
-
-	if err := r.Set(Human, LLMLocalMinP, "0.08"); err != nil {
-		t.Fatalf("Set min_p: %v", err)
-	}
-	if err := r.Set(Human, LLMLocalStop, "<|im_end|>,<|endoftext|>"); err != nil {
-		t.Fatalf("Set stop: %v", err)
-	}
-
-	val, _, _ := r.String(LLMLocalMinP)
-	if val != "0.08" {
-		t.Errorf("expected min_p 0.08, got %q", val)
-	}
-	val, _, _ = r.String(LLMLocalStop)
-	if val != "<|im_end|>,<|endoftext|>" {
-		t.Errorf("expected stop '<|im_end|>,<|endoftext|>', got %q", val)
+	// A registry with no legacy prefix reports nothing.
+	if len(New().StaleEnv([]string{"OLDAPP_COVERAGE=x"})) != 0 {
+		t.Fatal("a registry with no legacy prefix reported stale variables")
 	}
 }
 
 // Surrounding whitespace must mean the same thing for every Kind.
-//
-// It did not: a string flag's consumer trimmed before parsing, so " 0.7" was
-// accepted, while a bool flag parsed the raw string, so " true" was a hard
-// startup error. Which one an operator hit depended only on the Kind of the
-// flag their heredoc or YAML happened to add a space to.
 func TestSurroundingWhitespaceIsAcceptedForEveryKind(t *testing.T) {
 	reg, err := NewHarnessRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := reg.Define(
+		Def{Key: "probe.str", Kind: KindString, Default: "", Mutable: HumanOnly},
+		Def{Key: "probe.num", Kind: KindInt, Default: "10", Mutable: HumanOnly},
+	); err != nil {
+		t.Fatal(err)
+	}
 	cases := []struct{ key, raw, want string }{
-		{LLMLocalCoreToolsOnly, " true ", "true"},
-		{LLMLocalTemperature, " 0.7 ", "0.7"},
-		{LLMLocalTopK, " 20 ", "20"},
-		{LLMLocalStallTimeout, " 5m ", "5m"},
+		{GrantsEnabled, " true ", "true"},
+		{PolicyFileMode, " advisory ", "advisory"},
+		{GrantsAgentMaxTTL, " 5m ", "5m"},
+		{"probe.str", " 0.7 ", "0.7"},
+		{"probe.num", " 20 ", "20"},
 	}
 	for _, tc := range cases {
 		if err := reg.Set(Human, tc.key, tc.raw); err != nil {
@@ -531,25 +418,31 @@ func TestFlagReachCoversTheCatalogue(t *testing.T) {
 	r := testRegistry(t)
 	for _, key := range r.Keys() {
 		d, _ := r.Def(key)
-		switch ReachOf(d) {
+		switch r.ReachOf(d) {
 		case ReachLive, ReachReload, ReachNewSession, ReachBoot:
 		default:
-			t.Errorf("%s: ReachOf returned %q, which is not a defined Reach", key, ReachOf(d))
+			t.Errorf("%s: ReachOf returned %q, which is not a defined Reach", key, r.ReachOf(d))
 		}
 	}
 
-	for _, entry := range reachByPrefix {
+	for _, entry := range r.reachRules {
 		matched := false
 		for _, key := range r.Keys() {
-			if strings.HasPrefix(key, entry.prefix) {
+			if strings.HasPrefix(key, entry.Prefix) {
 				matched = true
 				break
 			}
 		}
 		if !matched {
-			t.Errorf("reachByPrefix names %q, which matches no flag in the catalogue — "+
-				"a renamed namespace has silently become 'live'", entry.prefix)
+			t.Errorf("reachRules names %q, which matches no flag in the catalogue — "+
+				"a renamed namespace has silently become 'live'", entry.Prefix)
 		}
+	}
+
+	// Callers can register additional reach rules for their own namespaces.
+	r.RegisterReachRules(ReachRule{Prefix: "custom.", Reach: ReachNewSession})
+	if got := r.ReachOf(Def{Key: "custom.opt", Mutable: HumanOnly}); got != ReachNewSession {
+		t.Errorf("custom.opt ReachOf = %q, want %q", got, ReachNewSession)
 	}
 }
 
@@ -565,7 +458,7 @@ func TestStartupFlagsReachOnlyBoot(t *testing.T) {
 			continue
 		}
 		sawStartup = true
-		if got := ReachOf(d); got != ReachBoot {
+		if got := r.ReachOf(d); got != ReachBoot {
 			t.Errorf("%s is startup-only but reaches %q", key, got)
 		}
 	}

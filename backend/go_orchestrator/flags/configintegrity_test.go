@@ -48,9 +48,9 @@ func TestAFlowMappingUnderAHarnessNamespaceIsRefusedWithItsLine(t *testing.T) {
 }
 
 func TestABlockListUnderAScalarFlagIsRefused(t *testing.T) {
-	err := loadDoc(t, "llm:\n  local:\n    model:\n      - a\n      - b\n")
+	err := loadDoc(t, "policy:\n  file:\n    mode:\n      - a\n      - b\n")
 	if err == nil || !strings.Contains(err.Error(), "line 4") {
-		t.Fatalf("a list under llm.local.model must be refused with its line, got %v", err)
+		t.Fatalf("a list under policy.file.mode must be refused with its line, got %v", err)
 	}
 	if err := loadDoc(t, "languages:\n  - go\n  - rust\n"); err != nil {
 		t.Fatalf("a list under a foreign key must stay legal: %v", err)
@@ -143,7 +143,6 @@ func TestRepositoryConfigCannotWeakenASafetyFlag(t *testing.T) {
 		{"agent command grants on", "grants.agent.allow_commands: true", GrantsAgentCommands},
 		{"grant reasons optional", "grants.require_reason: false", GrantsRequireReason},
 		{"longer agent grants", "grants.agent.max_ttl: 24h", GrantsAgentMaxTTL},
-		{"session-log assert off", "log.model_visible_assert: false", LogModelVisibleAssert},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := writeRepoConfig(t, "# repository settings\nllm.local.model: qwen\n"+tc.line+"\n")
@@ -175,7 +174,7 @@ func TestEveryWeakeningLineIsNamed(t *testing.T) {
 	if err == nil {
 		t.Fatal("a repository config loosening two safety flags was accepted")
 	}
-	for _, want := range []string{HarnessPosture + " (line 1)", PolicyHardRules + " (line 2)", EnvKey(HarnessPosture), EnvKey(PolicyHardRules)} {
+	for _, want := range []string{HarnessPosture + " (line 1)", PolicyHardRules + " (line 2)", EnvKeyFor(DefaultEnvPrefix, HarnessPosture), EnvKeyFor(DefaultEnvPrefix, PolicyHardRules)} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("refusal %q does not name %q", err, want)
 		}
@@ -226,7 +225,7 @@ gates:
 // still applies over a stricter repository file, and Weakened still names it
 // with the layer that set it.
 func TestTheEnvironmentKeepsOperatorAuthority(t *testing.T) {
-	t.Setenv(EnvKey(PolicyHardRules), "false")
+	t.Setenv(EnvKeyFor(DefaultEnvPrefix, PolicyHardRules), "false")
 	reg, err := NewHarnessRegistry(writeRepoConfig(t, "harness.posture: strict\n"))
 	if err != nil {
 		t.Fatal(err)
@@ -326,13 +325,13 @@ func TestANonPositiveGrantCeilingIsRefusedAtLoad(t *testing.T) {
 
 				env := testRegistry(t)
 				env.envLookup = func(k string) (string, bool) {
-					if k == EnvKey(key) {
+					if k == env.EnvKey(key) {
 						return raw, true
 					}
 					return "", false
 				}
-				if err := env.LoadEnv(); err == nil || !strings.Contains(err.Error(), EnvKey(key)) {
-					t.Errorf("%s=%s from the environment: err = %v, want a refusal naming it", EnvKey(key), raw, err)
+				if err := env.LoadEnv(); err == nil || !strings.Contains(err.Error(), env.EnvKey(key)) {
+					t.Errorf("%s=%s from the environment: err = %v, want a refusal naming it", env.EnvKey(key), raw, err)
 				}
 
 				set := testRegistry(t)

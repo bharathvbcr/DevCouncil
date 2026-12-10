@@ -130,6 +130,9 @@ func TestSealUnderConcurrentSets(t *testing.T) {
 // every consumer parses.
 func TestSetRejectsHostileValues(t *testing.T) {
 	r := testRegistry(t)
+	if err := r.Define(Def{Key: "probe.steps", Kind: KindInt, Default: "10", Mutable: HumanOnly}); err != nil {
+		t.Fatal(err)
+	}
 	cases := []struct {
 		name, key, raw string
 	}{
@@ -139,8 +142,8 @@ func TestSetRejectsHostileValues(t *testing.T) {
 		{"enum case", PolicyFileMode, "ENFORCE"},
 		{"bool word", GrantsEnabled, "affirmative"},
 		{"bool empty", GrantsEnabled, ""},
-		{"int with a sign and text", MaxSteps, "12steps"},
-		{"int overflow text", MaxSteps, strings.Repeat("9", 400)},
+		{"int with a sign and text", "probe.steps", "12steps"},
+		{"int overflow text", "probe.steps", strings.Repeat("9", 400)},
 		{"duration without a unit", GrantsAgentMaxTTL, "15"},
 		{"duration negative text", GrantsAgentMaxTTL, "--5m"},
 	}

@@ -24,6 +24,7 @@
 package flags
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -139,50 +140,85 @@ type Value struct {
 
 // Registry holds definitions and layered values.
 type Registry struct {
-	mu        sync.RWMutex
-	defs      map[string]Def
-	order     []string
-	config    map[string]string
-	env       map[string]string
-	overrides map[string]string
-	sealed    bool
+	mu              sync.RWMutex
+	defs            map[string]Def
+	order           []string
+	config          map[string]string
+	env             map[string]string
+	overrides       map[string]string
+	sealed          bool
+	envPrefix       string
+	legacyEnvPrefix string
+	retirements     []Retirement
+	reachRules      []ReachRule
 	// envLookup is injected so tests do not mutate the process environment.
 	envLookup func(string) (string, bool)
 }
 
+// DefaultEnvPrefix is the environment variable prefix used by a Registry when
+// no explicit prefix is supplied via WithEnvPrefix.
+const DefaultEnvPrefix = "DEVCOUNCIL_"
+
+// Option configures a Registry at construction time.
+type Option func(*Registry)
+
+// WithEnvPrefix sets the environment variable prefix for a Registry
+// (for example, "DEVCOUNCIL_" or a caller-specific prefix).
+func WithEnvPrefix(prefix string) Option {
+	return func(r *Registry) {
+		r.envPrefix = prefix
+	}
+}
+
+// WithLegacyEnvPrefix sets a retired environment variable prefix reported by
+// StaleEnv. Empty disables stale-prefix checks.
+func WithLegacyEnvPrefix(prefix string) Option {
+	return func(r *Registry) {
+		r.legacyEnvPrefix = prefix
+	}
+}
+
 // New returns an empty registry reading environment variables from the process.
-func New() *Registry {
-	return &Registry{
+func New(opts ...Option) *Registry {
+	r := &Registry{
 		defs:      map[string]Def{},
 		config:    map[string]string{},
 		env:       map[string]string{},
 		overrides: map[string]string{},
+		envPrefix: DefaultEnvPrefix,
 		envLookup: os.LookupEnv,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(r)
+		}
+	}
+	return r
 }
 
-// envPrefix namespaces every variable this harness reads. legacyEnvPrefix is
-// what it was before the harness was named manvi.
-const (
-	envPrefix       = "MANVI_"
-	legacyEnvPrefix = "DEVHARNESS_"
-)
+// EnvKeyFor formats the environment variable name that sets a flag under
+// prefix: policy.file.mode with prefix "DEVCOUNCIL_" becomes
+// DEVCOUNCIL_POLICY_FILE_MODE.
+func EnvKeyFor(prefix, key string) string {
+	return prefix + strings.ToUpper(strings.NewReplacer(".", "_", "-", "_").Replace(key))
+}
 
-// EnvKey is the environment variable that sets a flag: policy.file.mode is
-// read from MANVI_POLICY_FILE_MODE.
-func EnvKey(key string) string {
-	return envPrefix + strings.ToUpper(strings.NewReplacer(".", "_", "-", "_").Replace(key))
+// EnvKey returns the environment variable name that sets key using this
+// registry's configured prefix.
+func (r *Registry) EnvKey(key string) string {
+	return EnvKeyFor(r.envPrefix, key)
 }
 
 // Rename pairs a variable's retired name with the one that replaced it.
 type Rename struct{ Old, New string }
 
-// StaleEnv reports variables in environ that still carry the retired prefix.
+// StaleEnvFor reports variables in environ that still carry legacyPrefix,
+// pairing each with its replacement under envPrefix.
 //
-// The rename would otherwise be silent: an operator who set
-// DEVHARNESS_POLICY_FILE_MODE would get the default instead, with the registry
-// reporting the value's origin as "default" and nothing anywhere reporting that
-// an instruction had been dropped. Safety flags are set this way, so the failure
+// The rename would otherwise be silent: an operator who set a variable under
+// the retired prefix would get the default instead, with the registry reporting
+// the value's origin as "default" and nothing anywhere reporting that an
+// instruction had been dropped. Safety flags are set this way, so the failure
 // mode is a run that is weaker than the environment asked for and describes
 // itself as strict. The caller turns this into an error at startup rather than
 // a warning, because a warning about a setting that is already not applying is
@@ -190,17 +226,173 @@ type Rename struct{ Old, New string }
 //
 // It takes the environment rather than reading it so a test does not have to
 // mutate the process.
-func StaleEnv(environ []string) []Rename {
+func StaleEnvFor(environ []string, envPrefix, legacyPrefix string) []Rename {
+	if legacyPrefix == "" {
+		return nil
+	}
 	var out []Rename
 	for _, kv := range environ {
 		key, _, ok := strings.Cut(kv, "=")
-		if !ok || !strings.HasPrefix(key, legacyEnvPrefix) {
+		if !ok || !strings.HasPrefix(key, legacyPrefix) {
 			continue
 		}
-		out = append(out, Rename{Old: key, New: envPrefix + strings.TrimPrefix(key, legacyEnvPrefix)})
+		out = append(out, Rename{Old: key, New: envPrefix + strings.TrimPrefix(key, legacyPrefix)})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Old < out[j].Old })
 	return out
+}
+
+// StaleEnv reports variables in environ that still carry this registry's
+// configured legacy prefix.
+func (r *Registry) StaleEnv(environ []string) []Rename {
+	r.mu.RLock()
+	envPrefix := r.envPrefix
+	legacyPrefix := r.legacyEnvPrefix
+	r.mu.RUnlock()
+	return StaleEnvFor(environ, envPrefix, legacyPrefix)
+}
+
+// RegisterRetirements records retired settings on this registry so RetiredEnv,
+// RetiredConfig, and RefuseRetiredConfig report them before config files or
+// environment variables are loaded.
+func (r *Registry) RegisterRetirements(retirements ...Retirement) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.retirements = append(r.retirements, retirements...)
+}
+
+// Retirements lists every retired setting registered on this registry, with
+// its Env variable populated using the registry's env prefix, sorted by Key.
+func (r *Registry) Retirements() []Retirement {
+	r.mu.RLock()
+	prefix := r.envPrefix
+	list := append([]Retirement(nil), r.retirements...)
+	r.mu.RUnlock()
+
+	out := make([]Retirement, 0, len(list))
+	for _, ret := range list {
+		if ret.Env == "" {
+			ret.Env = EnvKeyFor(prefix, ret.Key)
+		}
+		out = append(out, ret)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out
+}
+
+// RetiredEnvFor reports variables in environ that set any setting in
+// retirements. Each entry's Env must be populated (as Retirements does).
+func RetiredEnvFor(environ []string, retirements []Retirement) []Retirement {
+	set := map[string]bool{}
+	for _, kv := range environ {
+		if key, _, ok := strings.Cut(kv, "="); ok {
+			set[key] = true
+		}
+	}
+	var out []Retirement
+	for _, ret := range retirements {
+		if ret.Env != "" && set[ret.Env] {
+			out = append(out, ret)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out
+}
+
+// RetiredEnv reports variables in environ that set a retired setting
+// registered on this registry.
+func (r *Registry) RetiredEnv(environ []string) []Retirement {
+	return RetiredEnvFor(environ, r.Retirements())
+}
+
+// RetiredConfigFor reports which keys in a config-file mapping match
+// retirements.
+func RetiredConfigFor(values map[string]string, retirements []Retirement) []Retirement {
+	var out []Retirement
+	for _, ret := range retirements {
+		if _, ok := values[ret.Key]; ok {
+			out = append(out, ret)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out
+}
+
+// RetiredConfig reports which keys in a config-file mapping are retired on
+// this registry.
+func (r *Registry) RetiredConfig(values map[string]string) []Retirement {
+	return RetiredConfigFor(values, r.Retirements())
+}
+
+// RefuseRetiredConfig reads path and refuses it if it still sets a retired key
+// registered on this registry.
+//
+// It runs before LoadConfigFile so the operator is told the setting was removed
+// and why, rather than being told the name is unknown and left to conclude they
+// mistyped it. A file that does not parse is passed over silently here so
+// LoadConfigFile can report the syntax error with its line number.
+func (r *Registry) RefuseRetiredConfig(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	// OpenRegular, not os.Open: a named pipe at this path must be refused
+	// before it is opened, because opening one blocks until a writer appears.
+	f, err := OpenRegular(path)
+	if err != nil {
+		// Missing is not an error at this layer and every other read failure,
+		// a refused file type included, is LoadConfigFile's to report; it
+		// opens the same path immediately after.
+		return nil
+	}
+	defer func() { _ = f.Close() }()
+
+	values, err := ParseConfig(f)
+	if err != nil {
+		return nil
+	}
+	retired := r.RetiredConfig(values)
+	if len(retired) == 0 {
+		return nil
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "flags: %s sets settings this harness no longer has:\n", path)
+	for _, ret := range retired {
+		fmt.Fprintf(&b, "  %s\t— %s\n", ret.Key, ret.Why)
+	}
+	b.WriteString("remove those lines")
+	return errors.New(b.String())
+}
+
+// ReachRule maps a flag key prefix to its runtime Reach classification.
+type ReachRule struct {
+	Prefix string
+	Reach  Reach
+}
+
+// RegisterReachRules records prefix-based runtime reach classifications on
+// this registry.
+func (r *Registry) RegisterReachRules(rules ...ReachRule) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reachRules = append(r.reachRules, rules...)
+}
+
+// ReachOf reports how far a runtime change to d gets in this registry. A
+// startup flag answers ReachBoot whatever its namespace, because Seal refuses
+// it before reach is even a question.
+func (r *Registry) ReachOf(d Def) Reach {
+	if d.Mutable == Startup {
+		return ReachBoot
+	}
+	r.mu.RLock()
+	rules := r.reachRules
+	r.mu.RUnlock()
+	for _, rule := range rules {
+		if strings.HasPrefix(d.Key, rule.Prefix) {
+			return rule.Reach
+		}
+	}
+	return ReachLive
 }
 
 // Define registers a flag. Redefining a key, or declaring an agent-settable
@@ -347,7 +539,7 @@ func (r *Registry) LoadLayer(layer ConfigLayer) error {
 			}
 			if !atLeastAsStrict(d, raw, current) {
 				loosened = append(loosened, fmt.Sprintf("%s: %q is looser than %q (set it with %s instead)",
-					at(k), raw, current, EnvKey(k)))
+					at(k), raw, current, EnvKeyFor(r.envPrefix, k)))
 			}
 		}
 		toSet[k] = raw
@@ -385,13 +577,14 @@ func (r *Registry) LoadEnv() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for key, d := range r.defs {
-		raw, ok := r.envLookup(EnvKey(key))
+		envKey := EnvKeyFor(r.envPrefix, key)
+		raw, ok := r.envLookup(envKey)
 		if !ok {
 			continue
 		}
 		raw = normalize(raw)
 		if err := validate(d, raw); err != nil {
-			return fmt.Errorf("flags: %s: %w", EnvKey(key), err)
+			return fmt.Errorf("flags: %s: %w", envKey, err)
 		}
 		r.env[key] = raw
 	}
@@ -585,11 +778,11 @@ func (r *Registry) Weakened() []Value {
 //
 // Surrounding whitespace is never meaningful in this catalogue — every value is
 // a model id, an address, an enum, or a number — and leaving it in produced an
-// asymmetry that read as a bug from either side: MANVI_LLM_LOCAL_TEMPERATURE=" 0.7"
-// was accepted because its consumer trimmed before parsing, while
-// MANVI_LLM_LOCAL_CORE_TOOLS_ONLY=" true" was a hard startup error because
-// KindBool parsed the raw string. A trailing space picked up from a shell
-// heredoc or a YAML value should not decide which of those an operator gets.
+// asymmetry that read as a bug from either side: a string setting with a
+// leading space was accepted because its consumer trimmed before parsing, while
+// a bool setting with a leading space was a hard startup error because KindBool
+// parsed the raw string. A trailing space picked up from a shell heredoc or a
+// YAML value should not decide which of those an operator gets.
 //
 // Trimming here rather than in each accessor means Raw is the canonical value:
 // what validate checked, what Lookup reports, and what every consumer reads are
