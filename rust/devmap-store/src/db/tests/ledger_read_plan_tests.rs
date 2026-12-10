@@ -379,20 +379,27 @@ fn a_keyed_ledger_read_scans_the_ledger_once_and_not_per_key_and_label() {
                  once per join: \n{}",
                 shown()
             );
-            let (_, parent, _) = scans[0];
-            let first_loop = plan
-                .iter()
-                .find(|(_, level, detail)| {
-                    level == parent
-                        && (detail.starts_with("SCAN ") || detail.starts_with("SEARCH "))
-                })
-                .expect("the scan's own level has a loop");
-            assert!(
-                is_ledger_scan(&first_loop.2),
-                "{key:?}/unattributed={unattributed_only}: a dimension-table loop encloses the \
-                 ledger scan, so it runs once per key and label: \n{}",
-                shown()
-            );
+            let (_, parent, detail) = scans[0];
+            // When `u` is reached via an index lookup (e.g. v31's
+            // `idx_unresolved_rows_live_source` for `SourceFile`), driving from
+            // the filtered `paths` rowids into `SEARCH u USING INDEX ...` is an
+            // O(log N) lookup per requested file, not a repeated full-table
+            // `SCAN u`.
+            if !detail.starts_with("SEARCH u USING INDEX ") {
+                let first_loop = plan
+                    .iter()
+                    .find(|(_, level, detail)| {
+                        level == parent
+                            && (detail.starts_with("SCAN ") || detail.starts_with("SEARCH "))
+                    })
+                    .expect("the scan's own level has a loop");
+                assert!(
+                    is_ledger_scan(&first_loop.2),
+                    "{key:?}/unattributed={unattributed_only}: a dimension-table loop encloses the \
+                     ledger scan, so it runs once per key and label: \n{}",
+                    shown()
+                );
+            }
         }
     }
 }
