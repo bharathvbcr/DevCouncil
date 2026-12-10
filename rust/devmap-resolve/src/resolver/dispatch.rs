@@ -470,9 +470,7 @@ impl Resolver {
                 return None;
             }
         }
-        if self.swift_type_aliases.contains(nominal.as_str()) {
-            return None;
-        }
+        let nominal = self.resolve_swift_type_alias(&callee_file, Some(&callee), &nominal)?;
         let mut declarations: Vec<&(String, SymbolKind, LangFamily, Arc<str>)> = self
             .symbol_index
             .get(nominal.as_str())?

@@ -339,6 +339,8 @@ pub(super) enum TableId {
     PyFixtures = 130,
     PyFixtureFunctions = 131,
     PyParametrizedParams = 132,
+    KotlinFnFacts = 133,
+    KotlinBindingTypeArgs = 134,
 }
 
 #[inline]

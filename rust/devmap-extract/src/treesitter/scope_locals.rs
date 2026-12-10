@@ -789,6 +789,9 @@ pub(super) fn collect_site_bindings(
     }
     let mut initializers = binding_initializers(references, calls);
     collapse_initializers_to_statements(root, &mut initializers);
+    if lang == "kotlin" {
+        filter_kotlin_compound_initializers(root, source, &mut initializers);
+    }
     let mut sites = BTreeSet::new();
     let mut parameters: HashMap<usize, BTreeSet<String>> = HashMap::new();
     // Rust only; built lazily per block, so it costs nothing elsewhere.
@@ -866,6 +869,7 @@ pub(super) fn collect_site_bindings(
                     }
                     if let Some(written) = bound.get(name) {
                         let initializer = written.init.clone();
+                        let element_of = written.element_of.clone();
                         let written = written.ty.clone();
                         let scope_name = scope.child(0).and_then(|child| {
                             enclosing_callable_qualified(child, source, file_symbol_name)
@@ -879,6 +883,8 @@ pub(super) fn collect_site_bindings(
                             initializer,
                             scope: scope_name,
                             held_by: None,
+                            element_of,
+                            lambda_param_of: None,
                         });
                         break;
                     }
@@ -979,6 +985,11 @@ pub(super) fn collect_site_bindings(
                                 }
                                 held_by = binders.binder_wrapper(node, name, scope);
                             }
+                            let lambda_param_of = (lang == "kotlin"
+                                && scope.kind() == "lambda_literal"
+                                && declared_type.is_none())
+                            .then(|| kotlin_lambda_param_of(scope, source, name))
+                            .flatten();
                             sites.insert(LocalBinding {
                                 start_byte: span.start_byte,
                                 name: name.to_string(),
@@ -986,6 +997,8 @@ pub(super) fn collect_site_bindings(
                                 declared_type,
                                 initializer,
                                 held_by,
+                                element_of: None,
+                                lambda_param_of,
                             });
                         }
                         break;
@@ -1017,11 +1030,74 @@ pub(super) fn collect_site_bindings(
                     declared_type: Some(class),
                     initializer: None,
                     held_by: None,
+                    element_of: None,
+                    lambda_param_of: None,
                 });
             }
         }
     }
     sites.into_iter().collect()
+}
+
+/// For a Kotlin `lambda_literal` passed to a call (`zqQuery { f -> ... }`),
+/// return `(callee_shape, param_index)` when `name` is an explicit lambda
+/// parameter (or implicit `it` when no parameters are listed).
+fn kotlin_lambda_param_of(lambda: Node, source: &str, name: &str) -> Option<(String, usize)> {
+    let mut param_idx = None;
+    let mut cursor = lambda.walk();
+    let mut has_params = false;
+    for child in lambda.named_children(&mut cursor) {
+        if child.kind() == "lambda_parameters" {
+            has_params = true;
+            let mut p_cur = child.walk();
+            for (idx, param) in child.named_children(&mut p_cur).enumerate() {
+                let ident = if param.kind() == "variable_declaration" {
+                    param.named_child(0)
+                } else {
+                    Some(param)
+                };
+                if let Some(ident) = ident {
+                    if get_node_text(ident, source) == name {
+                        param_idx = Some(idx);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if !has_params && name == "it" {
+        param_idx = Some(0);
+    }
+    let idx = param_idx?;
+    let mut current = lambda;
+    for _ in 0..4 {
+        let parent = bounded_parent(current)?;
+        match parent.kind() {
+            "annotated_lambda" | "value_argument" | "value_arguments" | "call_suffix" => {
+                current = parent;
+            }
+            "call_expression" => {
+                let callee = parent.named_child(0)?;
+                let shape = match callee.kind() {
+                    "identifier" => get_node_text(callee, source),
+                    "navigation_expression" => {
+                        let count = callee.named_child_count();
+                        if count >= 2 {
+                            let recv = get_node_text(callee.named_child(0)?, source);
+                            let method = get_node_text(callee.named_child(count - 1)?, source);
+                            format!("{recv}.{method}")
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                };
+                return (!shape.is_empty()).then_some((shape, idx));
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// The class `this` denotes at `node` when it is *lexical*: written inside a
@@ -1237,6 +1313,155 @@ fn initializer_is_awaited(root: Node, start: usize) -> bool {
             | "parenthesized_expression"
             | "non_null_expression" => node = parent,
             _ => return false,
+        }
+    }
+    false
+}
+
+/// For Kotlin `val x = <rhs>`, only retain an initializer when `<rhs>` is a
+/// direct call (`f()`, `Recv.f()`, `x.f()`) or an `if (...) f() else emptyList()`
+/// where `emptyList`/`emptySet`/`emptyMap` is not shadowed in the same file.
+/// Casts (`as`), elvis (`?:`), chained calls (`make().next()`, `.let {}`),
+/// `when` expressions, and disagreeing `if` branches abstain.
+fn filter_kotlin_compound_initializers(
+    root: Node,
+    source: &str,
+    initializers: &mut HashMap<String, Vec<(usize, String)>>,
+) {
+    let mut local_fns: BTreeSet<String> = BTreeSet::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "function_declaration" {
+            let mut cur = node.walk();
+            for child in node.named_children(&mut cur) {
+                if child.kind() == "identifier" || child.kind() == "simple_identifier" {
+                    local_fns.insert(get_node_text(child, source));
+                    break;
+                }
+            }
+        }
+        let mut cur = node.walk();
+        for child in node.named_children(&mut cur) {
+            stack.push(child);
+        }
+    }
+
+    for assignments in initializers.values_mut() {
+        assignments.retain(|(start, _)| {
+            let Some(mut cur) = root.descendant_for_byte_range(*start, *start) else {
+                return true;
+            };
+            let mut prop = None;
+            while let Some(parent) = bounded_parent(cur) {
+                if parent.kind() == "property_declaration" {
+                    prop = Some(parent);
+                    break;
+                }
+                if is_callable_node(parent) || parent.kind() == "source_file" {
+                    break;
+                }
+                cur = parent;
+            }
+            let Some(prop) = prop else {
+                return true;
+            };
+            // Find the initializer expression after `=`.
+            let mut seen_eq = false;
+            let mut rhs = None;
+            let mut cursor = prop.walk();
+            for child in prop.children(&mut cursor) {
+                if !child.is_named() && child.kind() == "=" {
+                    seen_eq = true;
+                    continue;
+                }
+                if seen_eq && child.is_named() {
+                    rhs = Some(child);
+                    break;
+                }
+            }
+            let Some(rhs) = rhs else {
+                return true;
+            };
+            kotlin_rhs_is_direct_initializer(rhs, source, &local_fns)
+        });
+    }
+}
+
+fn kotlin_unwrap_parens(mut node: Node) -> Node {
+    while node.kind() == "parenthesized_expression" {
+        if let Some(inner) = node.named_child(0) {
+            node = inner;
+        } else {
+            break;
+        }
+    }
+    node
+}
+
+fn kotlin_unwrap_branch(mut node: Node) -> Node {
+    loop {
+        if matches!(
+            node.kind(),
+            "parenthesized_expression" | "control_structure_body" | "statements"
+        ) && node.named_child_count() == 1
+        {
+            if let Some(inner) = node.named_child(0) {
+                node = inner;
+                continue;
+            }
+        }
+        break;
+    }
+    node
+}
+
+fn kotlin_is_direct_call(node: Node) -> bool {
+    let node = kotlin_unwrap_branch(node);
+    if node.kind() != "call_expression" {
+        return false;
+    }
+    let Some(callee) = node.named_child(0) else {
+        return false;
+    };
+    match callee.kind() {
+        "identifier" | "simple_identifier" => true,
+        "navigation_expression" => callee
+            .named_child(0)
+            .is_some_and(|recv| matches!(recv.kind(), "identifier" | "simple_identifier")),
+        _ => false,
+    }
+}
+
+fn kotlin_empty_collection_call(node: Node, source: &str) -> Option<&'static str> {
+    let node = kotlin_unwrap_branch(node);
+    if node.kind() != "call_expression" {
+        return None;
+    }
+    let callee = node.named_child(0)?;
+    if !matches!(callee.kind(), "identifier" | "simple_identifier") {
+        return None;
+    }
+    match get_node_text(callee, source).as_str() {
+        "emptyList" => Some("emptyList"),
+        "emptySet" => Some("emptySet"),
+        "emptyMap" => Some("emptyMap"),
+        _ => None,
+    }
+}
+
+fn kotlin_rhs_is_direct_initializer(rhs: Node, source: &str, local_fns: &BTreeSet<String>) -> bool {
+    let rhs = kotlin_unwrap_parens(rhs);
+    if kotlin_is_direct_call(rhs) {
+        return true;
+    }
+    if rhs.kind() == "if_expression" && rhs.named_child_count() == 3 {
+        if let (Some(b0), Some(b1)) = (rhs.named_child(1), rhs.named_child(2)) {
+            let one_empty = |empty_node: Node, other_node: Node| {
+                kotlin_empty_collection_call(empty_node, source)
+                    .is_some_and(|name| !local_fns.contains(name))
+                    && kotlin_is_direct_call(other_node)
+            };
+            return one_empty(b0, b1) || one_empty(b1, b0);
         }
     }
     false

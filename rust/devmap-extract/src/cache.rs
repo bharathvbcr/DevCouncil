@@ -983,7 +983,17 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// locals, attribute-read `assigned_to` links, pytest fixtures with
 /// `@pytest.mark.parametrize` overrides, and tuple-unpack / return shapes.
 /// A v112 row carries an empty `py_facts`.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "113";
+///
+/// v114 adds structured mobile extractor facts for Swift and Kotlin:
+/// `swift_type_aliases` carries structured `(name, owner, target)` records
+/// instead of bare names, Swift property-read references carry `assigned_to`,
+/// Swift closure bindings carry `element_of` for cross-file `[T]` return types,
+/// Kotlin records general `kotlin_lambda_spans`, `kotlin_fn_facts` (type
+/// parameters, `Class<T>` parameters, and function-type parameter types),
+/// `kotlin_call_type_args` (explicit type arguments and `T::class.java`
+/// arguments), `LocalBinding::lambda_param_of`, and expression-body return
+/// types for Kotlin constructor-returning functions.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "114";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

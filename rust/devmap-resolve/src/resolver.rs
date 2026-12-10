@@ -290,6 +290,24 @@ impl Fingerprint for devmap_extract::model::PyReturnFact {
     }
 }
 
+impl Fingerprint for devmap_extract::model::SwiftTypeAlias {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        deps::fingerprint_debug(self, h);
+    }
+}
+
+impl Fingerprint for devmap_extract::model::KotlinFnFact {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        deps::fingerprint_debug(self, h);
+    }
+}
+
+impl Fingerprint for devmap_extract::model::KotlinCallTypeArg {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        deps::fingerprint_debug(self, h);
+    }
+}
+
 impl Fingerprint for PythonImportBind {
     fn fingerprint(&self, h: &mut deps::DetHasher) {
         deps::fingerprint_debug(self, h);
@@ -824,9 +842,16 @@ pub struct Resolver {
     /// Kotlin/Java `package` header per file: every file of one package shares
     /// an unqualified namespace, test source sets included.
     jvm_package_by_file: TrackedMap<String, String>,
-    /// Every name any Swift file declares with `typealias`; see
+    /// Every `typealias` declared in Swift files, keyed by alias name; see
     /// [`Extraction::swift_type_aliases`].
-    swift_type_aliases: TrackedSet<String>,
+    swift_type_aliases: TrackedMap<String, Vec<devmap_extract::model::SwiftTypeAlias>>,
+    /// `(file, symbol qualified name)` -> Kotlin callee type-parameter,
+    /// `Class<T>`, and lambda-parameter facts (`Extraction::kotlin_fn_facts`).
+    kotlin_fn_facts: TrackedMap<(String, String), devmap_extract::model::KotlinFnFact>,
+    /// `(file, scope, local_or_field_name)` -> explicit call type arguments and
+    /// `Class<T>` arguments recorded on the Kotlin call initializing that binding.
+    kotlin_binding_type_args:
+        TrackedMap<(String, String, String), devmap_extract::model::KotlinCallTypeArg>,
     /// `(file, enclosing symbol, bare type name)` to how many `Type`
     /// references with no assigned name a Swift declaration makes of it. A
     /// callable that writes `-> Inner` makes one; a generic clause adds another.
@@ -1164,7 +1189,9 @@ impl Resolver {
             go_model: GoModel::default(),
             swift_module_by_file: TrackedMap::new(TableId::SwiftModuleByFile),
             jvm_package_by_file: TrackedMap::new(TableId::JvmPackageByFile),
-            swift_type_aliases: TrackedSet::new(TableId::SwiftTypeAliases),
+            swift_type_aliases: TrackedMap::new(TableId::SwiftTypeAliases),
+            kotlin_fn_facts: TrackedMap::new(TableId::KotlinFnFacts),
+            kotlin_binding_type_args: TrackedMap::new(TableId::KotlinBindingTypeArgs),
             swift_unassigned_type_mentions: TrackedMap::new(TableId::SwiftUnassignedTypeMentions),
             swift_type_header_mentions: TrackedSet::new(TableId::SwiftTypeHeaderMentions),
             jvm_package_symbols: TrackedMap::new(TableId::JvmPackageSymbols),
@@ -1324,6 +1351,8 @@ impl Resolver {
         self.swift_module_by_file.write_fingerprints(&mut out);
         self.jvm_package_by_file.write_fingerprints(&mut out);
         self.swift_type_aliases.write_fingerprints(&mut out);
+        self.kotlin_fn_facts.write_fingerprints(&mut out);
+        self.kotlin_binding_type_args.write_fingerprints(&mut out);
         self.swift_unassigned_type_mentions
             .write_fingerprints(&mut out);
         self.swift_type_header_mentions.write_fingerprints(&mut out);

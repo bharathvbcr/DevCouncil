@@ -89,6 +89,8 @@ impl Resolver {
         self.swift_module_by_file.clear();
         self.jvm_package_by_file.clear();
         self.swift_type_aliases.clear();
+        self.kotlin_fn_facts.clear();
+        self.kotlin_binding_type_args.clear();
         self.swift_unassigned_type_mentions.clear();
         self.swift_type_header_mentions.clear();
         self.jvm_package_symbols.clear();
@@ -569,8 +571,16 @@ impl Resolver {
                 self.go_package_dirs_unvouched
                     .insert(Self::parent_dir(&ext.file_path));
             }
-            self.swift_type_aliases
-                .extend(ext.swift_type_aliases.iter().cloned());
+            for alias in &ext.swift_type_aliases {
+                self.swift_type_aliases
+                    .entry(alias.name.clone())
+                    .or_default()
+                    .push(alias.clone());
+            }
+            for fact in &ext.kotlin_fn_facts {
+                self.kotlin_fn_facts
+                    .insert((ext.file_path.clone(), fact.symbol.clone()), fact.clone());
+            }
             if family == LangFamily::Swift {
                 // A generic parameter's declaration is a `Type` reference like
                 // any other: `id<Item>(_ x: Item) -> Item` has one for the
@@ -1893,6 +1903,20 @@ impl Resolver {
                             .entry(format!("{}:{}:{}", ext.file_path, scope, receiver))
                             .or_insert(shape);
                     }
+                    if let Some(scope) = reference.enclosing_symbol.as_deref() {
+                        if let Some(cta) = ext.kotlin_call_type_args.iter().find(|cta| {
+                            cta.start_byte == reference.span.start_byte
+                                || ext.calls.iter().any(|call| {
+                                    call.span.start_byte == cta.start_byte
+                                        && call.span.start_byte <= reference.span.start_byte
+                                        && reference.span.end_byte <= call.span.end_byte
+                                })
+                        }) {
+                            self.kotlin_binding_type_args
+                                .entry((ext.file_path.clone(), scope.to_string(), receiver.clone()))
+                                .or_insert_with(|| cta.clone());
+                        }
+                    }
                 }
                 let is_type_scope = reference.enclosing_symbol.as_deref().is_some_and(|scope| {
                     if scope == ext.file_path {
@@ -2100,6 +2124,89 @@ impl Resolver {
                     format!("{file}:{caller}:{local}"),
                     &field_type,
                 );
+            }
+        }
+        // Swift static-property initializer (`private let m = Mgr.shared`):
+        // resolved after all files' `scoped_receiver_types` and `declared_types`
+        // are indexed so cross-file singletons type their target member (`sw.T4`).
+        for ext in extractions {
+            if LangFamily::from_lang(&ext.language) != LangFamily::Swift {
+                continue;
+            }
+            for reference in &ext.references {
+                if reference.kind != ReferenceKind::Name {
+                    continue;
+                }
+                let Some(local) = reference
+                    .assigned_to
+                    .as_deref()
+                    .filter(|name| !name.is_empty())
+                else {
+                    continue;
+                };
+                let Some(recv) = reference.receiver_expr.as_deref().filter(|r| {
+                    !Self::receiver_is_self(r)
+                        && Self::is_plain_ident(r)
+                        && r.starts_with(|c: char| c.is_ascii_uppercase())
+                }) else {
+                    continue;
+                };
+                let Some(scope) = reference.enclosing_symbol.as_deref() else {
+                    continue;
+                };
+                let Some(type_hits) = self.symbol_index.get(recv) else {
+                    continue;
+                };
+                let mut owner_files: Vec<&str> = type_hits
+                    .iter()
+                    .filter(|(path, kind, family, identity)| {
+                        *family == LangFamily::Swift
+                            && matches!(
+                                kind,
+                                SymbolKind::Class
+                                    | SymbolKind::Struct
+                                    | SymbolKind::Enum
+                                    | SymbolKind::Interface
+                            )
+                            && self.candidate_is_visible_from(
+                                LangFamily::Swift,
+                                &ext.file_path,
+                                path,
+                                identity,
+                            )
+                    })
+                    .map(|(path, _, _, _)| path.as_str())
+                    .collect();
+                owner_files.sort_unstable();
+                owner_files.dedup();
+                if owner_files.len() != 1 {
+                    continue;
+                }
+                let owner_file = owner_files[0];
+                let prop = reference.name.as_str();
+                let prop_type = [
+                    format!("{owner_file}:{owner_file}::{recv}:{prop}"),
+                    format!("{owner_file}:{recv}:{prop}"),
+                ]
+                .into_iter()
+                .find_map(|key| self.scoped_receiver_types.get(&key).cloned())
+                .or_else(|| {
+                    [
+                        format!("{owner_file}:{owner_file}::{recv}:{prop}@type"),
+                        format!("{owner_file}:{recv}:{prop}@type"),
+                    ]
+                    .into_iter()
+                    .find_map(|key| self.declared_types.get(&key))
+                    .and_then(|t| Self::admissible_nominal_type(t))
+                });
+                if let Some(prop_type) = prop_type {
+                    Self::bind_receiver(
+                        &mut self.scoped_receiver_types,
+                        &mut self.poisoned_receiver_keys,
+                        format!("{}:{}:{}", ext.file_path, scope, local),
+                        &prop_type,
+                    );
+                }
             }
         }
         self.refresh_bucket_fingerprints();

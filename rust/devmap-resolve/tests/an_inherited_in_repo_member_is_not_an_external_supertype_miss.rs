@@ -48,7 +48,6 @@ fn calls_from(result: &ResolutionResult, caller: &str) -> Vec<(String, String)> 
 }
 
 #[test]
-#[ignore = "ft-87b28bb6: needs Kotlin lambda-literal spans (extractor fact)"]
 fn a_kotlin_bare_call_reaches_a_member_inherited_through_an_external_root() {
     let result = resolve(&[
         (

@@ -604,7 +604,7 @@ impl Resolver {
         } else {
             "kotlin"
         };
-        let java_method = language == "java" && namespace == Namespace::Method;
+        let jvm_method = matches!(language, "java" | "kotlin") && namespace == Namespace::Method;
         let mut hits: Vec<(NameVerdict, SymbolKind)> = Vec::new();
         let mut unresolved = false;
         for (spelling, _offset) in heritage {
@@ -652,7 +652,7 @@ impl Resolver {
                 // J7/Q22) and a `static` method declared on a Java interface
                 // (JLS 8.4.8.2; J-P02 / J-P02b) are never inherited.
                 .filter(|row| {
-                    !java_method
+                    !jvm_method
                         || (!row.private_member
                             && !(super_kind == SymbolKind::Interface
                                 && row.interface_static_method))
@@ -661,11 +661,10 @@ impl Resolver {
             let found_here = self.verdict_from_rows(file, &own, namespace);
             if let Some(verdict) = found_here {
                 hits.push((verdict, super_kind));
-                // For Kotlin keep stopping at the first declaring level; for
-                // Java methods keep walking so multi-level overloads (`Mid` +
-                // `Base`, b9e26ee7 Q2) are detected rather than picking one
+                // For JVM methods keep walking so multi-level overloads (`Mid` +
+                // `Base`, b9e26ee7 Q1/Q2) are detected rather than picking one
                 // without arity.
-                if !java_method {
+                if !jvm_method {
                     continue;
                 }
             }
@@ -685,7 +684,7 @@ impl Resolver {
             // an external superclass could shadow: Q23/Q24) stays provable even
             // when another supertype/interface is external (e.g. `implements
             // Runnable` / `Iterable`, or `Base extends Service`).
-            if java_method && hits.len() == 1 {
+            if jvm_method && hits.len() == 1 {
                 if let (NameVerdict::Decl(ref id), owner_kind) = hits[0] {
                     if owner_kind != SymbolKind::Interface {
                         return Inherited::Hit(NameVerdict::Decl(id.clone()));
