@@ -1989,30 +1989,29 @@ pub(crate) fn dispatch_with_stacked(
         }
         IpcCommand::Routes { filter, budget } => {
             let root = route_scan_root(store)?;
-            let graph = devmap_query::graph_core_for_store_cancellable(store, cancel)?;
-            let mut mapped =
-                devmap_query::api_routes::route_map(&root, &graph, &route_scan_budget(cancel));
+            let mut mapped = devmap_query::api_routes::route_map_from_store(
+                &root,
+                store,
+                &route_scan_budget(cancel),
+                filter.as_deref(),
+            )?;
             // A scan the caller abandoned says so in `scan.cancelled`, but the
             // dispatcher's contract is the engine arms': a cancelled request
             // answers with `QueryCancelled`, never a value that could be read
             // as a finished route map. A cancel that arrives after a complete
             // scan returns `QueryCancelled` too, on purpose: the caller is gone.
             cancel.check()?;
-            if let Some(filter) = filter.as_deref() {
-                devmap_query::api_routes::retain_matching_routes(&mut mapped, filter);
-            }
             devmap_query::api_routes::budget_routes(&mut mapped, budget);
             Ok(mapped)
         }
         IpcCommand::ApiImpact { route } => {
             let root = route_scan_root(store)?;
-            let graph = devmap_query::graph_core_for_store_cancellable(store, cancel)?;
-            let impact = devmap_query::api_routes::api_impact(
+            let impact = devmap_query::api_routes::api_impact_from_store(
                 &root,
-                &graph,
+                store,
                 &route_scan_budget(cancel),
                 &route,
-            );
+            )?;
             cancel.check()?;
             Ok(impact)
         }
@@ -2031,10 +2030,7 @@ pub(crate) fn dispatch_with_stacked(
             )
         }
         IpcCommand::Cypher { query, limit } => {
-            let graph = devmap_query::graph_core_for_store_cancellable(store, cancel)?;
-            let result = devmap_query::cypher::run(&graph, &query, limit);
-            // `cypher::run` does not observe cancel, so this check changes what
-            // is returned, not the work done; the row ceiling bounds that work.
+            let result = devmap_query::cypher::run_from_store(store, &query, limit, cancel)?;
             cancel.check()?;
             // A refusal is an error, exactly as the CLI exits non-zero on one:
             // "your query was not run" must not arrive looking like "your query

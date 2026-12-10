@@ -3001,51 +3001,7 @@ impl Extraction {
     /// entirely; reading either as a claim about the annotated file would
     /// exempt every module that lazily imports anything.
     pub fn file_liveness(&self) -> FileLiveness {
-        if let Some(reason) = crate::languages::non_code_path_reason(&self.file_path) {
-            return FileLiveness::NotCode { reason };
-        }
-        match crate::languages::liveness_unit_for_language(&self.language) {
-            crate::languages::LivenessUnit::Data => {
-                return FileLiveness::NotCode {
-                    // `expect` over a fallback string: `Data` is the one unit
-                    // that has a reason, and a silent default here would put a
-                    // blank cell in the published histogram.
-                    reason: crate::languages::LivenessUnit::Data
-                        .not_code_reason()
-                        .expect("the data unit declares a reason"),
-                };
-            }
-            crate::languages::LivenessUnit::Directory => {
-                return FileLiveness::Exempt {
-                    kind: WiringKind::DirectoryUnit,
-                    reason: format!(
-                        "`{}` is the unit of use for {}, and no statement names one file in it",
-                        self.file_path
-                            .replace('\\', "/")
-                            .rsplit_once('/')
-                            .map(|(directory, _)| directory.to_string())
-                            .unwrap_or_else(|| ".".to_string()),
-                        self.language
-                    ),
-                };
-            }
-            crate::languages::LivenessUnit::Module => {}
-        }
-        // By declared precedence, not by the order the rules happened to push.
-        // See [`FILE_SCOPED_EXEMPT_KINDS`].
-        for kind in FILE_SCOPED_EXEMPT_KINDS {
-            if let Some(annotation) = self
-                .wiring
-                .iter()
-                .find(|a| a.kind == *kind && a.target_symbol == self.file_path)
-            {
-                return FileLiveness::Exempt {
-                    kind: annotation.kind,
-                    reason: annotation.details.clone(),
-                };
-            }
-        }
-        FileLiveness::Candidate
+        file_liveness_of(&self.file_path, &self.language, &self.wiring)
     }
 
     /// What the extractor could observe **in this file**, as opposed to in a
@@ -3143,6 +3099,59 @@ impl Extraction {
         crate::secret::withhold_secret_values(&mut durable);
         durable
     }
+}
+
+/// The body of [`Extraction::file_liveness`], lifted out so a stored file
+/// row gets the same answer without deserializing the full [`Extraction`].
+pub fn file_liveness_of(
+    file_path: &str,
+    language: &str,
+    wiring: &[WiringAnnotation],
+) -> FileLiveness {
+    if let Some(reason) = crate::languages::non_code_path_reason(file_path) {
+        return FileLiveness::NotCode { reason };
+    }
+    match crate::languages::liveness_unit_for_language(language) {
+        crate::languages::LivenessUnit::Data => {
+            return FileLiveness::NotCode {
+                // `expect` over a fallback string: `Data` is the one unit
+                // that has a reason, and a silent default here would put a
+                // blank cell in the published histogram.
+                reason: crate::languages::LivenessUnit::Data
+                    .not_code_reason()
+                    .expect("the data unit declares a reason"),
+            };
+        }
+        crate::languages::LivenessUnit::Directory => {
+            return FileLiveness::Exempt {
+                kind: WiringKind::DirectoryUnit,
+                reason: format!(
+                    "`{}` is the unit of use for {}, and no statement names one file in it",
+                    file_path
+                        .replace('\\', "/")
+                        .rsplit_once('/')
+                        .map(|(directory, _)| directory.to_string())
+                        .unwrap_or_else(|| ".".to_string()),
+                    language
+                ),
+            };
+        }
+        crate::languages::LivenessUnit::Module => {}
+    }
+    // By declared precedence, not by the order the rules happened to push.
+    // See [`FILE_SCOPED_EXEMPT_KINDS`].
+    for kind in FILE_SCOPED_EXEMPT_KINDS {
+        if let Some(annotation) = wiring
+            .iter()
+            .find(|a| a.kind == *kind && a.target_symbol == file_path)
+        {
+            return FileLiveness::Exempt {
+                kind: annotation.kind,
+                reason: annotation.details.clone(),
+            };
+        }
+    }
+    FileLiveness::Candidate
 }
 
 /// What the extractor can observe in a file read by `engine` under
