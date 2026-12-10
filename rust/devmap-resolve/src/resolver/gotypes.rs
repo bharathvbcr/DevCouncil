@@ -211,6 +211,11 @@ pub(super) struct GoModel {
     resolved_imports: BTreeMap<String, OnceLock<BTreeMap<String, ImportTarget>>>,
     dot_importers: BTreeSet<String>,
     incomplete_dirs: BTreeSet<String>,
+    /// Per-directory count of files that marked `dir` incomplete, so
+    /// unindexing a partial/truncated file restores `incomplete_dirs` cleanly.
+    incomplete_dir_counts: BTreeMap<String, usize>,
+    /// Files that contributed to `incomplete_dir_counts`, mapped to their dir.
+    incomplete_files: BTreeMap<String, String>,
     type_method_names: Mutex<HashMap<TypeKey, Arc<BTreeSet<String>>>>,
     implementers: Mutex<ImplementerCache>,
 }
@@ -220,11 +225,11 @@ impl GoModel {
         let key: PkgKey = (dir.to_string(), package.to_string());
         let clean = matches!(ext.parse_outcome, ParseOutcome::Clean);
         let Some(facts) = ext.go_facts.as_ref() else {
-            self.incomplete_dirs.insert(dir.to_string());
+            self.mark_file_incomplete(&ext.file_path, dir);
             return;
         };
         if !clean || facts.truncated {
-            self.incomplete_dirs.insert(dir.to_string());
+            self.mark_file_incomplete(&ext.file_path, dir);
         }
         let imports: Vec<(Option<String>, String)> = ext
             .imports
@@ -269,6 +274,91 @@ impl GoModel {
                 .entry(var.name.clone())
                 .or_default()
                 .push((ext.file_path.clone(), var.binding.clone()));
+        }
+    }
+
+    fn mark_file_incomplete(&mut self, file: &str, dir: &str) {
+        if self
+            .incomplete_files
+            .insert(file.to_string(), dir.to_string())
+            .is_none()
+        {
+            *self
+                .incomplete_dir_counts
+                .entry(dir.to_string())
+                .or_insert(0) += 1;
+            self.incomplete_dirs.insert(dir.to_string());
+        }
+    }
+
+    /// Remove all entries contributed by `file_path` in `(dir, package)`.
+    pub(super) fn unindex_file(&mut self, file_path: &str, dir: &str, package: &str) {
+        if let Some(prev_dir) = self.incomplete_files.remove(file_path) {
+            if let Some(count) = self.incomplete_dir_counts.get_mut(&prev_dir) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.incomplete_dir_counts.remove(&prev_dir);
+                    self.incomplete_dirs.remove(&prev_dir);
+                }
+            }
+        }
+        self.imports.remove(file_path);
+        self.resolved_imports.remove(file_path);
+        self.dot_importers.remove(file_path);
+        let key: PkgKey = (dir.to_string(), package.to_string());
+        if let Some(pkg) = self.pkgs.get_mut(&key) {
+            pkg.types.retain(|_, list| {
+                list.retain(|info| info.file != file_path);
+                !list.is_empty()
+            });
+            pkg.methods.retain(|_, list| {
+                list.retain(|info| info.file != file_path);
+                !list.is_empty()
+            });
+            pkg.funcs.retain(|_, list| {
+                list.retain(|info| info.file != file_path);
+                !list.is_empty()
+            });
+            pkg.vars.retain(|_, list| {
+                list.retain(|(file, _)| file != file_path);
+                !list.is_empty()
+            });
+            if pkg.types.is_empty()
+                && pkg.methods.is_empty()
+                && pkg.funcs.is_empty()
+                && pkg.vars.is_empty()
+            {
+                self.pkgs.remove(&key);
+            }
+        }
+    }
+
+    /// Keep per-package lists sorted by file path to match sorted full indexing,
+    /// and clear memoized derived caches after any incremental mutation.
+    pub(super) fn finalize_after_patch(&mut self) {
+        for pkg in self.pkgs.values_mut() {
+            for list in pkg.types.values_mut() {
+                list.sort_by(|a, b| a.file.cmp(&b.file));
+            }
+            for list in pkg.methods.values_mut() {
+                list.sort_by(|a, b| a.file.cmp(&b.file));
+            }
+            for list in pkg.funcs.values_mut() {
+                list.sort_by(|a, b| a.file.cmp(&b.file));
+            }
+            for list in pkg.vars.values_mut() {
+                list.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+        }
+        // Reset lazy resolved-import caches because package/file membership may have changed.
+        for lock in self.resolved_imports.values_mut() {
+            *lock = OnceLock::new();
+        }
+        if let Ok(mut cache) = self.type_method_names.lock() {
+            cache.clear();
+        }
+        if let Ok(mut cache) = self.implementers.lock() {
+            cache.clear();
         }
     }
 }

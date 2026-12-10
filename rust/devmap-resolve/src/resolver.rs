@@ -881,6 +881,9 @@ pub struct Resolver {
     /// Corpus-wide C# namespace, type, and member index for `using` / `using static`
     /// / `using Alias = ...` / enclosing-namespace lookup (`csharp_using.rs`).
     csharp_index: csharp_using::CSharpIndex,
+    /// Per-file reverse-index journal and refcounts enabling O(|changed|)
+    /// incremental unindexing and patching with exact table parity.
+    incremental: incremental::IncrementalIndexState,
 }
 
 impl Default for Resolver {
@@ -1092,6 +1095,7 @@ impl Resolver {
             unique_basename: BTreeMap::new(),
             cpp_index: cpp_using::CppIndex::default(),
             csharp_index: csharp_using::CSharpIndex::default(),
+            incremental: incremental::IncrementalIndexState::default(),
         }
     }
 }
@@ -1131,7 +1135,9 @@ mod receiver_types;
 
 mod unresolved;
 
+mod incremental;
 mod index;
+pub use incremental::PatchReport;
 
 mod resolve_all;
 pub use resolve_all::{

@@ -80,6 +80,8 @@ mod crash_consistency;
 mod cstyle_reuse_epoch;
 mod daemon_storm_soak;
 mod dead_tier_eligibility;
+#[cfg(unix)]
+mod delegated_build;
 mod dependencies_attack;
 mod dependencies_close_attack;
 mod discovery_refusal_is_coverage_loss;

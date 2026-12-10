@@ -243,6 +243,207 @@ pub(crate) fn build_staged_seed_store(
     Ok(())
 }
 
+/// Attempt to delegate an incremental build to a running `devmap-serve`
+/// daemon for `path`.
+///
+/// Returns `Ok(true)` when the daemon handled the build (including streaming
+/// diagnostics, emitting requested consumer artifacts, and printing the
+/// generation summary), `Ok(false)` when no daemon is available or the
+/// endpoint does not support delegated builds (so the caller falls back
+/// cleanly to the local build path), and `Err(_)` if the daemon accepted the
+/// request and returned a hard build failure.
+fn try_delegated_build(
+    request: &BuildRequest<'_>,
+    path: &std::path::Path,
+    progress: &ProgressReporter,
+) -> anyhow::Result<bool> {
+    let BuildRequest {
+        cli,
+        args,
+        emit_output,
+    } = *request;
+    let ipc_path = devmap_serve::default_ipc_path_for(path);
+    let limits: ResolutionLimits = args.resolve_limits.into();
+    let delegated_req = devmap_serve::DelegatedBuildRequest {
+        affected: split_csv(&args.affected),
+        deleted: split_csv(&args.deleted),
+        verify_rows: args.verify_rows,
+        resolve_limits: Some(devmap_serve::IpcResolveLimits::from_resolution_limits(
+            &limits,
+        )),
+    };
+
+    let response = progress.timed("delegate:ipc", || {
+        devmap_serve::send_ipc_build_request(&ipc_path, &delegated_req)
+    });
+    let mut payload = match response {
+        Ok(value) => value,
+        Err(devmap_serve::IpcClientError::Unavailable(_)) => return Ok(false),
+        Err(devmap_serve::IpcClientError::Failed { code, message }) => {
+            anyhow::bail!("delegated daemon build failed ({code}): {message}");
+        }
+    };
+
+    if let Some(diags) = payload
+        .get("diagnostics")
+        .and_then(serde_json::Value::as_array)
+    {
+        for line in diags.iter().filter_map(serde_json::Value::as_str) {
+            progress.display.diagnostic(format_args!("{line}"));
+        }
+    }
+
+    let gen_id = payload
+        .get("generation_id")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as u32;
+    let unchanged = payload
+        .get("unchanged")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let files_indexed = payload
+        .get("files_indexed")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as usize;
+
+    let include_code_graph = args.manifest;
+    let emit_artifacts = include_code_graph || args.repo_map;
+    let manifest = if emit_artifacts {
+        progress.stage(5, "writing consumer artifacts");
+        let store = Store::open(cli.db())?;
+        build_manifest_payload(
+            cli,
+            progress,
+            &store,
+            emit_artifacts,
+            include_code_graph,
+            path,
+            &resolve_map_output(&args.output, path),
+            &resolve_graph_output(&args.graph_output, path),
+            crate::commands::manifest::guide_request(args.guides, args.adopt_guides),
+            args.force,
+            &args.stamps,
+            args.inventory,
+        )?
+    } else {
+        None
+    };
+
+    if unchanged {
+        progress.up_to_date(gen_id, files_indexed);
+    } else {
+        progress.complete(gen_id);
+    }
+    if !emit_output {
+        return Ok(true);
+    }
+
+    if cli.json {
+        if unchanged {
+            emit_json(
+                cli,
+                &serde_json::json!({
+                    "unchanged": true,
+                    "delegated": true,
+                    "files": files_indexed,
+                    "generation": gen_id,
+                    "generation_id": gen_id,
+                    "timings": progress.timings_json(),
+                    "progress_output": progress.display.output_json(),
+                    "manifest": manifest.as_ref().map(|m| &m.json),
+                }),
+            )?;
+        } else {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("timings".to_string(), progress.timings_json());
+                obj.insert(
+                    "progress_output".to_string(),
+                    progress.display.output_json(),
+                );
+                obj.insert("lsp".to_string(), serde_json::Value::Null);
+                obj.insert(
+                    "manifest".to_string(),
+                    manifest
+                        .as_ref()
+                        .map(|m| m.json.clone())
+                        .unwrap_or(serde_json::Value::Null),
+                );
+            }
+            emit_json(cli, &payload)?;
+        }
+    } else if unchanged {
+        let lines = vec![format!(
+            "No source changes; generation #{gen_id} still current ({}) in {} (via daemon).",
+            progress::count(files_indexed, "file"),
+            progress::duration(progress.started_at.elapsed().as_secs_f64())
+        )];
+        progress.display.summary("Already mapped", &lines);
+        progress.display.report_loss();
+    } else {
+        let symbols = payload
+            .get("symbols")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let edges = payload
+            .get("edges")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let files_resolved = payload
+            .get("files_resolved")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let added = payload
+            .pointer("/file_delta/added")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let changed = payload
+            .pointer("/file_delta/changed")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let removed = payload
+            .pointer("/file_delta/removed")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let unchanged_count = payload
+            .pointer("/file_delta/unchanged")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let over_limit = payload
+            .pointer("/file_delta/over_limit")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let cache_hits = payload
+            .pointer("/file_delta/cache_hits")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let summary = vec![
+            format!(
+                "Built generation #{gen_id} · {} · {} · {} · {} (via daemon)",
+                progress::count(files_indexed, "file"),
+                progress::count(symbols, "symbol"),
+                progress::count(edges, "edge"),
+                progress::duration(progress.started_at.elapsed().as_secs_f64())
+            ),
+            format!(
+                "  Changes: +{added} ~{changed} -{removed}{} · {unchanged_count} unchanged · {cache_hits} cached",
+                if over_limit > 0 {
+                    format!(" · {over_limit} skipped: over limit")
+                } else {
+                    String::new()
+                }
+            ),
+            format!(
+                "  Resolved {files_resolved} of {}",
+                progress::count(files_indexed, "file")
+            ),
+        ];
+        progress.display.summary("Map ready", &summary);
+        progress.display.report_loss();
+    }
+
+    Ok(true)
+}
+
 fn run_build(
     request: &BuildRequest<'_>,
     progress: Option<&ProgressReporter>,
@@ -289,6 +490,16 @@ fn run_build(
     // success.
     let path = &cli.root_hint();
     let progress = progress.expect("main supplies a build reporter");
+    if !*full
+        && !*lsp
+        && seed_from.is_none()
+        && cli.db.is_none()
+        && std::env::var_os("DEVMAP_NO_DELEGATE").is_none()
+        && std::env::var_os("DEVMAP_DISABLE_RUNG").is_none()
+        && try_delegated_build(request, path, progress)?
+    {
+        return Ok(());
+    }
     let seed = seed_from
         .as_deref()
         .map(|from| crate::commands::seed::plan(cli, from))

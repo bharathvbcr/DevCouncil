@@ -8,7 +8,7 @@ use devmap_extract::{
     collect_project_manifests, collect_sources_with_report, extract_file, source_identity,
     DiscoverySkipReason, PathPolicy, MAX_SOURCE_BYTES,
 };
-use devmap_resolve::Resolver;
+use devmap_resolve::{ResolutionLimits, Resolver, UnresolvedClass};
 use devmap_store::{current_git_head, GenerationWriteOpts, Store, GENERATION_RETENTION};
 
 use crate::binary_identity::{executable_identity, should_retire_for_new_binary};
@@ -328,6 +328,29 @@ pub struct Daemon {
     /// process happen to be writing.
     #[cfg(test)]
     write_meter: Option<Arc<dyn Fn() -> Option<u64> + Send + Sync>>,
+    /// Warmed in-memory resolver, per-file extractions, and per-file resolved
+    /// edges retained across drain batches and delegated builds.
+    resident: Arc<std::sync::Mutex<Option<crate::resident::ResidentState>>>,
+    /// Serializes drain batches and delegated IPC builds inside this process
+    /// without blocking concurrent read-only IPC queries against SQLite WAL.
+    build_mutex: Arc<std::sync::Mutex<()>>,
+    /// Explicit idle eviction override for resident state. `None` defers to
+    /// `DEVMAP_RESIDENT_IDLE_SECS` / `DEFAULT_RESIDENT_IDLE_SECS`; `Some(None)`
+    /// disables idle eviction.
+    resident_idle_timeout: Option<Option<Duration>>,
+    /// Explicit RSS memory ceiling override (bytes) for resident state. `None`
+    /// defers to `DEVMAP_RESIDENT_MAX_RSS_MB` / `DEFAULT_RESIDENT_MAX_RSS_MB`;
+    /// `Some(None)` disables memory-ceiling eviction.
+    resident_memory_ceiling_bytes: Option<Option<u64>>,
+    /// Lifecycle counters for resident state (hits, rebuilds, evictions,
+    /// delegated builds).
+    resident_stats: Arc<crate::resident::ResidentStats>,
+    /// Injectable process RSS meter for deterministic memory-ceiling tests.
+    #[cfg(test)]
+    rss_meter: Option<Arc<dyn Fn() -> Option<u64> + Send + Sync>>,
+    /// Counts how many times this daemon called `Store::latest_extractions`.
+    #[cfg(test)]
+    latest_extractions_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// What one drain established about git HEAD, from one reading of it.
@@ -556,7 +579,95 @@ impl Daemon {
             connect_time_probe: None,
             #[cfg(test)]
             write_meter: None,
+            resident: Arc::new(std::sync::Mutex::new(None)),
+            build_mutex: Arc::new(std::sync::Mutex::new(())),
+            resident_idle_timeout: None,
+            resident_memory_ceiling_bytes: None,
+            resident_stats: Arc::new(crate::resident::ResidentStats::default()),
+            #[cfg(test)]
+            rss_meter: None,
+            #[cfg(test)]
+            latest_extractions_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
+    }
+
+    /// Override the idle eviction timeout for the resident resolver index.
+    /// `Some(duration)` evicts after `duration` without a drain or delegated
+    /// build; `None` disables idle eviction.
+    pub fn with_resident_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.resident_idle_timeout = Some(timeout);
+        self
+    }
+
+    /// Override the process RSS ceiling (in bytes) above which the resident
+    /// resolver index is evicted. `None` disables the memory ceiling.
+    pub fn with_resident_memory_ceiling_bytes(mut self, bytes: Option<u64>) -> Self {
+        self.resident_memory_ceiling_bytes = Some(bytes);
+        self
+    }
+
+    /// Point-in-time counters for resident resolver hits, rebuilds, evictions,
+    /// and delegated builds.
+    pub fn resident_stats(&self) -> crate::resident::ResidentStatsSnapshot {
+        self.resident_stats.snapshot()
+    }
+
+    /// Whether the daemon currently holds a warmed resident resolver index in
+    /// memory.
+    pub fn has_resident_state(&self) -> bool {
+        crate::lock_recover(&self.resident).is_some()
+    }
+
+    fn current_rss_bytes(&self) -> Option<u64> {
+        #[cfg(test)]
+        if let Some(meter) = &self.rss_meter {
+            return meter();
+        }
+        crate::resident::current_rss_bytes()
+    }
+
+    fn load_latest_extractions(&self) -> anyhow::Result<Vec<devmap_extract::Extraction>> {
+        #[cfg(test)]
+        self.latest_extractions_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(self.store.latest_extractions()?)
+    }
+
+    /// Drop resident resolver state if it has been idle past the configured
+    /// timeout or if process RSS exceeds the configured memory ceiling.
+    pub fn maybe_evict_resident_state(&self) -> bool {
+        let idle_timeout =
+            crate::resident::resolve_resident_idle_timeout(self.resident_idle_timeout);
+        let ceiling_bytes =
+            crate::resident::resolve_resident_memory_ceiling(self.resident_memory_ceiling_bytes);
+        let mut slot = crate::lock_recover(&self.resident);
+        let Some(state) = slot.as_ref() else {
+            return false;
+        };
+        if let Some(timeout) = idle_timeout {
+            if state.last_used.elapsed() >= timeout {
+                info!(
+                    "evicting resident resolver state after {:?} idle (limit={timeout:?})",
+                    state.last_used.elapsed()
+                );
+                *slot = None;
+                self.resident_stats.record_eviction();
+                return true;
+            }
+        }
+        if let Some(ceiling) = ceiling_bytes {
+            if let Some(rss) = self.current_rss_bytes() {
+                if rss > ceiling {
+                    info!(
+                        "evicting resident resolver state: process RSS {rss} bytes exceeds ceiling {ceiling} bytes"
+                    );
+                    *slot = None;
+                    self.resident_stats.record_eviction();
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Pace the drain loop to `bytes_per_second` of disk writes instead of
@@ -979,9 +1090,10 @@ impl Daemon {
     ) -> anyhow::Result<PendingDelta> {
         let policy = PathPolicy::for_root(root);
         let verdicts = DrainVerdicts::none(self.ignore_verdicts);
+        let previous_paths: Vec<String> = previous.iter().map(|e| e.file_path.clone()).collect();
         self.collect_pending_path_with_policy(
             root,
-            previous,
+            &previous_paths,
             pending,
             &policy,
             &verdicts,
@@ -1005,9 +1117,10 @@ impl Daemon {
     ) -> anyhow::Result<PendingDelta> {
         let policy = PathPolicy::for_root(root);
         let verdicts = DrainVerdicts::none(self.ignore_verdicts);
+        let previous_paths: Vec<String> = previous.iter().map(|e| e.file_path.clone()).collect();
         self.collect_pending_path_with_policy(
             root,
-            previous,
+            &previous_paths,
             pending,
             &policy,
             &verdicts,
@@ -1051,7 +1164,7 @@ impl Daemon {
     fn collect_pending_path_with_policy(
         &self,
         root: &std::path::Path,
-        previous: &[devmap_extract::Extraction],
+        previous_paths: &[String],
         pending: &str,
         policy: &PathPolicy,
         verdicts: &DrainVerdicts,
@@ -1105,10 +1218,10 @@ impl Daemon {
             // refuses as a silent drop.
             devmap_extract::CandidateKind::LinkedDirectory => {
                 let under = format!("{relative}/");
-                for extraction in previous {
-                    if extraction.file_path.starts_with(&under) {
-                        delta.affected.insert(extraction.file_path.clone());
-                        delta.deleted.insert(extraction.file_path.clone());
+                for path in previous_paths {
+                    if path.starts_with(&under) {
+                        delta.affected.insert(path.clone());
+                        delta.deleted.insert(path.clone());
                     }
                 }
                 delta.affected.insert(relative.clone());
@@ -1169,10 +1282,10 @@ impl Daemon {
                          this tree would, rather than indexing it"
                     );
                     let under = format!("{relative}/");
-                    for extraction in previous {
-                        if extraction.file_path.starts_with(&under) {
-                            delta.affected.insert(extraction.file_path.clone());
-                            delta.deleted.insert(extraction.file_path.clone());
+                    for path in previous_paths {
+                        if path.starts_with(&under) {
+                            delta.affected.insert(path.clone());
+                            delta.deleted.insert(path.clone());
                         }
                     }
                     return Ok(delta);
@@ -1263,13 +1376,13 @@ impl Daemon {
                 delta.affected.insert(path.clone());
                 delta.fresh.push(extract_file(&path, &source));
             }
-            for extraction in previous {
-                if (prefix.is_empty() || extraction.file_path.starts_with(&prefix))
-                    && !live_under_directory.contains(&extraction.file_path)
-                    && !refused.contains(&extraction.file_path)
+            for path in previous_paths {
+                if (prefix.is_empty() || path.starts_with(&prefix))
+                    && !live_under_directory.contains(path)
+                    && !refused.contains(path)
                 {
-                    delta.affected.insert(extraction.file_path.clone());
-                    delta.deleted.insert(extraction.file_path.clone());
+                    delta.affected.insert(path.clone());
+                    delta.deleted.insert(path.clone());
                 }
             }
             return Ok(delta);
@@ -1505,6 +1618,10 @@ impl Daemon {
                 .map(|claim| (claim.path.clone(), claim))
                 .collect();
         let verdicts = DrainVerdicts::for_paths(self.ignore_verdicts, &root, &candidates);
+        // Serialize in-process drains and delegated builds before acquiring the
+        // cross-process store writer lock, so resident state transitions are
+        // strictly ordered without blocking concurrent read-only IPC queries.
+        let _build_guard = crate::lock_recover(&self.build_mutex);
         // Serialize the complete read/compute/publish cycle. Taking this only
         // at persistence lets a competing build replace the base generation
         // after this drain has read it, invalidating its carry-forward.
@@ -1553,52 +1670,7 @@ impl Daemon {
         // Timed from the moment real work starts, so the history row reflects
         // incremental resync cost rather than idle polling.
         let resync_started = std::time::Instant::now();
-        // K1(d): attempts are charged *after* the per-path loop, and only to
-        // the paths that actually failed. Bumping the whole batch up front made
-        // every path share one fate: any failure in a later, batch-wide step —
-        // a persist, a prune — returned before the acknowledgement below, so
-        // all 64 claimed paths carried an attempt they had not earned. Five
-        // such failures quarantined the entire batch, which is precisely the
-        // count of permanently stuck rows measured on this repository's store.
 
-        let previous = self.store.latest_extractions()?;
-        let mut affected = std::collections::BTreeSet::new();
-        let mut deleted = std::collections::BTreeSet::new();
-        // Paths this batch met and discovery refused, with their verdicts. A
-        // map, so a file named by several events in one batch is one refusal.
-        let mut refused: std::collections::BTreeMap<String, String> =
-            std::collections::BTreeMap::new();
-        // And the ones it found over the size limit — a separate inventory.
-        let mut over_limit: std::collections::BTreeMap<String, String> =
-            std::collections::BTreeMap::new();
-        // Keyed by path, because two queue entries can cover one file: a
-        // directory and a file inside it arrive together in a single watcher
-        // batch, and a whole-tree rescan sits beside whatever per-path events
-        // survived the drop that caused it. The store refuses a generation
-        // whose input names a path twice, so an overlapping batch used to fail
-        // on every retry — backing off to 64 s while `pending_count` stayed
-        // non-zero — until the paths quarantined. Both entries describe the
-        // same file on disk, so the later read simply wins.
-        let mut fresh: std::collections::BTreeMap<String, devmap_extract::Extraction> =
-            std::collections::BTreeMap::new();
-
-        let mut succeeded: Vec<devmap_store::PendingClaim> = Vec::new();
-        let mut failed: Vec<String> = Vec::new();
-        let mut failures = Vec::new();
-        // Indexed once rather than scanned per path. `claims` is bounded by
-        // `batch_limit` (8192) and `claim_of` runs once per path in it, so the
-        // linear `find` this replaces made the lookup step itself O(batch) and
-        // the drain O(batch²) — a stride is not a bound when one step is not.
-        // The constant was raised from 64 to 8,192 precisely so that large
-        // batches become normal, which is what turned the scan from a cost into
-        // a bound nobody was holding.
-        //
-        // The map is *exactly* equivalent to the scan, not merely faster:
-        // `pending_paths.path` is the table's conflict target, so a claim set
-        // holds each path once — same claim for every path, same panic on a
-        // path that came from no claim. Measured, rustc -O: batch 1024
-        // 898.8 us -> 45.5 us; 4096 16.18 ms -> 286.3 us; 8192 (the real bound)
-        // 62.35 ms -> 348.6 us.
         let claim_of: std::collections::HashMap<&str, &devmap_store::PendingClaim> = claims
             .iter()
             .map(|claim| (claim.path.as_str(), claim))
@@ -1609,10 +1681,7 @@ impl Daemon {
                 .map(|claim| (*claim).clone())
                 .expect("every batch path came from a claim")
         };
-        // B5: git moved HEAD or a ref. Not a file to extract — a statement that
-        // the generation may describe a tree that no longer exists. Consumed
-        // here so `collect_pending_path` never sees a path that is not one, and
-        // acknowledged either way so it cannot be redelivered forever.
+
         let head_event = batch
             .iter()
             .any(|pending| pending == crate::watcher::GIT_HEAD_SENTINEL);
@@ -1620,6 +1689,66 @@ impl Daemon {
         let policy_rule_set = policy.rule_set_stamp();
         let head = self.head_for_drain(&root, read_head);
         let head_moved = head.moved;
+        let payload_is_current = self.store.latest_generation_payload_is_current()?;
+        if !payload_is_current {
+            warn!(
+                "stored payloads predate this kernel; re-extracting {:?} in full before resyncing",
+                self.root
+            );
+        }
+        let manifests = collect_project_manifests(&self.root)?;
+        let policy_stamp_matches = self
+            .store
+            .latest_policy_rule_set()?
+            .as_deref()
+            .is_none_or(|stamp| stamp == policy_rule_set.as_str());
+        let latest_gen_id = self.store.latest_generation_id()?;
+        let limits = ResolutionLimits::default();
+        let resolver_degraded = Resolver::new().degraded_reason().is_some();
+
+        // Take ownership of any warm resident state so an error partway through
+        // never leaves resident state out of sync with SQLite.
+        let mut resident = crate::lock_recover(&self.resident).take();
+        let resident_valid = resident.as_ref().is_some_and(|state| {
+            latest_gen_id == Some(state.generation_id)
+                && payload_is_current
+                && policy_stamp_matches
+                && state.policy_rule_set == policy_rule_set
+                && state.manifests == manifests
+                && state.limits_match(&limits)
+                && !resolver_degraded
+        });
+        if !resident_valid {
+            resident = None;
+        }
+
+        // Only read `latest_extractions()` from SQLite when we do NOT have a
+        // warm resident state (cold start, external writer, policy/manifest
+        // invalidation, or post-eviction).
+        let previous_cold: Option<Vec<devmap_extract::Extraction>> = if resident.is_some() {
+            None
+        } else {
+            Some(self.load_latest_extractions()?)
+        };
+        let previous_paths: Vec<String> = match (&resident, &previous_cold) {
+            (Some(state), _) => state.extractions.keys().cloned().collect(),
+            (None, Some(prev)) => prev.iter().map(|e| e.file_path.clone()).collect(),
+            (None, None) => Vec::new(),
+        };
+
+        let mut affected = std::collections::BTreeSet::new();
+        let mut deleted = std::collections::BTreeSet::new();
+        let mut refused: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        let mut over_limit: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        let mut fresh: std::collections::BTreeMap<String, devmap_extract::Extraction> =
+            std::collections::BTreeMap::new();
+
+        let mut succeeded: Vec<devmap_store::PendingClaim> = Vec::new();
+        let mut failed: Vec<String> = Vec::new();
+        let mut failures = Vec::new();
+
         if head_event {
             succeeded.push(claim_of(crate::watcher::GIT_HEAD_SENTINEL));
         }
@@ -1629,7 +1758,7 @@ impl Daemon {
             }
             match self.collect_pending_path_with_policy(
                 &root,
-                &previous,
+                &previous_paths,
                 pending,
                 &policy,
                 &verdicts,
@@ -1648,13 +1777,6 @@ impl Daemon {
                 Err(error) => {
                     warn!("pending path {pending:?} failed in isolation: {error}");
                     failed.push(pending.clone());
-                    // A sample, kept at a fixed size. The batch is bounded at
-                    // `batch_limit` (8192) and every entry here carries a whole
-                    // rendered error, so accumulating one per path built an
-                    // error message whose length was a function of how badly
-                    // the batch went — megabytes into a single `warn!` line,
-                    // re-emitted on every retry. `failed.len()` is the honest
-                    // total and is reported beside the sample.
                     if failures.len() < DRAIN_FAILURE_SAMPLE {
                         failures.push(format!("{pending}: {error}"));
                     }
@@ -1662,8 +1784,6 @@ impl Daemon {
             }
         }
 
-        // Charge the attempt now, to the paths that earned it, before any
-        // batch-wide step can fail and take the whole batch down with it.
         if !failed.is_empty() {
             self.store.bump_pending_attempts(
                 &failed.iter().map(|path| claim_of(path)).collect::<Vec<_>>(),
@@ -1671,10 +1791,10 @@ impl Daemon {
         }
 
         if succeeded.is_empty() {
-            // Both numbers, never just the sample. `StoreStatus::degraded_reason`
-            // reports quarantined paths the same way and for the same reason: a
-            // list that stops at five without saying so reads exactly like a
-            // batch in which only five things went wrong.
+            // Put unmodified resident state back before returning error.
+            if let Some(state) = resident {
+                *crate::lock_recover(&self.resident) = Some(state);
+            }
             let elided = failed.len().saturating_sub(failures.len());
             let shown = failures.join("; ");
             if elided > 0 {
@@ -1687,92 +1807,380 @@ impl Daemon {
             }
             anyhow::bail!("all {} claimed path(s) failed: {shown}", failed.len());
         }
-        // One entry per file from here down, whatever the queue asked for.
         let fresh: Vec<devmap_extract::Extraction> = fresh.into_values().collect();
 
-        // Everything below reuses `previous` — the payloads stored by whichever
-        // kernel last wrote a generation. After an extractor or grammar upgrade
-        // those describe the same bytes with an older schema, and neither the
-        // resolution built from them nor the rows carried forward from them are
-        // this build's answer. The store refuses to carry them; the daemon's
-        // way out is to re-extract the tree once and write a full generation,
-        // rather than replaying a batch that can never succeed.
-        let payload_is_current = self.store.latest_generation_payload_is_current()?;
-        if !payload_is_current {
-            warn!(
-                "stored payloads predate this kernel; re-extracting {:?} in full before resyncing",
-                self.root
-            );
+        // Fast path: warm resident state.
+        match (resident, head_moved) {
+            (Some(mut state), false) => {
+                let mut inv_refusals: std::collections::BTreeMap<String, String> = state
+                    .inventory
+                    .refusals
+                    .iter()
+                    .filter(|r| !affected.contains(&r.path))
+                    .filter(|r| !manifests.repaired(&r.path))
+                    .map(|r| (r.path.clone(), r.reason.clone()))
+                    .collect();
+                inv_refusals.extend(refused.clone());
+                devmap_store::add_manifest_refusals(&mut inv_refusals, &manifests);
+                let mut inv_over_limit: std::collections::BTreeMap<String, String> = state
+                    .inventory
+                    .over_limit
+                    .iter()
+                    .filter(|r| !affected.contains(&r.path))
+                    .map(|r| (r.path.clone(), r.reason.clone()))
+                    .collect();
+                inv_over_limit.extend(over_limit.clone());
+                let row = |(path, reason)| devmap_store::DiscoveryRefusal { path, reason };
+                let inventory = devmap_store::DiscoveryInventory {
+                    refusals: inv_refusals.into_iter().map(row).collect(),
+                    over_limit: inv_over_limit.into_iter().map(row).collect(),
+                };
+
+                let mut changed_paths = std::collections::BTreeSet::new();
+                for ext in &fresh {
+                    if state
+                        .extractions
+                        .get(&ext.file_path)
+                        .is_none_or(|prev| prev.content_hash != ext.content_hash)
+                    {
+                        changed_paths.insert(ext.file_path.clone());
+                    }
+                }
+                let deleted_existing: std::collections::BTreeSet<String> = deleted
+                    .iter()
+                    .filter(|path| state.extractions.contains_key(path.as_str()))
+                    .cloned()
+                    .collect();
+
+                // Identical-tree restamp without touching SQLite extraction blobs.
+                if changed_paths.is_empty()
+                    && deleted_existing.is_empty()
+                    && inventory == state.inventory
+                    && self.store.latest_analysis_status()?.is_none_or(|status| {
+                        !matches!(
+                            status,
+                            devmap_analyze::model::AnalysisStatus::Partial { reason }
+                                if reason.contains("DEVMAP_DISABLE_RUNG")
+                        )
+                    })
+                {
+                    self.store.restamp_latest_head(&head.sha)?;
+                    self.store.clear_claimed_pending_paths(&succeeded)?;
+                    state.head_sha = head.sha;
+                    state.touch();
+                    *crate::lock_recover(&self.resident) = Some(state);
+                    self.resident_stats.record_hit();
+                    self.maybe_evict_resident_state();
+                    return Ok(succeeded.len());
+                }
+
+                // Snapshot only the touched files' old extractions for closure computation.
+                let mut old_touched = std::collections::BTreeMap::new();
+                for path in changed_paths.iter().chain(deleted_existing.iter()) {
+                    if let Some(old) = state.extractions.get(path) {
+                        old_touched.insert(path.clone(), old.clone());
+                    }
+                }
+                for path in &deleted_existing {
+                    state.extractions.remove(path);
+                }
+                for ext in &fresh {
+                    state.extractions.insert(ext.file_path.clone(), ext.clone());
+                }
+                let extractions = state.sorted_extractions();
+                let patch_report = state.resolver.patch_extractions(
+                    &extractions,
+                    &changed_paths,
+                    &deleted_existing,
+                );
+                state.resolver.mark_go_dirs_incomplete(
+                    devmap_extract::go_dirs_with_unindexed_files(
+                        &self.root,
+                        extractions.iter().map(|ext| ext.file_path.as_str()),
+                    ),
+                );
+
+                let closure = crate::resident::compute_resident_affected_closure(
+                    &old_touched,
+                    &state.extractions,
+                    &state.file_resolutions,
+                    &changed_paths,
+                    &deleted_existing,
+                    &patch_report,
+                );
+                let mut reused = std::collections::BTreeMap::new();
+                if let Some(ref closure_set) = closure {
+                    for (path, cached) in &state.file_resolutions {
+                        if !closure_set.contains(path)
+                            && state.extractions.contains_key(path.as_str())
+                        {
+                            reused.insert(path.clone(), cached.clone());
+                        }
+                    }
+                }
+                let outcome = state.resolver.resolve_all_with_limits_reusing(
+                    &extractions,
+                    limits,
+                    &reused,
+                )?;
+                let outcome = if crate::resident::reuse_must_fall_back(
+                    &reused,
+                    state.last_full_usage.as_ref(),
+                    &outcome,
+                    &limits,
+                ) {
+                    let empty = std::collections::BTreeMap::new();
+                    let full = state.resolver.resolve_all_with_limits_reusing(
+                        &extractions,
+                        limits,
+                        &empty,
+                    )?;
+                    state.last_full_usage = Some(full.budget);
+                    state.file_resolutions = full.produced;
+                    self.resident_stats.record_rebuild();
+                    full.result
+                } else {
+                    for path in &deleted_existing {
+                        state.file_resolutions.remove(path);
+                    }
+                    state.file_resolutions.extend(outcome.produced);
+                    if reused.is_empty() {
+                        state.last_full_usage = Some(outcome.budget);
+                    }
+                    self.resident_stats.record_hit();
+                    outcome.result
+                };
+
+                let discovery = inventory.coverage();
+                let mut analysis = analyze_with_discovery(&extractions, &outcome, discovery);
+                if let Some(reason) = state.resolver.degraded_reason() {
+                    analysis.qualify(&reason);
+                }
+                let head_sha = head.sha;
+                let (generation_id, _) = self.store.save_generation_timed_with_policy(
+                    &fresh,
+                    &outcome,
+                    &analysis,
+                    GenerationWriteOpts {
+                        affected_paths: affected.into_iter().collect(),
+                        deleted_paths: deleted.into_iter().collect(),
+                        repo_root: Some(root.to_string_lossy().into_owned()),
+                        build_started: Some(resync_started),
+                        discovery_refusals: Some(inventory.refusals.clone()),
+                        over_limit: Some(inventory.over_limit.clone()),
+                        verify_every_row: false,
+                    },
+                    &head_sha,
+                    None,
+                    Some(&policy_rule_set),
+                )?;
+                self.store
+                    .prune_generations_except_latest(GENERATION_RETENTION)?;
+                self.store.prune_extraction_cache()?;
+                if let Err(error) = self.store.finalize_build_ms(generation_id, resync_started) {
+                    warn!("build_history: could not extend build_ms over the prunes: {error:#}");
+                }
+                self.store.clear_claimed_pending_paths(&succeeded)?;
+
+                state.generation_id = generation_id;
+                state.head_sha = head_sha;
+                state.inventory = inventory;
+                state.touch();
+                *crate::lock_recover(&self.resident) = Some(state);
+                self.maybe_evict_resident_state();
+                return Ok(succeeded.len());
+            }
+            (Some(mut state), true) => {
+                // Warm resident state + git HEAD moved: scan the tree and either
+                // restamp, patch incrementally (if under threshold), or fall
+                // through to a clean rebuild.
+                let scanned = devmap_extract::scan_tree(&self.root)?;
+                let prev_hashes = state.file_hashes();
+                let excluded = devmap_store::excluded_by_policy_inventory(&scanned.report);
+                let new_inventory =
+                    devmap_store::DiscoveryInventory::of(&scanned.report, &manifests);
+                if scanned.matches_file_hashes(&prev_hashes)
+                    && new_inventory == state.inventory
+                    && excluded == self.store.latest_excluded_by_policy()?
+                    && self.store.latest_policy_rule_set()?.as_deref()
+                        == Some(policy_rule_set.as_str())
+                {
+                    self.store.restamp_latest_head(&head.sha)?;
+                    self.store.clear_claimed_pending_paths(&succeeded)?;
+                    state.head_sha = head.sha;
+                    state.touch();
+                    *crate::lock_recover(&self.resident) = Some(state);
+                    self.resident_stats.record_hit();
+                    self.maybe_evict_resident_state();
+                    return Ok(succeeded.len());
+                }
+                let mut changed_paths = std::collections::BTreeSet::new();
+                let mut present = std::collections::HashSet::with_capacity(scanned.sources.len());
+                for (relative, source) in &scanned.sources {
+                    present.insert(relative.as_str());
+                    let hash = source_identity(source);
+                    if prev_hashes.get(relative) != Some(&hash) {
+                        changed_paths.insert(relative.clone());
+                    }
+                }
+                let deleted_paths: std::collections::BTreeSet<String> = prev_hashes
+                    .keys()
+                    .filter(|path| !present.contains(path.as_str()))
+                    .cloned()
+                    .collect();
+                let total_changed = changed_paths.len().saturating_add(deleted_paths.len());
+                if !crate::resident::head_change_exceeds_threshold(
+                    total_changed,
+                    state.extractions.len(),
+                ) && total_changed > 0
+                {
+                    let mut old_touched = std::collections::BTreeMap::new();
+                    for path in changed_paths.iter().chain(deleted_paths.iter()) {
+                        if let Some(old) = state.extractions.get(path) {
+                            old_touched.insert(path.clone(), old.clone());
+                        }
+                    }
+                    for path in &deleted_paths {
+                        state.extractions.remove(path);
+                    }
+                    for (relative, source) in &scanned.sources {
+                        if changed_paths.contains(relative) {
+                            let ext = extract_file(relative, source);
+                            state.extractions.insert(ext.file_path.clone(), ext);
+                        }
+                    }
+                    let extractions = state.sorted_extractions();
+                    let patch_report = state.resolver.patch_extractions(
+                        &extractions,
+                        &changed_paths,
+                        &deleted_paths,
+                    );
+                    state.resolver.mark_go_dirs_incomplete(
+                        devmap_extract::go_dirs_with_unindexed_files(
+                            &self.root,
+                            extractions.iter().map(|ext| ext.file_path.as_str()),
+                        ),
+                    );
+                    let closure = crate::resident::compute_resident_affected_closure(
+                        &old_touched,
+                        &state.extractions,
+                        &state.file_resolutions,
+                        &changed_paths,
+                        &deleted_paths,
+                        &patch_report,
+                    );
+                    let mut reused = std::collections::BTreeMap::new();
+                    if let Some(ref closure_set) = closure {
+                        for (path, cached) in &state.file_resolutions {
+                            if !closure_set.contains(path)
+                                && state.extractions.contains_key(path.as_str())
+                            {
+                                reused.insert(path.clone(), cached.clone());
+                            }
+                        }
+                    }
+                    let outcome = state.resolver.resolve_all_with_limits_reusing(
+                        &extractions,
+                        limits,
+                        &reused,
+                    )?;
+                    let outcome = if crate::resident::reuse_must_fall_back(
+                        &reused,
+                        state.last_full_usage.as_ref(),
+                        &outcome,
+                        &limits,
+                    ) {
+                        let empty = std::collections::BTreeMap::new();
+                        let full = state.resolver.resolve_all_with_limits_reusing(
+                            &extractions,
+                            limits,
+                            &empty,
+                        )?;
+                        state.last_full_usage = Some(full.budget);
+                        state.file_resolutions = full.produced;
+                        self.resident_stats.record_rebuild();
+                        full.result
+                    } else {
+                        for path in &deleted_paths {
+                            state.file_resolutions.remove(path);
+                        }
+                        state.file_resolutions.extend(outcome.produced);
+                        if reused.is_empty() {
+                            state.last_full_usage = Some(outcome.budget);
+                        }
+                        self.resident_stats.record_hit();
+                        outcome.result
+                    };
+                    let discovery = new_inventory.coverage();
+                    let mut analysis = analyze_with_discovery(&extractions, &outcome, discovery);
+                    if let Some(reason) = state.resolver.degraded_reason() {
+                        analysis.qualify(&reason);
+                    }
+                    let head_sha = head.sha;
+                    let (generation_id, _) = self.store.save_generation_timed_with_policy(
+                        &extractions,
+                        &outcome,
+                        &analysis,
+                        GenerationWriteOpts {
+                            affected_paths: changed_paths.into_iter().collect(),
+                            deleted_paths: deleted_paths.into_iter().collect(),
+                            repo_root: Some(root.to_string_lossy().into_owned()),
+                            build_started: Some(resync_started),
+                            discovery_refusals: Some(new_inventory.refusals.clone()),
+                            over_limit: Some(new_inventory.over_limit.clone()),
+                            verify_every_row: false,
+                        },
+                        &head_sha,
+                        Some(excluded.as_slice()),
+                        Some(&policy_rule_set),
+                    )?;
+                    self.store
+                        .prune_generations_except_latest(GENERATION_RETENTION)?;
+                    self.store.prune_extraction_cache()?;
+                    if let Err(error) = self.store.finalize_build_ms(generation_id, resync_started)
+                    {
+                        warn!(
+                            "build_history: could not extend build_ms over the prunes: {error:#}"
+                        );
+                    }
+                    self.store.clear_claimed_pending_paths(&succeeded)?;
+                    state.generation_id = generation_id;
+                    state.head_sha = head_sha;
+                    state.inventory = new_inventory;
+                    state.touch();
+                    *crate::lock_recover(&self.resident) = Some(state);
+                    self.maybe_evict_resident_state();
+                    return Ok(succeeded.len());
+                }
+                // HEAD jump exceeded threshold: drop resident state and fall through
+                // to the cold rebuild path below.
+                drop(state);
+            }
+            (None, _) => {}
         }
-        // The manifest pass, once, ahead of both branches: its refusals belong
-        // to the inventory each branch builds and to the restamp comparisons
-        // that inventory is tested in, and the resolver below indexes the same
-        // walk. Fatal, as `devmap build` already treats it — this used to warn
-        // and resolve without the tree's module mappings, writing every import
-        // they carry as `External` and recording nothing about why. Only a
-        // failure about the pass as a whole is fatal; an unreadable
-        // `CACHEDIR.TAG` is charged as a refusal of its directory, as discovery
-        // charges it, so it costs the inventory a row and not the drain.
-        let manifests = collect_project_manifests(&self.root)?;
-        // A moved HEAD used to force a full re-extraction because carry-forward
-        // would mix two checkouts. That is required when the tree actually
-        // changed — a checkout the watcher missed is exactly B5 — and wasted
-        // when only the SHA moved (empty commit, identical-tree branch). File
-        // hashes decide; HEAD is provenance and is restamped below when they
-        // match. One scan either restamps or feeds the extract, never both.
-        // K-A2, daemon half. What discovery refused cannot be seen in
-        // `extractions` — a file turned away has no `Extraction` at all — so it
-        // must travel beside them, or the analysis below reports full coverage
-        // of a corpus it never fully saw. Getting this wrong here does not just
-        // produce one bad answer: the drain *overwrites* the stored
-        // `analysis_json`, so it also erases the correct `Partial` that
-        // `devmap build` recorded, and one watcher event is enough to do it.
-        //
-        // The generation stores the refusal *inventory* — one row per refused
-        // path — and the count is `COUNT(*)` over it. This is what replaced
-        // carrying the previous generation's number forward as a floor. The
-        // floor kept the `Partial` alive, which was the point, but it could
-        // only ever move one way: a repaired file stayed counted until a full
-        // re-extraction, and a refusal this batch met vanished into a larger
-        // carried number instead of raising it. A count cannot be maintained,
-        // only replaced; a set of paths can.
-        let policy_stamp_matches = self
-            .store
-            .latest_policy_rule_set()?
-            .as_deref()
-            .is_none_or(|stamp| stamp == policy_rule_set.as_str());
+
+        // Cold / invalidated path: build a fresh Resolver and warm ResidentState.
         let (mut extractions, write_scope, inventory, excluded_by_policy) =
             if payload_is_current && !head_moved && policy_stamp_matches {
+                let previous = match previous_cold {
+                    Some(prev) => prev,
+                    None => self.load_latest_extractions()?,
+                };
                 let mut carried: Vec<_> = previous
                     .into_iter()
                     .filter(|extraction| !affected.contains(&extraction.file_path))
                     .collect();
                 carried.extend(fresh.iter().cloned());
-                // This branch never re-walks discovery, so it cannot re-decide the
-                // whole tree — but it does not have to. The previous generation
-                // decided every path in it, and a path this batch did not touch is
-                // still what it was: the watcher would have reported a change.
-                // Every path this batch *did* touch has just been re-decided by
-                // `candidate_kind`/`classify_pending_entry`, so its old verdict is
-                // dropped and this batch's answer stands in its place — which is
-                // how a repaired file leaves the inventory on the very drain that
-                // reads it.
                 let stored = self.store.latest_discovery_inventory()?;
                 let mut inventory: std::collections::BTreeMap<String, String> = stored
                     .refusals
                     .into_iter()
                     .filter(|refusal| !affected.contains(&refusal.path))
-                    // A manifest only the manifest pass reads is re-decided by
-                    // every pass, never by the watcher, so its old row goes once
-                    // the pass above has read it.
                     .filter(|refusal| !manifests.repaired(&refusal.path))
                     .map(|refusal| (refusal.path, refusal.reason))
                     .collect();
                 inventory.extend(refused.clone());
                 devmap_store::add_manifest_refusals(&mut inventory, &manifests);
-                // The over-limit half by the same rule: carried minus every path
-                // this batch re-decided, plus what it found over the limit — so a
-                // file that shrank back leaves the list on the drain that reads it.
                 let mut carried_over_limit: std::collections::BTreeMap<String, String> = stored
                     .over_limit
                     .into_iter()
@@ -1791,8 +2199,6 @@ impl Daemon {
                     None,
                 )
             } else {
-                // `Some(hashes)` when the stored rows are reusable and only HEAD
-                // moved: the hashes the scan is diffed against below.
                 let (scanned, previous_hashes) =
                     if payload_is_current && head_moved && policy_stamp_matches {
                         let scanned = devmap_extract::scan_tree(&self.root)?;
@@ -1811,21 +2217,14 @@ impl Daemon {
                             return Ok(succeeded.len());
                         }
                         warn!(
-                    "git HEAD moved since the last generation; re-reading {:?} and writing \
-                     the files whose hashes changed",
-                    self.root
-                );
+                            "git HEAD moved since the last generation; re-reading {:?} and writing \
+                             the files whose hashes changed",
+                            self.root
+                        );
                         (scanned, Some(hashes))
                     } else {
                         (devmap_extract::scan_tree(&self.root)?, None)
                     };
-                // The branch that actually walks the tree is the one that can
-                // measure it. This report was discarded as `_report`, which is what
-                // made a full re-extraction the *most* confident thing the daemon
-                // did and the least entitled to be.
-                // `build_cancel` is the shutdown flag: a retry in flight stops at
-                // its next file and the drain returns `BuildCancelled` with the
-                // claimed paths still queued (nothing acknowledged or persisted).
                 let whole_tree = devmap_store::extract_scanned_for_generation(
                     &self.store,
                     &scanned,
@@ -1834,21 +2233,10 @@ impl Daemon {
                 )?;
                 let report = scanned.report;
                 let excluded = devmap_store::excluded_by_policy_inventory(&report);
-                // A moved HEAD over current payloads is a scan, never a
-                // carry-forward (B5) — and the scan has just measured exactly which
-                // files differ. Handing the store an empty affected set here threw
-                // that away: empty is its full-rewrite signal, which turns off the
-                // per-file digest scope and reads every live edge and ledger row in
-                // the repository back to change one file. A stale payload identity
-                // is the one case that must stay a full write, because nothing
-                // stored may be reused at all.
                 let write_scope = match previous_hashes {
                     Some(hashes) => scanned_write_scope(&hashes, &whole_tree),
                     None => DrainWriteScope::Full,
                 };
-                // A full walk replaces the inventory outright rather than merging
-                // into it: it re-decided every path in the tree, so a carried row
-                // could only describe a path this walk has just answered for.
                 (
                     whole_tree,
                     write_scope,
@@ -1856,16 +2244,10 @@ impl Daemon {
                     Some(excluded),
                 )
             };
-        // Prefer the CLI's identical-tree restamp before resolve/analyze: a
-        // batch whose bytes still match the latest generation (touch,
-        // rewrite-same-content, empty HEAD move already handled above) must not
-        // pay for a new generation or a full resolve. An empty store has no
-        // generation to restamp — empty hashes matching empty hashes is not
-        // that case.
         if payload_is_current
             && policy_stamp_matches
-            && self.store.latest_generation_id()?.is_some()
-            && Resolver::new().degraded_reason().is_none()
+            && latest_gen_id.is_some()
+            && !resolver_degraded
             && self.store.latest_analysis_status()?.is_none_or(|status| {
                 !matches!(
                     status,
@@ -1897,32 +2279,19 @@ impl Daemon {
         let mut resolver = Resolver::new();
         resolver.index_project_manifests(&manifests);
         resolver.index_extractions(&extractions);
-        // After `index_extractions`, which resets the set this extends.
         resolver.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
             &self.root,
             extractions.iter().map(|ext| ext.file_path.as_str()),
         ));
-        let resolution = resolver.resolve_all(&extractions)?;
+        let empty_reuse = std::collections::BTreeMap::new();
+        let outcome =
+            resolver.resolve_all_with_limits_reusing(&extractions, limits, &empty_reuse)?;
+        let resolution = outcome.result;
         let mut analysis = analyze_with_discovery(&extractions, &resolution, discovery);
-        // What `devmap build` records about its own resolver run, recorded the
-        // same way: this resolver read `DEVMAP_DISABLE_RUNG` too, and meets the
-        // same old payloads.
         if let Some(reason) = resolver.degraded_reason() {
             analysis.qualify(&reason);
         }
-        // The reading the carry-forward decision was made against, not a fresh
-        // one: a checkout that landed while the resolve above was running must
-        // leave the generation stamped at the HEAD it actually describes, so
-        // the next drain still sees a difference and rebuilds. See
-        // `head_for_drain`.
         let head_sha = head.sha;
-        // What the store is handed, per scope. A batch carries its unaffected
-        // rows from the previous generation, so it hands over only what it
-        // re-read. A scan re-read the whole tree, so it hands over all of it
-        // and names the changed subset; the store carries every other file
-        // after checking its content hash and payload identity itself. A full
-        // rebuild declares nothing affected: an empty affected set *is* the
-        // full-rewrite signal, and every row it needs is in the extractions.
         let (write_input, affected_paths, deleted_paths): (&[devmap_extract::Extraction], _, _) =
             match write_scope {
                 DrainWriteScope::Batch => (
@@ -1940,7 +2309,6 @@ impl Daemon {
                 ),
                 DrainWriteScope::Full => (&extractions, Vec::new(), Vec::new()),
             };
-        // Writer ownership has been held since before the base snapshot was read.
         let (generation_id, _) = self.store.save_generation_timed_with_policy(
             write_input,
             &resolution,
@@ -1950,16 +2318,8 @@ impl Daemon {
                 deleted_paths,
                 repo_root: Some(root.to_string_lossy().into_owned()),
                 build_started: Some(resync_started),
-                // Always `Some` on this path: both branches above produced a
-                // complete inventory for the tree, so the drain has measured
-                // discovery even when it did not re-walk it.
-                discovery_refusals: Some(inventory.refusals),
-                over_limit: Some(inventory.over_limit),
-                // The daemon is the most frequent writer there is, and the
-                // scoping exists for exactly its shape: an edit batch that
-                // changes a handful of files — or a moved HEAD whose scan found
-                // a handful changed. A full rebuild takes the unscoped path
-                // anyway, off the empty affected set above.
+                discovery_refusals: Some(inventory.refusals.clone()),
+                over_limit: Some(inventory.over_limit.clone()),
                 verify_every_row: false,
             },
             &head_sha,
@@ -1967,34 +2327,523 @@ impl Daemon {
             Some(&policy_rule_set),
         )?;
 
-        // Bound retention on the write path that runs most often. An always-on
-        // watcher commits a generation per edit batch, and each one carries a
-        // full copy of the repository (SC1). Vacuuming is left to the
-        // maintenance loop so a watcher tick never stalls on an exclusive lock.
         self.store
             .prune_generations_except_latest(GENERATION_RETENTION)?;
-        // The watcher is where the cache leak actually bites: one row per edit
-        // per file, forever (SC7). Runs after the generation prune so it sees
-        // the retained set.
         self.store.prune_extraction_cache()?;
-        // The history row was written inside the save transaction, so its
-        // `build_ms` stops before the commit and the two prunes above. Close it
-        // over them, still under the writer lock; the stored value is a true
-        // lower bound, so a failure here is logged and the drain stands.
         if let Err(error) = self.store.finalize_build_ms(generation_id, resync_started) {
             warn!("build_history: could not extend build_ms over the prunes: {error:#}");
         }
-
-        // Acknowledge only after a complete durable generation exists. A crash
-        // or any failed stage above leaves the claimed work queued for replay —
-        // now without an attempt charged against it, so a store-level fault can
-        // no longer quarantine paths that never failed.
-        //
-        // The claim's `queued_at` is the guard: a watcher event that arrived
-        // while this batch was resolving re-enqueued the path with a newer
-        // timestamp, and that row survives the acknowledgement.
         self.store.clear_claimed_pending_paths(&succeeded)?;
+
+        // Warm resident state for subsequent drains and delegated builds.
+        if resolver.degraded_reason().is_none() {
+            let extraction_map = extractions
+                .into_iter()
+                .map(|ext| (ext.file_path.clone(), ext))
+                .collect();
+            *crate::lock_recover(&self.resident) = Some(crate::resident::ResidentState {
+                generation_id,
+                head_sha,
+                policy_rule_set,
+                manifests,
+                extractions: extraction_map,
+                resolver,
+                file_resolutions: outcome.produced,
+                last_full_usage: Some(outcome.budget),
+                limits,
+                inventory,
+                last_used: std::time::Instant::now(),
+            });
+        }
+        self.resident_stats.record_rebuild();
+        self.maybe_evict_resident_state();
         Ok(succeeded.len())
+    }
+
+    /// Execute a delegated incremental `devmap build` request in-process using
+    /// the daemon's resident resolver index, committing a new generation to
+    /// SQLite (or returning `unchanged: true` when nothing changed).
+    pub fn run_delegated_build(
+        &self,
+        req: crate::resident::DelegatedBuildRequest,
+    ) -> anyhow::Result<serde_json::Value> {
+        const REFUSAL_SAMPLE: usize = 20;
+
+        let root = self.root.canonicalize().map_err(|error| {
+            anyhow::anyhow!("cannot canonicalize daemon root {:?}: {error}", self.root)
+        })?;
+        let mut caches = devmap_extract::CacheDirectoryCache::default();
+        for candidate in &req.affected {
+            match caches.tagged_ancestor(&root, candidate) {
+                devmap_extract::CacheVerdict::Inside(cache) => anyhow::bail!(
+                    "--affected names {candidate}, which is inside {cache} — a build \
+                     cache marked with CACHEDIR.TAG. devmap does not index build \
+                     caches; drop it from the change set."
+                ),
+                devmap_extract::CacheVerdict::NotRepoRelative(why) => anyhow::bail!(
+                    "--affected names {candidate}, which {why}. Paths must be \
+                     relative to the repository root {}; drop it from the change set.",
+                    root.display()
+                ),
+                devmap_extract::CacheVerdict::Unreadable { directory, reason } => anyhow::bail!(
+                    "--affected names {candidate}, whose cache marker {directory}/CACHEDIR.TAG could not be examined: {reason}"
+                ),
+                devmap_extract::CacheVerdict::Outside => {}
+            }
+        }
+
+        let _build_guard = crate::lock_recover(&self.build_mutex);
+        let _writer = self.store.lock_writer(Store::WRITER_LOCK_WAIT)?;
+        let build_started = std::time::Instant::now();
+        if let Some(previous) = self.store.bind_repo_root(&root)? {
+            info!(
+                "store rebound from {previous:?}, which no longer exists, to {}",
+                root.display()
+            );
+        }
+        if self.store.is_read_only() {
+            anyhow::bail!(
+                "devmap store is read-only: the file or its directory is not writable by this process"
+            );
+        }
+
+        let build_start = self.store.pending_watermark()?;
+        let mut diagnostics: Vec<String> = Vec::new();
+        let reconciled = self.store.reconcile_pending_paths(&root)?;
+        if !reconciled.dropped.is_empty() {
+            diagnostics.push(format!(
+                "  pending queue: dropped {} unprocessable row(s):",
+                reconciled.dropped.len()
+            ));
+            for (dropped, reason) in reconciled.dropped.iter().take(20) {
+                diagnostics.push(format!("    {dropped}: {reason}"));
+            }
+            if reconciled.dropped.len() > 20 {
+                diagnostics.push(format!("    … and {} more", reconciled.dropped.len() - 20));
+            }
+        }
+        if !reconciled.rewritten.is_empty() {
+            diagnostics.push(format!(
+                "  pending queue: normalized {} row(s) to repo-relative paths",
+                reconciled.rewritten.len()
+            ));
+        }
+
+        let scanned = devmap_extract::scan_tree(&root)?;
+        let manifests = collect_project_manifests(&root)?;
+        let policy = PathPolicy::for_root(&root);
+        let policy_rule_set = policy.rule_set_stamp();
+        let excluded_by_policy = devmap_store::excluded_by_policy_inventory(&scanned.report);
+        let inventory = devmap_store::DiscoveryInventory::of(&scanned.report, &manifests);
+        let head_sha = match current_git_head(&root) {
+            Ok(sha) => sha,
+            Err(error) => {
+                warn!("cannot read git HEAD for {root:?}: {error}");
+                devmap_store::UNAVAILABLE_HEAD.to_string()
+            }
+        };
+
+        let limits = req
+            .resolve_limits
+            .as_ref()
+            .map(crate::resident::IpcResolveLimits::to_resolution_limits)
+            .unwrap_or_default();
+        let payload_is_current = self.store.latest_generation_payload_is_current()?;
+        let latest_gen_id = self.store.latest_generation_id()?;
+        let resolver_degraded = Resolver::new().degraded_reason().is_some();
+
+        let mut resident = crate::lock_recover(&self.resident).take();
+        let resident_valid = resident.as_ref().is_some_and(|state| {
+            latest_gen_id == Some(state.generation_id)
+                && payload_is_current
+                && state.policy_rule_set == policy_rule_set
+                && state.manifests == manifests
+                && state.limits_match(&limits)
+                && !resolver_degraded
+        });
+        if !resident_valid {
+            resident = None;
+        }
+
+        // Unchanged early return (matching local `devmap build`).
+        let previous_hashes = match &resident {
+            Some(state) => state.file_hashes(),
+            None => self.store.latest_file_hashes()?,
+        };
+        let policy_matches =
+            self.store.latest_policy_rule_set()?.as_deref() == Some(policy_rule_set.as_str());
+        let excluded_matches = excluded_by_policy == self.store.latest_excluded_by_policy()?;
+        let inventory_matches = match &resident {
+            Some(state) => inventory == state.inventory,
+            None => inventory == self.store.latest_discovery_inventory()?,
+        };
+        if let Some(gen_id) = latest_gen_id {
+            if !req.verify_rows
+                && payload_is_current
+                && policy_matches
+                && excluded_matches
+                && inventory_matches
+                && !resolver_degraded
+                && scanned.matches_file_hashes(&previous_hashes)
+                && self.store.latest_analysis_status()?.is_none_or(|status| {
+                    !matches!(
+                        status,
+                        devmap_analyze::model::AnalysisStatus::Partial { reason }
+                            if reason.contains("DEVMAP_DISABLE_RUNG")
+                    )
+                })
+            {
+                self.store.restamp_latest_head(&head_sha)?;
+                let _ = self.store.clear_pending_superseded(
+                    devmap_store::PendingSupersede::WholeTreeThrough(&build_start),
+                );
+                if let Some(mut state) = resident {
+                    state.head_sha = head_sha;
+                    state.touch();
+                    *crate::lock_recover(&self.resident) = Some(state);
+                    self.resident_stats.record_hit();
+                }
+                self.resident_stats.record_delegated_build();
+                self.maybe_evict_resident_state();
+                return Ok(serde_json::json!({
+                    "generation_id": gen_id,
+                    "unchanged": true,
+                    "delegated": true,
+                    "files_indexed": previous_hashes.len(),
+                    "diagnostics": diagnostics,
+                    "build_ms": build_started.elapsed().as_millis() as u64,
+                }));
+            }
+        }
+
+        // Compute file delta for summary output.
+        let mut added = 0usize;
+        let mut changed = 0usize;
+        let mut unchanged = 0usize;
+        let mut changed_paths = std::collections::BTreeSet::new();
+        let mut present = std::collections::HashSet::with_capacity(scanned.sources.len());
+        for (relative, source) in &scanned.sources {
+            present.insert(relative.as_str());
+            let hash = source_identity(source);
+            match previous_hashes.get(relative) {
+                None => {
+                    added += 1;
+                    changed_paths.insert(relative.clone());
+                }
+                Some(h) if *h != hash => {
+                    changed += 1;
+                    changed_paths.insert(relative.clone());
+                }
+                Some(_) => {
+                    unchanged += 1;
+                }
+            }
+        }
+        let deleted_paths: std::collections::BTreeSet<String> = previous_hashes
+            .keys()
+            .filter(|path| !present.contains(path.as_str()))
+            .cloned()
+            .collect();
+        let removed = deleted_paths.len();
+        let over_limit_count = inventory.over_limit.len();
+
+        let head_moved = resident
+            .as_ref()
+            .is_some_and(|state| state.head_sha != head_sha);
+        let total_changed = changed_paths.len().saturating_add(deleted_paths.len());
+        let can_use_resident = resident.is_some()
+            && (!head_moved
+                || !crate::resident::head_change_exceeds_threshold(
+                    total_changed,
+                    previous_hashes.len(),
+                ));
+
+        let (extractions, resolution, files_resolved, warmed_state, cache_hits) =
+            if can_use_resident {
+                let mut state = resident.expect("checked Some");
+                let mut old_touched = std::collections::BTreeMap::new();
+                for path in changed_paths.iter().chain(deleted_paths.iter()) {
+                    if let Some(old) = state.extractions.get(path) {
+                        old_touched.insert(path.clone(), old.clone());
+                    }
+                }
+                for path in &deleted_paths {
+                    state.extractions.remove(path);
+                }
+                for (relative, source) in &scanned.sources {
+                    if changed_paths.contains(relative) {
+                        let ext = extract_file(relative, source);
+                        state.extractions.insert(ext.file_path.clone(), ext);
+                    }
+                }
+                let extractions = state.sorted_extractions();
+                let patch_report =
+                    state
+                        .resolver
+                        .patch_extractions(&extractions, &changed_paths, &deleted_paths);
+                state.resolver.mark_go_dirs_incomplete(
+                    devmap_extract::go_dirs_with_unindexed_files(
+                        &root,
+                        extractions.iter().map(|ext| ext.file_path.as_str()),
+                    ),
+                );
+                let closure = crate::resident::compute_resident_affected_closure(
+                    &old_touched,
+                    &state.extractions,
+                    &state.file_resolutions,
+                    &changed_paths,
+                    &deleted_paths,
+                    &patch_report,
+                );
+                let mut reused = std::collections::BTreeMap::new();
+                if let Some(ref closure_set) = closure {
+                    for (path, cached) in &state.file_resolutions {
+                        if !closure_set.contains(path)
+                            && state.extractions.contains_key(path.as_str())
+                        {
+                            reused.insert(path.clone(), cached.clone());
+                        }
+                    }
+                }
+                let outcome = state.resolver.resolve_all_with_limits_reusing(
+                    &extractions,
+                    limits,
+                    &reused,
+                )?;
+                let (resolution, resolved_count) = if crate::resident::reuse_must_fall_back(
+                    &reused,
+                    state.last_full_usage.as_ref(),
+                    &outcome,
+                    &limits,
+                ) {
+                    let empty = std::collections::BTreeMap::new();
+                    let full = state.resolver.resolve_all_with_limits_reusing(
+                        &extractions,
+                        limits,
+                        &empty,
+                    )?;
+                    let count = extractions.len();
+                    state.last_full_usage = Some(full.budget);
+                    state.file_resolutions = full.produced;
+                    self.resident_stats.record_rebuild();
+                    (full.result, count)
+                } else {
+                    let count = outcome.produced.len();
+                    for path in &deleted_paths {
+                        state.file_resolutions.remove(path);
+                    }
+                    state.file_resolutions.extend(outcome.produced);
+                    if reused.is_empty() {
+                        state.last_full_usage = Some(outcome.budget);
+                    }
+                    self.resident_stats.record_hit();
+                    (outcome.result, count)
+                };
+                (
+                    extractions,
+                    resolution,
+                    resolved_count,
+                    Some(state),
+                    unchanged,
+                )
+            } else {
+                drop(resident);
+                let mut extractions = devmap_store::extract_scanned_for_generation(
+                    &self.store,
+                    &scanned,
+                    None,
+                    Some(self.build_cancel.flag()),
+                )?;
+                extractions.sort_by(|left, right| left.file_path.cmp(&right.file_path));
+                let mut resolver = Resolver::new();
+                resolver.index_project_manifests(&manifests);
+                resolver.index_extractions(&extractions);
+                resolver.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
+                    &root,
+                    extractions.iter().map(|ext| ext.file_path.as_str()),
+                ));
+                let empty = std::collections::BTreeMap::new();
+                let outcome =
+                    resolver.resolve_all_with_limits_reusing(&extractions, limits, &empty)?;
+                let count = extractions.len();
+                let state = if resolver.degraded_reason().is_none() {
+                    Some(crate::resident::ResidentState {
+                        generation_id: 0,
+                        head_sha: head_sha.clone(),
+                        policy_rule_set: policy_rule_set.clone(),
+                        manifests: manifests.clone(),
+                        extractions: extractions
+                            .iter()
+                            .map(|ext| (ext.file_path.clone(), ext.clone()))
+                            .collect(),
+                        resolver,
+                        file_resolutions: outcome.produced,
+                        last_full_usage: Some(outcome.budget),
+                        limits,
+                        inventory: inventory.clone(),
+                        last_used: std::time::Instant::now(),
+                    })
+                } else {
+                    None
+                };
+                self.resident_stats.record_rebuild();
+                (extractions, outcome.result, count, state, unchanged)
+            };
+
+        let discovery = inventory.coverage();
+        let mut analysis = analyze_with_discovery(&extractions, &resolution, discovery);
+        if let Some(reason) = Resolver::new().degraded_reason() {
+            analysis.qualify(&reason);
+        }
+
+        // Determine store write scope.
+        let mut affected_vec: Vec<String> =
+            if req.verify_rows || !payload_is_current || latest_gen_id.is_none() {
+                Vec::new()
+            } else {
+                let mut set: std::collections::BTreeSet<String> = changed_paths.clone();
+                set.extend(req.affected.iter().cloned());
+                set.into_iter().collect()
+            };
+        let mut deleted_vec: Vec<String> = if affected_vec.is_empty() && deleted_paths.is_empty() {
+            Vec::new()
+        } else {
+            let mut set: std::collections::BTreeSet<String> = deleted_paths.clone();
+            set.extend(req.deleted.iter().cloned());
+            set.into_iter().collect()
+        };
+        if req.verify_rows || !payload_is_current || latest_gen_id.is_none() {
+            affected_vec.clear();
+            deleted_vec.clear();
+        }
+
+        let (gen_id, _) = self.store.save_generation_timed_with_policy(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts {
+                affected_paths: affected_vec,
+                deleted_paths: deleted_vec,
+                repo_root: Some(root.to_string_lossy().into_owned()),
+                build_started: Some(build_started),
+                discovery_refusals: Some(inventory.refusals.clone()),
+                over_limit: Some(inventory.over_limit.clone()),
+                verify_every_row: req.verify_rows,
+            },
+            &head_sha,
+            Some(excluded_by_policy.as_slice()),
+            Some(&policy_rule_set),
+        )?;
+        self.store
+            .prune_generations_except_latest(GENERATION_RETENTION)?;
+        self.store.prune_extraction_cache()?;
+        let _ =
+            self.store
+                .clear_pending_superseded(devmap_store::PendingSupersede::WholeTreeThrough(
+                    &build_start,
+                ));
+        if let Err(error) = self.store.vacuum_if_needed() {
+            warn!("delegated build: vacuum_if_needed failed: {error}");
+        }
+        if let Err(error) = self.store.finalize_build_ms(gen_id, build_started) {
+            warn!("build_history: could not extend build_ms over prunes: {error:#}");
+        }
+
+        if let Some(mut state) = warmed_state {
+            state.generation_id = gen_id;
+            state.head_sha = head_sha;
+            state.inventory = inventory.clone();
+            state.touch();
+            *crate::lock_recover(&self.resident) = Some(state);
+        }
+        self.resident_stats.record_delegated_build();
+        self.maybe_evict_resident_state();
+
+        let mut builtin_calls = 0usize;
+        let mut host_global_calls = 0usize;
+        let mut local_binding_calls = 0usize;
+        let mut external_calls = 0usize;
+        let mut uninferred_receiver_calls = 0usize;
+        let mut unresolved_member_calls = 0usize;
+        let mut no_namesake_calls = 0usize;
+        let mut module_path_calls = 0usize;
+        let mut unattributed_calls = 0usize;
+        for u in &resolution.unresolved {
+            match &u.class {
+                UnresolvedClass::Builtin => builtin_calls += 1,
+                UnresolvedClass::HostGlobal { .. } => host_global_calls += 1,
+                UnresolvedClass::LocalBinding => local_binding_calls += 1,
+                UnresolvedClass::External { .. } => external_calls += 1,
+                UnresolvedClass::UninferredReceiver => uninferred_receiver_calls += 1,
+                UnresolvedClass::UnresolvedMember => unresolved_member_calls += 1,
+                UnresolvedClass::NoNamesake => no_namesake_calls += 1,
+                UnresolvedClass::ModulePath => module_path_calls += 1,
+                UnresolvedClass::Unresolved => unattributed_calls += 1,
+            }
+        }
+        let refusals_doc = serde_json::json!({
+            "total": inventory.refusals.len(),
+            "shown": inventory.refusals.len().min(REFUSAL_SAMPLE),
+            "items": inventory
+                .refusals
+                .iter()
+                .take(REFUSAL_SAMPLE)
+                .map(|r| serde_json::json!({"path": r.path, "reason": r.reason}))
+                .collect::<Vec<_>>(),
+        });
+        let over_limit_files: Vec<serde_json::Value> = inventory
+            .over_limit
+            .iter()
+            .map(|r| serde_json::json!({"path": r.path, "reason": r.reason}))
+            .collect();
+        let parse_failed_files: Vec<serde_json::Value> = extractions
+            .iter()
+            .filter_map(|e| match &e.parse_outcome {
+                devmap_extract::ParseOutcome::Failed { reason } => Some(serde_json::json!({
+                    "path": e.file_path,
+                    "language": e.language,
+                    "reason": reason,
+                })),
+                _ => None,
+            })
+            .collect();
+
+        Ok(serde_json::json!({
+            "generation_id": gen_id,
+            "unchanged": false,
+            "delegated": true,
+            "files_indexed": analysis.total_files,
+            "files_resolved": files_resolved,
+            "discovery_refused_files": inventory.refusals.len(),
+            "discovery_refusals": refusals_doc,
+            "over_limit_files": over_limit_files,
+            "symbols": analysis.total_symbols,
+            "edges": analysis.total_edges,
+            "dead_candidates": analysis.dead_symbols.iter().filter(|d| !d.is_exempt).count(),
+            "communities": analysis.communities.len(),
+            "unresolved_calls": analysis.unresolved_calls,
+            "unresolved_builtin": builtin_calls,
+            "unresolved_host_global": host_global_calls,
+            "unresolved_local_binding": local_binding_calls,
+            "unresolved_external": external_calls,
+            "unresolved_uninferred_receiver": uninferred_receiver_calls,
+            "unresolved_member": unresolved_member_calls,
+            "unresolved_no_namesake": no_namesake_calls,
+            "unresolved_module_path": module_path_calls,
+            "unresolved_unattributed": unattributed_calls,
+            "resolution_rate": analysis.resolution_rate,
+            "parse_failed_files": parse_failed_files,
+            "file_delta": {
+                "added": added,
+                "changed": changed,
+                "removed": removed,
+                "unchanged": unchanged,
+                "over_limit": over_limit_count,
+                "cache_hits": cache_hits,
+            },
+            "diagnostics": diagnostics,
+            "build_ms": build_started.elapsed().as_millis() as u64,
+        }))
     }
 
     /// Establish a verified whole-tree freshness verdict for the generation a
@@ -2114,7 +2963,11 @@ impl Daemon {
             info!("bounded-idle retirement disabled (DEVMAP_MAX_IDLE_SECS=0)");
         }
 
-        let state = Arc::new(crate::protocol::ServeState::default());
+        let mut serve_state = crate::protocol::ServeState::default();
+        let build_daemon = self.clone();
+        serve_state.build_handler =
+            Some(Arc::new(move |req| build_daemon.run_delegated_build(req)));
+        let state = Arc::new(serve_state);
         state.unapplied.begin_initial_sweep();
         let max_idle = self.resolved_max_idle();
 
@@ -2374,6 +3227,8 @@ impl Daemon {
                     }
                 }
                 _ = ticker.tick() => {
+                    // Evict resident resolver state if idle past timeout or over RSS ceiling.
+                    self.maybe_evict_resident_state();
                     // Exit when there is nothing left to serve. Checked before
                     // every other rule on this tick, because a daemon whose
                     // tree or store is gone has no correct answer to give and
@@ -8239,5 +9094,429 @@ mod tests {
             wal_before, wal_after,
             "idle run_loop ticks must not write to the WAL"
         );
+    }
+}
+
+#[cfg(test)]
+mod resident_tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::Ordering;
+
+    fn unique_dir(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-resident-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn seed_multi_file_repo(root: &std::path::Path) {
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub mod math;\npub mod app;\npub fn entry() -> i32 { app::run() }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/math.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\npub fn mul(a: i32, b: i32) -> i32 { a * b }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/app.rs"),
+            "use crate::math::add;\npub fn run() -> i32 { add(1, 2) }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/util.py"),
+            "def helper(x):\n    return x + 1\n\ndef caller():\n    return helper(41)\n",
+        )
+        .unwrap();
+    }
+
+    type GraphSnapshot = (Vec<(String, String)>, Vec<(String, String, String, String)>);
+
+    fn cold_graph_snapshot(root: &std::path::Path) -> GraphSnapshot {
+        let scanned = devmap_extract::scan_tree(root).unwrap();
+        let manifests = collect_project_manifests(root).unwrap();
+        let mut extractions: Vec<_> = scanned
+            .sources
+            .iter()
+            .map(|(path, src)| extract_file(path, src))
+            .collect();
+        extractions.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+        let mut resolver = Resolver::new();
+        resolver.index_project_manifests(&manifests);
+        resolver.index_extractions(&extractions);
+        let res = resolver.resolve_all(&extractions).unwrap();
+        let mut symbols: Vec<(String, String)> = extractions
+            .iter()
+            .flat_map(|e| {
+                e.symbols
+                    .iter()
+                    .map(|s| (e.file_path.clone(), s.name.clone()))
+            })
+            .collect();
+        symbols.sort();
+        let mut edges: Vec<(String, String, String, String)> = res
+            .edges
+            .iter()
+            .map(|e| {
+                (
+                    e.source_file.clone(),
+                    e.source_symbol.clone(),
+                    e.target_file.clone(),
+                    e.target_symbol.clone(),
+                )
+            })
+            .collect();
+        edges.sort();
+        (symbols, edges)
+    }
+
+    fn store_graph_snapshot(store: &Store) -> GraphSnapshot {
+        let extractions = store.latest_extractions().unwrap();
+        let mut symbols: Vec<(String, String)> = extractions
+            .iter()
+            .flat_map(|e| {
+                e.symbols
+                    .iter()
+                    .map(|s| (e.file_path.clone(), s.name.clone()))
+            })
+            .collect();
+        symbols.sort();
+        let mut edges: Vec<(String, String, String, String)> = store
+            .latest_edges(0.0)
+            .unwrap()
+            .into_iter()
+            .map(|e| {
+                (
+                    e.source_file,
+                    e.source_symbol,
+                    e.target_file,
+                    e.target_symbol,
+                )
+            })
+            .collect();
+        edges.sort();
+        (symbols, edges)
+    }
+
+    #[test]
+    fn resident_steady_state_drain_skips_latest_extractions_and_matches_cold_parity() {
+        let root = unique_dir("steady");
+        seed_multi_file_repo(&root);
+        let db = root.join(".devmap.sqlite");
+        let store = Store::open(&db).unwrap();
+        let daemon = Daemon::new(store, root.clone())
+            .with_resident_idle_timeout(None)
+            .with_resident_memory_ceiling_bytes(None);
+
+        // Drain 1 (cold): warms resident state.
+        daemon
+            .store
+            .enqueue_pending_paths(&[
+                "src/lib.rs".into(),
+                "src/math.rs".into(),
+                "src/app.rs".into(),
+                "src/util.py".into(),
+            ])
+            .unwrap();
+        assert_eq!(daemon.drain_pending_batch().unwrap(), 4);
+        assert!(daemon.has_resident_state());
+        let stats1 = daemon.resident_stats();
+        assert_eq!(stats1.rebuilds, 1);
+        assert_eq!(stats1.hits, 0);
+        let calls_after_cold = daemon.latest_extractions_calls.load(Ordering::SeqCst);
+        assert_eq!(calls_after_cold, 1);
+
+        // Drain 2 (warm single-file edit): MUST NOT call latest_extractions().
+        fs::write(
+            root.join("src/app.rs"),
+            "use crate::math::{add, mul};\npub fn run() -> i32 { mul(add(1, 2), 3) }\n",
+        )
+        .unwrap();
+        daemon
+            .store
+            .enqueue_pending_paths(&["src/app.rs".into()])
+            .unwrap();
+        assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+        assert_eq!(
+            daemon.latest_extractions_calls.load(Ordering::SeqCst),
+            calls_after_cold,
+            "steady-state warm drain must not call Store::latest_extractions()"
+        );
+        let stats2 = daemon.resident_stats();
+        assert_eq!(stats2.hits, 1);
+        assert_eq!(stats2.rebuilds, 1);
+
+        // Drain 3 (warm add + delete + modify): still zero latest_extractions().
+        fs::write(
+            root.join("src/extra.py"),
+            "from util import helper\ndef run_extra():\n    return helper(7)\n",
+        )
+        .unwrap();
+        fs::remove_file(root.join("src/math.rs")).unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub mod app;\npub fn entry() -> i32 { app::run() }\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/app.rs"), "pub fn run() -> i32 { 42 }\n").unwrap();
+        daemon
+            .store
+            .enqueue_pending_paths(&[
+                "src/extra.py".into(),
+                "src/math.rs".into(),
+                "src/lib.rs".into(),
+                "src/app.rs".into(),
+            ])
+            .unwrap();
+        assert_eq!(daemon.drain_pending_batch().unwrap(), 4);
+        assert_eq!(
+            daemon.latest_extractions_calls.load(Ordering::SeqCst),
+            calls_after_cold,
+            "warm add/delete/modify drain must not call Store::latest_extractions()"
+        );
+        let stats3 = daemon.resident_stats();
+        assert_eq!(stats3.hits, 2);
+        assert_eq!(stats3.rebuilds, 1);
+
+        // Verify exact graph parity with a cold build of the final tree.
+        assert_eq!(
+            store_graph_snapshot(&daemon.store),
+            cold_graph_snapshot(&root)
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resident_invalidates_on_external_writer_commit() {
+        let root = unique_dir("external-writer");
+        seed_multi_file_repo(&root);
+        let db = root.join(".devmap.sqlite");
+        let store = Store::open(&db).unwrap();
+        let daemon = Daemon::new(store, root.clone())
+            .with_resident_idle_timeout(None)
+            .with_resident_memory_ceiling_bytes(None);
+
+        daemon
+            .store
+            .enqueue_pending_paths(&[
+                "src/lib.rs".into(),
+                "src/math.rs".into(),
+                "src/app.rs".into(),
+                "src/util.py".into(),
+            ])
+            .unwrap();
+        daemon.drain_pending_batch().unwrap();
+        assert_eq!(daemon.resident_stats().rebuilds, 1);
+
+        // External writer commits a newer generation directly to the store.
+        let external = Store::open(&db).unwrap();
+        let scanned = devmap_extract::scan_tree(&root).unwrap();
+        let mut exts: Vec<_> = scanned
+            .sources
+            .iter()
+            .map(|(p, s)| extract_file(p, s))
+            .collect();
+        exts.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).unwrap();
+        let analysis = devmap_analyze::analyze(&exts, &res);
+        external
+            .save_generation_with_opts(&exts, &res, &analysis, GenerationWriteOpts::default())
+            .unwrap();
+        drop(external);
+
+        // Next drain must detect the newer generation_id and rebuild resident state.
+        fs::write(
+            root.join("src/math.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b + 1 }\n",
+        )
+        .unwrap();
+        daemon
+            .store
+            .enqueue_pending_paths(&["src/math.rs".into()])
+            .unwrap();
+        daemon.drain_pending_batch().unwrap();
+        assert_eq!(
+            daemon.resident_stats().rebuilds,
+            2,
+            "external writer commit must invalidate resident state and trigger rebuild"
+        );
+        assert_eq!(
+            store_graph_snapshot(&daemon.store),
+            cold_graph_snapshot(&root)
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resident_idle_eviction_and_clean_rebuild_with_parity() {
+        let root = unique_dir("idle-evict");
+        seed_multi_file_repo(&root);
+        let db = root.join(".devmap.sqlite");
+        let store = Store::open(&db).unwrap();
+        let daemon = Daemon::new(store, root.clone())
+            .with_resident_idle_timeout(Some(Duration::from_millis(25)))
+            .with_resident_memory_ceiling_bytes(None);
+
+        daemon
+            .store
+            .enqueue_pending_paths(&[
+                "src/lib.rs".into(),
+                "src/math.rs".into(),
+                "src/app.rs".into(),
+                "src/util.py".into(),
+            ])
+            .unwrap();
+        daemon.drain_pending_batch().unwrap();
+        assert!(daemon.has_resident_state());
+
+        std::thread::sleep(Duration::from_millis(45));
+        assert!(daemon.maybe_evict_resident_state());
+        assert!(!daemon.has_resident_state());
+        assert_eq!(daemon.resident_stats().evictions, 1);
+
+        // Next edit rebuilds cleanly with identical graph parity.
+        fs::write(
+            root.join("src/util.py"),
+            "def helper(x):\n    return x * 2\n\ndef caller():\n    return helper(21)\n",
+        )
+        .unwrap();
+        daemon
+            .store
+            .enqueue_pending_paths(&["src/util.py".into()])
+            .unwrap();
+        daemon.drain_pending_batch().unwrap();
+        assert!(daemon.has_resident_state());
+        assert_eq!(daemon.resident_stats().rebuilds, 2);
+        assert_eq!(
+            store_graph_snapshot(&daemon.store),
+            cold_graph_snapshot(&root)
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resident_memory_ceiling_evicts_over_rss_limit() {
+        let root = unique_dir("rss-ceiling");
+        seed_multi_file_repo(&root);
+        let db = root.join(".devmap.sqlite");
+        let store = Store::open(&db).unwrap();
+        let mut daemon = Daemon::new(store, root.clone())
+            .with_resident_idle_timeout(None)
+            .with_resident_memory_ceiling_bytes(Some(100 * 1024 * 1024));
+        daemon.rss_meter = Some(Arc::new(|| Some(300 * 1024 * 1024)));
+
+        daemon
+            .store
+            .enqueue_pending_paths(&["src/lib.rs".into(), "src/app.rs".into()])
+            .unwrap();
+        daemon.drain_pending_batch().unwrap();
+        assert!(
+            !daemon.has_resident_state(),
+            "resident state must be evicted when process RSS exceeds configured ceiling"
+        );
+        assert_eq!(daemon.resident_stats().evictions, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delegated_build_over_ipc_reuses_resident_state_and_allows_status() {
+        let root = unique_dir("ipc-delegated");
+        seed_multi_file_repo(&root);
+        let db = root.join(".devmap.sqlite");
+        let socket = std::env::temp_dir().join(format!(
+            "dm-del-{}.sock",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = Store::open(&db).unwrap();
+        let daemon = Daemon::new(store, root.clone())
+            .with_ipc_path(socket.clone())
+            .with_idle_poll(Duration::from_millis(50))
+            .with_max_idle(None)
+            .with_resident_idle_timeout(None)
+            .with_resident_memory_ceiling_bytes(None);
+        let handle = daemon.clone();
+        let running = tokio::spawn(async move { daemon.run_loop().await });
+        handle.wait_until_serving().await;
+
+        // 1. First delegated build warms resident state.
+        let sock1 = socket.clone();
+        let res1 = tokio::task::spawn_blocking(move || {
+            crate::protocol::send_ipc_build_request(
+                &sock1,
+                &crate::resident::DelegatedBuildRequest::default(),
+            )
+        })
+        .await
+        .unwrap()
+        .expect("first delegated build");
+        assert_eq!(res1["delegated"].as_bool(), Some(true));
+        assert_eq!(res1["unchanged"].as_bool(), Some(false));
+        let gen1 = res1["generation_id"].as_u64().unwrap();
+        assert!(handle.has_resident_state());
+        assert_eq!(handle.resident_stats().delegated_builds, 1);
+
+        // 2. Second delegated build with no changes returns unchanged: true.
+        let sock2 = socket.clone();
+        let res2 = tokio::task::spawn_blocking(move || {
+            crate::protocol::send_ipc_build_request(
+                &sock2,
+                &crate::resident::DelegatedBuildRequest::default(),
+            )
+        })
+        .await
+        .unwrap()
+        .expect("unchanged delegated build");
+        assert_eq!(res2["unchanged"].as_bool(), Some(true));
+        assert_eq!(res2["generation_id"].as_u64(), Some(gen1));
+
+        // 3. Edit a file and run a third delegated build -> incremental resident hit!
+        fs::write(
+            root.join("src/math.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b + 10 }\npub fn mul(a: i32, b: i32) -> i32 { a * b }\n",
+        )
+        .unwrap();
+        let sock3 = socket.clone();
+        let res3 = tokio::task::spawn_blocking(move || {
+            crate::protocol::send_ipc_build_request(
+                &sock3,
+                &crate::resident::DelegatedBuildRequest::default(),
+            )
+        })
+        .await
+        .unwrap()
+        .expect("incremental delegated build");
+        assert_eq!(res3["delegated"].as_bool(), Some(true));
+        assert_eq!(res3["unchanged"].as_bool(), Some(false));
+        assert!(res3["generation_id"].as_u64().unwrap() > gen1);
+        let stats = handle.resident_stats();
+        assert!(stats.hits >= 2, "expected warm hits, got {stats:?}");
+        assert_eq!(stats.delegated_builds, 3);
+
+        // 4. Verify SQLite parity with cold build.
+        assert_eq!(
+            store_graph_snapshot(&handle.store),
+            cold_graph_snapshot(&root)
+        );
+
+        handle.request_shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(10), running).await;
+        let _ = fs::remove_file(&socket);
+        let _ = fs::remove_dir_all(&root);
     }
 }
