@@ -1712,6 +1712,24 @@ impl Resolver {
         true
     }
 
+    /// Whether the corpus-unique rung must not bind a bare Rust type or
+    /// heritage reference to a declaration of `target_file`: declines both
+    /// `RustOrigin::Absent` (proved not in scope at this site) and
+    /// `RustOrigin::Unknown` (unless `rust_unique_rung_declines` admits the
+    /// sole unmacroed block glob).
+    pub(super) fn rust_type_unique_rung_declines(
+        &self,
+        file: &str,
+        name: &str,
+        target_file: &str,
+        site: Site,
+    ) -> bool {
+        if self.rust_origin_at(file, name, site) == Some(RustOrigin::Absent) {
+            return true;
+        }
+        self.rust_unique_rung_declines(super::LangFamily::Rust, file, name, target_file, site)
+    }
+
     /// Whether the import rung must stand aside for a bare Rust call: a
     /// declaration in scope shadows a glob, and a name whose binding cannot be
     /// told apart is declined rather than guessed. Every other family answers
