@@ -104,11 +104,14 @@ func DetectOrphanDiffGaps(taskID string, planned []dc.PlannedFile, changed []str
 // DetectOrphanDiffGapsIn is DetectOrphanDiffGaps with the repository root (see
 // DetectPlannedFileGapsIn). root may be "".
 func DetectOrphanDiffGapsIn(root, taskID string, planned []dc.PlannedFile, changed []string, orphanAdded map[string]struct{}) []Gap {
-	return DetectOrphanDiffGapsWith(policy.NewScopeJudge(root), taskID, planned, changed, orphanAdded)
+	return DetectOrphanDiffGapsWith(policy.NewScopeJudge(root), taskID, planned, changed, orphanAdded, nil)
 }
 
 // DetectOrphanDiffGapsWith is DetectOrphanDiffGapsIn with the judge supplied.
-func DetectOrphanDiffGapsWith(judge *policy.ScopeJudge, taskID string, planned []dc.PlannedFile, changed []string, orphanAdded map[string]struct{}) []Gap {
+// binaryFiles names paths marked binary in the diff or by looksBinary; an
+// unplanned newly added test file in binaryFiles never receives the advisory
+// downgrade because diff-based scanners did not inspect its contents.
+func DetectOrphanDiffGapsWith(judge *policy.ScopeJudge, taskID string, planned []dc.PlannedFile, changed []string, orphanAdded, binaryFiles map[string]struct{}) []Gap {
 	var gaps []Gap
 	for _, cf := range changed {
 		if policy.IsToolState(cf) {
@@ -133,8 +136,9 @@ func DetectOrphanDiffGapsWith(judge *policy.ScopeJudge, taskID string, planned [
 			continue
 		}
 		_, isAdded := orphanAdded[cf]
+		_, isBinary := binaryFiles[cf]
 		newTest := isAdded && IsAdvisoryNewTestPath(cf)
-		if newTest {
+		if newTest && !isBinary {
 			gaps = append(gaps, Gap{
 				ID:       StableGapID(taskID, "ORPHAN-"+cf),
 				Severity: "medium",
@@ -146,6 +150,22 @@ func DetectOrphanDiffGapsWith(judge *policy.ScopeJudge, taskID string, planned [
 				RecommendedFix: "Fold the tests into a planned test file, or ask the task's owner to add " + cf +
 					" to its planned files.",
 				Blocking: false,
+				File:     filePtr(cf),
+			})
+			continue
+		}
+		if newTest && isBinary {
+			gaps = append(gaps, Gap{
+				ID:       StableGapID(taskID, "ORPHAN-"+cf),
+				Severity: "high",
+				GapType:  "orphan_diff",
+				TaskID:   taskID,
+				Description: "New test file " + cf + " was added outside planned_files and marked binary in the diff, " +
+					"so diff-based scanners did not inspect its contents.",
+				Evidence: []string{cf, "binary-marked unplanned test file"},
+				RecommendedFix: "Remove binary bytes (such as NUL bytes) from " + cf +
+					", or add " + cf + " to planned_files so binary scanners inspect it.",
+				Blocking: true,
 				File:     filePtr(cf),
 			})
 			continue

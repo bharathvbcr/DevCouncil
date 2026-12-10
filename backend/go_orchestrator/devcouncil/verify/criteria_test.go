@@ -27,6 +27,7 @@ func criterionInput(method dc.VerificationMethod, required bool, commandExit int
 			PlannedFiles:           []dc.PlannedFile{{Path: "src/a.go", AllowedChange: dc.ChangeModify}},
 		},
 		GateMode:     "enforce",
+		AllowNoRigor: true,
 		ChangedFiles: []string{"src/a.go"},
 		DiffContent:  "diff --git a/src/a.go b/src/a.go\n",
 		WorkPresent:  true,

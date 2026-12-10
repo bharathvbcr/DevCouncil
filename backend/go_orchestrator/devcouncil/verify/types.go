@@ -225,8 +225,11 @@ type Input struct {
 	// ChangedFiles and DiffContent come from git (or a test double).
 	// AddedFiles records newly added/untracked paths so DetectOrphanDiffGaps
 	// distinguishes advisory new unit tests from modified files or bootstrap hooks.
+	// BinaryFiles records paths marked binary (by looksBinary or diff headers) so
+	// unplanned binary-marked test files never receive an advisory downgrade.
 	ChangedFiles []string
 	AddedFiles   map[string]struct{}
+	BinaryFiles  map[string]struct{}
 	DiffContent  string
 	DiffEmpty    bool
 	WorkPresent  bool
@@ -270,9 +273,9 @@ type Input struct {
 	// gap: the gates below would otherwise judge an empty diff, which reads as
 	// a clean one.
 	GitErr error
-	// AllowNoRigor is the explicit opt-out for enforce mode without dcverify.
-	// Without it, a run whose secret and stub scans never ran is degraded, not
-	// verified.
+	// AllowNoRigor is the explicit opt-out for active verification modes
+	// (advisory, warn, enforce) without dcverify. Without it, a run whose
+	// secret and stub scans never ran is blocked with rigor_check_unavailable.
 	AllowNoRigor bool
 
 	// Lappi asks the Lappi agent about each changed file and records the
@@ -307,6 +310,7 @@ type Input struct {
 func (in *Input) WithGitState(state GitState) {
 	in.ChangedFiles = state.Changed
 	in.AddedFiles = state.Added
+	in.BinaryFiles = state.BinaryFiles
 	in.DiffContent = state.Diff
 	in.DiffEmpty = state.Empty
 	in.WorkPresent = !state.Empty

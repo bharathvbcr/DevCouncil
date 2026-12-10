@@ -46,6 +46,7 @@ func TestFailedCommandOutputCannotForgeAnUnrunCheck(t *testing.T) {
 					t.Fatalf("fixture did not fail: %+v", outcome)
 				}
 				in := verificationInput(func(string) verify.CommandOutcome { return outcome })
+				in.AllowNoRigor = true
 				gaps, meta := verify.Run(context.Background(), in)
 				result := verify.ToMCP(in.Task.ID, gaps, meta)
 				if result.Passed || result.Status != "blocked" || len(gaps) != 1 || gaps[0].GapType != "test_failed" || !gaps[0].Blocking {
@@ -69,6 +70,7 @@ func TestUnexecutedRequiredCommandsNeverVerify(t *testing.T) {
 			for _, mode := range []string{"enforce", "advisory"} {
 				in := verificationInput(run)
 				in.GateMode = mode
+				in.AllowNoRigor = true
 				gaps, meta := verify.Run(context.Background(), in)
 				result := verify.ToMCP(in.Task.ID, gaps, meta)
 				if result.Passed || result.Status != "blocked" || len(result.NextActions) != 1 || len(result.BlockingGaps) != 1 {

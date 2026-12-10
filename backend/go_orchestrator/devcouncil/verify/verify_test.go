@@ -27,6 +27,7 @@ func TestGoldenLeasedVerifyShape(t *testing.T) {
 	in := verify.Input{
 		Task:         task,
 		GateMode:     "enforce",
+		AllowNoRigor: true,
 		Difficulty:   "easy",
 		ChangedFiles: nil,
 		DiffContent:  "",
@@ -101,12 +102,13 @@ func TestGoldenCLIVerifyShape(t *testing.T) {
 		ExpectedTests: []string{"*"},
 	}
 	in := verify.Input{
-		Task:        task,
-		GateMode:    "enforce",
-		Difficulty:  "easy",
-		DiffEmpty:   true,
-		WorkPresent: false,
-		Commands:    []string{"*"},
+		Task:         task,
+		GateMode:     "enforce",
+		AllowNoRigor: true,
+		Difficulty:   "easy",
+		DiffEmpty:    true,
+		WorkPresent:  false,
+		Commands:     []string{"*"},
 		RunCommand: func(string) verify.CommandOutcome {
 			return verify.CommandOutcome{
 				ExitCode: -1,

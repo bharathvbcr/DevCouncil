@@ -148,14 +148,14 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	// ParseSandbox before calling Run.
 	meta.Sandbox = SandboxLocal
 	var sandboxInitErr error
-	if in.Sandbox == SandboxSeatbeltRO || in.Sandbox == SandboxBwrapRO || in.Sandbox == SandboxReadOnly {
-		if resolved, err := ParseSandbox(in.Sandbox); err == nil {
+	if trimmedSandbox := strings.TrimSpace(in.Sandbox); trimmedSandbox != "" {
+		if resolved, err := ParseSandbox(trimmedSandbox); err == nil {
 			meta.Sandbox = resolved
 		} else {
-			meta.Sandbox = in.Sandbox
+			meta.Sandbox = trimmedSandbox
 			sandboxInitErr = err
 		}
-		if in.RunCommand == nil && in.Root != "" {
+		if sandboxInitErr == nil && (meta.Sandbox == SandboxSeatbeltRO || meta.Sandbox == SandboxBwrapRO) && in.RunCommand == nil && in.Root != "" {
 			in.RunCommand = RunSandboxedCommandWithEnv(ctx, in.Root, in.EnvPolicy)
 		}
 	}
@@ -194,8 +194,9 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	// One judge for the three scope detectors: each changed path is asked of the
 	// filesystem once for the whole run, not once per detector.
 	judge := policy.NewScopeJudge(in.Root)
+	binaryFiles := mergeBinaryFiles(in.BinaryFiles, parseBinaryDiffPaths(in.DiffContent))
 	gaps = append(gaps, DetectPlannedFileGapsWith(judge, taskID, planned, in.ChangedFiles)...)
-	gaps = append(gaps, DetectOrphanDiffGapsWith(judge, taskID, planned, in.ChangedFiles, in.AddedFiles)...)
+	gaps = append(gaps, DetectOrphanDiffGapsWith(judge, taskID, planned, in.ChangedFiles, in.AddedFiles, binaryFiles)...)
 	gaps = append(gaps, DetectDependencyRiskGapsWith(judge, taskID, planned, in.ChangedFiles)...)
 	if in.GitErr != nil {
 		gaps = append(gaps, gitStateGap(taskID, in.GitErr))
@@ -229,8 +230,9 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 			commands = in.Task.AllowedCommands
 		}
 	}
-	commandGaps, commandRecords := runVerificationCommands(taskID, commands, in.RunCommand)
-	if sandboxInitErr != nil && len(commands) == 0 {
+	var commandGaps []Gap
+	var commandRecords []CommandRecord
+	if sandboxInitErr != nil {
 		commandGaps = append(commandGaps, Gap{
 			ID:             StableGapID(taskID, "ORACLE-SANDBOX-UNAVAILABLE"),
 			Severity:       "critical",
@@ -241,6 +243,8 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 			RecommendedFix: "Install and enable the OS read-only verification sandbox (`bwrap` with user/mount namespaces on Linux, or `/usr/bin/sandbox-exec` on macOS) before re-running verification.",
 			Blocking:       true,
 		})
+	} else {
+		commandGaps, commandRecords = runVerificationCommands(taskID, commands, in.RunCommand)
 	}
 	if oracleSnap != nil {
 		if oracleGaps := VerifyOracleSnapshot(taskID, in.Root, *oracleSnap); len(oracleGaps) > 0 {
@@ -293,10 +297,11 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	// Tool state the secret gate could not read as text, named whether or not
 	// the gate ran on the rest of it.
 	meta.DegradedReasons = append(meta.DegradedReasons, in.ToolStateUnscanned...)
-	if rigor.unavailable && !in.AllowNoRigor && modeEnforces(in.GateMode) {
-		// The secret and stub scans never ran. In enforce that is not a pass;
-		// the operator opts out explicitly, or installs dcverify.
-		meta.DegradedReasons = append(meta.DegradedReasons, rigor.skippedReason)
+	if rigor.unavailable && !in.AllowNoRigor && !verificationSkipped(in.GateMode) {
+		// The secret and stub scans never ran. In advisory, warn, and enforce
+		// modes that is a hard-safety block; the operator opts out explicitly
+		// via AllowNoRigor, or installs dcverify.
+		gaps = append(gaps, missingRigorGap(taskID, rigor.skippedReason))
 	}
 
 	// Lappi, admission only: it may append advisory, non-blocking gaps and
@@ -551,8 +556,11 @@ type GitState struct {
 	Changed []string
 	// Added holds newly added or untracked non-tool-state paths in Changed.
 	Added map[string]struct{}
-	Diff  string
-	Empty bool
+	// BinaryFiles holds non-tool-state paths marked binary by looksBinary or
+	// `Binary files ... differ` headers in Diff.
+	BinaryFiles map[string]struct{}
+	Diff        string
+	Empty       bool
 	// MovedGitlinks is every submodule gitlink the change adds, deletes, moves
 	// or retypes, tool-state paths included. The diff shows a move as one
 	// `Subproject commit` line, so nothing in Diff says what the submodule's
@@ -754,17 +762,19 @@ func CollectGitStateReport(ctx context.Context, root string) (state GitState, er
 			return GitState{}, diffTooLargeError{}
 		}
 	}
-	diff, err = attachMissingDiffBytes(ctx, git, root, changed, tracked, dirty, diff)
+	var binaryFiles map[string]struct{}
+	diff, binaryFiles, err = attachMissingDiffBytes(ctx, git, root, changed, tracked, dirty, diff)
 	if err != nil {
 		return GitState{}, err
 	}
+	binaryFiles = mergeBinaryFiles(binaryFiles, parseBinaryDiffPaths(diff))
 	toolState, err := collectToolState(ctx, git, rootFS, untrackedNames, headless)
 	if err != nil {
 		return GitState{}, err
 	}
 	state.ToolStateDiff, state.ToolStateIndexDiff = toolState.Diff, toolState.IndexDiff
 	state.ToolStateBinaryPaths, state.ToolStateUnscanned = toolState.BinaryPaths, toolState.Unscanned
-	state.Changed, state.Added, state.Diff = changed, addedSet, diff
+	state.Changed, state.Added, state.BinaryFiles, state.Diff = changed, addedSet, binaryFiles, diff
 	state.Empty = len(changed) == 0 && strings.TrimSpace(diff) == ""
 	return state, nil
 }
@@ -1222,10 +1232,25 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 	return result, gaps, nil
 }
 
-// AllowNoRigorEnv is the explicit opt-out for an enforce run without dcverify:
-// set to 1, true or yes, a run whose secret and stub scans cannot run is not
-// degraded for that alone. It exists for repositories that have chosen to
-// verify without the rigor component; the report still says rigor was skipped.
+func mergeBinaryFiles(a, b map[string]struct{}) map[string]struct{} {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(a)+len(b))
+	for k := range a {
+		out[k] = struct{}{}
+	}
+	for k := range b {
+		out[k] = struct{}{}
+	}
+	return out
+}
+
+// AllowNoRigorEnv is the explicit opt-out for running active verification modes
+// without dcverify: set to 1, true or yes, a run whose secret and stub scans
+// cannot run is not blocked for that alone. It exists for repositories that
+// have chosen to verify without the rigor component; the report still says
+// rigor was skipped.
 const AllowNoRigorEnv = "DEVCOUNCIL_ALLOW_NO_DCVERIFY"
 
 func allowNoRigor() bool {

@@ -78,19 +78,26 @@ func TestAdvisoryDoesNotHideAFailingCommand(t *testing.T) {
 }
 
 func TestEnforceWithoutDcverifyIsDegradedNotVerified(t *testing.T) {
-	in := verificationInput(func(string) verify.CommandOutcome { return verify.CommandOutcome{} })
-	gaps, meta := verify.Run(context.Background(), in)
-	result := verify.ToMCP(in.Task.ID, gaps, meta)
-	if result.Passed || result.Status != "degraded" || len(result.DegradedReasons) == 0 {
-		t.Fatalf("scans never ran, yet: %+v", result)
-	}
-	in.AllowNoRigor = true
-	gaps, meta = verify.Run(context.Background(), in)
-	if result = verify.ToMCP(in.Task.ID, gaps, meta); !result.Passed || result.Status != "verified" {
-		t.Fatalf("explicit opt-out must restore the old verdict: %+v", result)
-	}
-	if result.RigorSkippedReason == "" {
-		t.Fatal("the opt-out must still say rigor was skipped")
+	for _, mode := range []string{"enforce", "advisory", "warn"} {
+		in := verificationInput(func(string) verify.CommandOutcome { return verify.CommandOutcome{} })
+		in.GateMode = mode
+		gaps, meta := verify.Run(context.Background(), in)
+		result := verify.ToMCP(in.Task.ID, gaps, meta)
+		got := gapsByType(gaps)["rigor_check_unavailable"]
+		if result.Passed || result.Status != "blocked" || len(got) != 1 || !got[0].Blocking {
+			t.Fatalf("%s: scans never ran, yet: %+v gaps=%+v", mode, result, gaps)
+		}
+		if len(result.BlockingGaps) != 1 || result.BlockingGaps[0].GapType != "rigor_check_unavailable" {
+			t.Fatalf("%s: expected blocking rigor_check_unavailable gap in MCP payload, got %+v", mode, result.BlockingGaps)
+		}
+		in.AllowNoRigor = true
+		gaps, meta = verify.Run(context.Background(), in)
+		if result = verify.ToMCP(in.Task.ID, gaps, meta); !result.Passed || result.Status != "verified" {
+			t.Fatalf("%s: explicit opt-out must restore verified verdict: %+v", mode, result)
+		}
+		if result.RigorSkippedReason == "" {
+			t.Fatalf("%s: the opt-out must still say rigor was skipped", mode)
+		}
 	}
 }
 

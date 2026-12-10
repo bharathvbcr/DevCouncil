@@ -48,9 +48,9 @@ const binaryProbeBytes = 8192
 // the root, or cannot be read fails the whole read — a gap, not a skip, and
 // not a partial diff that looks complete. Secret paths are included; the
 // host withholds their values when it builds gap evidence.
-func attachMissingDiffBytes(ctx context.Context, git *proc.GitSession, root string, changed []string, tracked map[string]struct{}, dirty []string, diff string) (out string, err error) {
+func attachMissingDiffBytes(ctx context.Context, git *proc.GitSession, root string, changed []string, tracked map[string]struct{}, dirty []string, diff string) (out string, binaryFiles map[string]struct{}, err error) {
 	if len(changed) == 0 {
-		return diff, nil
+		return diff, nil, nil
 	}
 	isDirty := make(map[string]struct{}, len(dirty))
 	for _, path := range dirty {
@@ -70,17 +70,17 @@ func attachMissingDiffBytes(ctx context.Context, git *proc.GitSession, root stri
 		missing = append(missing, path)
 	}
 	if len(missing) == 0 {
-		return diff, nil
+		return diff, nil, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if len(diff) > gitDiffLimit {
-		return "", diffTooLargeError{}
+		return "", nil, diffTooLargeError{}
 	}
 	rootFS, err := os.OpenRoot(root)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	defer func() { err = errors.Join(err, rootFS.Close()) }()
 	var b strings.Builder
@@ -88,18 +88,22 @@ func attachMissingDiffBytes(ctx context.Context, git *proc.GitSession, root stri
 	if diff != "" && !strings.HasSuffix(diff, "\n") {
 		b.WriteByte('\n')
 	}
+	binaryFiles = map[string]struct{}{}
 	for _, path := range missing {
 		if err = ctx.Err(); err != nil {
-			return "", err
+			return "", nil, err
 		}
-		if err = appendMissingPath(ctx, git, rootFS, path, &b, present); err != nil {
-			return "", err
+		if err = appendMissingPath(ctx, git, rootFS, path, &b, present, binaryFiles); err != nil {
+			return "", nil, err
 		}
 	}
-	return b.String(), nil
+	if len(binaryFiles) == 0 {
+		binaryFiles = nil
+	}
+	return b.String(), binaryFiles, nil
 }
 
-func appendMissingPath(ctx context.Context, git *proc.GitSession, rootFS *os.Root, path string, b *strings.Builder, present map[string]struct{}) error {
+func appendMissingPath(ctx context.Context, git *proc.GitSession, rootFS *os.Root, path string, b *strings.Builder, present, binaryFiles map[string]struct{}) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -132,8 +136,12 @@ func appendMissingPath(ctx context.Context, git *proc.GitSession, rootFS *os.Roo
 			if _, ok := present[file]; ok {
 				continue
 			}
-			if _, err := appendRegularFile(ctx, rootFS, file, b); err != nil {
+			binary, err := appendRegularFile(ctx, rootFS, file, b)
+			if err != nil {
 				return err
+			}
+			if binary && binaryFiles != nil {
+				binaryFiles[file] = struct{}{}
 			}
 			present[file] = struct{}{}
 		}
@@ -154,8 +162,14 @@ func appendMissingPath(ctx context.Context, git *proc.GitSession, rootFS *os.Roo
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("cannot include %s: not a regular file", path)
 	}
-	_, err = appendRegularFile(ctx, rootFS, path, b)
-	return err
+	binary, err := appendRegularFile(ctx, rootFS, path, b)
+	if err != nil {
+		return err
+	}
+	if binary && binaryFiles != nil {
+		binaryFiles[path] = struct{}{}
+	}
+	return nil
 }
 
 // appendRegularFile adds the synthetic diff of one regular file, and reports
@@ -363,4 +377,128 @@ func syntheticDiff(rel string, raw []byte, markBinary bool) string {
 		out = append(out, "+"+line)
 	}
 	return strings.Join(out, "\n")
+}
+
+// parseBinaryDiffPaths extracts destination paths from `Binary files ... differ`
+// headers in a unified diff. Only header lines preceding any `@@ ` hunk marker
+// in each `diff --git` section are inspected so added source lines containing
+// the phrase are never misclassified as binary files.
+func parseBinaryDiffPaths(diff string) map[string]struct{} {
+	if strings.TrimSpace(diff) == "" {
+		return nil
+	}
+	var out map[string]struct{}
+	for _, sec := range diffSections(diff) {
+		for _, line := range strings.Split(sec, "\n") {
+			line = strings.TrimSuffix(line, "\r")
+			if strings.HasPrefix(line, "@@ ") {
+				break
+			}
+			if !strings.HasPrefix(line, "Binary files ") || !strings.HasSuffix(line, " differ") {
+				continue
+			}
+			path := extractBinaryDifferPath(line)
+			if path == "" {
+				continue
+			}
+			if out == nil {
+				out = map[string]struct{}{}
+			}
+			out[path] = struct{}{}
+		}
+	}
+	return out
+}
+
+func extractBinaryDifferPath(line string) string {
+	body := strings.TrimPrefix(line, "Binary files ")
+	body = strings.TrimSuffix(body, " differ")
+	if strings.HasSuffix(body, " and /dev/null") {
+		return ""
+	}
+	var dst string
+	switch {
+	case strings.HasPrefix(body, "/dev/null and "):
+		dst = strings.TrimPrefix(body, "/dev/null and ")
+	case strings.HasPrefix(body, "\""):
+		// C-quoted source path: advance past the closing unescaped quote.
+		end := -1
+		for i := 1; i < len(body); i++ {
+			if body[i] == '\\' && i+1 < len(body) {
+				i++
+				continue
+			}
+			if body[i] == '"' {
+				end = i
+				break
+			}
+		}
+		if end < 0 || !strings.HasPrefix(body[end+1:], " and ") {
+			return ""
+		}
+		dst = body[end+1+len(" and "):]
+	default:
+		if idx := strings.LastIndex(body, " and \"b/"); idx >= 0 {
+			dst = body[idx+len(" and "):]
+		} else if idx := strings.LastIndex(body, " and b/"); idx >= 0 {
+			dst = body[idx+len(" and "):]
+		} else {
+			return ""
+		}
+	}
+	if dst == "/dev/null" {
+		return ""
+	}
+	unquoted := unquoteDiffPath(dst)
+	if !strings.HasPrefix(unquoted, "b/") {
+		return ""
+	}
+	return strings.TrimPrefix(unquoted, "b/")
+}
+
+// unquoteDiffPath is the inverse of quoteDiffPath for git C-quoted diff paths.
+func unquoteDiffPath(raw string) string {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return raw
+	}
+	inner := raw[1 : len(raw)-1]
+	var out []byte
+	for i := 0; i < len(inner); i++ {
+		if inner[i] != '\\' || i+1 >= len(inner) {
+			out = append(out, inner[i])
+			continue
+		}
+		i++
+		switch inner[i] {
+		case 'a':
+			out = append(out, '\a')
+		case 'b':
+			out = append(out, '\b')
+		case 't':
+			out = append(out, '\t')
+		case 'n':
+			out = append(out, '\n')
+		case 'v':
+			out = append(out, '\v')
+		case 'f':
+			out = append(out, '\f')
+		case 'r':
+			out = append(out, '\r')
+		case '"':
+			out = append(out, '"')
+		case '\\':
+			out = append(out, '\\')
+		default:
+			if inner[i] >= '0' && inner[i] <= '7' && i+2 < len(inner) &&
+				inner[i+1] >= '0' && inner[i+1] <= '7' &&
+				inner[i+2] >= '0' && inner[i+2] <= '7' {
+				val := (inner[i]-'0')*64 + (inner[i+1]-'0')*8 + (inner[i+2] - '0')
+				out = append(out, val)
+				i += 2
+			} else {
+				out = append(out, inner[i])
+			}
+		}
+	}
+	return string(out)
 }

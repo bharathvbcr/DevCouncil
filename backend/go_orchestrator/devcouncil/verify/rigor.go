@@ -112,6 +112,26 @@ func rigorSkipped(reason, coverageReason string) rigorOutcome {
 	}
 }
 
+// missingRigorGap reports that dcverify was not configured in an active
+// verification mode without AllowNoRigor. Blocking and hard-safety
+// (gating.IsHardSafetyGap): advisory, warn, and enforce modes must not approve
+// an unscanned change when the credential scanner and stub detector never ran.
+func missingRigorGap(taskID, skippedReason string) Gap {
+	return Gap{
+		ID:       StableGapID(taskID, "RIGOR"),
+		Severity: "high",
+		GapType:  "rigor_check_unavailable",
+		TaskID:   taskID,
+		Description: "The rigor gates (stub detection, secret scanning, diff coverage) " +
+			"did not run: " + skippedReason,
+		Evidence: []string{skippedReason},
+		RecommendedFix: "Install dcverify with `devcouncil install --only=dcverify` or point " +
+			dcverify.BinaryEnv + " at a build, then re-verify (or set " + AllowNoRigorEnv +
+			"=1 to explicitly opt out).",
+		Blocking: true,
+	}
+}
+
 // runRigorGates is the diff's rigor pass, then the secret scan of tool state.
 //
 // Tool state is the only thing the second pass reads, and the secret gate the

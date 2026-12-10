@@ -26,7 +26,7 @@ func TestAdvCancelledSupplementalReadReturnsTheCancel(t *testing.T) {
 	}
 	defer func() { _ = rootFS.Close() }()
 	var b strings.Builder
-	err = appendMissingPath(ctx, nil, rootFS, "f.rs", &b, map[string]struct{}{})
+	err = appendMissingPath(ctx, nil, rootFS, "f.rs", &b, map[string]struct{}{}, nil)
 	if strings.Contains(b.String(), key) {
 		t.Fatal("cancelled supplemental read returned a diff containing the credential")
 	}
