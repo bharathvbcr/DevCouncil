@@ -3350,13 +3350,8 @@ fn a_named_go_receiver_binds_its_type_and_an_anonymous_one_does_not() {
     );
 }
 
-/// Only a bare identifier before `from` is a default binding.
-///
-/// The guard sits on the *brace-less* import path, so the discriminating
-/// shape is a modified default import: `import type Foo from 'm'` has no
-/// braces, and its pre-`from` text is two words. Collapsed to `||`, that
-/// whole string becomes the module's alias and every reference resolved
-/// through it looks for a binding named `type Foo` that no symbol has.
+/// Type-only and value default imports both extract their bound identifier
+/// from the `import_clause` AST node rather than slicing raw text before `from`.
 #[test]
 fn a_multi_word_import_clause_is_not_an_alias() {
     let extraction = extract_treesitter(
@@ -3374,9 +3369,9 @@ fn a_multi_word_import_clause_is_not_an_alias() {
             .clone()
     };
     assert_eq!(
-        alias_of("m"),
-        None,
-        "`type Foo` is not a single default binding and must not become an alias"
+        alias_of("m").as_deref(),
+        Some("Foo"),
+        "`import type Foo from 'm'` binds the default identifier `Foo` via its AST clause"
     );
     assert_eq!(
         alias_of("pkg").as_deref(),
