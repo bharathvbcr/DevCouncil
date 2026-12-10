@@ -266,10 +266,13 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
             (false, true) => ParseOutcome::Failed {
                 reason: format!("no linked tree-sitter grammar for {lang}"),
             },
+            // `Skipped`, not `Failed`, so the extraction cache admits it; the
+            // reason's prefix is what tells it apart from a deliberate skip.
+            // See `Extraction::is_declarationless_format`.
             (false, false) => ParseOutcome::Skipped {
                 reason: format!(
-                    "{lang} is a prose/data format with no declarations to parse; \
-                     indexed as a File node"
+                    "{}{lang}; indexed as a File node",
+                    crate::model::DECLARATIONLESS_FORMAT_PREFIX
                 ),
             },
         },

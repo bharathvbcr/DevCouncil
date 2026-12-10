@@ -1855,6 +1855,18 @@ pub const JAVA_RECORD_SIGNATURE: &str = "record";
 /// parse-budget overrun. See [`Extraction::is_budget_refusal`].
 pub const BUDGET_REFUSAL_PREFIX: &str = "parse budget exceeded: ";
 
+/// The leading words of the `ParseOutcome::Skipped` reason a prose or data file
+/// (Markdown, JSON, YAML, config, HTML) reports: a format with no grammar and
+/// no declarations to find. See [`Extraction::is_declarationless_format`].
+///
+/// A reason prefix for the reason [`BUDGET_REFUSAL_PREFIX`] is one:
+/// `ParseOutcome` is a serialized shape and a new variant would be a schema
+/// change, and these files share their `Skipped` + `NotApplicable` pair with a
+/// deliberate decision not to parse a file (a minified bundle, an Android
+/// manifest), which *is* an inventory entry.
+pub const DECLARATIONLESS_FORMAT_PREFIX: &str =
+    "a prose/data format with no declarations to parse: ";
+
 /// Most call sites recorded for one file in a language that has no call
 /// extractor. Past this the list is a prefix and the file says how many were
 /// dropped, in [`CALLS_DROPPED_PREFIX`].
@@ -3135,6 +3147,24 @@ impl Extraction {
     pub fn is_parse_failure(&self) -> bool {
         matches!(self.parse_outcome, ParseOutcome::Failed { .. })
             && !matches!(self.engine, ExtractionEngine::NotApplicable { .. })
+    }
+
+    /// Whether this is a prose or data file that no grammar was ever expected
+    /// to read — a file with no declarations to find, as opposed to a file
+    /// whose declarations nobody looked for.
+    ///
+    /// Such a file once reported `Failed` and is excluded from
+    /// [`Self::is_parse_failure`] by its `NotApplicable` engine. It now reports
+    /// `Skipped`, so the extraction cache admits it, and this is what keeps it
+    /// out of the coverage inventory's `not_parsed` entries, which a deliberate
+    /// decision not to parse a source file still lands in.
+    pub fn is_declarationless_format(&self) -> bool {
+        matches!(self.engine, ExtractionEngine::NotApplicable { .. })
+            && matches!(
+                &self.parse_outcome,
+                ParseOutcome::Skipped { reason }
+                    if reason.starts_with(DECLARATIONLESS_FORMAT_PREFIX)
+            )
     }
 
     /// Whether this file was refused because it ran out of parse budget, as

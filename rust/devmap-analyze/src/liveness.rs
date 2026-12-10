@@ -2634,6 +2634,12 @@ pub fn extraction_gaps(extractions: &[Extraction]) -> Vec<ExtractionGapEntry> {
             )
         } else if let ParseOutcome::Fallback { reason } = &ext.parse_outcome {
             (ExtractionGap::PatternRecovered, reason.clone())
+        } else if ext.is_declarationless_format() {
+            // Prose or data: a file with no declarations to find. It reports
+            // `Skipped` so the extraction cache admits it, but it is not a file
+            // whose declarations nobody looked for, and listing it would mark
+            // every repository's README as lost coverage.
+            continue;
         } else if let ParseOutcome::Skipped { reason } = &ext.parse_outcome {
             // Before the arm existed this file matched nothing here and fell to
             // the `else { continue }` below — indistinguishable from a `.md`,
