@@ -2112,36 +2112,7 @@ fn with_repo_path_guidance(description: &str) -> String {
 /// `items` means "nothing is there", and they are the fields a client could not
 /// see declared anywhere before.
 fn budgeted_envelope(items: &str) -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "items": {"type": "array", "description": items},
-            "shown": {"type": "integer", "description": "Entries present in `items`."},
-            "hidden": {"type": "integer",
-                "description": "Entries the token budget withheld. Non-zero means this answer is \
-    a prefix, not a set."},
-            "total": {"type": "integer",
-                "description": "What a complete answer would have held: shown + hidden."},
-            "truncated": {"type": "boolean",
-                "description": "True when the budget cut the answer. An empty `items` with \
-    `truncated` false is 'nothing matched'; with it true it is 'nothing fitted'."},
-            "tokens_used": {"type": "integer"},
-            "resolution": {"type": ["string", "object"],
-                "description": "\"Available\", or {\"Unavailable\": {\"reason\": …}} when symbol \
-    resolution could not run for this generation — in which case an empty answer says nothing about \
-    the code."},
-            "walk_incomplete": {"type": ["string", "null"],
-                "description": "Present only when the *producer* stopped early — a depth cap, a \
-    cancellation — as distinct from the budgeter trimming a complete set. Its presence means the \
-    answer is partial by an unknown amount, which `hidden` cannot express."},
-            "note": {"type": ["string", "null"],
-                "description": "Present when a complete answer has something worth reading — for \
-    `deps`, an empty list over a target that has callers, or edges hidden by `min_rung`. It is \
-    information, not a warning: it never means the answer is partial."}
-        },
-        "required": ["items", "shown", "hidden", "total", "truncated", "tokens_used", "resolution"],
-        "additionalProperties": true
-    })
+    devmap_query::contract::budgeted_envelope_schema(items)
 }
 
 /// A ranking tool's output schema, declaring the `scope` a scoped answer
@@ -2173,19 +2144,12 @@ fn with_scope_output(mut schema: Value) -> Value {
 /// the payload.
 fn describe_output(cmd: &str) -> Value {
     let schema = match cmd {
-        "status" => json!({
-            "type": "object",
-            "properties": {
-                "generation_id": {"type": ["integer", "null"],
-                    "description": "Null when no generation has ever been built."},
-                "pending_count": {"type": "integer"},
+        "status" => devmap_query::contract::status_output_schema(
+            json!({
                 "node_count": {"type": "integer",
                     "description": "Zero means the index is not built. That is a different fact \
         from 'the symbol does not exist', and every other tool's empty answer should be read through it."},
                 "edge_count": {"type": "integer"},
-                "is_fresh": {"type": "boolean"},
-                "degraded_reason": {"type": ["string", "null"],
-                    "description": "Why the index is not trustworthy, or null when it is."},
                 "quarantined_count": {"type": "integer",
                     "description": "Files the indexer could not take. Their symbols are absent \
         from every answer without being reported as missing."},
@@ -2209,11 +2173,16 @@ fn describe_output(cmd: &str) -> Value {
                 "ambiguous": {"type": "boolean",
                     "description": "True when more than one repository has a store and this call \
         did not name repo_path. False when repo_path was provided — that path is authoritative."}
-            },
-            "required": ["generation_id", "pending_count", "node_count", "edge_count",
-                "is_fresh", "degraded_reason", "quarantined_count", "coverage_gaps"],
-            "additionalProperties": true
-        }),
+            }),
+            &[
+                "generation_id",
+                "pending_count",
+                "node_count",
+                "edge_count",
+                "quarantined_count",
+                "coverage_gaps",
+            ],
+        ),
         "search" => with_scope_output(budgeted_envelope(
             "Ranked symbol hits: name, file, kind, span and source.",
         )),
@@ -2258,66 +2227,32 @@ re-ranked by personalized PageRank over call edges. Read `truncated` and `walk_i
         "deps" => budgeted_envelope("Outbound edges from the target."),
         "impact" => budgeted_envelope("Symbols that reach the target, walked in reverse."),
         "trace" => budgeted_envelope("Call paths from the origin, or between the two endpoints."),
-        "dead" => {
-            let mut schema = budgeted_envelope(
-                "Dead-symbol reports with per-row confidence and reason: confident vs unconfirmed \
+        "dead" => devmap_query::contract::with_dead_symbol_envelope_fields(budgeted_envelope(
+            "Dead-symbol reports with per-row confidence and reason: confident vs unconfirmed \
 (`only_ambiguous_callers`, unresolved namesake, coverage-capped, `confident_tier_unproven`, \
 `external_supertype`, `object_literal_member`, `exported_unreferenced`); unconfirmed rows carry \
 `evidence`. Read `walk_incomplete` and \
 `excluded` — a partial corpus is a lower bound, and an exempted one is not a clean bill. \
 Candidate list to verify, not a delete list.",
-            );
-            // Declared, not required: all three are `skip_serializing_if` on
-            // `devmap_query::Response`, and their *absence* is itself the
-            // signal — `dead_clusters` absent is "not measured", which an
-            // over-tight schema would turn into a refused correct answer.
-            if let Some(properties) = schema["properties"].as_object_mut() {
-                properties.insert(
-                    "dead_clusters".into(),
-                    json!({"type": "array",
-                        "description": "Strongly connected groups nothing outside reaches: \
-        `cluster_id`, `members` (graph ids, sorted, capped), `size` (the real count, never the \
-        length of `members`), `confidence`, `reason`. Empty means the component pass ran and found \
-        none; absent means it was not measured for this generation."}),
-                );
-                properties.insert(
-                    "dead_clusters_truncated".into(),
-                    json!({"type": "integer",
-                        "description": "Clusters found but not listed because of the producer's \
-        cluster cap. Separate from `hidden`, which counts what the token budget trimmed from `items`."}),
-                );
-                properties.insert(
-                    "excluded".into(),
-                    json!({"type": "object",
-                        "description": "Uncalled symbols the dead list never examined, for this \
-        generation: `not_examined` (spared by visibility — an export or a language default, not \
-        evidence), `exempt` (spared by a recorded reason), and `languages`, one entry per language \
-        with both counts and `by_reason` keyed by reason token. Absent only on an answer that is not \
-        about dead code."}),
-                );
-                properties.insert(
-                    "dead_clusters_incomplete".into(),
-                    json!({"type": "string",
-                        "description": "Why `dead_clusters` is absent when the pass ran and \
-        refused — a graph too large to walk. Never read an absent `dead_clusters` as 'no abandoned \
-        subsystems'."}),
-                );
-            }
-            schema
-        }
+        )),
         "skeleton" => json!({
             "type": "object",
             "properties": {
+                "source_freshness": devmap_query::contract::source_freshness_schema(),
                 "file": {"type": "string"},
                 "presence": {"type": "string",
                     "description": "`indexed`, `empty`, or `not_in_index` — empty and not-in-index are different facts."},
                 "items": {"type": "array",
                     "description": "Signature plus span per definition; `signature_note` is set when the signature was not extracted."},
                 "shown": {"type": "integer"},
+                "hidden": {"type": "integer",
+                    "description": "Definitions withheld by the token budget (shown + hidden == total)."},
                 "total": {"type": "integer"},
-                "truncated": {"type": "boolean"}
+                "truncated": {"type": "boolean"},
+                "walk_incomplete": {"type": ["string", "null"],
+                    "description": "Present only when the producer stopped early — distinct from budget truncation."}
             },
-            "required": ["file", "presence", "items", "shown", "total", "truncated"],
+            "required": ["source_freshness", "file", "presence", "items", "shown", "hidden", "total", "truncated"],
             "additionalProperties": true
         }),
         "neighbors" => json!({
@@ -2345,38 +2280,7 @@ Candidate list to verify, not a delete list.",
             "required": ["groups", "signed_symbols", "unsigned_symbols"],
             "additionalProperties": true
         }),
-        "preview" => json!({
-            "type": "object",
-            "properties": {
-                "file_path": {"type": "string"},
-                "parse_status": {"type": "string",
-                    "description": "Clean, Partial, Fallback or Failed, from the proposed \
-        buffer's parse."},
-                "delta_available": {"type": "boolean",
-                    "description": "False when the buffer did not parse well enough to diff. The \
-        symbol list below is then not a delta."},
-                "file_is_indexed": {"type": "boolean",
-                    "description": "False means the caller graph has nothing to say about this \
-        file, so an empty `broken_callers` is uninformative."},
-                "compared_against": {"type": "string",
-                    "description": "`disk`, `nothing` (no such file, so every symbol is an \
-        addition) or `unreadable` (the comparison did not happen). The last two license opposite \
-        conclusions and are kept distinct for that reason."},
-                "degraded_reason": {"type": ["string", "null"]},
-                "symbols": {"type": "array"},
-                "bodies_not_compared": {"type": "integer",
-                    "description": "Symbols whose bodies nothing compared. Not found unchanged — \
-        not examined."},
-                "ambiguous_callers": {"type": "integer",
-                    "description": "Call edges below the confidence floor, and so absent from \
-        `broken_callers`. Counted so 'no callers affected' cannot quietly mean 'none we would vouch for'."},
-                "broken_callers": {"type": "object",
-                    "description": "A budgeted envelope of calls this edit would break."}
-            },
-            "required": ["file_path", "parse_status", "delta_available", "file_is_indexed",
-                "compared_against", "symbols", "broken_callers"],
-            "additionalProperties": true
-        }),
+        "preview" => devmap_query::contract::preview_output_schema(false),
         // Fields transcribed from `ExploreReport` in `devmap-query/src/model.rs`;
         // `required` names only what that struct always serializes.
         "explore" => json!({
@@ -2649,7 +2553,8 @@ Candidate list to verify, not a delete list.",
                 "repos_queried": {"type": "integer"},
                 "repos_degraded": {"type": "array",
                     "description": "Repositories not examined, or examined from a stale index."},
-                "walk_incomplete": {"type": "boolean"},
+                "walk_incomplete": {"type": ["string", "null"],
+                    "description": "Present only when one or more workspace repositories could not be examined or a cap stopped the walk; omitted when complete."},
                 "walk_incomplete_reasons": {"type": "array"},
                 "shown": {"type": "integer"},
                 "total": {"type": "integer"},
@@ -2675,7 +2580,7 @@ Candidate list to verify, not a delete list.",
                     "description": "Time spent waiting for another workspace call in this \
         server (one runs at a time). It comes out of the call's time budget."}
             },
-            "required": ["hits", "shown", "total", "truncated", "walk_incomplete",
+            "required": ["hits", "shown", "total", "truncated",
                          "registry_root", "root_confinement", "unavailable", "complete"],
             "additionalProperties": true
         }),
@@ -2694,7 +2599,7 @@ Candidate list to verify, not a delete list.",
                     "description": "Every site that matched, before the budget and the page cap."},
                 "truncated": {"type": "boolean"},
                 "tokens_used": {"type": "integer"},
-                "walk_incomplete": {"type": "string",
+                "walk_incomplete": {"type": ["string", "null"],
                     "description": "Set when the page cap cut the read, so hidden includes sites \
         this page never loaded, or when no generation was available."}
             },
@@ -2728,7 +2633,7 @@ Candidate list to verify, not a delete list.",
                     "description": "Every reference that drifted, before the budget."},
                 "truncated": {"type": "boolean"},
                 "tokens_used": {"type": "integer"},
-                "walk_incomplete": {"type": "string",
+                "walk_incomplete": {"type": ["string", "null"],
                     "description": "Set when anything was not checked for a reason other than the \
         deliberate skips: a cap, an unreadable document or target, a line too long to scan, or no \
         generation. An empty findings list is clean only when this is absent."}
@@ -2742,51 +2647,12 @@ Candidate list to verify, not a delete list.",
     with_repository_output(schema)
 }
 
-fn repository_output_schema() -> Value {
-    json!({
-        "type": "object",
-        "description": "Which repository this answer was read from. Check `root` before trusting \
-    the payload — one MCP process is shared across workspace tabs.",
-        "properties": {
-            "root": {"type": "string"},
-            "store": {"type": "string"},
-            "resolved_from": {"type": "string"}
-        }
-    })
-}
-
-fn with_repository_output(mut schema: Value) -> Value {
-    let Some(object) = schema.as_object_mut() else {
-        return schema;
-    };
-    if let Some(properties) = object.get_mut("properties").and_then(Value::as_object_mut) {
-        properties.insert("repository".into(), repository_output_schema());
-    }
-    match object.get_mut("required") {
-        Some(Value::Array(required)) => {
-            if !required
-                .iter()
-                .any(|value| value.as_str() == Some("repository"))
-            {
-                required.push(json!("repository"));
-            }
-        }
-        _ => {
-            object.insert("required".into(), json!(["repository"]));
-        }
-    }
-    schema
+fn with_repository_output(schema: Value) -> Value {
+    devmap_query::contract::with_repository_output(schema)
 }
 
 /// Why `value` does not satisfy the `outputSchema` `tool` published, if it does
 /// not.
-///
-/// Deliberately narrow: it implements `type`, `required` and per-property
-/// `type`, which is the entire vocabulary [`describe_output`] uses — and it
-/// **refuses a schema that uses anything else** rather than passing it. A
-/// validator that silently skips the keyword it does not know reports a
-/// check that never ran as a check that passed, which is the one failure this
-/// repository will not accept from a checker.
 pub fn structured_content_violation(tool: &str, value: &Value) -> Option<String> {
     let Some((_, cmd)) = TOOLS.iter().find(|(name, _)| *name == tool) else {
         return Some(format!(
@@ -2795,103 +2661,7 @@ this against; a result cannot be reported as conforming to a schema that does no
         ));
     };
     let schema = describe_output(cmd);
-    let object = schema.as_object()?;
-
-    const UNDERSTOOD: &[&str] = &[
-        "type",
-        "properties",
-        "required",
-        "additionalProperties",
-        "description",
-    ];
-    if let Some(unknown) = object
-        .keys()
-        .find(|key| !UNDERSTOOD.contains(&key.as_str()))
-    {
-        return Some(format!(
-            "{tool}'s outputSchema uses '{unknown}', which this checker does not implement — so \
-the result was not checked, and an unchecked result must not be reported as a conforming one"
-        ));
-    }
-
-    if let Some(fault) = type_violation("the result", object.get("type"), value) {
-        return Some(format!("{tool}: {fault}"));
-    }
-    let Some(members) = value.as_object() else {
-        return Some(format!(
-            "{tool}: the schema declares an object and the result is {}",
-            kind_of(value)
-        ));
-    };
-    for required in object
-        .get("required")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-    {
-        let Some(required) = required.as_str() else {
-            return Some(format!("{tool}: a non-string entry in `required`"));
-        };
-        if !members.contains_key(required) {
-            return Some(format!("{tool}: required field '{required}' is absent"));
-        }
-    }
-    for (property, rules) in object
-        .get("properties")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-    {
-        let Some(present) = members.get(property) else {
-            continue;
-        };
-        if let Some(fault) = type_violation(property, rules.get("type"), present) {
-            return Some(format!("{tool}: {fault}"));
-        }
-    }
-    None
-}
-
-/// Whether `value` matches a `type` keyword that is a name or a list of names.
-///
-/// A `type` this function does not recognise is a violation, not a pass, for the
-/// same reason the keyword check above is: an unrecognised constraint is an
-/// unchecked one.
-fn type_violation(what: &str, declared: Option<&Value>, value: &Value) -> Option<String> {
-    let declared = declared?;
-    let names: Vec<&str> = match declared {
-        Value::String(name) => vec![name.as_str()],
-        Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
-        other => return Some(format!("{what}: `type` is {}, not a name", kind_of(other))),
-    };
-    if names.is_empty() {
-        return Some(format!("{what}: `type` names nothing"));
-    }
-    for name in &names {
-        let matched = match *name {
-            "object" => value.is_object(),
-            "array" => value.is_array(),
-            "string" => value.is_string(),
-            "boolean" => value.is_boolean(),
-            "null" => value.is_null(),
-            "integer" => value.is_i64() || value.is_u64(),
-            "number" => value.is_number(),
-            unknown => {
-                return Some(format!(
-                    "{what}: `type: {unknown}` is not a type this checker implements, so nothing \
-was checked"
-                ));
-            }
-        };
-        if matched {
-            return None;
-        }
-    }
-    Some(format!(
-        "{what} is {}, and the schema allows only {}",
-        kind_of(value),
-        names.join(" or ")
-    ))
+    devmap_query::contract::validate_output_against_schema(tool, &schema, value)
 }
 
 pub fn tool_specs() -> Vec<Value> {

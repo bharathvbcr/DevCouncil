@@ -1673,6 +1673,18 @@ pub(crate) fn dispatch_with_stacked(
     match request.command {
         IpcCommand::Status => {
             let status = store.status("daemon")?;
+            let degraded_reason = daemon_status_reason(store, &status, unapplied)?;
+            let search_index_damaged = store.search_index_damage()?.is_some();
+            let schema_outdated = false;
+            let rebuild_reason =
+                crate::rebuild_required_reason(degraded_reason.as_deref(), schema_outdated);
+            let rebuild_required = rebuild_reason.is_some();
+            let query_ready = status.latest_generation.is_some() && !search_index_damaged;
+            let source_freshness = devmap_query::contract::status_source_freshness(
+                status.source_freshness,
+                status.latest_generation,
+                degraded_reason.clone(),
+            );
             Ok(json!({
                 "generation_id": status.latest_generation,
                 "pending_count": status.pending_count,
@@ -1683,9 +1695,17 @@ pub(crate) fn dispatch_with_stacked(
                 // a daemon that reported `index_is_fresh` alone reported an
                 // empty queue as a current index. See `UnappliedEdits`.
                 "is_fresh": daemon_index_is_fresh(&status, unapplied),
-                "source_freshness": status.source_freshness,
+                "query_ready": query_ready,
+                "rebuild_required": rebuild_required,
+                "rebuild_reason": rebuild_reason,
+                "schema_outdated": schema_outdated,
+                "schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+                "expected_schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+                "host_contract_version": devmap_query::contract::HOST_CONTRACT_VERSION,
+                "source_freshness": source_freshness,
+                "source_freshness_verified": status.source_freshness,
                 "analyzer_freshness": status.analyzer_freshness,
-                "degraded_reason": daemon_status_reason(store, &status, unapplied)?,
+                "degraded_reason": degraded_reason,
                 // The commit this generation was built from, or `"unavailable"`
                 // when git could not say; `null` with no generation.
                 "head_sha": status.head_sha,
