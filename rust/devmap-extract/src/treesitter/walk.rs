@@ -262,7 +262,7 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
             (false, true) => ParseOutcome::Failed {
                 reason: format!("no linked tree-sitter grammar for {lang}"),
             },
-            (false, false) => ParseOutcome::Failed {
+            (false, false) => ParseOutcome::Skipped {
                 reason: format!(
                     "{lang} is a prose/data format with no declarations to parse; \
                      indexed as a File node"
