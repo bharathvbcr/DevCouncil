@@ -93,12 +93,15 @@ func TestSettingsDuplicateKeysAndForeignKeys(t *testing.T) {
 		t.Fatal("expected duplicate key error")
 	}
 
-	// Unknown policy.*/grants.* keys refused.
+	// Unknown policy.*/grants.* and malformed harness.posture.* keys refused.
 	if _, err := LoadSettings(writeCfg("policy.typo.mode: enforce\n")); err == nil {
 		t.Fatal("expected unknown policy.* key error")
 	}
 	if _, err := LoadSettings(writeCfg("grants.typo: true\n")); err == nil {
 		t.Fatal("expected unknown grants.* key error")
+	}
+	if _, err := LoadSettings(writeCfg("harness:\n  posture:\n    typo: strict\n")); err == nil {
+		t.Fatal("expected malformed harness.posture.* key error")
 	}
 
 	// Foreign keys (including Manvi-owned harness.* keys) are ignored.
@@ -109,6 +112,13 @@ func TestSettingsDuplicateKeysAndForeignKeys(t *testing.T) {
 	}
 	if p, _ := s.Posture(); p != PostureStrict {
 		t.Fatalf("posture = %q, want strict", p)
+	}
+}
+
+func TestNewRejectsTypedNilPolicySettings(t *testing.T) {
+	var nilSettings *Settings
+	if _, err := New(nilSettings, t.TempDir(), nil); err == nil {
+		t.Fatal("expected error for typed-nil PolicySettings")
 	}
 }
 

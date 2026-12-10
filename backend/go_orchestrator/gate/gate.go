@@ -9,6 +9,7 @@ package gate
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 	"time"
 
@@ -97,9 +98,22 @@ type tally struct {
 	total, clean, granted, demoted, widened, denied, degraded int
 }
 
+func isNilPolicySettings(settings PolicySettings) bool {
+	if settings == nil {
+		return true
+	}
+	v := reflect.ValueOf(settings)
+	switch v.Kind() {
+	case reflect.Ptr, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
 // New builds a gate from policy settings.
 func New(settings PolicySettings, root string, subsystems policy.SubsystemMap) (*Gate, error) {
-	if settings == nil {
+	if isNilPolicySettings(settings) {
 		return nil, errors.New("gate: policy settings must not be nil")
 	}
 	p, err := grantPolicyFrom(settings)

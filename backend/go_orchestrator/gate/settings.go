@@ -248,7 +248,8 @@ func (s *Settings) LoadConfigFile(path string) (bool, error) {
 // isGateOwnedNamespace reports whether key belongs to a namespace owned by the
 // 12-key gate contract. policy.* and grants.* are exclusively gate-owned, while
 // harness.* may carry host-specific keys outside harness.posture; bare "harness"
-// with a scalar/flow value (e.g. `harness: {posture: yolo}`) is still refused.
+// with a scalar/flow value (e.g. `harness: {posture: yolo}`) and malformed
+// descendants under `harness.posture.*` are still refused.
 func isGateOwnedNamespace(key string) bool {
 	if key == "policy" || strings.HasPrefix(key, "policy.") {
 		return true
@@ -256,7 +257,7 @@ func isGateOwnedNamespace(key string) bool {
 	if key == "grants" || strings.HasPrefix(key, "grants.") {
 		return true
 	}
-	return key == "harness"
+	return key == "harness" || strings.HasPrefix(key, KeyHarnessPosture+".")
 }
 
 func (s *Settings) loadLayer(layer configfile.ConfigLayer, repositoryScope bool) error {
