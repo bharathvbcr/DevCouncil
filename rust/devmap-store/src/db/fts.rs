@@ -397,15 +397,69 @@ impl Store {
         let fts_conn = &guard.as_ref().expect("fts_conn initialized above").conn;
         f(fts_conn, &label).map_err(|e| classify_fts_error(&label, e))
     }
+}
 
-    /// Query `nodes_fts` in the sidecar for `(rowid, bm25_score)` matching
-    /// `match_query`, ordered by `bm25(nodes_fts), rowid`.
-    pub(super) fn fts_match_ranked(
-        &self,
-        primary_conn: &Connection,
-        match_query: &str,
-    ) -> Result<Vec<(i64, f64)>> {
-        self.with_fts_read(primary_conn, |fts_conn, _label| {
+/// An active read-only WAL snapshot on `devmap.fts.sqlite`, acquired BEFORE
+/// `devmap.sqlite`'s read snapshot so a concurrent prune (which deletes from
+/// `devmap.sqlite` first and `devmap.fts.sqlite` second) can never remove
+/// `nodes_fts` rows for a generation still visible in `devmap.sqlite`.
+pub(super) struct FtsReadSnapshot<'a> {
+    guard: std::sync::MutexGuard<'a, Option<FtsConn>>,
+    label: String,
+    stored_epoch: String,
+    stored_gen: i64,
+    in_tx: bool,
+}
+
+impl Drop for FtsReadSnapshot<'_> {
+    fn drop(&mut self) {
+        if self.in_tx {
+            if let Some(fts) = self.guard.as_ref() {
+                let _ = fts.conn.execute_batch("ROLLBACK");
+            }
+            self.in_tx = false;
+        }
+    }
+}
+
+impl FtsReadSnapshot<'_> {
+    fn conn(&self) -> &Connection {
+        &self.guard.as_ref().expect("fts_conn initialized").conn
+    }
+
+    pub(super) fn is_lagging_same_epoch(&self, expected_epoch: &str, expected_gen: i64) -> bool {
+        self.stored_epoch == expected_epoch && self.stored_gen < expected_gen
+    }
+
+    pub(super) fn validate_against(&self, expected_epoch: &str, expected_gen: i64) -> Result<()> {
+        if self.stored_epoch != expected_epoch {
+            return Err(fts_damage_error(
+                format!(
+                    "the full-text index sidecar ({}) belongs to a different store \
+                     (sidecar epoch {}, store epoch {expected_epoch})",
+                    self.label, self.stored_epoch
+                ),
+                None,
+            ));
+        }
+        if self.stored_gen < expected_gen {
+            return Err(fts_damage_error(
+                format!(
+                    "the full-text index sidecar ({}) is out of sync with the primary store \
+                     (sidecar generation {}, store generation {expected_gen})",
+                    self.label, self.stored_gen
+                ),
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Query `nodes_fts` in the pinned sidecar snapshot for `(rowid, bm25_score)`
+    /// matching `match_query`, ordered by `bm25(nodes_fts), rowid`.
+    pub(super) fn match_ranked(&self, match_query: &str) -> Result<Vec<(i64, f64)>> {
+        let fts_conn = self.conn();
+        let res = (|| {
             let mut stmt = fts_conn.prepare_cached(
                 "SELECT rowid, bm25(nodes_fts)
                    FROM nodes_fts
@@ -416,17 +470,18 @@ impl Store {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
             })?;
             rows.collect::<Result<Vec<_>>>()
-        })
+        })();
+        res.map_err(|e| classify_fts_error(&self.label, e))
     }
 
-    /// Query `nodes_fts` in the sidecar for `(rowid, name, qualified_name, path)`
-    /// matching `match_query`, ordered by `rowid`.
-    pub(super) fn fts_match_tuples(
+    /// Query `nodes_fts` in the pinned sidecar snapshot for
+    /// `(rowid, name, qualified_name, path)` matching `match_query`, ordered by `rowid`.
+    pub(super) fn match_tuples(
         &self,
-        primary_conn: &Connection,
         match_query: &str,
     ) -> Result<Vec<(i64, String, String, String)>> {
-        self.with_fts_read(primary_conn, |fts_conn, _label| {
+        let fts_conn = self.conn();
+        let res = (|| {
             let mut stmt = fts_conn.prepare_cached(
                 "SELECT rowid, name, qualified_name, path
                    FROM nodes_fts
@@ -442,13 +497,13 @@ impl Store {
                 ))
             })?;
             rows.collect::<Result<Vec<_>>>()
-        })
+        })();
+        res.map_err(|e| classify_fts_error(&self.label, e))
     }
 
-    /// Check whether at least one symbol row of `generation` is present in
-    /// `nodes_fts`. Used by `require_searchable_index` when a search returns 0
-    /// hits so a missing/emptied FTS table is never mistaken for "no matches".
-    pub(super) fn fts_has_any_for_generation(
+    /// Check whether at least one symbol row of `generation` is present in the
+    /// pinned `nodes_fts` snapshot.
+    pub(super) fn has_any_for_generation(
         &self,
         primary_conn: &Connection,
         generation: u32,
@@ -468,7 +523,8 @@ impl Store {
         if payload_ids.is_empty() {
             return Ok(true);
         }
-        self.with_fts_read(primary_conn, |fts_conn, _label| {
+        let fts_conn = self.conn();
+        let res = (|| {
             let mut stmt = fts_conn.prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM nodes_fts WHERE rowid >= ?1 AND rowid < ?2)",
             )?;
@@ -483,7 +539,113 @@ impl Store {
                 }
             }
             Ok(false)
-        })
+        })();
+        res.map_err(|e| classify_fts_error(&self.label, e))
+    }
+}
+
+impl Store {
+    /// Pin a read-only WAL snapshot on `devmap.fts.sqlite` by starting a
+    /// `BEGIN DEFERRED` read transaction and reading `PRAGMA user_version` and
+    /// `fts_meta`. Must be called BEFORE acquiring `devmap.sqlite`'s read
+    /// snapshot so concurrent prunes cannot delete FTS rows visible to the
+    /// primary snapshot.
+    pub(super) fn pin_fts_snapshot(&self) -> Result<FtsReadSnapshot<'_>> {
+        let mut guard = self.fts_conn.lock().map_err(|_| {
+            refusal("FTS sidecar mutex poisoned — refusing to continue (fail-closed)")
+        })?;
+
+        let label = match &self.db_path {
+            Some(db_path) => {
+                let fts_path = fts_path_for_store(db_path);
+                let label = fts_path.display().to_string();
+                let needs_reopen = match guard.as_ref() {
+                    None => true,
+                    Some(cached) => {
+                        #[cfg(unix)]
+                        {
+                            file_dev_ino(&fts_path) != cached.identity
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            !fts_path.is_file()
+                        }
+                    }
+                };
+                if needs_reopen {
+                    *guard = None;
+                    if let Ok(mut cache) = self.fts_reachable.lock() {
+                        *cache = None;
+                    }
+                    *guard = Some(self.open_fts_conn_read_only(&fts_path)?);
+                }
+                label
+            }
+            None => {
+                if guard.is_none() {
+                    return Err(fts_damage_error(
+                        "the in-memory full-text index sidecar is missing",
+                        None,
+                    ));
+                }
+                ":memory:".to_string()
+            }
+        };
+
+        let begin_res = guard
+            .as_ref()
+            .expect("fts_conn initialized above")
+            .conn
+            .execute_batch("BEGIN DEFERRED")
+            .map_err(|e| classify_fts_error(&label, e));
+        begin_res?;
+
+        let mut snap = FtsReadSnapshot {
+            guard,
+            label,
+            stored_epoch: String::new(),
+            stored_gen: 0,
+            in_tx: true,
+        };
+
+        let (stored_epoch, stored_gen) = {
+            let fts_conn = snap.conn();
+            let version: i32 = fts_conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .map_err(|e| classify_fts_error(&snap.label, e))?;
+            if version != FTS_SIDECAR_SCHEMA_VERSION {
+                return Err(fts_damage_error(
+                    format!(
+                        "the full-text index sidecar ({}) has schema version {version} \
+                         (expected {FTS_SIDECAR_SCHEMA_VERSION})",
+                        snap.label
+                    ),
+                    None,
+                ));
+            }
+            let meta: Option<(String, i64)> = fts_conn
+                .query_row(
+                    "SELECT store_epoch, generation_id FROM fts_meta WHERE singleton = 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| classify_fts_error(&snap.label, e))?;
+            let Some((stored_epoch, stored_gen)) = meta else {
+                return Err(fts_damage_error(
+                    format!(
+                        "the full-text index sidecar ({}) is missing its metadata watermark",
+                        snap.label
+                    ),
+                    None,
+                ));
+            };
+            (stored_epoch, stored_gen)
+        };
+
+        snap.stored_epoch = stored_epoch;
+        snap.stored_gen = stored_gen;
+        Ok(snap)
     }
 
     /// Strictly read-only health check of `devmap.fts.sqlite` for `status`,

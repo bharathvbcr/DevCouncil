@@ -262,7 +262,7 @@ fn a_one_file_edit_writes_one_files_worth_of_rows_to_every_relation() {
             .unwrap()
             .map(Result::unwrap)
             .collect();
-        tables
+        let mut counts: BTreeMap<String, i64> = tables
             .into_iter()
             .map(|table| {
                 let rows: i64 = conn
@@ -272,7 +272,14 @@ fn a_one_file_edit_writes_one_files_worth_of_rows_to_every_relation() {
                     .unwrap();
                 (table, rows)
             })
-            .collect()
+            .collect();
+        let fts_conn =
+            rusqlite::Connection::open(devmap_extract::paths::fts_path_for_store(&db)).unwrap();
+        let fts_rows: i64 = fts_conn
+            .query_row("SELECT COUNT(*) FROM nodes_fts", [], |row| row.get(0))
+            .unwrap();
+        counts.insert("nodes_fts".to_string(), fts_rows);
+        counts
     };
     let before = census();
     // Every comparison below is vacuous against a fixture that stored nothing,

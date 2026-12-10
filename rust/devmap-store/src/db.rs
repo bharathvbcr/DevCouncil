@@ -2500,6 +2500,12 @@ pub(crate) const LITERAL_SITES: &str = "payload_literals l
      JOIN generations g
        ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)";
 
+pub(crate) const FTS_PAYLOAD_SQL: &str = "(fts_hits.rowid >> 24)";
+
+/// The symbol's place in its payload, as SQL: the other half of
+/// [`FTS_PAYLOAD_SQL`].
+pub(crate) const FTS_ORD_SQL: &str = "(fts_hits.rowid & 16777215)";
+
 fn distinct_kinds(
     conn: &Connection,
     generation: u32,

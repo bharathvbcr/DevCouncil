@@ -7,21 +7,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
 func buildTestDevmapBinary(t *testing.T) string {
 	t.Helper()
-	// Locate the already-built devmap binary in rust/target/debug/devmap relative to repo root.
-	wd, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("getwd: %v", err)
-	}
-	repoRoot := filepath.Clean(filepath.Join(wd, "..", "..", "..", ".."))
-	bin := filepath.Join(repoRoot, "rust", "target", "debug", "devmap")
-	if _, err := os.Stat(bin); err != nil {
-		t.Fatalf("devmap binary not found at %s (run `cargo build -p devmap-cli` first): %v", bin, err)
-	}
-	return bin
+	return testsupport.Devmap(t)
 }
 
 func seedDevmapRepo(t *testing.T, devmapBin string) (root, dbPath, ftsPath string) {

@@ -4,7 +4,7 @@ use super::{
     literal_predicate, lock_conn, refusal, sqlite_limit, stored_symbol_from_row, CallersPage,
     DeadPage, EdgeSide, FileEdges, IndexedFiles, KeywordNarrowing, LiteralPage, PathRanks,
     SearchNarrowing, SearchPage, Store, StoredEdge, StoredFile, StoredLiteral, StoredSymbol,
-    LITERAL_SITES,
+    FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
 };
 use crate::edge_index::{EdgeOrder, GenerationEdges, GenerationEdgesBuilder};
 use devmap_analyze::clones::CloneCandidate;
@@ -24,14 +24,15 @@ impl Store {
             return Ok(Vec::new());
         }
         let conn = lock_conn(&self.conn)?;
-        let (snapshot, gen) = match Self::latest_snapshot(&conn)? {
+        let (snapshot, gen, fts_res) = match self.pin_latest_with_fts(&conn)? {
             Some(pinned) => pinned,
             None => return Ok(vec![]),
         };
+        let fts = fts_res?;
         let match_q = fts_match_query(query)?;
-        let hits = self.fts_match_tuples(&snapshot, &match_q)?;
+        let hits = fts.match_tuples(&match_q)?;
         if hits.is_empty() {
-            self.require_searchable_index(&snapshot, gen)?;
+            self.require_searchable_index(&snapshot, &fts, gen)?;
             return Ok(vec![]);
         }
         let gen_payloads: std::collections::HashSet<i64> = {
@@ -55,7 +56,7 @@ impl Store {
             .map(|(_, name, qn, path)| (name, qn, path))
             .collect();
         if out.is_empty() {
-            self.require_searchable_index(&snapshot, gen)?;
+            self.require_searchable_index(&snapshot, &fts, gen)?;
         }
         Ok(out)
     }
@@ -169,11 +170,15 @@ impl Store {
 
     pub fn search_symbols(&self, query: &str, limit: usize) -> Result<Vec<StoredSymbol>> {
         let conn = lock_conn(&self.conn)?;
-        let (snapshot, gen) = match Self::latest_snapshot(&conn)? {
+        let (snapshot, gen, fts_res) = match self.pin_latest_with_fts(&conn)? {
             Some(pinned) => pinned,
             None => return Ok(Vec::new()),
         };
-        self.search_symbols_locked(&snapshot, gen, query, limit)
+        if query.trim().is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let fts = fts_res?;
+        self.search_symbols_locked(&snapshot, &fts, gen, query, limit)
     }
 
     /// The rows, and the count they were drawn from, against **one** generation.
@@ -196,13 +201,22 @@ impl Store {
     /// no generation at all, which is a different answer from an empty page.
     pub fn search_page(&self, query: &str, limit: usize) -> Result<Option<SearchPage>> {
         let conn = lock_conn(&self.conn)?;
-        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+        let Some((snapshot, generation, fts_res)) = self.pin_latest_with_fts(&conn)? else {
             return Ok(None);
+        };
+        let (total, rows) = if query.trim().is_empty() {
+            (0, Vec::new())
+        } else {
+            let fts = fts_res?;
+            (
+                self.count_search_symbols_locked(&snapshot, &fts, generation, query)?,
+                self.search_symbols_locked(&snapshot, &fts, generation, query, limit)?,
+            )
         };
         Ok(Some(SearchPage {
             generation,
-            total: self.count_search_symbols_locked(&snapshot, generation, query)?,
-            rows: self.search_symbols_locked(&snapshot, generation, query, limit)?,
+            total,
+            rows,
             repo_root: self.generation_repo_root_in(&snapshot, generation)?,
             // Inside the same snapshot as the rows and the count, through the
             // one reader that strips the summary's two vectors in SQLite. A
@@ -237,6 +251,7 @@ impl Store {
     fn search_symbols_locked(
         &self,
         conn: &Connection,
+        fts: &super::fts::FtsReadSnapshot<'_>,
         gen: u32,
         query: &str,
         limit: usize,
@@ -245,9 +260,9 @@ impl Store {
             return Ok(Vec::new());
         }
         let match_query = fts_match_query(query)?;
-        let hits = self.fts_match_ranked(conn, &match_query)?;
+        let hits = fts.match_ranked(&match_query)?;
         if hits.is_empty() {
-            self.require_searchable_index(conn, gen)?;
+            self.require_searchable_index(conn, fts, gen)?;
             return Ok(Vec::new());
         }
         let hits_json = serde_json::to_string(&hits)
@@ -262,17 +277,15 @@ impl Store {
                     n.span_start, n.span_end, n.is_exported, f.content_hash
              FROM fts_hits
              CROSS JOIN payload_nodes n
-               ON n.payload_id = (fts_hits.rowid >> {bits})
-              AND n.ord_in_file = (fts_hits.rowid & {mask})
+               ON n.payload_id = {FTS_PAYLOAD_SQL}
+              AND n.ord_in_file = {FTS_ORD_SQL}
              JOIN file_rows r ON r.payload_id = n.payload_id
              JOIN generations g
                ON g.id = ?1 AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
              JOIN paths p ON p.id = r.file_id
              JOIN file_payloads f ON f.payload_id = r.payload_id
              ORDER BY fts_hits.bm25, p.path, n.name, n.span_start
-             LIMIT ?3",
-            bits = crate::schema::NODE_ORD_BITS,
-            mask = crate::schema::NODE_ORD_MASK,
+             LIMIT ?3"
         ))?;
         let rows = stmt.query_map(params![gen, hits_json, sqlite_limit(limit)], |row| {
             let name: String = row.get(0)?;
@@ -291,27 +304,37 @@ impl Store {
         })?;
         let page = rows.collect::<Result<Vec<_>>>()?;
         if page.is_empty() {
-            self.require_searchable_index(conn, gen)?;
+            self.require_searchable_index(conn, fts, gen)?;
         }
         Ok(page)
     }
 
     pub fn count_search_symbols(&self, query: &str) -> Result<u32> {
         let conn = lock_conn(&self.conn)?;
-        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+        let Some((snapshot, gen, fts_res)) = self.pin_latest_with_fts(&conn)? else {
             return Ok(0);
         };
-        self.count_search_symbols_locked(&snapshot, gen, query)
+        if query.trim().is_empty() {
+            return Ok(0);
+        }
+        let fts = fts_res?;
+        self.count_search_symbols_locked(&snapshot, &fts, gen, query)
     }
 
-    fn count_search_symbols_locked(&self, conn: &Connection, gen: u32, query: &str) -> Result<u32> {
+    fn count_search_symbols_locked(
+        &self,
+        conn: &Connection,
+        fts: &super::fts::FtsReadSnapshot<'_>,
+        gen: u32,
+        query: &str,
+    ) -> Result<u32> {
         if query.trim().is_empty() {
             return Ok(0);
         }
         let match_query = fts_match_query(query)?;
-        let hits = self.fts_match_ranked(conn, &match_query)?;
+        let hits = fts.match_ranked(&match_query)?;
         if hits.is_empty() {
-            self.require_searchable_index(conn, gen)?;
+            self.require_searchable_index(conn, fts, gen)?;
             return Ok(0);
         }
         let hits_json = serde_json::to_string(&hits)
@@ -325,16 +348,15 @@ impl Store {
                  )
                  SELECT COUNT(*)
                  FROM fts_hits
-                 CROSS JOIN file_rows r ON r.payload_id = (fts_hits.rowid >> {bits})
+                 CROSS JOIN file_rows r ON r.payload_id = {FTS_PAYLOAD_SQL}
                  JOIN generations g
-                   ON g.id = ?1 AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)",
-                bits = crate::schema::NODE_ORD_BITS,
+                   ON g.id = ?1 AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)"
             ),
             params![gen, hits_json],
             |row| row.get(0),
         )?;
         if count == 0 {
-            self.require_searchable_index(conn, gen)?;
+            self.require_searchable_index(conn, fts, gen)?;
         }
         u32::try_from(count).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))
     }
@@ -388,16 +410,19 @@ impl Store {
         narrowing: Option<&KeywordNarrowing>,
     ) -> Result<Option<SearchPage>> {
         let conn = lock_conn(&self.conn)?;
-        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+        let Some((snapshot, fts_res)) = self.pin_generation_with_fts(&conn, generation)? else {
             return Ok(None);
         };
         let active = narrowing.filter(|filter| filter.active());
         let (total, rows, applied) = if let Some(filter) = active {
-            self.search_narrowed(&snapshot, generation, query, limit, filter)?
+            self.search_narrowed(&snapshot, fts_res, generation, query, limit, filter)?
+        } else if query.trim().is_empty() {
+            (0, Vec::new(), None)
         } else {
+            let fts = fts_res?;
             (
-                self.count_search_symbols_locked(&snapshot, generation, query)?,
-                self.search_symbols_locked(&snapshot, generation, query, limit)?,
+                self.count_search_symbols_locked(&snapshot, &fts, generation, query)?,
+                self.search_symbols_locked(&snapshot, &fts, generation, query, limit)?,
                 None,
             )
         };
@@ -473,6 +498,7 @@ impl Store {
     fn search_narrowed(
         &self,
         conn: &Connection,
+        fts_res: Result<super::fts::FtsReadSnapshot<'_>>,
         generation: u32,
         query: &str,
         limit: usize,
@@ -504,10 +530,11 @@ impl Store {
             let narrowing = Self::narrowing_counts(conn, generation, filter)?;
             return Ok((0, Vec::new(), Some(narrowing)));
         }
+        let fts = fts_res?;
         let match_query = fts_match_query(query)?;
-        let hits = self.fts_match_ranked(conn, &match_query)?;
+        let hits = fts.match_ranked(&match_query)?;
         if hits.is_empty() {
-            self.require_searchable_index(conn, generation)?;
+            self.require_searchable_index(conn, &fts, generation)?;
             let narrowing = Self::narrowing_counts(conn, generation, filter)?;
             return Ok((0, Vec::new(), Some(narrowing)));
         }
@@ -522,16 +549,14 @@ impl Store {
              SELECT COUNT(*)
              FROM fts_hits
              CROSS JOIN payload_nodes n
-               ON n.payload_id = (fts_hits.rowid >> {bits})
-              AND n.ord_in_file = (fts_hits.rowid & {mask})
+               ON n.payload_id = {FTS_PAYLOAD_SQL}
+              AND n.ord_in_file = {FTS_ORD_SQL}
              JOIN file_rows r ON r.payload_id = n.payload_id
              JOIN generations g
                ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
              JOIN paths p ON p.id = r.file_id
              JOIN file_payloads f ON f.payload_id = r.payload_id
-             WHERE 1 = 1",
-            bits = crate::schema::NODE_ORD_BITS,
-            mask = crate::schema::NODE_ORD_MASK,
+             WHERE 1 = 1"
         );
         let mut count_params: Vec<Box<dyn ToSql>> =
             vec![Box::new(hits_json.clone()), Box::new(i64::from(generation))];
@@ -541,7 +566,7 @@ impl Store {
                 row.get(0)
             })?;
         if count == 0 {
-            self.require_searchable_index(conn, generation)?;
+            self.require_searchable_index(conn, &fts, generation)?;
         }
         let total =
             u32::try_from(count).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))?;
@@ -555,16 +580,14 @@ impl Store {
                     n.span_start, n.span_end, n.is_exported, f.content_hash
              FROM fts_hits
              CROSS JOIN payload_nodes n
-               ON n.payload_id = (fts_hits.rowid >> {bits})
-              AND n.ord_in_file = (fts_hits.rowid & {mask})
+               ON n.payload_id = {FTS_PAYLOAD_SQL}
+              AND n.ord_in_file = {FTS_ORD_SQL}
              JOIN file_rows r ON r.payload_id = n.payload_id
              JOIN generations g
                ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
              JOIN paths p ON p.id = r.file_id
              JOIN file_payloads f ON f.payload_id = r.payload_id
-             WHERE 1 = 1",
-            bits = crate::schema::NODE_ORD_BITS,
-            mask = crate::schema::NODE_ORD_MASK,
+             WHERE 1 = 1"
         );
         let mut page_params: Vec<Box<dyn ToSql>> =
             vec![Box::new(hits_json), Box::new(i64::from(generation))];
@@ -580,7 +603,7 @@ impl Store {
             rows.push(row?);
         }
         if rows.is_empty() {
-            self.require_searchable_index(conn, generation)?;
+            self.require_searchable_index(conn, &fts, generation)?;
         }
         let narrowing = Self::narrowing_counts(conn, generation, filter)?;
         Ok((total, rows, Some(narrowing)))
@@ -1945,7 +1968,118 @@ impl Store {
     /// Called only when a search came back empty, so a query that matched
     /// nothing pays two `EXISTS` probes — both primary-key range lookups on
     /// `WITHOUT ROWID` tables — and a query that matched pays nothing.
-    fn require_searchable_index(&self, conn: &Connection, gen: u32) -> Result<()> {
+    /// Pin both `devmap.fts.sqlite` and `devmap.sqlite` on a consistent WAL
+    /// snapshot for a latest-generation search. `devmap.fts.sqlite` is ALWAYS
+    /// pinned BEFORE `devmap.sqlite` so a concurrent prune (which deletes from
+    /// `devmap.sqlite` first and `devmap.fts.sqlite` second) can never remove
+    /// `nodes_fts` rows for a generation still visible in `devmap.sqlite`.
+    fn pin_latest_with_fts<'a>(
+        &'a self,
+        conn: &'a Connection,
+    ) -> Result<
+        Option<(
+            rusqlite::Transaction<'a>,
+            u32,
+            Result<super::fts::FtsReadSnapshot<'a>>,
+        )>,
+    > {
+        const RETRY_DELAYS_MS: &[u64] = &[2, 5, 10, 20, 40, 80, 100];
+        let mut attempt = 0usize;
+        loop {
+            let fts_res = self.pin_fts_snapshot();
+            let Some((snapshot, gen)) = Self::latest_snapshot(conn)? else {
+                return Ok(None);
+            };
+            let (expected_epoch, expected_gen) = super::fts::primary_watermark(&snapshot)?;
+            match fts_res {
+                Ok(fts) => {
+                    if fts.is_lagging_same_epoch(&expected_epoch, expected_gen)
+                        && !self.immutable
+                        && self.db_path.is_some()
+                        && attempt < RETRY_DELAYS_MS.len()
+                    {
+                        drop(snapshot);
+                        drop(fts);
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            RETRY_DELAYS_MS[attempt],
+                        ));
+                        attempt += 1;
+                        continue;
+                    }
+                    let validated = fts
+                        .validate_against(&expected_epoch, expected_gen)
+                        .map(|()| fts);
+                    return Ok(Some((snapshot, gen, validated)));
+                }
+                Err(fts_err) => {
+                    return Ok(Some((snapshot, gen, Err(fts_err))));
+                }
+            }
+        }
+    }
+
+    /// Pin both `devmap.fts.sqlite` and `devmap.sqlite` on a consistent WAL
+    /// snapshot for an explicit `generation`. Fires the generation-read pause
+    /// only after both snapshots are pinned and watermark-aligned.
+    fn pin_generation_with_fts<'a>(
+        &'a self,
+        conn: &'a Connection,
+        generation: u32,
+    ) -> Result<
+        Option<(
+            rusqlite::Transaction<'a>,
+            Result<super::fts::FtsReadSnapshot<'a>>,
+        )>,
+    > {
+        const RETRY_DELAYS_MS: &[u64] = &[2, 5, 10, 20, 40, 80, 100];
+        let mut attempt = 0usize;
+        loop {
+            let fts_res = self.pin_fts_snapshot();
+            let snapshot = conn.unchecked_transaction()?;
+            let present: bool = snapshot.query_row(
+                "SELECT EXISTS(SELECT 1 FROM generations WHERE id = ?1)",
+                params![generation],
+                |row| row.get::<_, i64>(0).map(|found| found != 0),
+            )?;
+            if !present {
+                return Ok(None);
+            }
+            let (expected_epoch, expected_gen) = super::fts::primary_watermark(&snapshot)?;
+            match fts_res {
+                Ok(fts) => {
+                    if fts.is_lagging_same_epoch(&expected_epoch, expected_gen)
+                        && !self.immutable
+                        && self.db_path.is_some()
+                        && attempt < RETRY_DELAYS_MS.len()
+                    {
+                        drop(snapshot);
+                        drop(fts);
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            RETRY_DELAYS_MS[attempt],
+                        ));
+                        attempt += 1;
+                        continue;
+                    }
+                    super::fire_generation_read_pause();
+                    let validated = fts
+                        .validate_against(&expected_epoch, expected_gen)
+                        .map(|()| fts);
+                    return Ok(Some((snapshot, validated)));
+                }
+                Err(fts_err) => {
+                    super::fire_generation_read_pause();
+                    return Ok(Some((snapshot, Err(fts_err))));
+                }
+            }
+        }
+    }
+
+    fn require_searchable_index(
+        &self,
+        conn: &Connection,
+        fts: &super::fts::FtsReadSnapshot<'_>,
+        gen: u32,
+    ) -> Result<()> {
         let has_symbols: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM generation_nodes WHERE generation_id = ?1)",
             params![gen],
@@ -1956,7 +2090,7 @@ impl Store {
         if !has_symbols {
             return Ok(());
         }
-        if self.fts_has_any_for_generation(conn, gen)? {
+        if fts.has_any_for_generation(conn, gen)? {
             return Ok(());
         }
         Err(fts_damage_error(

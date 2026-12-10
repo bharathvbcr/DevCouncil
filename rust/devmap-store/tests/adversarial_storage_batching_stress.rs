@@ -92,8 +92,10 @@ fn test_fts5_chunked_batching_boundary_counts() {
             "payload_nodes count mismatch for target count {count}"
         );
 
-        // Check nodes_fts count
-        let fts_count: i64 = conn
+        // Check nodes_fts count in sibling FTS sidecar
+        let fts_conn =
+            Connection::open(devmap_extract::paths::fts_path_for_store(&db_path)).unwrap();
+        let fts_count: i64 = fts_conn
             .query_row("SELECT COUNT(*) FROM nodes_fts", [], |row| row.get(0))
             .unwrap();
         assert_eq!(
@@ -109,7 +111,7 @@ fn test_fts5_chunked_batching_boundary_counts() {
             .unwrap();
 
         if count > 0 {
-            let mut stmt = conn
+            let mut stmt = fts_conn
                 .prepare(
                     "SELECT rowid, name, qualified_name, path FROM nodes_fts ORDER BY rowid ASC",
                 )

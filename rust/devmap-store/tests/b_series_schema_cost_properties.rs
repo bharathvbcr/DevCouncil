@@ -73,6 +73,8 @@ fn b6_every_prune_delete_is_an_index_search_not_a_table_scan() {
     let path = scratch_db("b6-prune-plan");
     drop(Store::open(&path).expect("fresh store"));
     let conn = Connection::open(&path).expect("inspect connection");
+    let fts_conn = Connection::open(devmap_extract::paths::fts_path_for_store(&path))
+        .expect("fts inspect connection");
 
     for table in PRUNED_PER_GENERATION {
         let steps = plan(
@@ -88,9 +90,15 @@ fn b6_every_prune_delete_is_an_index_search_not_a_table_scan() {
 
     // What a pruned payload takes with it is found by the payload's own id, so
     // retiring one payload costs that payload and not the rows the retained
-    // ones hold. The full-text rows are a rowid range, not a membership lookup.
+    // ones hold. The full-text rows are a rowid range, not a membership lookup,
+    // and live in the sibling FTS sidecar (`devmap.fts.sqlite`).
     for statement in PAYLOAD_RETIREMENT {
-        let steps = plan(&conn, statement);
+        let target_conn = if statement.starts_with("DELETE FROM nodes_fts") {
+            &fts_conn
+        } else {
+            &conn
+        };
+        let steps = plan(target_conn, statement);
         // SQLite reports every virtual-table access as a `SCAN`. What
         // distinguishes a bounded one is the constraint string FTS5 hands back:
         // `><` is both ends of a rowid range, which FTS5 answers by seeking its
@@ -139,16 +147,22 @@ fn b6_the_checked_deletes_are_the_ones_prune_issues() {
         "prune deletes by generation_id from a different set of tables than the plan check covers"
     );
 
-    // The payload retirement is one function, `delete_unreferenced_payloads`,
-    // and `delete_payload_rows` under it. Both live in this file, and their
-    // statements are the ones whose plans are checked.
+    // The payload retirement lives in `delete_unreferenced_payloads` /
+    // `delete_payload_rows` (`maintenance.rs`) and `delete_fts_for_payloads`
+    // (`fts.rs`). Their statements are the ones whose plans are checked.
+    let fts_source = include_str!("../src/db/fts.rs");
     for statement in PAYLOAD_RETIREMENT {
         let spelled = statement
             .split_once(" WHERE ")
             .map(|(delete, _)| delete)
             .expect("each retirement statement has a WHERE");
+        let target_source = if spelled == "DELETE FROM nodes_fts" {
+            fts_source
+        } else {
+            source
+        };
         assert!(
-            source.contains(spelled),
+            target_source.contains(spelled),
             "the payload retirement no longer issues `{spelled}`, which the plan check mirrors"
         );
     }
@@ -283,8 +297,10 @@ fn b6_prune_removes_exactly_the_generations_outside_the_window() {
         ] {
             assert_eq!(count_of(&inspect, orphaned), 0, "{orphaned}");
         }
+        let fts_inspect = Connection::open(devmap_extract::paths::fts_path_for_store(&path))
+            .expect("fts inspect");
         assert_eq!(
-            count_of(&inspect, "SELECT COUNT(*) FROM nodes_fts"),
+            count_of(&fts_inspect, "SELECT COUNT(*) FROM nodes_fts"),
             count_of(&inspect, "SELECT COUNT(*) FROM payload_nodes"),
             "the full-text index must hold the retained payloads' symbols and no others"
         );

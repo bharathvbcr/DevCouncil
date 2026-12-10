@@ -891,9 +891,11 @@ fn a_search_whose_index_is_missing_is_refused_rather_than_answered_as_empty() {
                 .unwrap();
             store.checkpoint_wal().unwrap();
         }
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute(damage, []).unwrap();
-        drop(conn);
+        let fts_conn =
+            rusqlite::Connection::open(devmap_extract::paths::fts_path_for_store(&db_path))
+                .unwrap();
+        fts_conn.execute(damage, []).unwrap();
+        drop(fts_conn);
 
         let store = Store::open(&db_path).unwrap();
         // Guard the guard: the graph itself is intact, so an empty search below

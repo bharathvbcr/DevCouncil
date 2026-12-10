@@ -211,32 +211,49 @@ var sqliteFileHeader = []byte("SQLite format 3\x00")
 
 // resolveDevmapStorePaths finds an existing devmap store and its sibling FTS
 // sidecar under root without creating any files or directories.
-func resolveDevmapStorePaths(root string) (dbPath, ftsPath string, present bool) {
-	candidates := []string{
-		filepath.Join(root, ".devcouncil", "codeintel", "devmap.sqlite"),
-		filepath.Join(root, ".devmap", "codeintel", "devmap.sqlite"),
+// Follows DevMap's state-directory precedence: DEVMAP_HOME, then `.devmap`,
+// then the legacy `.devcouncil` layout.
+func resolveDevmapStorePaths(root string) (dbPath, ftsPath string, present bool, inspectErr error) {
+	var candidates []string
+	if home := strings.TrimSpace(os.Getenv("DEVMAP_HOME")); home != "" {
+		candidates = append(candidates, filepath.Join(home, "codeintel", "devmap.sqlite"))
 	}
+	candidates = append(candidates,
+		filepath.Join(root, ".devmap", "codeintel", "devmap.sqlite"),
+		filepath.Join(root, ".devcouncil", "codeintel", "devmap.sqlite"),
+	)
 	for _, db := range candidates {
 		fts := filepath.Join(filepath.Dir(db), "devmap.fts.sqlite")
 		_, dbErr := os.Lstat(db)
 		_, ftsErr := os.Lstat(fts)
 		if dbErr == nil || ftsErr == nil {
-			return db, fts, true
+			return db, fts, true, nil
+		}
+		if dbErr != nil && !os.IsNotExist(dbErr) {
+			return db, fts, true, fmt.Errorf("cannot inspect devmap store at %s: %w", db, dbErr)
+		}
+		if ftsErr != nil && !os.IsNotExist(ftsErr) {
+			return db, fts, true, fmt.Errorf("cannot inspect devmap search index at %s: %w", fts, ftsErr)
 		}
 	}
-	return "", "", false
+	return "", "", false, nil
 }
 
 // inspectDevmapStore inspects devmap.sqlite and its sibling devmap.fts.sqlite
 // strictly read-only (never creating or migrating either database) and records
 // any store or search-index damage in report.Problems.
 func inspectDevmapStore(ctx context.Context, root string, report *doctorReport) {
-	dbPath, ftsPath, present := resolveDevmapStorePaths(root)
+	dbPath, ftsPath, present, inspectErr := resolveDevmapStorePaths(root)
 	if !present {
 		return
 	}
 	report.DevmapStore = dbPath
 	report.DevmapFTSStore = ftsPath
+	if inspectErr != nil {
+		report.Problems = append(report.Problems, inspectErr.Error())
+		report.OK = false
+		return
+	}
 
 	bin, err := proc.ResolveComponent("devmap", root, proc.EnvOverride("DEVMAP_BIN"))
 	if err == nil && bin != "" {
@@ -263,6 +280,11 @@ func inspectDevmapStore(ctx context.Context, root string, report *doctorReport) 
 		}
 		if payload.StoreWarning != "" {
 			report.Problems = append(report.Problems, "devmap store: "+payload.StoreWarning)
+			report.OK = false
+		} else if payload.SchemaVersion == nil {
+			// Discovery saw at least the sidecar on disk, so a missing primary
+			// devmap.sqlite is an inconsistent store state rather than an absent store.
+			report.Problems = append(report.Problems, fmt.Sprintf("devmap store: primary store missing at %s while sidecar exists at %s; run `devmap build`", dbPath, ftsPath))
 			report.OK = false
 		}
 		if payload.SearchIndexDamaged || payload.SearchIndexWarning != "" {
