@@ -402,6 +402,7 @@ dependencies = [
  "devmap-resolve",
  "devmap-serve",
  "devmap-store",
+ "devmap-wire-budget",
  "getrandom",
  "libc",
  "rayon",
@@ -520,6 +521,7 @@ dependencies = [
  "devmap-query",
  "devmap-resolve",
  "devmap-store",
+ "devmap-wire-budget",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -567,6 +569,13 @@ dependencies = [
  "devmap-extract",
  "devmap-rustlabel",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "devmap-wire-budget"
+version = "0.2.5"
+dependencies = [
  "serde_json",
 ]
 

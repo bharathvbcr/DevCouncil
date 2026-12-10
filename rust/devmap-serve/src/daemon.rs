@@ -7330,7 +7330,7 @@ mod tests {
                 &daemon.store,
                 crate::protocol::IpcRequest {
                     version: crate::protocol::PROTOCOL_VERSION,
-                    command: crate::protocol::IpcCommand::Status,
+                    command: crate::protocol::IpcCommand::Status { summary: false },
                 },
                 &devmap_query::Cancel::new(),
                 unapplied,
@@ -7426,7 +7426,7 @@ mod tests {
             store,
             crate::protocol::IpcRequest {
                 version: crate::protocol::PROTOCOL_VERSION,
-                command: crate::protocol::IpcCommand::Status,
+                command: crate::protocol::IpcCommand::Status { summary: false },
             },
             &devmap_query::Cancel::new(),
             unapplied,

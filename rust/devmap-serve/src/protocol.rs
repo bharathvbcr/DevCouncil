@@ -400,7 +400,12 @@ pub struct IpcRequest {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcCommand {
-    Status,
+    Status {
+        /// Omit per-bucket `paths` arrays in `coverage_gaps`, keeping only
+        /// counts (`total`, `shown: 0`, `truncated`).
+        #[serde(default)]
+        summary: bool,
+    },
     Search {
         query: String,
         #[serde(default = "default_budget")]
@@ -926,7 +931,7 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
     }
 
     let (text, budget, depth, min_confidence) = match &request.command {
-        IpcCommand::Status => return Ok(()),
+        IpcCommand::Status { .. } => return Ok(()),
         // The two git-joined directions take a revision or a location rather
         // than a graph query, and carry no token budget or confidence floor.
         // They are checked here and returned, rather than being given a
@@ -1262,33 +1267,57 @@ pub fn index_is_fresh(status: &StoreStatus) -> bool {
 /// `devmap_store::COVERAGE_GAP_SAMPLE`, and a capped list that does not say so
 /// reads exactly like a complete one.
 pub fn coverage_gaps_json(status: &StoreStatus) -> serde_json::Value {
+    coverage_gaps_json_with_summary(status, false)
+}
+
+/// Like [`coverage_gaps_json`], but when `summary` is true omits per-file
+/// `paths` lists while preserving `total`, `shown: 0`, and `truncated`.
+pub fn coverage_gaps_json_with_summary(status: &StoreStatus, summary: bool) -> serde_json::Value {
     let sample = |gap: &devmap_store::CoverageGapSample| {
-        json!({
-            "total": gap.total,
-            "shown": gap.shown.len(),
-            "truncated": gap.truncated(),
-            "paths": gap.shown.iter().map(|row| json!({
-                "path": row.path,
-                "reason": row.reason,
-            })).collect::<Vec<_>>(),
-        })
+        if summary {
+            json!({
+                "total": gap.total,
+                "shown": 0,
+                "truncated": gap.total > 0,
+                "paths": [],
+            })
+        } else {
+            json!({
+                "total": gap.total,
+                "shown": gap.shown.len(),
+                "truncated": gap.truncated(),
+                "paths": gap.shown.iter().map(|row| json!({
+                    "path": row.path,
+                    "reason": row.reason,
+                })).collect::<Vec<_>>(),
+            })
+        }
     };
     let over_limit = {
         let gap = &status.coverage_gaps.over_limit;
-        json!({
-            "total": gap.total,
-            "shown": gap.shown.len(),
-            "truncated": gap.truncated(),
-            "paths": gap.shown.iter().map(|row| {
-                let sizes = devmap_extract::DiscoverySkipReason::parse_over_limit(&row.reason);
-                json!({
-                    "path": row.path,
-                    "reason": row.reason,
-                    "bytes": sizes.map(|(bytes, _)| bytes),
-                    "limit": sizes.map(|(_, limit)| limit),
-                })
-            }).collect::<Vec<_>>(),
-        })
+        if summary {
+            json!({
+                "total": gap.total,
+                "shown": 0,
+                "truncated": gap.total > 0,
+                "paths": [],
+            })
+        } else {
+            json!({
+                "total": gap.total,
+                "shown": gap.shown.len(),
+                "truncated": gap.truncated(),
+                "paths": gap.shown.iter().map(|row| {
+                    let sizes = devmap_extract::DiscoverySkipReason::parse_over_limit(&row.reason);
+                    json!({
+                        "path": row.path,
+                        "reason": row.reason,
+                        "bytes": sizes.map(|(bytes, _)| bytes),
+                        "limit": sizes.map(|(_, limit)| limit),
+                    })
+                }).collect::<Vec<_>>(),
+            })
+        }
     };
     json!({
         "discovery_refused": sample(&status.coverage_gaps.discovery_refused),
@@ -1671,7 +1700,7 @@ pub(crate) fn dispatch_with_stacked(
         .with_stacked(stacked)
         .with_cancel(cancel.clone());
     match request.command {
-        IpcCommand::Status => {
+        IpcCommand::Status { summary } => {
             let status = store.status("daemon")?;
             let degraded_reason = daemon_status_reason(store, &status, unapplied)?;
             let search_index_damaged = store.search_index_damage()?.is_some();
@@ -1715,7 +1744,7 @@ pub(crate) fn dispatch_with_stacked(
                 // (freshness, discovery refusals and the analysis status).
                 // Without them "1 refused by discovery" is a fact an operator
                 // cannot act on or check.
-                "coverage_gaps": coverage_gaps_json(&status),
+                "coverage_gaps": coverage_gaps_json_with_summary(&status, summary),
                 // Whether this generation's edges carry the evidence the
                 // resolver recorded or a reconstruction; `null` with no
                 // generation or no edges. Same owner as the CLI's `status`.
@@ -3742,7 +3771,7 @@ mod tests {
         let store = Arc::new(Store::open_in_memory().expect("in-memory store"));
         let request = IpcRequest {
             version: PROTOCOL_VERSION,
-            command: IpcCommand::Status,
+            command: IpcCommand::Status { summary: false },
         };
         let cancel = devmap_query::Cancel::new();
 
@@ -4241,7 +4270,7 @@ mod tests {
             &store,
             IpcRequest {
                 version: PROTOCOL_VERSION,
-                command: IpcCommand::Status,
+                command: IpcCommand::Status { summary: false },
             },
             &devmap_query::Cancel::new(),
             &UnappliedEdits::default(),
@@ -4322,7 +4351,7 @@ mod tests {
             &store,
             IpcRequest {
                 version: PROTOCOL_VERSION,
-                command: IpcCommand::Status,
+                command: IpcCommand::Status { summary: false },
             },
             &devmap_query::Cancel::new(),
             &UnappliedEdits::default(),
@@ -4356,7 +4385,7 @@ mod tests {
                 store,
                 IpcRequest {
                     version: PROTOCOL_VERSION,
-                    command: IpcCommand::Status,
+                    command: IpcCommand::Status { summary: false },
                 },
                 &devmap_query::Cancel::new(),
                 &UnappliedEdits::default(),
@@ -5098,7 +5127,7 @@ mod hardening_limit_tests {
             &store,
             IpcRequest {
                 version: PROTOCOL_VERSION,
-                command: IpcCommand::Status,
+                command: IpcCommand::Status { summary: false },
             },
             &devmap_query::Cancel::new(),
             &UnappliedEdits::default(),
@@ -5173,7 +5202,7 @@ mod hardening_limit_tests {
             &store,
             IpcRequest {
                 version: PROTOCOL_VERSION,
-                command: IpcCommand::Status,
+                command: IpcCommand::Status { summary: false },
             },
             &devmap_query::Cancel::new(),
             &UnappliedEdits::default(),
