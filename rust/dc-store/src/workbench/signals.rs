@@ -157,6 +157,7 @@ pub(super) fn record(input: &Input<'_>, now: i64) -> Result<String> {
             return Err(Error {
                 code: "idempotency_conflict",
                 message: "this CI result was already recorded with a different kind".into(),
+                cap: None,
             });
         }
         return response(conn, &id, sequence, false, now);
@@ -171,6 +172,7 @@ pub(super) fn record(input: &Input<'_>, now: i64) -> Result<String> {
         return Err(Error {
             code: "capacity_reached",
             message: "this task reached its bounded CI signal capacity".into(),
+            cap: None,
         });
     }
 

@@ -54,6 +54,9 @@ func WorkbenchMethods() []string {
 type WorkbenchError struct {
 	Code    string
 	Message string
+	Cap     string
+	Limit   *int64
+	Current *int64
 }
 
 func (e *WorkbenchError) Error() string { return "workbench: " + e.Code + ": " + e.Message }
@@ -103,6 +106,9 @@ type workbenchReply struct {
 	OK         *bool             `json:"ok"`
 	Code       string            `json:"code"`
 	Error      string            `json:"error"`
+	Cap        string            `json:"cap"`
+	Limit      *int64            `json:"limit"`
+	Current    *int64            `json:"current"`
 	Item       json.RawMessage   `json:"item"`
 	Items      []json.RawMessage `json:"items"`
 	Total      *int64            `json:"total"`
@@ -136,7 +142,13 @@ func decodeWorkbenchReply(raw []byte) (json.RawMessage, error) {
 		if wire.Code == "" || strings.TrimSpace(wire.Error) == "" {
 			return nil, errors.New("store: work refusal has no code or reason")
 		}
-		return nil, &WorkbenchError{Code: wire.Code, Message: wire.Error}
+		return nil, &WorkbenchError{
+			Code:    wire.Code,
+			Message: wire.Error,
+			Cap:     wire.Cap,
+			Limit:   wire.Limit,
+			Current: wire.Current,
+		}
 	}
 	if wire.Code != "" || wire.Error != "" {
 		return nil, errors.New("store: contradictory work result")
