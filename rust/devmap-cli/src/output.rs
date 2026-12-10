@@ -161,6 +161,20 @@ pub(crate) fn emit_unavailable(reason: &str) {
     outln!("unavailable: {reason}");
 }
 
+/// Escape terminal control characters (ANSI/OSC escapes, newlines, etc.) so
+/// repository-controlled paths or symbol names cannot inject terminal controls.
+fn sanitize_terminal_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Render an optional structured recovery hint in CLI text output.
 ///
 /// `already_printed` avoids echoing `recovery.message` verbatim right after an
@@ -173,13 +187,21 @@ fn recovery_lines(
     let mut lines = Vec::new();
     let duplicated = already_printed.is_some_and(|prior| prior.contains(&recovery.message));
     if !duplicated && !recovery.message.is_empty() {
-        lines.push(format!("hint: {}", recovery.message));
+        lines.push(format!(
+            "hint: {}",
+            sanitize_terminal_text(&recovery.message)
+        ));
     }
     if !recovery.suggestions.is_empty() {
-        lines.push(format!("suggestions: {}", recovery.suggestions.join(", ")));
+        let escaped: Vec<String> = recovery
+            .suggestions
+            .iter()
+            .map(|s| sanitize_terminal_text(s))
+            .collect();
+        lines.push(format!("suggestions: {}", escaped.join(", ")));
     }
     if let Some(next_tool) = &recovery.next_tool {
-        lines.push(format!("next: {next_tool}"));
+        lines.push(format!("next: {}", sanitize_terminal_text(next_tool)));
     }
     lines
 }
@@ -691,6 +713,18 @@ mod tests {
         assert_eq!(
             deduped,
             vec!["suggestions: src/a.rs::foo_bar", "next: devmap_search"]
+        );
+
+        let untrusted = devmap_query::RecoveryHint {
+            kind: devmap_query::RecoveryKind::FileNotInIndex,
+            message: "bad\x1b[31mmsg\nline".into(),
+            suggestions: vec!["src/\x1b]0;title\x07file.rs".into()],
+            next_tool: Some("devmap_search".into()),
+        };
+        let sanitized = recovery_lines(&untrusted, None);
+        assert!(
+            sanitized.iter().all(|l| !l.chars().any(char::is_control)),
+            "control bytes must be escaped in CLI recovery lines: {sanitized:?}"
         );
     }
 }

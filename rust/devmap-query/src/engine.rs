@@ -1298,26 +1298,38 @@ impl<'a> StoreQueryEngine<'a> {
                             || !indexed_traversal_starts(&index, to, true, 0.0, &self.cancel)?
                                 .is_empty();
                     if !from_present || !to_present {
+                        let from_candidates = if !from_present {
+                            crate::recovery::suggest_symbols_from_edges(&index, from, &self.cancel)?
+                        } else {
+                            Vec::new()
+                        };
+                        let to_candidates = if !to_present {
+                            crate::recovery::suggest_symbols_from_edges(&index, to, &self.cancel)?
+                        } else {
+                            Vec::new()
+                        };
+                        // Interleave candidates when both endpoints are missing so
+                        // neither endpoint's suggestions are starved by the 5-item cap.
                         let mut suggestions = Vec::new();
-                        if !from_present {
-                            suggestions.extend(crate::recovery::suggest_symbols_from_edges(
-                                &index,
-                                from,
-                                &self.cancel,
-                            )?);
-                        }
-                        if !to_present {
-                            for candidate in crate::recovery::suggest_symbols_from_edges(
-                                &index,
-                                to,
-                                &self.cancel,
-                            )? {
-                                if !suggestions.contains(&candidate) {
-                                    suggestions.push(candidate);
+                        let max_len = from_candidates.len().max(to_candidates.len());
+                        for i in 0..max_len {
+                            if suggestions.len() >= crate::recovery::MAX_RECOVERY_SUGGESTIONS {
+                                break;
+                            }
+                            if let Some(candidate) = from_candidates.get(i) {
+                                if !suggestions.contains(candidate) {
+                                    suggestions.push(candidate.clone());
+                                }
+                            }
+                            if suggestions.len() >= crate::recovery::MAX_RECOVERY_SUGGESTIONS {
+                                break;
+                            }
+                            if let Some(candidate) = to_candidates.get(i) {
+                                if !suggestions.contains(candidate) {
+                                    suggestions.push(candidate.clone());
                                 }
                             }
                         }
-                        suggestions.truncate(crate::recovery::MAX_RECOVERY_SUGGESTIONS);
                         let (reason, hint) = crate::recovery::endpoint_miss_hint(
                             (!from_present).then_some(from),
                             (!to_present).then_some(to),
@@ -2835,7 +2847,7 @@ impl<'a> StoreQueryEngine<'a> {
                 // Distinguish "no generation at all" from "this path is absent".
                 // Both look like an empty list; only the latter is a finding about
                 // the path the caller named.
-                if self.store.latest_generation_id()?.is_none() {
+                let Some(gen_id) = self.store.latest_generation_id()? else {
                     return Ok(SkeletonReport {
                         file: path,
                         presence: SkeletonPresence::NotInIndex,
@@ -2849,14 +2861,14 @@ impl<'a> StoreQueryEngine<'a> {
                         },
                         recovery: None,
                     });
-                }
+                };
                 let suggestions = match self.latest_scope_inputs()? {
-                    Some((_, _, files)) => {
+                    Some((scope_gen_id, _, files)) if scope_gen_id == gen_id => {
                         let paths: Vec<String> =
                             files.into_iter().map(|(file_path, _)| file_path).collect();
                         crate::recovery::suggest_paths(&paths, &path, &self.cancel)?
                     }
-                    None => Vec::new(),
+                    _ => Vec::new(),
                 };
                 let recovery = Some(crate::recovery::file_not_in_index_hint(&path, suggestions));
                 return Ok(SkeletonReport {
@@ -3264,6 +3276,16 @@ impl<'a> StoreQueryEngine<'a> {
         if symbols.is_empty() || query.trim().is_empty() {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
             response.walk_incomplete = coverage_gap;
+            if !query.trim().is_empty() {
+                let hint = crate::recovery::semantic_empty_hint(query.trim());
+                if query.split_whitespace().count() <= 1 {
+                    response.note = devmap_analyze::combine_reasons(
+                        response.note.take(),
+                        Some(hint.message.clone()),
+                    );
+                }
+                response.recovery = Some(hint);
+            }
             return Ok(response);
         }
         // Both names, so a query can match either the bare symbol or the path
@@ -3615,6 +3637,16 @@ impl<'a> StoreQueryEngine<'a> {
         if symbols.is_empty() || query.trim().is_empty() {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
             response.walk_incomplete = coverage_gap;
+            if !query.trim().is_empty() {
+                let hint = crate::recovery::ask_empty_hint(query.trim());
+                if query.split_whitespace().count() <= 1 {
+                    response.note = devmap_analyze::combine_reasons(
+                        response.note.take(),
+                        Some(hint.message.clone()),
+                    );
+                }
+                response.recovery = Some(hint);
+            }
             return Ok((response, Vec::new()));
         }
 

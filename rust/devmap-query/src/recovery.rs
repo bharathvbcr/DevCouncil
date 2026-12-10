@@ -434,13 +434,13 @@ pub fn literals_empty_hint(query: &str, exact: bool) -> RecoveryHint {
 /// Recovery hint for zero-result keyword `search`.
 pub fn search_empty_hint(query: &str) -> RecoveryHint {
     let message = format!(
-        "No symbol matched '{query}'. Search matches symbol names, qualified names, and file paths (not file bodies). Try devmap_literals for string constants or devmap_ask for plain-language queries."
+        "No symbol matched '{query}'. Search matches symbol names, qualified names, and file paths (not file bodies). Try devmap_ask for plain-language queries or devmap_literals for string constants."
     );
     RecoveryHint {
         kind: RecoveryKind::NoSearchMatches,
         message,
         suggestions: Vec::new(),
-        next_tool: Some("devmap_literals".to_string()),
+        next_tool: Some("devmap_ask".to_string()),
     }
 }
 
