@@ -4,6 +4,7 @@ mod binary_identity;
 mod blast_cancel_tests;
 pub mod daemon;
 pub mod diag;
+pub mod lane_manager;
 pub mod mcp;
 pub mod mcp_http;
 pub mod protocol;
