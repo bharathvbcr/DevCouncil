@@ -17,7 +17,12 @@ pub(crate) fn run(cli: &Cli) -> anyhow::Result<()> {
     // Never creates a store. The probe is what a host runs *before* it
     // trusts this binary against a tree it may not own; creating one
     // here would turn "is this binary usable?" into a write.
-    let payload = doctor_report(&cli.db(), &cli.root_hint())?;
+    let payload = doctor_report(
+        &cli.db(),
+        &cli.root_hint(),
+        cli.freshness_walk_disabled(),
+        cli.cli_freshness_walk_budget(),
+    )?;
     emit_json(cli, &payload)?;
     Ok(())
 }
@@ -33,6 +38,8 @@ pub(crate) fn run(cli: &Cli) -> anyhow::Result<()> {
 fn doctor_report(
     db: &std::path::Path,
     root: &std::path::Path,
+    freshness_walk_disabled: bool,
+    freshness_walk_budget: std::time::Duration,
 ) -> anyhow::Result<serde_json::Value> {
     let schema_version = Store::stored_schema_version(db)?;
     let abs_root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
@@ -76,6 +83,12 @@ fn doctor_report(
         "session_telemetry_warning": crate::session::zero_query_sessions_warning(db),
         "mcp_registrations": mcp_registrations,
         "git": git_report(root),
+        "freshness": doctor_freshness_report(
+            db,
+            root,
+            freshness_walk_disabled,
+            freshness_walk_budget,
+        ),
     });
     extend_agent_tools(&mut report, root);
     Ok(report)
@@ -225,5 +238,233 @@ fn edge_confidence_warning(mismatches: &Result<usize, String>) -> Option<String>
              resolution kind; rebuild with `devmap build --full`"
         )),
         Err(reason) => Some(format!("edge confidence is unknown, not passed: {reason}")),
+    }
+}
+
+/// Read-only freshness diagnostics for `devmap doctor`:
+/// - whether `repo_map.json` stamps match the live tree (`persist_cache = false`),
+/// - whether `cache/content_hashes.json` is present on disk, and
+/// - stacked-lane `source_freshness` status when the worktree uses a lease.
+fn doctor_freshness_report(
+    db: &Path,
+    root: &Path,
+    freshness_walk_disabled: bool,
+    freshness_walk_budget: std::time::Duration,
+) -> serde_json::Value {
+    let cache_path = devmap_extract::paths::content_cache_path(root);
+    let content_cache = serde_json::json!({
+        "path": cache_path.display().to_string(),
+        "present": cache_path.is_file(),
+    });
+    let repo_map = doctor_repo_map_freshness(root);
+    let stacked_lane =
+        doctor_stacked_lane_freshness(db, root, freshness_walk_disabled, freshness_walk_budget);
+
+    serde_json::json!({
+        "repo_map": repo_map,
+        "content_cache": content_cache,
+        "stacked_lane": stacked_lane,
+    })
+}
+
+fn doctor_repo_map_freshness(root: &Path) -> serde_json::Value {
+    use devmap_query::freshness::{self, InventoryLimits, InventorySource};
+
+    let map_path = devmap_extract::paths::repo_map_path(root);
+    if !map_path.is_file() {
+        return serde_json::json!({
+            "path": map_path.display().to_string(),
+            "present": false,
+            "stamp_match": null,
+            "stale": null,
+            "reason": "repo_map.json not found",
+            "stored": null,
+            "actual": null,
+        });
+    }
+
+    let parsed: serde_json::Value = match std::fs::read_to_string(&map_path)
+        .map_err(|err| err.to_string())
+        .and_then(|text| serde_json::from_str(&text).map_err(|err| err.to_string()))
+    {
+        Ok(value) => value,
+        Err(err) => {
+            return serde_json::json!({
+                "path": map_path.display().to_string(),
+                "present": true,
+                "stamp_match": null,
+                "stale": null,
+                "reason": format!("repo_map.json unreadable: {err}"),
+                "stored": null,
+                "actual": null,
+            });
+        }
+    };
+
+    let stamp_str = |key: &str| {
+        parsed
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let stored_head = stamp_str("generated_head");
+    let stored_indexed_hash = stamp_str("indexed_hash");
+    let stored_content_fingerprint = stamp_str("content_fingerprint");
+    let stored = serde_json::json!({
+        "generated_head": stored_head,
+        "indexed_hash": stored_indexed_hash,
+        "content_fingerprint": stored_content_fingerprint,
+    });
+
+    if stored_head.is_none()
+        && stored_indexed_hash.is_none()
+        && stored_content_fingerprint.is_none()
+    {
+        return serde_json::json!({
+            "path": map_path.display().to_string(),
+            "present": true,
+            "stamp_match": null,
+            "stale": null,
+            "reason": "repo_map.json carries no freshness stamps",
+            "stored": stored,
+            "actual": null,
+        });
+    }
+
+    let listing = freshness::inventory(root, InventoryLimits::default());
+    match &listing.source {
+        InventorySource::Unavailable(reason) => serde_json::json!({
+            "path": map_path.display().to_string(),
+            "present": true,
+            "stamp_match": false,
+            "stale": true,
+            "reason": format!("git file inventory unavailable: {reason}"),
+            "stored": stored,
+            "actual": null,
+        }),
+        InventorySource::Git => {
+            let actual_head = Some(freshness::git_head(root)).filter(|head| !head.is_empty());
+            let actual_indexed_hash = Some(freshness::files_fingerprint(&listing.files));
+            if let Some(total) = listing.capped_from {
+                return serde_json::json!({
+                    "path": map_path.display().to_string(),
+                    "present": true,
+                    "stamp_match": false,
+                    "stale": true,
+                    "reason": format!(
+                        "inventory capped at {} of {total} files; a partial fingerprint is never fresh",
+                        listing.files.len()
+                    ),
+                    "stored": stored,
+                    "actual": {
+                        "generated_head": actual_head,
+                        "indexed_hash": actual_indexed_hash,
+                        "content_fingerprint": null,
+                    },
+                });
+            }
+
+            let mut mismatched = Vec::new();
+            if let Some(expected) = stored_head.as_deref() {
+                if actual_head.as_deref() != Some(expected) {
+                    mismatched.push("head");
+                }
+            }
+            if let Some(expected) = stored_indexed_hash.as_deref() {
+                if actual_indexed_hash.as_deref() != Some(expected) {
+                    mismatched.push("inventory");
+                }
+            }
+            let actual_content_fingerprint =
+                if mismatched.is_empty() && stored_content_fingerprint.is_some() {
+                    // Strictly read-only: never write cache/content_hashes.json.
+                    Some(freshness::content_fingerprint(root, &listing.files, false))
+                } else {
+                    None
+                };
+            if let (Some(expected), Some(actual)) = (
+                stored_content_fingerprint.as_deref(),
+                actual_content_fingerprint.as_deref(),
+            ) {
+                if expected != actual {
+                    mismatched.push("content");
+                }
+            }
+
+            let stamp_match = mismatched.is_empty();
+            let reason = if stamp_match {
+                None
+            } else {
+                Some(format!(
+                    "{} changed since repo_map.json was written",
+                    mismatched.join(", ")
+                ))
+            };
+            serde_json::json!({
+                "path": map_path.display().to_string(),
+                "present": true,
+                "stamp_match": stamp_match,
+                "stale": !stamp_match,
+                "reason": reason,
+                "stored": stored,
+                "actual": {
+                    "generated_head": actual_head,
+                    "indexed_hash": actual_indexed_hash,
+                    "content_fingerprint": actual_content_fingerprint,
+                },
+            })
+        }
+    }
+}
+
+fn doctor_stacked_lane_freshness(
+    db: &Path,
+    root: &Path,
+    freshness_walk_disabled: bool,
+    freshness_walk_budget: std::time::Duration,
+) -> serde_json::Value {
+    if db.is_file() {
+        return serde_json::json!({
+            "leased": false,
+            "has_delta_changes": false,
+            "source_freshness": null,
+            "error": null,
+        });
+    }
+    match devmap_query::StackedStore::open_if_leased(root) {
+        Ok(Some(stacked)) => {
+            if !freshness_walk_disabled {
+                stacked
+                    .base_store()
+                    .enable_lazy_source_verification_with_budget(freshness_walk_budget);
+            }
+            let has_delta_changes = stacked.has_delta_changes();
+            let source_freshness = if has_delta_changes {
+                stacked.delta_source_freshness()
+            } else {
+                devmap_query::SourceFreshness::from_store(
+                    stacked.base_store().query_source_freshness(),
+                )
+            };
+            serde_json::json!({
+                "leased": true,
+                "has_delta_changes": has_delta_changes,
+                "source_freshness": source_freshness,
+                "error": null,
+            })
+        }
+        Ok(None) => serde_json::json!({
+            "leased": false,
+            "has_delta_changes": false,
+            "source_freshness": null,
+            "error": null,
+        }),
+        Err(err) => serde_json::json!({
+            "leased": false,
+            "has_delta_changes": false,
+            "source_freshness": null,
+            "error": err.to_string(),
+        }),
     }
 }

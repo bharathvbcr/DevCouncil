@@ -1,0 +1,324 @@
+//! Regression tests for unified freshness digests (`c3`), read-only default
+//! `devmap freshness`, lazy source verification on stacked worktree lanes
+//! (CLI + MCP), and read-only `devmap doctor` freshness diagnostics.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::Value;
+
+fn devmap_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_devmap")
+}
+
+fn git(root: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn run_devmap(root: &Path, args: &[&str]) -> Output {
+    Command::new(devmap_bin())
+        .arg("--root")
+        .arg(root)
+        .args(args)
+        .current_dir(root)
+        .env_remove("DEVMAP_HOME")
+        .env_remove("DEVMAP_NO_CLI_FRESHNESS")
+        .env_remove("DEVMAP_CLI_FRESHNESS_BUDGET_MS")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env("DEVMAP_AUTOSPAWN", "0")
+        .env("TOKIO_WORKER_THREADS", "2")
+        .env("RAYON_NUM_THREADS", "2")
+        .output()
+        .expect("run devmap")
+}
+
+fn run_json(root: &Path, args: &[&str]) -> Value {
+    let out = run_devmap(root, args);
+    assert!(
+        out.status.success(),
+        "devmap {args:?} failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|err| panic!("devmap {args:?} did not emit valid JSON ({err}): {stdout}"))
+}
+
+fn scratch_dir(tag: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "devmap-freshness-unify-{tag}-{}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir.canonicalize().unwrap()
+}
+
+fn init_git_repo(root: &Path) {
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/a.py"),
+        "def alpha():\n    return beta()\n\n\ndef beta():\n    return 1\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/b.py"),
+        "from a import alpha\n\n\ndef gamma():\n    return alpha()\n",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "initial"]);
+}
+
+#[test]
+fn manifest_and_freshness_agree_on_fresh_tree_and_freshness_is_read_only_by_default() {
+    let base = scratch_dir("manifest-freshness");
+    let root = base.join("repo");
+    init_git_repo(&root);
+
+    let built = run_json(&root, &["--json", "build", ".", "--manifest", "--force"]);
+    assert_eq!(
+        built["manifest"]["freshness_source"],
+        Value::String("kernel".into())
+    );
+
+    let map_path = devmap_extract::paths::repo_map_path(&root);
+    let map: Value = serde_json::from_str(&fs::read_to_string(&map_path).unwrap()).unwrap();
+    let head = map["generated_head"].as_str().expect("generated_head");
+    let indexed = map["indexed_hash"].as_str().expect("indexed_hash");
+    let content = map["content_fingerprint"]
+        .as_str()
+        .expect("content_fingerprint");
+    assert!(
+        content.starts_with("c3:"),
+        "manifest must stamp c3 content_fingerprint: {content}"
+    );
+
+    let cache_path = devmap_extract::paths::content_cache_path(&root);
+    assert!(
+        !cache_path.exists(),
+        "build --manifest must not create content_hashes.json"
+    );
+
+    // Default `devmap freshness` agrees with `devmap manifest` and stays read-only.
+    let fresh = run_json(
+        &root,
+        &[
+            "--json",
+            "freshness",
+            ".",
+            "--expect-head",
+            head,
+            "--expect-indexed-hash",
+            indexed,
+            "--expect-content-fingerprint",
+            content,
+        ],
+    );
+    assert_eq!(
+        fresh["stale"],
+        Value::Bool(false),
+        "fresh tree must agree with manifest stamps: {fresh}"
+    );
+    assert_eq!(
+        fresh["checked"]["content"]["match"],
+        Value::Bool(true),
+        "content_fingerprint must match manifest: {fresh}"
+    );
+    assert_eq!(
+        fresh["content_fingerprint"],
+        Value::String(content.to_string())
+    );
+    assert!(
+        !cache_path.exists(),
+        "devmap freshness must be read-only by default and not create {}",
+        cache_path.display()
+    );
+
+    // `--no-cache-write` remains accepted as a backwards-compatible no-op.
+    let compat = run_json(
+        &root,
+        &[
+            "--json",
+            "freshness",
+            ".",
+            "--no-cache-write",
+            "--expect-content-fingerprint",
+            content,
+        ],
+    );
+    assert_eq!(compat["stale"], Value::Bool(false), "{compat}");
+    assert!(
+        !cache_path.exists(),
+        "--no-cache-write must not write cache/content_hashes.json"
+    );
+
+    // `devmap doctor` reports matching repo_map stamps and remains read-only.
+    let doctor = run_json(&root, &["--json", "doctor"]);
+    assert_eq!(
+        doctor["freshness"]["repo_map"]["present"],
+        Value::Bool(true),
+        "{doctor}"
+    );
+    assert_eq!(
+        doctor["freshness"]["repo_map"]["stamp_match"],
+        Value::Bool(true),
+        "doctor must report repo_map stamp match: {doctor}"
+    );
+    assert_eq!(
+        doctor["freshness"]["repo_map"]["stale"],
+        Value::Bool(false),
+        "{doctor}"
+    );
+    assert_eq!(
+        doctor["freshness"]["content_cache"]["present"],
+        Value::Bool(false),
+        "{doctor}"
+    );
+    assert!(
+        !cache_path.exists(),
+        "devmap doctor must not create cache/content_hashes.json"
+    );
+
+    // Explicit `--write-cache` persists the memo under scheme `c3`.
+    let with_cache = run_json(
+        &root,
+        &[
+            "--json",
+            "freshness",
+            ".",
+            "--write-cache",
+            "--expect-content-fingerprint",
+            content,
+        ],
+    );
+    assert_eq!(with_cache["stale"], Value::Bool(false), "{with_cache}");
+    assert!(
+        cache_path.is_file(),
+        "--write-cache must persist {}",
+        cache_path.display()
+    );
+    let cache_json: Value =
+        serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
+    assert_eq!(cache_json["scheme"], Value::String("c3".into()));
+
+    let doctor_after_cache = run_json(&root, &["--json", "doctor"]);
+    assert_eq!(
+        doctor_after_cache["freshness"]["content_cache"]["present"],
+        Value::Bool(true),
+        "{doctor_after_cache}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn clean_stacked_lane_verifies_source_freshness_in_cli_mcp_and_doctor() {
+    let base = scratch_dir("stacked-freshness");
+    let main = base.join("main");
+    init_git_repo(&main);
+
+    git(&main, &["worktree", "add", "-q", "--detach", "../lane"]);
+    let lane = base.join("lane").canonicalize().unwrap();
+
+    run_json(&main, &["--json", "build", ".", "--manifest", "--force"]);
+    let seeded = run_json(&lane, &["--json", "seed", "--stacked"]);
+    assert_eq!(seeded["mode"], Value::String("stacked".into()), "{seeded}");
+
+    // 1. CLI read over a clean stacked lane verifies source_freshness lazily.
+    let cli_search = run_json(&lane, &["--json", "search", "--", "alpha"]);
+    assert_eq!(
+        cli_search["source_freshness"]["fresh"],
+        Value::Bool(true),
+        "clean stacked lane CLI query must report non-null fresh=true: {cli_search}"
+    );
+
+    // 2. MCP `open_lane_for_call` enables lazy verification on `base_store()`.
+    let mcp_lane = devmap_serve::repo_scope::open_lane_for_call(&lane)
+        .expect("open_lane_for_call")
+        .expect("lane should be leased");
+    assert!(!mcp_lane.has_delta_changes());
+    let mcp_verdict =
+        devmap_query::SourceFreshness::from_store(mcp_lane.base_store().query_source_freshness());
+    assert_eq!(
+        mcp_verdict.fresh,
+        Some(true),
+        "clean stacked lane via open_lane_for_call must report fresh=Some(true): {mcp_verdict:?}"
+    );
+    drop(mcp_lane);
+
+    // 3. `devmap doctor` reports the clean stacked lane's verified freshness.
+    let doctor_lane = run_json(&lane, &["--json", "doctor"]);
+    assert_eq!(
+        doctor_lane["freshness"]["stacked_lane"]["leased"],
+        Value::Bool(true),
+        "{doctor_lane}"
+    );
+    assert_eq!(
+        doctor_lane["freshness"]["stacked_lane"]["has_delta_changes"],
+        Value::Bool(false),
+        "{doctor_lane}"
+    );
+    assert_eq!(
+        doctor_lane["freshness"]["stacked_lane"]["source_freshness"]["fresh"],
+        Value::Bool(true),
+        "doctor on clean stacked lane must report fresh=true: {doctor_lane}"
+    );
+
+    // 4. With an uncommitted stacked delta edit, `delta_source_freshness` is
+    //    preserved (unverified, naming the stacked delta).
+    fs::write(
+        lane.join("src/a.py"),
+        "def alpha():\n    return beta()\n\n\ndef beta():\n    return 2\n",
+    )
+    .unwrap();
+    run_json(&lane, &["--json", "seed", "--sync-delta"]);
+
+    let dirty_search = run_json(&lane, &["--json", "search", "--", "alpha"]);
+    assert!(
+        dirty_search["source_freshness"]["fresh"].is_null(),
+        "dirty stacked lane must keep unverified delta_source_freshness: {dirty_search}"
+    );
+    assert!(
+        dirty_search["source_freshness"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("stacked delta")),
+        "{dirty_search}"
+    );
+
+    let doctor_dirty = run_json(&lane, &["--json", "doctor"]);
+    assert_eq!(
+        doctor_dirty["freshness"]["stacked_lane"]["has_delta_changes"],
+        Value::Bool(true),
+        "{doctor_dirty}"
+    );
+    assert!(
+        doctor_dirty["freshness"]["stacked_lane"]["source_freshness"]["fresh"].is_null(),
+        "{doctor_dirty}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
