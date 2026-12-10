@@ -11,6 +11,9 @@ dc-proc = { path = "../dc-proc" }
 # whatever libsqlite3 the host has. Pinned with the kernel at workspace level
 # so this crate and `devmap-store` do not carry two SQLite builds.
 rusqlite.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+schemars.workspace = true
 
 [lints]
 workspace = true

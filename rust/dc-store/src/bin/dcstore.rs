@@ -24,15 +24,406 @@
 //!     caller that has to distinguish "contended" from "the store is broken"
 //!     by reading stderr will eventually get it wrong.
 //!
-//! JSON is emitted by hand. The alternative is a serde dependency for one
-//! struct shape on a boundary this small, and the store deliberately carries
-//! only rusqlite.
+//! Responses are serialized from typed `serde` + `schemars` DTO structs so the
+//! checked-in JSON Schema stays derived from the Rust wire types.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::ExitCode;
 
 use dc_proc::cli::{collect_args_with_note, is_version_arg, quote, wants_version};
 use dc_store::{AcquireRequest, Lease, LeaseCode, ReadyMode, ScopeWrite, Store, StoreError};
+use schemars::JsonSchema;
+use serde::Serialize;
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct ErrorEnvelope<'a> {
+    ok: bool,
+    error: &'a str,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct FramingVersionMismatchEnvelope<'a> {
+    ok: bool,
+    code: &'a str,
+    error: String,
+    client_version: u32,
+    server_version: u32,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct VersionResponse<'a> {
+    ok: bool,
+    id: &'a str,
+    component: &'a str,
+    version: &'a str,
+    workbench_schema: i64,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct WorkErrorResponse<'a> {
+    ok: bool,
+    code: &'a str,
+    error: &'a str,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct LeaseDto<'a> {
+    id: &'a str,
+    task_id: &'a str,
+    owner: &'a str,
+    agent: Option<&'a str>,
+    client_id: Option<&'a str>,
+    run_id: Option<&'a str>,
+    branch: Option<&'a str>,
+    token: &'a str,
+    status: &'a str,
+    created_at: &'a str,
+    expires_at: Option<&'a str>,
+    released_at: Option<&'a str>,
+    worktree_path: Option<&'a str>,
+    worktree_id: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct RetiredUnreadableLeaseDto<'a> {
+    lease_id: &'a str,
+    owner: &'a str,
+    expires_at: &'a str,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct AcquireResponse<'a> {
+    ok: bool,
+    lease: LeaseDto<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retired_unreadable_lease: Option<RetiredUnreadableLeaseDto<'a>>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct AcquireConflictResponse<'a> {
+    ok: bool,
+    code: &'a str,
+    task_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    holder: Option<&'a str>,
+    error: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct DiagnoseResponse<'a> {
+    ok: bool,
+    code: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suggested_action: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suggested_tool: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct ReleaseResponse {
+    ok: bool,
+    released: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct RenewResponse<'a> {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lease: Option<LeaseDto<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suggested_action: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct ScopeAppendResponse<'a> {
+    ok: bool,
+    written: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<serde_json::Value>")]
+    current_appended: Option<Box<serde_json::value::RawValue>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suggested_action: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suggested_tool: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct ActiveResponse<'a> {
+    ok: bool,
+    lease: Option<LeaseDto<'a>>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct TaskDto<'a> {
+    id: &'a str,
+    title: &'a str,
+    status: &'a str,
+    difficulty: Option<&'a str>,
+    planned_files: serde_json::Value,
+    agent_appended_planned_files: serde_json::Value,
+    allowed_commands: serde_json::Value,
+    expected_tests: serde_json::Value,
+    forbidden_changes: serde_json::Value,
+    requirement_ids: serde_json::Value,
+    acceptance_criterion_ids: serde_json::Value,
+    blocking_gap_count: i64,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct TaskResponse<'a> {
+    ok: bool,
+    task: Option<TaskDto<'a>>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct ReadyDetailDto<'a> {
+    id: &'a str,
+    ready_to_checkout: bool,
+    blocking_gap_count: i64,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct UnreadableLeaseDto<'a> {
+    task_id: &'a str,
+    lease_id: &'a str,
+    expires_at: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct ReadyResponse<'a> {
+    ok: bool,
+    mode: &'a str,
+    tasks: Vec<&'a str>,
+    ready: Vec<ReadyDetailDto<'a>>,
+    unreadable_leases: Vec<UnreadableLeaseDto<'a>>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct LocalRepositoryResponse<'a> {
+    ok: bool,
+    repository_id: &'a str,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct ListResponse<'a> {
+    ok: bool,
+    leases: Vec<LeaseDto<'a>>,
+    unreadable_leases: Vec<UnreadableLeaseDto<'a>>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct HealthResponse<'a> {
+    ok: bool,
+    degraded: bool,
+    unreadable_leases: Vec<UnreadableLeaseDto<'a>>,
+    id: &'a str,
+    component: &'a str,
+    store: &'a str,
+    version: &'a str,
+    schema_version: i64,
+    exclusion_index: &'a str,
+    active_leases: usize,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct EvidenceAppendResponse {
+    ok: bool,
+    id: i64,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct EvidenceItemDto<'a> {
+    id: i64,
+    #[serde(rename = "type")]
+    kind: &'a str,
+    task_id: Option<&'a str>,
+    requirement_id: Option<&'a str>,
+    acceptance_criterion_id: Option<&'a str>,
+    #[schemars(with = "serde_json::Value")]
+    data_json: Box<serde_json::value::RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data_error: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct EvidenceListResponse<'a> {
+    ok: bool,
+    evidence: Vec<EvidenceItemDto<'a>>,
+    truncated: bool,
+    shown: usize,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct ReviewAppendResponse {
+    ok: bool,
+    review_id: i64,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct ReviewItemDto<'a> {
+    id: i64,
+    task_id: &'a str,
+    acceptance_criterion_id: &'a str,
+    subject_hash: &'a str,
+    #[schemars(with = "serde_json::Value")]
+    record: Box<serde_json::value::RawValue>,
+    recorded_at: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_error: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct ReviewsResponse<'a> {
+    ok: bool,
+    reviews: Vec<ReviewItemDto<'a>>,
+    truncated: bool,
+    shown: usize,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct RequirementItemDto<'a> {
+    id: &'a str,
+    title: &'a str,
+    description: &'a str,
+    priority: &'a str,
+    source: &'a str,
+    acceptance_criteria_json: &'a str,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct RequirementsResponse<'a> {
+    ok: bool,
+    task_found: bool,
+    requirements: Vec<RequirementItemDto<'a>>,
+    missing: Vec<&'a str>,
+    truncated: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct GapItemDto<'a> {
+    id: &'a str,
+    severity: &'a str,
+    gap_type: &'a str,
+    task_id: Option<&'a str>,
+    description: &'a str,
+    recommended_fix: &'a str,
+    blocking: bool,
+    #[schemars(with = "serde_json::Value")]
+    evidence_json: Box<serde_json::value::RawValue>,
+    requirement_id: Option<&'a str>,
+    acceptance_criterion_id: Option<&'a str>,
+    expected_verification_method: Option<&'a str>,
+    file: Option<&'a str>,
+    line: Option<i64>,
+    suggested_command: Option<&'a str>,
+    stdout_path: Option<&'a str>,
+    stderr_path: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evidence_error: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct GapsResponse<'a> {
+    ok: bool,
+    gaps: Vec<GapItemDto<'a>>,
+    truncated: bool,
+    shown: usize,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct GapHistoryItemDto<'a> {
+    task_id: &'a str,
+    gap_id: &'a str,
+    gap_type: &'a str,
+    first_seen_run: i64,
+    last_seen_run: i64,
+    occurrences: i64,
+    resurfaces: i64,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct GapHistoryResponse<'a> {
+    ok: bool,
+    history: Vec<GapHistoryItemDto<'a>>,
+    truncated: bool,
+    shown: usize,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct GapsCountResponse<'a> {
+    ok: bool,
+    task_id: &'a str,
+    count: usize,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct GapUpsertResponse<'a> {
+    ok: bool,
+    gap_id: &'a str,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct RecordIdResponse<'a> {
+    ok: bool,
+    id: &'a str,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct RunDto<'a> {
+    id: &'a str,
+    task_id: &'a str,
+    sandbox: &'a str,
+    environment_json: &'a str,
+    commands_json: &'a str,
+    status: &'a str,
+    started_at: &'a str,
+    finished_at: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct RunsResponse<'a> {
+    ok: bool,
+    runs: Vec<RunDto<'a>>,
+    shown: usize,
+    truncated: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct RunGetResponse<'a> {
+    ok: bool,
+    found: bool,
+    run: Option<RunDto<'a>>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct HandoffDto<'a> {
+    id: &'a str,
+    task_id: &'a str,
+    from_agent: &'a str,
+    to_agent: &'a str,
+    run_id: &'a str,
+    manifest_path: &'a str,
+    status: &'a str,
+    created_at: &'a str,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct HandoffGetResponse<'a> {
+    ok: bool,
+    found: bool,
+    handoff: Option<HandoffDto<'a>>,
+}
+
+fn render_json<T: Serialize>(value: &T) -> Result<String, Failure> {
+    serde_json::to_string(value)
+        .map_err(|err| Failure::Fatal(format!("result could not be rendered as JSON: {err}")))
+}
 
 fn main() -> ExitCode {
     let args = match collect_args_with_note(
@@ -158,16 +549,14 @@ const COMPONENT_ID: &str = "dcstore";
 /// field that tells a schema 10 build from a schema 11 one: both are 0.2.4.
 /// A host that hands its profile to whatever `dcstore` is on PATH checks it
 /// first, rather than learning from `schema_unsupported` on every request.
-fn version_object() -> String {
-    dc_proc::cli::version_object(
-        COMPONENT_ID,
-        STORE_IDENTITY,
-        env!("CARGO_PKG_VERSION"),
-        &[(
-            "workbench_schema",
-            &dc_store::workbench::WORKBENCH_SCHEMA.to_string(),
-        )],
-    )
+fn version_object() -> Result<String, Failure> {
+    render_json(&VersionResponse {
+        ok: true,
+        id: COMPONENT_ID,
+        component: STORE_IDENTITY,
+        version: env!("CARGO_PKG_VERSION"),
+        workbench_schema: dc_store::workbench::WORKBENCH_SCHEMA,
+    })
 }
 
 /// What `health` answers once the exclusion index in the opened database has
@@ -262,7 +651,7 @@ fn open_for(command: &str, db: &str, for_serve: bool) -> Result<Store, Failure> 
 
 fn run(args: &[String]) -> Result<String, Failure> {
     if wants_version(args) {
-        return Ok(version_object());
+        return version_object();
     }
     let parsed = parse(args)?;
     let db = parsed
@@ -286,7 +675,7 @@ fn run(args: &[String]) -> Result<String, Failure> {
 /// and everything a caller acts on is decided here.
 fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<String, Failure> {
     if is_version_arg(command) {
-        return Ok(version_object());
+        return version_object();
     }
     let flag = |name: &str| -> Option<&str> {
         flags
@@ -313,11 +702,11 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
     match command {
         "work" => match store.workbench_request(required("method")?, required("input")?) {
             Ok(reply) => Ok(reply),
-            Err(error) => Ok(object(&[
-                ("ok", &json_bool(false)),
-                ("code", &quote(error.code)),
-                ("error", &quote(&error.message)),
-            ])),
+            Err(error) => render_json(&WorkErrorResponse {
+                ok: false,
+                code: error.code,
+                error: &error.message,
+            }),
         },
         "acquire" => {
             let ttl = match flag("ttl-seconds") {
@@ -356,36 +745,26 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
                 worktree_id: flag("worktree-id").map(str::to_string),
             };
             match store.acquire_outcome(&request) {
-                Ok((lease, retired)) => {
-                    let mut reply =
-                        object(&[("ok", &json_bool(true)), ("lease", &lease_json(&lease))]);
+                Ok((lease, retired)) => render_json(&AcquireResponse {
+                    ok: true,
+                    lease: lease_dto(&lease),
                     // A forced acquire over a lease whose expiry could not be
                     // read cleared it rather than stole it; say which, so the
                     // record shows what was retired and why.
-                    if let Some(r) = retired {
-                        reply.pop();
-                        reply.push_str(&format!(
-                            ",\"retired_unreadable_lease\":{}}}",
-                            object(&[
-                                ("lease_id", &quote(&r.lease_id)),
-                                ("owner", &quote(&r.owner)),
-                                ("expires_at", &quote(&r.expires_at)),
-                            ])
-                        ));
-                    }
-                    Ok(reply)
-                }
+                    retired_unreadable_lease: retired.as_ref().map(|r| RetiredUnreadableLeaseDto {
+                        lease_id: &r.lease_id,
+                        owner: &r.owner,
+                        expires_at: &r.expires_at,
+                    }),
+                }),
                 Err(StoreError::LeaseHeld { task_id, holder }) => {
-                    Err(Failure::Conflict(object(&[
-                        ("ok", &json_bool(false)),
-                        ("code", &quote(LeaseCode::HeldByOther.as_str())),
-                        ("task_id", &quote(&task_id)),
-                        ("holder", &quote(&holder)),
-                        (
-                            "error",
-                            &quote(&format!("task {task_id} is held by {holder}")),
-                        ),
-                    ])))
+                    Err(Failure::Conflict(render_json(&AcquireConflictResponse {
+                        ok: false,
+                        code: LeaseCode::HeldByOther.as_str(),
+                        task_id: &task_id,
+                        holder: Some(&holder),
+                        error: format!("task {task_id} is held by {holder}"),
+                    })?))
                 }
                 // Not a fault: the item is gone, archived or not workable. A
                 // caller branches on the code instead of reading a message.
@@ -393,12 +772,13 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
                     task_id,
                     code,
                     detail,
-                }) => Err(Failure::Conflict(object(&[
-                    ("ok", &json_bool(false)),
-                    ("code", &quote(code)),
-                    ("task_id", &quote(&task_id)),
-                    ("error", &quote(&detail)),
-                ]))),
+                }) => Err(Failure::Conflict(render_json(&AcquireConflictResponse {
+                    ok: false,
+                    code,
+                    task_id: &task_id,
+                    holder: None,
+                    error: detail,
+                })?)),
                 Err(e) => Err(Failure::Fatal(e.to_string())),
             }
         }
@@ -407,25 +787,20 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
             let code = store
                 .diagnose(required("task")?, required("token")?)
                 .map_err(|e| Failure::Fatal(e.to_string()))?;
-            let mut fields: Vec<(&str, String)> = vec![
-                ("ok", json_bool(code == LeaseCode::Valid)),
-                ("code", quote(code.as_str())),
-            ];
-            if let Some((action, tool)) = code.recovery() {
-                fields.push(("suggested_action", quote(action)));
-                fields.push(("suggested_tool", quote(tool)));
-            }
-            Ok(object_owned(&fields))
+            let recovery = code.recovery();
+            render_json(&DiagnoseResponse {
+                ok: code == LeaseCode::Valid,
+                code: code.as_str(),
+                suggested_action: recovery.map(|(action, _)| action),
+                suggested_tool: recovery.map(|(_, tool)| tool),
+            })
         }
 
         "release" => {
             let released = store
                 .release(required("task")?, required("token")?)
                 .map_err(|e| Failure::Fatal(e.to_string()))?;
-            Ok(object(&[
-                ("ok", &json_bool(true)),
-                ("released", &json_bool(released)),
-            ]))
+            render_json(&ReleaseResponse { ok: true, released })
         }
 
         "renew" => {
@@ -436,17 +811,20 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
                 .renew(required("task")?, required("token")?, ttl)
                 .map_err(|e| Failure::Fatal(e.to_string()))?
             {
-                Some(lease) => Ok(object(&[
-                    ("ok", &json_bool(true)),
-                    ("lease", &lease_json(&lease)),
-                ])),
+                Some(lease) => render_json(&RenewResponse {
+                    ok: true,
+                    lease: Some(lease_dto(&lease)),
+                    code: None,
+                    suggested_action: None,
+                }),
                 // No active lease to renew is a normal outcome an agent
                 // branches on: renew only works before expiry.
-                None => Ok(object(&[
-                    ("ok", &json_bool(false)),
-                    ("code", &quote(LeaseCode::Expired.as_str())),
-                    ("suggested_action", &quote("checkout_again")),
-                ])),
+                None => render_json(&RenewResponse {
+                    ok: false,
+                    lease: None,
+                    code: Some(LeaseCode::Expired.as_str()),
+                    suggested_action: Some("checkout_again"),
+                }),
             }
         }
 
@@ -469,87 +847,81 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
                 )
                 .map_err(|e| Failure::Fatal(e.to_string()))?;
             match outcome {
-                ScopeWrite::Written => Ok(object(&[
-                    ("ok", &json_bool(true)),
-                    ("written", &json_bool(true)),
-                ])),
-                ScopeWrite::NoTask => Ok(object(&[
-                    ("ok", &json_bool(false)),
-                    ("written", &json_bool(false)),
-                    ("code", &quote("no_task")),
-                    (
-                        "error",
-                        &quote(
-                            "no such task; scope cannot be widened onto a task that does not exist",
-                        ),
+                ScopeWrite::Written => render_json(&ScopeAppendResponse {
+                    ok: true,
+                    written: true,
+                    code: None,
+                    current_appended: None,
+                    error: None,
+                    suggested_action: None,
+                    suggested_tool: None,
+                }),
+                ScopeWrite::NoTask => render_json(&ScopeAppendResponse {
+                    ok: false,
+                    written: false,
+                    code: Some("no_task"),
+                    current_appended: None,
+                    error: Some(
+                        "no such task; scope cannot be widened onto a task that does not exist",
                     ),
-                ])),
+                    suggested_action: None,
+                    suggested_tool: None,
+                }),
                 ScopeWrite::NotLeased(code) => {
-                    let mut fields: Vec<(&str, String)> = vec![
-                        ("ok", json_bool(false)),
-                        ("written", json_bool(false)),
-                        ("code", quote(code.as_str())),
-                        (
-                            "error",
-                            quote("only the holder of this task's lease may widen its scope"),
-                        ),
-                    ];
-                    if let Some((action, tool)) = code.recovery() {
-                        fields.push(("suggested_action", quote(action)));
-                        fields.push(("suggested_tool", quote(tool)));
-                    }
-                    Ok(object_owned(&fields))
+                    let recovery = code.recovery();
+                    render_json(&ScopeAppendResponse {
+                        ok: false,
+                        written: false,
+                        code: Some(code.as_str()),
+                        current_appended: None,
+                        error: Some("only the holder of this task's lease may widen its scope"),
+                        suggested_action: recovery.map(|(action, _)| action),
+                        suggested_tool: recovery.map(|(_, tool)| tool),
+                    })
                 }
                 // The current value travels with the refusal so the caller can
-                // merge against it directly. Embedded raw: it is already JSON,
-                // and quoting it would hand back a string where the caller
-                // expects the array it has to merge with.
-                ScopeWrite::Stale { current } => Ok(object(&[
-                    ("ok", &json_bool(false)),
-                    ("written", &json_bool(false)),
-                    ("code", &quote("scope_stale")),
-                    ("current_appended", &current),
-                    (
-                        "error",
-                        &quote("the task's appended scope changed since it was read"),
-                    ),
-                ])),
+                // merge against it directly. Parsed as JSON rather than quoted
+                // as a string so the caller receives the array it has to merge with.
+                ScopeWrite::Stale { current } => {
+                    let raw =
+                        serde_json::value::RawValue::from_string(current).unwrap_or_else(|_| {
+                            serde_json::value::RawValue::from_string("[]".to_string())
+                                .expect("static fallback JSON is valid")
+                        });
+                    render_json(&ScopeAppendResponse {
+                        ok: false,
+                        written: false,
+                        code: Some("scope_stale"),
+                        current_appended: Some(raw),
+                        error: Some("the task's appended scope changed since it was read"),
+                        suggested_action: None,
+                        suggested_tool: None,
+                    })
+                }
             }
         }
 
         "active" => {
-            match store
+            let lease = store
                 .active_lease(required("task")?)
-                .map_err(|e| Failure::Fatal(e.to_string()))?
-            {
-                Some(lease) => Ok(object(&[
-                    ("ok", &json_bool(true)),
-                    ("lease", &lease_json(&lease)),
-                ])),
-                None => Ok(object(&[
-                    ("ok", &json_bool(true)),
-                    ("lease", &"null".to_string()),
-                ])),
-            }
+                .map_err(|e| Failure::Fatal(e.to_string()))?;
+            render_json(&ActiveResponse {
+                ok: true,
+                lease: lease.as_ref().map(lease_dto),
+            })
         }
 
         "task" => {
-            match store
+            // A task that does not exist is a normal answer, not a fault:
+            // a caller asking about an unknown id needs to branch, not to
+            // handle an exception.
+            let task = store
                 .task(required("task")?)
-                .map_err(|e| Failure::Fatal(e.to_string()))?
-            {
-                Some(t) => Ok(object(&[
-                    ("ok", &json_bool(true)),
-                    ("task", &task_json(&t)),
-                ])),
-                // A task that does not exist is a normal answer, not a fault:
-                // a caller asking about an unknown id needs to branch, not to
-                // handle an exception.
-                None => Ok(object(&[
-                    ("ok", &json_bool(true)),
-                    ("task", &"null".to_string()),
-                ])),
-            }
+                .map_err(|e| Failure::Fatal(e.to_string()))?;
+            render_json(&TaskResponse {
+                ok: true,
+                task: task.as_ref().map(task_dto),
+            })
         }
 
         // `ready` lists what may be checked out next, in the order the gate
@@ -571,30 +943,23 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
             let ready = store
                 .ready_tasks(mode)
                 .map_err(|e| Failure::Fatal(e.to_string()))?;
-            let ids: Vec<String> = ready.iter().map(|t| quote(&t.id)).collect();
-            let detail: Vec<String> = ready
-                .iter()
-                .map(|t| {
-                    object(&[
-                        ("id", &quote(&t.id)),
-                        ("ready_to_checkout", &json_bool(t.ready_to_checkout())),
-                        ("blocking_gap_count", &t.blocking_gap_count.to_string()),
-                    ])
-                })
-                .collect();
-            // Tasks held by a lease whose expiry cannot be read are left out of
-            // `tasks` (they are not free) and named here, so an operator sees
-            // why a task is missing instead of the whole store failing.
             let unreadable = store
                 .unreadable_leases()
                 .map_err(|e| Failure::Fatal(e.to_string()))?;
-            Ok(object(&[
-                ("ok", &json_bool(true)),
-                ("mode", &quote(mode.as_str())),
-                ("tasks", &format!("[{}]", ids.join(","))),
-                ("ready", &format!("[{}]", detail.join(","))),
-                ("unreadable_leases", &unreadable_json(&unreadable)),
-            ]))
+            render_json(&ReadyResponse {
+                ok: true,
+                mode: mode.as_str(),
+                tasks: ready.iter().map(|t| t.id.as_str()).collect(),
+                ready: ready
+                    .iter()
+                    .map(|t| ReadyDetailDto {
+                        id: &t.id,
+                        ready_to_checkout: t.ready_to_checkout(),
+                        blocking_gap_count: t.blocking_gap_count,
+                    })
+                    .collect(),
+                unreadable_leases: unreadable_dtos(&unreadable),
+            })
         }
 
         // The repository row every item names as its primary. A host that
@@ -603,28 +968,24 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
             store
                 .ensure_local_repository()
                 .map_err(|e| Failure::Fatal(e.to_string()))?;
-            Ok(object(&[
-                ("ok", &json_bool(true)),
-                (
-                    "repository_id",
-                    &quote(dc_store::workbench::LOCAL_REPOSITORY_ID),
-                ),
-            ]))
+            render_json(&LocalRepositoryResponse {
+                ok: true,
+                repository_id: dc_store::workbench::LOCAL_REPOSITORY_ID,
+            })
         }
 
         "list" => {
             let leases = store
                 .active_leases()
                 .map_err(|e| Failure::Fatal(e.to_string()))?;
-            let items: Vec<String> = leases.iter().map(lease_json).collect();
             let unreadable = store
                 .unreadable_leases()
                 .map_err(|e| Failure::Fatal(e.to_string()))?;
-            Ok(object(&[
-                ("ok", &json_bool(true)),
-                ("leases", &format!("[{}]", items.join(","))),
-                ("unreadable_leases", &unreadable_json(&unreadable)),
-            ]))
+            render_json(&ListResponse {
+                ok: true,
+                leases: leases.iter().map(lease_dto).collect(),
+                unreadable_leases: unreadable_dtos(&unreadable),
+            })
         }
 
         // health is the liveness answer the Go client requires before it will
@@ -650,18 +1011,18 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
             let unreadable = store
                 .unreadable_leases()
                 .map_err(|e| Failure::Fatal(e.to_string()))?;
-            Ok(object(&[
-                ("ok", &json_bool(true)),
-                ("degraded", &json_bool(!unreadable.is_empty())),
-                ("unreadable_leases", &unreadable_json(&unreadable)),
-                ("id", &quote(COMPONENT_ID)),
-                ("component", &quote(STORE_IDENTITY)),
-                ("store", &quote(STORE_IDENTITY)),
-                ("version", &quote(env!("CARGO_PKG_VERSION"))),
-                ("schema_version", &dc_store::SCHEMA_VERSION.to_string()),
-                ("exclusion_index", &quote(EXCLUSION_INDEX_VERIFIED)),
-                ("active_leases", &leases.len().to_string()),
-            ]))
+            render_json(&HealthResponse {
+                ok: true,
+                degraded: !unreadable.is_empty(),
+                unreadable_leases: unreadable_dtos(&unreadable),
+                id: COMPONENT_ID,
+                component: STORE_IDENTITY,
+                store: STORE_IDENTITY,
+                version: env!("CARGO_PKG_VERSION"),
+                schema_version: i64::from(dc_store::SCHEMA_VERSION),
+                exclusion_index: EXCLUSION_INDEX_VERIFIED,
+                active_leases: leases.len(),
+            })
         }
 
         "evidence-append" => {
@@ -674,56 +1035,35 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
                     required("data")?,
                 )
                 .map_err(|e| Failure::Fatal(e.to_string()))?;
-            Ok(object(&[("ok", &json_bool(true)), ("id", &id.to_string())]))
+            render_json(&EvidenceAppendResponse { ok: true, id })
         }
 
         "evidence-list" => {
             let (rows, truncated) = store
                 .evidence_list(flag("task"))
                 .map_err(|e| Failure::Fatal(e.to_string()))?;
-            let items: Vec<String> = rows
+            let items: Vec<EvidenceItemDto<'_>> = rows
                 .iter()
                 .map(|r| {
-                    let (data, data_error) =
-                        embed_raw(&r.data_json, dc_store::json::check_container, "null");
-                    with_error(
-                        object(&[
-                            ("id", &r.id.to_string()),
-                            ("type", &quote(&r.kind)),
-                            (
-                                "task_id",
-                                &r.task_id
-                                    .as_deref()
-                                    .map(quote)
-                                    .unwrap_or_else(|| "null".into()),
-                            ),
-                            (
-                                "requirement_id",
-                                &r.requirement_id
-                                    .as_deref()
-                                    .map(quote)
-                                    .unwrap_or_else(|| "null".into()),
-                            ),
-                            (
-                                "acceptance_criterion_id",
-                                &r.acceptance_criterion_id
-                                    .as_deref()
-                                    .map(quote)
-                                    .unwrap_or_else(|| "null".into()),
-                            ),
-                            ("data_json", &data),
-                        ]),
-                        "data_error",
+                    let (data_json, data_error) =
+                        embed_raw_value(&r.data_json, dc_store::json::check_container, "null");
+                    EvidenceItemDto {
+                        id: r.id,
+                        kind: &r.kind,
+                        task_id: r.task_id.as_deref(),
+                        requirement_id: r.requirement_id.as_deref(),
+                        acceptance_criterion_id: r.acceptance_criterion_id.as_deref(),
+                        data_json,
                         data_error,
-                    )
+                    }
                 })
                 .collect();
-            Ok(object(&[
-                ("ok", &json_bool(true)),
-                ("evidence", &format!("[{}]", items.join(","))),
-                ("truncated", &json_bool(truncated)),
-                ("shown", &rows.len().to_string()),
-            ]))
+            render_json(&EvidenceListResponse {
+                ok: true,
+                evidence: items,
+                truncated,
+                shown: rows.len(),
+            })
         }
 
         // One independent review of a task's change against an llm_review
@@ -739,10 +1079,10 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
                     required("record")?,
                 )
                 .map_err(|e| Failure::Fatal(e.to_string()))?;
-            Ok(object(&[
-                ("ok", &json_bool(true)),
-                ("review_id", &id.to_string()),
-            ]))
+            render_json(&ReviewAppendResponse {
+                ok: true,
+                review_id: id,
+            })
         }
 
         // A task's reviews, newest first. The record is embedded as the JSON
@@ -753,34 +1093,28 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
             let (rows, truncated) = store
                 .reviews_list(required("task")?, flag("acceptance-criterion-id"))
                 .map_err(|e| Failure::Fatal(e.to_string()))?;
-            let items: Vec<String> = rows
+            let items: Vec<ReviewItemDto<'_>> = rows
                 .iter()
                 .map(|r| {
                     let (record, record_error) =
-                        embed_raw(&r.record_json, dc_store::json::check_container, "null");
-                    with_error(
-                        object(&[
-                            ("id", &r.id.to_string()),
-                            ("task_id", &quote(&r.task_id)),
-                            (
-                                "acceptance_criterion_id",
-                                &quote(&r.acceptance_criterion_id),
-                            ),
-                            ("subject_hash", &quote(&r.subject_hash)),
-                            ("record", &record),
-                            ("recorded_at", &quote(&r.recorded_at)),
-                        ]),
-                        "record_error",
+                        embed_raw_value(&r.record_json, dc_store::json::check_container, "null");
+                    ReviewItemDto {
+                        id: r.id,
+                        task_id: &r.task_id,
+                        acceptance_criterion_id: &r.acceptance_criterion_id,
+                        subject_hash: &r.subject_hash,
+                        record,
+                        recorded_at: &r.recorded_at,
                         record_error,
-                    )
+                    }
                 })
                 .collect();
-            Ok(object(&[
-                ("ok", &json_bool(true)),
-                ("reviews", &format!("[{}]", items.join(","))),
-                ("truncated", &json_bool(truncated)),
-                ("shown", &rows.len().to_string()),
-            ]))
+            render_json(&ReviewsResponse {
+                ok: true,
+                reviews: items,
+                truncated,
+                shown: rows.len(),
+            })
         }
 
         // The requirement rows a task links to, which the verifier dispatches
@@ -793,40 +1127,31 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
                 .task_requirements(required("task")?)
                 .map_err(|e| Failure::Fatal(e.to_string()))?
             {
-                None => Ok(object(&[
-                    ("ok", &json_bool(true)),
-                    ("task_found", &json_bool(false)),
-                    ("requirements", &"[]".to_string()),
-                    ("missing", &"[]".to_string()),
-                    ("truncated", &json_bool(false)),
-                ])),
-                Some(linked) => {
-                    let items: Vec<String> = linked
+                None => render_json(&RequirementsResponse {
+                    ok: true,
+                    task_found: false,
+                    requirements: Vec::new(),
+                    missing: Vec::new(),
+                    truncated: false,
+                }),
+                Some(linked) => render_json(&RequirementsResponse {
+                    ok: true,
+                    task_found: true,
+                    requirements: linked
                         .rows
                         .iter()
-                        .map(|r| {
-                            object(&[
-                                ("id", &quote(&r.id)),
-                                ("title", &quote(&r.title)),
-                                ("description", &quote(&r.description)),
-                                ("priority", &quote(&r.priority)),
-                                ("source", &quote(&r.source)),
-                                (
-                                    "acceptance_criteria_json",
-                                    &quote(&r.acceptance_criteria_json),
-                                ),
-                            ])
+                        .map(|r| RequirementItemDto {
+                            id: &r.id,
+                            title: &r.title,
+                            description: &r.description,
+                            priority: &r.priority,
+                            source: &r.source,
+                            acceptance_criteria_json: &r.acceptance_criteria_json,
                         })
-                        .collect();
-                    let missing: Vec<String> = linked.missing.iter().map(|m| quote(m)).collect();
-                    Ok(object(&[
-                        ("ok", &json_bool(true)),
-                        ("task_found", &json_bool(true)),
-                        ("requirements", &format!("[{}]", items.join(","))),
-                        ("missing", &format!("[{}]", missing.join(","))),
-                        ("truncated", &json_bool(linked.truncated)),
-                    ]))
-                }
+                        .collect(),
+                    missing: linked.missing.iter().map(String::as_str).collect(),
+                    truncated: linked.truncated,
+                }),
             }
         }
 
@@ -834,56 +1159,44 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
             let (rows, truncated) = store
                 .gaps_list(flag("task"))
                 .map_err(|e| Failure::Fatal(e.to_string()))?;
-            let items: Vec<String> = rows
+            let items: Vec<GapItemDto<'_>> = rows
                 .iter()
                 .map(|r| {
-                    let (evidence, evidence_error) =
-                        embed_raw(&r.evidence_json, dc_store::json::check_array, "[]");
-                    with_error(
-                        object(&[
-                            ("id", &quote(&r.id)),
-                            ("severity", &quote(&r.severity)),
-                            ("gap_type", &quote(&r.gap_type)),
-                            ("task_id", &maybe(r.task_id.as_deref())),
-                            ("description", &quote(&r.description)),
-                            ("recommended_fix", &quote(&r.recommended_fix)),
-                            ("blocking", &json_bool(r.blocking)),
-                            ("evidence_json", &evidence),
-                            // What a criterion gap is about and how it was meant to
-                            // be proven. Stored by `gap-upsert` all along; without
-                            // them here the reply named a criterion gap but not its
-                            // criterion. `null` when the gap is not about one.
-                            ("requirement_id", &maybe(r.requirement_id.as_deref())),
-                            (
-                                "acceptance_criterion_id",
-                                &maybe(r.acceptance_criterion_id.as_deref()),
-                            ),
-                            (
-                                "expected_verification_method",
-                                &maybe(r.expected_verification_method.as_deref()),
-                            ),
-                            // Where the gap is and what reproduces it, dropped the
-                            // same way and for as long.
-                            ("file", &maybe(r.file.as_deref())),
-                            (
-                                "line",
-                                &r.line.map_or_else(|| "null".to_string(), |n| n.to_string()),
-                            ),
-                            ("suggested_command", &maybe(r.suggested_command.as_deref())),
-                            ("stdout_path", &maybe(r.stdout_path.as_deref())),
-                            ("stderr_path", &maybe(r.stderr_path.as_deref())),
-                        ]),
-                        "evidence_error",
+                    let (evidence_json, evidence_error) =
+                        embed_raw_value(&r.evidence_json, dc_store::json::check_array, "[]");
+                    GapItemDto {
+                        id: &r.id,
+                        severity: &r.severity,
+                        gap_type: &r.gap_type,
+                        task_id: r.task_id.as_deref(),
+                        description: &r.description,
+                        recommended_fix: &r.recommended_fix,
+                        blocking: r.blocking,
+                        evidence_json,
+                        // What a criterion gap is about and how it was meant to
+                        // be proven. Stored by `gap-upsert` all along; without
+                        // them here the reply named a criterion gap but not its
+                        // criterion. `null` when the gap is not about one.
+                        requirement_id: r.requirement_id.as_deref(),
+                        acceptance_criterion_id: r.acceptance_criterion_id.as_deref(),
+                        expected_verification_method: r.expected_verification_method.as_deref(),
+                        // Where the gap is and what reproduces it, dropped the
+                        // same way and for as long.
+                        file: r.file.as_deref(),
+                        line: r.line,
+                        suggested_command: r.suggested_command.as_deref(),
+                        stdout_path: r.stdout_path.as_deref(),
+                        stderr_path: r.stderr_path.as_deref(),
                         evidence_error,
-                    )
+                    }
                 })
                 .collect();
-            Ok(object(&[
-                ("ok", &json_bool(true)),
-                ("gaps", &format!("[{}]", items.join(","))),
-                ("truncated", &json_bool(truncated)),
-                ("shown", &rows.len().to_string()),
-            ]))
+            render_json(&GapsResponse {
+                ok: true,
+                gaps: items,
+                truncated,
+                shown: rows.len(),
+            })
         }
 
         // The negative memory `gaps` cannot hold. `gaps` answers "what blocks
@@ -894,26 +1207,24 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
             let (rows, truncated) = store
                 .gap_history_list(flag("task"))
                 .map_err(|e| Failure::Fatal(e.to_string()))?;
-            let items: Vec<String> = rows
+            let items: Vec<GapHistoryItemDto<'_>> = rows
                 .iter()
-                .map(|r| {
-                    object(&[
-                        ("task_id", &quote(&r.task_id)),
-                        ("gap_id", &quote(&r.gap_id)),
-                        ("gap_type", &quote(&r.gap_type)),
-                        ("first_seen_run", &r.first_seen_run.to_string()),
-                        ("last_seen_run", &r.last_seen_run.to_string()),
-                        ("occurrences", &r.occurrences.to_string()),
-                        ("resurfaces", &r.resurfaces.to_string()),
-                    ])
+                .map(|r| GapHistoryItemDto {
+                    task_id: &r.task_id,
+                    gap_id: &r.gap_id,
+                    gap_type: &r.gap_type,
+                    first_seen_run: r.first_seen_run,
+                    last_seen_run: r.last_seen_run,
+                    occurrences: r.occurrences,
+                    resurfaces: r.resurfaces,
                 })
                 .collect();
-            Ok(object(&[
-                ("ok", &json_bool(true)),
-                ("history", &format!("[{}]", items.join(","))),
-                ("truncated", &json_bool(truncated)),
-                ("shown", &rows.len().to_string()),
-            ]))
+            render_json(&GapHistoryResponse {
+                ok: true,
+                history: items,
+                truncated,
+                shown: rows.len(),
+            })
         }
 
         "gaps-clear" => {
@@ -921,12 +1232,11 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
             store
                 .gaps_replace(&task, &[])
                 .map_err(|e| Failure::Fatal(e.to_string()))?;
-            let zero = String::from("0");
-            Ok(object(&[
-                ("ok", &json_bool(true)),
-                ("task_id", &quote(&task)),
-                ("count", &zero),
-            ]))
+            render_json(&GapsCountResponse {
+                ok: true,
+                task_id: &task,
+                count: 0,
+            })
         }
 
         "gaps-replace" => {
@@ -936,12 +1246,11 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
             store
                 .verification_commit(run.as_ref(), &task, &gaps)
                 .map_err(|e| Failure::Fatal(e.to_string()))?;
-            let count = gaps.len().to_string();
-            Ok(object(&[
-                ("ok", &json_bool(true)),
-                ("task_id", &quote(&task)),
-                ("count", &count),
-            ]))
+            render_json(&GapsCountResponse {
+                ok: true,
+                task_id: &task,
+                count: gaps.len(),
+            })
         }
 
         "gap-upsert" => {
@@ -988,10 +1297,10 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
             // caller, which is the second half of why this command has never
             // completed: the flags were refused first, and anything that got
             // past them died here.
-            Ok(object(&[
-                ("ok", &json_bool(true)),
-                ("gap_id", &quote(&gap.id)),
-            ]))
+            render_json(&GapUpsertResponse {
+                ok: true,
+                gap_id: &gap.id,
+            })
         }
 
         "run-record" => {
@@ -1008,7 +1317,10 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
             store
                 .run_record(&run)
                 .map_err(|e| Failure::Fatal(e.to_string()))?;
-            Ok(object(&[("ok", &json_bool(true)), ("id", &quote(&run.id))]))
+            render_json(&RecordIdResponse {
+                ok: true,
+                id: &run.id,
+            })
         }
 
         "handoff" => {
@@ -1025,23 +1337,22 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
             store
                 .handoff_record(&handoff)
                 .map_err(|e| Failure::Fatal(e.to_string()))?;
-            Ok(object(&[
-                ("ok", &json_bool(true)),
-                ("id", &quote(&handoff.id)),
-            ]))
+            render_json(&RecordIdResponse {
+                ok: true,
+                id: &handoff.id,
+            })
         }
 
         "runs" => {
             let (rows, truncated) = store
                 .runs_list(flag("task"))
                 .map_err(|e| Failure::Fatal(e.to_string()))?;
-            let items: Vec<String> = rows.iter().map(run_json).collect();
-            Ok(object(&[
-                ("ok", &json_bool(true)),
-                ("runs", &format!("[{}]", items.join(","))),
-                ("shown", &rows.len().to_string()),
-                ("truncated", &json_bool(truncated)),
-            ]))
+            render_json(&RunsResponse {
+                ok: true,
+                runs: rows.iter().map(run_dto).collect(),
+                shown: rows.len(),
+                truncated,
+            })
         }
 
         "run-get" => {
@@ -1049,21 +1360,14 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
             if id.trim().is_empty() {
                 return Err(Failure::Fatal("--id must not be blank".into()));
             }
-            match store
+            let run = store
                 .run_get(id)
-                .map_err(|e| Failure::Fatal(e.to_string()))?
-            {
-                Some(run) => Ok(object(&[
-                    ("ok", &json_bool(true)),
-                    ("found", &json_bool(true)),
-                    ("run", &run_json(&run)),
-                ])),
-                None => Ok(object(&[
-                    ("ok", &json_bool(true)),
-                    ("found", &json_bool(false)),
-                    ("run", &"null".to_string()),
-                ])),
-            }
+                .map_err(|e| Failure::Fatal(e.to_string()))?;
+            render_json(&RunGetResponse {
+                ok: true,
+                found: run.is_some(),
+                run: run.as_ref().map(run_dto),
+            })
         }
 
         "handoff-get" => {
@@ -1071,21 +1375,14 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
             if id.trim().is_empty() {
                 return Err(Failure::Fatal("--id must not be blank".into()));
             }
-            match store
+            let handoff = store
                 .handoff_get(id)
-                .map_err(|e| Failure::Fatal(e.to_string()))?
-            {
-                Some(handoff) => Ok(object(&[
-                    ("ok", &json_bool(true)),
-                    ("found", &json_bool(true)),
-                    ("handoff", &handoff_json(&handoff)),
-                ])),
-                None => Ok(object(&[
-                    ("ok", &json_bool(true)),
-                    ("found", &json_bool(false)),
-                    ("handoff", &"null".to_string()),
-                ])),
-            }
+                .map_err(|e| Failure::Fatal(e.to_string()))?;
+            render_json(&HandoffGetResponse {
+                ok: true,
+                found: handoff.is_some(),
+                handoff: handoff.as_ref().map(handoff_dto),
+            })
         }
 
         other => Err(Failure::Fatal(format!(
@@ -1094,37 +1391,30 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
     }
 }
 
-fn opt_json_str(value: Option<&str>) -> String {
-    match value {
-        Some(v) => quote(v),
-        None => "null".to_string(),
+fn run_dto(run: &dc_store::records::VerificationRun) -> RunDto<'_> {
+    RunDto {
+        id: &run.id,
+        task_id: &run.task_id,
+        sandbox: &run.sandbox,
+        environment_json: &run.environment_json,
+        commands_json: &run.commands_json,
+        status: &run.status,
+        started_at: &run.started_at,
+        finished_at: run.finished_at.as_deref(),
     }
 }
 
-fn run_json(run: &dc_store::records::VerificationRun) -> String {
-    object(&[
-        ("id", &quote(&run.id)),
-        ("task_id", &quote(&run.task_id)),
-        ("sandbox", &quote(&run.sandbox)),
-        ("environment_json", &quote(&run.environment_json)),
-        ("commands_json", &quote(&run.commands_json)),
-        ("status", &quote(&run.status)),
-        ("started_at", &quote(&run.started_at)),
-        ("finished_at", &opt_json_str(run.finished_at.as_deref())),
-    ])
-}
-
-fn handoff_json(handoff: &dc_store::records::AgentHandoff) -> String {
-    object(&[
-        ("id", &quote(&handoff.id)),
-        ("task_id", &quote(&handoff.task_id)),
-        ("from_agent", &quote(&handoff.from_agent)),
-        ("to_agent", &quote(&handoff.to_agent)),
-        ("run_id", &quote(&handoff.run_id)),
-        ("manifest_path", &quote(&handoff.manifest_path)),
-        ("status", &quote(&handoff.status)),
-        ("created_at", &quote(&handoff.created_at)),
-    ])
+fn handoff_dto(handoff: &dc_store::records::AgentHandoff) -> HandoffDto<'_> {
+    HandoffDto {
+        id: &handoff.id,
+        task_id: &handoff.task_id,
+        from_agent: &handoff.from_agent,
+        to_agent: &handoff.to_agent,
+        run_id: &handoff.run_id,
+        manifest_path: &handoff.manifest_path,
+        status: &handoff.status,
+        created_at: &handoff.created_at,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1206,6 +1496,24 @@ fn read_header(reader: &mut impl BufRead) -> Result<Option<String>, String> {
         .map_err(|_| "header is not UTF-8".to_string())
 }
 
+/// Framing protocol version spoken by `dcstore serve`.
+const SERVE_FRAMING_VERSION: u32 = 1;
+
+/// Line prefix for the `dcstore serve` framing version handshake.
+const SERVE_VERSION_PREFIX: &str = "dcstore-serve/";
+
+/// Parses an already-read header line as a bounded count.
+fn parse_bounded_len(header: &str, limit: usize, what: &str) -> Result<usize, String> {
+    let value: usize = header
+        .trim()
+        .parse()
+        .map_err(|_| format!("{what} header {header:?} is not a number"))?;
+    if value > limit {
+        return Err(format!("{what} declares {value}, over the {limit} cap"));
+    }
+    Ok(value)
+}
+
 /// Reads one length header and parses it as a bounded count.
 fn read_bounded_len(
     reader: &mut impl BufRead,
@@ -1215,14 +1523,17 @@ fn read_bounded_len(
     let Some(header) = read_header(reader)? else {
         return Ok(None);
     };
-    let value: usize = header
-        .trim()
-        .parse()
-        .map_err(|_| format!("{what} header {header:?} is not a number"))?;
-    if value > limit {
-        return Err(format!("{what} declares {value}, over the {limit} cap"));
-    }
-    Ok(Some(value))
+    parse_bounded_len(&header, limit, what).map(Some)
+}
+
+/// Reads the body of a framed request whose argument-count header was already
+/// read (used for backward compatibility with pre-handshake clients).
+fn read_request_with_first_header(
+    reader: &mut impl BufRead,
+    first_header: &str,
+) -> Result<Vec<String>, String> {
+    let count = parse_bounded_len(first_header, MAX_SERVE_ARGS, "argument count")?;
+    read_request_args(reader, count)
 }
 
 /// Reads one framed request: an argument count, then that many
@@ -1236,6 +1547,10 @@ fn read_request(reader: &mut impl BufRead) -> Result<Option<Vec<String>>, String
     let Some(count) = read_bounded_len(reader, MAX_SERVE_ARGS, "argument count")? else {
         return Ok(None);
     };
+    read_request_args(reader, count).map(Some)
+}
+
+fn read_request_args(reader: &mut impl BufRead, count: usize) -> Result<Vec<String>, String> {
     let mut args = Vec::with_capacity(count);
     let mut declared_total = 0usize;
     for index in 0..count {
@@ -1268,7 +1583,7 @@ fn read_request(reader: &mut impl BufRead) -> Result<Option<Vec<String>>, String
         // credential into the caller's logs. Same rule as collect_args.
         args.push(String::from_utf8(buf).map_err(|_| format!("argument {index} is not UTF-8"))?);
     }
-    Ok(Some(args))
+    Ok(args)
 }
 
 /// Writes one framed reply: a status, a byte count, then the document.
@@ -1284,7 +1599,74 @@ fn write_reply(writer: &mut impl Write, status: &str, body: &str) -> std::io::Re
 }
 
 fn fatal_object(message: &str) -> String {
-    object(&[("ok", &json_bool(false)), ("error", &quote(message))])
+    serde_json::to_string(&ErrorEnvelope {
+        ok: false,
+        error: message,
+    })
+    .unwrap_or_else(|_| format!("{{\"ok\":false,\"error\":{}}}", quote(message)))
+}
+
+fn framing_mismatch_object(client_version: u32) -> String {
+    let envelope = FramingVersionMismatchEnvelope {
+        ok: false,
+        code: "framing_version_mismatch",
+        error: format!(
+            "dcstore serve framing version mismatch: client requested v{client_version}, server supports v{SERVE_FRAMING_VERSION}"
+        ),
+        client_version,
+        server_version: SERVE_FRAMING_VERSION,
+    };
+    serde_json::to_string(&envelope).unwrap_or_else(|_| fatal_object(&envelope.error))
+}
+
+/// Outcome of inspecting the first header line on a `dcstore serve` stream.
+enum HandshakeResult {
+    /// Stream closed cleanly before any header arrived.
+    Eof,
+    /// Client completed the versioned framing handshake (`dcstore-serve/1`).
+    Negotiated,
+    /// Pre-handshake client sent a raw argument-count header as its first line.
+    LegacyFirstRequest(Vec<String>),
+    /// Mismatched framing version or malformed handshake header (already replied).
+    Rejected,
+}
+
+/// Negotiates the optional `dcstore-serve/<N>` framing version header on a new
+/// serve stream. Pre-handshake clients that send `<argc>\n` directly are still
+/// accepted transparently.
+fn negotiate_serve_handshake(
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+) -> Result<HandshakeResult, String> {
+    let Some(first_header) = read_header(reader)? else {
+        return Ok(HandshakeResult::Eof);
+    };
+    let trimmed = first_header.trim();
+    if let Some(raw_version) = trimmed.strip_prefix(SERVE_VERSION_PREFIX) {
+        let client_version = match raw_version.parse::<u32>() {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = write_reply(
+                    writer,
+                    "err",
+                    &fatal_object(&format!(
+                        "serve: invalid framing version header {trimmed:?}; expected {SERVE_VERSION_PREFIX}{SERVE_FRAMING_VERSION}"
+                    )),
+                );
+                return Ok(HandshakeResult::Rejected);
+            }
+        };
+        if client_version != SERVE_FRAMING_VERSION {
+            let _ = write_reply(writer, "err", &framing_mismatch_object(client_version));
+            return Ok(HandshakeResult::Rejected);
+        }
+        writeln!(writer, "{SERVE_VERSION_PREFIX}{SERVE_FRAMING_VERSION}")
+            .and_then(|()| writer.flush())
+            .map_err(|e| format!("writing handshake acknowledgement: {e}"))?;
+        return Ok(HandshakeResult::Negotiated);
+    }
+    let args = read_request_with_first_header(reader, &first_header)?;
+    Ok(HandshakeResult::LegacyFirstRequest(args))
 }
 
 /// Maps a [`Failure`] onto the status its exit code would have carried.
@@ -1351,6 +1733,26 @@ fn serve(parsed: &Parsed) -> ExitCode {
     let mut writer = std::io::BufWriter::new(stdout.lock());
     let mut store: Option<Store> = None;
 
+    match negotiate_serve_handshake(&mut reader, &mut writer) {
+        Ok(HandshakeResult::Eof) => return ExitCode::SUCCESS,
+        Ok(HandshakeResult::Rejected) => return ExitCode::from(2),
+        Ok(HandshakeResult::Negotiated) => {}
+        Ok(HandshakeResult::LegacyFirstRequest(request)) => {
+            let (status, body) = serve_one(&mut store, db, &request);
+            if write_reply(&mut writer, status, &body).is_err() {
+                return ExitCode::from(2);
+            }
+        }
+        Err(message) => {
+            let _ = write_reply(
+                &mut writer,
+                "err",
+                &fatal_object(&format!("serve: {message}")),
+            );
+            return ExitCode::from(2);
+        }
+    }
+
     loop {
         let request = match read_request(&mut reader) {
             Ok(None) => return ExitCode::SUCCESS,
@@ -1377,122 +1779,90 @@ fn serve(parsed: &Parsed) -> ExitCode {
     }
 }
 
-fn lease_json(lease: &Lease) -> String {
-    object(&[
-        ("id", &quote(&lease.id)),
-        ("task_id", &quote(&lease.task_id)),
-        ("owner", &quote(&lease.owner)),
-        ("agent", &maybe(lease.agent.as_deref())),
-        ("client_id", &maybe(lease.client_id.as_deref())),
-        ("run_id", &maybe(lease.run_id.as_deref())),
-        ("branch", &maybe(lease.branch.as_deref())),
-        ("token", &quote(&lease.token)),
-        ("status", &quote(&lease.status)),
-        ("created_at", &quote(&lease.created_at)),
-        ("expires_at", &maybe(lease.expires_at.as_deref())),
-        ("released_at", &maybe(lease.released_at.as_deref())),
-        ("worktree_path", &maybe(lease.worktree_path.as_deref())),
-        ("worktree_id", &maybe(lease.worktree_id.as_deref())),
-    ])
+fn lease_dto(lease: &Lease) -> LeaseDto<'_> {
+    LeaseDto {
+        id: &lease.id,
+        task_id: &lease.task_id,
+        owner: &lease.owner,
+        agent: lease.agent.as_deref(),
+        client_id: lease.client_id.as_deref(),
+        run_id: lease.run_id.as_deref(),
+        branch: lease.branch.as_deref(),
+        token: &lease.token,
+        status: &lease.status,
+        created_at: &lease.created_at,
+        expires_at: lease.expires_at.as_deref(),
+        released_at: lease.released_at.as_deref(),
+        worktree_path: lease.worktree_path.as_deref(),
+        worktree_id: lease.worktree_id.as_deref(),
+    }
 }
 
-fn task_json(t: &dc_store::Task) -> String {
-    // The *_json fields are already JSON text, so they are embedded raw rather
-    // than quoted — quoting them would deliver a string where the consumer
-    // expects an array.
-    object(&[
-        ("id", &quote(&t.id)),
-        ("title", &quote(&t.title)),
-        ("status", &quote(&t.status)),
-        ("difficulty", &maybe(t.difficulty.as_deref())),
-        ("planned_files", &t.planned_files_json),
+fn parse_raw_json_array(raw: &str) -> serde_json::Value {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .unwrap_or_else(|_| serde_json::Value::Array(Vec::new()))
+}
+
+fn task_dto(t: &dc_store::Task) -> TaskDto<'_> {
+    // The *_json fields are already JSON text, so they are parsed into structured
+    // JSON values rather than quoted as strings.
+    TaskDto {
+        id: &t.id,
+        title: &t.title,
+        status: &t.status,
+        difficulty: t.difficulty.as_deref(),
+        planned_files: parse_raw_json_array(&t.planned_files_json),
         // The union above is what the gate enforces; this is the part of it an
         // executor added to its own scope. A consumer that cannot tell them
         // apart would report a self-widened write as one the planner authorised.
-        (
-            "agent_appended_planned_files",
-            &t.agent_appended_planned_files_json,
-        ),
-        ("allowed_commands", &t.allowed_commands_json),
-        ("expected_tests", &t.expected_tests_json),
-        ("forbidden_changes", &t.forbidden_changes_json),
+        agent_appended_planned_files: parse_raw_json_array(&t.agent_appended_planned_files_json),
+        allowed_commands: parse_raw_json_array(&t.allowed_commands_json),
+        expected_tests: parse_raw_json_array(&t.expected_tests_json),
+        forbidden_changes: parse_raw_json_array(&t.forbidden_changes_json),
         // Why the task exists, and what it must prove. Emitted even when empty
         // so a consumer can tell a task accountable to no requirement from a
         // store that does not report requirements at all — which is what this
         // boundary answered before, for every task.
-        ("requirement_ids", &t.requirement_ids_json),
-        ("acceptance_criterion_ids", &t.acceptance_criterion_ids_json),
+        requirement_ids: parse_raw_json_array(&t.requirement_ids_json),
+        acceptance_criterion_ids: parse_raw_json_array(&t.acceptance_criterion_ids_json),
         // Derived from the task's gaps on every read. An explicit checkout of a
         // blocked task still works; this is how it says why it is blocked.
-        ("blocking_gap_count", &t.blocking_gap_count.to_string()),
-    ])
+        blocking_gap_count: t.blocking_gap_count,
+    }
 }
 
-/// Text from a column the store embeds into its reply *unquoted*. A value that
-/// is not provably one JSON value of the expected kind is never spliced in —
-/// that is how a stored `[]}],"gaps":[],"x":[{"q":0` made two gaps decode as
-/// none. The row is kept, `fallback` stands in for the value, and the reason
-/// travels beside it so the reader reports the row instead of trusting it.
-fn embed_raw(
+/// Text from a column the store embeds into its reply as structured JSON.
+/// A value that is not provably one JSON value of the expected kind is never
+/// spliced in — the row is kept, `fallback` stands in for the value, and the
+/// reason travels beside it so the reader reports the row instead of trusting it.
+fn embed_raw_value(
     text: &str,
     check: fn(&str) -> Result<(), String>,
-    fallback: &str,
-) -> (String, Option<String>) {
+    fallback_json: &'static str,
+) -> (Box<serde_json::value::RawValue>, Option<String>) {
+    let fallback = || {
+        serde_json::value::RawValue::from_string(fallback_json.to_string())
+            .expect("static fallback JSON is valid")
+    };
     match check(text) {
-        Ok(()) => (text.to_string(), None),
-        Err(why) => (fallback.to_string(), Some(why)),
+        Ok(()) => match serde_json::value::RawValue::from_string(text.to_string()) {
+            Ok(raw) => (raw, None),
+            Err(why) => (fallback(), Some(why.to_string())),
+        },
+        Err(why) => (fallback(), Some(why)),
     }
-}
-
-/// Appends `"key": <reason>` to an already-built object when there is a reason.
-fn with_error(mut object: String, key: &str, error: Option<String>) -> String {
-    if let Some(why) = error {
-        object.pop();
-        object.push_str(&format!(",{}:{}}}", quote(key), quote(&why)));
-    }
-    object
 }
 
 /// The leases a sweep could not judge, each with its expiry as stored.
-fn unreadable_json(leases: &[Lease]) -> String {
-    let items: Vec<String> = leases
+fn unreadable_dtos(leases: &[Lease]) -> Vec<UnreadableLeaseDto<'_>> {
+    leases
         .iter()
-        .map(|l| {
-            object(&[
-                ("task_id", &quote(&l.task_id)),
-                ("lease_id", &quote(&l.id)),
-                ("expires_at", &maybe(l.expires_at.as_deref())),
-            ])
+        .map(|l| UnreadableLeaseDto {
+            task_id: &l.task_id,
+            lease_id: &l.id,
+            expires_at: l.expires_at.as_deref(),
         })
-        .collect();
-    format!("[{}]", items.join(","))
-}
-
-fn object(fields: &[(&str, &String)]) -> String {
-    let body: Vec<String> = fields
-        .iter()
-        .map(|(k, v)| format!("{}:{}", quote(k), v))
-        .collect();
-    format!("{{{}}}", body.join(","))
-}
-
-fn object_owned(fields: &[(&str, String)]) -> String {
-    let body: Vec<String> = fields
-        .iter()
-        .map(|(k, v)| format!("{}:{}", quote(k), v))
-        .collect();
-    format!("{{{}}}", body.join(","))
-}
-
-fn maybe(value: Option<&str>) -> String {
-    match value {
-        Some(v) => quote(v),
-        None => "null".to_string(),
-    }
-}
-
-fn json_bool(v: bool) -> String {
-    if v { "true".into() } else { "false".into() }
+        .collect()
 }
 
 #[cfg(test)]
@@ -1863,5 +2233,188 @@ mod serve_frame_tests {
             body,
             "{\"ok\":false,\"error\":\"serve: argument count declares 65, over the 64 cap\"}"
         );
+    }
+
+    #[test]
+    fn handshake_acknowledges_matching_version_and_reads_next_request() {
+        let mut reader = Scripted::new(vec![
+            raw("dcstore-serve/1\n"),
+            header(1),
+            header(6),
+            raw("health"),
+        ]);
+        let mut out = Vec::new();
+        let res = negotiate_serve_handshake(&mut reader, &mut out).expect("handshake succeeds");
+        assert!(matches!(res, HandshakeResult::Negotiated));
+        assert_eq!(String::from_utf8(out).unwrap(), "dcstore-serve/1\n");
+        let next = read_request(&mut reader)
+            .expect("request follows handshake")
+            .expect("a request");
+        assert_eq!(next, vec!["health".to_string()]);
+    }
+
+    #[test]
+    fn handshake_rejects_mismatched_version_with_structured_error() {
+        let mut reader = Scripted::new(vec![raw("dcstore-serve/99\n"), Seg::Tripwire]);
+        let mut out = Vec::new();
+        let res = negotiate_serve_handshake(&mut reader, &mut out).expect("handled mismatch");
+        assert!(matches!(res, HandshakeResult::Rejected));
+        let text = String::from_utf8(out).unwrap();
+        let (status, rest) = text.split_once('\n').unwrap();
+        let (len, body) = rest.split_once('\n').unwrap();
+        assert_eq!(status, "err");
+        assert_eq!(len.parse::<usize>().unwrap(), body.len());
+        let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["code"], "framing_version_mismatch");
+        assert_eq!(parsed["client_version"], 99);
+        assert_eq!(parsed["server_version"], SERVE_FRAMING_VERSION);
+    }
+
+    #[test]
+    fn handshake_accepts_pre_handshake_client_first_request() {
+        let mut reader = Scripted::new(vec![header(1), header(6), raw("health")]);
+        let mut out = Vec::new();
+        let res = negotiate_serve_handshake(&mut reader, &mut out).expect("legacy client");
+        match res {
+            HandshakeResult::LegacyFirstRequest(args) => {
+                assert_eq!(args, vec!["health".to_string()]);
+            }
+            _ => panic!("expected LegacyFirstRequest"),
+        }
+        assert!(out.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod stdio_schema_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// Canonical Draft 2020-12 schema root covering every `dcstore` stdio
+    /// command response envelope and framing error envelope.
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct DcstoreStdioV1Contract {
+        version: VersionResponse<'static>,
+        health: HealthResponse<'static>,
+        acquire: AcquireResponse<'static>,
+        acquire_conflict: AcquireConflictResponse<'static>,
+        diagnose: DiagnoseResponse<'static>,
+        release: ReleaseResponse,
+        renew: RenewResponse<'static>,
+        scope_append: ScopeAppendResponse<'static>,
+        active: ActiveResponse<'static>,
+        task: TaskResponse<'static>,
+        ready: ReadyResponse<'static>,
+        local_repository: LocalRepositoryResponse<'static>,
+        list: ListResponse<'static>,
+        evidence_append: EvidenceAppendResponse,
+        evidence_list: EvidenceListResponse<'static>,
+        review_append: ReviewAppendResponse,
+        reviews: ReviewsResponse<'static>,
+        requirements: RequirementsResponse<'static>,
+        gaps: GapsResponse<'static>,
+        gap_history: GapHistoryResponse<'static>,
+        gaps_clear: GapsCountResponse<'static>,
+        gaps_replace: GapsCountResponse<'static>,
+        gap_upsert: GapUpsertResponse<'static>,
+        run_record: RecordIdResponse<'static>,
+        handoff: RecordIdResponse<'static>,
+        runs: RunsResponse<'static>,
+        run_get: RunGetResponse<'static>,
+        handoff_get: HandoffGetResponse<'static>,
+        work_error: WorkErrorResponse<'static>,
+        framing_version_mismatch: FramingVersionMismatchEnvelope<'static>,
+        error_envelope: ErrorEnvelope<'static>,
+    }
+
+    fn sort_json(value: serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut entries: Vec<(String, serde_json::Value)> =
+                    map.into_iter().map(|(k, v)| (k, sort_json(v))).collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut sorted = serde_json::Map::new();
+                for (k, v) in entries {
+                    sorted.insert(k, v);
+                }
+                serde_json::Value::Object(sorted)
+            }
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.into_iter().map(sort_json).collect())
+            }
+            other => other,
+        }
+    }
+
+    fn render_schema() -> String {
+        let generator = schemars::generate::SchemaSettings::draft2020_12().into_generator();
+        let mut value =
+            serde_json::to_value(generator.into_root_schema_for::<DcstoreStdioV1Contract>())
+                .expect("schema serializes to JSON Value");
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "$id".to_string(),
+                serde_json::Value::String(
+                    "https://devcouncil.local/protocols/dcstore/stdio.v1.schema.json".to_string(),
+                ),
+            );
+            obj.insert(
+                "$comment".to_string(),
+                serde_json::Value::String(
+                    "Generated from Rust wire types in rust/dc-store by stdio_schema_matches_rust_types; regenerate with DC_UPDATE_SCHEMA=1. Additive-only within v1."
+                        .to_string(),
+                ),
+            );
+            obj.insert(
+                "title".to_string(),
+                serde_json::Value::String("DevCouncil dcstore stdio v1 contract".to_string()),
+            );
+        }
+        let sorted = sort_json(value);
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&sorted).expect("schema formats cleanly")
+        )
+    }
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+    }
+
+    #[test]
+    fn stdio_schema_matches_rust_types() {
+        let generated = render_schema();
+        let root = repo_root();
+        let targets = [
+            root.join("protocols/dcstore/stdio.v1.schema.json"),
+            root.join("backend/contracts/dcstore.stdio.v1.schema.json"),
+        ];
+        if std::env::var("DC_UPDATE_SCHEMA").as_deref() == Ok("1") {
+            for target in &targets {
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent).expect("create schema parent dir");
+                }
+                std::fs::write(target, &generated).expect("write generated schema");
+            }
+            return;
+        }
+        for target in &targets {
+            let existing = std::fs::read_to_string(target).unwrap_or_else(|err| {
+                panic!(
+                    "missing {}: {err}. Regenerate with DC_UPDATE_SCHEMA=1 cargo test -p dc-store --bin dcstore stdio_schema_matches_rust_types",
+                    target.display()
+                )
+            });
+            assert_eq!(
+                existing,
+                generated,
+                "{} is out of date with Rust wire types. Regenerate with DC_UPDATE_SCHEMA=1 cargo test -p dc-store --bin dcstore stdio_schema_matches_rust_types",
+                target.display()
+            );
+        }
     }
 }

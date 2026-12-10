@@ -316,3 +316,93 @@ func TestACancelledCallReleasesItsSlot(t *testing.T) {
 	}
 	assertNoSlotsHeld(t, c)
 }
+
+func TestServeHandshakeNegotiatesAndReusesChild(t *testing.T) {
+	c := client(t)
+	seedTask(t, c, "TASK-HS-1")
+	t.Cleanup(c.Close)
+
+	if err := c.Available(context.Background()); err != nil {
+		t.Fatalf("available over handshaked serve: %v", err)
+	}
+	child := idleChild(t, c)
+	if !child.handshaked {
+		t.Fatal("expected served child to complete framing version handshake")
+	}
+	if c.pool.legacyFraming.Load() {
+		t.Fatal("real binary with handshake support should not fall back to legacy framing")
+	}
+	assertNoSlotsHeld(t, c)
+}
+
+func TestServeHandshakeVersionMismatchIsRejectedCleanly(t *testing.T) {
+	c := client(t)
+	seedTask(t, c, "TASK-HS-2")
+	t.Cleanup(c.Close)
+	c.pool.handshakeVersion = 99
+
+	err := c.Available(context.Background())
+	if err == nil {
+		t.Fatal("expected FramingVersionError when client sends unsupported framing version")
+	}
+	var mismatch *FramingVersionError
+	if !errors.As(err, &mismatch) {
+		t.Fatalf("expected *FramingVersionError, got %T: %v", err, err)
+	}
+	if mismatch.ClientVersion != 99 || mismatch.ServerVersion != serveFramingVersion {
+		t.Fatalf("unexpected mismatch versions: %+v", mismatch)
+	}
+	assertNoSlotsHeld(t, c)
+}
+
+func TestServeHandshakeServerAckMismatchIsRejectedCleanly(t *testing.T) {
+	c := fakeClient(t, "dcstore-serve/2\n")
+
+	err := c.Available(context.Background())
+	if err == nil {
+		t.Fatal("expected FramingVersionError on mismatched server ack")
+	}
+	var mismatch *FramingVersionError
+	if !errors.As(err, &mismatch) {
+		t.Fatalf("expected *FramingVersionError, got %T: %v", err, err)
+	}
+	if mismatch.ClientVersion != serveFramingVersion || mismatch.ServerVersion != 2 {
+		t.Fatalf("unexpected mismatch versions: %+v", mismatch)
+	}
+	assertNoSlotsHeld(t, c)
+}
+
+func TestServePreHandshakeBinaryFallsBackToLegacyFraming(t *testing.T) {
+	testsupport.RequireShellFakes(t)
+	dir := t.TempDir()
+	healthBody := fmt.Sprintf(`{"ok":true,"store":"dc-store","schema_version":%d,"exclusion_index":"verified","active_leases":0}`, SchemaVersion)
+	errBody := `{"ok":false,"error":"serve: argument count header \"dcstore-serve/1\" is not a number"}`
+	script := filepath.Join(dir, "legacy-serve.sh")
+	body := fmt.Sprintf(`#!/bin/sh
+IFS= read -r first
+case "$first" in
+  dcstore-serve/*)
+    printf 'err\n%d\n%%s' '%s'
+    exit 2
+    ;;
+  *)
+    printf 'ok\n%d\n%%s' '%s'
+    exit 0
+    ;;
+esac
+`, len(errBody), errBody, len(healthBody), healthBody)
+	// #nosec G306 -- test executable script
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c := New(script, filepath.Join(t.TempDir(), "state.sqlite"))
+	t.Cleanup(c.Close)
+
+	if err := c.Available(context.Background()); err != nil {
+		t.Fatalf("pre-handshake serve binary should fall back cleanly: %v", err)
+	}
+	if !c.pool.legacyFraming.Load() {
+		t.Fatal("expected pool to latch legacyFraming after pre-handshake fallback")
+	}
+	assertNoSlotsHeld(t, c)
+}

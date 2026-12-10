@@ -39,6 +39,7 @@ tgrep-core = { git = "https://github.com/microsoft/tgrep", rev = "241128bd197618
 # reads "unparseable output" for a search that ran perfectly.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+schemars.workspace = true
 
 # The query side of a learned ranking has to split a query exactly the way the
 # model's Python tokeniser split the documents, and BERT's uncased pipeline is

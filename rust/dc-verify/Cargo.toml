@@ -13,7 +13,9 @@ dc-evidence = { path = "../dc-evidence" }
 # crate so a consumer that only redacts — GitPulse's ledger — need not compile
 # the tree-sitter below.
 dc-redact = { path = "../dc-redact" }
+serde.workspace = true
 serde_json = "1.0.151"
+schemars.workspace = true
 # AST-aware stub and test-rigor detection (src/stub_ast.rs). The same grammar
 # versions devmap-extract already builds, from the workspace table; enabled
 # unconditionally, so there is no feature-off shape to rot.

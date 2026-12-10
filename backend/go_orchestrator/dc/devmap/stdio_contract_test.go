@@ -230,3 +230,101 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 	refusal := devmapStdout(t, bin, home, nil, "--json", "integrate", "cursor", "--project-root", root, "--check")
 	check("error_envelope", refusal)
 }
+
+func devmapStdoutRaw(t *testing.T, bin, home string, stdin []byte, args ...string) []byte {
+	t.Helper()
+	cmd := exec.Command(bin, args...)
+	cmd.Env = testsupport.HostConfigChildEnv(home)
+	cmd.Stdin = bytes.NewReader(stdin)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	_ = cmd.Run()
+	raw := bytes.TrimSpace(out.Bytes())
+	if idx := bytes.IndexByte(raw, '\n'); idx >= 0 {
+		raw = raw[:idx]
+	}
+	if len(raw) == 0 {
+		t.Fatalf("devmap %v wrote empty stdout", args)
+	}
+	return raw
+}
+
+// TestDevmapLiveStdioSchemaReplay replays the real devmap binary across all
+// invoked subcommands and validates every JSON response against the generated
+// Draft 2020-12 schema at protocols/devmap/stdio.v1.schema.json.
+func TestDevmapLiveStdioSchemaReplay(t *testing.T) {
+	bin := devmapBinary(t)
+	schemaPath := filepath.Join("..", "..", "..", "..", "protocols", "devmap", "stdio.v1.schema.json")
+	schema := testsupport.LoadJSONSchema(t, schemaPath)
+
+	home := t.TempDir()
+	root := fixtureRepo(t)
+	if err := os.WriteFile(filepath.Join(root, "app.go"),
+		[]byte("package main\n\nimport \"fmt\"\n\nfunc Helper(x int) int { return x + 1 }\nfunc Unused() int { return 42 }\nfunc main() { fmt.Println(Helper(1)) }\n"),
+		0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "README.md"),
+		[]byte("# Demo\nCalls `Helper`.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, gitArgs := range [][]string{
+		{"init", "-b", "main"},
+		{"config", "user.name", "Test"},
+		{"config", "user.email", "test@example.com"},
+		{"add", "."},
+		{"commit", "-m", "init"},
+	} {
+		gitCmd := exec.Command("git", gitArgs...)
+		gitCmd.Dir = root
+		if out, err := gitCmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", gitArgs, err, out)
+		}
+	}
+
+	validate := func(cmdName string, stdin []byte, args ...string) {
+		t.Helper()
+		raw := devmapStdoutRaw(t, bin, home, stdin, args...)
+		schema.AssertValidPointer(t, "devmap "+cmdName, "#/$defs/DevmapCommandsSchema/properties/"+cmdName, raw)
+	}
+
+	validate("build", nil, "--json", "build", root)
+	validate("build_unchanged", nil, "--json", "build", root)
+	validate("status", nil, "--json", "status", "--root", root)
+	validate("search", nil, "--json", "search", "--root", root, "Helper")
+	validate("dead", nil, "--json", "dead", "--root", root)
+	validate("deps", nil, "--json", "deps", "--root", root, "app.go")
+	validate("neighbors", nil, "--json", "neighbors", "--root", root, "app.go::Helper")
+	validate("manifest", nil, "--json", "manifest", root)
+	validate("explore", nil, "--json", "explore", "--root", root, "Helper")
+	validate("impact", nil, "--json", "impact", "--root", root, "app.go::Helper")
+	validate("trace", nil, "--json", "trace", "--root", root, "main")
+	validate("affected", nil, "--json", "affected", "--root", root, "app.go")
+	validate("ask", nil, "--json", "ask", "--root", root, "--evidence", "Helper")
+	validate("blast", nil, "--json", "blast", "--root", root, "--at", "HEAD")
+	validate("suspects", nil, "--json", "suspects", "--root", root, "--since", "HEAD", "Helper")
+	validate("skeleton", nil, "--json", "skeleton", "--root", root, "app.go")
+	validate("literals", nil, "--json", "literals", "--root", root, "--", "42")
+	validate("doc_drift", nil, "--json", "doc-drift", "--root", root)
+	validate("routes", nil, "--json", "routes", "--root", root)
+	validate("api_impact", nil, "--json", "api-impact", "--root", root, "/health")
+	validate("cypher", nil, "--json", "cypher", "--root", root, "MATCH (n:Function) RETURN n.name LIMIT 1")
+	validate("preview", []byte("package main\nfunc Helper(x int) int { return x + 2 }\nfunc main() { _ = Helper(1) }\n"),
+		"--json", "preview", "--root", root, "--file", "app.go")
+	validate("doctor", nil, "--json", "doctor", "--root", root)
+	validate("paths", nil, "--json", "paths", "--root", root)
+	validate("clones", nil, "--json", "clones", "--root", root)
+	validate("version", nil, "--json", "version")
+
+	servers := []byte(`{"servers":[{"name":"contract-probe","command":"` +
+		testsupport.AbsoluteFixturePath("/opt/probe/bin/probe") + `","args":["mcp"]}]}`)
+	validate("integrate", servers, "--json", "integrate", "claude", "--project-root", root, "--servers-stdin", "--check")
+	validate("integrate", servers, "--json", "integrate", "claude", "--project-root", root, "--servers-stdin")
+	validate("integrate_remove", servers, "--json", "integrate", "claude", "--project-root", root, "--servers-stdin",
+		"--remove", "--check", "--only-path", filepath.Join(root, ".mcp.json"))
+
+	agentsDoc := []byte(`{"agents":[{"name":"probe-agent","content":"---\nname: probe-agent\ndescription: Probe\n---\n# Probe\n"}],"rules":[]}`)
+	validate("agents_install", agentsDoc, "--json", "agents", "install", "--project-root", root, "--agents-stdin", "--dry-run")
+
+	validate("error_envelope", nil, "--json", "status", "--root", filepath.Join(t.TempDir(), "does-not-exist"))
+}

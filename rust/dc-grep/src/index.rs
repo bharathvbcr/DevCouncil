@@ -105,7 +105,7 @@ const INDEX_FILES: &[&str] = &[
     "lexical.bin",
 ];
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IndexRequest {
     pub root: PathBuf,
@@ -123,7 +123,7 @@ pub struct IndexRequest {
     pub sparse: Option<PathBuf>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct IndexResponse {
     pub ok: bool,
     pub engine: &'static str,
@@ -166,6 +166,7 @@ pub struct IndexResponse {
     /// ranking that says `complete: false` can be told why without a second
     /// tool. Counts add up to `lexical_unindexed`; the sample is bounded.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(default)]
     pub lexical_unindexed_by_class: BTreeMap<&'static str, LeftOut>,
     /// The ceiling that stopped the ranked build, if one did: its own
     /// (`lexical_postings`) or the walk's (`files`, `duration`, `input_bytes`).
@@ -186,6 +187,7 @@ pub struct IndexResponse {
     /// is stale, which is otherwise invisible: the build succeeds and the
     /// ranking is simply missing files nobody asked about.
     #[serde(skip_serializing_if = "is_zero")]
+    #[schemars(default)]
     pub lexical_unmatched: usize,
 }
 
@@ -199,7 +201,7 @@ fn is_zero(value: &usize) -> bool {
 const LEFT_OUT_SAMPLE: usize = 50;
 
 /// One cause for leaving an admissible file out of the ranked index.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, schemars::JsonSchema)]
 pub struct LeftOut {
     pub count: usize,
     pub sample: Vec<String>,
@@ -220,7 +222,7 @@ impl IndexResponse {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct SearchIndex {
     pub status: &'static str,
     pub reason: Option<String>,

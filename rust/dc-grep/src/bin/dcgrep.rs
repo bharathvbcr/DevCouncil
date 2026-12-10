@@ -14,7 +14,74 @@ use std::io::Read;
 use std::process::ExitCode;
 
 use dc_grep::{IDENTITY, IndexRequest, ListRequest, RankedRequest, Request, SCHEMA_VERSION};
-use dc_proc::cli::{collect_args, is_version_arg, version_object};
+use dc_proc::cli::{collect_args, is_version_arg};
+use schemars::JsonSchema;
+use serde::Serialize;
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct ErrorEnvelope<'a> {
+    ok: bool,
+    error: &'a str,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct VersionResponse<'a> {
+    ok: bool,
+    id: &'a str,
+    component: &'a str,
+    version: &'a str,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct HealthLimits {
+    max_results: usize,
+    max_list_results: usize,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct HealthCapabilities {
+    fixed_strings: bool,
+    include_hidden: bool,
+    preserve_whitespace: bool,
+    include_oversized: bool,
+    include_symlinks: bool,
+    precompose_unicode: bool,
+    include_devcouncil: bool,
+    ignore_dot_ignore: bool,
+    include_git_tracked: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct HealthResponse<'a> {
+    ok: bool,
+    id: &'a str,
+    component: &'a str,
+    version: &'a str,
+    searcher: &'a str,
+    schema_version: u32,
+    engine: &'a str,
+    index_engine: &'a str,
+    ranked_engines: Vec<&'static str>,
+    ranked_vocabularies: Vec<&'static str>,
+    limits: HealthLimits,
+    capabilities: HealthCapabilities,
+}
+
+fn render_error(message: &str) -> String {
+    serde_json::to_string(&ErrorEnvelope {
+        ok: false,
+        error: message,
+    })
+    .unwrap_or_else(|_| {
+        // Hand-rolled fallback, because this is the path taken when
+        // serialisation itself is what failed.
+        format!(
+            "{{\"ok\":false,\"error\":{}}}",
+            serde_json::to_string(message)
+                .unwrap_or_else(|_| "\"error message was not renderable\"".to_string())
+        )
+    })
+}
 
 fn main() -> ExitCode {
     match run() {
@@ -23,13 +90,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(message) => {
-            // Hand-rolled rather than serialised, because this is the path
-            // taken when serialisation itself is what failed.
-            dc_proc::respond!(
-                "{{\"ok\":false,\"error\":{}}}",
-                serde_json::to_string(&message)
-                    .unwrap_or_else(|_| "\"error message was not renderable\"".to_string())
-            );
+            dc_proc::respond!("{}", render_error(&message));
             ExitCode::from(2)
         }
     }
@@ -40,12 +101,12 @@ const COMPONENT_ID: &str = "dcgrep";
 fn run() -> Result<String, String> {
     let args = collect_args()?;
     if args.iter().any(|arg| is_version_arg(arg)) {
-        return Ok(version_object(
-            COMPONENT_ID,
-            IDENTITY,
-            env!("CARGO_PKG_VERSION"),
-            &[],
-        ));
+        return render(&VersionResponse {
+            ok: true,
+            id: COMPONENT_ID,
+            component: IDENTITY,
+            version: env!("CARGO_PKG_VERSION"),
+        });
     }
     match args.first().map(String::as_str) {
         // The ranked fields are what this build *can* read, taken from the one
@@ -58,18 +119,33 @@ fn run() -> Result<String, String> {
         // invisible: the caller asks for everything, receives a prefix under a
         // flag it is not obliged to read, and believes it has the whole tree.
         // Reporting them lets that be asserted rather than assumed.
-        Some("health") => Ok(format!(
-            "{{\"ok\":true,\"id\":\"{COMPONENT_ID}\",\"component\":\"{IDENTITY}\",\"version\":\"{}\",\"searcher\":\"{IDENTITY}\",\"schema_version\":{SCHEMA_VERSION},\
-             \"engine\":\"ripgrep\",\"index_engine\":\"tgrep-core\",\
-             \"ranked_engines\":{},\"ranked_vocabularies\":{},\
-             \"limits\":{{\"max_results\":{},\"max_list_results\":{}}},\
-             \"capabilities\":{{\"fixed_strings\":true,\"include_hidden\":true,\"preserve_whitespace\":true,\"include_oversized\":true,\"include_symlinks\":true,\"precompose_unicode\":true,\"include_devcouncil\":true,\"ignore_dot_ignore\":true,\"include_git_tracked\":true}}}}",
-            env!("CARGO_PKG_VERSION"),
-            render(&dc_grep::ranked_engines())?,
-            render(&dc_grep::ranked_vocabularies())?,
-            dc_grep::MAX_MAX_RESULTS,
-            dc_grep::MAX_LIST_RESULTS,
-        )),
+        Some("health") => render(&HealthResponse {
+            ok: true,
+            id: COMPONENT_ID,
+            component: IDENTITY,
+            version: env!("CARGO_PKG_VERSION"),
+            searcher: IDENTITY,
+            schema_version: SCHEMA_VERSION,
+            engine: "ripgrep",
+            index_engine: "tgrep-core",
+            ranked_engines: dc_grep::ranked_engines().to_vec(),
+            ranked_vocabularies: dc_grep::ranked_vocabularies().to_vec(),
+            limits: HealthLimits {
+                max_results: dc_grep::MAX_MAX_RESULTS,
+                max_list_results: dc_grep::MAX_LIST_RESULTS,
+            },
+            capabilities: HealthCapabilities {
+                fixed_strings: true,
+                include_hidden: true,
+                preserve_whitespace: true,
+                include_oversized: true,
+                include_symlinks: true,
+                precompose_unicode: true,
+                include_devcouncil: true,
+                ignore_dot_ignore: true,
+                include_git_tracked: true,
+            },
+        }),
         Some("search") | None => search(),
         Some("files") => list(),
         Some("index") => index(),
@@ -165,4 +241,118 @@ fn index() -> Result<String, String> {
     let response = dc_grep::build_index(&request)?;
     serde_json::to_string(&response)
         .map_err(|err| format!("result could not be rendered as JSON: {err}"))
+}
+
+#[cfg(test)]
+mod stdio_schema_tests {
+    use super::*;
+    use dc_grep::{IndexResponse, ListResponse, RankedResponse, Response};
+    use std::path::PathBuf;
+
+    /// Canonical Draft 2020-12 schema root covering every `dcgrep` stdio
+    /// command request and response envelope.
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct DcgrepStdioV1Contract {
+        health: HealthResponse<'static>,
+        version: VersionResponse<'static>,
+        search_request: Request,
+        search_response: Response,
+        files_request: ListRequest,
+        files_response: ListResponse,
+        index_request: IndexRequest,
+        index_response: IndexResponse,
+        rank_request: RankedRequest,
+        rank_response: RankedResponse,
+        error_envelope: ErrorEnvelope<'static>,
+    }
+
+    fn sort_json(value: serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut entries: Vec<(String, serde_json::Value)> =
+                    map.into_iter().map(|(k, v)| (k, sort_json(v))).collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut sorted = serde_json::Map::new();
+                for (k, v) in entries {
+                    sorted.insert(k, v);
+                }
+                serde_json::Value::Object(sorted)
+            }
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.into_iter().map(sort_json).collect())
+            }
+            other => other,
+        }
+    }
+
+    fn render_schema() -> String {
+        let generator = schemars::generate::SchemaSettings::draft2020_12().into_generator();
+        let mut value =
+            serde_json::to_value(generator.into_root_schema_for::<DcgrepStdioV1Contract>())
+                .expect("schema serializes to JSON Value");
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "$id".to_string(),
+                serde_json::Value::String(
+                    "https://devcouncil.local/protocols/dcgrep/stdio.v1.schema.json".to_string(),
+                ),
+            );
+            obj.insert(
+                "$comment".to_string(),
+                serde_json::Value::String(
+                    "Generated from Rust wire types in rust/dc-grep by stdio_schema_matches_rust_types; regenerate with DC_UPDATE_SCHEMA=1. Additive-only within v1."
+                        .to_string(),
+                ),
+            );
+            obj.insert(
+                "title".to_string(),
+                serde_json::Value::String("DevCouncil dcgrep stdio v1 contract".to_string()),
+            );
+        }
+        let sorted = sort_json(value);
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&sorted).expect("schema formats cleanly")
+        )
+    }
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+    }
+
+    #[test]
+    fn stdio_schema_matches_rust_types() {
+        let generated = render_schema();
+        let root = repo_root();
+        let targets = [
+            root.join("protocols/dcgrep/stdio.v1.schema.json"),
+            root.join("backend/contracts/dcgrep.stdio.v1.schema.json"),
+        ];
+        if std::env::var("DC_UPDATE_SCHEMA").as_deref() == Ok("1") {
+            for target in &targets {
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent).expect("create schema parent dir");
+                }
+                std::fs::write(target, &generated).expect("write generated schema");
+            }
+            return;
+        }
+        for target in &targets {
+            let existing = std::fs::read_to_string(target).unwrap_or_else(|err| {
+                panic!(
+                    "missing {}: {err}. Regenerate with DC_UPDATE_SCHEMA=1 cargo test -p dc-grep --bin dcgrep stdio_schema_matches_rust_types",
+                    target.display()
+                )
+            });
+            assert_eq!(
+                existing,
+                generated,
+                "{} is out of date with Rust wire types. Regenerate with DC_UPDATE_SCHEMA=1 cargo test -p dc-grep --bin dcgrep stdio_schema_matches_rust_types",
+                target.display()
+            );
+        }
+    }
 }

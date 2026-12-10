@@ -112,6 +112,8 @@ mod reporter;
 mod session;
 mod sha256;
 mod skills;
+#[cfg(test)]
+mod stdio_schema_tests;
 
 use crate::cli::{validate_limits, version_line, Cli, Commands, ProgressMode};
 use crate::reporter::ProgressReporter;
