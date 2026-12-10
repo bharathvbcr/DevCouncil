@@ -870,3 +870,130 @@ fn a_constructed_value_binds_its_local_name_so_the_receiver_can_be_typed() {
         );
     }
 }
+
+#[test]
+fn java_and_csharp_emit_structured_receiver_chains_separating_fields_from_qualifiers() {
+    use devmap_extract::model::{ReceiverChain, ReceiverChainKind};
+
+    let java_src = r#"
+package com.example;
+
+class App {
+    void run(Context ctx) {
+        ctx.engine.tick();
+        this.engine.clock.now();
+        java.util.Collections.emptyList();
+        com.example.Util.helper();
+    }
+}
+"#;
+    let java_ext = extract_file("App.java", java_src);
+    let java_call = |name: &str| {
+        java_ext
+            .calls
+            .iter()
+            .find(|c| c.callee_name == name)
+            .unwrap_or_else(|| panic!("missing Java call `{name}`"))
+    };
+
+    let tick = java_call("tick");
+    assert_eq!(tick.receiver_expr.as_deref(), Some("ctx.engine"));
+    assert_eq!(
+        tick.receiver_chain,
+        Some(ReceiverChain {
+            kind: ReceiverChainKind::ValueChain,
+            segments: vec!["ctx".into(), "engine".into()],
+        })
+    );
+
+    let now = java_call("now");
+    assert_eq!(now.receiver_expr.as_deref(), Some("this.engine.clock"));
+    assert_eq!(
+        now.receiver_chain,
+        Some(ReceiverChain {
+            kind: ReceiverChainKind::ValueChain,
+            segments: vec!["this".into(), "engine".into(), "clock".into()],
+        })
+    );
+
+    let empty_list = java_call("emptyList");
+    assert_eq!(empty_list.receiver_expr.as_deref(), Some("Collections"));
+    assert_eq!(
+        empty_list.receiver_chain,
+        Some(ReceiverChain {
+            kind: ReceiverChainKind::TypeQualifier,
+            segments: vec!["java".into(), "util".into(), "Collections".into()],
+        })
+    );
+
+    let helper = java_call("helper");
+    assert_eq!(helper.receiver_expr.as_deref(), Some("Util"));
+    assert_eq!(
+        helper.receiver_chain,
+        Some(ReceiverChain {
+            kind: ReceiverChainKind::TypeQualifier,
+            segments: vec!["com".into(), "example".into(), "Util".into()],
+        })
+    );
+
+    let csharp_src = r#"
+namespace AppNs {
+    class App {
+        void Run(Context ctx) {
+            ctx.Engine.Tick();
+            this.Engine.Clock.Now();
+            System.Console.WriteLine("x");
+            MyNs.Util.Helper();
+        }
+    }
+}
+"#;
+    let cs_ext = extract_file("App.cs", csharp_src);
+    let cs_call = |name: &str| {
+        cs_ext
+            .calls
+            .iter()
+            .find(|c| c.callee_name == name)
+            .unwrap_or_else(|| panic!("missing C# call `{name}`"))
+    };
+
+    let cs_tick = cs_call("Tick");
+    assert_eq!(cs_tick.receiver_expr.as_deref(), Some("ctx.Engine"));
+    assert_eq!(
+        cs_tick.receiver_chain,
+        Some(ReceiverChain {
+            kind: ReceiverChainKind::ValueChain,
+            segments: vec!["ctx".into(), "Engine".into()],
+        })
+    );
+
+    let cs_now = cs_call("Now");
+    assert_eq!(cs_now.receiver_expr.as_deref(), Some("this.Engine.Clock"));
+    assert_eq!(
+        cs_now.receiver_chain,
+        Some(ReceiverChain {
+            kind: ReceiverChainKind::ValueChain,
+            segments: vec!["this".into(), "Engine".into(), "Clock".into()],
+        })
+    );
+
+    let write_line = cs_call("WriteLine");
+    assert_eq!(write_line.receiver_expr.as_deref(), Some("Console"));
+    assert_eq!(
+        write_line.receiver_chain,
+        Some(ReceiverChain {
+            kind: ReceiverChainKind::TypeQualifier,
+            segments: vec!["System".into(), "Console".into()],
+        })
+    );
+
+    let cs_helper = cs_call("Helper");
+    assert_eq!(cs_helper.receiver_expr.as_deref(), Some("Util"));
+    assert_eq!(
+        cs_helper.receiver_chain,
+        Some(ReceiverChain {
+            kind: ReceiverChainKind::TypeQualifier,
+            segments: vec!["MyNs".into(), "Util".into()],
+        })
+    );
+}

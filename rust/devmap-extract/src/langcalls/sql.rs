@@ -92,6 +92,7 @@ pub fn extract_sql_call(
         caller_symbol,
         callee_name,
         receiver_expr,
+        receiver_chain: None,
         span: node_span(span),
     });
 }
