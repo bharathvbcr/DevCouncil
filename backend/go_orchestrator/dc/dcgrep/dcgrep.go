@@ -31,6 +31,7 @@ import (
 	"math"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
@@ -106,6 +107,14 @@ type Client struct {
 	maxOutput     int
 	maxListOutput int
 	maxStderr     int
+
+	// capsMu caches the binary's health-reported capabilities so callers do not
+	// pay a `health` probe on every search. Keyed by capsBinary so replacing
+	// Binary on a Client invalidates the cached probe.
+	capsMu               sync.Mutex
+	capsLoaded           bool
+	capsBinary           string
+	supportsExcludePaths bool
 }
 
 // New builds a client with defaults.
@@ -130,6 +139,9 @@ type Request struct {
 	IncludeIgnored bool `json:"include_ignored,omitempty"`
 	// CaseInsensitive matches without regard to case.
 	CaseInsensitive bool `json:"case_insensitive,omitempty"`
+	// ExcludePaths lists exact repository-relative, forward-slashed file paths
+	// the searcher must skip before opening or counting.
+	ExcludePaths []string `json:"exclude_paths,omitempty"`
 }
 
 // Match is one matching line.
@@ -193,6 +205,10 @@ type Result struct {
 // Callers turn it into a message naming the remedy rather than an empty result.
 var ErrNoBinary = errors.New("no dcgrep binary configured")
 
+// ErrExcludePathsUnsupported is returned when a search requests ExcludePaths
+// against an older dcgrep binary that does not advertise exclude_paths support.
+var ErrExcludePathsUnsupported = errors.New("dcgrep binary does not support exclude_paths")
+
 func call[Req, Resp any](
 	ctx context.Context,
 	c *Client,
@@ -217,6 +233,12 @@ func call[Req, Resp any](
 // Every error here names a fault, and none of them is reachable by a search
 // that simply found nothing: that is a Result with Count zero.
 func (c *Client) Search(ctx context.Context, req Request) (*Result, error) {
+	if len(req.ExcludePaths) > 0 && !c.SupportsExcludePaths(ctx) {
+		if c == nil || c.Binary == "" {
+			return nil, ErrNoBinary
+		}
+		return nil, ErrExcludePathsUnsupported
+	}
 	return call[Request, Result](ctx, c, "search", req, func(r *Request, root string) {
 		r.Root = root
 	})
@@ -898,43 +920,104 @@ func (c *Client) Rank(ctx context.Context, req RankedRequest) (*RankedResult, er
 	})
 }
 
-// Available reports whether the searcher can be reached, by asking it to
-// identify itself rather than by the absence of an error.
-func (c *Client) Available(ctx context.Context) error {
+type healthReply struct {
+	OK            bool   `json:"ok"`
+	Searcher      string `json:"searcher"`
+	SchemaVersion int    `json:"schema_version"`
+	Capabilities  struct {
+		ExcludePaths bool `json:"exclude_paths"`
+	} `json:"capabilities"`
+}
+
+func (c *Client) probeHealth(ctx context.Context) (*healthReply, error) {
 	if c == nil || c.Binary == "" {
-		return ErrNoBinary
+		return nil, ErrNoBinary
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
 	// #nosec G204 -- the configured binary and a literal subcommand.
-	cmd := exec.CommandContext(ctx, c.Binary, "health")
+	cmd := exec.CommandContext(probeCtx, c.Binary, "health")
 	proc.ConfigureGroup(cmd)
 	stdout := &proc.CappedBuffer{Limit: c.stderrBound()}
 	cmd.Stdout = stdout
 	cmd.WaitDelay = waitDelay
-	if runErr, timedOut := proc.RunBounded(ctx, cmd.Run); timedOut {
-		return errors.New("health probe timed out")
+	if runErr, timedOut := proc.RunBounded(probeCtx, cmd.Run); timedOut {
+		return nil, errors.New("health probe timed out")
 	} else if runErr != nil {
-		return runErr
+		return nil, runErr
 	}
 
-	var health struct {
-		OK            bool   `json:"ok"`
-		Searcher      string `json:"searcher"`
-		SchemaVersion int    `json:"schema_version"`
-	}
+	var health healthReply
 	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &health); err != nil {
-		return fmt.Errorf("unparseable health reply: %w", err)
+		return nil, fmt.Errorf("unparseable health reply: %w", err)
 	}
 	if !health.OK || health.Searcher != identity {
-		return fmt.Errorf("%s identified itself as %q, not %q", c.Binary, health.Searcher, identity)
+		return nil, fmt.Errorf("%s identified itself as %q, not %q", c.Binary, health.Searcher, identity)
 	}
 	if health.SchemaVersion != SchemaVersion {
-		return fmt.Errorf("%s speaks schema %d, this harness speaks %d",
+		return nil, fmt.Errorf("%s speaks schema %d, this harness speaks %d",
 			c.Binary, health.SchemaVersion, SchemaVersion)
 	}
+	return &health, nil
+}
+
+// Available reports whether the searcher can be reached, by asking it to
+// identify itself rather than by the absence of an error.
+func (c *Client) Available(ctx context.Context) error {
+	health, err := c.probeHealth(ctx)
+	if err != nil {
+		return err
+	}
+	c.capsMu.Lock()
+	c.capsLoaded = true
+	c.capsBinary = c.Binary
+	c.supportsExcludePaths = health.Capabilities.ExcludePaths
+	c.capsMu.Unlock()
 	return nil
+}
+
+// SupportsExcludePaths reports whether the configured dcgrep binary advertises
+// the exclude_paths capability in its health response. The probe result is
+// cached per (Client, Binary) so repeated searches do not re-exec `health`.
+func (c *Client) SupportsExcludePaths(ctx context.Context) bool {
+	if c == nil || c.Binary == "" {
+		return false
+	}
+	binary := c.Binary
+	c.capsMu.Lock()
+	if c.capsLoaded && c.capsBinary == binary {
+		supported := c.supportsExcludePaths
+		c.capsMu.Unlock()
+		return supported
+	}
+	c.capsMu.Unlock()
+
+	health, err := c.probeHealth(ctx)
+	if err != nil {
+		// Do not cache a transient caller cancellation as permanent lack of support.
+		if ctx.Err() != nil {
+			return false
+		}
+		c.capsMu.Lock()
+		if c.Binary == binary {
+			c.capsLoaded = true
+			c.capsBinary = binary
+			c.supportsExcludePaths = false
+		}
+		c.capsMu.Unlock()
+		return false
+	}
+
+	supported := health.Capabilities.ExcludePaths
+	c.capsMu.Lock()
+	if c.Binary == binary {
+		c.capsLoaded = true
+		c.capsBinary = binary
+		c.supportsExcludePaths = supported
+	}
+	c.capsMu.Unlock()
+	return supported
 }
 
 // outputBound, listOutputBound and stderrBound resolve the per-invocation

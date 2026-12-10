@@ -63,7 +63,7 @@ fn run() -> Result<String, String> {
              \"engine\":\"ripgrep\",\"index_engine\":\"tgrep-core\",\
              \"ranked_engines\":{},\"ranked_vocabularies\":{},\
              \"limits\":{{\"max_results\":{},\"max_list_results\":{}}},\
-             \"capabilities\":{{\"fixed_strings\":true,\"include_hidden\":true,\"preserve_whitespace\":true,\"include_oversized\":true,\"include_symlinks\":true,\"precompose_unicode\":true,\"include_devcouncil\":true,\"ignore_dot_ignore\":true,\"include_git_tracked\":true}}}}",
+             \"capabilities\":{{\"fixed_strings\":true,\"include_hidden\":true,\"preserve_whitespace\":true,\"include_oversized\":true,\"include_symlinks\":true,\"precompose_unicode\":true,\"include_devcouncil\":true,\"ignore_dot_ignore\":true,\"include_git_tracked\":true,\"exclude_paths\":true}}}}",
             env!("CARGO_PKG_VERSION"),
             render(&dc_grep::ranked_engines())?,
             render(&dc_grep::ranked_vocabularies())?,
