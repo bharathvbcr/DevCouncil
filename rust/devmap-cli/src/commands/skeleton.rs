@@ -1,7 +1,9 @@
 use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
-use crate::output::{emit_truncation, emit_unavailable, open_for_read, WIDEN_BUDGET};
+use crate::output::{
+    emit_recovery, emit_truncation, emit_unavailable, open_for_read, WIDEN_BUDGET,
+};
 
 #[derive(clap::Args)]
 #[group(id = "Skeleton")]
@@ -35,6 +37,7 @@ fn emit_skeleton(report: &devmap_query::SkeletonReport) {
     match report.presence {
         SkeletonPresence::NotInIndex => {
             outln!("{}: not in the index", report.file);
+            emit_recovery(report.recovery.as_ref());
             return;
         }
         SkeletonPresence::Empty => {

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use crate::cli::{default_root_hint, root_parser, Cli};
 use crate::commands::routes::{repo_root_for, report_scan, scan_budget};
-use crate::output::{emit_store_answer, open_for_read};
+use crate::output::{emit_recovery_value, emit_store_answer, open_for_read};
 
 #[derive(clap::Args)]
 #[group(id = "ApiImpact")]
@@ -43,6 +43,7 @@ fn report_api_impact(impact: &serde_json::Value) {
             "No route matched {:?}.",
             impact["route"].as_str().unwrap_or("")
         );
+        emit_recovery_value(impact.get("recovery"));
         report_scan(impact);
         return;
     }

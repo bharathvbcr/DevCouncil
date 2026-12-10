@@ -294,10 +294,20 @@ fn parse_query(query: &str, default_limit: usize) -> Result<Pattern, Value> {
 
     for clause in ["CREATE", "DELETE", "MERGE", "SET", "REMOVE", "DETACH"] {
         if split_on_keyword(&normalized, clause).len() > 1 {
+            let error = "Mutating Cypher clauses are not supported. This is a read-only index.";
             return Err(json!({
                 "ok": false,
                 "code": "mutating_clause",
-                "error": "Mutating Cypher clauses are not supported. This is a read-only index."
+                "error": error,
+                "recovery": crate::model::RecoveryHint {
+                    code: "mutating_clause".to_string(),
+                    message: format!(
+                        "Remove the `{clause}` clause. Only read-only MATCH ... RETURN queries are supported."
+                    ),
+                    next_tool: Some("cypher".to_string()),
+                    candidates: Vec::new(),
+                    detail: Some(json!({"clause": clause})),
+                },
             }));
         }
     }
@@ -306,35 +316,75 @@ fn parse_query(query: &str, default_limit: usize) -> Result<Pattern, Value> {
     // Looking for substrings parsed RETURN inside a literal as syntax and
     // accepted arbitrary input preceding the first MATCH.
     if !normalized.to_ascii_uppercase().starts_with("MATCH ") {
-        return Err(unsupported(&normalized));
+        return Err(clause_error(
+            "missing_match",
+            "MATCH",
+            "Query must start with a `MATCH` clause. Example: MATCH (a)-[r:calls]->(b) RETURN a, b LIMIT 50",
+            &normalized,
+        ));
     }
     let returns = split_on_keyword(&normalized["MATCH ".len()..], "RETURN");
     let [pattern_and_where, tail] = returns.as_slice() else {
-        return Err(unsupported(&normalized));
+        let msg = if returns.len() < 2 {
+            "Missing `RETURN` clause. Example: MATCH (a)-[r:calls]->(b) RETURN a, b LIMIT 50"
+        } else {
+            "Multiple `RETURN` clauses are not supported. Use a single `RETURN` clause."
+        };
+        return Err(clause_error("missing_return", "RETURN", msg, &normalized));
     };
     if tail.trim().is_empty() {
-        return Err(unsupported(&normalized));
+        return Err(clause_error(
+            "empty_return",
+            "RETURN",
+            "Empty `RETURN` clause. Specify bound variables (e.g. `RETURN a, b` or `RETURN a.name`).",
+            &normalized,
+        ));
     }
     let limits = split_on_keyword(tail, "LIMIT");
     let (projection, limit_requested) = match limits.as_slice() {
         [projection] => (*projection, default_limit),
         [projection, limit] => (
             *projection,
-            limit
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| unsupported(&normalized))?,
+            limit.trim().parse::<usize>().map_err(|_| {
+                clause_error(
+                    "invalid_limit",
+                    "LIMIT",
+                    "Invalid `LIMIT` value; expected a positive integer (e.g. `LIMIT 50`).",
+                    &normalized,
+                )
+            })?,
         ),
-        _ => return Err(unsupported(&normalized)),
+        _ => {
+            return Err(clause_error(
+                "duplicate_limit",
+                "LIMIT",
+                "Multiple `LIMIT` clauses are not supported. Use a single `LIMIT <integer>`.",
+                &normalized,
+            ))
+        }
     };
     let wheres = split_on_keyword(pattern_and_where, "WHERE");
     let (pattern, where_text) = match wheres.as_slice() {
         [pattern] => (*pattern, ""),
         [pattern, clause] if !clause.trim().is_empty() => (*pattern, *clause),
-        _ => return Err(unsupported(&normalized)),
+        _ => {
+            return Err(clause_error(
+                "invalid_where_clause",
+                "WHERE",
+                "Malformed or empty `WHERE` clause. Supported: `WHERE contains(a.name, '…')` and `starts with(b.path, '…')` joined by `AND`.",
+                &normalized,
+            ))
+        }
     };
 
-    let bound = parse_pattern(pattern).ok_or_else(|| unsupported(&normalized))?;
+    let bound = parse_pattern(pattern).ok_or_else(|| {
+        clause_error(
+            "invalid_match_pattern",
+            "MATCH",
+            "Unsupported `MATCH` pattern. Supported: `MATCH (a)` or `MATCH (a)-[r:calls|imports|…]->(b)`.",
+            &normalized,
+        )
+    })?;
     if let Err(item) = validate_return(projection, &bound.variables) {
         return Err(unsupported_return(&normalized, &item, &bound.variables));
     }
@@ -352,16 +402,41 @@ fn parse_query(query: &str, default_limit: usize) -> Result<Pattern, Value> {
             .map(|(_, canonical)| (*canonical).to_string())
             .unwrap_or_else(|| name.clone());
         if !crate::EDGE_KIND_LABELS.contains(&canonical.as_str()) {
+            let candidates: Vec<crate::model::RecoveryCandidate> =
+                devmap_store::trigram::rank_candidates(
+                    name,
+                    crate::EDGE_KIND_LABELS.iter().copied(),
+                    5,
+                    devmap_store::trigram::DEFAULT_MIN_SCORE,
+                )
+                .into_iter()
+                .map(|c| crate::model::RecoveryCandidate {
+                    value: c.value,
+                    kind: "relationship".to_string(),
+                    score: c.score,
+                })
+                .collect();
+            let error = format!(
+                "Unknown relationship type '{name}'. This graph emits: {}. \
+            Refusing rather than returning an empty result, which would read as 'nothing matches' \
+            rather than 'that name cannot match'.",
+                crate::EDGE_KIND_LABELS.join(", ")
+            );
             return Err(json!({
                 "ok": false,
                 "code": "unknown_relationship",
-                "error": format!(
-                    "Unknown relationship type '{name}'. This graph emits: {}. \
-            Refusing rather than returning an empty result, which would read as 'nothing matches' \
-            rather than 'that name cannot match'.",
-                    crate::EDGE_KIND_LABELS.join(", ")
-                ),
+                "error": error,
                 "known_relationships": crate::EDGE_KIND_LABELS,
+                "recovery": crate::model::RecoveryHint {
+                    code: "unknown_relationship".to_string(),
+                    message: format!(
+                        "Replace relationship `{name}` with one of: {}.",
+                        crate::EDGE_KIND_LABELS.join(", ")
+                    ),
+                    next_tool: Some("cypher".to_string()),
+                    candidates,
+                    detail: Some(json!({"clause": "MATCH", "relationship": name})),
+                },
             }));
         }
         resolved.push(canonical);
@@ -469,26 +544,40 @@ fn unsupported_return(query: &str, item: &str, bound: &[&str]) -> Value {
         .map(|field| format!("a.{field}"))
         .collect::<Vec<_>>()
         .join(", ");
+    let error = format!(
+        "Unsupported RETURN item {item:?}. This engine returns the bound variables' rows \
+         whole: RETURN {}, or a field of a node ({fields}). Refusing rather than answering \
+         with rows the caller did not ask for.",
+        bound.join(", ")
+    );
     json!({
         "ok": false,
         "code": "unsupported_return",
-        "error": format!(
-            "Unsupported RETURN item {item:?}. This engine returns the bound variables' rows \
-             whole: RETURN {}, or a field of a node ({fields}). Refusing rather than answering \
-             with rows the caller did not ask for.",
-            bound.join(", ")
-        ),
+        "error": error,
         "query": query,
+        "recovery": crate::model::RecoveryHint {
+            code: "unsupported_return".to_string(),
+            message: format!("Use `RETURN {}` or one of the supported fields ({fields}).", bound.join(", ")),
+            next_tool: Some("cypher".to_string()),
+            candidates: Vec::new(),
+            detail: Some(json!({"clause": "RETURN", "item": item})),
+        },
     })
 }
 
-fn unsupported(query: &str) -> Value {
+fn clause_error(code: &str, clause: &str, message: &str, query: &str) -> Value {
     json!({
         "ok": false,
-        "code": "unsupported_query",
-        "error": "Unsupported Cypher. Supported: \
-    MATCH (a)-[r:calls|imports|…]->(b) WHERE … RETURN a, b LIMIT n",
+        "code": code,
+        "error": message,
         "query": query,
+        "recovery": crate::model::RecoveryHint {
+            code: code.to_string(),
+            message: message.to_string(),
+            next_tool: Some("cypher".to_string()),
+            candidates: Vec::new(),
+            detail: Some(json!({"clause": clause})),
+        },
     })
 }
 
@@ -504,15 +593,23 @@ pub fn run(graph: &Value, query: &str, default_limit: usize) -> Value {
     };
 
     if !pattern.where_clause.unparsed.is_empty() {
+        let error = format!(
+            "Unsupported WHERE term(s): {}. Supported: contains(a.name, '…') and \
+        starts with(b.path, '…'), joined by AND. Refusing rather than returning unfiltered rows.",
+            pattern.where_clause.unparsed.join("; ")
+        );
         return json!({
             "ok": false,
             "code": "unsupported_where",
-            "error": format!(
-                "Unsupported WHERE term(s): {}. Supported: contains(a.name, '…') and \
-        starts with(b.path, '…'), joined by AND. Refusing rather than returning unfiltered rows.",
-                pattern.where_clause.unparsed.join("; ")
-            ),
+            "error": error,
             "unparsed_where": pattern.where_clause.unparsed,
+            "recovery": crate::model::RecoveryHint {
+                code: "unsupported_where".to_string(),
+                message: "Rewrite the `WHERE` clause using `contains(a.name, '…')` and/or `starts with(b.path, '…')` joined by `AND`.".to_string(),
+                next_tool: Some("cypher".to_string()),
+                candidates: Vec::new(),
+                detail: Some(json!({"clause": "WHERE", "unparsed_where": pattern.where_clause.unparsed})),
+            },
         });
     }
 
@@ -789,8 +886,10 @@ starts with(b.path, 'nowhere/') RETURN a, b",
     fn a_query_this_subset_cannot_read_is_refused_with_the_shape_it_wants() {
         let result = run(&graph(), "SHOW DATABASES", 50);
         assert_eq!(result["ok"], json!(false));
-        assert_eq!(result["code"], json!("unsupported_query"));
+        assert_eq!(result["code"], json!("missing_match"));
         assert!(result["error"].as_str().unwrap().contains("MATCH"));
+        assert_eq!(result["recovery"]["code"], json!("missing_match"));
+        assert_eq!(result["recovery"]["next_tool"], json!("cypher"));
     }
 
     /// The parser found `MATCH ` and ` RETURN ` and took whatever lay between
@@ -801,22 +900,34 @@ starts with(b.path, 'nowhere/') RETURN a, b",
     /// WHERE grammar cannot name, and a label the engine never filters on.
     #[test]
     fn a_pattern_this_subset_cannot_read_is_refused_not_answered_as_every_node() {
-        for query in [
-            "MATCH (((( RETURN ))))",
-            "MATCH garbage RETURN a",
-            "MATCH (a RETURN a",
-            "MATCH (x) RETURN x",
-            "MATCH (a:Function) RETURN a",
-            "MATCH (a)-[r:calls]->(b RETURN a, b",
-            "MATCH (a)-[r:calls]->(b) extra RETURN a, b",
-            "MATCH (a)-[r:calls]->(x) RETURN a",
-            "MATCH (a) RETURN",
+        for (query, expected_code) in [
+            ("MATCH (((( RETURN ))))", "invalid_match_pattern"),
+            ("MATCH garbage RETURN a", "invalid_match_pattern"),
+            ("MATCH (a RETURN a", "invalid_match_pattern"),
+            ("MATCH (x) RETURN x", "invalid_match_pattern"),
+            ("MATCH (a:Function) RETURN a", "invalid_match_pattern"),
+            (
+                "MATCH (a)-[r:calls]->(b RETURN a, b",
+                "invalid_match_pattern",
+            ),
+            (
+                "MATCH (a)-[r:calls]->(b) extra RETURN a, b",
+                "invalid_match_pattern",
+            ),
+            ("MATCH (a)-[r:calls]->(x) RETURN a", "invalid_match_pattern"),
+            ("MATCH (a) RETURN", "empty_return"),
+            ("MATCH (a) RETURN   ", "empty_return"),
+            ("MATCH (a)", "missing_return"),
+            ("MATCH (a) RETURN a LIMIT nope", "invalid_limit"),
+            ("MATCH (a) RETURN a LIMIT 1 LIMIT 2", "duplicate_limit"),
+            ("MATCH (a) WHERE RETURN a", "invalid_where_clause"),
         ] {
             let result = run(&graph(), query, 50);
             assert_eq!(result["ok"], json!(false), "{query}: {result}");
+            assert_eq!(result["code"], json!(expected_code), "{query}: {result}");
             assert_eq!(
-                result["code"],
-                json!("unsupported_query"),
+                result["recovery"]["code"],
+                json!(expected_code),
                 "{query}: {result}"
             );
         }

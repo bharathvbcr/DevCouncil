@@ -871,6 +871,13 @@ pub struct Store {
     lazy_walk: Mutex<LazyWalk>,
 }
 
+#[cfg(test)]
+impl Store {
+    pub(crate) fn conn_for_test(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().expect("store conn lock")
+    }
+}
+
 /// A test's stand-in for the start of a lazy walk; see [`LazyWalk::probe`].
 #[cfg(test)]
 pub(crate) type WalkProbe = std::sync::Arc<dyn Fn(&std::sync::atomic::AtomicBool) + Send + Sync>;
@@ -2965,6 +2972,9 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "symbol_name",
         ],
     ),
+    ("trigram_terms", &["term_id", "kind", "value", "value_norm"]),
+    ("trigram_postings", &["kind", "trigram", "term_id"]),
+    ("payload_trigram_terms", &["payload_id", "term_id"]),
     (
         "file_rows",
         &["row_id", "file_id", "payload_id", "valid_from", "valid_to"],

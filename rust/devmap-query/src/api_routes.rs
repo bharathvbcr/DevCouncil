@@ -1257,6 +1257,45 @@ pub fn api_impact(root: &Path, graph: &Value, budget: &ScanBudget, target: &str)
         .find(|r| r["path"].as_str() == Some(target) || r["id"].as_str() == Some(target))
         .or(matched.first())
     else {
+        let route_candidates: Vec<String> = mapped["routes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| {
+                r["id"]
+                    .as_str()
+                    .or_else(|| r["path"].as_str())
+                    .map(str::to_string)
+            })
+            .collect();
+        let candidates: Vec<crate::model::RecoveryCandidate> =
+            devmap_store::trigram::rank_candidates(
+                target,
+                route_candidates,
+                5,
+                devmap_store::trigram::DEFAULT_MIN_SCORE,
+            )
+            .into_iter()
+            .map(|c| crate::model::RecoveryCandidate {
+                value: c.value,
+                kind: "route".to_string(),
+                score: c.score,
+            })
+            .collect();
+        let message = if candidates.is_empty() {
+            format!("No route matched {target:?}. Run `routes` to list indexed API routes.")
+        } else {
+            format!(
+                "No route matched {target:?}. Try one of the close indexed routes or run `routes` to inspect all endpoints."
+            )
+        };
+        let recovery = crate::model::RecoveryHint {
+            code: "route_not_found".to_string(),
+            message,
+            next_tool: Some("routes".to_string()),
+            candidates,
+            detail: None,
+        };
         return json!({
             "route": target,
             "found": false,
@@ -1267,6 +1306,7 @@ pub fn api_impact(root: &Path, graph: &Value, budget: &ScanBudget, target: &str)
             // different fact from a route that nothing calls.
             "risk_reason": "no route matched this name",
             "scan": mapped["scan"],
+            "recovery": recovery,
         });
     };
 

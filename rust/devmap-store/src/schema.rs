@@ -1777,7 +1777,46 @@ pub const MIGRATION_V29_TO_V30: &str = r#"
 ALTER TABLE generations ADD COLUMN policy_rule_set TEXT;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 30;
+/// v31: persisted, deduplicated trigram lookup index for sub-millisecond fuzzy
+/// recovery across symbol names, file paths, and non-secret string literals.
+///
+/// Keyed through `payload_trigram_terms(payload_id, term_id)` so incremental
+/// updates only index new payloads, unchanged files reuse existing rows, and
+/// generation scoping joins through `file_rows(valid_from, valid_to)` just
+/// like `payload_nodes` and `payload_literals`.
+///
+/// Purely additive: older schema-30 readers never select these tables, so
+/// [`MIN_READER_SCHEMA_VERSION`] stays at 30.
+pub const MIGRATION_V30_TO_V31: &str = r#"
+CREATE TABLE IF NOT EXISTS trigram_terms (
+    term_id    INTEGER PRIMARY KEY,
+    kind       INTEGER NOT NULL CHECK (kind IN (1, 2, 3)),
+    value      TEXT NOT NULL,
+    value_norm TEXT NOT NULL,
+    UNIQUE (kind, value)
+);
+
+CREATE TABLE IF NOT EXISTS trigram_postings (
+    kind    INTEGER NOT NULL CHECK (kind IN (1, 2, 3)),
+    trigram TEXT NOT NULL,
+    term_id INTEGER NOT NULL REFERENCES trigram_terms(term_id),
+    PRIMARY KEY (kind, trigram, term_id)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_trigram_postings_term
+    ON trigram_postings (term_id);
+
+CREATE TABLE IF NOT EXISTS payload_trigram_terms (
+    payload_id INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    term_id    INTEGER NOT NULL REFERENCES trigram_terms(term_id),
+    PRIMARY KEY (payload_id, term_id)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_payload_trigram_terms_term
+    ON payload_trigram_terms (term_id);
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 31;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -1794,7 +1833,8 @@ pub const CURRENT_SCHEMA_VERSION: i32 = 30;
 ///
 /// * **keep the previous floor** when the bump only adds tables, indexes or
 ///   nullable columns that older readers never select (v26:
-///   `generation_literals`; v27: the dead-row evidence columns);
+///   `generation_literals`; v27: the dead-row evidence columns; v31: the
+///   trigram lookup tables);
 /// * **raise it to the new version** when the bump changes what an existing
 ///   column means, writes a value an older binary would misdecode, or removes
 ///   or renames anything an older reader selects. v23 and v25 were exactly
@@ -1815,7 +1855,8 @@ pub const MIN_READER_SCHEMA_VERSION: i32 = 30;
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
 /// MIN_READER_SCHEMA_VERSION)`; a unit test holds that, so bumping the schema
 /// without deciding the new floor fails rather than silently inheriting one.
-pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[(26, 25), (27, 25), (28, 28), (29, 29), (30, 30)];
+pub const SCHEMA_READER_FLOORS: &[(i32, i32)] =
+    &[(26, 25), (27, 25), (28, 28), (29, 29), (30, 30), (31, 30)];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
 ///
@@ -1894,6 +1935,9 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V28_TO_V29,
     // v30 adds `policy_rule_set` on `generations`.
     MIGRATION_V29_TO_V30,
+    // v31 adds the trigram lookup tables (`trigram_terms`, `trigram_postings`,
+    // `payload_trigram_terms`).
+    MIGRATION_V30_TO_V31,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

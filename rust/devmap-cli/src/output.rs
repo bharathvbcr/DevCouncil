@@ -161,6 +161,42 @@ pub(crate) fn emit_unavailable(reason: &str) {
     outln!("unavailable: {reason}");
 }
 
+pub(crate) fn emit_recovery(recovery: Option<&devmap_query::RecoveryHint>) {
+    let Some(recovery) = recovery else {
+        return;
+    };
+    outln!("hint: {}", recovery.message);
+    if !recovery.candidates.is_empty() {
+        let preview = recovery
+            .candidates
+            .iter()
+            .take(5)
+            .map(|c| c.value.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        outln!("did you mean: {preview}");
+    }
+}
+
+pub(crate) fn emit_recovery_value(recovery: Option<&serde_json::Value>) {
+    let Some(recovery) = recovery.and_then(|v| v.as_object()) else {
+        return;
+    };
+    if let Some(msg) = recovery.get("message").and_then(|v| v.as_str()) {
+        outln!("hint: {msg}");
+    }
+    if let Some(cands) = recovery.get("candidates").and_then(|v| v.as_array()) {
+        let preview: Vec<&str> = cands
+            .iter()
+            .take(5)
+            .filter_map(|c| c.get("value").and_then(|v| v.as_str()))
+            .collect();
+        if !preview.is_empty() {
+            outln!("did you mean: {}", preview.join(", "));
+        }
+    }
+}
+
 /// The line a truncated result must carry, if any.
 ///
 /// Split from the printing so the *policy* can be asserted directly. Mutation
@@ -212,6 +248,7 @@ pub(crate) fn emit_truncation(
 pub(crate) fn emit_search(resp: &devmap_query::Response<devmap_query::SymbolHit>) {
     if let ResolutionAvailability::Unavailable { reason } = &resp.resolution {
         emit_unavailable(reason);
+        emit_recovery(resp.recovery.as_ref());
         return;
     }
     emit_scope(resp.scope.as_ref());
@@ -232,6 +269,7 @@ pub(crate) fn emit_search(resp: &devmap_query::Response<devmap_query::SymbolHit>
         resp.truncated,
         Some(WIDEN_BUDGET),
     );
+    emit_recovery(resp.recovery.as_ref());
 }
 
 /// One line naming what a scoped answer was ranked over, so a short list in
@@ -346,6 +384,7 @@ pub(crate) fn emit_edges(
 ) {
     if let ResolutionAvailability::Unavailable { reason } = &resp.resolution {
         emit_unavailable(reason);
+        emit_recovery(resp.recovery.as_ref());
         return;
     }
     for edge in &resp.items {
@@ -386,6 +425,7 @@ pub(crate) fn emit_edges(
     if let Some(note) = &resp.note {
         outln!("note: {note}");
     }
+    emit_recovery(resp.recovery.as_ref());
 }
 
 pub(crate) fn emit_blast_radius(radius: &devmap_query::BlastRadius, verbose: bool) {
@@ -397,6 +437,7 @@ pub(crate) fn emit_blast_radius(radius: &devmap_query::BlastRadius, verbose: boo
     }
     if let ResolutionAvailability::Unavailable { reason } = &radius.layers.resolution {
         emit_unavailable(reason);
+        emit_recovery(radius.layers.recovery.as_ref());
         return;
     }
     outln!("blast radius: {} impacted", radius.total_impacted);
@@ -429,6 +470,7 @@ pub(crate) fn emit_blast_radius(radius: &devmap_query::BlastRadius, verbose: boo
     if let Some(reason) = &radius.layers.walk_incomplete {
         emit_walk_incomplete(reason, verbose);
     }
+    emit_recovery(radius.layers.recovery.as_ref());
 }
 
 #[cfg(test)]

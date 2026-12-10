@@ -462,6 +462,205 @@ impl Store {
         Ok(Some(LiteralPage { total, rows: out }))
     }
 
+    /// Bounded trigram lookup for the latest generation.
+    ///
+    /// Returns top-`limit` fuzzy candidates of `kind` (`Symbol`, `Path`, or
+    /// `Literal`) for `query`. Degrades cleanly to an empty list when no
+    /// generation exists or when the store predates the trigram tables.
+    pub fn fuzzy_candidates(
+        &self,
+        kind: crate::trigram::TrigramKind,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::trigram::FuzzyCandidate>> {
+        if limit == 0 || query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+            return Ok(Vec::new());
+        };
+        Self::fuzzy_candidates_locked(&snapshot, generation, kind, query, None, limit)
+    }
+
+    /// Bounded trigram lookup scoped to an explicit `generation`.
+    pub fn fuzzy_candidates_in(
+        &self,
+        generation: u32,
+        kind: crate::trigram::TrigramKind,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::trigram::FuzzyCandidate>> {
+        if limit == 0 || query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(Vec::new());
+        };
+        Self::fuzzy_candidates_locked(&snapshot, generation, kind, query, None, limit)
+    }
+
+    /// Bounded trigram lookup scoped to `generation`, excluding candidates that
+    /// only appear in `excluded_paths` (used by `StackedStore` when delta files
+    /// replace or tombstone base files).
+    pub fn fuzzy_candidates_in_excluding_files(
+        &self,
+        generation: u32,
+        kind: crate::trigram::TrigramKind,
+        query: &str,
+        excluded_paths: &std::collections::BTreeSet<String>,
+        limit: usize,
+    ) -> Result<Vec<crate::trigram::FuzzyCandidate>> {
+        if limit == 0 || query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(Vec::new());
+        };
+        let excluded = (!excluded_paths.is_empty()).then_some(excluded_paths);
+        Self::fuzzy_candidates_locked(&snapshot, generation, kind, query, excluded, limit)
+    }
+
+    fn has_trigram_tables(conn: &Connection) -> Result<bool> {
+        Ok(Self::relation_is_table(conn, "trigram_terms")?
+            && Self::relation_is_table(conn, "trigram_postings")?
+            && Self::relation_is_table(conn, "payload_trigram_terms")?)
+    }
+
+    fn fuzzy_candidates_locked(
+        snapshot: &Connection,
+        generation: u32,
+        kind: crate::trigram::TrigramKind,
+        query: &str,
+        excluded_paths: Option<&std::collections::BTreeSet<String>>,
+        limit: usize,
+    ) -> Result<Vec<crate::trigram::FuzzyCandidate>> {
+        use crate::trigram::{
+            extract_trigrams, normalize_term, rank_candidates, TrigramKind, DEFAULT_MIN_SCORE,
+            MAX_CANDIDATE_POOL, MAX_QUERY_TRIGRAMS,
+        };
+        use devmap_extract::secret::WITHHELD_LITERAL_VALUE;
+
+        if !Self::has_trigram_tables(snapshot)? {
+            return Ok(Vec::new());
+        }
+        let trimmed = query.trim();
+        if trimmed.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let trigrams = extract_trigrams(trimmed, MAX_QUERY_TRIGRAMS);
+        let pool_limit = i64::try_from(MAX_CANDIDATE_POOL.max(limit * 8)).unwrap_or(200);
+        let kind_id = kind.as_i64();
+
+        // Build optional path-exclusion clause for stacked-lane overlays.
+        let excluded_list: Vec<&str> = excluded_paths
+            .map(|set| set.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+
+        let (exists_join, exists_filter) = if excluded_list.is_empty() {
+            ("", String::new())
+        } else {
+            let excl_placeholders = vec!["?"; excluded_list.len()].join(", ");
+            (
+                "JOIN paths fp ON fp.id = r.file_id",
+                format!("AND fp.path NOT IN ({excl_placeholders})"),
+            )
+        };
+
+        let mut pool: Vec<String> = Vec::new();
+        if trigrams.is_empty() {
+            // Very short query (< 3 chars): bounded prefix/substring probe on value_norm.
+            let norm = normalize_term(trimmed);
+            let like_pat = format!("{norm}%");
+            let sql = format!(
+                "SELECT t.value
+                   FROM trigram_terms t
+                  WHERE t.kind = ?
+                    AND t.value_norm LIKE ?
+                    AND EXISTS (
+                        SELECT 1
+                          FROM payload_trigram_terms pt
+                          JOIN file_rows r ON r.payload_id = pt.payload_id
+                          {exists_join}
+                         WHERE pt.term_id = t.term_id
+                           AND ? >= r.valid_from
+                           AND (r.valid_to IS NULL OR ? < r.valid_to)
+                           {exists_filter}
+                    )
+                  LIMIT ?"
+            );
+            let mut params: Vec<Box<dyn ToSql>> = Vec::with_capacity(5 + excluded_list.len());
+            params.push(Box::new(kind_id));
+            params.push(Box::new(like_pat));
+            params.push(Box::new(generation));
+            params.push(Box::new(generation));
+            for path in &excluded_list {
+                params.push(Box::new((*path).to_string()));
+            }
+            params.push(Box::new(pool_limit.min(64)));
+            let mut stmt = snapshot.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
+                row.get::<_, String>(0)
+            })?;
+            for row in rows {
+                pool.push(row?);
+            }
+        } else {
+            let tri_placeholders = vec!["?"; trigrams.len()].join(", ");
+            let sql = format!(
+                "SELECT t.value
+                   FROM (
+                       SELECT p.term_id, COUNT(*) AS overlap
+                         FROM trigram_postings p
+                        WHERE p.kind = ?
+                          AND p.trigram IN ({tri_placeholders})
+                          AND EXISTS (
+                              SELECT 1
+                                FROM payload_trigram_terms pt
+                                JOIN file_rows r ON r.payload_id = pt.payload_id
+                                {exists_join}
+                               WHERE pt.term_id = p.term_id
+                                 AND ? >= r.valid_from
+                                 AND (r.valid_to IS NULL OR ? < r.valid_to)
+                                 {exists_filter}
+                          )
+                        GROUP BY p.term_id
+                        ORDER BY overlap DESC
+                        LIMIT ?
+                   ) ranked
+                   JOIN trigram_terms t ON t.term_id = ranked.term_id"
+            );
+            let mut params: Vec<Box<dyn ToSql>> =
+                Vec::with_capacity(4 + trigrams.len() + excluded_list.len());
+            params.push(Box::new(kind_id));
+            for tri in &trigrams {
+                params.push(Box::new(tri.clone()));
+            }
+            params.push(Box::new(generation));
+            params.push(Box::new(generation));
+            for path in &excluded_list {
+                params.push(Box::new((*path).to_string()));
+            }
+            params.push(Box::new(pool_limit));
+            let mut stmt = snapshot.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
+                row.get::<_, String>(0)
+            })?;
+            for row in rows {
+                pool.push(row?);
+            }
+        }
+
+        if kind == TrigramKind::Literal {
+            pool.retain(|val| val != WITHHELD_LITERAL_VALUE);
+        }
+
+        Ok(rank_candidates(trimmed, pool, limit, DEFAULT_MIN_SCORE))
+    }
+
     fn search_narrowed(
         conn: &Connection,
         generation: u32,
