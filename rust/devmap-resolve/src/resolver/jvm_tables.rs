@@ -768,10 +768,11 @@ impl Resolver {
                         }
                     }
                 }
-                let is_private_member = ext.language == "java"
+                let is_private_member = (ext.language == "java"
                     && private_members
                         .binary_search(&symbol.qualified_name)
-                        .is_ok();
+                        .is_ok())
+                    || (ext.language == "kotlin" && owner_row.is_some() && !symbol.is_exported);
                 let is_interface_static = ext.language == "java"
                     && interface_static_methods
                         .binary_search(&symbol.qualified_name)

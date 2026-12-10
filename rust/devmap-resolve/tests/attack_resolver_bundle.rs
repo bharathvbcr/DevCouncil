@@ -419,11 +419,30 @@ fn z5_interface_with_two_impls_goes_to_interface() {
     let s = format!(
         "{T5}fun use(): String {{\n    val repo = mock<Repo>()\n    return repo.find(1)\n}}\n"
     );
-    let e = calls(&[("p/Z.kt", &s)]);
-    // Z5 is reverted (blocked on extract-v98): nothing binds, in particular
-    // neither implementation.
-    assert!(!has(&e, "p/Z.kt::use", "p/Z.kt::Impl1.find"), "{e:?}");
-    assert!(!has(&e, "p/Z.kt::use", "p/Z.kt::Impl2.find"), "{e:?}");
+    let extractions = vec![extract_file("p/Z.kt", &s)];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let result = resolver.resolve_all(&extractions).unwrap();
+    let high_calls: E = result
+        .edges
+        .iter()
+        .filter(|e| e.edge_kind == EdgeKind::Calls && e.confidence.0 >= 0.9)
+        .map(|e| (e.source_symbol.clone(), e.target_symbol.clone()))
+        .collect();
+    // Z5 types `repo` as `Repo` (interface), so the high-confidence call goes
+    // to `Repo.find` and neither implementation gets a high-confidence edge.
+    assert!(
+        has(&high_calls, "p/Z.kt::use", "p/Z.kt::Repo.find"),
+        "{high_calls:?}"
+    );
+    assert!(
+        !has(&high_calls, "p/Z.kt::use", "p/Z.kt::Impl1.find"),
+        "{high_calls:?}"
+    );
+    assert!(
+        !has(&high_calls, "p/Z.kt::use", "p/Z.kt::Impl2.find"),
+        "{high_calls:?}"
+    );
 }
 
 #[test]

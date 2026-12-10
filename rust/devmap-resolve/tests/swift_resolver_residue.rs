@@ -292,3 +292,77 @@ fn a_typealias_naming_the_nested_type_keeps_the_binding() {
     let r = resolve(&[("Sources/M/A.swift", OUTER), ("Sources/M/B.swift", alias)]);
     assert!(has(&uses(&r, "free"), "A.Inner"), "{:?}", uses(&r, "free"));
 }
+
+#[test]
+fn swift_extension_typealias_resolves_member_call() {
+    let model = "struct Payload {\n    func encode() {}\n}\n";
+    let ext = "struct Envelope {}\nextension Envelope {\n    typealias Item = Payload\n    func send(_ item: Item) {\n        item.encode()\n    }\n}\n";
+    let r = resolve(&[
+        ("Sources/M/Payload.swift", model),
+        ("Sources/M/Envelope.swift", ext),
+    ]);
+    assert!(
+        has(&uses(&r, "Envelope.send"), "Payload.encode"),
+        "{:?}",
+        uses(&r, "Envelope.send")
+    );
+}
+
+#[test]
+fn swift_static_property_assigned_to_local_types_member_call() {
+    let mgr = "final class Mgr {\n    static let shared = Mgr()\n    func sync() {}\n}\n";
+    let caller = "final class Screen {\n    private let m = Mgr.shared\n    func refresh() {\n        m.sync()\n    }\n}\n";
+    let r = resolve(&[
+        ("Sources/M/Mgr.swift", mgr),
+        ("Sources/M/Screen.swift", caller),
+    ]);
+    assert!(
+        has(&uses(&r, "Screen.refresh"), "Mgr.sync"),
+        "{:?}",
+        uses(&r, "Screen.refresh")
+    );
+}
+
+#[test]
+fn swift_closure_element_from_cross_file_array_return_types_dollar_zero() {
+    let item =
+        "struct Entry {\n    func score() -> Int { 1 }\n}\nfunc loadEntries() -> [Entry] { [] }\n";
+    let caller = "func total() -> [Int] {\n    loadEntries().map { $0.score() }\n}\n";
+    let r = resolve(&[
+        ("Sources/M/Entry.swift", item),
+        ("Sources/M/Total.swift", caller),
+    ]);
+    assert!(
+        has(&uses(&r, "total"), "Entry.score"),
+        "{:?}",
+        uses(&r, "total")
+    );
+}
+
+#[test]
+fn swift_unique_global_guards_block_unrelated_type_method_and_unimported_module() {
+    let owner = "struct Owner {\n    func secretMethodOnlyOnOwner() {}\n}\n";
+    let unrelated =
+        "struct Unrelated {\n    func run() {\n        secretMethodOnlyOnOwner()\n    }\n}\n";
+    let r1 = resolve(&[
+        ("Sources/M/Owner.swift", owner),
+        ("Sources/M/Unrelated.swift", unrelated),
+    ]);
+    assert!(
+        !has(&uses(&r1, "Unrelated.run"), "Owner.secretMethodOnlyOnOwner"),
+        "unrelated type must not bind bare call to another type's method: {:?}",
+        uses(&r1, "Unrelated.run")
+    );
+
+    let mod_a = "public func onlyInModA() {}\n";
+    let mod_b = "func callWithoutImport() {\n    onlyInModA()\n}\n";
+    let r2 = resolve(&[
+        ("Sources/ModA/A.swift", mod_a),
+        ("Sources/ModB/B.swift", mod_b),
+    ]);
+    assert!(
+        !has(&uses(&r2, "callWithoutImport"), "onlyInModA"),
+        "unimported module function must abstain: {:?}",
+        uses(&r2, "callWithoutImport")
+    );
+}

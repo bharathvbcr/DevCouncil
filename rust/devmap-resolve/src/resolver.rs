@@ -725,9 +725,16 @@ pub struct Resolver {
     /// Kotlin/Java `package` header per file: every file of one package shares
     /// an unqualified namespace, test source sets included.
     jvm_package_by_file: BTreeMap<String, String>,
-    /// Every name any Swift file declares with `typealias`; see
+    /// Every `typealias` declared in Swift files, keyed by alias name; see
     /// [`Extraction::swift_type_aliases`].
-    swift_type_aliases: BTreeSet<String>,
+    swift_type_aliases: BTreeMap<String, Vec<devmap_extract::model::SwiftTypeAlias>>,
+    /// `(file, symbol qualified name)` -> Kotlin callee type-parameter,
+    /// `Class<T>`, and lambda-parameter facts (`Extraction::kotlin_fn_facts`).
+    kotlin_fn_facts: BTreeMap<(String, String), devmap_extract::model::KotlinFnFact>,
+    /// `(file, scope, local_or_field_name)` -> explicit call type arguments and
+    /// `Class<T>` arguments recorded on the Kotlin call initializing that binding.
+    kotlin_binding_type_args:
+        BTreeMap<(String, String, String), devmap_extract::model::KotlinCallTypeArg>,
     /// `(file, enclosing symbol, bare type name)` to how many `Type`
     /// references with no assigned name a Swift declaration makes of it. A
     /// callable that writes `-> Inner` makes one; a generic clause adds another.
@@ -1049,7 +1056,9 @@ impl Resolver {
             go_model: GoModel::default(),
             swift_module_by_file: BTreeMap::new(),
             jvm_package_by_file: BTreeMap::new(),
-            swift_type_aliases: BTreeSet::new(),
+            swift_type_aliases: BTreeMap::new(),
+            kotlin_fn_facts: BTreeMap::new(),
+            kotlin_binding_type_args: BTreeMap::new(),
             swift_unassigned_type_mentions: BTreeMap::new(),
             swift_type_header_mentions: BTreeSet::new(),
             jvm_package_symbols: BTreeMap::new(),

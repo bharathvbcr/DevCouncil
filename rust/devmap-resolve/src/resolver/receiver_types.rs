@@ -135,14 +135,165 @@ impl Resolver {
         binding: Option<&devmap_extract::model::LocalBinding>,
     ) -> Option<String> {
         let ty = self.receiver_type_unchecked(file, scope, name, binding)?;
-        // A Swift file that writes `Entry` cannot tell a top-level `Entry` from
-        // a member alias another file introduces (`extension Host { typealias
-        // Entry = Item }`); only this pass sees every file. A name some file
-        // declares with `typealias` types nothing, as the in-file case already
-        // does in the extractor.
-        let aliased = self.family_of_file(file) == Some(LangFamily::Swift)
-            && self.swift_type_aliases.contains(ty.as_str());
-        (!aliased).then_some(ty)
+        if self.family_of_file(file) == Some(LangFamily::Swift) {
+            return self.resolve_swift_type_alias(file, scope, &ty);
+        }
+        Some(ty)
+    }
+
+    /// Resolve a Swift typealias `ty` in `(file, scope)` using structured
+    /// [`SwiftTypeAlias`] records: member/extension aliases matching the
+    /// enclosing type resolve to their target (`sw.Y1`), top-level aliases
+    /// resolve when unambiguous, and untyped/conflicting aliases abstain.
+    pub(super) fn resolve_swift_type_alias(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        ty: &str,
+    ) -> Option<String> {
+        let mut current = ty.to_string();
+        let owner_bare = scope
+            .and_then(|s| self.self_type_at(file, LangFamily::Swift, s))
+            .map(|owner| owner.rsplit('.').next().unwrap_or(&owner).to_string());
+        for _ in 0..4 {
+            let Some(aliases) = self.swift_type_aliases.get(current.as_str()) else {
+                return Some(current);
+            };
+            let member_hits: Vec<&devmap_extract::model::SwiftTypeAlias> = owner_bare
+                .as_deref()
+                .map(|owner| {
+                    aliases
+                        .iter()
+                        .filter(|a| a.owner.as_deref() == Some(owner))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !member_hits.is_empty() {
+                let target = member_hits[0].target.as_deref()?;
+                if member_hits
+                    .iter()
+                    .all(|a| a.target.as_deref() == Some(target))
+                {
+                    current = target.to_string();
+                    continue;
+                }
+                return None;
+            }
+            let top_hits: Vec<&devmap_extract::model::SwiftTypeAlias> =
+                aliases.iter().filter(|a| a.owner.is_none()).collect();
+            if !top_hits.is_empty() {
+                let target = top_hits[0].target.as_deref()?;
+                if top_hits.iter().all(|a| a.target.as_deref() == Some(target)) {
+                    current = target.to_string();
+                    continue;
+                }
+                return None;
+            }
+            scope?;
+            return Some(current);
+        }
+        None
+    }
+
+    pub(super) fn kotlin_stdlib_string_method(method: &str) -> bool {
+        matches!(
+            method,
+            "lowercase"
+                | "uppercase"
+                | "trim"
+                | "trimStart"
+                | "trimEnd"
+                | "trimIndent"
+                | "trimMargin"
+                | "replace"
+                | "replaceFirst"
+                | "replaceBefore"
+                | "replaceAfter"
+                | "substring"
+                | "substringBefore"
+                | "substringAfter"
+                | "removePrefix"
+                | "removeSuffix"
+                | "removeSurrounding"
+                | "padStart"
+                | "padEnd"
+                | "repeat"
+                | "reversed"
+                | "capitalize"
+                | "decapitalize"
+                | "drop"
+                | "dropLast"
+                | "take"
+                | "takeLast"
+                | "plus"
+                | "format"
+                | "toString"
+        )
+    }
+
+    fn swift_collection_element_type(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        source_shape: &str,
+    ) -> Option<String> {
+        let (callee_file, callee) =
+            self.resolve_factory_callee(LangFamily::Swift, file, scope, source_shape)?;
+        let written = self
+            .return_types
+            .get(&(callee_file.clone(), callee.clone()))?
+            .trim();
+        // Extract element type from `[T]` or `Array<T>` (refuse optionals and dictionaries).
+        let inner = if let Some(body) = written.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        {
+            if body.contains(':') {
+                return None;
+            }
+            body.trim()
+        } else {
+            let body = written
+                .strip_prefix("Array<")
+                .and_then(|s| s.strip_suffix('>'))?;
+            body.trim()
+        };
+        let nominal = Self::admissible_nominal_type(inner)?;
+        let nominal = self.resolve_swift_type_alias(&callee_file, Some(&callee), &nominal)?;
+        let mut declarations: Vec<&(String, SymbolKind, LangFamily, Arc<str>)> = self
+            .symbol_index
+            .get(nominal.as_str())?
+            .iter()
+            .filter(|(path, kind, family, identity)| {
+                *family == LangFamily::Swift
+                    && matches!(
+                        kind,
+                        SymbolKind::Class
+                            | SymbolKind::Struct
+                            | SymbolKind::Enum
+                            | SymbolKind::Interface
+                    )
+                    && self.candidate_is_visible_from(LangFamily::Swift, file, path, identity)
+            })
+            .collect();
+        declarations.dedup_by(|a, b| a.0 == b.0 && a.3 == b.3);
+        (declarations.len() == 1).then_some(nominal)
+    }
+
+    fn kotlin_lambda_param_type(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        callee_shape: &str,
+        param_idx: usize,
+    ) -> Option<String> {
+        let (callee_file, callee) =
+            self.resolve_factory_callee(LangFamily::Kotlin, file, scope, callee_shape)?;
+        let fact = self.kotlin_fn_facts.get(&(callee_file, callee))?;
+        let raw = fact.lambda_param_types.get(param_idx)?.as_deref()?;
+        let nominal = Self::admissible_nominal_type(raw)?;
+        if fact.type_params.contains(&nominal) {
+            return None;
+        }
+        Some(nominal)
     }
 
     pub(super) fn receiver_type_unchecked(
@@ -256,9 +407,48 @@ impl Resolver {
             // the factory's declaration says what it returns.
             if let Some(from_factory) = binding.initializer.as_deref().and_then(|shape| {
                 let family = self.family_of_file(file)?;
-                self.factory_return_type(family, file, binding.scope.as_deref(), shape)
+                let cta = (family == LangFamily::Kotlin)
+                    .then(|| {
+                        let bscope = binding.scope.as_deref().or(scope)?;
+                        self.kotlin_binding_type_args.get(&(
+                            file.to_string(),
+                            bscope.to_string(),
+                            binding.name.clone(),
+                        ))
+                    })
+                    .flatten();
+                self.factory_return_type_with_args(
+                    family,
+                    file,
+                    binding.scope.as_deref(),
+                    shape,
+                    cta,
+                )
             }) {
                 return Some(from_factory);
+            }
+            if let Some(source_shape) = binding.element_of.as_deref() {
+                if self.family_of_file(file) == Some(LangFamily::Swift) {
+                    if let Some(elem) = self.swift_collection_element_type(
+                        file,
+                        binding.scope.as_deref().or(scope),
+                        source_shape,
+                    ) {
+                        return Some(elem);
+                    }
+                }
+            }
+            if let Some((callee_shape, param_idx)) = binding.lambda_param_of.as_ref() {
+                if self.family_of_file(file) == Some(LangFamily::Kotlin) {
+                    if let Some(ty) = self.kotlin_lambda_param_type(
+                        file,
+                        binding.scope.as_deref().or(scope),
+                        callee_shape,
+                        *param_idx,
+                    ) {
+                        return Some(ty);
+                    }
+                }
             }
             // A Kotlin local whose initializer states no type (`val vm =
             // createViewModel()`) is still the name the file types everywhere
@@ -864,6 +1054,12 @@ impl Resolver {
         base_type: &str,
         method: &str,
     ) -> Option<String> {
+        if family == LangFamily::Kotlin
+            && base_type == "String"
+            && Self::kotlin_stdlib_string_method(method)
+        {
+            return Some("String".to_string());
+        }
         let key = (family, base_type.to_string(), method.to_string());
         let (callee_file, callee) = if let Some(hits) = self.type_methods.get(&key) {
             match hits.as_slice() {
@@ -1022,6 +1218,39 @@ impl Resolver {
             Some(bounds) => devmap_extract::rustsig::single_trait_bound(bounds)?,
             None => s,
         };
+        // Parameterized generic nominal types like `List<String>` or
+        // `Map<String, List<Int>>` yield their outer nominal constructor when
+        // unqualified, balanced, and non-nullable/non-wildcard (`kg.Z3`).
+        // Qualified generic names (`Map.Entry<K, V>`, `ext.Repo<T>`), trailing
+        // `?` / `!`, and star projections (`*`) remain refused.
+        let s = if let Some(open) = s.find('<') {
+            if !s.ends_with('>') || s.contains('*') {
+                return None;
+            }
+            let mut depth = 0usize;
+            for (idx, ch) in s[open..].char_indices() {
+                match ch {
+                    '<' => depth += 1,
+                    '>' => {
+                        depth = depth.checked_sub(1)?;
+                        if depth == 0 && open + idx + 1 != s.len() {
+                            return None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if depth != 0 {
+                return None;
+            }
+            let base = s[..open].trim();
+            if !Self::is_plain_ident(base) {
+                return None;
+            }
+            base
+        } else {
+            s
+        };
         if s.is_empty()
             || s.contains('<')
             || s.contains('>')
@@ -1138,7 +1367,17 @@ impl Resolver {
         {
             return Some(shape.clone());
         }
-        self.factory_return_type(family, file, None, shape)
+        let owner_scope = (family == LangFamily::Kotlin).then(|| format!("{file}::{owner}"));
+        let cta = (family == LangFamily::Kotlin)
+            .then(|| {
+                self.kotlin_binding_type_args.get(&(
+                    file.to_string(),
+                    format!("{file}::{owner}"),
+                    field.to_string(),
+                ))
+            })
+            .flatten();
+        self.factory_return_type_with_args(family, file, owner_scope.as_deref(), shape, cta)
     }
 
     /// Record `self.<field> = callee(..)` as `field`'s initializer on the class

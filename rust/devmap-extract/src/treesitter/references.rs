@@ -143,6 +143,7 @@ pub(super) fn maybe_push_name_reference(
     {
         return;
     }
+    let receiver_expr = member_access_receiver(node, source);
     references.push(ExtractedReference {
         name,
         kind: ref_kind,
@@ -150,6 +151,11 @@ pub(super) fn maybe_push_name_reference(
         enclosing_symbol: enclosing_emitted_symbol_for(node, source, lang, file_symbol_name),
         assigned_to: rust_let_bound_from_field_use(node, source)
             .or_else(|| rust_let_bound_from_type_annotation(node, source))
+            .or_else(|| {
+                (lang == "swift" && ref_kind == ReferenceKind::Name && receiver_expr.is_some())
+                    .then(|| crate::langcalls::swift::swift_assignment_binding(node, source))
+                    .flatten()
+            })
             .or_else(|| {
                 (ref_kind == ReferenceKind::Type)
                     .then(|| {
@@ -162,7 +168,7 @@ pub(super) fn maybe_push_name_reference(
             }),
         // The object half of a member access, so the resolver can tell
         // `cfg.enabled` from a bare local named `enabled`.
-        receiver_expr: member_access_receiver(node, source),
+        receiver_expr,
     });
 }
 
