@@ -13,9 +13,9 @@
   },
   "python": {
     "forbid_any_tier_rows": 30,
-    "known_failing": 5,
+    "known_failing": 4,
     "positive_rows": 79,
-    "present": 74
+    "present": 75
   },
   "rust": {
     "forbid_any_tier_rows": 69,

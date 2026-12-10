@@ -17,7 +17,7 @@ Layer 2: Orchestration, Policy & Spec Engines (Go + Rust Query)
   - `rust/devmap-analyze/` (liveness, PDG, resolution rate)
 
 Layer 1: Core Extraction, Storage & Primitive Libraries (Vendored/Linked)
-  - `rust/devmap-extract/` (`EXTRACTION_SCHEMA_VERSION = "110"`)
+  - `rust/devmap-extract/` (`EXTRACTION_SCHEMA_VERSION = "111"`)
   - `rust/devmap-resolve/`
   - `rust/devmap-store/` (`CURRENT_SCHEMA_VERSION = 30`, CSR, `seed.rs`)
   - `rust/dc-store/` (`SCHEMA_VERSION = 11`, `WORKBENCH_SCHEMA = 17`)

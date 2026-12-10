@@ -962,7 +962,15 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `Makefile*`/`.mk`/`.mak` targets and `.github/workflows/*.y(a)ml` jobs.
 /// Unchanged workflow YAML files cached at v109 carry zero symbols and would
 /// stay unscanned without bumping the extraction schema version.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "110";
+///
+/// v111 excludes Python `import_statement` and `import_from_statement`
+/// identifiers from `collect_non_symbol_locals` while keeping Python
+/// `delete_statement`, `match` `case_pattern`, and import+`global` rebindings
+/// as locals. Function-scoped Python imports no longer emit `LocalBinding`
+/// entries that mask member calls and attribute reads, while every local
+/// rebinding form still abstains. A v110 row carries `LocalBinding` entries
+/// for unshadowed function-scoped Python imports.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "111";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
