@@ -202,7 +202,10 @@ def test_pre_tool_shell_command_blocks_inline_secrets_before_calling_mcp():
         return {"ok": True, "allowed": True}
 
     register_in_process_handler("devcouncil", dc_handler)
-    secret_cmd = "curl -H 'Authorization: token ghp_123456789012345678901234567890123456' https://example.com"
+    # Construct the synthetic token dynamically so static secret scanners do not
+    # flag this test fixture while still exercising GateSecretScan at runtime.
+    synthetic_token = "ghp_" + "0" * 36
+    secret_cmd = f"echo {synthetic_token}"
     res = asyncio.run(
         pre_tool_call_decide_hook(ToolCall(name="bash", arguments={"command": secret_cmd}))
     )
