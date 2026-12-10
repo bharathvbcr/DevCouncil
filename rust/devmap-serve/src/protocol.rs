@@ -5202,4 +5202,125 @@ mod workspace_socket_tests {
             );
         }
     }
+
+    /// Concurrent IPC read queries (`protocol::dispatch`) must succeed against
+    /// the committed WAL snapshot while `Store::save_generation_with_opts`
+    /// (`save_generation_tuned`) holds the writer transaction open.
+    #[test]
+    fn ipc_reads_succeed_while_save_generation_holds_writer_transaction() {
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-ipc-read-pool-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let build_inputs = |rev: usize| {
+            let mut files = Vec::with_capacity(60);
+            for i in 0..60 {
+                let path = format!("mod_{i:03}.py");
+                let src = if i == 0 {
+                    format!("def helper(rows):\n    return sum(rows) + {rev}\n")
+                } else {
+                    format!(
+                        "from mod_000 import helper\n\ndef worker_{i:03}(rows):\n    return helper(rows) + {i} + {rev}\n"
+                    )
+                };
+                std::fs::write(dir.join(&path), &src).expect("write");
+                files.push((path, src));
+            }
+            let extractions: Vec<_> = files
+                .iter()
+                .map(|(p, s)| devmap_extract::extract_file(p, s))
+                .collect();
+            let mut resolver = devmap_resolve::Resolver::new();
+            resolver.index_extractions(&extractions);
+            let resolution = resolver.resolve_all(&extractions).expect("resolve");
+            let analysis = devmap_analyze::analyze(&extractions, &resolution);
+            (extractions, resolution, analysis)
+        };
+
+        let db = dir.join("devmap.sqlite");
+        let root_str = dir.canonicalize().unwrap().to_string_lossy().into_owned();
+        let store = Arc::new(Store::open(&db).expect("file-backed store"));
+        let (ext1, res1, ana1) = build_inputs(1);
+        store
+            .save_generation_with_opts(
+                &ext1,
+                &res1,
+                &ana1,
+                devmap_store::GenerationWriteOpts {
+                    repo_root: Some(root_str.clone()),
+                    ..devmap_store::GenerationWriteOpts::default()
+                },
+            )
+            .expect("gen 1");
+
+        let (ext2, res2, ana2) = build_inputs(2);
+        let writing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        std::thread::scope(|scope| {
+            let w_store = Arc::clone(&store);
+            let w_writing = Arc::clone(&writing);
+            let w_root = root_str.clone();
+            let writer = scope.spawn(move || {
+                w_writing.store(true, std::sync::atomic::Ordering::SeqCst);
+                w_store
+                    .save_generation_with_opts(
+                        &ext2,
+                        &res2,
+                        &ana2,
+                        devmap_store::GenerationWriteOpts {
+                            repo_root: Some(w_root),
+                            ..devmap_store::GenerationWriteOpts::default()
+                        },
+                    )
+                    .expect("gen 2");
+            });
+
+            while !writing.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+
+            let readers: Vec<_> = (0..4)
+                .map(|i| {
+                    let r_store = Arc::clone(&store);
+                    scope.spawn(move || {
+                        let req_json = if i % 2 == 0 {
+                            json!({"version": PROTOCOL_VERSION, "cmd": "search", "query": "helper", "limit": 10})
+                        } else {
+                            json!({"version": PROTOCOL_VERSION, "cmd": "status"})
+                        };
+                        let req: IpcRequest =
+                            serde_json::from_value(req_json).expect("valid ipc request");
+                        let started = std::time::Instant::now();
+                        let res = dispatch(
+                            &r_store,
+                            req,
+                            &devmap_query::Cancel::new(),
+                            &UnappliedEdits::default(),
+                        )
+                        .expect("IPC read must succeed during write");
+                        (res, started.elapsed())
+                    })
+                })
+                .collect();
+
+            for handle in readers {
+                let (value, elapsed) = handle.join().expect("reader thread");
+                assert!(value.is_object(), "expected JSON object result: {value}");
+                assert!(
+                    elapsed < std::time::Duration::from_secs(5),
+                    "IPC read stalled during save_generation: {elapsed:?}"
+                );
+            }
+            writer.join().expect("writer");
+        });
+
+        assert_eq!(store.latest_generation_id().expect("latest gen"), Some(2));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

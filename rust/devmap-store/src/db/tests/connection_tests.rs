@@ -607,3 +607,308 @@ fn a_prune_that_commits_leaves_foreign_keys_on() {
     assert_eq!(store.prune_generations_except_latest(1).expect("prune"), 2);
     assert_eq!(foreign_keys_pragma(&store), 1);
 }
+
+#[test]
+fn read_pool_allows_concurrent_reads_while_writer_transaction_is_open() {
+    let dir = std::env::temp_dir().join(format!(
+        "devmap-read-pool-rw-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let db = dir.join("devmap.sqlite");
+    let store = std::sync::Arc::new(Store::open(&db).expect("store"));
+    {
+        let conn = lock_conn(&store.conn).expect("writer");
+        conn.execute(
+            "INSERT INTO generations (id, created_at, head_sha, analysis_json)
+             VALUES (1, 1.0, 'abc', '{}')",
+            [],
+        )
+        .expect("seed generation");
+    }
+
+    let writer_holding = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release_writer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    std::thread::scope(|scope| {
+        let w_store = std::sync::Arc::clone(&store);
+        let w_holding = std::sync::Arc::clone(&writer_holding);
+        let w_release = std::sync::Arc::clone(&release_writer);
+        let writer = scope.spawn(move || {
+            let mut conn = lock_conn(&w_store.conn).expect("writer conn");
+            let tx = conn
+                .transaction_with_behavior(Store::GENERATION_TX_BEHAVIOR)
+                .expect("immediate tx");
+            tx.execute(
+                "INSERT INTO generations (id, created_at, head_sha, analysis_json)
+                 VALUES (2, 2.0, 'def', '{}')",
+                [],
+            )
+            .expect("uncommitted write");
+            w_holding.store(true, std::sync::atomic::Ordering::SeqCst);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !w_release.load(std::sync::atomic::Ordering::SeqCst)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            tx.commit().expect("commit");
+        });
+
+        while !writer_holding.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        // Four concurrent readers must complete against the previous committed
+        // WAL snapshot (generation 1) while the writer transaction stays open.
+        let started = std::time::Instant::now();
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let r_store = std::sync::Arc::clone(&store);
+                scope.spawn(move || r_store.latest_generation_id().expect("read"))
+            })
+            .collect();
+        for handle in readers {
+            assert_eq!(handle.join().expect("reader"), Some(1));
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "readers stalled behind open writer transaction: {:?}",
+            started.elapsed()
+        );
+
+        release_writer.store(true, std::sync::atomic::Ordering::SeqCst);
+        writer.join().expect("writer");
+    });
+
+    assert_eq!(store.latest_generation_id().expect("after commit"), Some(2));
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_pool_respects_cap_query_only_and_per_reader_memory_budget() {
+    let dir = std::env::temp_dir().join(format!(
+        "devmap-read-pool-mem-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let db = dir.join("devmap.sqlite");
+    drop(Store::open(&db).expect("create"));
+
+    let total_budget = ReaderMemory {
+        cache_kib: 16_384,
+        mmap_bytes: 0,
+        ..ReaderMemory::CURRENT
+    };
+    let store = Store::open_read_only_with(&db, total_budget).expect("ro open");
+    assert_eq!(store.memory_settings().expect("settings"), total_budget);
+    let pool = store.read_pool.as_ref().expect("file-backed read pool");
+    let cap = pool.max_size();
+    assert!((1..=ReadPool::MAX_CAP).contains(&cap));
+
+    // Check out all `cap` pooled readers concurrently and inspect their pragmas.
+    let mut guards = Vec::with_capacity(cap);
+    let mut ids = std::collections::BTreeSet::new();
+    for _ in 0..cap {
+        let guard = store.read_conn().expect("pooled conn");
+        assert!(guard.conn_id() > 0, "must be a pooled connection");
+        ids.insert(guard.conn_id());
+        let query_only: i64 = guard
+            .query_row("PRAGMA query_only", [], |row| row.get(0))
+            .expect("query_only");
+        assert_eq!(
+            query_only, 1,
+            "pooled reader must set PRAGMA query_only = ON"
+        );
+        let cache: i64 = guard
+            .query_row("PRAGMA cache_size", [], |row| row.get(0))
+            .expect("cache_size");
+        assert!(cache < 0, "cache_size should be negative KiB: {cache}");
+        let per_reader_kib = cache.unsigned_abs();
+        assert!(
+            per_reader_kib * (cap as u64) <= u64::from(total_budget.cache_kib),
+            "per-reader cache {per_reader_kib} KiB * {cap} exceeds budget {}",
+            total_budget.cache_kib
+        );
+        guards.push(guard);
+    }
+    assert_eq!(
+        ids.len(),
+        cap,
+        "each concurrent checkout must be a distinct connection"
+    );
+    drop(guards);
+
+    // Updating ReaderMemory must propagate to pooled readers.
+    let smaller = ReaderMemory {
+        cache_kib: 8_192,
+        mmap_bytes: 0,
+        ..ReaderMemory::CURRENT
+    };
+    store.apply_reader_memory(smaller).expect("apply memory");
+    assert_eq!(store.memory_settings().expect("updated"), smaller);
+    let guard = store.read_conn().expect("reused pooled conn");
+    let updated_cache: i64 = guard
+        .query_row("PRAGMA cache_size", [], |row| row.get(0))
+        .expect("updated cache_size");
+    assert!(
+        updated_cache.unsigned_abs() * (cap as u64) <= u64::from(smaller.cache_kib),
+        "updated per-reader cache {} KiB * {cap} exceeds {}",
+        updated_cache.unsigned_abs(),
+        smaller.cache_kib
+    );
+    drop(guard);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_pool_poison_marks_store_poisoned_and_fails_closed() {
+    let dir = std::env::temp_dir().join(format!(
+        "devmap-read-pool-poison-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let db = dir.join("devmap.sqlite");
+    let store = Store::open(&db).expect("store");
+    assert!(!store.is_poisoned());
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = store.read_conn().expect("pooled conn");
+        panic!("deliberate pooled reader panic");
+    }));
+    assert!(panicked.is_err());
+    assert!(
+        store.is_poisoned(),
+        "panic while holding pooled read connection must mark store poisoned"
+    );
+    let err = store
+        .latest_generation_id()
+        .expect_err("subsequent read must fail closed");
+    assert!(
+        err.to_string().contains("poisoned"),
+        "expected poison error, got: {err}"
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn in_memory_and_immutable_stores_bypass_read_pool() {
+    let mem = Store::open_in_memory().expect("in-memory");
+    assert!(mem.read_pool.is_none());
+    assert_eq!(mem.read_conn().expect("primary").conn_id(), 0);
+}
+
+#[test]
+fn latest_extractions_until_drops_read_guard_before_decode_and_honors_stop() {
+    let dir = std::env::temp_dir().join(format!(
+        "devmap-extractions-drop-lock-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let db = dir.join("devmap.sqlite");
+    let store = Store::open(&db).expect("store");
+
+    let json_a = r#"{"file_path":"a.py","language":"python","content_hash":1,"parse_outcome":"Clean","symbols":[],"imports":[],"calls":[]}"#;
+    let json_b = r#"{"file_path":"b.py","language":"python","content_hash":2,"parse_outcome":"Clean","symbols":[],"imports":[],"calls":[]}"#;
+    let blob_a = crate::payload_codec::compress_document(json_a).expect("zstd a");
+    let blob_b = crate::payload_codec::compress_document(json_b).expect("zstd b");
+    {
+        let conn = lock_conn(&store.conn).expect("writer");
+        conn.execute(
+            "INSERT INTO generations (id, created_at, head_sha, analysis_json)
+             VALUES (1, 1.0, 'abc', '{}')",
+            [],
+        )
+        .expect("gen");
+        conn.execute(
+            "INSERT INTO paths (id, path) VALUES (1, 'a.py'), (2, 'b.py')",
+            [],
+        )
+        .expect("paths");
+        conn.execute(
+            "INSERT INTO file_payloads (payload_id, file_id, content_hash, language, parse_outcome_json, engine_json, extraction_json)
+             VALUES (1, 1, 1, 'python', '\"Ok\"', '\"TreeSitter\"', ?1),
+                    (2, 2, 2, 'python', '\"Ok\"', '\"TreeSitter\"', ?2)",
+            params![blob_a, blob_b],
+        )
+        .expect("payloads");
+        conn.execute(
+            "INSERT INTO file_rows (file_id, payload_id, valid_from)
+             VALUES (1, 1, 1), (2, 2, 1)",
+            [],
+        )
+        .expect("refs");
+    }
+
+    // 1. Verify decode phase runs with zero read pool slots held by checking out
+    //    all `cap` pooled connections inside the `stop` callback during decode.
+    let cap = store.read_pool.as_ref().expect("pool").max_size();
+    let mut calls = 0usize;
+    let mut checked_during_decode = false;
+    let got = store
+        .latest_extractions_until(&mut || {
+            calls += 1;
+            // Calls 1..=2 happen during the 2-row SQLite scan; call 3 happens
+            // immediately before decoding the first file, after the read guard
+            // has been dropped.
+            if calls == 3 {
+                let all_slots: Vec<_> = (0..cap)
+                    .map(|_| store.read_conn().expect("all pool slots must be free"))
+                    .collect();
+                assert_eq!(all_slots.len(), cap);
+                checked_during_decode = true;
+            }
+            false
+        })
+        .expect("latest_extractions_until")
+        .expect("not stopped");
+    assert!(
+        checked_during_decode,
+        "must have verified free pool slots during decode"
+    );
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].file_path, "a.py");
+    assert_eq!(got[1].file_path, "b.py");
+
+    // 2. Verify `stop` cancels between decoded files.
+    let mut decode_calls = 0usize;
+    let stopped = store
+        .latest_extractions_until(&mut || {
+            decode_calls += 1;
+            decode_calls >= 4
+        })
+        .expect("stopped cleanly");
+    assert!(
+        stopped.is_none(),
+        "stop callback must abort decode between files"
+    );
+
+    // 3. Verify `latest_extraction_for_path` decodes compressed payloads cleanly.
+    let single = store
+        .latest_extraction_for_path("b.py")
+        .expect("single read")
+        .expect("present");
+    assert_eq!(single.file_path, "b.py");
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}

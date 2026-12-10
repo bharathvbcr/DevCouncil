@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 use crate::edge_index::GenerationEdges;
 use devmap_analyze::model::*;
@@ -698,6 +698,327 @@ fn lock_conn(
     }
 }
 
+/// One pooled read-only SQLite connection checked out by [`ReadPool`].
+pub(super) struct PooledConn {
+    id: u64,
+    conn: Connection,
+    memory_epoch: u64,
+}
+
+struct ReadPoolState {
+    idle: Vec<PooledConn>,
+    /// Total live connections (idle + currently checked out + opening).
+    created: usize,
+    /// Monotonically increasing connection id (`0` is reserved for `Store::conn`).
+    next_id: u64,
+    /// Configured total [`ReaderMemory`] budget for this store.
+    memory: ReaderMemory,
+    memory_epoch: u64,
+    /// Set if a thread panics while holding a pooled read connection.
+    poisoned: bool,
+}
+
+/// Bounded, lazily populated pool of read-only SQLite connections for a
+/// file-backed non-immutable [`Store`].
+///
+/// Uses only standard library primitives (`Mutex`, `Condvar`) and existing
+/// `rusqlite` features. Connections are opened lazily on demand up to
+/// `max_size`, returned LIFO so warm page caches and `ConnectionStamp` memos
+/// stay hot, and budgeted per reader so pooled SQLite page caches do not
+/// multiply RSS beyond the configured [`ReaderMemory`] budget.
+pub(super) struct ReadPool {
+    path: std::path::PathBuf,
+    max_size: usize,
+    state: Mutex<ReadPoolState>,
+    available: Condvar,
+}
+
+impl ReadPool {
+    /// Upper bound on concurrent pooled read connections per open [`Store`].
+    pub(super) const MAX_CAP: usize = 8;
+    /// Floor on per-reader page cache (KiB) when dividing the store's budget.
+    const MIN_PER_READER_CACHE_KIB: u32 = 512;
+
+    pub(super) fn default_cap() -> usize {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .clamp(4, Self::MAX_CAP)
+    }
+
+    pub(super) fn new(path: std::path::PathBuf, memory: ReaderMemory, max_size: usize) -> Self {
+        let max_size = max_size.clamp(1, Self::MAX_CAP);
+        Self {
+            path,
+            max_size,
+            state: Mutex::new(ReadPoolState {
+                idle: Vec::new(),
+                created: 0,
+                next_id: 1,
+                memory,
+                memory_epoch: 0,
+                poisoned: false,
+            }),
+            available: Condvar::new(),
+        }
+    }
+
+    /// Per-reader [`ReaderMemory`] derived from the store's total budget so
+    /// `max_size` concurrent readers stay within `memory.cache_kib`.
+    pub(super) fn per_reader_memory(&self, memory: ReaderMemory) -> ReaderMemory {
+        let cap = u32::try_from(self.max_size).unwrap_or(1).max(1);
+        let share = memory.cache_kib / cap;
+        let cache_kib = share
+            .max(Self::MIN_PER_READER_CACHE_KIB)
+            .min(memory.cache_kib);
+        ReaderMemory {
+            cache_kib,
+            ..memory
+        }
+    }
+
+    pub(super) fn is_poisoned(&self) -> bool {
+        match self.state.lock() {
+            Ok(state) => state.poisoned,
+            Err(_) => true,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn max_size(&self) -> usize {
+        self.max_size
+    }
+
+    pub(super) fn clear_poison(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.poisoned = false;
+        drop(state);
+        self.state.clear_poison();
+        self.available.notify_all();
+    }
+
+    /// Drop all currently idle pooled connections (outside the pool lock), e.g.
+    /// before exclusive maintenance operations such as `PRAGMA journal_mode=DELETE`
+    /// or full `VACUUM`.
+    pub(super) fn close_idle(&self) {
+        let drained = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            let count = state.idle.len();
+            if count == 0 {
+                return;
+            }
+            state.created = state.created.saturating_sub(count);
+            let drained = std::mem::take(&mut state.idle);
+            self.available.notify_all();
+            drained
+        };
+        drop(drained);
+    }
+
+    /// Update the configured [`ReaderMemory`] budget for future and existing
+    /// pooled readers.
+    pub(super) fn apply_reader_memory(&self, memory: ReaderMemory) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.memory = memory;
+        state.memory_epoch = state.memory_epoch.wrapping_add(1);
+        let epoch = state.memory_epoch;
+        let per_reader = self.per_reader_memory(memory);
+        for entry in &mut state.idle {
+            Store::set_reader_memory(&entry.conn, per_reader)?;
+            entry.memory_epoch = epoch;
+        }
+        Ok(())
+    }
+
+    fn open_connection(&self, memory: ReaderMemory) -> Result<Connection> {
+        let conn = Connection::open_with_flags(
+            &self.path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        Store::harden_connection(&conn)?;
+        conn.busy_timeout(Store::BUSY_TIMEOUT)?;
+        conn.pragma_update(None, "query_only", "ON")?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        Store::set_reader_memory(&conn, memory)?;
+        Ok(conn)
+    }
+
+    fn release_slot(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.created = state.created.saturating_sub(1);
+        self.available.notify_one();
+    }
+
+    pub(super) fn checkout(&self, writer_poisoned: impl Fn() -> bool) -> Result<ReadConnGuard<'_>> {
+        let cancel = WALK_CANCEL
+            .try_with(|slot| slot.borrow().clone())
+            .ok()
+            .flatten();
+
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| refusal("store mutex poisoned — refusing to continue (fail-closed)"))?;
+
+        loop {
+            if state.poisoned || writer_poisoned() {
+                return Err(refusal(
+                    "store mutex poisoned — refusing to continue (fail-closed)",
+                ));
+            }
+            if let Some(mut entry) = state.idle.pop() {
+                let target_epoch = state.memory_epoch;
+                let per_reader = self.per_reader_memory(state.memory);
+                drop(state);
+                if entry.memory_epoch != target_epoch {
+                    if let Err(err) = Store::set_reader_memory(&entry.conn, per_reader) {
+                        drop(entry);
+                        self.release_slot();
+                        return Err(err);
+                    }
+                    entry.memory_epoch = target_epoch;
+                }
+                return Ok(ReadConnGuard::Pooled {
+                    pool: self,
+                    entry: Some(entry),
+                });
+            }
+            if state.created < self.max_size {
+                state.created += 1;
+                let id = state.next_id;
+                state.next_id += 1;
+                let per_reader = self.per_reader_memory(state.memory);
+                let memory_epoch = state.memory_epoch;
+                drop(state);
+                match self.open_connection(per_reader) {
+                    Ok(conn) => {
+                        return Ok(ReadConnGuard::Pooled {
+                            pool: self,
+                            entry: Some(PooledConn {
+                                id,
+                                conn,
+                                memory_epoch,
+                            }),
+                        });
+                    }
+                    Err(err) => {
+                        self.release_slot();
+                        return Err(err);
+                    }
+                }
+            }
+            if let Some(cancel) = &cancel {
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                        devmap_extract::BuildCancelled,
+                    )));
+                }
+                let (next_state, _) = self
+                    .available
+                    .wait_timeout(state, std::time::Duration::from_millis(1))
+                    .map_err(|_| {
+                        refusal("store mutex poisoned — refusing to continue (fail-closed)")
+                    })?;
+                state = next_state;
+            } else {
+                state = self.available.wait(state).map_err(|_| {
+                    refusal("store mutex poisoned — refusing to continue (fail-closed)")
+                })?;
+            }
+        }
+    }
+}
+
+/// Guard for a read-only SQLite connection checked out from [`Store::read_conn`].
+pub(super) enum ReadConnGuard<'a> {
+    Primary(MutexGuard<'a, Connection>),
+    Pooled {
+        pool: &'a ReadPool,
+        entry: Option<PooledConn>,
+    },
+}
+
+impl ReadConnGuard<'_> {
+    /// Connection identifier unique within this [`Store`] (`0` for the primary
+    /// connection, `>= 1` for pooled readers).
+    pub(super) fn conn_id(&self) -> u64 {
+        match self {
+            Self::Primary(_) => 0,
+            Self::Pooled { entry, .. } => entry.as_ref().map_or(0, |e| e.id),
+        }
+    }
+}
+
+impl std::ops::Deref for ReadConnGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Primary(guard) => guard,
+            Self::Pooled { entry, .. } => &entry.as_ref().expect("pooled entry present").conn,
+        }
+    }
+}
+
+impl Drop for ReadConnGuard<'_> {
+    fn drop(&mut self) {
+        if let Self::Pooled { pool, entry } = self {
+            let Some(entry) = entry.take() else {
+                return;
+            };
+            if std::thread::panicking() {
+                // Drop the connection before marking the pool poisoned so any
+                // open read transaction is rolled back and the handle is closed.
+                drop(entry);
+                let mut state = pool
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.created = state.created.saturating_sub(1);
+                state.poisoned = true;
+                pool.available.notify_all();
+                return;
+            }
+            if !entry.conn.is_autocommit() && entry.conn.execute_batch("ROLLBACK").is_err() {
+                drop(entry);
+                pool.release_slot();
+                return;
+            }
+            match pool.state.lock() {
+                Ok(mut state) => {
+                    if state.poisoned {
+                        state.created = state.created.saturating_sub(1);
+                        drop(state);
+                        drop(entry);
+                        pool.available.notify_all();
+                    } else {
+                        state.idle.push(entry);
+                        pool.available.notify_one();
+                    }
+                }
+                Err(poisoned) => {
+                    let mut state = poisoned.into_inner();
+                    state.created = state.created.saturating_sub(1);
+                    drop(state);
+                    drop(entry);
+                    pool.available.notify_all();
+                }
+            }
+        }
+    }
+}
+
 /// What a read-only open is asked for: the memory its connection may use for
 /// SQLite's page cache and file mapping, and whether it may open a store whose
 /// full-text index alone is damaged.
@@ -738,6 +1059,16 @@ impl ReaderMemory {
 }
 
 pub struct Store {
+    /// Bounded pool of read-only WAL connections for file-backed non-immutable
+    /// stores. `None` for in-memory and `?immutable=1` stores.
+    ///
+    /// IMPORTANT: Declared BEFORE `conn` so Rust's field drop order closes all
+    /// pooled read-only connections before the read-write `conn` closes. That
+    /// way `conn` is the last connection to the WAL database and SQLite can
+    /// cleanly auto-checkpoint and remove `-wal`/`-shm` on `Store` drop.
+    read_pool: Option<ReadPool>,
+    /// Single writer connection (and primary connection for in-memory or
+    /// `?immutable=1` stores where WAL reader pooling does not apply).
     conn: Mutex<Connection>,
     /// The file this store was opened from, when it has one.
     ///
@@ -1071,6 +1402,7 @@ fn memo_now() -> std::time::Instant {
 /// [`GENERATION_CHECK_MAX_AGE`] bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ConnectionStamp {
+    conn_id: u64,
     data_version: i64,
     changes: u64,
 }
@@ -3035,9 +3367,24 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
 ];
 
 impl Store {
-    /// Whether this store's connection mutex was poisoned by an earlier panic.
+    /// Check out a read-only SQLite connection.
+    ///
+    /// For file-backed non-immutable stores this checks out a connection from
+    /// the bounded read pool so concurrent reads do not block each other or
+    /// stall behind a writer transaction. For in-memory and `?immutable=1`
+    /// stores this falls back to locking the primary connection.
+    pub(super) fn read_conn(&self) -> Result<ReadConnGuard<'_>> {
+        if let Some(pool) = &self.read_pool {
+            pool.checkout(|| self.conn.is_poisoned())
+        } else {
+            Ok(ReadConnGuard::Primary(lock_conn(&self.conn)?))
+        }
+    }
+
+    /// Whether this store's connection mutex or read pool was poisoned by an
+    /// earlier panic.
     pub fn is_poisoned(&self) -> bool {
-        self.conn.is_poisoned()
+        self.conn.is_poisoned() || self.read_pool.as_ref().is_some_and(ReadPool::is_poisoned)
     }
 
     /// Page cache for a write connection, in KiB (negative = KiB, per SQLite).

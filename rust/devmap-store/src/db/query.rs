@@ -1,9 +1,9 @@
 use super::{
     append_kinds, append_languages, append_narrowing, append_paths, checked_min_confidence,
     checked_span, decode_stored_outcome, distinct_kinds, fts_match_query, literal_predicate,
-    lock_conn, refusal, sqlite_limit, stored_symbol_from_row, CallersPage, DeadPage, EdgeSide,
-    FileEdges, IndexedFiles, KeywordNarrowing, LiteralPage, PathRanks, SearchNarrowing, SearchPage,
-    Store, StoredEdge, StoredFile, StoredLiteral, StoredSymbol, FTS_ORD_SQL, FTS_PAYLOAD_SQL,
+    refusal, sqlite_limit, stored_symbol_from_row, CallersPage, DeadPage, EdgeSide, FileEdges,
+    IndexedFiles, KeywordNarrowing, LiteralPage, PathRanks, SearchNarrowing, SearchPage, Store,
+    StoredEdge, StoredFile, StoredLiteral, StoredSymbol, FTS_ORD_SQL, FTS_PAYLOAD_SQL,
     LITERAL_SITES,
 };
 use crate::edge_index::{EdgeOrder, GenerationEdges, GenerationEdgesBuilder};
@@ -23,7 +23,7 @@ impl Store {
         if query.trim().is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let (snapshot, gen) = match Self::latest_snapshot(&conn)? {
             Some(pinned) => pinned,
             None => return Ok(vec![]),
@@ -73,7 +73,7 @@ impl Store {
     /// primary-key range scan over one generation is the cheapest way to get
     /// them, and there is nothing to precompute or keep in step.
     pub fn all_symbols(&self) -> Result<Vec<StoredSymbol>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok(Vec::new());
         };
@@ -83,7 +83,7 @@ impl Store {
     /// Semantic ranking needs all symbols, qualified by the same snapshot's
     /// source root and analysis. No lock is held while the caller ranks them.
     pub fn all_symbols_page(&self) -> Result<Option<SearchPage>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, generation)) = Self::latest_snapshot_paused(&conn)? else {
             return Ok(None);
         };
@@ -107,7 +107,7 @@ impl Store {
     /// cover, or admit one they do not. Read from the generation's files, not
     /// derived from the rows, so a file is listed whatever it declares.
     pub fn all_symbols_page_with_files(&self) -> Result<Option<(SearchPage, IndexedFiles)>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, generation)) = Self::latest_snapshot_paused(&conn)? else {
             return Ok(None);
         };
@@ -171,7 +171,7 @@ impl Store {
     }
 
     pub fn search_symbols(&self, query: &str, limit: usize) -> Result<Vec<StoredSymbol>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let (snapshot, gen) = match Self::latest_snapshot(&conn)? {
             Some(pinned) => pinned,
             None => return Ok(Vec::new()),
@@ -198,7 +198,7 @@ impl Store {
     /// answer describes a single snapshot. Returns `None` when the store holds
     /// no generation at all, which is a different answer from an empty page.
     pub fn search_page(&self, query: &str, limit: usize) -> Result<Option<SearchPage>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
@@ -292,7 +292,7 @@ impl Store {
     }
 
     pub fn count_search_symbols(&self, query: &str) -> Result<u32> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok(0);
         };
@@ -351,7 +351,7 @@ impl Store {
     /// The caller then passes this generation id to [`Self::search_page_in`],
     /// so the refusal and the page describe one snapshot.
     pub fn latest_scope_inputs(&self) -> Result<Option<(u32, Option<String>, IndexedFiles)>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, generation)) = Self::latest_snapshot_paused(&conn)? else {
             return Ok(None);
         };
@@ -379,7 +379,7 @@ impl Store {
         limit: usize,
         narrowing: Option<&KeywordNarrowing>,
     ) -> Result<Option<SearchPage>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
             return Ok(None);
         };
@@ -420,7 +420,7 @@ impl Store {
         if query.contains('\0') {
             return Err(refusal("literals query contains NUL"));
         }
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
@@ -621,7 +621,7 @@ impl Store {
     }
 
     pub fn latest_path_is_indexed(&self, path: &str) -> Result<bool> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok(false);
         };
@@ -637,7 +637,7 @@ impl Store {
     }
 
     pub fn latest_file(&self, path: &str) -> Result<Option<StoredFile>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
@@ -696,7 +696,7 @@ impl Store {
     /// wrote the row. The test-harness judgement stays here, where it was.
     pub fn latest_test_entry_symbols(&self) -> Result<std::collections::HashSet<String>> {
         use crate::payload_codec::{decode_value, entry_wiring_of_document};
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok(std::collections::HashSet::new());
         };
@@ -750,37 +750,48 @@ impl Store {
 
     /// [`Self::latest_extractions`], abandoned when `stop` says so.
     ///
-    /// `stop` is asked before each row is decoded. The decode is the cost —
-    /// one JSON payload per file, with the connection held throughout — so a
-    /// caller that has stopped waiting must be able to give the connection
-    /// back between rows rather than after the whole generation. `None` means
-    /// stopped; an empty vector still means "no generation".
+    /// Raw payloads are copied out of SQLite inside a short read transaction
+    /// and the pooled read connection guard is dropped before zstd
+    /// decompression and JSON deserialization begin, so long-lived WAL read
+    /// marks and read pool slots are released promptly. `stop` is checked both
+    /// during the scan and between decoded files. `None` means stopped; an
+    /// empty vector still means "no generation".
     pub fn latest_extractions_until(
         &self,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Vec<Extraction>>> {
-        let conn = lock_conn(&self.conn)?;
-        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
-            return Ok(Some(Vec::new()));
+        let raw_rows: Vec<(crate::payload_codec::StoredDocument, String)> = {
+            let conn = self.read_conn()?;
+            let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+                return Ok(Some(Vec::new()));
+            };
+            let mut stmt = snapshot.prepare(
+                "SELECT f.extraction_json, p.path
+                 FROM generation_files f
+                 JOIN paths p ON p.id = f.file_id
+                 WHERE f.generation_id = ?1
+                 ORDER BY p.path",
+            )?;
+            let rows = stmt.query_map(params![gen], |row| {
+                let path: String = row.get(1)?;
+                let doc = crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, &path)?;
+                Ok((doc, path))
+            })?;
+            let mut raw = Vec::new();
+            for row in rows {
+                if stop() {
+                    return Ok(None);
+                }
+                raw.push(row?);
+            }
+            raw
         };
-        let mut stmt = snapshot.prepare(
-            "SELECT f.extraction_json, p.path
-             FROM generation_files f
-             JOIN paths p ON p.id = f.file_id
-             WHERE f.generation_id = ?1
-             ORDER BY p.path",
-        )?;
-        let rows = stmt.query_map(params![gen], |row| {
-            let path: String = row.get(1)?;
-            let json = crate::payload_codec::decode_value(row.get_ref(0)?, &path)?.into_owned();
-            Ok((json, path))
-        })?;
-        let mut extractions = Vec::new();
-        for row in rows {
+        let mut extractions = Vec::with_capacity(raw_rows.len());
+        for (doc, path) in raw_rows {
             if stop() {
                 return Ok(None);
             }
-            let (json, path) = row?;
+            let json = doc.into_json(&path)?;
             let extraction = serde_json::from_str(&json).map_err(|error| {
                 refusal(format!("stored extraction for {path} is invalid: {error}"))
             })?;
@@ -800,23 +811,26 @@ impl Store {
     /// is an addition, which is true but worth saying out loud rather than
     /// presenting as a diff against known content.
     pub fn latest_extraction_for_path(&self, path: &str) -> Result<Option<Extraction>> {
-        let conn = lock_conn(&self.conn)?;
-        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+        let doc: Option<crate::payload_codec::StoredDocument> = {
+            let conn = self.read_conn()?;
+            let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+                return Ok(None);
+            };
+            snapshot
+                .query_row(
+                    "SELECT f.extraction_json
+                     FROM generation_files f
+                     JOIN paths p ON p.id = f.file_id
+                     WHERE f.generation_id = ?1 AND p.path = ?2",
+                    params![gen, path],
+                    |row| crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, path),
+                )
+                .optional()?
+        };
+        let Some(doc) = doc else {
             return Ok(None);
         };
-        let json: Option<String> = snapshot
-            .query_row(
-                "SELECT f.extraction_json
-                 FROM generation_files f
-                 JOIN paths p ON p.id = f.file_id
-                 WHERE f.generation_id = ?1 AND p.path = ?2",
-                params![gen, path],
-                |row| Ok(crate::payload_codec::decode_value(row.get_ref(0)?, path)?.into_owned()),
-            )
-            .optional()?;
-        let Some(json) = json else {
-            return Ok(None);
-        };
+        let json = doc.into_json(path)?;
         let extraction = serde_json::from_str(&json).map_err(|error| {
             refusal(format!("stored extraction for {path} is invalid: {error}"))
         })?;
@@ -887,7 +901,7 @@ impl Store {
             let mut seen = BTreeSet::new();
             names.iter().filter(|name| seen.insert(*name)).collect()
         };
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok(0);
         };
@@ -955,7 +969,7 @@ impl Store {
             let mut seen = BTreeSet::new();
             names.iter().filter(|name| seen.insert(*name)).collect()
         };
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok(Vec::new());
         };
@@ -1028,7 +1042,7 @@ impl Store {
         min_confidence: f32,
     ) -> Result<Vec<StoredEdge>> {
         let min_confidence = checked_min_confidence(min_confidence)?;
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok(Vec::new());
         };
@@ -1047,7 +1061,7 @@ impl Store {
     /// Dependencies must not attach an old parse outcome to a newer edge set.
     pub fn file_edges(&self, path: &str, min_confidence: f32) -> Result<Option<FileEdges>> {
         let min_confidence = checked_min_confidence(min_confidence)?;
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
@@ -1196,7 +1210,7 @@ impl Store {
         &self,
     ) -> Result<Option<(u32, std::sync::Arc<GenerationEdges>)>> {
         let current = {
-            let conn = lock_conn(&self.conn)?;
+            let conn = self.read_conn()?;
             Self::latest_generation_id_locked(&conn)?
         };
         let Some(current) = current else {
@@ -1359,7 +1373,7 @@ impl Store {
     /// statement verbatim against the same store and requires row-for-row
     /// agreement.
     fn latest_edge_index_uncached(&self) -> Result<Option<(u32, GenerationEdges)>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
@@ -1437,7 +1451,7 @@ impl Store {
         min_confidence: f32,
     ) -> Result<Option<CallersPage>> {
         let min_confidence = checked_min_confidence(min_confidence)?;
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
@@ -1546,7 +1560,7 @@ impl Store {
     /// The dead-symbol rows and the analysis that qualifies them, against one
     /// generation. See [`DeadPage`].
     pub fn dead_page(&self, limit: usize) -> Result<Option<DeadPage>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
@@ -1645,7 +1659,7 @@ impl Store {
     }
 
     pub fn latest_dead_symbols(&self) -> Result<Vec<DeadSymbolReport>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok(Vec::new());
         };
@@ -1690,7 +1704,7 @@ impl Store {
     /// rows to their payloads' symbols: a range scan of `payload_nodes` per
     /// file, in the order the symbols were written.
     pub fn latest_clone_candidates(&self) -> Result<(Vec<CloneCandidate>, usize)> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok((Vec::new(), 0));
         };
@@ -1758,7 +1772,7 @@ impl Store {
     /// cannot round-trip from `f32`.
     pub fn count_dead_at_least(&self, min: f32) -> Result<u32> {
         let min = checked_min_confidence(min)?;
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok(0);
         };

@@ -151,7 +151,7 @@ impl Store {
     /// refusal for a store that is not empty. [`Self::latest_generation_paths`]
     /// is that read in one snapshot.
     pub fn list_generation_paths(&self, generation_id: u32) -> Result<Vec<String>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some(snapshot) = Self::generation_snapshot(&conn, generation_id)? else {
             return Err(refusal(format!(
                 "generation {generation_id} is not in this store — it was pruned \
@@ -172,7 +172,7 @@ impl Store {
     /// [`Self::list_generation_paths`] returned when a prune landed between the
     /// two calls.
     pub fn latest_generation_paths(&self) -> Result<Option<(u32, Vec<String>)>> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         let Some((snapshot, generation)) = Self::latest_snapshot_paused(&conn)? else {
             return Ok(None);
         };
@@ -238,6 +238,9 @@ impl Store {
     /// performance cliff nobody would attribute to a repair that errored.
     pub fn convert_page_size(&self) -> anyhow::Result<PageSizeConversion> {
         let _writer = self.lock_writer(Self::WRITER_LOCK_WAIT)?;
+        if let Some(pool) = &self.read_pool {
+            pool.close_idle();
+        }
         let conn = lock_conn(&self.conn)?;
         let before: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
         if before == Self::PAGE_SIZE {
@@ -364,6 +367,9 @@ impl Store {
         // worse than reclaiming on a conservative estimate.
         let checkpoint_before = self.checkpoint_wal().ok();
 
+        if let Some(pool) = &self.read_pool {
+            pool.close_idle();
+        }
         let conn = lock_conn(&self.conn)?;
         let freelist_count: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
         let page_count: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
@@ -944,7 +950,7 @@ impl Store {
         // held: the incremental extraction pass reloads every cached file on
         // rayon, and decoding under the mutex makes that pass serial.
         let payload = {
-            let conn = lock_conn(&self.conn)?;
+            let conn = self.read_conn()?;
             let what = format!("content {:#018x}", key.content_hash);
             let payload: Option<crate::payload_codec::StoredDocument> = conn
                 .query_row(
@@ -1089,7 +1095,7 @@ impl Store {
     }
 
     pub fn extraction_retry_count(&self, content_hash: u64) -> Result<u32> {
-        let conn = lock_conn(&self.conn)?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT attempts FROM extraction_retry WHERE content_hash = ?1",
             params![content_hash as i64],
