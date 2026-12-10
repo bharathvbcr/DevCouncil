@@ -1745,7 +1745,7 @@ pub(super) fn extract_node(
                 }
                 symbols.push(ExtractedSymbol {
                     name,
-                    qualified_name: qualified,
+                    qualified_name: qualified.clone(),
                     kind: declaration.emitted_kind(),
                     span: span.clone(),
                     is_exported: crate::langdecl::is_exported_of(
@@ -1771,6 +1771,20 @@ pub(super) fn extract_node(
                     declaration_hash: None,
                     return_type: None,
                 });
+                if lang == "swift" {
+                    if let Some((target_name, target_span)) =
+                        crate::langdecl::swift::extension_target_reference(node, source)
+                    {
+                        references.push(ExtractedReference {
+                            name: target_name,
+                            kind: ReferenceKind::Type,
+                            span: target_span,
+                            enclosing_symbol: Some(qualified),
+                            assigned_to: None,
+                            receiver_expr: None,
+                        });
+                    }
+                }
                 if c_family {
                     for extra in c_family_extra_declarations(node, source) {
                         let extra_qualified = extra.qualified(file_symbol_name);

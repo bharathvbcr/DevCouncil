@@ -188,3 +188,91 @@ fn implements_never_names_a_const() {
         "`implements Shape` cannot name the const: {readers:?}"
     );
 }
+
+/// TypeScript `interface SubFace extends IFace` resolves only to type symbols
+/// (never a same-named `const`) and emits `EdgeKind::Extends`.
+#[test]
+fn ts_interface_extends_resolves_only_to_types_and_emits_extends() {
+    let resolution = resolve(&[
+        (
+            "src/iface.ts",
+            "export const IFace = { x: 1 };\n\
+             export interface IFace { x: number; }\n\
+             export interface SubFace extends IFace { y: number; }\n",
+        ),
+        (
+            "src/const_only.ts",
+            "export const OnlyVal = { x: 1 };\n\
+             export interface BadSub extends OnlyVal { y: number; }\n",
+        ),
+    ]);
+    assert!(
+        resolution.edges.iter().any(|e| {
+            e.source_symbol == "src/iface.ts::SubFace"
+                && e.target_symbol == "src/iface.ts::IFace"
+                && e.edge_kind == EdgeKind::Extends
+        }),
+        "interface-to-interface heritage must emit Extends: {:?}",
+        resolution.edges
+    );
+    assert!(
+        !resolution.edges.iter().any(|e| {
+            e.source_symbol == "src/iface.ts::SubFace" && e.edge_kind == EdgeKind::Implements
+        }),
+        "interface extends must not emit Implements: {:?}",
+        resolution.edges
+    );
+    assert!(
+        !resolution
+            .edges
+            .iter()
+            .any(|e| e.source_symbol == "src/const_only.ts::BadSub"),
+        "interface extends must not bind to a value const: {:?}",
+        resolution.edges
+    );
+}
+
+/// TypeScript abstract classes and Rust supertraits emit complete heritage edges.
+#[test]
+fn ts_abstract_class_and_rust_trait_resolve_heritage_edges() {
+    let resolution = resolve(&[
+        (
+            "src/abs.ts",
+            "export class Base {}\n\
+             export interface IFace { m(): void; }\n\
+             export abstract class AbsDerived extends Base implements IFace { abstract m(): void; }\n",
+        ),
+        (
+            "src/traits.rs",
+            "pub trait BaseTrait { fn base(&self); }\n\
+             pub trait SubTrait: BaseTrait + 'static { fn sub(&self); }\n",
+        ),
+    ]);
+    assert!(
+        resolution.edges.iter().any(|e| {
+            e.source_symbol == "src/abs.ts::AbsDerived"
+                && e.target_symbol == "src/abs.ts::Base"
+                && e.edge_kind == EdgeKind::Extends
+        }),
+        "abstract class must emit Extends to Base: {:?}",
+        resolution.edges
+    );
+    assert!(
+        resolution.edges.iter().any(|e| {
+            e.source_symbol == "src/abs.ts::AbsDerived"
+                && e.target_symbol == "src/abs.ts::IFace"
+                && e.edge_kind == EdgeKind::Implements
+        }),
+        "abstract class must emit Implements to IFace: {:?}",
+        resolution.edges
+    );
+    assert!(
+        resolution.edges.iter().any(|e| {
+            e.source_symbol == "src/traits.rs::SubTrait"
+                && e.target_symbol == "src/traits.rs::BaseTrait"
+                && e.edge_kind == EdgeKind::Extends
+        }),
+        "Rust trait supertrait must emit Extends to BaseTrait: {:?}",
+        resolution.edges
+    );
+}

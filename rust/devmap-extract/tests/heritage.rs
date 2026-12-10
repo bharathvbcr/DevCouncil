@@ -526,3 +526,152 @@ fn java_facts_capture_generic_annotated_types_type_params_ctors_and_anon_subclas
         serde_json::from_str(&json).expect("deserialize");
     assert_eq!(reloaded.java_facts.as_ref(), Some(facts));
 }
+
+#[test]
+fn ts_abstract_class_and_interface_extract_heritage() {
+    for path in ["abs.ts", "abs.tsx"] {
+        let extraction = extract_file(
+            path,
+            "abstract class AbsDerived extends Base implements IFace { abstract m(): void; }\n\
+             interface SubFace extends IFace, OtherFace { x: number; }\n",
+        );
+        let extends: Vec<(Option<&str>, &str)> = extraction
+            .references
+            .iter()
+            .filter(|r| r.kind == ReferenceKind::Heritage)
+            .map(|r| (r.enclosing_symbol.as_deref(), r.name.as_str()))
+            .collect();
+        let implements: Vec<(Option<&str>, &str)> = extraction
+            .references
+            .iter()
+            .filter(|r| r.kind == ReferenceKind::HeritageInterface)
+            .map(|r| (r.enclosing_symbol.as_deref(), r.name.as_str()))
+            .collect();
+        let abs_id = format!("{path}::AbsDerived");
+        let sub_id = format!("{path}::SubFace");
+        assert!(
+            extends.contains(&(Some(abs_id.as_str()), "Base")),
+            "{path}: abstract class extends Base missing: {extends:?}"
+        );
+        assert!(
+            implements.contains(&(Some(abs_id.as_str()), "IFace")),
+            "{path}: abstract class implements IFace missing: {implements:?}"
+        );
+        assert!(
+            extends.contains(&(Some(sub_id.as_str()), "IFace"))
+                && extends.contains(&(Some(sub_id.as_str()), "OtherFace")),
+            "{path}: interface extends missing: {extends:?}"
+        );
+    }
+}
+
+#[test]
+fn rust_trait_supertraits_extract_heritage_and_ignore_lifetimes() {
+    let extraction = extract_file(
+        "traits.rs",
+        "trait SubTrait<'a>: BaseTrait + 'static + 'a + Send { fn run(&self); }\n",
+    );
+    let extends: Vec<(Option<&str>, &str)> = extraction
+        .references
+        .iter()
+        .filter(|r| r.kind == ReferenceKind::Heritage)
+        .map(|r| (r.enclosing_symbol.as_deref(), r.name.as_str()))
+        .collect();
+    assert!(
+        extends.contains(&(Some("traits.rs::SubTrait"), "BaseTrait")),
+        "missing BaseTrait supertrait: {extends:?}"
+    );
+    assert!(
+        extends.contains(&(Some("traits.rs::SubTrait"), "Send")),
+        "missing Send supertrait: {extends:?}"
+    );
+    assert!(
+        !extends
+            .iter()
+            .any(|(_, name)| matches!(*name, "static" | "a")),
+        "lifetime bounds must not emit heritage references: {extends:?}"
+    );
+}
+
+#[test]
+fn swift_extension_emits_anchor_type_ref_and_conformance_without_phantom_type() {
+    let extraction = extract_file(
+        "ext.swift",
+        "extension Person: Greeter {\n    func greet() -> String { \"hi\" }\n}\n",
+    );
+    let syms: Vec<&str> = extraction
+        .symbols
+        .iter()
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    assert!(
+        syms.contains(&"ext.swift::extension.Person"),
+        "expected extension anchor symbol: {syms:?}"
+    );
+    assert!(
+        !syms.contains(&"ext.swift::Person"),
+        "must not emit phantom ext.swift::Person symbol: {syms:?}"
+    );
+    assert!(
+        syms.contains(&"ext.swift::Person.greet"),
+        "extension method must still be owned by Person: {syms:?}"
+    );
+    assert!(
+        extraction.references.iter().any(|r| {
+            r.kind == ReferenceKind::Type
+                && r.name == "Person"
+                && r.enclosing_symbol.as_deref() == Some("ext.swift::extension.Person")
+        }),
+        "expected Type reference from anchor to Person: {:?}",
+        extraction.references
+    );
+    assert!(
+        extraction.references.iter().any(|r| {
+            r.kind == ReferenceKind::Heritage
+                && r.name == "Greeter"
+                && r.enclosing_symbol.as_deref() == Some("ext.swift::extension.Person")
+        }),
+        "expected Heritage reference from anchor to Greeter: {:?}",
+        extraction.references
+    );
+    assert!(
+        !extraction
+            .references
+            .iter()
+            .any(|r| r.enclosing_symbol.as_deref() == Some("ext.swift::Person")),
+        "no reference may be attributed to phantom ext.swift::Person: {:?}",
+        extraction.references
+    );
+}
+
+#[test]
+fn swift_empty_extension_emits_no_anchor_and_multiple_extensions_disambiguate() {
+    let empty = extract_file("empty.swift", "extension Person {\n    // nothing\n}\n");
+    assert!(
+        !empty
+            .symbols
+            .iter()
+            .any(|s| s.qualified_name.contains("extension.")),
+        "empty extension with no conformances or members must not emit an anchor: {:?}",
+        empty.symbols
+    );
+
+    let multi = extract_file(
+        "multi.swift",
+        "extension Person: Equatable {}\nextension Person: Hashable {}\n",
+    );
+    let anchors: Vec<&str> = multi
+        .symbols
+        .iter()
+        .filter(|s| s.name.starts_with("extension."))
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    assert_eq!(
+        anchors,
+        vec![
+            "multi.swift::extension.Person",
+            "multi.swift::extension.Person#2"
+        ],
+        "multiple extensions of the same type in one file must have distinct anchor IDs"
+    );
+}

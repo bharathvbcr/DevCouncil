@@ -310,3 +310,39 @@ fn two_implementers_are_reached_by_dispatch() {
         );
     }
 }
+
+/// Swift extension anchors (including `private extension`) are structurally
+/// exempt and must never be reported as dead code.
+#[test]
+fn swift_extension_anchor_is_never_reported_dead() {
+    let (extractions, resolution) = resolve(&[
+        (
+            "model.swift",
+            "protocol Greeter {\n    func greet() -> String\n}\n\
+             struct Person {\n    private let secret: String\n}\n",
+        ),
+        (
+            "ext.swift",
+            "extension Person: Greeter {\n    func greet() -> String { \"hi\" }\n}\n\
+             private extension Person {\n    func helper() -> Int { 1 }\n}\n",
+        ),
+    ]);
+    let reports = analyze_liveness(&extractions, &resolution);
+    let dead_anchors: Vec<_> = reports
+        .iter()
+        .filter(|r| r.symbol_name.starts_with("extension.") && !r.is_exempt)
+        .collect();
+    assert!(
+        dead_anchors.is_empty(),
+        "Swift extension anchors must never be reported dead: {dead_anchors:?}"
+    );
+    // Stored property `secret` on `Person` must also remain exempt via the
+    // cross-file extension conformance.
+    let dead_secret = reports
+        .iter()
+        .find(|r| r.symbol_name == "Person.secret" && !r.is_exempt);
+    assert!(
+        dead_secret.is_none(),
+        "Person.secret should remain exempt via extension conformance: {dead_secret:?}"
+    );
+}

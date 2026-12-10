@@ -366,3 +366,109 @@ fn an_ambiguous_name_lists_its_candidates() {
         assert!(!answer.items.is_empty(), "{engine}");
     }
 }
+
+#[test]
+fn swift_extension_anchors_and_ts_rust_hierarchies_traverse_in_impact_deps_and_trace() {
+    let fx = fixture(&[
+        (
+            "model.swift",
+            "protocol Greeter {\n    func greet() -> String\n}\n\
+             struct Person {\n    let name: String\n}\n",
+        ),
+        (
+            "ext.swift",
+            "extension Person: Greeter {\n    func greet() -> String { \"hi\" }\n}\n",
+        ),
+        (
+            "hierarchy.ts",
+            "export class Base {}\n\
+             export interface IFace { m(): void; }\n\
+             export interface SubFace extends IFace { n(): void; }\n\
+             export abstract class AbsDerived extends Base implements IFace { abstract m(): void; }\n",
+        ),
+        (
+            "traits.rs",
+            "pub trait BaseTrait { fn base(&self); }\n\
+             pub trait SubTrait: BaseTrait + 'static { fn sub(&self); }\n",
+        ),
+    ]);
+
+    // Bare `Person` must NOT be refused as ambiguous against `ext.swift::extension.Person`.
+    for (engine, answer) in ask_both(&fx, "Person", 8_000) {
+        let answer = answer.unwrap_or_else(|e| panic!("{engine} refused bare Person: {e}"));
+        assert!(available(&answer), "{engine}: {}", reason(&answer));
+    }
+
+    // `deps` and `trace` on `ext.swift::extension.Person` reach both `Person` and `Greeter`.
+    for (engine, answer) in ask_both(&fx, "ext.swift::extension.Person", 8_000) {
+        let answer = answer.unwrap();
+        assert!(available(&answer), "{engine}: {}", reason(&answer));
+        let targets: Vec<&str> = answer
+            .items
+            .iter()
+            .map(|e| e.target_symbol.as_str())
+            .collect();
+        assert!(
+            targets.contains(&"model.swift::Person") && targets.contains(&"model.swift::Greeter"),
+            "{engine}: extension anchor deps should reach Person and Greeter: {targets:?}"
+        );
+    }
+
+    let store_engine = StoreQueryEngine::new(&fx.store);
+    let mem_engine = QueryEngine::new(&fx.extractions, &fx.resolution);
+
+    // `impact` on `Person` and `Greeter` both reach `ext.swift::extension.Person`.
+    for query in ["Person", "Greeter"] {
+        let store_impact = store_engine.impact(request(query, 8_000)).unwrap();
+        let mem_impact = mem_engine.impact(request(query, 8_000));
+        for (engine, resp) in [("store", store_impact), ("memory", mem_impact)] {
+            assert!(
+                available(&resp),
+                "{engine} impact({query}): {}",
+                reason(&resp)
+            );
+            assert!(
+                resp.items
+                    .iter()
+                    .any(|e| e.source_symbol == "ext.swift::extension.Person"),
+                "{engine} impact({query}) must include ext.swift::extension.Person: {:?}",
+                resp.items
+            );
+        }
+    }
+
+    // `trace` on `ext.swift::extension.Person` reaches both `Person` and `Greeter`.
+    let store_trace = store_engine
+        .trace(request("ext.swift::extension.Person", 8_000))
+        .unwrap();
+    let mem_trace = mem_engine.trace(request("ext.swift::extension.Person", 8_000));
+    for (engine, resp) in [("store", store_trace), ("memory", mem_trace)] {
+        assert!(available(&resp), "{engine} trace: {}", reason(&resp));
+        let targets: Vec<&str> = resp
+            .items
+            .iter()
+            .map(|e| e.target_symbol.as_str())
+            .collect();
+        assert!(
+            targets.contains(&"model.swift::Person") && targets.contains(&"model.swift::Greeter"),
+            "{engine} trace(extension.Person): {targets:?}"
+        );
+    }
+
+    // `impact` on TypeScript `IFace`, `Base` and Rust `BaseTrait` return their subtypes/supertraits.
+    for (query, expected_source) in [
+        ("IFace", "hierarchy.ts::SubFace"),
+        ("IFace", "hierarchy.ts::AbsDerived"),
+        ("Base", "hierarchy.ts::AbsDerived"),
+        ("BaseTrait", "traits.rs::SubTrait"),
+    ] {
+        let resp = store_engine.impact(request(query, 8_000)).unwrap();
+        assert!(
+            resp.items
+                .iter()
+                .any(|e| e.source_symbol == expected_source),
+            "impact({query}) missing {expected_source}: {:?}",
+            resp.items
+        );
+    }
+}

@@ -376,11 +376,13 @@ pub fn symbol_matches(symbol: &str, query: &str) -> bool {
     if is_file_node && looks_like_path(tail) {
         return false;
     }
-    if let Some((_, method)) = tail.rsplit_once('.') {
-        let bare = method.trim_start_matches(['-', '+']);
-        let matched = method == query || (!bare.is_empty() && bare == query);
-        if matched && (!is_file_node || !has_source_extension(bare)) {
-            return true;
+    if !tail.starts_with(devmap_extract::model::SWIFT_EXTENSION_ANCHOR_PREFIX) {
+        if let Some((_, method)) = tail.rsplit_once('.') {
+            let bare = method.trim_start_matches(['-', '+']);
+            let matched = method == query || (!bare.is_empty() && bare == query);
+            if matched && (!is_file_node || !has_source_extension(bare)) {
+                return true;
+            }
         }
     }
     scoped_symbol_tail_matches(tail, query, is_file_node)

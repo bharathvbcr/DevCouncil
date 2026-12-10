@@ -754,19 +754,25 @@ impl Resolver {
         // JavaScript and TypeScript keep the filter for annotations, but a
         // class's `extends` is not one: it takes an expression, evaluated at
         // runtime, and `class Admin extends Mixed` with
-        // `const Mixed = mixin(Base)` is the mixin idiom. The extractor files
-        // heritage for a `class` only — an interface's `extends` never arrives
-        // as `Heritage` — and `implements`, which does name a type, is
-        // `HeritageInterface` and stays filtered.
+        // `const Mixed = mixin(Base)` is the mixin idiom. An interface's
+        // `extends`, however, is in type position and must resolve only to
+        // type symbols — as `implements` (`HeritageInterface`) already does.
         //
         // Same-file only. The global rung below has no scope proof, and the
         // import rung never filtered by kind.
+        let source_is_interface = family == LangFamily::JsTs
+            && reference.kind == ReferenceKind::Heritage
+            && reference
+                .enclosing_symbol
+                .as_deref()
+                .is_some_and(|sym| self.declares_interface(&ext.file_path, sym));
         let is_lexical_type = |kind: SymbolKind| {
             is_type(kind)
                 || (kind == SymbolKind::Variable
                     && (family == LangFamily::Python
                         || (family == LangFamily::JsTs
-                            && reference.kind == ReferenceKind::Heritage)))
+                            && reference.kind == ReferenceKind::Heritage
+                            && !source_is_interface)))
         };
 
         // X45. A *qualified* type is resolved by its qualifier, before any
@@ -1515,6 +1521,8 @@ impl Resolver {
             .enclosing_symbol
             .clone()
             .unwrap_or_else(|| ext.file_path.clone());
+        let is_ts_interface_extends = matches!(ext.language.as_str(), "typescript" | "tsx")
+            && self.declares_interface(&ext.file_path, &source_symbol);
         // The confidence comes from the rung that found the target, exactly as
         // it does for a call. This function used to stamp every reference
         // `DETERMINISTIC`, including the bare-name `UniqueGlobal` rung, so a
@@ -1534,8 +1542,12 @@ impl Resolver {
                 // Swift, Kotlin and Python write a base class and an interface
                 // in one syntax, so the extractor can only say `Extends`. The
                 // resolver knows what the supertype is: an indexed interface is
-                // implemented, not extended.
-                ReferenceKind::Heritage if self.declares_interface(target_file, target_sym) => {
+                // implemented, not extended — except in TypeScript where an
+                // interface `extends` another interface.
+                ReferenceKind::Heritage
+                    if self.declares_interface(target_file, target_sym)
+                        && !is_ts_interface_extends =>
+                {
                     EdgeKind::Implements
                 }
                 ReferenceKind::Heritage => EdgeKind::Extends,

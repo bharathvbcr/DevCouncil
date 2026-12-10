@@ -252,6 +252,15 @@ impl Resolver {
                 // Lexical containment. The file owns every symbol declared in it —
                 // including nested methods — and a type additionally owns its own
                 // methods, which is exactly the frozen baseline's `contains` shape.
+                let swift_declared: std::collections::HashSet<&str> = if family == LangFamily::Swift
+                {
+                    ext.symbols
+                        .iter()
+                        .map(|s| s.qualified_name.as_str())
+                        .collect()
+                } else {
+                    std::collections::HashSet::new()
+                };
                 for sym in &ext.symbols {
                     if sym.kind == SymbolKind::File {
                         continue;
@@ -276,10 +285,33 @@ impl Resolver {
                         .as_deref()
                         .filter(|parent| *parent != ext.file_path)
                     {
+                        // For a cross-file Swift extension member, `parent_symbol`
+                        // carries the extended type name (`ext.swift::Person`) so
+                        // `type_methods` dispatch stays attached to `Person`, but
+                        // `ext.swift::Person` is not declared in this file. Route
+                        // the `Contains` edge from the enclosing extension anchor
+                        // (`ext.swift::extension.Person`) so no phantom
+                        // `ext.swift::Person` node enters the edge graph.
+                        let container = if family == LangFamily::Swift
+                            && !swift_declared.contains(parent)
+                        {
+                            ext.symbols
+                                .iter()
+                                .find(|cand| {
+                                    devmap_extract::model::swift_extension_target(&cand.name)
+                                        .is_some()
+                                        && cand.span.start_byte <= sym.span.start_byte
+                                        && sym.span.end_byte <= cand.span.end_byte
+                                })
+                                .map(|anchor| anchor.qualified_name.as_str())
+                                .unwrap_or(parent)
+                        } else {
+                            parent
+                        };
                         edges.push(ResolvedEdge::resolved(
                             ext.file_path.clone(),
                             ext.file_path.clone(),
-                            parent.to_string(),
+                            container.to_string(),
                             sym.qualified_name.clone(),
                             EdgeKind::Contains,
                             Arc::new(Resolution::SameFile {

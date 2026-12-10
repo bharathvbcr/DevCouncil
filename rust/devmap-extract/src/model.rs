@@ -982,6 +982,19 @@ pub const SWIFT_COMPUTED_PROPERTY: &str = "computed property";
 /// See [`SWIFT_STORED_PROPERTY`].
 pub const SWIFT_PROPERTY_REQUIREMENT: &str = "property requirement";
 
+/// Prefix used for Swift extension anchor symbol names (e.g. `extension.Person`).
+pub const SWIFT_EXTENSION_ANCHOR_PREFIX: &str = "extension.";
+
+/// If `name` (either a bare anchor name like `extension.Person` or a qualified
+/// identity like `ext.swift::extension.Person` or `ext.swift::extension.Person#2`)
+/// names a Swift extension anchor, return the extended type name (`Person`).
+pub fn swift_extension_target(name: &str) -> Option<&str> {
+    let tail = name.rsplit("::").next().unwrap_or(name);
+    let rest = tail.strip_prefix(SWIFT_EXTENSION_ANCHOR_PREFIX)?;
+    let target = rest.split('#').next().unwrap_or(rest);
+    (!target.is_empty()).then_some(target)
+}
+
 /// The `signature` of a JS/TS module-scope `Variable` whose initializer is a
 /// literal and nothing else — a number, a string, a regular expression, or an
 /// array or object of those. Nothing such a value holds can be called, so the

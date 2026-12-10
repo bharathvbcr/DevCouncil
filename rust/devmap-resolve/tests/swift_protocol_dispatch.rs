@@ -374,3 +374,74 @@ fn a_nested_function_is_not_a_function_of_the_module() {
         "a nested function is no module-level symbol"
     );
 }
+
+#[test]
+fn cross_file_swift_extension_links_anchor_to_type_and_protocol_without_call_regression() {
+    let result = resolve(&[
+        (
+            "Sources/App/model.swift",
+            "protocol Greeter {\n    func greet() -> String\n}\n\
+             struct Person {\n    let name: String\n    init(name: String) { self.name = name }\n}\n",
+        ),
+        (
+            "Sources/App/ext.swift",
+            "extension Person: Greeter {\n    func greet() -> String { \"hi \\(name)\" }\n}\n",
+        ),
+        (
+            "Sources/App/use.swift",
+            "func run() -> String {\n    let p = Person(name: \"a\")\n    return p.greet()\n}\n",
+        ),
+    ]);
+    assert!(
+        result.edges.iter().any(|e| {
+            e.source_symbol == "Sources/App/ext.swift::extension.Person"
+                && e.target_symbol == "Sources/App/model.swift::Person"
+                && e.edge_kind == EdgeKind::References
+        }),
+        "expected anchor -> Person reference edge: {:?}",
+        result.edges
+    );
+    assert!(
+        result.edges.iter().any(|e| {
+            e.source_symbol == "Sources/App/ext.swift::extension.Person"
+                && e.target_symbol == "Sources/App/model.swift::Greeter"
+                && e.edge_kind == EdgeKind::Implements
+        }),
+        "expected anchor -> Greeter Implements edge: {:?}",
+        result.edges
+    );
+    assert!(
+        !result.edges.iter().any(|e| {
+            e.source_symbol == "Sources/App/ext.swift::Person"
+                || e.target_symbol == "Sources/App/ext.swift::Person"
+        }),
+        "phantom ext.swift::Person must not appear on any resolved edge: {:?}",
+        result.edges
+    );
+    let ctor_edge = result
+        .edges
+        .iter()
+        .find(|e| {
+            e.source_symbol == "Sources/App/use.swift::run"
+                && e.target_symbol == "Sources/App/model.swift::Person"
+                && e.edge_kind == EdgeKind::Calls
+        })
+        .expect("Person(name:) call must resolve to model.swift::Person");
+    assert!(
+        ctor_edge.confidence.0 >= 0.85,
+        "Person(name:) must keep full confidence without colliding with extension.Person: {ctor_edge:?}"
+    );
+    let method_edge = result
+        .edges
+        .iter()
+        .find(|e| {
+            e.source_symbol == "Sources/App/use.swift::run"
+                && e.target_symbol == "Sources/App/ext.swift::Person.greet"
+                && e.edge_kind == EdgeKind::Calls
+        })
+        .expect("p.greet() must resolve to ext.swift::Person.greet");
+    assert!(
+        method_edge.confidence.0 >= 0.85,
+        "p.greet() must keep full confidence: {method_edge:?}"
+    );
+}

@@ -1637,6 +1637,13 @@ impl Resolver {
                     .filter(|symbol| *symbol != ext.file_path)
                     .and_then(|symbol| symbol.rsplit("::").next())
                     .map(|tail| {
+                        if family == LangFamily::Swift {
+                            if let Some(target) =
+                                devmap_extract::model::swift_extension_target(tail)
+                            {
+                                return target.rsplit('.').next().unwrap_or(target);
+                            }
+                        }
                         if family == LangFamily::CStyle {
                             tail.rsplit('.').next().unwrap_or(tail)
                         } else {

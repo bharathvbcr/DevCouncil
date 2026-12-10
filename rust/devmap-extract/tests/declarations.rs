@@ -239,8 +239,9 @@ fn a_swift_actor_is_a_class_and_an_extension_of_a_generic_type_owns_its_members(
             "A.swift::Array.dedup".to_string(),
             "A.swift::Store".to_string(),
             "A.swift::Store.load".to_string(),
+            "A.swift::extension.Array".to_string(),
         ],
-        "the constrained extension declares no type and owns one method"
+        "the constrained extension emits an anchor symbol and owns one method"
     );
 }
 

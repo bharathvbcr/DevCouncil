@@ -300,6 +300,8 @@ fn is_modifier_node(kind: &str) -> bool {
             | "comment"
             | "line_comment"
             | "block_comment"
+            | "lifetime"
+            | "use_bounds"
     )
 }
 
@@ -432,9 +434,10 @@ fn heritage_clauses<'a>(
     let interesting = matches!(
         (lang, container),
         (
-            "typescript" | "tsx" | "javascript",
-            "class_declaration" | "class"
-        ) | ("python", "class_definition")
+            "typescript" | "tsx",
+            "class_declaration" | "class" | "abstract_class_declaration" | "interface_declaration"
+        ) | ("javascript", "class_declaration" | "class")
+            | ("python", "class_definition")
             | (
                 "java",
                 "class_declaration"
@@ -456,7 +459,7 @@ fn heritage_clauses<'a>(
                 "class_definition" | "object_definition" | "trait_definition"
             )
             | ("dart", "class_declaration")
-            | ("rust", "impl_item")
+            | ("rust", "impl_item" | "trait_item")
             | ("objc", "class_interface" | "class_implementation")
             | ("solidity", "contract_declaration" | "interface_declaration")
             | ("go", "type_spec")
@@ -477,6 +480,8 @@ fn heritage_clauses<'a>(
                 collect_ts_heritage(child, &mut clauses);
                 continue;
             }
+            ("typescript" | "tsx", "extends_type_clause") => Relation::Extends,
+            ("rust", "trait_bounds") if container == "trait_item" => Relation::Extends,
             // Python states no relation: `class W(Base, Mixin)` is an
             // `argument_list` and a metaclass keyword argument lives there too.
             // Only the positional entries are bases: `metaclass=M` and any
@@ -519,7 +524,7 @@ fn heritage_clauses<'a>(
         clauses.push((relation, child));
     }
 
-    if lang == "rust" {
+    if lang == "rust" && container == "impl_item" {
         collect_rust_impl(node, &mut clauses);
     }
     if lang == "ruby" {
@@ -757,8 +762,17 @@ pub(crate) fn push_heritage_references(
             let enclosing = format!("{file_symbol_name}::{declarer}");
             (declarer, enclosing)
         }
+    } else if lang == "swift" && crate::langdecl::swift::is_extension(node, source) {
+        let Some(decl) = crate::langdecl::swift::declaration(node, source) else {
+            return;
+        };
+        let Some(declarer) = declared_type_name(node, source).and_then(supertype_name) else {
+            return;
+        };
+        let enclosing = decl.qualified(file_symbol_name);
+        (declarer, enclosing)
     } else {
-        let declarer = if lang == "rust" {
+        let declarer = if lang == "rust" && node.kind() == "impl_item" {
             node.child_by_field_name("type").map(|n| text(n, source))
         } else {
             declared_type_name(node, source)

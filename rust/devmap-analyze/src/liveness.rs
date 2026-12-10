@@ -2015,6 +2015,9 @@ fn supertypes_by_type(resolution: &ResolutionResult) -> HashMap<(&str, &str), Ve
         let Some(declarer) = edge.source_symbol.rsplit("::").next() else {
             continue;
         };
+        let declarer = devmap_extract::model::swift_extension_target(declarer)
+            .map(|target| target.rsplit('.').next().unwrap_or(target))
+            .unwrap_or(declarer);
         let Some(supertype) = edge.target_symbol.rsplit("::").next() else {
             continue;
         };
@@ -3350,6 +3353,11 @@ fn swift_types_with_supertypes(extractions: &[Extraction]) -> HashSet<String> {
         })
         .filter_map(|reference| reference.enclosing_symbol.as_deref())
         .filter_map(|enclosing| enclosing.rsplit("::").next())
+        .map(|tail| {
+            devmap_extract::model::swift_extension_target(tail)
+                .map(|target| target.rsplit('.').next().unwrap_or(target))
+                .unwrap_or(tail)
+        })
         .map(str::to_string)
         .collect()
 }
@@ -3510,6 +3518,14 @@ fn symbol_exemption_index(
                 // `extension` in any file of the module, which only this
                 // corpus-wide join can see. Any supertype counts: the one named
                 // may itself inherit one of them (`protocol Model: Codable`).
+                .or_else(|| {
+                    (ext.language == "swift"
+                        && devmap_extract::model::swift_extension_target(&sym.name).is_some())
+                    .then(|| {
+                        "Swift extension anchor — attaches cross-file members and conformances to its extended type"
+                            .to_string()
+                    })
+                })
                 .or_else(|| {
                     (ext.language == "swift"
                         && !sym.is_exported

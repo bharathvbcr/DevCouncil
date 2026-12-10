@@ -15,7 +15,7 @@
 
 use tree_sitter::Node;
 
-use crate::model::{SymbolKind, WiringKind};
+use crate::model::{Span, SymbolKind, WiringKind, SWIFT_EXTENSION_ANCHOR_PREFIX};
 use crate::treesitter::{get_child_text, get_node_text};
 
 use super::{enclosing_owner, Declaration};
@@ -24,14 +24,20 @@ use super::{enclosing_owner, Declaration};
 /// records.
 pub(crate) fn declaration(node: Node, source: &str) -> Option<Declaration> {
     match node.kind() {
-        // `extension Person { … }` is not a second declaration of `Person`. It
-        // is a place to declare *members* of `Person`, and those members already
-        // attach to it through `owner_identity`, which keeps the extension in
-        // the owner walk. Emitting the extension too produced two nodes carrying
-        // `App.swift::Person`, and an ambiguous target downgrades every call to
-        // that name from 1.0 to 0.2 — the SC14 broken join key.
-        "class_declaration" if declaration_kind(node, source).as_deref() == Some("extension") => {
-            None
+        // `extension Person: Greeter { … }` is not a second declaration of
+        // `Person` (emitting a second `App.swift::Person` broke call targets
+        // under SC14), so it emits a distinct, non-colliding anchor symbol
+        // (`ext.swift::extension.Person`) whenever it introduces conformances
+        // or body members. Members declared inside it still attach to `Person`
+        // through `owner_identity`, while the anchor carries file-level
+        // provenance for the extension's conformances and links to `Person` via
+        // a `Type` reference.
+        "class_declaration" if is_extension(node, source) => {
+            if !extension_has_conformance_or_members(node) {
+                return None;
+            }
+            let anchor_name = extension_anchor_name(node, source)?;
+            Declaration::new(SymbolKind::Module, None, anchor_name)
         }
         // Swift has no `Constructor` symbol kind and needs none: **every**
         // construction site in the corpus already names the *type*.
@@ -82,13 +88,132 @@ pub(crate) fn declaration(node: Node, source: &str) -> Option<Declaration> {
             let owner = if property_declaration_of(node).is_some() {
                 enclosing_owner(node, source, owner_identity)
             } else if matches!(declared_kind, SymbolKind::Field | SymbolKind::Enum) {
-                super::enclosing_owner_path(node, source, declaration)
+                super::enclosing_owner_path(node, source, non_extension_declaration)
             } else {
                 enclosing_owner(node, source, owner_identity)
             };
             Declaration::new(declared_kind, owner, name)
         }
     }
+}
+
+/// [`declaration`], skipping Swift `extension` anchors so nested enums and enum
+/// cases declared inside an extension keep their existing owner path instead of
+/// inheriting `extension.<Type>`.
+fn non_extension_declaration(node: Node, source: &str) -> Option<Declaration> {
+    if is_extension(node, source) {
+        return None;
+    }
+    declaration(node, source)
+}
+
+/// Whether `node` is a Swift `extension` (`class_declaration` with
+/// `declaration_kind == "extension"`).
+pub(crate) fn is_extension(node: Node, source: &str) -> bool {
+    node.kind() == "class_declaration"
+        && declaration_kind(node, source).as_deref() == Some("extension")
+}
+
+/// Whether a Swift `extension` declares at least one conformance clause or at
+/// least one non-comment member in its body.
+fn extension_has_conformance_or_members(node: Node) -> bool {
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() == "inheritance_specifier" {
+            return true;
+        }
+        if child.kind() == "class_body" {
+            let mut body_cursor = child.walk();
+            if child
+                .named_children(&mut body_cursor)
+                .any(|member| !matches!(member.kind(), "comment" | "multiline_comment"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The extended type name of a Swift `extension`, stripped of generic arguments
+/// (e.g. `Array<Int>` -> `Array`, `Outer.Inner` -> `Outer.Inner`).
+fn extension_base_name(node: Node, source: &str) -> Option<String> {
+    let raw = get_child_text(node, "name", source)?;
+    let stripped = raw.split('<').next().unwrap_or(&raw).trim();
+    (!stripped.is_empty()).then(|| stripped.to_string())
+}
+
+/// The bare type name and source span a Swift `extension` extends, used to emit
+/// a `ReferenceKind::Type` edge from the extension anchor to the canonical type.
+pub(crate) fn extension_target_reference(node: Node, source: &str) -> Option<(String, Span)> {
+    if !is_extension(node, source) || !extension_has_conformance_or_members(node) {
+        return None;
+    }
+    let name_node = node.child_by_field_name("name")?;
+    let raw = get_node_text(name_node, source);
+    let stripped = raw.split('<').next().unwrap_or(&raw).trim();
+    let bare = stripped.rsplit('.').next().unwrap_or(stripped).trim();
+    if bare.is_empty() {
+        return None;
+    }
+    Some((
+        bare.to_string(),
+        Span {
+            start_byte: name_node.start_byte(),
+            end_byte: name_node.end_byte(),
+        },
+    ))
+}
+
+/// Non-colliding anchor name for a Swift `extension` (e.g. `extension.Person`,
+/// or `extension.Person#2` when a file contains multiple extensions of `Person`).
+fn extension_anchor_name(node: Node, source: &str) -> Option<String> {
+    let base = extension_base_name(node, source)?;
+    let ordinal = extension_ordinal(node, source, &base);
+    if ordinal <= 1 {
+        Some(format!("{SWIFT_EXTENSION_ANCHOR_PREFIX}{base}"))
+    } else {
+        Some(format!("{SWIFT_EXTENSION_ANCHOR_PREFIX}{base}#{ordinal}"))
+    }
+}
+
+fn extension_ordinal(node: Node, source: &str, base: &str) -> usize {
+    let tree = node.into_raw().tree;
+    let key = node.id();
+    if let Some(known) = EXTENSION_ORDINALS.with(|cache| {
+        cache
+            .borrow()
+            .get(&key)
+            .filter(|(cached_tree, _)| *cached_tree == tree)
+            .map(|(_, ordinal)| *ordinal)
+    }) {
+        return known;
+    }
+    let Some(parent) = crate::treesitter::bounded_parent(node) else {
+        return 1;
+    };
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut assigned = 1usize;
+    let mut cursor = parent.walk();
+    EXTENSION_ORDINALS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        for sibling in parent.named_children(&mut cursor) {
+            if !is_extension(sibling, source) || !extension_has_conformance_or_members(sibling) {
+                continue;
+            }
+            let Some(sib_base) = extension_base_name(sibling, source) else {
+                continue;
+            };
+            let count = counts.entry(sib_base.clone()).or_insert(0);
+            *count += 1;
+            let ord = *count;
+            cache.insert(sibling.id(), (tree, ord));
+            if sibling.id() == key && sib_base == base {
+                assigned = ord;
+            }
+        }
+    });
+    assigned
 }
 
 /// Whether `node` is declared inside a function, initializer, deinitializer or
@@ -208,12 +333,15 @@ thread_local! {
     /// property symbols. One answer per identifier makes it a single walk.
     static ROLES: std::cell::RefCell<std::collections::HashMap<usize, (*const tree_sitter::ffi::TSTree, Role)>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+    static EXTENSION_ORDINALS: std::cell::RefCell<std::collections::HashMap<usize, (*const tree_sitter::ffi::TSTree, usize)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 /// Forget every cached role. Node ids are arena addresses, reused once a tree
 /// is dropped, so the cache must not outlive its file.
 pub(crate) fn reset_roles() {
     ROLES.with(|roles| roles.borrow_mut().clear());
+    EXTENSION_ORDINALS.with(|ordinals| ordinals.borrow_mut().clear());
 }
 
 fn name_role(node: Node) -> Role {
@@ -532,6 +660,15 @@ pub(crate) fn exemption(
     source: &str,
     declaration: &Declaration,
 ) -> Option<(WiringKind, &'static str)> {
+    // A Swift extension anchor attaches cross-file conformances and members to
+    // its extended type. Nothing calls the anchor itself, so it is structurally
+    // exempt from dead-code reporting.
+    if is_extension(node, source) {
+        return Some((
+            WiringKind::StructuralExempt,
+            "Swift extension anchor — attaches cross-file members and conformances to its extended type",
+        ));
+    }
     // A protocol requirement declares what a conformer must provide. It has no
     // body and no caller of its own is expected: calls are written against the
     // conformers, or against the protocol and dispatched to them.
