@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/console"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gatescfg"
 )
@@ -79,6 +81,7 @@ func runDoctor(args []string) int {
 		return 2
 	}
 	report := inspectStore(root)
+	inspectDevmapDoctor(console.Context(), root, &report)
 	if probeMCP {
 		report.MCP = probeMCPServers(console.Context(), root)
 		for _, p := range report.MCP {
@@ -156,6 +159,30 @@ func inspectStore(root string) doctorReport {
 	}
 	report.OK = len(report.Problems) == 0
 	return report
+}
+
+// inspectDevmapDoctor queries `devmap --root <root> doctor --json` (read-only)
+// and surfaces duplicate Claude MCP registration and duplicate project skill
+// warnings in report.Problems so `devcouncil doctor` and `devmap doctor` agree.
+func inspectDevmapDoctor(ctx context.Context, root string, report *doctorReport) {
+	bin, err := devmap.ResolveOutside("", root)
+	if err != nil {
+		return
+	}
+	doc, err := devmap.New(bin, root).Doctor(ctx)
+	if err != nil {
+		report.Problems = append(report.Problems, "devmap doctor: "+err.Error())
+		report.OK = false
+		return
+	}
+	if doc.DuplicateMCPRegistrationWarning != "" {
+		report.Problems = append(report.Problems, "duplicate mcp: "+doc.DuplicateMCPRegistrationWarning)
+		report.OK = false
+	}
+	if doc.DuplicateSkillsWarning != "" {
+		report.Problems = append(report.Problems, "duplicate skills: "+doc.DuplicateSkillsWarning)
+		report.OK = false
+	}
 }
 
 func printDoctor(r doctorReport) {

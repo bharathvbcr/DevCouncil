@@ -6,8 +6,8 @@ use devmap_store::Store;
 use crate::agents;
 use crate::cli::Cli;
 use crate::installation::{
-    binaries_skew_warning, build_identity_json, duplicate_mcp_registration_warning,
-    host_command_defect_warning, inventory_devmap_binaries, mcp_registration_inventory,
+    binaries_skew_warning, build_identity_json, duplicate_mcp_registration_warning_for_root,
+    host_command_defect_warning, inventory_devmap_binaries, mcp_registration_inventory_for_root,
     missing_binary_warning, plugin_cleanup_note, plugin_warning, post_tool_use_matcher_warning,
     profile_hooks_warning, stale_server_warning, stray_state_warning,
 };
@@ -43,6 +43,7 @@ fn doctor_report(
     let binaries = inventory_devmap_binaries(&mut digests)?;
     let skew = binaries_skew_warning(&binaries);
     let mismatches = doctor_edge_confidence_mismatches(db, schema_version);
+    let abs_root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
     let mut report = serde_json::json!({
         // `null` when nothing was measured; the warning then says why.
         "edge_confidence_mismatches": mismatches.as_ref().ok(),
@@ -57,22 +58,21 @@ fn doctor_report(
         "binaries": binaries,
         "binary_skew_warning": skew,
         "missing_binary_warning": missing_binary_warning(&binaries),
-        "host_command_defect_warning": host_command_defect_warning(
-            &std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf()),
-        ),
-        "duplicate_mcp_registration_warning": duplicate_mcp_registration_warning(),
+        "host_command_defect_warning": host_command_defect_warning(&abs_root),
+        "duplicate_mcp_registration_warning": duplicate_mcp_registration_warning_for_root(&abs_root),
+        "duplicate_skills_warning": duplicate_skills_warning(&abs_root),
         "stray_state_warning": stray_state_warning(),
         "skills_receipt_warning": skills_receipt_warning(root),
         "plugin_warning": plugin_warning(),
         "plugin_cleanup_note": plugin_cleanup_note(),
-        "profile_hooks_warning": profile_hooks_warning(&std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf())),
-        "post_tool_use_matcher_warning": post_tool_use_matcher_warning(&std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf())),
+        "profile_hooks_warning": profile_hooks_warning(&abs_root),
+        "post_tool_use_matcher_warning": post_tool_use_matcher_warning(&abs_root),
         "stale_server_warning": stale_server_warning(root),
         "hooks_marker_dir_warning": crate::hook::marker_dir_refusal(
             &crate::hook::canonicalize_existing(root).unwrap_or_else(|_| root.to_path_buf()),
         ),
         "session_log_warning": devmap_serve::session_log::live_log_cap_warning(db),
-        "mcp_registrations": mcp_registration_inventory(),
+        "mcp_registrations": mcp_registration_inventory_for_root(&abs_root),
         "git": git_report(root),
     });
     extend_agent_tools(&mut report, root);
@@ -106,6 +106,36 @@ fn skills_receipt_warning(root: &Path) -> Option<String> {
             "the skills receipt could not be checked against the installed skills: {error}"
         )),
     }
+}
+
+/// Read-only check for `.claude/skills/<name>/SKILL.md` copies that duplicate
+/// an enabled DevMap Claude plugin.
+fn duplicate_skills_warning(root: &Path) -> Option<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let install = crate::claude::claude_plugin_install(&home);
+    let plugin_skills = crate::integrate::claude_plugin_skills(&install)?;
+    let duplicates: Vec<String> = crate::claude::PLUGIN_SKILLS
+        .iter()
+        .map(|(name, _)| {
+            root.join(".claude")
+                .join("skills")
+                .join(name)
+                .join("SKILL.md")
+        })
+        .filter(|path| path.symlink_metadata().is_ok())
+        .map(|path| path.display().to_string())
+        .collect();
+    if duplicates.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} project skill file(s) in .claude/skills/ duplicate the enabled Dev Map Claude \
+         plugin's skills at {}: {}; run `devmap integrate claude --retire-duplicates` (or \
+         `devcouncil integrate claude --apply --retire-duplicates`) to retire unmodified copies",
+        duplicates.len(),
+        plugin_skills.display(),
+        duplicates.join(", ")
+    ))
 }
 
 /// The git the kernels would run against `root`: where it was found, its
