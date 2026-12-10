@@ -10,8 +10,6 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use serde_json::Value;
-
 /// Escape text for an XML attribute or element body.
 ///
 /// `&` first, or the ampersands introduced by the later replacements are
@@ -77,23 +75,24 @@ fn replace_illegal<'a>(text: &'a str, replaced: &mut usize) -> Cow<'a, str> {
 /// visiting nodes in input order, so the same graph always exports the same
 /// document. Each such rename is counted in [`GraphmlReport::id_collisions`].
 fn assign_ids<'a>(
-    nodes: &'a [Value],
+    graph: &'a crate::TypedGraphCore,
     report: &mut GraphmlReport,
 ) -> (Vec<Option<String>>, HashMap<&'a str, String>) {
-    let mut written: Vec<Option<String>> = vec![None; nodes.len()];
-    let mut by_raw: HashMap<&'a str, String> = HashMap::with_capacity(nodes.len());
-    let mut taken: HashSet<String> = HashSet::with_capacity(nodes.len());
+    let count = graph.nodes.len();
+    let mut written: Vec<Option<String>> = vec![None; count];
+    let mut by_raw: HashMap<&'a str, String> = HashMap::with_capacity(count);
+    let mut taken: HashSet<String> = HashSet::with_capacity(count);
     let mut repaired: Vec<(usize, &'a str)> = Vec::new();
-    let mut seen: HashSet<&'a str> = HashSet::with_capacity(nodes.len());
-    for (index, node) in nodes.iter().enumerate() {
-        let raw = str_field(node, "id");
+    let mut seen: HashSet<&'a str> = HashSet::with_capacity(count);
+    for (index, slot) in written.iter_mut().enumerate() {
+        let raw = graph.node_id(index);
         if !seen.insert(raw) {
             report.duplicate_nodes += 1;
             continue;
         }
         if raw.chars().all(xml_legal) {
             taken.insert(raw.to_string());
-            written[index] = Some(raw.to_string());
+            *slot = Some(raw.to_string());
             by_raw.insert(raw, raw.to_string());
         } else {
             repaired.push((index, raw));
@@ -123,10 +122,6 @@ fn assign_ids<'a>(
     (written, by_raw)
 }
 
-fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {
-    value.get(key).and_then(Value::as_str).unwrap_or("")
-}
-
 /// What the export wrote, and what it had to change to write it.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct GraphmlReport {
@@ -147,42 +142,23 @@ pub struct GraphmlReport {
 /// Returns the document and a report. The report is not decoration: an edge
 /// naming a node the document does not declare makes the file invalid for
 /// strict readers, and a silently repaired identifier is a changed identifier.
-pub fn export_graphml(graph: &Value) -> (String, GraphmlReport) {
+pub fn export_graphml(graph: &crate::TypedGraphCore) -> (String, GraphmlReport) {
     let mut report = GraphmlReport::default();
-    let empty = Vec::new();
-    let nodes = graph["nodes"].as_array().unwrap_or(&empty);
-    let edges = graph["edges"].as_array().unwrap_or(&empty);
-
-    let dead: std::collections::BTreeSet<&str> = graph["dead_code"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|d| d.get("id").and_then(Value::as_str))
-        .collect();
-    let unwired: std::collections::BTreeSet<&str> = graph["unwired_candidates"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
+    let overlay = &graph.analysis_overlay;
+    let dead = &overlay.dead_code;
+    let unwired = &overlay.unwired_candidates;
     // A liveness pass that could not establish reachability marks itself
     // unreliable. Exporting its `unreachable_files` as a per-node boolean would
     // hand a downstream tool a claim the producer withdrew.
-    let unreliable = graph["liveness_unreachable_unreliable"]
-        .as_bool()
-        .unwrap_or(false);
-    let unreachable: std::collections::BTreeSet<&str> = if unreliable {
-        std::collections::BTreeSet::new()
+    let unreliable = overlay.liveness_unreachable_unreliable;
+    let empty_unreachable = std::collections::BTreeSet::new();
+    let unreachable = if unreliable {
+        &empty_unreachable
     } else {
-        graph["unreachable_files"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect()
+        &overlay.unreachable_files
     };
 
-    let mut out = String::with_capacity(nodes.len() * 256);
+    let mut out = String::with_capacity(graph.nodes.len() * 256);
     out.push_str(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <graphml xmlns="http://graphml.graphdrawing.org/xmlns">
@@ -211,28 +187,44 @@ pub fn export_graphml(graph: &Value) -> (String, GraphmlReport) {
         !unreliable
     );
 
-    let (written_ids, by_raw) = assign_ids(nodes, &mut report);
-    for (node, written_id) in nodes.iter().zip(&written_ids) {
+    let (written_ids, by_raw) = assign_ids(graph, &mut report);
+    let mut lines = crate::LazyLineResolver::new();
+    let mut prev_file_idx: Option<u32> = None;
+    for (idx, written_id) in written_ids.iter().enumerate() {
         let Some(written_id) = written_id else {
             continue;
         };
-        let id = str_field(node, "id");
-        let path = str_field(node, "path");
+        let file_idx = graph.nodes[idx].file_idx;
+        if let Some(prev) = prev_file_idx {
+            if prev != file_idx {
+                lines.evict_file(prev);
+            }
+        }
+        prev_file_idx = Some(file_idx);
+
+        let id = graph.node_id(idx);
+        let path = graph.node_path(idx);
+        let area = graph.node_area(idx);
         let community = {
-            let raw = str_field(node, "community").trim();
+            let raw = graph.node_community(idx).trim();
             if raw.is_empty() {
-                str_field(node, "area")
+                area
             } else {
                 raw
             }
         };
-        let flag = |set: &std::collections::BTreeSet<&str>| {
+        let is_dead = dead.contains_key(id) || (!path.is_empty() && dead.contains_key(path));
+        let flag = |set: &std::collections::BTreeSet<String>| {
             if set.contains(id) || (!path.is_empty() && set.contains(path)) {
                 "true"
             } else {
                 "false"
             }
         };
+        let line = lines
+            .resolve_node_lines(graph, idx)
+            .map(|(l, _)| u64::from(l))
+            .unwrap_or(0);
         let _ = write!(
             out,
             r#"    <node id="{}">
@@ -249,23 +241,23 @@ pub fn export_graphml(graph: &Value) -> (String, GraphmlReport) {
     </node>
 "#,
             xml(written_id),
-            sanitize(str_field(node, "kind"), &mut report.characters_replaced),
+            sanitize(graph.node_kind(idx), &mut report.characters_replaced),
             sanitize(path, &mut report.characters_replaced),
-            sanitize(str_field(node, "name"), &mut report.characters_replaced),
-            sanitize(str_field(node, "area"), &mut report.characters_replaced),
+            sanitize(graph.node_name(idx), &mut report.characters_replaced),
+            sanitize(area, &mut report.characters_replaced),
             sanitize(community, &mut report.characters_replaced),
-            sanitize(str_field(node, "language"), &mut report.characters_replaced),
-            node.get("line").and_then(Value::as_u64).unwrap_or(0),
-            flag(&dead),
-            flag(&unwired),
-            flag(&unreachable),
+            sanitize(graph.node_language(idx), &mut report.characters_replaced),
+            line,
+            if is_dead { "true" } else { "false" },
+            flag(unwired),
+            flag(unreachable),
         );
         report.nodes += 1;
     }
 
-    for (index, edge) in edges.iter().enumerate() {
-        let source = str_field(edge, "source");
-        let target = str_field(edge, "target");
+    for (index, edge) in graph.edges.iter().enumerate() {
+        let source = graph.str(edge.source);
+        let target = graph.str(edge.target);
         // GraphML requires both endpoints to be declared nodes. The graph can
         // carry an edge to a name no node owns — a route handler, an unresolved
         // import — and emitting it produces a document strict readers reject.
@@ -282,11 +274,8 @@ pub fn export_graphml(graph: &Value) -> (String, GraphmlReport) {
 "#,
             xml(source),
             xml(target),
-            sanitize(str_field(edge, "kind"), &mut report.characters_replaced),
-            sanitize(
-                str_field(edge, "confidence"),
-                &mut report.characters_replaced
-            ),
+            sanitize(graph.str(edge.kind), &mut report.characters_replaced),
+            sanitize(graph.str(edge.confidence), &mut report.characters_replaced),
         );
         report.edges += 1;
     }
@@ -298,9 +287,10 @@ pub fn export_graphml(graph: &Value) -> (String, GraphmlReport) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use crate::TypedGraphCore;
+    use serde_json::{json, Value};
 
-    fn graph() -> Value {
+    fn graph_value() -> Value {
         json!({
             "nodes": [
                 {"id": "a.py", "kind": "file", "path": "a.py", "name": "a", "area": "src",
@@ -318,6 +308,10 @@ mod tests {
         })
     }
 
+    fn graph() -> TypedGraphCore {
+        TypedGraphCore::from_value(&graph_value())
+    }
+
     #[test]
     fn the_document_declares_every_node_it_draws_an_edge_between() {
         let (xml, report) = export_graphml(&graph());
@@ -331,13 +325,13 @@ mod tests {
 
     #[test]
     fn an_edge_to_an_undeclared_node_is_dropped_and_counted() {
-        let mut g = graph();
+        let mut g = graph_value();
         // A route handler edge names a bare symbol no node owns.
         g["edges"].as_array_mut().unwrap().push(json!({
             "source": "GET /health", "target": "health", "kind": "routes_to",
             "confidence": "extracted"
         }));
-        let (xml, report) = export_graphml(&g);
+        let (xml, report) = export_graphml(&TypedGraphCore::from_value(&g));
         assert_eq!(report.edges, 1, "only the well-formed edge is written");
         assert_eq!(report.edges_dangling, 1);
         assert!(
@@ -357,14 +351,14 @@ mod tests {
 
     #[test]
     fn an_unreliable_liveness_pass_does_not_export_its_withdrawn_answer() {
-        let mut g = graph();
+        let mut g = graph_value();
         g["unreachable_files"] = json!(["a.py"]);
-        let (reliable, _) = export_graphml(&g);
+        let (reliable, _) = export_graphml(&TypedGraphCore::from_value(&g));
         assert!(reliable.contains(r#"<data key="unreachable">true</data>"#));
         assert!(reliable.contains(r#"<data key="liveness_reliable">true</data>"#));
 
         g["liveness_unreachable_unreliable"] = json!(true);
-        let (withdrawn, _) = export_graphml(&g);
+        let (withdrawn, _) = export_graphml(&TypedGraphCore::from_value(&g));
         assert!(
             !withdrawn.contains(r#"<data key="unreachable">true</data>"#),
             "a pass that withdrew its answer must not export it as a fact"
@@ -375,9 +369,9 @@ mod tests {
 
     #[test]
     fn markup_in_a_symbol_name_cannot_open_a_tag() {
-        let mut g = graph();
+        let mut g = graph_value();
         g["nodes"][1]["name"] = json!(r#"</node><node id="x"/>&<"#);
-        let (xml, _) = export_graphml(&g);
+        let (xml, _) = export_graphml(&TypedGraphCore::from_value(&g));
         assert!(!xml.contains(r#"<node id="x"/>"#));
         assert_eq!(
             xml.matches("<node ").count(),
@@ -392,10 +386,10 @@ mod tests {
 
     #[test]
     fn a_character_xml_cannot_represent_is_replaced_and_counted() {
-        let mut g = graph();
+        let mut g = graph_value();
         // U+0007 is forbidden by XML 1.0 outright — no escape represents it.
         g["nodes"][1]["name"] = json!("run\u{7}x");
-        let (xml, report) = export_graphml(&g);
+        let (xml, report) = export_graphml(&TypedGraphCore::from_value(&g));
         assert_eq!(report.characters_replaced, 1);
         assert!(
             !xml.contains('\u{7}'),
@@ -419,7 +413,7 @@ mod tests {
     /// every edge to either lands on whichever a reader keeps.
     #[test]
     fn ids_that_sanitise_alike_stay_distinct_and_the_collision_is_counted() {
-        let g = json!({
+        let g = TypedGraphCore::from_value(&json!({
             "nodes": [
                 {"id": "a\u{1}.py", "kind": "file", "path": "a\u{1}.py"},
                 {"id": "a\u{2}.py", "kind": "file", "path": "a\u{2}.py"},
@@ -429,7 +423,7 @@ mod tests {
                 {"source": "b.py", "target": "a\u{1}.py", "kind": "imports"},
                 {"source": "b.py", "target": "a\u{2}.py", "kind": "imports"},
             ],
-        });
+        }));
         let (xml, report) = export_graphml(&g);
         let ids = node_ids(&xml);
         let unique: std::collections::BTreeSet<&str> = ids.iter().copied().collect();
@@ -447,13 +441,13 @@ mod tests {
     /// when the sanitised one comes first.
     #[test]
     fn a_clean_id_keeps_its_name_when_a_sanitised_one_matches_it() {
-        let g = json!({
+        let g = TypedGraphCore::from_value(&json!({
             "nodes": [
                 {"id": "a\u{1}.py", "kind": "file"},
                 {"id": "a\u{fffd}.py", "kind": "file"},
                 {"id": "a\u{fffd}.py~2", "kind": "file"},
             ],
-        });
+        }));
         let (xml, report) = export_graphml(&g);
         let ids = node_ids(&xml);
         let unique: std::collections::BTreeSet<&str> = ids.iter().copied().collect();
@@ -466,12 +460,12 @@ mod tests {
     /// The same id declared twice is one node; the second is not written.
     #[test]
     fn a_repeated_id_is_declared_once_and_counted() {
-        let mut g = graph();
+        let mut g = graph_value();
         g["nodes"]
             .as_array_mut()
             .unwrap()
             .push(json!({"id": "a.py", "kind": "file"}));
-        let (xml, report) = export_graphml(&g);
+        let (xml, report) = export_graphml(&TypedGraphCore::from_value(&g));
         assert_eq!(xml.matches(r#"<node id="a.py">"#).count(), 1);
         assert_eq!(report.nodes, 2);
         assert_eq!(report.duplicate_nodes, 1);
@@ -487,7 +481,7 @@ mod tests {
 
     #[test]
     fn an_empty_graph_is_still_a_well_formed_document() {
-        let (xml, report) = export_graphml(&json!({}));
+        let (xml, report) = export_graphml(&TypedGraphCore::from_value(&json!({})));
         assert_eq!((report.nodes, report.edges), (0, 0));
         assert!(xml.starts_with("<?xml"));
         assert!(xml.trim_end().ends_with("</graphml>"));

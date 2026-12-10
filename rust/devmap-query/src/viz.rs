@@ -22,16 +22,19 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Visibility classification shared by file/symbol and subsystem payloads.
 /// Directory names alone do not make source code into a note.
 pub(crate) fn is_documentation(node: &Value) -> bool {
-    let kind = node["kind"]
+    let kind = node["kind"].as_str().unwrap_or("");
+    let language = node["language"].as_str().unwrap_or("");
+    let path = node["path"]
         .as_str()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let language = node["language"]
-        .as_str()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+        .filter(|p| !p.is_empty())
+        .or_else(|| node["id"].as_str())
+        .unwrap_or("");
+    is_documentation_parts(kind, language, path)
+}
+
+pub(crate) fn is_documentation_parts(kind: &str, language: &str, path: &str) -> bool {
+    let kind = kind.trim().to_ascii_lowercase();
+    let language = language.trim().to_ascii_lowercase();
     if matches!(
         kind.as_str(),
         "doc" | "document" | "documentation" | "note" | "notes"
@@ -41,11 +44,6 @@ pub(crate) fn is_documentation(node: &Value) -> bool {
     ) {
         return true;
     }
-    let path = node["path"]
-        .as_str()
-        .filter(|p| !p.is_empty())
-        .or_else(|| node["id"].as_str())
-        .unwrap_or("");
     let path = path
         .split("::")
         .next()
@@ -98,73 +96,30 @@ impl Default for VizOptions {
     }
 }
 
-fn strings(graph: &Value, key: &str) -> std::collections::BTreeSet<String> {
-    graph
-        .get(key)
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 /// Build the drawing payload: the nodes and links to render, plus what was cut.
-pub fn build_payload(graph: &Value, options: &VizOptions) -> Value {
-    let empty = Vec::new();
-    let all_nodes = graph
-        .get("nodes")
-        .and_then(Value::as_array)
-        .unwrap_or(&empty);
-    let all_edges = graph
-        .get("edges")
-        .and_then(Value::as_array)
-        .unwrap_or(&empty);
-
-    let dead: std::collections::BTreeMap<&str, &str> = graph
-        .get("dead_code")
-        .and_then(Value::as_array)
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|row| {
-                    Some((
-                        row.get("id")?.as_str()?,
-                        row.get("confidence").and_then(Value::as_str).unwrap_or(""),
-                    ))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let unwired = strings(graph, "unwired_candidates");
-    let entry_roots = strings(graph, "entry_roots");
+pub fn build_payload(graph: &crate::TypedGraphCore, options: &VizOptions) -> Value {
+    let overlay = &graph.analysis_overlay;
+    let dead = &overlay.dead_code;
+    let unwired = &overlay.unwired_candidates;
+    let entry_roots = &overlay.entry_roots;
 
     // IDs are opaque. Reject ambiguous identities instead of picking whichever
     // duplicate happened to arrive last, and resolve symbol ownership by path.
-    let mut node_ids: BTreeMap<&str, Option<&Value>> = BTreeMap::new();
-    let mut invalid_nodes = 0usize;
-    for node in all_nodes {
-        let Some(id) = node
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-        else {
+    let mut node_ids: BTreeMap<&str, Option<usize>> = BTreeMap::new();
+    let mut invalid_nodes = graph.raw_invalid_nodes;
+    for idx in 0..graph.nodes.len() {
+        let id = graph.node_id(idx);
+        if id.is_empty() {
             invalid_nodes += 1;
             continue;
-        };
-        if node
-            .get("kind")
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
-        {
+        }
+        if graph.node_kind(idx).is_empty() {
             invalid_nodes += 1;
             continue;
         }
         match node_ids.entry(id) {
             std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(Some(node));
+                entry.insert(Some(idx));
             }
             std::collections::btree_map::Entry::Occupied(mut entry) => {
                 invalid_nodes += 1 + usize::from(entry.get().is_some());
@@ -172,18 +127,15 @@ pub fn build_payload(graph: &Value, options: &VizOptions) -> Value {
             }
         }
     }
-    let node_ids: BTreeMap<&str, &Value> = node_ids
+    let node_ids: BTreeMap<&str, usize> = node_ids
         .into_iter()
-        .filter_map(|(id, node)| node.map(|node| (id, node)))
+        .filter_map(|(id, idx)| idx.map(|idx| (id, idx)))
         .collect();
     let mut files: BTreeMap<&str, Option<&str>> = BTreeMap::new();
-    for (&id, &node) in &node_ids {
-        if node["kind"] == "file" {
-            let path = node
-                .get("path")
-                .and_then(Value::as_str)
-                .filter(|p| !p.is_empty())
-                .unwrap_or(id);
+    for (&id, &idx) in &node_ids {
+        if graph.node_kind(idx) == "file" {
+            let raw_path = graph.node_path(idx);
+            let path = if raw_path.is_empty() { id } else { raw_path };
             files
                 .entry(path)
                 .and_modify(|owner| *owner = None)
@@ -191,14 +143,18 @@ pub fn build_payload(graph: &Value, options: &VizOptions) -> Value {
         }
     }
     let owner = |id: &str| -> Option<&str> {
-        let node = node_ids.get(id)?;
-        if node["kind"] == "file" {
-            Some(node.get("id")?.as_str()?)
+        let &idx = node_ids.get(id)?;
+        if graph.node_kind(idx) == "file" {
+            Some(graph.node_id(idx))
         } else {
-            files.get(node.get("path")?.as_str()?).copied().flatten()
+            let path = graph.node_path(idx);
+            if path.is_empty() {
+                return None;
+            }
+            files.get(path).copied().flatten()
         }
     };
-    let in_level = |node: &&Value| (node["kind"] != "file") == options.symbols;
+    let in_level = |idx: &usize| (graph.node_kind(*idx) != "file") == options.symbols;
 
     // Merge duplicate source evidence deterministically before projecting it.
     // Unknown confidence stays unknown; mixed resolutions are never promoted
@@ -219,41 +175,44 @@ pub fn build_payload(graph: &Value, options: &VizOptions) -> Value {
         }
     };
     let mut raw: BTreeMap<(&str, &str, &str), Evidence<'_>> = BTreeMap::new();
-    let mut invalid_edges = 0usize;
+    let mut invalid_edges = graph.raw_invalid_edges;
     let mut duplicate_edges = 0usize;
-    for edge in all_edges {
-        let Some(kind) = edge.get("kind").and_then(Value::as_str) else {
+    for edge in &graph.edges {
+        let kind = graph.str(edge.kind);
+        if kind.is_empty() {
             invalid_edges += 1;
             continue;
-        };
+        }
         if !SYMBOL_EDGE_KINDS.contains(&kind)
             && (options.symbols || !FILE_EDGE_KINDS.contains(&kind))
         {
             continue;
         }
-        let (Some(source), Some(target)) = (
-            edge.get("source").and_then(Value::as_str),
-            edge.get("target").and_then(Value::as_str),
-        ) else {
+        let source = graph.str(edge.source);
+        let target = graph.str(edge.target);
+        if source.is_empty() || target.is_empty() {
             invalid_edges += 1;
-            continue;
-        };
-        let (Some(a), Some(b)) = (node_ids.get(source), node_ids.get(target)) else {
-            invalid_edges += 1;
-            continue;
-        };
-        if options.symbols && (a["kind"] == "file" || b["kind"] == "file") {
             continue;
         }
+        let (Some(&a), Some(&b)) = (node_ids.get(source), node_ids.get(target)) else {
+            invalid_edges += 1;
+            continue;
+        };
+        if options.symbols && (graph.node_kind(a) == "file" || graph.node_kind(b) == "file") {
+            continue;
+        }
+        let res_str = graph.str(edge.resolution);
         let evidence = Evidence {
-            confidence: edge
-                .get("confidence")
-                .and_then(Value::as_f64)
-                .filter(|v| v.is_finite() && (0.0..=1.0).contains(v)),
-            resolution: edge
-                .get("resolution")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown"),
+            confidence: if edge.confidence_num.is_finite() {
+                Some(edge.confidence_num)
+            } else {
+                None
+            },
+            resolution: if res_str.is_empty() {
+                "unknown"
+            } else {
+                res_str
+            },
             count: 1,
         };
         match raw.entry((source, target, kind)) {
@@ -298,13 +257,13 @@ pub fn build_payload(graph: &Value, options: &VizOptions) -> Value {
         *degree.entry(source).or_default() += 1;
         *degree.entry(target).or_default() += 1;
     }
-    let mut candidates: Vec<&Value> = node_ids.values().copied().filter(in_level).collect();
+    let mut candidates: Vec<usize> = node_ids.values().copied().filter(in_level).collect();
     let total_nodes = candidates.len();
     // Most-connected first, then by id so the choice is deterministic across
     // runs (R4) rather than depending on map iteration.
-    candidates.sort_by(|a, b| {
-        let id_a = a.get("id").and_then(Value::as_str).unwrap_or("");
-        let id_b = b.get("id").and_then(Value::as_str).unwrap_or("");
+    candidates.sort_by(|&a, &b| {
+        let id_a = graph.node_id(a);
+        let id_b = graph.node_id(b);
         degree
             .get(id_b)
             .unwrap_or(&0)
@@ -314,16 +273,20 @@ pub fn build_payload(graph: &Value, options: &VizOptions) -> Value {
     let all_candidates = candidates.clone();
     candidates.truncate(options.max_nodes);
 
-    let shown: std::collections::BTreeSet<&str> = candidates
-        .iter()
-        .filter_map(|node| node.get("id").and_then(Value::as_str))
-        .collect();
+    let shown: std::collections::BTreeSet<&str> =
+        candidates.iter().map(|&idx| graph.node_id(idx)).collect();
 
+    // Resolve line numbers lazily ONLY for the surviving <= max_nodes nodes.
+    let mut lines = crate::LazyLineResolver::new();
     let nodes: Vec<Value> = candidates
         .iter()
-        .map(|node| {
-            let id = node.get("id").and_then(Value::as_str).unwrap_or("");
-            let path = node.get("path").and_then(Value::as_str).unwrap_or("");
+        .map(|&idx| {
+            let id = graph.node_id(idx);
+            let path = graph.node_path(idx);
+            let kind = graph.node_kind(idx);
+            let language = graph.node_language(idx);
+            let name = graph.node_name(idx);
+            let name = if name.is_empty() { id } else { name };
             let mut flags = Vec::new();
             if let Some(confidence) = dead.get(id) {
                 flags.push(json!({"flag": "dead", "confidence": confidence}));
@@ -334,33 +297,32 @@ pub fn build_payload(graph: &Value, options: &VizOptions) -> Value {
             if entry_roots.contains(path) || entry_roots.contains(id) {
                 flags.push(json!({"flag": "entry"}));
             }
-            // The producer's own three-valued answer, carried through rather
-            // than re-derived from the flag lists. An isolated `.yaml` has no
-            // flags and no edges, and a reader told this picture shows dead and
-            // unwired code reads a lone dot as one of those. `""` for a symbol
-            // node, which the detail panel's `row` helper then omits — a symbol
-            // has no file-level liveness and must not be shown a blank one.
-            let extras = node.get("extras");
-            let liveness = extras
-                .and_then(|extras| extras.get("liveness"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let liveness_reason = extras
-                .and_then(|extras| extras.get("liveness_reason"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let file = graph.node_file(idx);
+            let (liveness, liveness_reason) = if kind == "file" {
+                (
+                    file.liveness_label,
+                    file.liveness_reason.map(|r| graph.str(r)).unwrap_or(""),
+                )
+            } else {
+                ("", "")
+            };
+            let doc_path = if path.is_empty() { id } else { path };
+            let line = lines
+                .resolve_node_lines(graph, idx)
+                .map(|(l, _)| u64::from(l))
+                .unwrap_or(0);
             json!({
                 "id": id,
-                "name": node.get("name").and_then(Value::as_str).unwrap_or(id),
-                "kind": node.get("kind").and_then(Value::as_str).unwrap_or(""),
+                "name": name,
+                "kind": kind,
                 "path": path,
-                "area": node.get("area").and_then(Value::as_str).unwrap_or(""),
-                "community": node.get("community").and_then(Value::as_str).unwrap_or(""),
-                "language": node.get("language").and_then(Value::as_str).unwrap_or(""),
+                "area": graph.node_area(idx),
+                "community": graph.node_community(idx),
+                "language": language,
                 "liveness": liveness,
                 "liveness_reason": liveness_reason,
-                "documentation": is_documentation(node),
-                "line": node.get("line").and_then(Value::as_u64).unwrap_or(0),
+                "documentation": is_documentation_parts(kind, language, doc_path),
+                "line": line,
                 "degree": degree.get(id).copied().unwrap_or(0),
                 "flags": flags,
             })
@@ -428,38 +390,37 @@ pub fn build_payload(graph: &Value, options: &VizOptions) -> Value {
             "internal_edges_omitted": internal_edges, "duplicate_edges_merged": duplicate_edges,
             "max_links": MAX_LINKS,
         }},
-        "generation_id": graph.pointer("/meta/generation_id").cloned().unwrap_or(Value::Null),
+        "generation_id": graph.generation_id.map(Value::from).unwrap_or(Value::Null),
     })
 }
 
 fn collect_unresolved_handoffs(
-    graph: &Value,
-    all_candidates: &[&Value],
+    graph: &crate::TypedGraphCore,
+    all_candidates: &[usize],
     surviving_nodes: &[Value],
 ) -> crate::map_preview::UnresolvedHandoffSummary {
     let mut raw_unresolved: Vec<Value> = Vec::new();
-    if let Some(items) = graph.get("unresolved_handoffs").and_then(Value::as_array) {
-        for item in items {
-            if let Some(text) = item.get("text").and_then(Value::as_str) {
-                let text = text.trim();
-                if !text.is_empty() {
-                    let from = item
-                        .get("from")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    raw_unresolved.push(json!({"from": from, "text": text}));
-                }
-            } else if let Some(text) = item.as_str() {
-                let text = text.trim();
-                if !text.is_empty() {
-                    raw_unresolved.push(json!({"from": "", "text": text}));
-                }
+    for item in &graph.analysis_overlay.unresolved_handoffs {
+        if let Some(text) = item.get("text").and_then(Value::as_str) {
+            let text = text.trim();
+            if !text.is_empty() {
+                let from = item
+                    .get("from")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                raw_unresolved.push(json!({"from": from, "text": text}));
+            }
+        } else if let Some(text) = item.as_str() {
+            let text = text.trim();
+            if !text.is_empty() {
+                raw_unresolved.push(json!({"from": "", "text": text}));
             }
         }
     }
 
-    if let Some(subsystems) = graph.get("subsystems").and_then(Value::as_array) {
+    let subsystems = &graph.analysis_overlay.subsystems;
+    if !subsystems.is_empty() {
         let mut placeable_areas: BTreeSet<String> = BTreeSet::new();
         let norm_trim = |raw: &str| {
             crate::map_preview::normalize(raw.trim())
@@ -484,7 +445,15 @@ fn collect_unresolved_handoffs(
                 }
             }
         }
-        let matches_sub = |node: &&Value, sub_area: &str| {
+        let matches_sub_idx = |idx: usize, sub_area: &str| {
+            let area = norm_trim(graph.node_area(idx));
+            if area == sub_area {
+                return true;
+            }
+            let path = norm_trim(graph.node_path(idx));
+            path == sub_area || path.starts_with(&format!("{sub_area}/"))
+        };
+        let matches_sub_val = |node: &Value, sub_area: &str| {
             let area = node
                 .get("area")
                 .and_then(Value::as_str)
@@ -510,8 +479,12 @@ fn collect_unresolved_handoffs(
             if sub_area.is_empty() {
                 continue;
             }
-            let had_nodes = all_candidates.iter().any(|n| matches_sub(n, &sub_area));
-            let has_surviving = surviving_nodes.iter().any(|n| matches_sub(&n, &sub_area));
+            let had_nodes = all_candidates
+                .iter()
+                .any(|&idx| matches_sub_idx(idx, &sub_area));
+            let has_surviving = surviving_nodes
+                .iter()
+                .any(|n| matches_sub_val(n, &sub_area));
             if !had_nodes || has_surviving {
                 placeable_areas.insert(sub_area);
             }
@@ -542,8 +515,14 @@ fn collect_unresolved_handoffs(
 }
 
 /// Render the code graph: one HTML file, no network.
-pub fn render_html(graph: &Value, options: &VizOptions) -> String {
-    let mut payload = build_payload(graph, options);
+pub fn render_html(graph: &crate::TypedGraphCore, options: &VizOptions) -> String {
+    let payload = build_payload(graph, options);
+    render_html_from_payload(payload, options)
+}
+
+/// Render the HTML page from an already-built [`build_payload`] value so
+/// callers that inspect `payload["counts"]` do not project the graph twice.
+pub fn render_html_from_payload(mut payload: Value, options: &VizOptions) -> String {
     let truncated = payload["counts"]["nodes_truncated"]
         .as_bool()
         .unwrap_or(false);
@@ -684,7 +663,7 @@ mod tests {
         );
     }
 
-    fn graph() -> Value {
+    fn graph_value() -> Value {
         json!({
             "nodes": [
                 {"id": "a.py", "name": "a.py", "kind": "file", "path": "a.py", "community": "core"},
@@ -702,6 +681,10 @@ mod tests {
             "unwired_candidates": ["c.py"],
             "entry_roots": ["a.py"]
         })
+    }
+
+    fn graph() -> crate::TypedGraphCore {
+        crate::TypedGraphCore::from_value(&graph_value())
     }
 
     #[test]
@@ -845,12 +828,15 @@ mod tests {
     fn a_symbol_named_like_a_closing_tag_cannot_break_out_of_the_script() {
         // `</script>` inside a JS string literal ends the block whatever JSON
         // thinks, so the rest of the graph would land in the document as markup.
-        let mut hostile = graph();
+        let mut hostile = graph_value();
         hostile["nodes"].as_array_mut().unwrap().push(json!({
             "id": "x.py", "name": "</script><img src=x onerror=alert(1)>",
             "kind": "file", "path": "x.py"
         }));
-        let html = render_html(&hostile, &VizOptions::default());
+        let html = render_html(
+            &crate::TypedGraphCore::from_value(&hostile),
+            &VizOptions::default(),
+        );
         assert!(
             !html.contains("</script><img"),
             "the payload escaped its script block"
@@ -868,7 +854,10 @@ mod tests {
     #[test]
     fn an_empty_generation_renders_a_page_that_says_so() {
         // Rather than a blank canvas, which reads as a broken renderer.
-        let html = render_html(&json!({"nodes": [], "edges": []}), &VizOptions::default());
+        let html = render_html(
+            &crate::TypedGraphCore::from_value(&json!({"nodes": [], "edges": []})),
+            &VizOptions::default(),
+        );
         let embedded = crate::page::embedded_payload(&html);
         assert_eq!(embedded["counts"]["nodes_total"], json!(0));
         assert!(
@@ -903,8 +892,8 @@ mod tests {
         assert_eq!(first, second);
     }
 
-    fn graph_with_unplaceable_handoffs(n: usize) -> Value {
-        let mut g = graph();
+    fn graph_with_unplaceable_handoffs(n: usize) -> crate::TypedGraphCore {
+        let mut g = graph_value();
         for node in g["nodes"].as_array_mut().unwrap() {
             match node["id"].as_str() {
                 Some("a.py") => node["area"] = json!("src/cli"),
@@ -924,7 +913,7 @@ mod tests {
                 "handoff_paths": ["a.py -> b.py"]
             }
         ]);
-        g
+        crate::TypedGraphCore::from_value(&g)
     }
 
     #[test]

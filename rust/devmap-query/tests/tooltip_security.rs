@@ -25,10 +25,10 @@ fn repository_labels_stay_inert_in_a_real_browser() {
     for (case, label) in [("hostile", hostile), ("ordinary", "src/ordinary.rs")] {
         // A Markdown file beside the named one gives "Hide notes & Markdown"
         // something to hide; the probe asserts the count drops from 2 to 1.
-        let graph = json!({"nodes":[
+        let graph = devmap_query::TypedGraphCore::from_value(&json!({"nodes":[
             {"id":"node", "kind":"file", "name":label, "path":label},
             {"id":"docs/README.md", "kind":"file", "name":"README.md", "path":"docs/README.md"}
-        ],"edges":[]});
+        ],"edges":[]}));
         let map = json!({"subsystems":[{"area":label}],"files":[{"path":format!("{label}/a.rs"),"language":"rust"}]});
         for (view, html) in [
             ("graph", render_html(&graph, &VizOptions::default())),
@@ -104,12 +104,14 @@ fn the_camera_filters_and_globe_behave_in_a_real_browser() {
     .join("camera");
     std::fs::create_dir_all(&output).unwrap();
 
-    let one = json!({"nodes":[{"id":"src/only.rs","kind":"file","name":"only.rs","path":"src/only.rs"}],"edges":[]});
+    let one = devmap_query::TypedGraphCore::from_value(
+        &json!({"nodes":[{"id":"src/only.rs","kind":"file","name":"only.rs","path":"src/only.rs"}],"edges":[]}),
+    );
     // Five unconnected files, then pinned onto one coordinate.
-    let several = json!({"nodes":(0..5).map(|i| {
+    let several = devmap_query::TypedGraphCore::from_value(&json!({"nodes":(0..5).map(|i| {
         let path = format!("src/n{i}.rs");
         json!({"id":path,"kind":"file","name":format!("n{i}.rs"),"path":path})
-    }).collect::<Vec<_>>(),"edges":[]});
+    }).collect::<Vec<_>>(),"edges":[]}));
     // Five areas of eighteen files each, a ring of dependencies inside each and
     // one across, and a Markdown file in each so Hide notes has work to do.
     let mut nodes = Vec::new();
@@ -128,7 +130,7 @@ fn the_camera_filters_and_globe_behave_in_a_real_browser() {
         }
     }
     edges.push(json!({"source":"core/f1.rs","target":"ui/f2.rs","kind":"imports"}));
-    let scene = json!({"nodes":nodes,"edges":edges});
+    let scene = devmap_query::TypedGraphCore::from_value(&json!({"nodes":nodes,"edges":edges}));
 
     let mut paths = Vec::new();
     for (name, html) in [

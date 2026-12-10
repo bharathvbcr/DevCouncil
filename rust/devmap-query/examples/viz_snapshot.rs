@@ -11,6 +11,7 @@ fn main() -> Result<()> {
         bail!("usage: viz_snapshot graph.json [--symbols]");
     }
     let graph: Value = serde_json::from_slice(&std::fs::read(&args[0]).context("read graph")?)?;
+    let graph = devmap_query::TypedGraphCore::from_value(&graph);
     let started = std::time::Instant::now();
     let payload = build_payload(
         &graph,

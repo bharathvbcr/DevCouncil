@@ -332,16 +332,8 @@ impl Site {
 }
 
 /// Every file the graph names, in a stable order.
-fn graph_files(graph: &Value) -> Vec<String> {
-    let mut files: BTreeSet<String> = BTreeSet::new();
-    for node in graph["nodes"].as_array().into_iter().flatten() {
-        if let Some(path) = node["path"].as_str() {
-            if !path.is_empty() {
-                files.insert(path.to_string());
-            }
-        }
-    }
-    files.into_iter().collect()
+fn graph_files(graph: &crate::TypedGraphCore) -> Vec<String> {
+    graph.file_paths().into_iter().map(str::to_string).collect()
 }
 
 const SOURCE_BYTES_LIMIT: u64 = 64 * 1024 * 1024;
@@ -349,7 +341,7 @@ const HANDLER_BYTES_LIMIT: u64 = 64 * 1024 * 1024;
 
 fn scan_sites(
     root: &Path,
-    graph: &Value,
+    graph: &crate::TypedGraphCore,
     budget: &ScanBudget,
 ) -> (Vec<Site>, ScanReport, BTreeMap<String, String>) {
     let pat = patterns();
@@ -707,7 +699,10 @@ fn split_route_source(source: &str) -> (String, String) {
 /// handlers. A route node whose handler never bound therefore still appears,
 /// with an empty handler list: "nothing in this index serves it" is an answer,
 /// and it used to be indistinguishable from the route not existing.
-fn routes_from_graph(graph: &Value) -> (Vec<RouteRow>, RouteProvenance) {
+fn routes_from_graph(
+    graph: &crate::TypedGraphCore,
+    lines: &mut crate::LazyLineResolver,
+) -> (Vec<RouteRow>, RouteProvenance) {
     #[derive(Default)]
     struct Accum {
         handlers: BTreeSet<String>,
@@ -727,56 +722,76 @@ fn routes_from_graph(graph: &Value) -> (Vec<RouteRow>, RouteProvenance) {
     // node's row rather than on a re-parse of its id.
     let mut keyed_by_node: BTreeMap<&str, Key> = BTreeMap::new();
 
-    for node in graph["nodes"].as_array().into_iter().flatten() {
-        if node["kind"].as_str() != Some("route") {
+    for re in &graph.route_extras {
+        let node_idx = re.node_idx as usize;
+        let id = graph.node_id(node_idx);
+        if id.is_empty() {
             continue;
         }
-        let Some(id) = node["id"].as_str() else {
-            continue;
-        };
         provenance.route_nodes += 1;
-        let extras = &node["extras"];
-        // The id is the fallback, not the source of truth: it is the same
-        // three fields concatenated, so it can only ever agree.
         let (id_verb, id_path) = split_route_source(id);
-        let path = match extras["route"].as_str() {
-            Some(path) if !path.is_empty() => path.to_string(),
-            _ => id_path,
+        let route_str = graph.str(re.route);
+        let path = if !route_str.is_empty() {
+            route_str.to_string()
+        } else {
+            id_path
         };
-        let verb = match extras["verb"].as_str() {
-            Some(verb) if !verb.is_empty() => verb.to_ascii_uppercase(),
-            _ => id_verb,
+        let verb_str = graph.str(re.verb);
+        let verb = if !verb_str.is_empty() {
+            verb_str.to_ascii_uppercase()
+        } else {
+            id_verb
         };
         let key: Key = (path, verb, Some(id.to_string()));
         let entry = by_route.entry(key.clone()).or_default();
-        entry.file = node["path"].as_str().map(str::to_string);
-        entry.line = node["line"].as_u64();
-        entry.framework = extras["framework"]
-            .as_str()
-            .filter(|framework| !framework.is_empty())
-            .map(str::to_string);
-        entry.middleware = extras["middleware"].as_array().cloned();
+        let node_path = graph.node_path(node_idx);
+        entry.file = if node_path.is_empty() && graph.nodes[node_idx].has_explicit_lines {
+            None
+        } else {
+            Some(node_path.to_string())
+        };
+        entry.line = Some(u64::from(
+            lines
+                .resolve_node_lines(graph, node_idx)
+                .map(|(line, _)| line)
+                .unwrap_or(0),
+        ));
+        let fw_str = graph.str(re.framework);
+        entry.framework = (!fw_str.is_empty()).then(|| fw_str.to_string());
+        entry.middleware = re.middleware.as_ref().map(|entries| {
+            entries
+                .iter()
+                .map(|m| {
+                    json!({
+                        "name": graph.str(m.name),
+                        "qualifier": m.qualifier.map(|q| graph.str(q)),
+                        "expression": graph.str(m.expression),
+                        "scope": graph.str(m.scope),
+                    })
+                })
+                .collect()
+        });
         if entry.middleware.is_some() {
             provenance.routes_with_middleware_producer += 1;
         }
         keyed_by_node.insert(id, key);
     }
 
-    for edge in graph["edges"].as_array().into_iter().flatten() {
-        let Some(source) = edge["source"].as_str() else {
-            continue;
-        };
-        match edge["kind"].as_str() {
-            Some("routes_to") => {}
+    for edge in &graph.edges {
+        let kind = graph.str(edge.kind);
+        let source = graph.str(edge.source);
+        match kind {
+            "routes_to" => {}
             // A `registers` edge always starts at a route node: the resolver
             // writes one only from `ExtractedRoute::node_id`. One naming no
             // node has no row to attach to and no verb or path of its own.
-            Some("registers") => {
-                if let (Some(key), Some(target)) =
-                    (keyed_by_node.get(source), edge["target"].as_str())
-                {
-                    if let Some(entry) = by_route.get_mut(key) {
-                        entry.registered.insert(target.to_string());
+            "registers" => {
+                if let Some(key) = keyed_by_node.get(source) {
+                    let target = graph.str(edge.target);
+                    if !target.is_empty() {
+                        if let Some(entry) = by_route.get_mut(key) {
+                            entry.registered.insert(target.to_string());
+                        }
                     }
                 }
                 continue;
@@ -796,7 +811,8 @@ fn routes_from_graph(graph: &Value) -> (Vec<RouteRow>, RouteProvenance) {
             }
         };
         let entry = by_route.entry(key).or_default();
-        if let Some(target) = edge["target"].as_str() {
+        let target = graph.str(edge.target);
+        if !target.is_empty() {
             entry.handlers.insert(target.to_string());
         }
     }
@@ -829,7 +845,8 @@ fn routes_from_graph(graph: &Value) -> (Vec<RouteRow>, RouteProvenance) {
 fn resolve_middleware(
     entry: &Value,
     registered: &[String],
-    by_id: &BTreeMap<String, Value>,
+    graph: &crate::TypedGraphCore,
+    lines: &mut crate::LazyLineResolver,
 ) -> Value {
     let mut out = entry.clone();
     let name = entry["name"].as_str().unwrap_or_default();
@@ -847,11 +864,17 @@ fn resolve_middleware(
             })
             .collect();
         match matches.as_slice() {
-            [id] => match by_id.get(id.as_str()) {
-                Some(node) => json!({
-                    "resolution": "id", "id": node["id"], "path": node["path"],
-                    "line": node["line"], "kind": node["kind"],
-                }),
+            [id] => match graph.find_node_by_id(id.as_str()) {
+                Some(idx) => {
+                    let line = lines
+                        .resolve_node_lines(graph, idx)
+                        .map(|(l, _)| l)
+                        .unwrap_or(0);
+                    json!({
+                        "resolution": "id", "id": graph.node_id(idx), "path": graph.node_path(idx),
+                        "line": line, "kind": graph.node_kind(idx),
+                    })
+                }
                 None => json!({"resolution": "id", "id": id}),
             },
             [] => json!({"resolution": "unbound"}),
@@ -864,50 +887,51 @@ fn resolve_middleware(
     out
 }
 
-/// Index nodes by id and by bare name, since a `routes_to` target is the
-/// handler's *name* and node ids are qualified.
-fn node_index(graph: &Value) -> (BTreeMap<String, Value>, BTreeMap<String, Vec<Value>>) {
-    let mut by_id = BTreeMap::new();
-    let mut by_name: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    for node in graph["nodes"].as_array().into_iter().flatten() {
-        if let Some(id) = node["id"].as_str() {
-            by_id.insert(id.to_string(), node.clone());
-        }
-        if let Some(name) = node["name"].as_str() {
-            by_name
-                .entry(name.to_string())
-                .or_default()
-                .push(node.clone());
+/// Index node indices by bare name, since a `routes_to` target may be the
+/// handler's bare name while node ids are qualified.
+fn node_name_index(graph: &crate::TypedGraphCore) -> std::collections::HashMap<&str, Vec<usize>> {
+    let mut by_name: std::collections::HashMap<&str, Vec<usize>> =
+        std::collections::HashMap::with_capacity(graph.nodes.len());
+    for idx in 0..graph.nodes.len() {
+        let name = graph.node_name(idx);
+        if !name.is_empty() {
+            by_name.entry(name).or_default().push(idx);
         }
     }
-    (by_id, by_name)
+    by_name
 }
 
-/// Resolve a handler reference to the node it names.
+/// Resolve a handler reference to the node it names, lazily computing its line
+/// range only when matched.
 ///
 /// Ambiguity is reported, never resolved by taking the first: two functions
 /// named `handler` in different files are two different answers, and picking
 /// one silently attributes a route to a file that may not serve it.
 fn resolve_handler(
     reference: &str,
-    by_id: &BTreeMap<String, Value>,
-    by_name: &BTreeMap<String, Vec<Value>>,
+    graph: &crate::TypedGraphCore,
+    by_name: &std::collections::HashMap<&str, Vec<usize>>,
+    lines: &mut crate::LazyLineResolver,
 ) -> Value {
-    if let Some(node) = by_id.get(reference) {
+    if let Some(idx) = graph.find_node_by_id(reference) {
+        let (line, end_line) = lines.resolve_node_lines(graph, idx).unwrap_or((0, 0));
         return json!({
-            "id": node["id"], "path": node["path"], "name": node["name"],
-            "line": node["line"], "end_line": node["end_line"], "kind": node["kind"], "resolution": "id",
+            "id": graph.node_id(idx), "path": graph.node_path(idx), "name": graph.node_name(idx),
+            "line": line, "end_line": end_line, "kind": graph.node_kind(idx), "resolution": "id",
         });
     }
     match by_name.get(reference).map(Vec::as_slice) {
-        Some([node]) => json!({
-            "id": node["id"], "path": node["path"], "name": node["name"],
-            "line": node["line"], "end_line": node["end_line"], "kind": node["kind"], "resolution": "name",
-        }),
+        Some([idx]) => {
+            let (line, end_line) = lines.resolve_node_lines(graph, *idx).unwrap_or((0, 0));
+            json!({
+                "id": graph.node_id(*idx), "path": graph.node_path(*idx), "name": graph.node_name(*idx),
+                "line": line, "end_line": end_line, "kind": graph.node_kind(*idx), "resolution": "name",
+            })
+        }
         Some(many) if many.len() > 1 => json!({
             "id": reference,
             "resolution": "ambiguous",
-            "candidates": many.iter().filter_map(|n| n["id"].as_str()).collect::<Vec<_>>(),
+            "candidates": many.iter().map(|&idx| graph.node_id(idx)).collect::<Vec<_>>(),
         }),
         _ => json!({ "id": reference, "resolution": "unresolved" }),
     }
@@ -957,20 +981,79 @@ fn handler_return_keys(text: &str, handler: &Value) -> Option<Vec<String>> {
     Some(keys.into_iter().collect())
 }
 
+fn route_row_id(row: &RouteRow) -> String {
+    match &row.node_id {
+        Some(id) => id.clone(),
+        None => format!("{} {}", row.verb, row.path).trim().to_string(),
+    }
+}
+
+fn route_row_matches_filter(row: &RouteRow, filter: &str) -> bool {
+    let query = filter.trim();
+    if query.is_empty() {
+        return true;
+    }
+    let id = route_row_id(row);
+    if row.path.contains(query) || id.contains(query) {
+        return true;
+    }
+    if normalize_route_path(&row.path) == normalize_route_path(query) {
+        return true;
+    }
+    paths_match(&row.path, query)
+}
+
 /// Routes, their handlers and the clients that call them.
-pub fn route_map(root: &Path, graph: &Value, budget: &ScanBudget) -> Value {
-    let (by_id, by_name) = node_index(graph);
+pub fn route_map(root: &Path, graph: &crate::TypedGraphCore, budget: &ScanBudget) -> Value {
+    route_map_filtered(root, graph, budget, None)
+}
+
+/// Routes, optionally filtered before scanning client call sites.
+///
+/// Resolves and filters routes from [`crate::TypedGraphCore`] first and skips
+/// `scan_sites` completely when no routes match.
+pub fn route_map_filtered(
+    root: &Path,
+    graph: &crate::TypedGraphCore,
+    budget: &ScanBudget,
+    filter: Option<&str>,
+) -> Value {
+    let mut lines = crate::LazyLineResolver::new();
+    let (rows, provenance) = routes_from_graph(graph, &mut lines);
+    let total_routes = rows.len();
+    let matched_rows: Vec<&RouteRow> = match filter {
+        Some(f) => rows
+            .iter()
+            .filter(|row| route_row_matches_filter(row, f))
+            .collect(),
+        None => rows.iter().collect(),
+    };
+
+    if filter.is_some() && matched_rows.is_empty() {
+        let mut report = ScanReport::default();
+        if budget.cancel.check().is_err() {
+            report.cancelled = true;
+        }
+        return json!({
+            "routes": [],
+            "count": total_routes,
+            "shown": 0,
+            "scan": report.to_json(),
+            "capabilities": route_capabilities(&provenance, total_routes),
+        });
+    }
+
+    let by_name = node_name_index(graph);
     let (sites, mut report, sources) = scan_sites(root, graph, budget);
     let mut handler_bytes_remaining = HANDLER_BYTES_LIMIT;
     let mut handler_cache = BTreeMap::new();
-    let (rows, provenance) = routes_from_graph(graph);
 
-    let mut routes = Vec::new();
-    for row in &rows {
+    let mut routes = Vec::with_capacity(matched_rows.len());
+    for row in &matched_rows {
         let handlers: Vec<Value> = row
             .handlers
             .iter()
-            .map(|h| resolve_handler(h, &by_id, &by_name))
+            .map(|h| resolve_handler(h, graph, &by_name, &mut lines))
             .collect();
         let mut handler_keys: BTreeSet<String> = BTreeSet::new();
         let mut handler_keys_available = !handlers.is_empty();
@@ -1007,10 +1090,7 @@ pub fn route_map(root: &Path, graph: &Value, budget: &ScanBudget) -> Value {
             // serving the same verb and path are two identifiable rows rather
             // than one id naming both. `indexing/graph/api_routes.py` writes
             // the same id.
-            "id": match &row.node_id {
-                Some(id) => id.clone(),
-                None => format!("{} {}", row.verb, row.path).trim().to_string(),
-            },
+            "id": route_row_id(row),
             "path": row.path,
             "normalized_path": normalize_route_path(&row.path),
             "verb": if row.verb.is_empty() { "ANY" } else { &row.verb },
@@ -1041,7 +1121,7 @@ pub fn route_map(root: &Path, graph: &Value, budget: &ScanBudget) -> Value {
                 Some(entries) => Value::Array(
                     entries
                         .iter()
-                        .map(|entry| resolve_middleware(entry, &row.registered, &by_id))
+                        .map(|entry| resolve_middleware(entry, &row.registered, graph, &mut lines))
                         .collect(),
                 ),
                 None => Value::Null,
@@ -1049,32 +1129,40 @@ pub fn route_map(root: &Path, graph: &Value, budget: &ScanBudget) -> Value {
         }));
     }
 
-    json!({
+    let mut out = json!({
         "routes": routes,
-        "count": rows.len(),
+        "count": total_routes,
         "scan": report.to_json(),
-        "capabilities": {
-            // Both numbers, not one flag. A graph can hold route nodes and
-            // still carry edge-only routes beside them, and a reader looking
-            // at a null `framework` has to be able to tell which of the two it
-            // is looking at.
-            "framework_available": provenance.route_nodes > 0,
-            "route_nodes": provenance.route_nodes,
-            "routes_without_a_route_node": provenance.routes_without_a_node,
-            // True only when a producer ran for at least one route here, and
-            // never a global claim: `routes_with_middleware` says how many,
-            // and every other route's `middleware` is null.
-            "middleware_available": provenance.routes_with_middleware_producer > 0,
-            "routes_with_middleware": provenance.routes_with_middleware_producer,
-            "routes_without_middleware_producer": rows.len()
-                - provenance.routes_with_middleware_producer,
-            "reason": "framework is read from the route node the graph carries; a route \
+        "capabilities": route_capabilities(&provenance, total_routes),
+    });
+    if filter.is_some() {
+        out["shown"] = json!(matched_rows.len());
+    }
+    out
+}
+
+fn route_capabilities(provenance: &RouteProvenance, total_routes: usize) -> Value {
+    json!({
+        // Both numbers, not one flag. A graph can hold route nodes and
+        // still carry edge-only routes beside them, and a reader looking
+        // at a null `framework` has to be able to tell which of the two it
+        // is looking at.
+        "framework_available": provenance.route_nodes > 0,
+        "route_nodes": provenance.route_nodes,
+        "routes_without_a_route_node": provenance.routes_without_a_node,
+        // True only when a producer ran for at least one route here, and
+        // never a global claim: `routes_with_middleware` says how many,
+        // and every other route's `middleware` is null.
+        "middleware_available": provenance.routes_with_middleware_producer > 0,
+        "routes_with_middleware": provenance.routes_with_middleware_producer,
+        "routes_without_middleware_producer": total_routes
+            - provenance.routes_with_middleware_producer,
+        "reason": "framework is read from the route node the graph carries; a route \
     recovered from a routes_to edge with no such node has none, and every store carries \
     those until its next build. middleware is read from the route node too, and only Express \
     and Go routers have a producer: a Flask, FastAPI, Django or Axum route reports null \
     middleware, which means not examined, never none. A named entry binds through a \
     `registers` edge; `symbol.resolution` says when it did not",
-        },
     })
 }
 
@@ -1147,11 +1235,11 @@ fn route_matches_filter(route: &Value, filter: &str) -> bool {
 /// Compare what a handler returns against what its callers read.
 pub fn shape_check(
     root: &Path,
-    graph: &Value,
+    graph: &crate::TypedGraphCore,
     budget: &ScanBudget,
     route_filter: Option<&str>,
 ) -> Value {
-    let mapped = route_map(root, graph, budget);
+    let mapped = route_map_filtered(root, graph, budget, route_filter);
     shape_check_over(&mapped, route_filter)
 }
 
@@ -1242,15 +1330,16 @@ pub fn shape_check_over(mapped: &Value, route_filter: Option<&str>) -> Value {
 }
 
 /// What one route change reaches: its callers, its shape, and a risk band.
-pub fn api_impact(root: &Path, graph: &Value, budget: &ScanBudget, target: &str) -> Value {
-    // One tree scan, not the Python's four.
-    let mapped = route_map(root, graph, budget);
-    let matched: Vec<&Value> = mapped["routes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|r| route_matches_filter(r, target))
-        .collect();
+pub fn api_impact(
+    root: &Path,
+    graph: &crate::TypedGraphCore,
+    budget: &ScanBudget,
+    target: &str,
+) -> Value {
+    // Filter routes before scanning client call sites so a non-matching route
+    // skips `scan_sites` completely.
+    let mapped = route_map_filtered(root, graph, budget, Some(target));
+    let matched: Vec<&Value> = mapped["routes"].as_array().into_iter().flatten().collect();
 
     let Some(route) = matched
         .iter()
@@ -1369,8 +1458,8 @@ mod tests {
         dir
     }
 
-    fn graph(nodes: Value, edges: Value) -> Value {
-        json!({"nodes": nodes, "edges": edges})
+    fn graph(nodes: Value, edges: Value) -> crate::TypedGraphCore {
+        crate::TypedGraphCore::from_value(&json!({"nodes": nodes, "edges": edges}))
     }
 
     const TWO_HANDLERS: &str = "def users():\n    return {\"ids\": [], \"total\": 0}\n\n\
@@ -1548,7 +1637,8 @@ mod tests {
                 {"kind": "routes_to", "source": "/api/bare", "target": "h"},
             ]),
         );
-        let (rows, _) = routes_from_graph(&g);
+        let mut lines = crate::graph_core::LazyLineResolver::new();
+        let (rows, _) = routes_from_graph(&g, &mut lines);
         let verbs: Vec<(&str, &str)> = rows
             .iter()
             .map(|r| (r.path.as_str(), r.verb.as_str()))
@@ -1576,7 +1666,8 @@ mod tests {
             json!([{"kind": "routes_to", "source": "a.py::POST /api/items",
                     "target": "a.py::h"}]),
         );
-        let (rows, provenance) = routes_from_graph(&g);
+        let mut lines = crate::graph_core::LazyLineResolver::new();
+        let (rows, provenance) = routes_from_graph(&g, &mut lines);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].verb, "POST");
         assert_eq!(rows[0].path, "/api/items");
@@ -1734,16 +1825,17 @@ mod tests {
 
     #[test]
     fn two_handlers_with_one_name_are_reported_ambiguous_not_picked() {
-        let by_id = BTreeMap::new();
-        let mut by_name = BTreeMap::new();
-        by_name.insert(
-            "handler".to_string(),
-            vec![
-                json!({"id": "a.ts::handler", "name": "handler", "path": "a.ts"}),
-                json!({"id": "b.ts::handler", "name": "handler", "path": "b.ts"}),
-            ],
-        );
-        let resolved = resolve_handler("handler", &by_id, &by_name);
+        let g = crate::TypedGraphCore::from_value(&json!({
+            "nodes": [
+                {"id": "a.ts::handler", "name": "handler", "path": "a.ts"},
+                {"id": "b.ts::handler", "name": "handler", "path": "b.ts"},
+            ]
+        }));
+        let mut by_name: std::collections::HashMap<&str, Vec<usize>> =
+            std::collections::HashMap::new();
+        by_name.insert("handler", vec![0, 1]);
+        let mut lines = crate::graph_core::LazyLineResolver::new();
+        let resolved = resolve_handler("handler", &g, &by_name, &mut lines);
         assert_eq!(resolved["resolution"], "ambiguous");
         assert_eq!(resolved["candidates"].as_array().unwrap().len(), 2);
         assert!(resolved["path"].is_null(), "must not attribute one file");
@@ -1751,7 +1843,9 @@ mod tests {
 
     #[test]
     fn a_missing_handler_is_unresolved_rather_than_absent() {
-        let resolved = resolve_handler("gone", &BTreeMap::new(), &BTreeMap::new());
+        let g = crate::TypedGraphCore::from_value(&json!({}));
+        let mut lines = crate::graph_core::LazyLineResolver::new();
+        let resolved = resolve_handler("gone", &g, &std::collections::HashMap::new(), &mut lines);
         assert_eq!(resolved["resolution"], "unresolved");
         assert_eq!(resolved["id"], "gone");
     }

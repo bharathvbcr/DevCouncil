@@ -19,7 +19,10 @@ fn graph() -> Value {
 
 #[test]
 fn file_view_projects_symbol_evidence_using_paths_not_id_syntax() {
-    let payload = build_payload(&graph(), &VizOptions::default());
+    let payload = build_payload(
+        &devmap_query::TypedGraphCore::from_value(&graph()),
+        &VizOptions::default(),
+    );
     let links = payload["links"].as_array().unwrap();
     assert_eq!(links.len(), 2);
     let calls = links.iter().find(|l| l["kind"] == "calls").unwrap();
@@ -39,7 +42,7 @@ fn file_view_projects_symbol_evidence_using_paths_not_id_syntax() {
 #[test]
 fn symbol_view_keeps_references_and_opaque_symbol_ids() {
     let payload = build_payload(
-        &graph(),
+        &devmap_query::TypedGraphCore::from_value(&graph()),
         &VizOptions {
             symbols: true,
             ..Default::default()
@@ -69,7 +72,10 @@ fn missing_and_ambiguous_endpoints_never_become_phantom_dependencies() {
         json!({"source":"duplicate", "target":"sym-a", "kind":"calls"}),
         Value::Null,
     ]);
-    let payload = build_payload(&graph, &VizOptions::default());
+    let payload = build_payload(
+        &devmap_query::TypedGraphCore::from_value(&graph),
+        &VizOptions::default(),
+    );
     assert!(payload["links"].as_array().unwrap().is_empty());
     assert!(
         payload["meta"]["projection"]["invalid_edges"]
@@ -85,10 +91,19 @@ fn projection_is_stable_under_order_changes_and_merges_duplicate_evidence() {
     let mut graph = graph();
     let repeated = graph["edges"][0].clone();
     graph["edges"].as_array_mut().unwrap().push(repeated);
-    let before = build_payload(&graph, &VizOptions::default());
+    let before = build_payload(
+        &devmap_query::TypedGraphCore::from_value(&graph),
+        &VizOptions::default(),
+    );
     graph["nodes"].as_array_mut().unwrap().reverse();
     graph["edges"].as_array_mut().unwrap().reverse();
-    assert_eq!(before, build_payload(&graph, &VizOptions::default()));
+    assert_eq!(
+        before,
+        build_payload(
+            &devmap_query::TypedGraphCore::from_value(&graph),
+            &VizOptions::default()
+        )
+    );
     let calls = before["links"]
         .as_array()
         .unwrap()
@@ -100,7 +115,7 @@ fn projection_is_stable_under_order_changes_and_merges_duplicate_evidence() {
 
 #[test]
 fn caps_count_projected_relationships_and_never_keep_cut_endpoints() {
-    let graph = graph();
+    let graph = devmap_query::TypedGraphCore::from_value(&graph());
     for cap in [0, 1, 2, usize::MAX] {
         let payload = build_payload(
             &graph,
@@ -138,7 +153,7 @@ fn dense_projection_bounds_rendered_links_and_preserves_total_coverage() {
     )).collect();
     let started = std::time::Instant::now();
     let payload = build_payload(
-        &json!({"nodes":nodes,"edges":edges}),
+        &devmap_query::TypedGraphCore::from_value(&json!({"nodes":nodes,"edges":edges})),
         &VizOptions::default(),
     );
     assert_eq!(payload["counts"]["links_shown"], 50_000);

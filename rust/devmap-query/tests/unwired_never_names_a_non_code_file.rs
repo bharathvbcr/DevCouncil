@@ -296,8 +296,10 @@ fn no_file_level_finding_ever_names_an_excluded_path() {
         }
 
         // And the picture, which is a fourth reader of the same two lists.
-        let viz =
-            devmap_query::viz::build_payload(&graph, &devmap_query::viz::VizOptions::default());
+        let viz = devmap_query::viz::build_payload(
+            &devmap_query::TypedGraphCore::from_value(&graph),
+            &devmap_query::viz::VizOptions::default(),
+        );
         for node in viz["nodes"].as_array().expect("viz nodes") {
             let path = node["path"].as_str().unwrap_or_default();
             if !excluded.contains(path) {

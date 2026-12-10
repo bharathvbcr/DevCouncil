@@ -130,8 +130,8 @@ pub fn generate_manifest_with_edges_and_inventory_cap(
 /// a place while a `.d.ts` is a declaration the compiler consults and nothing
 /// runs. The exemption each one earns is the same; the sentence they let a
 /// consumer say is not.
-pub(crate) fn is_entry_root(ext: &Extraction) -> bool {
-    ext.wiring.iter().any(|w| {
+pub(crate) fn is_entry_root_wiring(wiring: &[devmap_extract::model::WiringAnnotation]) -> bool {
+    wiring.iter().any(|w| {
         matches!(
             w.kind,
             WiringKind::ScriptEntry
@@ -140,6 +140,10 @@ pub(crate) fn is_entry_root(ext: &Extraction) -> bool {
                 | WiringKind::ToolConfig
         )
     })
+}
+
+pub(crate) fn is_entry_root(ext: &Extraction) -> bool {
+    is_entry_root_wiring(&ext.wiring)
 }
 
 /// Every entry-root file path, sorted and uncapped.

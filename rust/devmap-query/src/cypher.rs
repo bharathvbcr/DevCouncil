@@ -492,12 +492,8 @@ fn unsupported(query: &str) -> Value {
     })
 }
 
-fn text<'a>(value: &'a Value, key: &str) -> &'a str {
-    value.get(key).and_then(Value::as_str).unwrap_or("")
-}
-
-/// Run a query against an already-built graph value.
-pub fn run(graph: &Value, query: &str, default_limit: usize) -> Value {
+/// Run a query against an already-built compact [`crate::TypedGraphCore`].
+pub fn run(graph: &crate::TypedGraphCore, query: &str, default_limit: usize) -> Value {
     let pattern = match parse_query(query, default_limit) {
         Ok(pattern) => pattern,
         Err(error) => return error,
@@ -517,18 +513,6 @@ pub fn run(graph: &Value, query: &str, default_limit: usize) -> Value {
     }
 
     let limit = pattern.limit_requested.clamp(1, MAX_ROW_LIMIT);
-    let empty = Vec::new();
-    let nodes = graph
-        .get("nodes")
-        .and_then(Value::as_array)
-        .unwrap_or(&empty);
-    let edges = graph
-        .get("edges")
-        .and_then(Value::as_array)
-        .unwrap_or(&empty);
-    let by_id: std::collections::BTreeMap<&str, &Value> =
-        nodes.iter().map(|node| (text(node, "id"), node)).collect();
-
     let name_filter = pattern
         .where_clause
         .name_filter
@@ -541,55 +525,54 @@ pub fn run(graph: &Value, query: &str, default_limit: usize) -> Value {
     let mut total = 0usize;
 
     if pattern.relationships.is_empty() {
-        for node in nodes {
+        for idx in 0..graph.nodes.len() {
+            let name = graph.node_name(idx);
             if let Some(needle) = &name_filter {
-                if !text(node, "name").to_lowercase().contains(needle) {
+                if !name.to_lowercase().contains(needle) {
                     continue;
                 }
             }
             total += 1;
             if rows.len() < limit {
                 rows.push(json!({
-                    "a_id": text(node, "id"),
-                    "a_name": text(node, "name"),
-                    "a_path": text(node, "path"),
-                    "a_kind": text(node, "kind"),
+                    "a_id": graph.node_id(idx),
+                    "a_name": name,
+                    "a_path": graph.node_path(idx),
+                    "a_kind": graph.node_kind(idx),
                 }));
             }
         }
     } else {
-        for edge in edges {
-            if !pattern
-                .relationships
-                .iter()
-                .any(|kind| kind == text(edge, "kind"))
-            {
+        for edge in &graph.edges {
+            let edge_kind = graph.str(edge.kind);
+            if !pattern.relationships.iter().any(|kind| kind == edge_kind) {
                 continue;
             }
-            let (Some(a), Some(b)) = (
-                by_id.get(text(edge, "source")),
-                by_id.get(text(edge, "target")),
-            ) else {
+            if edge.source_node == u32::MAX || edge.target_node == u32::MAX {
                 continue;
-            };
+            }
+            let a = edge.source_node as usize;
+            let b = edge.target_node as usize;
+            let a_name = graph.node_name(a);
             if let Some(needle) = &name_filter {
-                if !text(a, "name").to_lowercase().contains(needle) {
+                if !a_name.to_lowercase().contains(needle) {
                     continue;
                 }
             }
+            let b_path = graph.node_path(b);
             if let Some(prefix) = path_prefix {
-                if !text(b, "path").starts_with(prefix) {
+                if !b_path.starts_with(prefix) {
                     continue;
                 }
             }
             total += 1;
             if rows.len() < limit {
                 rows.push(json!({
-                    "a_id": text(a, "id"), "a_name": text(a, "name"),
-                    "a_path": text(a, "path"), "a_kind": text(a, "kind"),
-                    "rel": text(edge, "kind"),
-                    "b_id": text(b, "id"), "b_name": text(b, "name"),
-                    "b_path": text(b, "path"), "b_kind": text(b, "kind"),
+                    "a_id": graph.node_id(a), "a_name": a_name,
+                    "a_path": graph.node_path(a), "a_kind": graph.node_kind(a),
+                    "rel": edge_kind,
+                    "b_id": graph.node_id(b), "b_name": graph.node_name(b),
+                    "b_path": b_path, "b_kind": graph.node_kind(b),
                 }));
             }
         }
@@ -617,8 +600,8 @@ pub fn run(graph: &Value, query: &str, default_limit: usize) -> Value {
 mod tests {
     use super::*;
 
-    fn graph() -> Value {
-        json!({
+    fn graph() -> crate::TypedGraphCore {
+        crate::TypedGraphCore::from_value(&json!({
             "nodes": [
                 {"id": "a.py", "name": "a.py", "kind": "file", "path": "a.py"},
                 {"id": "b.py", "name": "b.py", "kind": "file", "path": "src/b.py"},
@@ -630,7 +613,7 @@ mod tests {
                 {"source": "a.py::run", "target": "b.py::helper", "kind": "calls"},
                 {"source": "a.py::run", "target": "b.py::helper", "kind": "inherits"}
             ]
-        })
+        }))
     }
 
     #[test]
@@ -927,7 +910,9 @@ starts with(b.path, 'nowhere/') RETURN a, b",
             "DELETE",
             "a WHERE b",
         ] {
-            let graph = json!({"nodes": [{"id": "1", "name": literal}], "edges": []});
+            let graph = crate::TypedGraphCore::from_value(
+                &json!({"nodes": [{"id": "1", "name": literal}], "edges": []}),
+            );
             let query = format!("MATCH (a) WHERE contains(a.name, '{literal}') RETURN a");
             let result = run(&graph, &query, 50);
             assert_eq!(result["ok"], true, "{query}: {result}");
@@ -966,7 +951,9 @@ starts with(b.path, 'nowhere/') RETURN a, b",
             for second in atoms {
                 for third in atoms {
                     let literal = format!("{first}{second}{third}");
-                    let graph = json!({"nodes": [{"id": "match", "name": literal}], "edges": []});
+                    let graph = crate::TypedGraphCore::from_value(
+                        &json!({"nodes": [{"id": "match", "name": literal}], "edges": []}),
+                    );
                     for quote in ['\'', '"'] {
                         let query = format!("\n MATCH\t(a) WHERE contains (a.name, {quote}{literal}{quote}) RETURN a LIMIT 1 ");
                         let result = run(&graph, &query, 50);

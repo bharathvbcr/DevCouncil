@@ -30,7 +30,8 @@ pub use csr::{
 };
 pub use db::{
     checked_min_confidence, current_git_head, BuildHistoryRow, CallersPage, DeadPage, FileEdges,
-    FileSymbolsPage, GenerationWriteOpts, KeywordNarrowing, LiteralPage, PageSizeConversion,
+    FileSymbolsPage, GenerationWriteOpts, GraphCoreFileRow, GraphCoreSnapshot,
+    GraphCoreSnapshotRead, GraphCoreSymbolRow, KeywordNarrowing, LiteralPage, PageSizeConversion,
     PendingClaim, PendingEnqueueReport, PendingReconcile, PendingSupersede, PendingWatermark,
     QuerySourceFreshness, ReaderMemory, ResolverStamp, SearchNarrowing, SearchPage,
     SourceTreeDelta, Store, StoreStatus, StoredEdge, StoredFile, StoredLiteral, StoredSymbol,

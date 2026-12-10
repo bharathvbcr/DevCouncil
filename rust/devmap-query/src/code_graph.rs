@@ -128,7 +128,7 @@ const PYTHON_NODE_KINDS: &[&str] = &[
 ];
 
 /// Every `SymbolKind` the extractor can emit, as its Python `NodeKind` value.
-fn node_kind_label(kind: SymbolKind) -> &'static str {
+pub(crate) fn node_kind_label(kind: SymbolKind) -> &'static str {
     match kind {
         SymbolKind::File => "file",
         SymbolKind::Module => "module",
@@ -166,6 +166,29 @@ fn node_kind_label(kind: SymbolKind) -> &'static str {
     }
 }
 
+/// Map a stored `payload_nodes.kind` string (written by [`SymbolKind::as_str`])
+/// to the exact same Python `NodeKind` label as [`node_kind_label`].
+pub(crate) fn node_kind_label_from_stored(stored: &str) -> &'static str {
+    match stored {
+        "File" => "file",
+        "Module" => "module",
+        "Class" => "class",
+        "Struct" => "struct",
+        "Enum" => "enum",
+        "Interface" => "interface",
+        "Trait" => "trait",
+        "Function" | "Macro" => "function",
+        "Method" => "method",
+        "Field" | "MarkupAnchor" | "StyleRule" => "property",
+        "Variable" => "variable",
+        "Route" | "Endpoint" => "route",
+        "EventSubscriber" => "event",
+        "Dependency" => "package",
+        "Subsystem" | "Community" => "namespace",
+        _ => "dynamic",
+    }
+}
+
 /// Every edge-kind string this writer can emit, in the order of [`EdgeKind`].
 ///
 /// `pub` so a query surface can validate a caller's relationship name against
@@ -197,7 +220,7 @@ pub const EDGE_KIND_LABELS: &[&str] = &[
 /// `GraphEdge.kind` is a free `str`, so this is not validated on import — which
 /// makes it easier to get silently wrong. `Extends` becoming `inherits` is the
 /// one non-identity rename and it is the name the Python resolver emits.
-fn edge_kind_label(kind: EdgeKind) -> &'static str {
+pub(crate) fn edge_kind_label(kind: EdgeKind) -> &'static str {
     match kind {
         EdgeKind::Imports => "imports",
         EdgeKind::Calls => "calls",
@@ -258,7 +281,7 @@ fn relative_qualname(symbol: &ExtractedSymbol, file_path: &str) -> String {
 /// `CommunityReport::members` is derived from clustering and a file can appear
 /// in more than one report; picking by sorted name rather than by iteration
 /// order is what keeps two cold builds byte-identical.
-fn community_by_file(analysis: &AnalysisSummary) -> BTreeMap<&str, &str> {
+pub(crate) fn community_by_file(analysis: &AnalysisSummary) -> BTreeMap<&str, &str> {
     let mut ordered: Vec<&_> = analysis.communities.iter().collect();
     ordered.sort_by(|left, right| {
         left.name
@@ -368,7 +391,7 @@ pub(crate) struct UnwiredScan {
 ///   arriving as the form `pkg/mod` for `pkg/mod.py`;
 /// * the package directory, for `importlib.import_module("pkg")` reaching
 ///   `pkg/__init__.py`.
-fn reached_dynamically(path: &str, forms: &BTreeSet<&str>) -> bool {
+pub(crate) fn reached_dynamically(path: &str, forms: &BTreeSet<&str>) -> bool {
     if forms.contains(path) {
         return true;
     }
@@ -421,24 +444,18 @@ fn reached_dynamically(path: &str, forms: &BTreeSet<&str>) -> bool {
 ///   would mark all of them wired on the strength of a name collision. Only the confident tier counts — the same line
 ///   `EXTRACTED_FLOOR_MILLIS` draws for a dead-code verdict, and for the same
 ///   reason: this scan's output is also a delete-this suggestion.
-fn is_wiring_evidence(edge: &ResolvedEdge) -> bool {
+pub(crate) fn is_wiring_evidence_parts(edge_kind: EdgeKind, confidence: f32) -> bool {
     if matches!(
-        edge.edge_kind,
+        edge_kind,
         EdgeKind::Contains | EdgeKind::Defines | EdgeKind::MemberOf
     ) {
         return false;
     }
-    // `Imports` is textual and exact: the specifier was written in the source
-    // and resolved to an indexed path, so it carries no ambiguity to score.
-    // Every other kind must clear the confident tier.
-    //
-    // Compared in milliconfidence, not as `f32`, for the reason
-    // `EXTRACTED_FLOOR_MILLIS` above records: an edge persisted at HIGH reads
-    // back from SQLite as 0.89999997, so a `>= 0.9` float comparison would
-    // silently stop counting every unique-global call as wiring on a store
-    // round trip while counting it in-process.
-    edge.edge_kind == EdgeKind::Imports
-        || confidence_millis(edge.confidence.0) >= EXTRACTED_FLOOR_MILLIS
+    edge_kind == EdgeKind::Imports || confidence_millis(confidence) >= EXTRACTED_FLOOR_MILLIS
+}
+
+fn is_wiring_evidence(edge: &ResolvedEdge) -> bool {
+    is_wiring_evidence_parts(edge.edge_kind, edge.confidence.0)
 }
 
 /// Whether this file sits in a Go package something imports.

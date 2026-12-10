@@ -2,8 +2,9 @@ use super::{
     append_kinds, append_languages, append_narrowing, append_paths, checked_min_confidence,
     checked_span, decode_stored_outcome, distinct_kinds, fts_match_query, literal_predicate,
     lock_conn, refusal, sqlite_limit, stored_symbol_from_row, CallersPage, DeadPage, EdgeSide,
-    FileEdges, IndexedFiles, KeywordNarrowing, LiteralPage, PathRanks, SearchNarrowing, SearchPage,
-    Store, StoredEdge, StoredFile, StoredLiteral, StoredSymbol, FTS_ORD_SQL, FTS_PAYLOAD_SQL,
+    FileEdges, GraphCoreFileRow, GraphCoreSnapshot, GraphCoreSnapshotRead, GraphCoreSymbolRow,
+    IndexedFiles, KeywordNarrowing, LiteralPage, PathRanks, SearchNarrowing, SearchPage, Store,
+    StoredEdge, StoredFile, StoredLiteral, StoredSymbol, FTS_ORD_SQL, FTS_PAYLOAD_SQL,
     LITERAL_SITES,
 };
 use crate::edge_index::{EdgeOrder, GenerationEdges, GenerationEdgesBuilder};
@@ -787,6 +788,181 @@ impl Store {
             extractions.push(extraction);
         }
         Ok(Some(extractions))
+    }
+
+    /// Look up a cached typed graph core for `generation_id`.
+    ///
+    /// Returns `None` if no entry is cached, if the cached entry belongs to a
+    /// different generation, or if the cached type does not match `T`.
+    pub fn cached_graph_core<T: Send + Sync + 'static>(
+        &self,
+        generation_id: u32,
+    ) -> Option<std::sync::Arc<T>> {
+        let cache = self.graph_core_cache.lock().ok()?;
+        let (cached_gen, cached_arc) = cache.as_ref()?;
+        if *cached_gen != generation_id {
+            return None;
+        }
+        std::sync::Arc::clone(cached_arc).downcast::<T>().ok()
+    }
+
+    /// Store a typed graph core keyed by `generation_id`, evicting any prior
+    /// generation's entry so at most one generation is retained per `Store`.
+    pub fn store_cached_graph_core<T: Send + Sync + 'static>(
+        &self,
+        generation_id: u32,
+        value: std::sync::Arc<T>,
+    ) {
+        if let Ok(mut cache) = self.graph_core_cache.lock() {
+            *cache = Some((generation_id, value));
+        }
+    }
+
+    /// Read all files, lightweight route/wiring metadata, `payload_nodes`, and
+    /// analysis summary for the latest generation in a single consistent
+    /// snapshot, checking `stop` before each extraction decode and periodically
+    /// during symbol reads.
+    ///
+    /// Unlike [`Self::latest_extractions_until`], this skips deserializing
+    /// `symbols`, `calls`, `imports`, `exports`, and `literals` from
+    /// `extraction_json` while still validating the JSON structure and reading
+    /// symbol rows directly from `payload_nodes`.
+    pub fn latest_graph_core_snapshot_until(
+        &self,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<GraphCoreSnapshotRead> {
+        #[derive(serde::Deserialize)]
+        struct ExtractionRouteMeta {
+            #[serde(default)]
+            routes: Vec<devmap_extract::model::ExtractedRoute>,
+            #[serde(default)]
+            wiring: Vec<devmap_extract::model::WiringAnnotation>,
+        }
+
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(GraphCoreSnapshotRead::NoGeneration);
+        };
+
+        let mut file_stmt = snapshot.prepare(
+            "SELECT r.payload_id, p.path, f.language, f.content_hash,
+                    f.parse_outcome_json, f.engine_json, f.extraction_json
+             FROM generations g
+             JOIN file_rows r
+               ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+             JOIN file_payloads f ON f.payload_id = r.payload_id
+             JOIN paths p ON p.id = r.file_id
+             WHERE g.id = ?1
+             ORDER BY p.path",
+        )?;
+        let mut file_rows = file_stmt.query(params![gen])?;
+        let mut files = Vec::new();
+        while let Some(row) = file_rows.next()? {
+            if stop() {
+                return Ok(GraphCoreSnapshotRead::Stopped);
+            }
+            let payload_id: i64 = row.get(0)?;
+            let path: String = row.get(1)?;
+            let language: String = row.get(2)?;
+            let content_hash = row.get::<_, i64>(3)? as u64;
+            let outcome_raw: String = row.get(4)?;
+            let engine_raw: String = row.get(5)?;
+            let (parse_outcome, engine) = decode_stored_outcome(&path, &outcome_raw, &engine_raw)?;
+            let json = crate::payload_codec::decode_value(row.get_ref(6)?, &path)?;
+            let meta: ExtractionRouteMeta = serde_json::from_str(&json).map_err(|error| {
+                refusal(format!("stored extraction for {path} is invalid: {error}"))
+            })?;
+            files.push(GraphCoreFileRow {
+                payload_id,
+                path,
+                language,
+                content_hash,
+                parse_outcome,
+                engine,
+                routes: meta.routes,
+                wiring: meta.wiring,
+            });
+        }
+        drop(file_rows);
+        drop(file_stmt);
+
+        if stop() {
+            return Ok(GraphCoreSnapshotRead::Stopped);
+        }
+
+        let mut sym_stmt = snapshot.prepare(
+            "SELECT r.payload_id, n.name, n.qualified_name, n.kind,
+                    n.span_start, n.span_end, n.is_exported
+             FROM generations g
+             JOIN file_rows r
+               ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+             JOIN payload_nodes n ON n.payload_id = r.payload_id
+             WHERE g.id = ?1",
+        )?;
+        let mut sym_rows = sym_stmt.query(params![gen])?;
+        let mut symbols = Vec::new();
+        let mut sym_count = 0usize;
+        while let Some(row) = sym_rows.next()? {
+            sym_count += 1;
+            if sym_count.is_multiple_of(4096) && stop() {
+                return Ok(GraphCoreSnapshotRead::Stopped);
+            }
+            let payload_id: i64 = row.get(0)?;
+            let name: String = row.get(1)?;
+            let qualified_name: String = row.get(2)?;
+            let kind: String = row.get(3)?;
+            let (span_start, span_end) =
+                checked_span(&qualified_name, &name, row.get(4)?, row.get(5)?)?;
+            let is_exported = row.get::<_, i64>(6)? != 0;
+            symbols.push(GraphCoreSymbolRow {
+                payload_id,
+                name,
+                qualified_name,
+                kind,
+                span_start,
+                span_end,
+                is_exported,
+            });
+        }
+        drop(sym_rows);
+        drop(sym_stmt);
+
+        if stop() {
+            return Ok(GraphCoreSnapshotRead::Stopped);
+        }
+
+        let raw_analysis: Option<String> = snapshot
+            .query_row(
+                "SELECT analysis_json FROM generations WHERE id = ?1",
+                params![gen],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw_analysis) = raw_analysis else {
+            return Ok(GraphCoreSnapshotRead::NoGeneration);
+        };
+        let mut analysis: devmap_analyze::model::AnalysisSummary =
+            serde_json::from_str(&raw_analysis).map_err(|error| {
+                refusal(format!("stored generation analysis is invalid: {error}"))
+            })?;
+        if analysis.discovery_refused_files.is_some() {
+            let refused: usize = snapshot.query_row(
+                "SELECT COUNT(*) FROM generation_coverage_gaps
+                 WHERE generation_id = ?1 AND gap = ?2",
+                params![gen, crate::GAP_DISCOVERY_REFUSED],
+                |row| row.get::<_, i64>(0).map(|count| count as usize),
+            )?;
+            analysis.discovery_refused_files = Some(refused);
+        }
+        let repo_root = self.generation_repo_root_in(&snapshot, gen)?;
+
+        Ok(GraphCoreSnapshotRead::Loaded(Box::new(GraphCoreSnapshot {
+            generation_id: gen,
+            repo_root,
+            analysis,
+            files,
+            symbols,
+        })))
     }
 
     /// One file's stored extraction, or `None` when the latest generation does

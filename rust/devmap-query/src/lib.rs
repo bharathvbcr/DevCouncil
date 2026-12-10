@@ -22,6 +22,7 @@ pub mod evidence;
 pub mod export;
 pub mod federate;
 pub mod freshness;
+pub mod graph_core;
 pub mod guides;
 pub mod host;
 pub mod hygiene;
@@ -72,7 +73,8 @@ pub use doc_drift::{DocDriftFinding, DocDriftReport, DriftKind};
 pub use engine::{
     budget_take, clone_group_tokens, clone_path_scope, graph_core_for_store,
     graph_core_for_store_cancellable, is_test_path, link_candidates, parse_clone_kind,
-    resolved_edge_from_stored, traversal_starts, traversed_resolution_edges, workspace_search,
+    resolved_edge_from_stored, traversal_starts, traversed_resolution_edges,
+    typed_graph_core_for_store, typed_graph_core_for_store_cancellable, workspace_search,
     InvalidParameter, PathOutsideRepoRoot, QueryEngine, StoreQueryEngine, BYTES_PER_TOKEN,
     EVIDENCE_TEST_BUDGET_SHARE, EVIDENCE_TEST_DEPTH, MAX_NEIGHBOR_TARGETS, MAX_TOKEN_BUDGET,
     MAX_TRAVERSAL_DEPTH, PREVIEW_CALLER_MIN_CONFIDENCE,
@@ -85,6 +87,10 @@ pub use federate::{
     FederatedHitKind, FederatedImpactHit, FederatedImpactReport, FederatedRepoSpec,
     FederatedRepoStatus, FederatedStatusReport, FederatedWorkspaceManifest, Freshness,
     OpenedWorkspace, RootConfinement, WorkspaceBound, DEFAULT_FEDERATE_LIMIT, MAX_FEDERATE_LIMIT,
+};
+pub use graph_core::{
+    GraphAnalysisOverlay, GraphEdge, GraphFile, GraphMiddleware, GraphNode, GraphRouteExtras,
+    LazyLineResolver, StrId, StringPool, TypedGraphCore,
 };
 pub use lean_tcb::{
     analyze_lean_tcb, audit_lean_tcb_tree, audit_lean_tcb_tree_with_mode, LeanKernelMode,

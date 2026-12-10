@@ -75,7 +75,11 @@ fn special_source_child() {
             max_files: if mode == "handlers" { 1 } else { 10 },
             ..Default::default()
         };
-        let result = route_map(&root, &value, &budget);
+        let result = route_map(
+            &root,
+            &devmap_query::TypedGraphCore::from_value(&value),
+            &budget,
+        );
         assert_eq!(result["scan"]["complete"], false);
         assert_eq!(result["routes"][0]["handler_keys_available"], false);
     }
@@ -87,7 +91,7 @@ fn failed_reads_count_toward_the_attempt_budget() {
     let root = fixture("attempts");
     let result = route_map(
         &root,
-        &graph(&["a.ts", "b.ts", "c.ts"]),
+        &devmap_query::TypedGraphCore::from_value(&graph(&["a.ts", "b.ts", "c.ts"])),
         &ScanBudget {
             max_files: 1,
             ..Default::default()
@@ -111,14 +115,22 @@ fn source_paths_cannot_leave_the_repository() {
         "alias.ts",
         base.join("outside.ts").to_str().unwrap(),
     ] {
-        let result = route_map(&root, &graph(&[path]), &ScanBudget::default());
+        let result = route_map(
+            &root,
+            &devmap_query::TypedGraphCore::from_value(&graph(&[path])),
+            &ScanBudget::default(),
+        );
         assert_eq!(result["scan"]["sites_found"], 0, "{path}");
         assert_eq!(result["scan"]["files_unreadable"], 1, "{path}");
         assert_eq!(result["scan"]["complete"], false);
     }
     fs::write(root.join("normal.ts"), "fetch('/inside')\n").unwrap();
     std::os::unix::fs::symlink("normal.ts", root.join("inside.ts")).unwrap();
-    let result = route_map(&root, &graph(&["inside.ts"]), &ScanBudget::default());
+    let result = route_map(
+        &root,
+        &devmap_query::TypedGraphCore::from_value(&graph(&["inside.ts"])),
+        &ScanBudget::default(),
+    );
     assert_eq!(result["scan"]["sites_found"], 1);
     assert_eq!(result["scan"]["complete"], true);
     fs::remove_dir_all(base).unwrap();
@@ -129,7 +141,11 @@ fn unavailable_handler_source_is_not_a_shape_mismatch() {
     let root = fixture("shape");
     fs::write(root.join("client.ts"), "const res = await fetch('/example');\nconst data = await res.json();\nconsole.log(data.name);\n").unwrap();
     let value = json!({"nodes":[{"id":"client","path":"client.ts","kind":"file"},{"id":"handler","path":"missing.ts","kind":"function","line":1}],"edges":[{"kind":"routes_to","source":"GET /example","target":"handler"}]});
-    let result = route_map(&root, &value, &ScanBudget::default());
+    let result = route_map(
+        &root,
+        &devmap_query::TypedGraphCore::from_value(&value),
+        &ScanBudget::default(),
+    );
     let shape = shape_check_over(&result, None);
     assert_eq!(shape["checks"][0]["mismatch"], false);
     assert_eq!(shape["checks"][0]["verdict"], "handler_source_unavailable");
@@ -229,7 +245,11 @@ fn source_cache_and_handler_work_have_reported_aggregate_limits() {
         fs::write(root.join(path), &text).unwrap();
     }
     let value = graph(&paths.iter().map(String::as_str).collect::<Vec<_>>());
-    let mapped = route_map(&root, &value, &ScanBudget::default());
+    let mapped = route_map(
+        &root,
+        &devmap_query::TypedGraphCore::from_value(&value),
+        &ScanBudget::default(),
+    );
     assert_eq!(mapped["scan"]["files_read"], 64);
     assert_eq!(mapped["scan"]["files_skipped_budget"], 1);
     assert_eq!(
@@ -241,7 +261,11 @@ fn source_cache_and_handler_work_have_reported_aggregate_limits() {
         "nodes":(1..=65).map(|line|json!({"id":format!("h{line}"),"path":"source00.py","kind":"function","line":line,"end_line":line})).collect::<Vec<_>>(),
         "edges":(1..=65).map(|line|json!({"kind":"routes_to","source":format!("GET /route{line}"),"target":format!("h{line}")})).collect::<Vec<_>>()
     });
-    let mapped = route_map(&root, &value, &ScanBudget::default());
+    let mapped = route_map(
+        &root,
+        &devmap_query::TypedGraphCore::from_value(&value),
+        &ScanBudget::default(),
+    );
     assert_eq!(mapped["scan"]["files_read"], 1);
     assert_eq!(mapped["scan"]["handler_sources_unavailable"], 1);
     assert_eq!(mapped["scan"]["complete"], false);

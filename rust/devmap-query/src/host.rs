@@ -234,7 +234,8 @@ pub trait ArtifactProvider {
     }
 
     fn code_graph_payload(&self, options: &VizOptions) -> Result<Value, ArtifactError> {
-        Ok(build_payload(&self.read_code_graph()?, options))
+        let graph = crate::TypedGraphCore::from_value(&self.read_code_graph()?);
+        Ok(build_payload(&graph, options))
     }
 
     fn repo_map_payload(&self) -> Result<Value, ArtifactError> {
@@ -242,7 +243,8 @@ pub trait ArtifactProvider {
     }
 
     fn code_graph_html(&self, options: &VizOptions) -> Result<String, ArtifactError> {
-        Ok(render_html(&self.read_code_graph()?, options))
+        let graph = crate::TypedGraphCore::from_value(&self.read_code_graph()?);
+        Ok(render_html(&graph, options))
     }
 
     fn repo_map_html(&self) -> Result<String, ArtifactError> {

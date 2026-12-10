@@ -1,8 +1,5 @@
 use std::path::PathBuf;
 
-use devmap_query::{resolved_edge_from_stored, FreshnessInfo, StampedFreshness};
-use devmap_store::Store;
-
 use crate::cli::{default_root_hint, root_parser, Cli};
 use crate::output::{emit_json, open_for_read};
 use crate::write_stdout;
@@ -23,7 +20,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         anyhow::bail!("--json cannot be combined with --out -: choose a JSON receipt with an output file, or raw GraphML on stdout");
     }
     let store = open_for_read(cli)?.require_plain()?;
-    let graph = graph_value_for_read(&store, &cli.db())?;
+    let graph = devmap_query::graph_core_for_store(&store)?;
     let gen_id = store.latest_generation_id()?.unwrap_or(0);
     let (xml, report) = devmap_query::export::export_graphml(&graph);
 
@@ -92,48 +89,4 @@ matched another node's id",
         }
     }
     Ok(())
-}
-
-/// The graph model, read from the store, for a surface that only wants to look.
-///
-/// One owner for `html` and `cypher`: both project the same value the artifact
-/// writer builds, so a picture and a query cannot describe different
-/// generations — and neither pays to parse a 20 MB `code_graph.json` back off
-/// disk to answer.
-///
-/// The freshness stamps are the store's own and are deliberately not computed
-/// here. These surfaces describe the generation, not the working tree, and
-/// digesting the tree would make rendering a picture cost a full rehash.
-pub(crate) fn graph_value_for_read(
-    store: &Store,
-    db: &std::path::Path,
-) -> anyhow::Result<serde_json::Value> {
-    let gen_id = store
-        .latest_generation_id()?
-        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
-    let extractions = store.latest_extractions()?;
-    let analysis = store
-        .latest_analysis()?
-        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
-    let edges = store
-        .latest_edges(0.0)?
-        .into_iter()
-        .map(resolved_edge_from_stored)
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let freshness = FreshnessInfo {
-        head_sha: store
-            .latest_generation_head()?
-            .unwrap_or_else(|| devmap_store::UNAVAILABLE_HEAD.to_string()),
-        generation_id: gen_id,
-        pending_count: store.status(&db.display().to_string())?.pending_count,
-        stamped: StampedFreshness::default(),
-    };
-    let repo_root = store.latest_repo_root()?;
-    devmap_query::build_code_graph_value(
-        &extractions,
-        &analysis,
-        &edges,
-        &freshness,
-        repo_root.as_deref(),
-    )
 }

@@ -4469,69 +4469,91 @@ pub fn resolved_edge_from_stored(edge: StoredEdge) -> anyhow::Result<ResolvedEdg
     stored_edge_to_resolved(edge)
 }
 
-/// The latest generation's graph core — nodes, edges and route nodes — read
-/// from the store, for the views that walk the whole graph: `routes`,
-/// `shape-check`, `api-impact` and `cypher`.
+/// The latest generation's compact, string-interned graph core — nodes, edges,
+/// route nodes, and lightweight analysis overlay — cached per `generation_id`
+/// on `Store`.
 ///
-/// The artifact's `nodes` and `edges` and none of its panels — no `git log`,
-/// no intel, no dead-code list, no freshness; `build_graph_core_value` says
-/// what building the whole artifact cost these views. One owner, so the CLI
-/// and the MCP server answer those questions from the same graph. Every edge
-/// is read (`min_confidence` 0): the views report each edge's own confidence
-/// rather than pre-filtering it away.
-pub fn graph_core_for_store(store: &Store) -> anyhow::Result<serde_json::Value> {
-    graph_core_for_store_cancellable(store, &Cancel::new())
+/// Replaces the uncached `serde_json::Value` graph DOM for `cypher`, `routes`,
+/// `shape-check`, `api-impact`, `export`, and `html`. Subsequent calls against
+/// the same generation return the cached `Arc<TypedGraphCore>` without touching
+/// SQLite or reading source files from disk.
+pub fn graph_core_for_store(
+    store: &Store,
+) -> anyhow::Result<std::sync::Arc<crate::TypedGraphCore>> {
+    typed_graph_core_for_store_cancellable(store, &Cancel::new())
 }
 
 /// [`graph_core_for_store`], stopped when `cancel` is tripped.
-///
-/// Every read here is the whole generation — every extraction payload decoded,
-/// every edge converted — so a caller that has stopped waiting is consulted
-/// before each read, between decoded rows, and through the edge conversion,
-/// rather than after all of it.
 pub fn graph_core_for_store_cancellable(
     store: &Store,
     cancel: &Cancel,
-) -> anyhow::Result<serde_json::Value> {
-    cancel.check()?;
-    store
-        .latest_generation_id()?
-        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
-    let extractions = latest_extractions_cancellable(store, cancel)?;
-    cancel.check()?;
-    let analysis = store
-        .latest_analysis()?
-        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
-    cancel.check()?;
-    let edges = store
-        .latest_edges(0.0)?
-        .into_iter()
-        .enumerate()
-        .map(|(index, edge)| {
-            cancel.check_every(index + 1)?;
-            resolved_edge_from_stored(edge)
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    cancel.check()?;
-    let repo_root = store.latest_repo_root()?;
-    Ok(crate::build_graph_core_value(
-        &extractions,
-        &analysis,
-        &edges,
-        repo_root.as_deref(),
-    ))
+) -> anyhow::Result<std::sync::Arc<crate::TypedGraphCore>> {
+    typed_graph_core_for_store_cancellable(store, cancel)
 }
 
-/// Every extraction of the latest generation, abandoned between rows once
-/// `cancel` is tripped. The decode holds the store's connection, so stopping
-/// between rows is what hands it back to the next query.
+/// Alias for [`graph_core_for_store`].
+pub fn typed_graph_core_for_store(
+    store: &Store,
+) -> anyhow::Result<std::sync::Arc<crate::TypedGraphCore>> {
+    typed_graph_core_for_store_cancellable(store, &Cancel::new())
+}
+
+/// Load or reuse the generation-cached [`crate::TypedGraphCore`], observing
+/// `cancel` before and during cache population so a timed-out or cancelled
+/// request aborts promptly without poisoning the cache.
+pub fn typed_graph_core_for_store_cancellable(
+    store: &Store,
+    cancel: &Cancel,
+) -> anyhow::Result<std::sync::Arc<crate::TypedGraphCore>> {
+    cancel.check()?;
+    let current = store
+        .latest_generation_id()?
+        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
+    if let Some(cached) = store.cached_graph_core::<crate::TypedGraphCore>(current) {
+        return Ok(cached);
+    }
+
+    for attempt in 0..2 {
+        let snapshot =
+            match store.latest_graph_core_snapshot_until(&mut || cancel.check().is_err())? {
+                devmap_store::GraphCoreSnapshotRead::Loaded(snapshot) => *snapshot,
+                devmap_store::GraphCoreSnapshotRead::NoGeneration => {
+                    anyhow::bail!("no committed generation: run `devmap build` first");
+                }
+                devmap_store::GraphCoreSnapshotRead::Stopped => {
+                    return Err(anyhow::Error::new(crate::cancel::QueryCancelled));
+                }
+            };
+        cancel.check()?;
+        let Some((edges_gen, edges)) = store.generation_edges_with_id()? else {
+            anyhow::bail!("no committed generation: run `devmap build` first");
+        };
+        if edges_gen != snapshot.generation_id && attempt == 0 {
+            continue;
+        }
+        cancel.check()?;
+        let loaded_gen = snapshot.generation_id;
+        let core = std::sync::Arc::new(crate::TypedGraphCore::from_snapshot_and_edges(
+            snapshot, &edges, cancel,
+        )?);
+        cancel.check()?;
+        store.store_cached_graph_core(loaded_gen, std::sync::Arc::clone(&core));
+        return Ok(core);
+    }
+
+    anyhow::bail!("concurrent generation commit prevented consistent graph core snapshot; retry")
+}
+
+/// Every extraction of the latest generation, stopping between rows when
+/// `cancel` trips.
 fn latest_extractions_cancellable(
     store: &Store,
     cancel: &Cancel,
-) -> anyhow::Result<Vec<Extraction>> {
-    store
-        .latest_extractions_until(&mut || cancel.check().is_err())?
-        .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))
+) -> anyhow::Result<Vec<devmap_extract::model::Extraction>> {
+    match store.latest_extractions_until(&mut || cancel.check().is_err())? {
+        Some(extractions) => Ok(extractions),
+        None => Err(anyhow::Error::new(crate::cancel::QueryCancelled)),
+    }
 }
 
 fn stored_edge_to_resolved(edge: StoredEdge) -> anyhow::Result<ResolvedEdge> {

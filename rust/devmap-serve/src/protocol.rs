@@ -1990,17 +1990,18 @@ pub(crate) fn dispatch_with_stacked(
         IpcCommand::Routes { filter, budget } => {
             let root = route_scan_root(store)?;
             let graph = devmap_query::graph_core_for_store_cancellable(store, cancel)?;
-            let mut mapped =
-                devmap_query::api_routes::route_map(&root, &graph, &route_scan_budget(cancel));
+            let mut mapped = devmap_query::api_routes::route_map_filtered(
+                &root,
+                &graph,
+                &route_scan_budget(cancel),
+                filter.as_deref(),
+            );
             // A scan the caller abandoned says so in `scan.cancelled`, but the
             // dispatcher's contract is the engine arms': a cancelled request
             // answers with `QueryCancelled`, never a value that could be read
             // as a finished route map. A cancel that arrives after a complete
             // scan returns `QueryCancelled` too, on purpose: the caller is gone.
             cancel.check()?;
-            if let Some(filter) = filter.as_deref() {
-                devmap_query::api_routes::retain_matching_routes(&mut mapped, filter);
-            }
             devmap_query::api_routes::budget_routes(&mut mapped, budget);
             Ok(mapped)
         }
@@ -2667,7 +2668,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("a.ts"), "export const a = 1;\n").unwrap();
-        let graph = json!({"nodes": [{"path": "a.ts"}]});
+        let graph = devmap_query::TypedGraphCore::from_value(&json!({"nodes": [{"path": "a.ts"}]}));
 
         let cancel = devmap_query::Cancel::new();
         let live =

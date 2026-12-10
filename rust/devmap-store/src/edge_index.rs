@@ -624,7 +624,7 @@ impl GenerationEdgesBuilder {
     /// [`GenerationEdges::analysis`]. A hand-built index in a test passes
     /// `None`, which is the truth for one.
     pub fn finish(self, analysis: Option<AnalysisDisclosure>, order: EdgeOrder) -> GenerationEdges {
-        self.finish_with(analysis, order, None)
+        self.finish_with(analysis, order, false)
     }
 
     /// [`Self::finish`], decoding `generation_edges.resolution` instead of
@@ -643,23 +643,22 @@ impl GenerationEdgesBuilder {
     ) -> Result<GenerationEdges, UnknownResolutionKind> {
         // The whole refusal happens here, before anything is built: a label
         // this binary cannot read is not a partially-decoded index.
-        let mut kinds = Vec::with_capacity(self.text.resolution_labels.len());
         for label in &self.text.resolution_labels {
-            kinds.push(resolution_kind_from_stored(label)?);
+            resolution_kind_from_stored(label)?;
         }
-        Ok(self.finish_with(analysis, order, Some(kinds)))
+        Ok(self.finish_with(analysis, order, true))
     }
 
-    /// `stored_kinds` is `Some` when the caller wants the row's own label read
-    /// back, `None` when every tier is to be reconstructed. One body, because
-    /// the two answers differ in exactly one expression and everything else —
-    /// the ranking, the ordering, the adjacency, the honesty count — has to be
-    /// identical or the two paths are two indexes.
+    /// `read_stored_resolutions` is `true` when the caller wants the row's own
+    /// label read back, `false` when every tier is to be reconstructed. One
+    /// body, because the two answers differ in exactly one expression and
+    /// everything else — the ranking, the ordering, the adjacency, the honesty
+    /// count — has to be identical or the two paths are two indexes.
     fn finish_with(
         mut self,
         analysis: Option<AnalysisDisclosure>,
         order: EdgeOrder,
-        stored_kinds: Option<Vec<StoredResolutionKind>>,
+        read_stored_resolutions: bool,
     ) -> GenerationEdges {
         // Ids are `u32`. A generation with more edges than that cannot be
         // addressed, and answering over a silently truncated prefix would be a
@@ -670,6 +669,18 @@ impl GenerationEdgesBuilder {
             "a generation with more than u32::MAX edges cannot be indexed"
         );
         self.rank_by_bytes();
+        // Decode stored resolution kinds *after* `rank_by_bytes` so each rank
+        // in `self.resolution` indexes the byte-sorted label it actually names.
+        let stored_kinds: Option<Vec<StoredResolutionKind>> = read_stored_resolutions.then(|| {
+            self.text
+                .resolution_labels
+                .iter()
+                .map(|label| {
+                    resolution_kind_from_stored(label)
+                        .expect("resolution labels validated before finish_with")
+                })
+                .collect()
+        });
         // The symbol map is rebuilt over the byte-ordered table: interning
         // filled it with first-seen ranks, which are no longer the ranks the
         // columns hold.

@@ -1675,6 +1675,68 @@ impl FileLiveness {
 /// absent by construction rather than by omission: their `target_symbol` names
 /// something *else*, and the caller filters on `target_symbol == file_path`
 /// before consulting this list.
+/// Parts-based form of [`Extraction::is_parse_failure`] for callers that have
+/// already read `parse_outcome` and `engine` without decoding a full
+/// `Extraction`.
+pub fn is_parse_failure_for_parts(parse_outcome: &ParseOutcome, engine: &ExtractionEngine) -> bool {
+    matches!(parse_outcome, ParseOutcome::Failed { .. })
+        && !matches!(engine, ExtractionEngine::NotApplicable { .. })
+}
+
+/// Parts-based form of [`Extraction::file_liveness`] for callers that have
+/// already read `file_path`, `language`, and `wiring` without decoding a full
+/// `Extraction`.
+pub fn file_liveness_for_parts(
+    file_path: &str,
+    language: &str,
+    wiring: &[WiringAnnotation],
+) -> FileLiveness {
+    if let Some(reason) = crate::languages::non_code_path_reason(file_path) {
+        return FileLiveness::NotCode { reason };
+    }
+    match crate::languages::liveness_unit_for_language(language) {
+        crate::languages::LivenessUnit::Data => {
+            return FileLiveness::NotCode {
+                // `expect` over a fallback string: `Data` is the one unit
+                // that has a reason, and a silent default here would put a
+                // blank cell in the published histogram.
+                reason: crate::languages::LivenessUnit::Data
+                    .not_code_reason()
+                    .expect("the data unit declares a reason"),
+            };
+        }
+        crate::languages::LivenessUnit::Directory => {
+            return FileLiveness::Exempt {
+                kind: WiringKind::DirectoryUnit,
+                reason: format!(
+                    "`{}` is the unit of use for {}, and no statement names one file in it",
+                    file_path
+                        .replace('\\', "/")
+                        .rsplit_once('/')
+                        .map(|(directory, _)| directory.to_string())
+                        .unwrap_or_else(|| ".".to_string()),
+                    language
+                ),
+            };
+        }
+        crate::languages::LivenessUnit::Module => {}
+    }
+    // By declared precedence, not by the order the rules happened to push.
+    // See [`FILE_SCOPED_EXEMPT_KINDS`].
+    for kind in FILE_SCOPED_EXEMPT_KINDS {
+        if let Some(annotation) = wiring
+            .iter()
+            .find(|a| a.kind == *kind && a.target_symbol == file_path)
+        {
+            return FileLiveness::Exempt {
+                kind: annotation.kind,
+                reason: annotation.details.clone(),
+            };
+        }
+    }
+    FileLiveness::Candidate
+}
+
 const FILE_SCOPED_EXEMPT_KINDS: &[WiringKind] = &[
     // An explicit human declaration outranks every static inference.
     WiringKind::AllowUnwired,
@@ -2916,8 +2978,7 @@ impl Extraction {
     /// parsed the file and reported error ranges, which is a weaker and much
     /// more common claim, tracked separately.
     pub fn is_parse_failure(&self) -> bool {
-        matches!(self.parse_outcome, ParseOutcome::Failed { .. })
-            && !matches!(self.engine, ExtractionEngine::NotApplicable { .. })
+        is_parse_failure_for_parts(&self.parse_outcome, &self.engine)
     }
 
     /// Whether this file was refused because it ran out of parse budget, as
@@ -3001,51 +3062,7 @@ impl Extraction {
     /// entirely; reading either as a claim about the annotated file would
     /// exempt every module that lazily imports anything.
     pub fn file_liveness(&self) -> FileLiveness {
-        if let Some(reason) = crate::languages::non_code_path_reason(&self.file_path) {
-            return FileLiveness::NotCode { reason };
-        }
-        match crate::languages::liveness_unit_for_language(&self.language) {
-            crate::languages::LivenessUnit::Data => {
-                return FileLiveness::NotCode {
-                    // `expect` over a fallback string: `Data` is the one unit
-                    // that has a reason, and a silent default here would put a
-                    // blank cell in the published histogram.
-                    reason: crate::languages::LivenessUnit::Data
-                        .not_code_reason()
-                        .expect("the data unit declares a reason"),
-                };
-            }
-            crate::languages::LivenessUnit::Directory => {
-                return FileLiveness::Exempt {
-                    kind: WiringKind::DirectoryUnit,
-                    reason: format!(
-                        "`{}` is the unit of use for {}, and no statement names one file in it",
-                        self.file_path
-                            .replace('\\', "/")
-                            .rsplit_once('/')
-                            .map(|(directory, _)| directory.to_string())
-                            .unwrap_or_else(|| ".".to_string()),
-                        self.language
-                    ),
-                };
-            }
-            crate::languages::LivenessUnit::Module => {}
-        }
-        // By declared precedence, not by the order the rules happened to push.
-        // See [`FILE_SCOPED_EXEMPT_KINDS`].
-        for kind in FILE_SCOPED_EXEMPT_KINDS {
-            if let Some(annotation) = self
-                .wiring
-                .iter()
-                .find(|a| a.kind == *kind && a.target_symbol == self.file_path)
-            {
-                return FileLiveness::Exempt {
-                    kind: annotation.kind,
-                    reason: annotation.details.clone(),
-                };
-            }
-        }
-        FileLiveness::Candidate
+        file_liveness_for_parts(&self.file_path, &self.language, &self.wiring)
     }
 
     /// What the extractor could observe **in this file**, as opposed to in a

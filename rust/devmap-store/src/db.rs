@@ -797,6 +797,13 @@ pub struct Store {
     /// The index is unfiltered; `min_confidence` is applied per request against
     /// the same rounding rule the SQL used, so the answer is unchanged.
     edge_index: Mutex<Option<(u32, std::sync::Arc<GenerationEdges>)>>,
+    /// The latest generation's compact typed graph core, keyed by generation id.
+    ///
+    /// Type-erased behind `Arc<dyn Any + Send + Sync>` because `TypedGraphCore`
+    /// lives in `devmap-query`, which depends on `devmap-store`. At most one
+    /// generation is retained per open `Store`; committing a newer generation
+    /// replaces and drops the previous entry automatically.
+    graph_core_cache: Mutex<Option<(u32, std::sync::Arc<dyn std::any::Any + Send + Sync>)>>,
     /// `(generation, node_count, edge_count)` for the generation last asked
     /// about.
     ///
@@ -1963,6 +1970,51 @@ pub struct StoredFile {
     pub content_hash: u64,
     pub parse_outcome: ParseOutcome,
     pub engine: ExtractionEngine,
+}
+
+/// One indexed file's lightweight metadata for building `TypedGraphCore`
+/// without deserializing full `Extraction` symbol/call/import/export lists.
+#[derive(Debug, Clone)]
+pub struct GraphCoreFileRow {
+    pub payload_id: i64,
+    pub path: String,
+    pub language: String,
+    pub content_hash: u64,
+    pub parse_outcome: ParseOutcome,
+    pub engine: devmap_extract::model::ExtractionEngine,
+    pub routes: Vec<ExtractedRoute>,
+    pub wiring: Vec<WiringAnnotation>,
+}
+
+/// One symbol row read directly from `payload_nodes` for `TypedGraphCore`.
+#[derive(Debug, Clone)]
+pub struct GraphCoreSymbolRow {
+    pub payload_id: i64,
+    pub name: String,
+    pub qualified_name: String,
+    pub kind: String,
+    pub span_start: usize,
+    pub span_end: usize,
+    pub is_exported: bool,
+}
+
+/// A single-snapshot read of all file, route, symbol, and analysis data for one
+/// generation, ready to assemble into `TypedGraphCore`.
+#[derive(Debug, Clone)]
+pub struct GraphCoreSnapshot {
+    pub generation_id: u32,
+    pub repo_root: Option<String>,
+    pub analysis: AnalysisSummary,
+    pub files: Vec<GraphCoreFileRow>,
+    pub symbols: Vec<GraphCoreSymbolRow>,
+}
+
+/// Outcome of [`Store::latest_graph_core_snapshot_until`].
+#[derive(Debug)]
+pub enum GraphCoreSnapshotRead {
+    Loaded(Box<GraphCoreSnapshot>),
+    NoGeneration,
+    Stopped,
 }
 
 #[derive(Debug, Clone, Default)]

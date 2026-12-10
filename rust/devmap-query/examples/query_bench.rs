@@ -414,15 +414,12 @@ fn graph_views(corpus: &Corpus) -> anyhow::Result<()> {
     let (cold, warm, graph) = measure_store(corpus, WARM_SLOW, |store| {
         devmap_query::graph_core_for_store(store)
     })?;
-    let node_count = graph["nodes"].as_array().map_or(0, Vec::len);
+    let node_count = graph.nodes.len();
     report(
         "graph_core_for_store",
         cold,
         &warm,
-        format!(
-            "{node_count} nodes, {} edges",
-            graph["edges"].as_array().map_or(0, Vec::len)
-        ),
+        format!("{node_count} nodes, {} edges", graph.edges.len()),
     );
 
     let store = corpus.open()?;

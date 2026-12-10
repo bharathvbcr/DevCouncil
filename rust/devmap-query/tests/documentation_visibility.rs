@@ -24,7 +24,7 @@ fn documentation_visibility_classifies_files_and_owned_symbols_without_dropping_
     let nodes: Vec<_> = cases.iter().enumerate().map(|(i, (path, language, _))|
         json!({"id": format!("n{i}"), "path": path, "kind": "file", "language": language})
     ).collect();
-    let graph = json!({"nodes": nodes, "edges": []});
+    let graph = devmap_query::TypedGraphCore::from_value(&json!({"nodes": nodes, "edges": []}));
     let payload = build_payload(&graph, &VizOptions::default());
     assert_eq!(payload["nodes"].as_array().unwrap().len(), cases.len());
     for (i, (path, _, expected)) in cases.iter().enumerate() {
@@ -37,12 +37,12 @@ fn documentation_visibility_classifies_files_and_owned_symbols_without_dropping_
         assert_eq!(node["documentation"], json!(expected), "{path}");
     }
     let symbols = build_payload(
-        &json!({"nodes": [
+        &devmap_query::TypedGraphCore::from_value(&json!({"nodes": [
         {"id":"docs\\guide.MD::heading", "path":"docs\\guide.MD", "kind":"heading"},
         {"id":"note", "kind":"note"},
         {"id":"doc", "kind":"doc"},
         {"id":"fn", "path":"notes/editor.ts", "kind":"function"}
-    ], "edges":[]}),
+    ], "edges":[]})),
         &VizOptions {
             symbols: true,
             ..VizOptions::default()
