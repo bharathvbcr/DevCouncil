@@ -5,19 +5,21 @@
 //! store; a failure to log never fails the call, because an agent's answer
 //! matters more than our telemetry.
 //!
-//! Path: `<store-dir>/sessions/live.jsonl`.
+//! Path: `<store-dir>/sessions/active/<session_stem>.jsonl` (with
+//! `<store-dir>/sessions/active/unattributed.jsonl` as fallback and legacy
+//! `<store-dir>/sessions/live.jsonl` still readable during migration).
 
 #[cfg(test)]
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use devmap_extract::safe_fs::SafeFile;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 
-/// Directory that holds the live log and the rotated session reports.
+/// Directory that holds active ledgers and rotated session reports.
 pub fn sessions_dir(db_path: &Path) -> PathBuf {
     db_path
         .parent()
@@ -25,8 +27,46 @@ pub fn sessions_dir(db_path: &Path) -> PathBuf {
         .join("sessions")
 }
 
+/// Legacy shared live log path, retained for backward-compatible migration.
 pub fn live_log_path(db_path: &Path) -> PathBuf {
     sessions_dir(db_path).join("live.jsonl")
+}
+
+/// Directory holding per-session active ledgers and active-session registrations.
+pub fn active_dir(db_path: &Path) -> PathBuf {
+    sessions_dir(db_path).join("active")
+}
+
+/// Active ledger path for a specific session.
+pub fn active_ledger_path(db_path: &Path, session_id: &str) -> PathBuf {
+    active_dir(db_path).join(format!("{}.jsonl", session_file_stem(session_id)))
+}
+
+/// Fallback active ledger for queries that could not be attributed to one session.
+pub fn unattributed_log_path(db_path: &Path) -> PathBuf {
+    active_dir(db_path).join(UNATTRIBUTED_LOG_NAME)
+}
+
+/// Active-session registration file for a specific session.
+pub fn active_registry_path(db_path: &Path, session_id: &str) -> PathBuf {
+    active_dir(db_path).join(format!(
+        "{ACTIVE_REGISTRY_PREFIX}{}.json",
+        session_file_stem(session_id)
+    ))
+}
+
+/// Resolve the store anchor file (`devmap.sqlite` or stacked worktree
+/// `stack_lease.json`) beside `db_path`. Returns `None` when neither exists so
+/// an unresolved slot never creates telemetry directories.
+pub fn store_anchor_path(db_path: &Path) -> Option<PathBuf> {
+    if db_path.as_os_str().is_empty() {
+        return None;
+    }
+    if db_path.is_file() {
+        return Some(db_path.to_path_buf());
+    }
+    let lease = db_path.parent()?.join("stack_lease.json");
+    lease.is_file().then_some(lease)
 }
 
 /// Honesty flags extracted from a tool result.
@@ -162,8 +202,241 @@ pub fn attribution_seen(db_path: &Path) -> bool {
 }
 
 /// Whether this session has made at least one DevMap query against the store.
+///
+/// O(1) `stat`-only check: inspects the session's `queried/` marker and
+/// per-session active ledger metadata without scanning ledger contents.
 pub fn session_has_queried(db_path: &Path, session_id: &str) -> bool {
-    normalize_session_id(session_id).is_some_and(|id| queried_marker(db_path, &id).is_file())
+    normalize_session_id(session_id).is_some_and(|id| {
+        queried_marker(db_path, &id).is_file() || active_ledger_has_content(db_path, &id)
+    })
+}
+
+fn active_ledger_has_content(db_path: &Path, session_id: &str) -> bool {
+    let path = active_ledger_path(db_path, session_id);
+    std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file() && meta.len() > 0)
+}
+
+/// Prefix for active-session registry entries under `sessions/active/`.
+const ACTIVE_REGISTRY_PREFIX: &str = "reg.";
+/// Fallback ledger filename under `sessions/active/`.
+const UNATTRIBUTED_LOG_NAME: &str = "unattributed.jsonl";
+/// Temporary prefix used when atomically claiming an active ledger for rotation.
+const CLAIM_PREFIX: &str = ".claim.";
+
+/// Maximum concurrent active session registrations retained under `sessions/active/`.
+pub const MAX_ACTIVE_SESSIONS: usize = 64;
+/// Total byte cap across all files in `sessions/active/`.
+pub const MAX_ACTIVE_DIR_BYTES: u64 = 64 * 1024 * 1024;
+/// Age after which an unended session registration or active ledger is pruned.
+pub const STALE_SESSION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Maximum size of a single active-session registration JSON file.
+const MAX_REGISTRY_BYTES: u64 = 4096;
+
+fn is_stale(modified: SystemTime, ttl: Duration) -> bool {
+    SystemTime::now()
+        .duration_since(modified)
+        .is_ok_and(|age| age > ttl)
+}
+
+/// Register an active session in `sessions/active/reg.<stem>.json`.
+///
+/// Only writes beside an existing store (`devmap.sqlite` or `stack_lease.json`),
+/// enforces safe_fs symlink checks, prunes stale entries, and caps the registry.
+pub fn register_active_session(
+    db_path: &Path,
+    session_id: &str,
+    host: &str,
+) -> std::io::Result<()> {
+    use devmap_extract::safe_fs::{Access, Creation};
+    let Some(id) = normalize_session_id(session_id) else {
+        return Ok(());
+    };
+    let Some(anchor) = store_anchor_path(db_path) else {
+        return Ok(());
+    };
+    devmap_extract::safe_fs::inspect_regular(&anchor)?;
+    prune_stale_active(db_path, STALE_SESSION_TTL);
+
+    let now = now_ms();
+    let payload = json!({
+        "session_id": id,
+        "host": host,
+        "started_ms": now,
+        "last_seen_ms": now,
+    });
+    let bytes = serde_json::to_vec(&payload)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let path = active_registry_path(db_path, &id);
+    let mut file = SafeFile::open(&path, Access::ReadWrite, Creation::IfMissing)?;
+    file.rewrite(&bytes)?;
+    prune_oldest(
+        &active_dir(db_path),
+        ACTIVE_REGISTRY_PREFIX,
+        MAX_ACTIVE_SESSIONS,
+    );
+    Ok(())
+}
+
+/// Remove an active session registration on `SessionEnd`.
+pub fn unregister_active_session(db_path: &Path, session_id: &str) -> std::io::Result<bool> {
+    use devmap_extract::safe_fs::PinnedDir;
+    let Some(id) = normalize_session_id(session_id) else {
+        return Ok(false);
+    };
+    let dir = match PinnedDir::open(&active_dir(db_path), false) {
+        Ok(dir) => dir,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let name = format!("{ACTIVE_REGISTRY_PREFIX}{}.json", session_file_stem(&id));
+    match dir.remove_child(std::ffi::OsStr::new(&name)) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// O(1) `stat` check for whether `session_id` has an active registration file.
+pub fn is_active_session_registered(db_path: &Path, session_id: &str) -> bool {
+    normalize_session_id(session_id).is_some_and(|id| {
+        let path = active_registry_path(db_path, &id);
+        std::fs::symlink_metadata(&path).is_ok_and(|meta| {
+            meta.file_type().is_file()
+                && meta
+                    .modified()
+                    .ok()
+                    .is_none_or(|modified| !is_stale(modified, STALE_SESSION_TTL))
+        })
+    })
+}
+
+/// Resolve the single non-stale active session token for `db_path`.
+///
+/// Returns `Some(session_id)` if and only if exactly one non-stale active
+/// session is registered for this store; returns `None` when zero or multiple
+/// sessions are active so overlapping sessions never cross-attribute queries.
+pub fn resolve_active_session(db_path: &Path) -> Option<String> {
+    use devmap_extract::safe_fs::{Access, Creation, PinnedDir};
+    let dir = PinnedDir::open(&active_dir(db_path), false).ok()?;
+    let entries = std::fs::read_dir(dir.path()).ok()?;
+    let mut active: Vec<std::ffi::OsString> = Vec::new();
+    for entry in entries.take(MAX_PRUNE_SCAN).flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(ACTIVE_REGISTRY_PREFIX) || !name_str.ends_with(".json") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if meta
+            .modified()
+            .ok()
+            .is_some_and(|modified| is_stale(modified, STALE_SESSION_TTL))
+        {
+            continue;
+        }
+        active.push(name);
+        if active.len() > 1 {
+            return None;
+        }
+    }
+    let only = active.pop()?;
+    let mut file = dir.open_file(&only, Access::Read, Creation::Never).ok()?;
+    let text = file.read_text(MAX_REGISTRY_BYTES).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    value
+        .get("session_id")
+        .and_then(Value::as_str)
+        .and_then(normalize_session_id)
+}
+
+/// Read-only count of non-stale registered active sessions for `db_path`.
+pub fn active_session_count(db_path: &Path) -> usize {
+    use devmap_extract::safe_fs::PinnedDir;
+    let Ok(dir) = PinnedDir::open(&active_dir(db_path), false) else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(dir.path()) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for entry in entries.take(MAX_PRUNE_SCAN).flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(ACTIVE_REGISTRY_PREFIX) || !name_str.ends_with(".json") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_file()
+            && meta
+                .modified()
+                .ok()
+                .is_none_or(|modified| !is_stale(modified, STALE_SESSION_TTL))
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Prune stale active-session registrations and orphaned active ledgers whose
+/// `SessionEnd` never ran (for example, after a host crash).
+pub fn prune_stale_active(db_path: &Path, ttl: Duration) {
+    use devmap_extract::safe_fs::PinnedDir;
+    let Ok(dir) = PinnedDir::open(&active_dir(db_path), false) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir.path()) else {
+        return;
+    };
+    for entry in entries.take(MAX_PRUNE_SCAN).flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let eligible = (name_str.starts_with(ACTIVE_REGISTRY_PREFIX)
+            && name_str.ends_with(".json"))
+            || (name_str.ends_with(".jsonl") && name_str != UNATTRIBUTED_LOG_NAME)
+            || name_str.starts_with(CLAIM_PREFIX);
+        if !eligible {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta
+            .modified()
+            .ok()
+            .is_some_and(|modified| is_stale(modified, ttl))
+        {
+            let _ = dir.remove_child(&name);
+        }
+    }
+}
+
+fn active_dir_total_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.take(MAX_PRUNE_SCAN).flatten() {
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
 }
 
 /// Record that `session_id` has queried. Idempotent; exclusive creation makes
@@ -273,7 +546,19 @@ pub fn append_query_from(
         None if origin == Some(ORIGIN_CLI) => (Value::Null, Value::Null, Value::Null),
         None => (json!(false), Value::Null, json!(false)),
     };
-    let session_id = session_id.and_then(normalize_session_id);
+    // Only log beside a store that actually exists (either standalone
+    // `devmap.sqlite` or a stacked worktree `stack_lease.json`). An unresolved
+    // slot's preview path was `store_path(cwd)`, which under a host launched
+    // from `$HOME` created `~/.devmap/.../sessions/`.
+    let Some(anchor) = store_anchor_path(db_path) else {
+        return;
+    };
+    // Resolve host-agnostic session attribution: explicit session ID wins; when
+    // absent (CLI subshells or non-Claude hosts), bind to the repository's
+    // single active session if unambiguous, otherwise stay unattributed.
+    let session_id = session_id
+        .and_then(normalize_session_id)
+        .or_else(|| resolve_active_session(db_path));
     let mut record = json!({
         "ts_ms": now_ms(),
         "session_id": session_id,
@@ -292,25 +577,39 @@ pub fn append_query_from(
     let Ok(line) = serde_json::to_string(&record) else {
         return;
     };
-    // Only log beside a store that actually exists. An unresolved slot's
-    // preview path was `store_path(cwd)`, which under a host launched from
-    // `$HOME` created `~/.devmap/.../sessions/live.jsonl`.
-    if !db_path.is_file() {
-        return;
-    }
+    let target_path = match &session_id {
+        Some(id) => active_ledger_path(db_path, id),
+        None => unattributed_log_path(db_path),
+    };
     let result = (|| -> std::io::Result<()> {
         use devmap_extract::safe_fs::{Access, Creation, SafeFile};
-        // Inspect the raw database ancestry too: a linked state directory must
-        // not become permission to create telemetry in its target. Inspected,
-        // not opened: this runs after every query against a store this process
-        // holds open, and closing a handle on it releases the connection's
-        // SQLite locks — see `safe_fs::inspect_regular`.
-        devmap_extract::safe_fs::inspect_regular(db_path)?;
-        let mut file =
-            SafeFile::open(&live_log_path(db_path), Access::Append, Creation::IfMissing)?;
-        if line.len() > MAX_ROW_BYTES
-            || file.metadata()?.len().saturating_add(line.len() as u64 + 1) > MAX_SESSION_BYTES
-        {
+        // Inspect the raw store anchor ancestry too: a linked state directory
+        // must not become permission to create telemetry in its target.
+        // Inspected, not opened: this runs after every query against a store
+        // this process holds open, and closing a handle on it releases the
+        // connection's SQLite locks — see `safe_fs::inspect_regular`.
+        devmap_extract::safe_fs::inspect_regular(&anchor)?;
+        let active = active_dir(db_path);
+        let row_bytes = line.len() as u64 + 1;
+        if line.len() > MAX_ROW_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "session log row exceeds MAX_ROW_BYTES",
+            ));
+        }
+        let mut dir_bytes = active_dir_total_bytes(&active);
+        if dir_bytes.saturating_add(row_bytes) > MAX_ACTIVE_DIR_BYTES {
+            prune_stale_active(db_path, STALE_SESSION_TTL);
+            dir_bytes = active_dir_total_bytes(&active);
+            if dir_bytes.saturating_add(row_bytes) > MAX_ACTIVE_DIR_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "active session log directory limit reached; finish or rotate sessions",
+                ));
+            }
+        }
+        let mut file = SafeFile::open(&target_path, Access::Append, Creation::IfMissing)?;
+        if file.metadata()?.len().saturating_add(row_bytes) > MAX_SESSION_BYTES {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "session log limit reached; finish or rotate the session",
@@ -507,21 +806,59 @@ fn find_flag(value: &Value, key: &str, depth: u8) -> Option<Value> {
     }
 }
 
-/// Load the live log as parsed records. Missing file is an empty session.
+/// Load all unrotated live logs (legacy `live.jsonl` plus `sessions/active/*.jsonl`)
+/// as parsed records. Missing files yield an empty ledger.
 ///
 /// Unreadable lines are reported in [`Ledger::malformed`], not returned as an
 /// error: see [`parse_jsonl`] for why one torn record must not cost the whole
 /// session.
 pub fn read_live(db_path: &Path) -> std::io::Result<Ledger<Map<String, Value>>> {
-    read_log(db_path, "live.jsonl")
+    let mut combined = read_single_log_path(&live_log_path(db_path))?;
+    let active = active_dir(db_path);
+    if let Ok(pinned) = devmap_extract::safe_fs::PinnedDir::open(&active, false) {
+        let mut files: Vec<(bool, String)> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(pinned.path()) {
+            for entry in entries.take(MAX_PRUNE_SCAN).flatten() {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if !name_str.ends_with(".jsonl") || name_str.starts_with(CLAIM_PREFIX) {
+                    continue;
+                }
+                let is_unattributed = name_str == UNATTRIBUTED_LOG_NAME;
+                files.push((is_unattributed, name_str.to_string()));
+            }
+        }
+        // Named session ledgers before `unattributed.jsonl`, deterministic by name,
+        // then stably sorted by `ts_ms` so chronological order is preserved.
+        files.sort();
+        for (_, name) in files {
+            let ledger = read_single_log_path(&active.join(&name))?;
+            combined.records.extend(ledger.records);
+            combined.malformed = combined.malformed.saturating_add(ledger.malformed);
+        }
+    }
+    combined
+        .records
+        .sort_by_key(|row| row.get("ts_ms").and_then(Value::as_u64).unwrap_or(0));
+    Ok(combined)
 }
 
-/// Load a log in the session directory by file name (`live.jsonl`, or a
-/// rotated `<stamp>.jsonl` a report has claimed). A missing file is empty.
-pub fn read_log(db_path: &Path, file_name: &str) -> std::io::Result<Ledger<Map<String, Value>>> {
+/// Load a specific session's active ledger. Missing file is an empty ledger.
+pub fn read_active_ledger(
+    db_path: &Path,
+    session_id: &str,
+) -> std::io::Result<Ledger<Map<String, Value>>> {
+    let Some(id) = normalize_session_id(session_id) else {
+        return Ok(Ledger::default());
+    };
+    read_single_log_path(&active_ledger_path(db_path, &id))
+}
+
+fn read_single_log_path(path: &Path) -> std::io::Result<Ledger<Map<String, Value>>> {
     use devmap_extract::safe_fs::{Access, Creation};
-    let path = sessions_dir(db_path).join(file_name);
-    let mut file = match SafeFile::open(&path, Access::Read, Creation::Never) {
+    let mut file = match SafeFile::open(path, Access::Read, Creation::Never) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Ledger::default()),
         Err(error) => return Err(error),
@@ -530,46 +867,87 @@ pub fn read_log(db_path: &Path, file_name: &str) -> std::io::Result<Ledger<Map<S
     Ok(parse_jsonl(&text))
 }
 
-/// Read-only check for whether the live query log is too full to be sure of
-/// taking the next row.
-///
-/// The appender refuses a row that would carry the log past
-/// [`MAX_SESSION_BYTES`], so the log stops short of the cap and never reaches
-/// it: the warning fires once there is no longer room for a row of
-/// [`MAX_ROW_BYTES`], which is when queries can start going unrecorded.
-///
-/// Opens through [`SafeFile`] without creating directories or files and without
-/// following symlinks. Missing, linked, or unreadable paths return `None` so
-/// `status` and `doctor` never create files or fail on telemetry state.
-pub fn live_log_cap_warning(db_path: &Path) -> Option<String> {
-    use devmap_extract::safe_fs::{Access, Creation};
-    let path = live_log_path(db_path);
-    let file = SafeFile::open(&path, Access::Read, Creation::Never).ok()?;
-    let len = file.metadata().ok()?.len();
-    (len.saturating_add(MAX_ROW_BYTES as u64 + 1) > MAX_SESSION_BYTES).then(|| {
-        format!(
-            "session query log {} is at {len} bytes, within one row of its \
-             {MAX_SESSION_BYTES}-byte cap, so new queries may go unrecorded; \
-             run `devmap session-report` to rotate it",
-            path.display()
-        )
-    })
+/// Load a log in the session directory by file name (`live.jsonl`, or a
+/// rotated `<stamp>.jsonl` a report has claimed). A missing file is empty.
+pub fn read_log(db_path: &Path, file_name: &str) -> std::io::Result<Ledger<Map<String, Value>>> {
+    if file_name == "live.jsonl" {
+        return read_live(db_path);
+    }
+    read_single_log_path(&sessions_dir(db_path).join(file_name))
 }
 
-/// Rotate within the checked session directory. Only a missing log is a no-op.
-pub fn rotate_live(db_path: &Path, stamp: &str) -> std::io::Result<bool> {
-    use devmap_extract::safe_fs::{through_a_racing_rename, Access, Creation, PinnedDir};
-    let directory = match PinnedDir::open(&sessions_dir(db_path), false) {
-        Ok(directory) => directory,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    // Both checks open a name a concurrent report may be renaming this
-    // instant. On Windows an open that meets a rename in flight is refused
-    // (os error 32), which overlapping SessionEnd reports turned into a failed
-    // report; it is waited out, and a log a racer claimed reads as NotFound.
+/// Read-only check for whether any live query log (legacy `live.jsonl` or any
+/// active ledger under `sessions/active/`) is too full to be sure of taking the
+/// next row.
+///
+/// The appender refuses a row that would carry a ledger past
+/// [`MAX_SESSION_BYTES`] or the active directory past [`MAX_ACTIVE_DIR_BYTES`].
+/// Opens through [`SafeFile`] / [`PinnedDir`] without creating directories or
+/// files and without following symlinks. Missing, linked, or unreadable paths
+/// return `None` so `status` and `doctor` never create files or fail on
+/// telemetry state.
+pub fn live_log_cap_warning(db_path: &Path) -> Option<String> {
+    use devmap_extract::safe_fs::{Access, Creation, PinnedDir};
+    let path = live_log_path(db_path);
+    if let Ok(file) = SafeFile::open(&path, Access::Read, Creation::Never) {
+        if let Ok(meta) = file.metadata() {
+            let len = meta.len();
+            if len.saturating_add(MAX_ROW_BYTES as u64 + 1) > MAX_SESSION_BYTES {
+                return Some(format!(
+                    "session query log {} is at {len} bytes, within one row of its \
+                     {MAX_SESSION_BYTES}-byte cap, so new queries may go unrecorded; \
+                     run `devmap session-report` to rotate it",
+                    path.display()
+                ));
+            }
+        }
+    }
+    let active = active_dir(db_path);
+    let pinned = PinnedDir::open(&active, false).ok()?;
+    let entries = std::fs::read_dir(pinned.path()).ok()?;
+    let mut total_bytes = 0u64;
+    for entry in entries.take(MAX_PRUNE_SCAN).flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if let Ok(file) = pinned.open_file(&name, Access::Read, Creation::Never) {
+            if let Ok(meta) = file.metadata() {
+                let len = meta.len();
+                total_bytes = total_bytes.saturating_add(len);
+                if name_str.ends_with(".jsonl")
+                    && !name_str.starts_with(CLAIM_PREFIX)
+                    && len.saturating_add(MAX_ROW_BYTES as u64 + 1) > MAX_SESSION_BYTES
+                {
+                    let ledger_path = active.join(name_str);
+                    return Some(format!(
+                        "session query log {} is at {len} bytes, within one row of its \
+                         {MAX_SESSION_BYTES}-byte cap, so new queries may go unrecorded; \
+                         run `devmap session-report` to rotate it",
+                        ledger_path.display()
+                    ));
+                }
+            }
+        }
+    }
+    if total_bytes.saturating_add(MAX_ROW_BYTES as u64 + 1) > MAX_ACTIVE_DIR_BYTES {
+        return Some(format!(
+            "active session log directory {} is at {total_bytes} bytes, within one row of its \
+             {MAX_ACTIVE_DIR_BYTES}-byte cap, so new queries may go unrecorded; \
+             run `devmap session-report` to rotate active sessions",
+            active.display()
+        ));
+    }
+    None
+}
+
+fn claim_legacy_live(
+    sessions: &devmap_extract::safe_fs::PinnedDir,
+    dest_name: &str,
+) -> std::io::Result<bool> {
+    use devmap_extract::safe_fs::{through_a_racing_rename, Access, Creation};
     match through_a_racing_rename(|| {
-        directory.open_file(
+        sessions.open_file(
             std::ffi::OsStr::new("live.jsonl"),
             Access::Read,
             Creation::Never,
@@ -579,25 +957,180 @@ pub fn rotate_live(db_path: &Path, stamp: &str) -> std::io::Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     }
-    let name = format!("{stamp}.jsonl");
     match through_a_racing_rename(|| {
-        directory.open_file(std::ffi::OsStr::new(&name), Access::Read, Creation::Never)
+        sessions.open_file(
+            std::ffi::OsStr::new(dest_name),
+            Access::Read,
+            Creation::Never,
+        )
     }) {
         Ok(file) => file.require_owned()?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    // rename_child validates both names as single path components.
-    // The log can be claimed by a concurrent report between the check above
-    // and this rename; losing that race is "nothing left to rotate".
-    match directory.rename_child(
+    match sessions.rename_child(
         std::ffi::OsStr::new("live.jsonl"),
-        std::ffi::OsStr::new(&name),
+        std::ffi::OsStr::new(dest_name),
     ) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+fn claim_active_file(
+    sessions: &devmap_extract::safe_fs::PinnedDir,
+    active: &devmap_extract::safe_fs::PinnedDir,
+    source_name: &str,
+    dest_name: &str,
+) -> std::io::Result<bool> {
+    use devmap_extract::safe_fs::{through_a_racing_rename, Access, Creation};
+    match through_a_racing_rename(|| {
+        active.open_file(
+            std::ffi::OsStr::new(source_name),
+            Access::Read,
+            Creation::Never,
+        )
+    }) {
+        Ok(file) => file.require_owned()?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    // Atomically claim inside `active/` first so at most one concurrent
+    // `session-report` can win the file.
+    let claim_name = format!("{CLAIM_PREFIX}{dest_name}");
+    match active.rename_child(
+        std::ffi::OsStr::new(source_name),
+        std::ffi::OsStr::new(&claim_name),
+    ) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    // Move the claimed file up into `sessions/<dest_name>`. Both directories
+    // are already pinned (verified non-symlink and owned).
+    let claimed_path = active.path().join(&claim_name);
+    let dest_path = sessions.path().join(dest_name);
+    match std::fs::rename(&claimed_path, &dest_path) {
+        Ok(()) => Ok(true),
+        Err(error) => {
+            let _ = active.rename_child(
+                std::ffi::OsStr::new(&claim_name),
+                std::ffi::OsStr::new(source_name),
+            );
+            Err(error)
+        }
+    }
+}
+
+/// Rotate the ending session's active ledger (or unowned ledgers when
+/// `session_id` is `None`) into `sessions/<stamp>*.jsonl`.
+///
+/// - When `session_id` is `Some(id)`: rotates ONLY `sessions/active/<stem>.jsonl`
+///   and any unrotated legacy `sessions/live.jsonl` (for first post-upgrade
+///   migration). All other active sessions under `sessions/active/` are left
+///   untouched.
+/// - When `session_id` is `None`: rotates legacy `sessions/live.jsonl`,
+///   `sessions/active/unattributed.jsonl`, and any `sessions/active/*.jsonl`
+///   without a live active-session registration.
+///
+/// Returns the rotated file names inside `sessions/`.
+pub fn rotate_session_ledgers(
+    db_path: &Path,
+    session_id: Option<&str>,
+    stamp: &str,
+) -> std::io::Result<Vec<String>> {
+    use devmap_extract::safe_fs::PinnedDir;
+    let sessions = match PinnedDir::open(&sessions_dir(db_path), false) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let active = match PinnedDir::open(&active_dir(db_path), false) {
+        Ok(directory) => Some(directory),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let mut claimed: Vec<String> = Vec::new();
+    let next_dest = |claimed_count: usize| {
+        if claimed_count == 0 {
+            format!("{stamp}.jsonl")
+        } else {
+            format!("{stamp}.{claimed_count}.jsonl")
+        }
+    };
+
+    if let Some(id) = session_id.and_then(normalize_session_id) {
+        if let Some(active_dir) = &active {
+            let source = format!("{}.jsonl", session_file_stem(&id));
+            let dest = next_dest(claimed.len());
+            if claim_active_file(&sessions, active_dir, &source, &dest)? {
+                claimed.push(dest);
+            }
+        }
+        // Backward-compatible migration: claim any unrotated legacy `live.jsonl`.
+        let legacy_dest = if claimed.is_empty() {
+            format!("{stamp}.jsonl")
+        } else {
+            format!("{stamp}.legacy.jsonl")
+        };
+        if claim_legacy_live(&sessions, &legacy_dest)? {
+            claimed.push(legacy_dest);
+        }
+        return Ok(claimed);
+    }
+
+    // `session_id` is None: drain legacy `live.jsonl`, `unattributed.jsonl`,
+    // and any active ledgers that do not belong to a currently registered
+    // active session.
+    let dest = next_dest(claimed.len());
+    if claim_legacy_live(&sessions, &dest)? {
+        claimed.push(dest);
+    }
+    if let Some(active_dir) = &active {
+        let mut registered_stems = std::collections::HashSet::new();
+        let mut candidates: Vec<String> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(active_dir.path()) {
+            for entry in entries.take(MAX_PRUNE_SCAN).flatten() {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if let Some(rest) = name_str
+                    .strip_prefix(ACTIVE_REGISTRY_PREFIX)
+                    .and_then(|s| s.strip_suffix(".json"))
+                {
+                    let stale = entry
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .is_some_and(|modified| is_stale(modified, STALE_SESSION_TTL));
+                    if !stale {
+                        registered_stems.insert(rest.to_string());
+                    }
+                } else if name_str.ends_with(".jsonl") && !name_str.starts_with(CLAIM_PREFIX) {
+                    candidates.push(name_str.to_string());
+                }
+            }
+        }
+        candidates.sort();
+        for source in candidates {
+            let stem = source.strip_suffix(".jsonl").unwrap_or(&source);
+            if source != UNATTRIBUTED_LOG_NAME && registered_stems.contains(stem) {
+                continue;
+            }
+            let dest = next_dest(claimed.len());
+            if claim_active_file(&sessions, active_dir, &source, &dest)? {
+                claimed.push(dest);
+            }
+        }
+    }
+    Ok(claimed)
+}
+
+/// Rotate within the checked session directory. Only a missing log is a no-op.
+pub fn rotate_live(db_path: &Path, stamp: &str) -> std::io::Result<bool> {
+    Ok(!rotate_session_ledgers(db_path, None, stamp)?.is_empty())
 }
 
 #[cfg(test)]
@@ -898,6 +1431,133 @@ mod tests {
             assert_eq!(fs::metadata(&outside).unwrap().len(), 0);
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_sessions_write_separate_ledgers_and_rotate_independently() {
+        let (dir, db) = store_in("per-session");
+        append_query(&db, Some("sess-a"), "devmap_search", None, None, None, 1);
+        append_query(&db, Some("sess-b"), "devmap_impact", None, None, None, 2);
+        append_query(&db, Some("sess-b"), "devmap_explore", None, None, None, 3);
+
+        assert!(active_ledger_path(&db, "sess-a").is_file());
+        assert!(active_ledger_path(&db, "sess-b").is_file());
+        assert!(!live_log_path(&db).exists());
+
+        let claimed_a = rotate_session_ledgers(&db, Some("sess-a"), "stamp-a").unwrap();
+        assert_eq!(claimed_a, vec!["stamp-a.jsonl"]);
+        assert!(!active_ledger_path(&db, "sess-a").exists());
+        assert!(
+            active_ledger_path(&db, "sess-b").is_file(),
+            "ending sess-a must leave sess-b's active ledger untouched"
+        );
+        assert_eq!(read_log(&db, "stamp-a.jsonl").unwrap().records.len(), 1);
+        assert_eq!(read_active_ledger(&db, "sess-b").unwrap().records.len(), 2);
+
+        let claimed_b = rotate_session_ledgers(&db, Some("sess-b"), "stamp-b").unwrap();
+        assert_eq!(claimed_b, vec!["stamp-b.jsonl"]);
+        assert_eq!(read_log(&db, "stamp-b.jsonl").unwrap().records.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_session_registry_binds_single_session_and_falls_back_on_overlap() {
+        let (dir, db) = store_in("registry");
+        register_active_session(&db, "cursor-tok-1", "cursor").unwrap();
+        assert_eq!(active_session_count(&db), 1);
+        assert_eq!(resolve_active_session(&db).as_deref(), Some("cursor-tok-1"));
+
+        // Query without explicit session_id binds to the single active session.
+        append_query_from(
+            Some(ORIGIN_CLI),
+            &db,
+            None,
+            "devmap_search",
+            None,
+            None,
+            None,
+            1,
+        );
+        let rows = read_active_ledger(&db, "cursor-tok-1").unwrap().records;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["session_id"], "cursor-tok-1");
+        assert!(session_has_queried(&db, "cursor-tok-1"));
+
+        // Register a second overlapping session -> unattributed fallback.
+        register_active_session(&db, "codex-tok-2", "codex").unwrap();
+        assert_eq!(active_session_count(&db), 2);
+        assert_eq!(resolve_active_session(&db), None);
+
+        append_query(&db, None, "devmap_explore", None, None, None, 2);
+        assert!(unattributed_log_path(&db).is_file());
+        let unattr = read_single_log_path(&unattributed_log_path(&db))
+            .unwrap()
+            .records;
+        assert_eq!(unattr.len(), 1);
+        assert!(unattr[0]["session_id"].is_null());
+
+        // Unregistering the first session restores single-session binding to the second.
+        assert!(unregister_active_session(&db, "cursor-tok-1").unwrap());
+        assert_eq!(active_session_count(&db), 1);
+        assert_eq!(resolve_active_session(&db).as_deref(), Some("codex-tok-2"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stacked_worktree_with_stack_lease_logs_and_rotates_normally() {
+        let dir =
+            std::env::temp_dir().join(format!("devmap-session-stacked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("devmap.sqlite");
+        fs::write(dir.join("stack_lease.json"), br#"{"base":"../main"}"#).unwrap();
+        assert!(!db.exists());
+        assert!(store_anchor_path(&db).is_some());
+
+        register_active_session(&db, "stacked-sess", "claude").unwrap();
+        append_query(&db, None, "devmap_impact", None, None, None, 5);
+        assert!(active_ledger_path(&db, "stacked-sess").is_file());
+        assert!(session_has_queried(&db, "stacked-sess"));
+
+        let claimed = rotate_session_ledgers(&db, Some("stacked-sess"), "stacked-stamp").unwrap();
+        assert_eq!(claimed, vec!["stacked-stamp.jsonl"]);
+        assert_eq!(
+            read_log(&db, "stacked-stamp.jsonl").unwrap().records.len(),
+            1
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_active_sessions_are_pruned_and_ignored() {
+        let (dir, db) = store_in("stale");
+        register_active_session(&db, "crashed-sess", "codex").unwrap();
+        append_query(
+            &db,
+            Some("crashed-sess"),
+            "devmap_search",
+            None,
+            None,
+            None,
+            1,
+        );
+        // Zero TTL treats existing files as stale immediately.
+        prune_stale_active(&db, Duration::ZERO);
+        assert!(!active_registry_path(&db, "crashed-sess").exists());
+        assert!(!active_ledger_path(&db, "crashed-sess").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_has_queried_checks_active_ledger_without_marker() {
+        let (dir, db) = store_in("ledger-stat");
+        append_query(&db, Some("stat-sess"), "devmap_search", None, None, None, 1);
+        // Remove the queried/ marker: the non-empty active ledger alone proves
+        // the session queried via O(1) stat.
+        fs::remove_dir_all(queried_dir(&db)).unwrap();
+        assert!(session_has_queried(&db, "stat-sess"));
+        assert!(!session_has_queried(&db, "other-sess"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

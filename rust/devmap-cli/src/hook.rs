@@ -222,6 +222,7 @@ fn is_cursor_permission_event(payload: &Value) -> bool {
         "beforeshellexecution",
         "beforemcpexecution",
         "beforetabfileread",
+        "beforesubmitprompt",
         "subagentstart",
     ];
     payload_str(payload, &["hook_event_name", "hookEventName"])
@@ -445,6 +446,7 @@ fn run_hook_inner(
 
     match event {
         HookEvent::SessionStart => {
+            register_session_start_roots(&selection.roots, &payload);
             let stdout = session_start_sync(executable, &selection)?;
             Ok(HookOutcome {
                 exit_code: 0,
@@ -534,16 +536,24 @@ fn run_hook_inner(
             })
         }
         HookEvent::SessionEnd => {
-            // The report names the session that ended. Without this, 73 of 75
-            // recorded reports said `session_id: null` and could never be
-            // joined to the queries that session made.
-            let session = payload_str(&payload, &["session_id", "sessionId"])
-                .and_then(session_log::normalize_session_id);
+            // The report names the session that ended. When the host payload
+            // omits an ID (e.g. non-Claude hosts), resolve the repository's
+            // single active session token from `sessions/active/`.
+            let explicit_session = payload_session_id(&payload);
             let budget_note = detach_roots(
                 executable,
                 &selection.roots,
                 DETACH_BUDGET,
-                |executable, root| detach_session_report(executable, root, session.as_deref()),
+                |executable, root| {
+                    let db = state_dir(root).join("codeintel").join("devmap.sqlite");
+                    let effective = explicit_session
+                        .clone()
+                        .or_else(|| session_log::resolve_active_session(&db));
+                    if let Some(id) = effective.as_deref() {
+                        let _ = session_log::unregister_active_session(&db, id);
+                    }
+                    detach_session_report(executable, root, effective.as_deref())
+                },
             )?;
             Ok(HookOutcome {
                 exit_code: 0,
@@ -1431,10 +1441,12 @@ const MAX_PROMPT_NUDGES: usize = 3;
 /// its sessions to the server, or a server older than attribution).
 fn user_prompt_submit_sync(selection: &RootSelection, payload: &Value) -> Option<Value> {
     let root = selection.roots.first()?;
-    let session = payload_str(payload, &["session_id", "sessionId"])
-        .and_then(session_log::normalize_session_id)?;
     let db = state_dir(root).join("codeintel").join("devmap.sqlite");
-    if !session_log::attribution_seen(&db) || session_log::session_has_queried(&db, &session) {
+    let session =
+        payload_session_id(payload).or_else(|| session_log::resolve_active_session(&db))?;
+    let attribution_active = session_log::attribution_seen(&db)
+        || session_log::is_active_session_registered(&db, &session);
+    if !attribution_active || session_log::session_has_queried(&db, &session) {
         return None;
     }
     let stem = session_log::session_file_stem(&session);
@@ -1481,7 +1493,7 @@ fn pre_tool_use_sync(
     // nothing would leave the agent silent for the rest of the session.
     let refusal = canonical_hook_executable(executable, root, "probe").err();
     let dir = marker_dir(root);
-    let stem = session_marker_stem(payload);
+    let stem = session_marker_stem_for_root(root, payload);
     let marker_name = format!("{MARKER_PREFIX}{stem}");
     if claim_once(&dir, &marker_name) == Claim::Skip {
         return Ok(None);
@@ -2732,8 +2744,8 @@ const MARKER_PREFIX: &str = "nav.";
 /// session identifier falls back to the process id, which nudges once per hook
 /// process — wrong in the harmless direction, where a host that omits the field
 /// gets a few extra lines rather than none at all.
-fn session_marker_stem(payload: &Value) -> String {
-    let raw = payload_str(
+fn payload_session_id(payload: &Value) -> Option<String> {
+    payload_str(
         payload,
         &[
             "conversation_id",
@@ -2744,7 +2756,78 @@ fn session_marker_stem(payload: &Value) -> String {
         ],
     )
     .and_then(session_log::normalize_session_id)
-    .unwrap_or_else(|| format!("anon-{}", std::process::id()));
+}
+
+fn detect_host(payload: &Value) -> &'static str {
+    if is_cursor_payload(payload) {
+        return "cursor";
+    }
+    if let Some(host) = payload_str(payload, &["host", "client"]) {
+        let lower = host.trim().to_ascii_lowercase();
+        if lower.contains("cursor") {
+            return "cursor";
+        }
+        if lower.contains("codex") {
+            return "codex";
+        }
+        if lower.contains("opencode") {
+            return "opencode";
+        }
+        if lower.contains("antigravity") {
+            return "antigravity";
+        }
+        if lower.contains("claude") {
+            return "claude";
+        }
+    }
+    if std::env::var_os(session_log::HOST_SESSION_ENV).is_some()
+        || std::env::var_os("CLAUDE_PROJECT_DIR").is_some()
+    {
+        return "claude";
+    }
+    if std::env::var_os("CURSOR_PROJECT_DIR").is_some() {
+        return "cursor";
+    }
+    "unknown"
+}
+
+fn mint_session_token(host: &str) -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    let now = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format!(
+        "devmap-{host}-{}-{:03}-{}-{}",
+        now.as_secs(),
+        now.subsec_millis(),
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn register_session_start_roots(roots: &[PathBuf], payload: &Value) {
+    let host = detect_host(payload);
+    let token = payload_session_id(payload).unwrap_or_else(|| mint_session_token(host));
+    for root in roots {
+        let db = state_dir(root).join("codeintel").join("devmap.sqlite");
+        let _ = session_log::register_active_session(&db, &token, host);
+    }
+}
+
+fn session_marker_stem_for_root(root: &Path, payload: &Value) -> String {
+    let raw = payload_session_id(payload)
+        .or_else(|| {
+            let db = state_dir(root).join("codeintel").join("devmap.sqlite");
+            session_log::resolve_active_session(&db)
+        })
+        .unwrap_or_else(|| format!("anon-{}", std::process::id()));
+    session_log::session_file_stem(&raw)
+}
+
+#[cfg(test)]
+fn session_marker_stem(payload: &Value) -> String {
+    let raw = payload_session_id(payload).unwrap_or_else(|| format!("anon-{}", std::process::id()));
     session_log::session_file_stem(&raw)
 }
 

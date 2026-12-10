@@ -44,6 +44,9 @@ type doctorReport struct {
 	Blocked    int      `json:"blocked_by_gaps"`
 	NextTask   string   `json:"next_task,omitempty"`
 	Problems   []string `json:"problems,omitempty"`
+	// SessionTelemetry reports read-only DevMap session query rates,
+	// attribution coverage, and missing host hook warnings.
+	SessionTelemetry *sessionTelemetrySummary `json:"session_telemetry,omitempty"`
 	// MCP is present only under --mcp.
 	MCP []mcpProbe `json:"mcp,omitempty"`
 }
@@ -108,6 +111,7 @@ func inspectStore(root string) doctorReport {
 	report := doctorReport{
 		Root: root, WorkbenchDB: gatescfg.DefaultWorkbenchDB(root), DBOrigin: gatescfg.OriginDefault,
 		ConfigPath: snap.ConfigPath, GateMode: snap.VerificationMode,
+		SessionTelemetry: inspectSessionTelemetry(root),
 	}
 	if snap.Error != "" {
 		report.Problems = append(report.Problems, "gate config: "+snap.Error)
@@ -177,6 +181,15 @@ func printDoctor(r doctorReport) {
 			if p.Stderr != "" {
 				console.Printf("               stderr: %s\n", p.Stderr)
 			}
+		}
+	}
+	if t := r.SessionTelemetry; t != nil {
+		if t.RecentSessions > 0 || t.ActiveSessions > 0 {
+			console.Printf("telemetry:    %d recent session(s), %d zero-query (%.0f%%), attribution %.0f%% (%d active)\n",
+				t.RecentSessions, t.ZeroQuerySessions, t.ZeroQueryRate*100, t.AttributionCoverage*100, t.ActiveSessions)
+		}
+		for _, w := range t.Warnings {
+			console.Printf("warning:      %s\n", w)
 		}
 	}
 	for _, p := range r.Problems {

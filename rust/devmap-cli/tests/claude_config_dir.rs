@@ -71,7 +71,7 @@ fn a_seat_profile_with_the_mcp_server_and_no_hooks_is_warned_about() {
     fs::create_dir_all(&decoy).unwrap();
     fs::write(
         decoy.join("settings.json"),
-        r#"{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"/abs/devmap hook session-end"}]}]}}"#,
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/abs/devmap hook session-start"}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"/abs/devmap hook user-prompt-submit"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"/abs/devmap hook session-end"}]}]}}"#,
     )
     .unwrap();
     register_mcp(&home.join(".claude.json"));
@@ -96,7 +96,7 @@ fn a_seat_profile_with_the_mcp_server_and_no_hooks_is_warned_about() {
 #[test]
 fn hooks_in_any_scope_the_profile_loads_clear_the_warning() {
     let cwd = scratch("scopes-cwd");
-    let hooks = r#"{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"/abs/devmap hook session-end"}]}]}}"#;
+    let hooks = r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/abs/devmap hook session-start"}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"/abs/devmap hook user-prompt-submit"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"/abs/devmap hook session-end"}]}]}}"#;
     for place in ["profile", "project", "project-local"] {
         let home = scratch("scopes-home");
         let profile = home.join("profile");
@@ -124,7 +124,7 @@ fn an_enabled_plugin_that_ships_hooks_clears_the_warning() {
     fs::create_dir_all(bundle.join("hooks")).unwrap();
     fs::write(
         bundle.join("hooks/hooks.json"),
-        r#"{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"devmap hook session-end"}]}]}}"#,
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"devmap hook session-start"}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"devmap hook user-prompt-submit"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"devmap hook session-end"}]}]}}"#,
     )
     .unwrap();
     fs::write(bundle.join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
@@ -395,4 +395,68 @@ fn an_enabled_plugin_with_the_old_matcher_is_outdated() {
         text.contains("outdated") && text.contains("hooks.json"),
         "{text}"
     );
+}
+
+#[test]
+fn missing_session_start_or_user_prompt_submit_is_warned_even_with_session_end() {
+    let home = scratch("partial-hooks-home");
+    let cwd = scratch("partial-hooks-cwd");
+    let profile = home.join("profile");
+    register_mcp(&profile.join(".claude.json"));
+    fs::write(
+        profile.join("settings.json"),
+        r#"{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"/abs/devmap hook session-end"}]}]}}"#,
+    )
+    .unwrap();
+
+    let payload = doctor(&home, &cwd, Some(profile.to_str().unwrap()));
+    let text = warning(&payload).expect("missing SessionStart and UserPromptSubmit must warn");
+    assert!(text.contains("SessionStart"), "{text}");
+    assert!(text.contains("UserPromptSubmit"), "{text}");
+    assert!(!text.contains("SessionEnd"), "{text}");
+    assert_eq!(
+        payload["session_telemetry"]["hooks_warning"].as_str(),
+        Some(text.as_str())
+    );
+}
+
+#[test]
+fn codex_and_cursor_missing_hooks_are_warned_and_present_hooks_clear() {
+    let home = scratch("nonclaude-hooks-home");
+    let cwd = scratch("nonclaude-hooks-cwd");
+    fs::create_dir_all(cwd.join(".codex")).unwrap();
+    fs::write(
+        cwd.join(".codex/config.toml"),
+        "[mcp_servers.devmap]\ncommand = \"/abs/devmap\"\nargs = [\"mcp\"]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(cwd.join(".cursor")).unwrap();
+    fs::write(
+        cwd.join(".cursor/mcp.json"),
+        r#"{"mcpServers":{"devmap":{"command":"/abs/devmap","args":["mcp"]}}}"#,
+    )
+    .unwrap();
+
+    let payload = doctor(&home, &cwd, None);
+    let text = warning(&payload).expect("Codex and Cursor without hooks must warn");
+    assert!(text.contains("Codex"), "{text}");
+    assert!(text.contains("Cursor"), "{text}");
+    assert!(text.contains("SessionStart"), "{text}");
+    assert!(text.contains("UserPromptSubmit"), "{text}");
+    assert!(text.contains("SessionEnd"), "{text}");
+
+    // Install required hooks for both Codex and Cursor -> warning clears.
+    fs::create_dir_all(cwd.join(".codex-plugin/hooks")).unwrap();
+    fs::write(
+        cwd.join(".codex-plugin/hooks/hooks.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"devmap hook session-start"}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"devmap hook user-prompt-submit"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"devmap hook session-end"}]}]}}"#,
+    )
+    .unwrap();
+    fs::write(
+        cwd.join(".cursor/hooks.json"),
+        r#"{"hooks":{"sessionStart":[{"command":"devmap hook session-start"}],"sessionEnd":[{"command":"devmap hook session-end"}]}}"#,
+    )
+    .unwrap();
+    let payload_ok = doctor(&home, &cwd, None);
+    assert_eq!(warning(&payload_ok), None, "{payload_ok}");
 }

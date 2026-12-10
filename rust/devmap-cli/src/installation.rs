@@ -1539,29 +1539,58 @@ pub(crate) fn plugin_warning() -> Option<String> {
     (!issues.is_empty()).then(|| issues.join("; "))
 }
 
-/// The active Claude Code profile registers the Dev Map MCP server but loads
-/// no SessionEnd hook.
+/// Installed host profiles that register the Dev Map MCP server but are missing
+/// required lifecycle hooks (`SessionStart`, `UserPromptSubmit`, `SessionEnd`).
 ///
-/// A seat profile pinned with `CLAUDE_CONFIG_DIR` has its own `.claude.json`
-/// and `settings.json`; the MCP queries still land in the store, but no
-/// SessionStart/SessionEnd/PreToolUse hook runs, so sessions never end with a
-/// report. The hook counts when the profile's `settings.json` or the project's
-/// `.claude/settings*.json` names `devmap` under `SessionEnd`, or when the
-/// enabled Dev Map plugin's `hooks/hooks.json` has a `SessionEnd` entry. A document that exists but cannot be read is
-/// reported as unchecked, never as clean.
+/// Checks Claude Code (`CLAUDE_CONFIG_DIR`/`~/.claude`, project `.claude/settings*.json`,
+/// enabled plugin `hooks/hooks.json`), Codex (`.codex/config.toml` / `~/.codex/config.toml`
+/// vs `.codex-plugin/hooks/hooks.json` / `~/.codex/hooks.json`), and Cursor
+/// (`.cursor/mcp.json` / `~/.cursor/mcp.json` vs `.cursor/hooks.json` / `~/.cursor/hooks.json`).
+/// Strictly read-only: never creates files or directories. A document that exists
+/// but cannot be read is reported as unchecked, never as clean.
 pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    let config_dir = claude::claude_config_dir(&home);
-    let global = claude::claude_global_config(&home);
-    let read_json = |path: &Path| -> Result<Option<serde_json::Value>, String> {
-        match integrate::read_host_config(path) {
-            Ok(text) => serde_json::from_str(&text)
-                .map(Some)
-                .map_err(|error| format!("{} is not JSON: {error}", path.display())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(format!("{}: {error}", path.display())),
-        }
-    };
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(w) = claude_profile_hooks_warning(&home, cwd) {
+        warnings.push(w);
+    }
+    if let Some(w) = codex_profile_hooks_warning(&home, cwd) {
+        warnings.push(w);
+    }
+    if let Some(w) = cursor_profile_hooks_warning(&home, cwd) {
+        warnings.push(w);
+    }
+    (!warnings.is_empty()).then(|| warnings.join("; "))
+}
+
+fn read_json_host_config(path: &Path) -> Result<Option<serde_json::Value>, String> {
+    match integrate::read_host_config(path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|error| format!("{} is not JSON: {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+fn json_has_devmap_hook(config: &serde_json::Value, event: &str) -> bool {
+    config
+        .get("hooks")
+        .and_then(|hooks| hooks.get(event))
+        .is_some_and(|hooks| hooks.to_string().contains("devmap"))
+}
+
+fn json_has_plugin_hook(config: &serde_json::Value, event: &str) -> bool {
+    config
+        .get("hooks")
+        .and_then(|hooks| hooks.get(event))
+        .is_some_and(|hooks| !hooks.as_array().is_some_and(Vec::is_empty))
+}
+
+fn claude_profile_hooks_warning(home: &Path, cwd: &Path) -> Option<String> {
+    const REQUIRED: &[&str] = &["SessionStart", "UserPromptSubmit", "SessionEnd"];
+    let config_dir = claude::claude_config_dir(home);
+    let global = claude::claude_global_config(home);
     let registers = |config: &serde_json::Value| {
         let has = |servers: Option<&serde_json::Value>| {
             servers
@@ -1574,7 +1603,7 @@ pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
                 .and_then(|projects| projects.get(cwd.to_str()?))
                 .is_some_and(|project| has(project.get("mcpServers")))
     };
-    match read_json(&global) {
+    match read_json_host_config(&global) {
         Ok(Some(config)) if registers(&config) => {}
         Ok(_) => return None,
         Err(error) => {
@@ -1584,15 +1613,8 @@ pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
             ))
         }
     }
-    // SessionEnd is the hook that writes the report. A profile that runs only
-    // `devmap hook pre-tool-use` still leaves no session record, so any other
-    // devmap hook must not clear the warning.
-    let names_devmap_hook = |config: &serde_json::Value| {
-        config
-            .get("hooks")
-            .and_then(|hooks| hooks.get("SessionEnd"))
-            .is_some_and(|hooks| hooks.to_string().contains("devmap"))
-    };
+
+    let mut covered = std::collections::HashSet::new();
     let project_settings = cwd.join(".claude");
     let settings = [
         config_dir.join("settings.json"),
@@ -1600,9 +1622,15 @@ pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
         project_settings.join("settings.local.json"),
     ];
     for path in &settings {
-        match read_json(path) {
-            Ok(Some(config)) if names_devmap_hook(&config) => return None,
-            Ok(_) => {}
+        match read_json_host_config(path) {
+            Ok(Some(config)) => {
+                for &event in REQUIRED {
+                    if json_has_devmap_hook(&config, event) {
+                        covered.insert(event);
+                    }
+                }
+            }
+            Ok(None) => {}
             Err(error) => {
                 return Some(format!(
                     "cannot read {error}; whether this Claude Code profile loads the Dev Map \
@@ -1611,20 +1639,19 @@ pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
             }
         }
     }
-    let install = claude::claude_plugin_install(&home);
+    let install = claude::claude_plugin_install(home);
     if install.enabled == Some(true) {
         for plugin in &install.loaded {
             let hooks = plugin.dir.join("hooks").join("hooks.json");
-            match read_json(&hooks) {
-                Ok(Some(config))
-                    if config
-                        .get("hooks")
-                        .and_then(|h| h.get("SessionEnd"))
-                        .is_some() =>
-                {
-                    return None
+            match read_json_host_config(&hooks) {
+                Ok(Some(config)) => {
+                    for &event in REQUIRED {
+                        if json_has_plugin_hook(&config, event) {
+                            covered.insert(event);
+                        }
+                    }
                 }
-                Ok(_) => {}
+                Ok(None) => {}
                 Err(error) => {
                     return Some(format!(
                         "cannot read {error}; whether this Claude Code profile loads the Dev Map \
@@ -1634,14 +1661,163 @@ pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
             }
         }
     }
+    let missing: Vec<&str> = REQUIRED
+        .iter()
+        .copied()
+        .filter(|event| !covered.contains(event))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let missing_desc = missing
+        .iter()
+        .map(|event| format!("{event} hook"))
+        .collect::<Vec<_>>()
+        .join(", ");
     Some(format!(
-        "the Claude Code profile at {} registers the Dev Map MCP server ({}) but loads no \
-         Dev Map SessionEnd hook: no `devmap` SessionEnd entry in its settings.json, the \
-         project's .claude/settings*.json, or an enabled Dev Map plugin's hooks.json. Sessions \
-         under this profile never end with a session report; enable the Dev Map \
-         plugin in this profile, or add the `devmap hook <event>` entries to its settings.json",
+        "the Claude Code profile at {} registers the Dev Map MCP server ({}) but is missing \
+         Dev Map {missing_desc}: no matching `devmap` entries in its settings.json, the \
+         project's .claude/settings*.json, or an enabled Dev Map plugin's hooks.json; enable \
+         the Dev Map plugin in this profile, or add the `devmap hook <event>` entries to its \
+         settings.json",
         config_dir.display(),
         global.display()
+    ))
+}
+
+fn codex_profile_hooks_warning(home: &Path, cwd: &Path) -> Option<String> {
+    const REQUIRED: &[&str] = &["SessionStart", "UserPromptSubmit", "SessionEnd"];
+    let configs = [
+        cwd.join(".codex").join("config.toml"),
+        home.join(".codex").join("config.toml"),
+    ];
+    let mut registered = false;
+    for path in &configs {
+        let Ok(text) = integrate::read_host_config(path) else {
+            continue;
+        };
+        if let Ok(doc) = toml::from_str::<toml::Value>(&text) {
+            if doc
+                .get("mcp_servers")
+                .and_then(|s| s.get(claude::MCP_SERVER_NAME))
+                .is_some()
+            {
+                registered = true;
+                break;
+            }
+        }
+    }
+    if !registered {
+        return None;
+    }
+    let mut covered = std::collections::HashSet::new();
+    let hook_files = [
+        cwd.join(".codex-plugin").join("hooks").join("hooks.json"),
+        home.join(".codex").join("hooks.json"),
+    ];
+    for path in &hook_files {
+        match read_json_host_config(path) {
+            Ok(Some(config)) => {
+                for &event in REQUIRED {
+                    if json_has_devmap_hook(&config, event) {
+                        covered.insert(event);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return Some(format!(
+                    "cannot read {error}; whether Codex loads the Dev Map hooks is unchecked"
+                ))
+            }
+        }
+    }
+    let missing: Vec<&str> = REQUIRED
+        .iter()
+        .copied()
+        .filter(|event| !covered.contains(event))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let missing_desc = missing
+        .iter()
+        .map(|event| format!("{event} hook"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "Codex registers the Dev Map MCP server but is missing Dev Map {missing_desc} in \
+         .codex-plugin/hooks/hooks.json or ~/.codex/hooks.json; run `devmap integrate --host codex`"
+    ))
+}
+
+fn cursor_profile_hooks_warning(home: &Path, cwd: &Path) -> Option<String> {
+    // Cursor's prompt hook (`beforeSubmitPrompt`) is a permission hook, so
+    // DevMap only installs `sessionStart` and `sessionEnd` on Cursor.
+    const REQUIRED: &[(&str, &str)] = &[
+        ("sessionStart", "SessionStart"),
+        ("sessionEnd", "SessionEnd"),
+    ];
+    let configs = [
+        cwd.join(".cursor").join("mcp.json"),
+        home.join(".cursor").join("mcp.json"),
+    ];
+    let mut registered = false;
+    for path in &configs {
+        if let Ok(Some(config)) = read_json_host_config(path) {
+            if config
+                .get("mcpServers")
+                .and_then(|s| s.get(claude::MCP_SERVER_NAME))
+                .is_some()
+            {
+                registered = true;
+                break;
+            }
+        }
+    }
+    if !registered {
+        return None;
+    }
+    let mut covered = std::collections::HashSet::new();
+    let hook_files = [
+        cwd.join(".cursor").join("hooks.json"),
+        home.join(".cursor").join("hooks.json"),
+    ];
+    for path in &hook_files {
+        match read_json_host_config(path) {
+            Ok(Some(config)) => {
+                for &(cursor_key, canonical) in REQUIRED {
+                    if json_has_devmap_hook(&config, cursor_key)
+                        || json_has_devmap_hook(&config, canonical)
+                    {
+                        covered.insert(canonical);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return Some(format!(
+                    "cannot read {error}; whether Cursor loads the Dev Map hooks is unchecked"
+                ))
+            }
+        }
+    }
+    let missing: Vec<&str> = REQUIRED
+        .iter()
+        .map(|&(_, canonical)| canonical)
+        .filter(|event| !covered.contains(event))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let missing_desc = missing
+        .iter()
+        .map(|event| format!("{event} hook"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "Cursor registers the Dev Map MCP server but is missing Dev Map {missing_desc} in \
+         .cursor/hooks.json or ~/.cursor/hooks.json; run `devmap integrate --host cursor`"
     ))
 }
 

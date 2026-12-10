@@ -43,6 +43,9 @@ fn doctor_report(
     let binaries = inventory_devmap_binaries(&mut digests)?;
     let skew = binaries_skew_warning(&binaries);
     let mismatches = doctor_edge_confidence_mismatches(db, schema_version);
+    let abs_root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+    let hooks_warning = profile_hooks_warning(&abs_root);
+    let session_telemetry = crate::session::session_telemetry_summary(db, hooks_warning.clone());
     let mut report = serde_json::json!({
         // `null` when nothing was measured; the warning then says why.
         "edge_confidence_mismatches": mismatches.as_ref().ok(),
@@ -57,21 +60,20 @@ fn doctor_report(
         "binaries": binaries,
         "binary_skew_warning": skew,
         "missing_binary_warning": missing_binary_warning(&binaries),
-        "host_command_defect_warning": host_command_defect_warning(
-            &std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf()),
-        ),
+        "host_command_defect_warning": host_command_defect_warning(&abs_root),
         "duplicate_mcp_registration_warning": duplicate_mcp_registration_warning(),
         "stray_state_warning": stray_state_warning(),
         "skills_receipt_warning": skills_receipt_warning(root),
         "plugin_warning": plugin_warning(),
         "plugin_cleanup_note": plugin_cleanup_note(),
-        "profile_hooks_warning": profile_hooks_warning(&std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf())),
-        "post_tool_use_matcher_warning": post_tool_use_matcher_warning(&std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf())),
+        "profile_hooks_warning": hooks_warning,
+        "post_tool_use_matcher_warning": post_tool_use_matcher_warning(&abs_root),
         "stale_server_warning": stale_server_warning(root),
         "hooks_marker_dir_warning": crate::hook::marker_dir_refusal(
             &crate::hook::canonicalize_existing(root).unwrap_or_else(|_| root.to_path_buf()),
         ),
         "session_log_warning": devmap_serve::session_log::live_log_cap_warning(db),
+        "session_telemetry": session_telemetry,
         "mcp_registrations": mcp_registration_inventory(),
         "git": git_report(root),
     });

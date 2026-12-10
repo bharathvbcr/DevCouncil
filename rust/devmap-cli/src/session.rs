@@ -154,7 +154,7 @@ pub fn record_gap(
     Ok(json!({ "recorded": value, "path": path.display().to_string() }))
 }
 
-/// Write a report from the live log (or print the previous one).
+/// Write a report from the ending session's active ledger (or print the previous one).
 pub fn run(
     db: &Path,
     last: bool,
@@ -164,23 +164,24 @@ pub fn run(
     if last {
         return print_last(db, json_out);
     }
-    // The report claims the live log before it reads it: rotation is an atomic
-    // rename, so of several overlapping reports exactly one owns each row.
-    // Reading first and rotating after let two reports count the same rows,
-    // and dropped any row appended between the read and the rename. Claiming
-    // first also retires a log that cannot be summarised (over the read limit,
-    // not UTF-8), which would otherwise stay live forever: the appender refuses
-    // to add to it past the cap and the reader refuses to read it. The rows
-    // keep their own file either way.
+    let session_id = session_id.and_then(session_log::normalize_session_id);
+    if let Some(id) = session_id.as_deref() {
+        // Best-effort clear of the active-session registry so subsequent
+        // sessions do not see this ended session as overlapping.
+        let _ = session_log::unregister_active_session(db, id);
+    }
+    // Claim only this session's active ledger (plus any legacy `live.jsonl`
+    // during first post-upgrade migration), leaving all other active sessions
+    // untouched.
     let stamp = stamp_now();
-    session_log::rotate_live(db, &stamp)
-        .with_context(|| format!("claim the live log as {stamp}.jsonl"))?;
+    let claimed = session_log::rotate_session_ledgers(db, session_id.as_deref(), &stamp)
+        .with_context(|| format!("claim the session ledger as {stamp}.jsonl"))?;
     let report =
-        build_report(db, &format!("{stamp}.jsonl"), &stamp, session_id).map_err(|error| {
+        build_report_from_logs(db, &claimed, &stamp, session_id.as_deref()).map_err(|error| {
             error.context(format!(
-            "the live log was rotated to {stamp}.jsonl but could not be summarised, so the next \
-             session starts clean"
-        ))
+                "the session log was rotated to {stamp}.jsonl but could not be summarised, so the \
+             next session starts clean"
+            ))
         })?;
     let dir = session_log::sessions_dir(db);
     let json_path = dir.join(format!("{stamp}.json"));
@@ -262,13 +263,28 @@ fn newest_report(db: &Path) -> anyhow::Result<Option<Value>> {
     Ok(Some(serde_json::from_str(&text)?))
 }
 
+#[cfg(test)]
 fn build_report(
     db: &Path,
     log_name: &str,
     stamp: &str,
     session_id: Option<&str>,
 ) -> anyhow::Result<Value> {
-    let live = session_log::read_log(db, log_name)?;
+    build_report_from_logs(db, &[log_name.to_string()], stamp, session_id)
+}
+
+fn build_report_from_logs(
+    db: &Path,
+    log_names: &[String],
+    stamp: &str,
+    session_id: Option<&str>,
+) -> anyhow::Result<Value> {
+    let mut live: session_log::Ledger<Map<String, Value>> = session_log::Ledger::default();
+    for log_name in log_names {
+        let part = session_log::read_log(db, log_name)?;
+        live.records.extend(part.records);
+        live.malformed = live.malformed.saturating_add(part.malformed);
+    }
     let gap_ledger = read_gaps(db)?;
     let queries = live.records;
     let (gaps, resolved_gaps) = open_gaps(gap_ledger.records);
@@ -490,11 +506,24 @@ fn stamp_now() -> String {
     )
 }
 
-fn brief(report: &Value) -> String {
-    let queries = report
-        .get("query_count")
+/// Primary query count for a session report: prefers `session_query_count`
+/// when present so a zero-query session is never masked by concurrent or
+/// legacy shared-log rows, falling back to `query_count` for unattributed
+/// reports.
+fn primary_query_count(report: &Value) -> u64 {
+    report
+        .get("session_query_count")
         .and_then(Value::as_u64)
-        .unwrap_or(0);
+        .unwrap_or_else(|| {
+            report
+                .get("query_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        })
+}
+
+fn brief(report: &Value) -> String {
+    let queries = primary_query_count(report);
     let truncated = report.get("truncated").and_then(Value::as_u64).unwrap_or(0);
     let incomplete = report
         .get("walk_incomplete")
@@ -556,6 +585,9 @@ fn render_markdown(report: &Value) -> String {
             .and_then(Value::as_str)
             .unwrap_or("-"),
     ));
+    if let Some(session_queries) = report.get("session_query_count").and_then(Value::as_u64) {
+        out.push_str(&format!("- session_query_count: {session_queries}\n"));
+    }
     if let Some(by_origin) = report
         .get("queries_by_origin")
         .and_then(Value::as_object)
@@ -569,7 +601,7 @@ fn render_markdown(report: &Value) -> String {
     out.push('\n');
     out.push_str("## Tools\n\n");
     if let Some(tools) = report.get("tools").and_then(Value::as_object) {
-        if tools.is_empty() {
+        if primary_query_count(report) == 0 || tools.is_empty() {
             out.push_str("No queries this session.\n\n");
         } else {
             out.push_str(
@@ -659,6 +691,113 @@ fn render_markdown(report: &Value) -> String {
     }
     out.push('\n');
     out
+}
+
+/// Number of most recent rotated session reports inspected by doctor telemetry.
+const RECENT_SESSION_WINDOW: usize = 20;
+
+/// Read-only unified session telemetry health summary shared by `devmap doctor`
+/// and `devcouncil doctor`.
+///
+/// Never creates store or session directories and never follows symlinks.
+pub fn session_telemetry_summary(db: &Path, hooks_warning: Option<String>) -> Value {
+    use devmap_extract::safe_fs::{Access, Creation, PinnedDir};
+    let mut recent_sessions = 0u64;
+    let mut zero_query_sessions = 0u64;
+    let mut attributed_sessions = 0u64;
+    let mut unattributed_sessions = 0u64;
+
+    let dir = session_log::sessions_dir(db);
+    if let Ok(directory) = PinnedDir::open(&dir, false) {
+        if let Ok(entries) = fs::read_dir(directory.path()) {
+            let mut reports: Vec<(SystemTime, std::ffi::OsString)> = Vec::new();
+            for entry in entries.take(4096).flatten() {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if !name_str.ends_with(".json") || name_str == "gaps.json" {
+                    continue;
+                }
+                let Ok(file) = directory.open_file(&name, Access::Read, Creation::Never) else {
+                    continue;
+                };
+                let Ok(meta) = file.metadata() else {
+                    continue;
+                };
+                let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                reports.push((modified, name));
+            }
+            reports.sort_by_key(|item| std::cmp::Reverse(item.0));
+            for (_, name) in reports.into_iter().take(RECENT_SESSION_WINDOW) {
+                let Ok(mut file) = directory.open_file(&name, Access::Read, Creation::Never) else {
+                    continue;
+                };
+                let Ok(text) = file.read_text(session_log::MAX_SESSION_BYTES) else {
+                    continue;
+                };
+                let Ok(report) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                recent_sessions += 1;
+                if primary_query_count(&report) == 0 {
+                    zero_query_sessions += 1;
+                }
+                let has_session_id = report
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                let has_by_session = report
+                    .get("queries_by_session")
+                    .and_then(Value::as_object)
+                    .is_some_and(|m| !m.is_empty());
+                if has_session_id || has_by_session {
+                    attributed_sessions += 1;
+                } else {
+                    unattributed_sessions += 1;
+                }
+            }
+        }
+    }
+
+    let active_sessions = session_log::active_session_count(db) as u64;
+    let zero_query_rate = if recent_sessions > 0 {
+        zero_query_sessions as f64 / recent_sessions as f64
+    } else {
+        0.0
+    };
+    let attribution_coverage = if recent_sessions > 0 {
+        attributed_sessions as f64 / recent_sessions as f64
+    } else {
+        0.0
+    };
+    let zero_query_warning = (zero_query_sessions > 0).then(|| {
+        let pct = (zero_query_rate * 100.0).round() as u64;
+        format!(
+            "{zero_query_sessions} of {recent_sessions} recent session(s) made zero DevMap \
+             queries ({pct}%); check SessionStart/UserPromptSubmit hooks and MCP configuration"
+        )
+    });
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(ref w) = hooks_warning {
+        warnings.push(w.clone());
+    }
+    if let Some(ref w) = zero_query_warning {
+        warnings.push(w.clone());
+    }
+
+    json!({
+        "recent_sessions": recent_sessions,
+        "zero_query_sessions": zero_query_sessions,
+        "zero_query_rate": zero_query_rate,
+        "attributed_sessions": attributed_sessions,
+        "unattributed_sessions": unattributed_sessions,
+        "attribution_coverage": attribution_coverage,
+        "active_sessions": active_sessions,
+        "hooks_warning": hooks_warning,
+        "zero_query_warning": zero_query_warning,
+        "warnings": warnings,
+    })
 }
 
 #[cfg(test)]
@@ -1162,5 +1301,91 @@ mod tests {
 
         let _ = fs::remove_dir_all(db.parent().unwrap());
         let _ = fs::remove_dir_all(empty_db.parent().unwrap());
+    }
+
+    #[test]
+    fn ending_one_concurrent_session_rotates_only_its_own_ledger() {
+        let db = scratch_db("concurrent-per-session");
+        fs::write(&db, b"store-present").unwrap();
+        session_log::register_active_session(&db, "s-alpha", "claude").unwrap();
+        session_log::register_active_session(&db, "s-beta", "cursor").unwrap();
+        session_log::append_query(&db, Some("s-alpha"), "devmap_search", None, None, None, 1);
+        session_log::append_query(&db, Some("s-beta"), "devmap_impact", None, None, None, 2);
+        session_log::append_query(&db, Some("s-beta"), "devmap_explore", None, None, None, 3);
+
+        let report_a = run(&db, false, Some("s-alpha"), true).unwrap();
+        assert_eq!(report_a["session_id"], json!("s-alpha"));
+        assert_eq!(report_a["session_query_count"], json!(1));
+        assert_eq!(report_a["query_count"], json!(1));
+        assert!(!session_log::is_active_session_registered(&db, "s-alpha"));
+        assert!(session_log::is_active_session_registered(&db, "s-beta"));
+        assert!(session_log::active_ledger_path(&db, "s-beta").is_file());
+
+        let report_b = run(&db, false, Some("s-beta"), true).unwrap();
+        assert_eq!(report_b["session_id"], json!("s-beta"));
+        assert_eq!(report_b["session_query_count"], json!(2));
+        assert_eq!(report_b["query_count"], json!(2));
+        assert!(!session_log::is_active_session_registered(&db, "s-beta"));
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[test]
+    fn brief_and_markdown_use_session_query_count_as_primary() {
+        let report = json!({
+            "stamp": "session-masked",
+            "store": "/tmp/devmap.sqlite",
+            "session_id": "zero-sess",
+            "query_count": 5,
+            "session_query_count": 0,
+            "truncated": 0,
+            "walk_incomplete": 0,
+            "empty": 0,
+            "errors": 0,
+            "tools": {"devmap_search": {"count": 5}},
+            "gaps": []
+        });
+        let text = brief(&report);
+        assert!(
+            text.contains("no queries logged"),
+            "zero-query session must not be masked by shared query_count: {text}"
+        );
+        let md = render_markdown(&report);
+        assert!(md.contains("- session_query_count: 0"), "{md}");
+        assert!(md.contains("No queries this session."), "{md}");
+    }
+
+    #[test]
+    fn session_telemetry_summary_is_read_only_and_reports_zero_query_and_attribution() {
+        let db = scratch_db("telemetry-summary");
+        let empty = session_telemetry_summary(&db, None);
+        assert_eq!(empty["recent_sessions"], json!(0));
+        assert_eq!(empty["zero_query_sessions"], json!(0));
+        assert!(empty["zero_query_warning"].is_null());
+        assert!(
+            !session_log::sessions_dir(&db).exists(),
+            "telemetry summary must never create sessions/"
+        );
+
+        fs::write(&db, b"store-present").unwrap();
+        session_log::register_active_session(&db, "active-1", "codex").unwrap();
+        session_log::append_query(&db, Some("s-queried"), "devmap_search", None, None, None, 1);
+        run(&db, false, Some("s-queried"), true).unwrap();
+        run(&db, false, Some("s-zero"), true).unwrap();
+
+        let summary = session_telemetry_summary(&db, Some("missing SessionStart".into()));
+        assert_eq!(summary["recent_sessions"], json!(2), "{summary}");
+        assert_eq!(summary["zero_query_sessions"], json!(1), "{summary}");
+        assert_eq!(summary["attributed_sessions"], json!(2), "{summary}");
+        assert_eq!(summary["unattributed_sessions"], json!(0), "{summary}");
+        assert_eq!(summary["active_sessions"], json!(1), "{summary}");
+        assert!(
+            summary["zero_query_warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("1 of 2 recent session(s) made zero DevMap queries")),
+            "{summary}"
+        );
+        assert_eq!(summary["hooks_warning"], json!("missing SessionStart"));
+        assert_eq!(summary["warnings"].as_array().unwrap().len(), 2);
+        let _ = fs::remove_dir_all(db.parent().unwrap());
     }
 }

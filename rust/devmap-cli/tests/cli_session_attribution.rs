@@ -417,3 +417,118 @@ fn live_log_suffix() -> String {
         .display()
         .to_string()
 }
+
+#[test]
+fn cli_query_without_claude_env_binds_to_active_session_and_suppresses_prompt_nudge() {
+    let (repo, home) = scratch("active-bind");
+    let db = build_fixture_repo(&repo, &home);
+
+    // Non-Claude SessionStart (no session_id in payload) mints and registers a token.
+    let start_payload = serde_json::json!({
+        "cwd": repo.to_string_lossy(),
+        "cursor_version": "1.7",
+        "hook_event_name": "sessionStart",
+    });
+    let mut start_cmd = devmap_cmd(&repo, &home, None);
+    start_cmd
+        .args(["hook", "session-start"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = start_cmd.spawn().unwrap();
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(start_payload.to_string().as_bytes())
+            .unwrap();
+    }
+    let start_out = child.wait_with_output().unwrap();
+    assert!(
+        start_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+
+    let token = devmap_serve::session_log::resolve_active_session(&db)
+        .expect("SessionStart must register an active session token");
+    assert!(token.starts_with("devmap-cursor-"), "{token}");
+
+    // CLI query without CLAUDE_CODE_SESSION_ID binds to the active session token.
+    let q_out = run_devmap(&repo, &home, None, &["--json", "search", "entry"]);
+    assert!(
+        q_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&q_out.stderr)
+    );
+    assert!(
+        devmap_serve::session_log::active_ledger_path(&db, &token).is_file(),
+        "expected per-session active ledger for {token}"
+    );
+    assert!(devmap_serve::session_log::session_has_queried(&db, &token));
+
+    // UserPromptSubmit must NOT nudge now that the session has queried.
+    let prompt_payload = serde_json::json!({
+        "cwd": repo.to_string_lossy(),
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "check entry",
+    });
+    let mut prompt_cmd = devmap_cmd(&repo, &home, None);
+    prompt_cmd
+        .args(["hook", "user-prompt-submit"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut pchild = prompt_cmd.spawn().unwrap();
+    {
+        use std::io::Write;
+        pchild
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(prompt_payload.to_string().as_bytes())
+            .unwrap();
+    }
+    let prompt_out = pchild.wait_with_output().unwrap();
+    assert!(prompt_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&prompt_out.stdout)
+            .trim()
+            .is_empty(),
+        "expected no prompt nudge after CLI query, got: {}",
+        String::from_utf8_lossy(&prompt_out.stdout)
+    );
+
+    // session-report for this token rotates its ledger and appears in doctor telemetry.
+    let report_out = run_devmap(
+        &repo,
+        &home,
+        None,
+        &["--json", "session-report", &format!("--session-id={token}")],
+    );
+    assert!(report_out.status.success());
+    let report = parse_one_json(&report_out, "session-report");
+    assert_eq!(report["session_id"], token);
+    assert_eq!(report["session_query_count"], 1);
+
+    let doctor = parse_one_json(
+        &run_devmap(&repo, &home, None, &["--json", "doctor"]),
+        "doctor telemetry",
+    );
+    assert_eq!(
+        doctor["session_telemetry"]["recent_sessions"], 1,
+        "{doctor}"
+    );
+    assert_eq!(
+        doctor["session_telemetry"]["zero_query_sessions"], 0,
+        "{doctor}"
+    );
+    assert_eq!(
+        doctor["session_telemetry"]["attributed_sessions"], 1,
+        "{doctor}"
+    );
+
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
