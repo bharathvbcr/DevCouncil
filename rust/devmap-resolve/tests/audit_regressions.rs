@@ -81,13 +81,16 @@ fn entitled_confidence(resolution: &Resolution) -> Confidence {
 #[test]
 fn a_unique_global_reference_is_not_deterministic() {
     let result = resolve(&[
-        ("u.rs", "pub fn take(s: Shape) -> Shape { s }\n"),
-        ("t.rs", "pub struct Shape;\n"),
+        (
+            "u.ts",
+            "export function take(s: Shape): Shape { return s; }\n",
+        ),
+        ("t.ts", "export class Shape {}\n"),
     ]);
     let edge = result
         .edges
         .iter()
-        .find(|edge| edge.edge_kind == EdgeKind::References && edge.target_file == "t.rs")
+        .find(|edge| edge.edge_kind == EdgeKind::References && edge.target_file == "t.ts")
         .expect("the reference must still resolve — this is about its confidence, not its target");
     assert!(
         matches!(

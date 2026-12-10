@@ -957,7 +957,14 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// them are removed. The grammar identity in the cache key already moves
 /// with the crate; the number moves too because the repair pass a v108 row
 /// went through no longer exists.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "109";
+///
+/// v110 preserves full Rust path qualifiers on `impl path::Trait for Type`
+/// heritage references (`receiver_expr`) and emits consistent full-path
+/// `TypeQualifier` records across Rust parameter, field, return, and local
+/// type positions, bumping `RUST_MACRO_FACTS_VERSION` to 3. A v109 row
+/// stripped heritage qualifiers (so `impl std::fmt::Display` arrived as bare
+/// `Display`) and omitted field/return/local `TypeQualifier` records.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "110";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

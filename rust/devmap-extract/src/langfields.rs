@@ -298,7 +298,9 @@ fn field_of(lang: &str, node: Node, source: &str) -> Option<FieldType> {
             type_name: node
                 .child_by_field_name("type")
                 .and_then(|ty| crate::treesitter::rust_type_name(ty, source, 0)),
-            qualifier: None,
+            qualifier: node
+                .child_by_field_name("type")
+                .and_then(|ty| crate::treesitter::rust_type_qualifier(ty, source, 0)),
         }),
         "solidity" => plain(
             get_child_text(node, "name", source).or_else(|| {

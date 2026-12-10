@@ -964,6 +964,18 @@ pub(super) fn extract_node(
                             receiver_expr: None,
                         });
                     }
+                    if let Some(ret_ty) = node.child_by_field_name("return_type") {
+                        if let Some(qualifier) = rust_type_qualifier(ret_ty, source, 0) {
+                            references.push(ExtractedReference {
+                                name: qualifier,
+                                kind: ReferenceKind::TypeQualifier,
+                                span: node_span(ret_ty),
+                                enclosing_symbol: Some(qualified_name.clone()),
+                                assigned_to: None,
+                                receiver_expr: None,
+                            });
+                        }
+                    }
                     let entry_reason = rust_attribute_paths(node, source)
                         .iter()
                         .find_map(|path| crate::wiring::rust_attribute_entry_reason(path))
@@ -1090,6 +1102,18 @@ pub(super) fn extract_node(
                             target_symbol: qualified_name.clone(),
                             details: reason.to_string(),
                         });
+                    }
+                    if let Some(ret_ty) = node.child_by_field_name("return_type") {
+                        if let Some(qualifier) = rust_type_qualifier(ret_ty, source, 0) {
+                            references.push(ExtractedReference {
+                                name: qualifier,
+                                kind: ReferenceKind::TypeQualifier,
+                                span: node_span(ret_ty),
+                                enclosing_symbol: Some(qualified_name.clone()),
+                                assigned_to: None,
+                                receiver_expr: None,
+                            });
+                        }
                     }
                     symbols.push(ExtractedSymbol {
                         name: n,
@@ -1249,6 +1273,27 @@ pub(super) fn extract_node(
             // and a scoped `crate::a::Service { … }` reduce to the bare type the
             // same way every other type position does, rather than recording
             // path text no symbol can match.
+            "let_declaration" => {
+                if let Some(ty_node) = node.child_by_field_name("type") {
+                    if let Some(qualifier) = rust_type_qualifier(ty_node, source, 0) {
+                        let binding = node
+                            .child_by_field_name("pattern")
+                            .and_then(|pattern| simple_binding_name(pattern, source));
+                        references.push(ExtractedReference {
+                            name: qualifier,
+                            kind: ReferenceKind::TypeQualifier,
+                            span: node_span(ty_node),
+                            enclosing_symbol: enclosing_callable_qualified(
+                                node,
+                                source,
+                                file_symbol_name,
+                            ),
+                            assigned_to: binding,
+                            receiver_expr: None,
+                        });
+                    }
+                }
+            }
             "struct_expression" => {
                 if let Some(name_node) = node.child_by_field_name("name") {
                     if let Some(constructed) = rust_type_name(name_node, source, 0) {

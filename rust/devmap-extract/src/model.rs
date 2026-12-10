@@ -1925,7 +1925,11 @@ pub struct RustMacroFacts {
 /// v2 adds [`RustScopeFacts::method_impls`], [`RustScopeFacts::cfg_attr_spans`],
 /// and `cfg_spans` coverage for `struct_item` / `enum_item` / `trait_item` /
 /// `type_item`.
-pub const RUST_MACRO_FACTS_VERSION: u32 = 2;
+///
+/// v3 preserves full Rust path qualifiers on `impl path::Trait for Type`
+/// heritage references (`receiver_expr`) and emits full-path `TypeQualifier`
+/// records across parameter, field, return, and local type positions.
+pub const RUST_MACRO_FACTS_VERSION: u32 = 3;
 
 /// The module a Rust `mod` declaration names, read from the declaration's own
 /// text (`ExtractedImport::raw_import`, which for a `mod_item` is the whole item
