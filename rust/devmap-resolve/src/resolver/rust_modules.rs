@@ -565,7 +565,11 @@ impl Resolver {
         };
         let allowed_kind = |kind: Option<SymbolKind>| {
             matches!(kind, Some(SymbolKind::Function | SymbolKind::Struct))
-                || (allow_unannotated_private && kind == Some(SymbolKind::Variable))
+                || (allow_unannotated_private
+                    && matches!(
+                        kind,
+                        Some(SymbolKind::Variable | SymbolKind::Enum | SymbolKind::Trait)
+                    ))
         };
         if self.rust_interim_files.contains_key(file)
             && (bare_root_is_free || !Self::is_plain_ident(receiver))
