@@ -92,12 +92,15 @@ func TestCommonReadOnlyGitOrientationPasses(t *testing.T) {
 func TestNoVerifyIsNotAGitSafetyRefusal(t *testing.T) {
 	for _, command := range []string{
 		"git commit --no-verify -m x",
-		"git push --no-verify origin feature",
+		"git push --no-verify --dry-run origin feature",
 		`git commit "--no-verify" -m x`,
 	} {
 		if d := GitSafety(command); d.Action == Deny {
 			t.Errorf("GitSafety(%q) = deny %s: %s", command, d.Rule, d.Reason)
 		}
+	}
+	if d := GitSafety("git push --no-verify origin feature"); d.Action != Deny || d.Rule != RuleCommandRemotePush {
+		t.Errorf("a non-dry-run push with --no-verify must refuse as %s (not bypass_flag), got %s/%s", RuleCommandRemotePush, d.Action, d.Rule)
 	}
 	if d := GitSafety("git push --no-verify --force origin main"); d.Action != Deny || d.Rule != RuleCommandForcePush {
 		t.Errorf("a force push with --no-verify must still refuse as a force push, got %s/%s", d.Action, d.Rule)
