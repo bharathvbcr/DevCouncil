@@ -236,7 +236,7 @@ establish — run `devmap build`, or restart the daemon once the store accepts w
 pub struct ServeIdentity {
     pub build_id: Option<String>,
     pub store_path: Option<std::path::PathBuf>,
-    pub started_executable: crate::binary_identity::ExecutableIdentity,
+    pub(crate) started_executable: crate::binary_identity::ExecutableIdentity,
 }
 
 /// The daemon-side state an IPC handler has to see.
