@@ -750,41 +750,65 @@ impl Store {
 
     /// [`Self::latest_extractions`], abandoned when `stop` says so.
     ///
-    /// `stop` is asked before each row is decoded. The decode is the cost —
-    /// one JSON payload per file, with the connection held throughout — so a
-    /// caller that has stopped waiting must be able to give the connection
-    /// back between rows rather than after the whole generation. `None` means
-    /// stopped; an empty vector still means "no generation".
+    /// Raw `StoredDocument` payloads are fetched under the SQLite connection
+    /// mutex, then the mutex is released before zstd inflation and JSON
+    /// deserialization run in parallel on Rayon. `stop` is checked per row
+    /// while reading from SQLite and before each parallel decode chunk.
+    /// `None` means stopped; an empty vector still means "no generation".
     pub fn latest_extractions_until(
         &self,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Vec<Extraction>>> {
-        let conn = lock_conn(&self.conn)?;
-        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
-            return Ok(Some(Vec::new()));
+        use rayon::prelude::*;
+
+        let raw_rows: Vec<(crate::payload_codec::StoredDocument, String)> = {
+            let conn = lock_conn(&self.conn)?;
+            let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+                return Ok(Some(Vec::new()));
+            };
+            let mut stmt = snapshot.prepare(
+                "SELECT f.extraction_json, p.path
+                 FROM generation_files f
+                 JOIN paths p ON p.id = f.file_id
+                 WHERE f.generation_id = ?1
+                 ORDER BY p.path",
+            )?;
+            let rows = stmt.query_map(params![gen], |row| {
+                let path: String = row.get(1)?;
+                let doc = crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, &path)?;
+                Ok((doc, path))
+            })?;
+            let mut collected = Vec::new();
+            for row in rows {
+                if stop() {
+                    return Ok(None);
+                }
+                collected.push(row?);
+            }
+            collected
         };
-        let mut stmt = snapshot.prepare(
-            "SELECT f.extraction_json, p.path
-             FROM generation_files f
-             JOIN paths p ON p.id = f.file_id
-             WHERE f.generation_id = ?1
-             ORDER BY p.path",
-        )?;
-        let rows = stmt.query_map(params![gen], |row| {
-            let path: String = row.get(1)?;
-            let json = crate::payload_codec::decode_value(row.get_ref(0)?, &path)?.into_owned();
-            Ok((json, path))
-        })?;
-        let mut extractions = Vec::new();
-        for row in rows {
+
+        const DECODE_CHUNK: usize = 64;
+        let mut extractions = Vec::with_capacity(raw_rows.len());
+        let mut iter = raw_rows.into_iter();
+        loop {
+            let chunk: Vec<_> = iter.by_ref().take(DECODE_CHUNK).collect();
+            if chunk.is_empty() {
+                break;
+            }
             if stop() {
                 return Ok(None);
             }
-            let (json, path) = row?;
-            let extraction = serde_json::from_str(&json).map_err(|error| {
-                refusal(format!("stored extraction for {path} is invalid: {error}"))
-            })?;
-            extractions.push(extraction);
+            let decoded: Result<Vec<Extraction>> = chunk
+                .into_par_iter()
+                .map(|(doc, path)| {
+                    let json = doc.into_json(&path)?;
+                    serde_json::from_str(&json).map_err(|error| {
+                        refusal(format!("stored extraction for {path} is invalid: {error}"))
+                    })
+                })
+                .collect();
+            extractions.extend(decoded?);
         }
         Ok(Some(extractions))
     }

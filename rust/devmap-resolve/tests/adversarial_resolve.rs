@@ -241,7 +241,7 @@ fn sorting_ambiguous_edges_does_not_serialize_the_candidate_list_per_comparison(
             result
                 .unresolved
                 .iter()
-                .any(|row| matches!(row.resolution, Resolution::AmbiguousGlobal { .. })),
+                .any(|row| matches!(row.resolution.as_ref(), Resolution::AmbiguousGlobal { .. })),
             "fixture is inert: no ambiguous ledger rows were produced"
         );
         assert!(
@@ -485,7 +485,7 @@ fn every_ambiguous_candidate_names_an_indexed_file() {
         .iter()
         .find(|u| u.callee_name == "shared")
         .expect("the site must still be in the ledger");
-    let Resolution::AmbiguousGlobal { candidates, .. } = &entry.resolution else {
+    let Resolution::AmbiguousGlobal { candidates, .. } = entry.resolution.as_ref() else {
         panic!("ledger keeps AmbiguousGlobal, got {:?}", entry.resolution);
     };
     assert_eq!(
@@ -532,8 +532,7 @@ fn every_ambiguous_candidate_names_an_indexed_file() {
         .iter()
         .find(|u| u.callee_name == "few")
         .expect("the narrow site is in the ledger");
-    assert!(matches!(
-        &row.resolution,
+    assert!(matches!(row.resolution.as_ref(),
         Resolution::AmbiguousGlobal { candidates, .. } if candidates.len() == 2
     ));
 }
