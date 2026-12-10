@@ -1,7 +1,5 @@
 execution:
   command_timeout: 2400
-  default_executor: claude
-  enforce_file_scope_pre_verify: true
 gates:
   mode: enforce
 indexing:

@@ -16,7 +16,13 @@ func TestHardSafety(t *testing.T) {
 	if !gating.MayDemote("coarse_acceptance_proof", true) {
 		t.Fatal("soft gaps may demote")
 	}
-	for _, kind := range []string{"acceptance_criteria_unproven", "llm_review_unproven"} {
+	for _, kind := range []string{
+		"acceptance_criteria_unproven",
+		"llm_review_unproven",
+		"gate_config_invalid",
+		"verify_env_config_invalid",
+		"verification_config_invalid",
+	} {
 		if !gating.IsHardSafetyGap(kind) {
 			t.Fatalf("%s is not hard-safety", kind)
 		}

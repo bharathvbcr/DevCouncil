@@ -203,6 +203,10 @@ const GateConfigInvalid = dc.GateConfigInvalid
 // VerifyEnvConfigInvalid is the gap type for an unreadable verify.env_allow.
 const VerifyEnvConfigInvalid = dc.VerifyEnvConfigInvalid
 
+// VerificationConfigInvalid is the gap type for an invalid verification.* or
+// execution.* setting in .devcouncil/config.yaml.
+const VerificationConfigInvalid = dc.VerificationConfigInvalid
+
 // Input is everything orchestration needs from the outside world.
 type Input struct {
 	Root       string
@@ -221,6 +225,11 @@ type Input struct {
 	// EnvPolicy is the environment the verification commands ran with; Run
 	// records it in the evidence and reports an unreadable allowlist as a gap.
 	EnvPolicy EnvPolicy
+
+	// VerificationConfig holds the typed verification.* and execution.* policy
+	// loaded from .devcouncil/config.yaml. When Err is non-empty, Run emits a
+	// blocking hard-safety VerificationConfigInvalid gap.
+	VerificationConfig VerificationConfig
 
 	// ChangedFiles and DiffContent come from git (or a test double).
 	// AddedFiles records newly added/untracked paths so DetectOrphanDiffGaps

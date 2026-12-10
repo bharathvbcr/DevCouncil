@@ -97,7 +97,9 @@ func Run(ctx context.Context, in Input) Outcome {
 		}}
 	}
 	gateMode := in.GateMode
-	if gateMode == "" {
+	if in.GateOrigin == "invalid" {
+		gateMode = "enforce"
+	} else if gateMode == "" {
 		gateMode = "off"
 	}
 	// Passed through as asked. VerifyTask refuses an isolation it cannot
@@ -122,8 +124,8 @@ func Run(ctx context.Context, in Input) Outcome {
 			blocking++
 		}
 	}
-	allow := mcp.Passed && gateMode != "off"
-	if gateMode == "off" {
+	allow := mcp.Passed && gateMode != "off" && in.GateOrigin != "invalid"
+	if gateMode == "off" && in.GateOrigin != "invalid" {
 		allow = true
 	}
 	reason := "verified"
