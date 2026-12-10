@@ -21,8 +21,9 @@ import (
 // helperServerEnv gates TestHelperMCPServer: the test binary re-runs itself as
 // the fake server, so the fake decodes frames instead of pattern-matching them.
 const (
-	helperServerEnv = "DEVCOUNCIL_TEST_MCP_FAKE"
-	helperToolsEnv  = "DEVCOUNCIL_TEST_MCP_FAKE_TOOLS"
+	helperServerEnv  = "DEVCOUNCIL_TEST_MCP_FAKE"
+	helperToolsEnv   = "DEVCOUNCIL_TEST_MCP_FAKE_TOOLS"
+	helperBuildIDEnv = "DEVCOUNCIL_TEST_MCP_FAKE_BUILD_ID"
 )
 
 // fakeServer returns a spec for a server that answers initialize and
@@ -70,7 +71,12 @@ func TestHelperMCPServer(t *testing.T) {
 		}
 		switch req.Method {
 		case "initialize":
-			fmt.Fprintf(out, "%s\n%s\n", `{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}`, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{}}`)
+			buildID := os.Getenv(helperBuildIDEnv)
+			initResult := `{}`
+			if buildID != "" {
+				initResult = `{"serverInfo":{"name":"x","version":"0.2.5","buildId":"` + buildID + `"}}`
+			}
+			fmt.Fprintf(out, "%s\n%s\n", `{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}`, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":`+initResult+`}`)
 		case "tools/list":
 			fmt.Fprintf(out, "%s\n", `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{"tools":[`+strings.Join(list, ",")+`]}}`)
 		}
@@ -196,5 +202,72 @@ func TestProbeThatCouldNotStartIsNotRunNeverOK(t *testing.T) {
 		if got.Status != "not_run" || got.Reason == "" {
 			t.Errorf("%s: probe = %+v", spec.name, got)
 		}
+	}
+}
+
+func TestProbeFailsOnBuildIDSkew(t *testing.T) {
+	spec := fakeServer(t, []string{"a", "b"}, []string{"a", "b"})
+	spec.env = append(spec.env, helperBuildIDEnv+"=oldbuild1111")
+	spec.wantBuildID = "newbuild2222"
+
+	got := probeMCPServer(context.Background(), spec, 10*time.Second)
+	if got.Status != "failed" || !strings.Contains(got.Reason, "build-ID skew") {
+		t.Fatalf("expected build-ID skew failure, got %+v", got)
+	}
+	if got.BuildID != "oldbuild1111" {
+		t.Fatalf("BuildID = %q, want %q", got.BuildID, "oldbuild1111")
+	}
+
+	// Matching build ID succeeds.
+	spec.wantBuildID = "oldbuild1111"
+	okProbe := probeMCPServer(context.Background(), spec, 10*time.Second)
+	if okProbe.Status != "ok" {
+		t.Fatalf("expected ok with matching build ID, got %+v", okProbe)
+	}
+}
+
+func TestBuildMCPServerSpecsUsesHostInventoryAndFallsBack(t *testing.T) {
+	root := t.TempDir()
+	existingBin := filepath.Join(root, "real-bin")
+	if err := os.WriteFile(existingBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	missingBin := filepath.Join(root, "deleted-bin")
+	existsTrue := true
+	existsFalse := false
+
+	// 1. With host inventory containing unique & duplicate entries plus a deleted binary.
+	inv := &devmapDoctorInventory{}
+	inv.Build.ID = "abc123456789"
+	inv.HostMCPBinaries.Devcouncil = []hostInventoryEntry{
+		{Path: existingBin, Source: "~/.cursor/mcp.json", Exists: &existsTrue},
+		{Path: existingBin, Source: "~/.claude.json", Exists: &existsTrue},
+		{Path: missingBin, Source: ".mcp.json", Exists: &existsFalse},
+	}
+	inv.HostMCPBinaries.Devmap = []hostInventoryEntry{
+		{Path: existingBin, Source: "~/.claude.json", Exists: &existsTrue},
+	}
+
+	specs := buildMCPServerSpecs(root, "/fallback/devcouncil", nil, "/fallback/devmap", nil, inv)
+	if len(specs) != 3 {
+		t.Fatalf("expected 3 deduplicated specs (2 devcouncil + 1 devmap), got %d: %+v", len(specs), specs)
+	}
+	if specs[0].name != "devcouncil" || specs[0].bin != existingBin || specs[0].notRun != "" {
+		t.Fatalf("unexpected spec[0]: %+v", specs[0])
+	}
+	if specs[1].name != "devcouncil" || specs[1].bin != missingBin || !strings.Contains(specs[1].notRun, "missing") {
+		t.Fatalf("expected deleted host-configured binary to be marked notRun, got %+v", specs[1])
+	}
+	if specs[2].name != "devmap" || specs[2].bin != existingBin || specs[2].wantBuildID != "abc123456789" {
+		t.Fatalf("unexpected spec[2]: %+v", specs[2])
+	}
+
+	// 2. Without host inventory, falls back to selfBin and devmapBin.
+	fallback := buildMCPServerSpecs(root, "/fallback/devcouncil", nil, "/fallback/devmap", nil, nil)
+	if len(fallback) != 2 {
+		t.Fatalf("expected 2 fallback specs, got %d: %+v", len(fallback), fallback)
+	}
+	if fallback[0].bin != "/fallback/devcouncil" || fallback[1].bin != "/fallback/devmap" {
+		t.Fatalf("unexpected fallback specs: %+v", fallback)
 	}
 }

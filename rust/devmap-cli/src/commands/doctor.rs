@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use devmap_query::CODE_GRAPH_SCHEMA_VERSION;
 use devmap_store::Store;
@@ -7,9 +7,10 @@ use crate::agents;
 use crate::cli::Cli;
 use crate::installation::{
     binaries_skew_warning, build_identity_json, duplicate_mcp_registration_warning,
-    host_command_defect_warning, inventory_devmap_binaries, mcp_registration_inventory,
-    missing_binary_warning, plugin_cleanup_note, plugin_warning, post_tool_use_matcher_warning,
-    profile_hooks_warning, stale_server_warning, stray_state_warning,
+    host_command_defect_warning, host_mcp_binary_inventory, inventory_devmap_binaries,
+    mcp_registration_inventory, missing_binary_warning, plugin_cleanup_note, plugin_warning,
+    post_tool_use_matcher_warning, profile_hooks_warning, stale_server_warning,
+    stray_state_warning, user_home_dir,
 };
 use crate::output::emit_json;
 
@@ -73,6 +74,7 @@ fn doctor_report(
         ),
         "session_log_warning": devmap_serve::session_log::live_log_cap_warning(db),
         "mcp_registrations": mcp_registration_inventory(),
+        "host_mcp_binaries": host_mcp_binary_inventory(),
         "git": git_report(root),
     });
     extend_agent_tools(&mut report, root);
@@ -163,7 +165,7 @@ fn git_report(root: &Path) -> serde_json::Value {
 /// definitions a session rooted at `root` loads whose tool grant leaves DevMap
 /// out, so subagents of that type cannot call `devmap_*`. See [`agents`].
 pub(crate) fn extend_agent_tools(value: &mut serde_json::Value, root: &Path) {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = user_home_dir();
     // A relative root is invocation-relative; the warning names files by
     // absolute path so it points at them wherever it is read.
     let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
