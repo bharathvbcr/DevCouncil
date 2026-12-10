@@ -2,7 +2,6 @@ package policy
 
 import (
 	"errors"
-	"io/fs"
 	"os"
 	pathpkg "path"
 	"path/filepath"
@@ -410,18 +409,25 @@ func protectedHardLink(mt matching, root, rel string, internal bool) (hardLinkKi
 	if root == "" || rel == "" {
 		return hardLinkNone, ""
 	}
-	realRoot, err := filepath.EvalSymlinks(root)
+	realRoot, err := safefile.ResolvePath(root)
 	if err != nil {
 		if _, statErr := os.Lstat(filepath.Join(root, filepath.FromSlash(rel))); statErr != nil {
 			return hardLinkNone, ""
 		}
 		return hardLinkUnknown, "the repository root could not be resolved: " + err.Error()
 	}
-	info, err := os.Lstat(filepath.Join(realRoot, filepath.FromSlash(rel)))
-	if err != nil || !info.Mode().IsRegular() {
+	rootHandle, err := os.OpenRoot(realRoot)
+	if err != nil {
+		return hardLinkUnknown, "the repository root could not be opened: " + err.Error()
+	}
+	defer rootHandle.Close()
+
+	relNative := filepath.FromSlash(rel)
+	info, err := rootHandle.Lstat(relNative)
+	if err != nil || safefile.IsReparsePoint(info) || !info.Mode().IsRegular() {
 		return hardLinkNone, ""
 	}
-	links, err := linkCount(info, filepath.Join(realRoot, filepath.FromSlash(rel)))
+	links, err := linkCount(info, rootHandle, relNative)
 	if err != nil {
 		return hardLinkUnknown, "its link count could not be read: " + err.Error()
 	}
@@ -433,53 +439,79 @@ func protectedHardLink(mt matching, root, rel string, internal bool) (hardLinkKi
 		kind       = hardLinkNone
 		found      string
 		incomplete string
-		seen       int
+		seen       = 1 // counts the root directory itself, matching filepath.WalkDir
 		names      uint64
 	)
+	if seen > hardLinkWalkCap {
+		return hardLinkUnknown, "more than " + strconv.Itoa(hardLinkWalkCap) + " entries"
+	}
 	errStop := errors.New("search ended")
-	// The error is only the stop signal or what the callback already recorded.
-	_ = filepath.WalkDir(realRoot, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			// A directory that cannot be read may hold the other name; keep
-			// going, and say so if nothing is found.
-			incomplete = "a directory could not be read: " + err.Error()
-			if d != nil && d.IsDir() {
-				return fs.SkipDir
-			}
+	var walkDir func(dir *os.Root, prefix string) error
+	walkDir = func(dir *os.Root, prefix string) error {
+		f, openErr := dir.Open(".")
+		if openErr != nil {
+			incomplete = "a directory could not be read: " + openErr.Error()
 			return nil
 		}
-		seen++
-		if seen > hardLinkWalkCap {
-			incomplete = "more than " + strconv.Itoa(hardLinkWalkCap) + " entries"
+		ents, readErr := f.ReadDir(-1)
+		_ = f.Close()
+		if readErr != nil {
+			incomplete = "a directory could not be read: " + readErr.Error()
+			return nil
+		}
+		for _, d := range ents {
+			seen++
+			if seen > hardLinkWalkCap {
+				incomplete = "more than " + strconv.Itoa(hardLinkWalkCap) + " entries"
+				return errStop
+			}
+			// Never follow symbolic links or Windows reparse points (junctions).
+			if safefile.IsReparseDirEntry(d) {
+				continue
+			}
+			name := d.Name()
+			if prefix != "" {
+				name = prefix + "/" + name
+			}
+			if d.IsDir() {
+				child, cErr := dir.OpenRoot(d.Name())
+				if cErr != nil {
+					incomplete = "a directory could not be read: " + cErr.Error()
+					continue
+				}
+				wErr := walkDir(child, name)
+				_ = child.Close()
+				if wErr != nil {
+					return wErr
+				}
+				continue
+			}
+			if !d.Type().IsRegular() {
+				continue
+			}
+			entry, statErr := d.Info()
+			if statErr != nil || safefile.IsReparsePoint(entry) || !os.SameFile(info, entry) {
+				continue
+			}
+			names++
+			if name == rel {
+				continue
+			}
+			switch {
+			case mt.anyFold(SecretPathPatterns, name):
+				kind = hardLinkSecret
+			case !internal && (matchesRestricted(mt, name) || IsPromptInput(name)):
+				kind = hardLinkRestricted
+			default:
+				continue
+			}
+			found = name
 			return errStop
 		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		entry, statErr := d.Info()
-		if statErr != nil || !os.SameFile(info, entry) {
-			return nil
-		}
-		names++
-		name, relErr := filepath.Rel(realRoot, p)
-		if relErr != nil {
-			return nil
-		}
-		name = filepath.ToSlash(name)
-		if name == rel {
-			return nil
-		}
-		switch {
-		case mt.anyFold(SecretPathPatterns, name):
-			kind = hardLinkSecret
-		case !internal && (matchesRestricted(mt, name) || IsPromptInput(name)):
-			kind = hardLinkRestricted
-		default:
-			return nil
-		}
-		found = name
-		return errStop
-	})
+		return nil
+	}
+	// The error is only the stop signal or what the callback already recorded.
+	_ = walkDir(rootHandle, "")
 	if kind != hardLinkNone {
 		return kind, found
 	}
@@ -495,13 +527,13 @@ func protectedHardLink(mt matching, root, rel string, internal bool) (hardLinkKi
 
 // linkCount is the number of names of the regular file info describes. On unix
 // the stat already holds it (Nlink); elsewhere it is read from an open handle.
-func linkCount(info os.FileInfo, full string) (uint64, error) {
+func linkCount(info os.FileInfo, root *os.Root, relNative string) (uint64, error) {
 	if sys := reflect.ValueOf(info.Sys()); sys.Kind() == reflect.Pointer && !sys.IsNil() && sys.Elem().Kind() == reflect.Struct {
 		if n := sys.Elem().FieldByName("Nlink"); n.IsValid() && n.CanUint() {
 			return n.Uint(), nil
 		}
 	}
-	f, err := os.Open(full)
+	f, err := safefile.OpenNoFollow(root, relNative, os.O_RDONLY, 0)
 	if err != nil {
 		return 0, err
 	}
@@ -1183,15 +1215,16 @@ func resolveExisting(p string) (string, bool) {
 	// exhausting this means the input was built to exhaust it — reported rather
 	// than answered at whatever round the loop gave up on.
 	for steps := 0; steps < 256; steps++ {
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+		if resolved, err := safefile.ResolvePath(cur); err == nil {
 			if rest == "" {
 				return resolved, true
 			}
 			return filepath.Join(resolved, rest), true
 		}
-		// Dangling link: follow it by hand and keep resolving from its target,
-		// carrying whatever tail has already been peeled.
-		if fi, lerr := os.Lstat(cur); lerr == nil && fi.Mode()&fs.ModeSymlink != 0 {
+		// Dangling link or reparse point (including a Windows junction): follow
+		// it by hand and keep resolving from its target, carrying whatever tail
+		// has already been peeled.
+		if fi, lerr := os.Lstat(cur); lerr == nil && safefile.IsReparsePoint(fi) {
 			target, rerr := os.Readlink(cur)
 			if rerr != nil {
 				return "", false
