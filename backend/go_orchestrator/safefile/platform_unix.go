@@ -32,3 +32,24 @@ func LinkCount(f *os.File) (uint64, error) {
 	//nolint:unconvert // Nlink widths differ between Darwin and Linux.
 	return uint64(info.Nlink), nil
 }
+
+// IsReparsePointInfo reports whether info describes a Windows reparse point.
+// Always false on non-Windows platforms.
+func IsReparsePointInfo(info fs.FileInfo) bool { return false }
+
+// IsReparsePoint reports whether path is a Windows reparse point without
+// following it. Always false on non-Windows platforms.
+func IsReparsePoint(path string) (bool, error) { return false, nil }
+
+// IsReparsePointEntry reports whether a directory entry is a Windows reparse
+// point without following it. Always false on non-Windows platforms.
+func IsReparsePointEntry(path string, d fs.DirEntry) (bool, error) { return false, nil }
+
+// CheckNoReparsePoints verifies that no existing component from root down to
+// target is a Windows reparse point. Always nil on non-Windows platforms.
+func CheckNoReparsePoints(root, target string) error { return nil }
+
+// CheckNoNonSymlinkReparsePoints verifies that no existing component from root
+// down to target is a non-symlink Windows reparse point (such as a directory
+// junction or mount point). Always nil on non-Windows platforms.
+func CheckNoNonSymlinkReparsePoints(root, target string) error { return nil }

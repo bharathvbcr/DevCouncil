@@ -2,10 +2,12 @@ package safefile
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 )
 
@@ -70,4 +72,141 @@ func validateHandle(f *os.File) error {
 func LinkCount(f *os.File) (uint64, error) {
 	info, err := handleInfo(f)
 	return uint64(info.NumberOfLinks), err
+}
+
+// IsReparsePointInfo reports whether info describes a Windows reparse point
+// (including directory junctions and mount points). Go 1.23+ marks non-symlink
+// reparse points with fs.ModeIrregular; checking FILE_ATTRIBUTE_REPARSE_POINT
+// via Win32FileAttributeData catches any reparse point regardless of mode bits.
+func IsReparsePointInfo(info fs.FileInfo) bool {
+	if info == nil {
+		return false
+	}
+	if info.Mode()&fs.ModeIrregular != 0 {
+		return true
+	}
+	if sys, ok := info.Sys().(*syscall.Win32FileAttributeData); ok {
+		return sys.FileAttributes&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0
+	}
+	return false
+}
+
+// IsReparsePoint reports whether path is a Windows reparse point without
+// following it.
+func IsReparsePoint(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return false, err
+	}
+	if IsReparsePointInfo(info) {
+		return true, nil
+	}
+	if _, ok := info.Sys().(*syscall.Win32FileAttributeData); ok {
+		return false, nil
+	}
+	p, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return false, err
+	}
+	attrs, err := syscall.GetFileAttributes(p)
+	if err != nil {
+		return false, err
+	}
+	return attrs&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0, nil
+}
+
+// IsReparsePointEntry reports whether a directory entry is a Windows reparse
+// point without following it.
+func IsReparsePointEntry(path string, d fs.DirEntry) (bool, error) {
+	if d != nil {
+		if d.Type()&fs.ModeIrregular != 0 {
+			return true, nil
+		}
+		if info, err := d.Info(); err == nil {
+			if IsReparsePointInfo(info) {
+				return true, nil
+			}
+			if _, ok := info.Sys().(*syscall.Win32FileAttributeData); ok {
+				return false, nil
+			}
+		}
+	}
+	return IsReparsePoint(path)
+}
+
+// CheckNoReparsePoints verifies that no existing component from root down to
+// target is a Windows reparse point.
+func CheckNoReparsePoints(root, target string) error {
+	return checkNoReparsePoints(root, target, false)
+}
+
+// CheckNoNonSymlinkReparsePoints verifies that no existing component from root
+// down to target is a non-symlink Windows reparse point (such as a directory
+// junction or mount point).
+func CheckNoNonSymlinkReparsePoints(root, target string) error {
+	return checkNoReparsePoints(root, target, true)
+}
+
+func checkNoReparsePoints(root, target string, ignoreSymlinks bool) error {
+	cleanRoot := filepath.Clean(root)
+	cleanTarget := filepath.Clean(target)
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		// Target is not lexically beneath root; check target itself if it exists.
+		if err := checkSingleComponent(cleanTarget, ignoreSymlinks); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	if rel == "." {
+		if err := checkSingleComponent(cleanTarget, ignoreSymlinks); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	cur := cleanRoot
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		if err := checkSingleComponent(cur, ignoreSymlinks); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func checkSingleComponent(path string, ignoreSymlinks bool) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fs.ErrNotExist
+		}
+		return fmt.Errorf("inspecting %q for Windows reparse points: %w", path, err)
+	}
+	if ignoreSymlinks && info.Mode()&fs.ModeSymlink != 0 {
+		return nil
+	}
+	if IsReparsePointInfo(info) {
+		return ErrReparsePoint
+	}
+	if _, ok := info.Sys().(*syscall.Win32FileAttributeData); ok {
+		return nil
+	}
+	p, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return fmt.Errorf("inspecting %q for Windows reparse points: %w", path, err)
+	}
+	attrs, err := syscall.GetFileAttributes(p)
+	if err != nil {
+		return fmt.Errorf("inspecting %q for Windows reparse points: %w", path, err)
+	}
+	if attrs&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return ErrReparsePoint
+	}
+	return nil
 }

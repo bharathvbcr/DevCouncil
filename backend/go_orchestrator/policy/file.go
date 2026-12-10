@@ -320,6 +320,9 @@ func (g FileGate) preTaskDecision(mt matching, path, normalized string, outside,
 			return allow("Write to a temporary directory allowed.", normalized, taskID), true
 		}
 		if outside {
+			if traversesReparsePoint(g.Root, path) {
+				return deny(RuleOutsideRoot, "Path traverses a Windows reparse point or junction, which is refused by containment policy.", normalized, taskID), true
+			}
 			return deny(RuleOutsideRoot, "Path is outside the project root.", normalized, taskID), true
 		}
 		// Case-folded: on APFS and NTFS ".ENV" and ".env" are one file, so a
@@ -632,6 +635,9 @@ func (g FileGate) EvaluateRead(path string, task *dc.Task) (d Decision) {
 		return deny(RuleMalformedPath, reason, normalized, taskID)
 	}
 	if outside {
+		if traversesReparsePoint(g.Root, path) {
+			return deny(RuleOutsideRoot, "Path traverses a Windows reparse point or junction, which is refused by containment policy.", normalized, taskID)
+		}
 		return deny(RuleOutsideRoot, "Path is outside the project root.", normalized, taskID)
 	}
 	// Case-folded for the same reason the write rung is: ".ENV" and ".env" are
@@ -1099,7 +1105,7 @@ func NormalizeRepoPath(root, raw string) (string, bool) {
 	} else {
 		candidate = filepath.Join(rootResolved, cleaned)
 	}
-	resolved, resolvedOK := resolveExisting(candidate)
+	resolved, resolvedOK := resolveExistingUnder(rootResolved, candidate)
 	if !resolvedOK {
 		return "", true
 	}
@@ -1172,6 +1178,15 @@ func settlePath(raw string) (string, bool) {
 // always the first one. Git carries dangling symlinks in a tree, so a clone can
 // deliver this.
 func resolveExisting(p string) (string, bool) {
+	return resolveExistingUnder("", p)
+}
+
+// resolveExistingUnder resolves symlinks as far up p as exists, while refusing
+// any Windows reparse point (such as a directory junction or mount point) under
+// root. Go 1.23+ leaves Windows directory junctions unresolved in
+// filepath.EvalSymlinks; inspecting each existing component under root closes
+// that containment gap fail-closed without resolving Win32 final paths.
+func resolveExistingUnder(root, p string) (string, bool) {
 	abs, err := filepath.Abs(p)
 	if err != nil {
 		return "", false
@@ -1183,24 +1198,40 @@ func resolveExisting(p string) (string, bool) {
 	// exhausting this means the input was built to exhaust it — reported rather
 	// than answered at whatever round the loop gave up on.
 	for steps := 0; steps < 256; steps++ {
+		if root != "" {
+			if err := safefile.CheckNoNonSymlinkReparsePoints(root, cur); err != nil {
+				return "", false
+			}
+		}
 		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			if root != "" {
+				if err := safefile.CheckNoReparsePoints(root, resolved); err != nil {
+					return "", false
+				}
+			}
 			if rest == "" {
 				return resolved, true
 			}
 			return filepath.Join(resolved, rest), true
 		}
 		// Dangling link: follow it by hand and keep resolving from its target,
-		// carrying whatever tail has already been peeled.
-		if fi, lerr := os.Lstat(cur); lerr == nil && fi.Mode()&fs.ModeSymlink != 0 {
-			target, rerr := os.Readlink(cur)
-			if rerr != nil {
+		// carrying whatever tail has already been peeled. A non-symlink reparse
+		// point (e.g. a broken directory junction) is refused fail-closed.
+		if fi, lerr := os.Lstat(cur); lerr == nil {
+			if fi.Mode()&fs.ModeSymlink != 0 {
+				target, rerr := os.Readlink(cur)
+				if rerr != nil {
+					return "", false
+				}
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(filepath.Dir(cur), target)
+				}
+				cur = filepath.Clean(target)
+				continue
+			}
+			if safefile.IsReparsePointInfo(fi) {
 				return "", false
 			}
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(cur), target)
-			}
-			cur = filepath.Clean(target)
-			continue
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
@@ -1214,6 +1245,28 @@ func resolveExisting(p string) (string, bool) {
 		cur = parent
 	}
 	return "", false
+}
+
+// traversesReparsePoint reports whether raw under root encounters a non-symlink
+// Windows reparse point (such as a directory junction), so callers can explain
+// why containment refused the path.
+func traversesReparsePoint(root, raw string) bool {
+	if root == "" || raw == "" {
+		return false
+	}
+	cleaned, settled := settlePath(normalizeSlashes(raw))
+	if !settled || rootedOffRoot(cleaned) {
+		return false
+	}
+	rootResolved, rootOK := resolveExisting(root)
+	if !rootOK {
+		return false
+	}
+	candidate := cleaned
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(rootResolved, candidate)
+	}
+	return errors.Is(safefile.CheckNoNonSymlinkReparsePoints(rootResolved, candidate), safefile.ErrReparsePoint)
 }
 
 // MatchesPlannedPath reports whether path matches a planned file exactly or by

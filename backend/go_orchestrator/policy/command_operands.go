@@ -281,6 +281,6 @@ func namesRoot(root, operand string) bool {
 	if !filepath.IsAbs(candidate) {
 		candidate = filepath.Join(rootResolved, candidate)
 	}
-	resolved, ok := resolveExisting(candidate)
+	resolved, ok := resolveExistingUnder(rootResolved, candidate)
 	return ok && resolved == rootResolved
 }
