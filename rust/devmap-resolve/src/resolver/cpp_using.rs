@@ -1414,6 +1414,6 @@ impl Resolver {
                 },
             }
         };
-        Some(self.reference_edge(ext, &target_file, &target_symbol, reference, res))
+        self.reference_edge(ext, &target_file, &target_symbol, reference, res)
     }
 }
