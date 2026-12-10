@@ -246,21 +246,23 @@ fn parse(args: &[String]) -> Result<Parsed, Failure> {
     })
 }
 
+fn is_readonly_command(command: &str) -> bool {
+    matches!(
+        command,
+        "health" | "ready" | "runs" | "run-get" | "handoff-get"
+    )
+}
+
 /// Opens the store the way `command` is permitted to open it.
 ///
-/// health is the one command that must not bring a store into existence.
-/// Every other command is doing work that implies the store — acquiring,
-/// releasing, widening — but health is the question the Go client asks
-/// *before* it will call the store reachable, and `Connection::open` creates
-/// the file when it is absent. A mistyped --db therefore answered
-/// "healthy, zero leases" from a private empty database nobody else was
-/// using, which is exactly the confident zero Available() promises never to
-/// report. A store that is not there is now an answer, not a side effect.
-fn open_for(command: &str, db: &str, for_serve: bool) -> Result<Store, Failure> {
-    match command {
-        "runs" | "run-get" | "handoff-get" if !for_serve => Store::open_readonly(db),
-        "health" | "runs" | "run-get" | "handoff-get" => Store::open_existing(db),
-        _ => Store::open(db),
+/// Read probes (`health`, `ready`, `runs`, `run-get`, `handoff-get`) open via
+/// `Store::open_readonly` so they never create a missing database, never run
+/// `schema::migrate`, and never modify WAL state or file mtime.
+fn open_for(command: &str, db: &str, _for_serve: bool) -> Result<Store, Failure> {
+    if is_readonly_command(command) {
+        Store::open_readonly(db)
+    } else {
+        Store::open(db)
     }
     .map_err(|e| Failure::Fatal(e.to_string()))
 }
@@ -1321,15 +1323,24 @@ fn failure_reply(failure: Failure) -> (&'static str, String) {
     }
 }
 
+struct ServeStore {
+    store: Store,
+    readonly: bool,
+}
+
 /// Answers one served request against the session's store, opening it on first
 /// use.
 ///
 /// The open is lazy, and keyed on the first request's command, so that the
-/// health rule survives being served: a session whose first request is
-/// `health` must not bring the database into existence in order to answer it.
-/// Opening eagerly at startup would have made every served health check report
-/// a healthy empty store for a path nobody meant to type.
-fn serve_one(store: &mut Option<Store>, db: &str, args: &[String]) -> (&'static str, String) {
+/// read-only probe rule survives being served: a session whose requests are
+/// read-only (`health`, `ready`, etc.) opens with `SQLITE_OPEN_READ_ONLY` and
+/// never mutates the file. If a later request in the same session needs write
+/// access, the handle is transparently reopened read-write.
+fn serve_one(
+    session: &mut Option<ServeStore>,
+    db: &str,
+    args: &[String],
+) -> (&'static str, String) {
     let parsed = match parse(args) {
         Ok(parsed) => parsed,
         Err(failure) => return failure_reply(failure),
@@ -1350,13 +1361,27 @@ fn serve_one(store: &mut Option<Store>, db: &str, args: &[String]) -> (&'static 
     if command == "serve" {
         return ("err", fatal_object("serve cannot be nested"));
     }
-    if store.is_none() {
+    let needs_write = !is_readonly_command(&command);
+    let reopen = match session {
+        None => true,
+        Some(existing) => existing.readonly && needs_write,
+    };
+    if reopen {
+        *session = None;
         match open_for(&command, db, true) {
-            Ok(opened) => *store = Some(opened),
+            Ok(opened) => {
+                *session = Some(ServeStore {
+                    store: opened,
+                    readonly: !needs_write,
+                });
+            }
             Err(failure) => return failure_reply(failure),
         }
     }
-    let opened = store.as_ref().expect("the store was opened directly above");
+    let opened = &session
+        .as_ref()
+        .expect("the store was opened directly above")
+        .store;
     match dispatch(opened, &command, &parsed.flags) {
         Ok(json) => ("ok", json),
         Err(failure) => failure_reply(failure),
@@ -1373,7 +1398,7 @@ fn serve(parsed: &Parsed) -> ExitCode {
     let mut reader = BufReader::new(stdin.lock());
     let stdout = std::io::stdout();
     let mut writer = std::io::BufWriter::new(stdout.lock());
-    let mut store: Option<Store> = None;
+    let mut store: Option<ServeStore> = None;
 
     // Optional additive framing version handshake on session start.
     // A v1 client opens with `dcstore-serve/v1\n` and receives the same line back.

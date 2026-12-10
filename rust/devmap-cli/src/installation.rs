@@ -108,6 +108,33 @@ fn path_binary_candidates(dir: &Path, name: &str, windows: bool) -> Vec<PathBuf>
     }
 }
 
+/// Resolve every `devmap` executable present in `dirs`, in `PATH` order,
+/// deduplicated by canonical path. On Windows `devmap.exe` is checked first.
+fn resolve_devmap_in_path_dirs(
+    dirs: impl IntoIterator<Item = PathBuf>,
+    is_windows: bool,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for dir in dirs {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for candidate in path_binary_candidates(&dir, "devmap", is_windows) {
+            let Ok(resolved) = candidate.canonicalize() else {
+                continue;
+            };
+            if !resolved.is_file() {
+                continue;
+            }
+            if seen.insert(resolved.clone()) {
+                out.push(resolved);
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn inventory_devmap_binaries(
     root: &Path,
     digests: &mut crate::digest_cache::BinaryDigests,
@@ -118,36 +145,26 @@ pub(crate) fn inventory_devmap_binaries(
     // cost n times the bound the caller was promised.
     let mut budget = sha256::Budget::new(BINARY_HASH_WALL_BUDGET, BINARY_HASH_BYTE_BUDGET);
     if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            if dir.as_os_str().is_empty() {
+        for resolved in resolve_devmap_in_path_dirs(std::env::split_paths(&path_var), cfg!(windows))
+        {
+            let key = resolved.display().to_string();
+            if !seen.insert(key.clone()) {
                 continue;
             }
-            for candidate in path_binary_candidates(&dir, "devmap", cfg!(windows)) {
-                let Ok(resolved) = candidate.canonicalize() else {
-                    continue;
-                };
-                if !resolved.is_file() {
-                    continue;
-                }
-                let key = resolved.display().to_string();
-                if !seen.insert(key.clone()) {
-                    continue;
-                }
-                let probe = inspect_devmap_identity(&resolved);
-                let hash = hash_binary(&resolved, true, digests, &mut budget);
-                rows.push(serde_json::json!({
-                    "path": key,
-                    "source": "PATH",
-                    "version": probe.version,
-                    "build_id": probe.build_id,
-                    "probe_error": probe.error,
-                    "probe_status": probe.status,
-                    "sha256": hash.sha256,
-                    "sha256_status": hash.status,
-                    "sha256_error": hash.error,
-                    "exists": true,
-                }));
-            }
+            let probe = inspect_devmap_identity(&resolved);
+            let hash = hash_binary(&resolved, true, digests, &mut budget);
+            rows.push(serde_json::json!({
+                "path": key,
+                "source": "PATH",
+                "version": probe.version,
+                "build_id": probe.build_id,
+                "probe_error": probe.error,
+                "probe_status": probe.status,
+                "sha256": hash.sha256,
+                "sha256_status": hash.status,
+                "sha256_error": hash.error,
+                "exists": true,
+            }));
         }
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -2464,157 +2481,231 @@ struct PluginHealth {
     cleanup: Vec<String>,
 }
 
+/// Compare embedded plugin skills and binary assets in `plugin_dir` against the
+/// digests embedded in this binary. Returns relative paths of missing or
+/// differing files.
+fn plugin_content_digest_drift(plugin_dir: &Path) -> Vec<String> {
+    let mut drifted = Vec::new();
+    let skills_root = plugin_dir.join("skills");
+    if skills_root.is_dir() {
+        for (name, body) in claude::PLUGIN_SKILLS {
+            let mut expected = (*body).to_string();
+            if !expected.ends_with('\n') {
+                expected.push('\n');
+            }
+            let expected_hash = sha256::sha256_hex(expected.as_bytes());
+            let rel = format!("skills/{name}/SKILL.md");
+            let path = plugin_dir.join(&rel);
+            match std::fs::read(&path) {
+                Ok(actual) if sha256::sha256_hex(&actual) == expected_hash => {}
+                Ok(_) => drifted.push(rel),
+                Err(_) => drifted.push(format!("{rel} (missing)")),
+            }
+        }
+    }
+    let plugin_prefix = Path::new(claude::PLUGIN_NAME);
+    for (rel_with_prefix, expected_bytes) in claude::plugin_binary_assets() {
+        let Ok(rel) = rel_with_prefix.strip_prefix(plugin_prefix) else {
+            continue;
+        };
+        let path = plugin_dir.join(rel);
+        if !path.is_file() {
+            continue;
+        }
+        let expected_hash = sha256::sha256_hex(expected_bytes);
+        match std::fs::read(&path) {
+            Ok(actual) if sha256::sha256_hex(&actual) == expected_hash => {}
+            _ => drifted.push(rel.display().to_string()),
+        }
+    }
+    drifted
+}
+
 fn plugin_health(home: &Path) -> PluginHealth {
     let mut issues = Vec::new();
     let mut cleanup = Vec::new();
     let binary_version = env!("CARGO_PKG_VERSION");
-    let install = claude::claude_plugin_install(home);
-    if let Some(error) = &install.record_error {
-        issues.push(format!(
-            "cannot tell which Dev Map plugin version Claude Code loads ({error}); the \
-             installed version is unchecked"
-        ));
-    }
-    if let Some(error) = &install.load_error {
-        issues.push(format!(
-            "cannot tell whether Claude Code loads the Dev Map plugin in place from its \
-             marketplace ({error}); only the install record's copy is checked, and it may not \
-             be the one sessions load"
-        ));
-    }
-    if !install.leftovers.is_empty() {
-        let names = install
-            .leftovers
-            .iter()
-            .filter_map(|dir| dir.file_name()?.to_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let active = if install.loaded.is_empty() {
-            "no install record names any version".to_string()
+    let mut checked_dirs = std::collections::BTreeSet::new();
+
+    for profile in claude::claude_profiles(home) {
+        let prefix = if profile.is_active {
+            String::new()
         } else {
-            format!(
-                "the active install is {}",
+            format!("[{}] ", profile.host_label)
+        };
+        let install = claude::claude_plugin_install_in(&profile.config_dir);
+        if let Some(error) = &install.record_error {
+            issues.push(format!(
+                "{prefix}cannot tell which Dev Map plugin version Claude Code loads ({error}); \
+                 the installed version is unchecked"
+            ));
+        }
+        if let Some(error) = &install.load_error {
+            issues.push(format!(
+                "{prefix}cannot tell whether Claude Code loads the Dev Map plugin in place from \
+                 its marketplace ({error}); only the install record's copy is checked, and it \
+                 may not be the one sessions load"
+            ));
+        }
+        if !install.leftovers.is_empty() {
+            let names = install
+                .leftovers
+                .iter()
+                .filter_map(|dir| dir.file_name()?.to_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let active = if install.loaded.is_empty() {
+                "no install record names any version".to_string()
+            } else {
+                format!(
+                    "the active install is {}",
+                    install
+                        .loaded
+                        .iter()
+                        .map(|plugin| plugin.dir.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            cleanup.push(format!(
+                "{prefix}leftover Dev Map plugin cache version(s) {names} under {}: Claude Code \
+                 does not load them ({active}); safe to delete",
+                install.cache.display()
+            ));
+        }
+        // A third state, neither loaded nor a leftover: the record still names a
+        // cache copy, but the plugin loads in place. Not deletable — the record
+        // names it — and not checked, because no session reads it.
+        if install
+            .loaded
+            .iter()
+            .any(|plugin| plugin.origin == claude::LoadOrigin::InPlace)
+            && !install.recorded.is_empty()
+        {
+            cleanup.push(format!(
+                "{prefix}installed_plugins.json names {}, but the {} marketplace is a local \
+                 directory, so sessions load the plugin in place from {}; the cache copy is not \
+                 checked",
+                install
+                    .recorded
+                    .iter()
+                    .map(|dir| dir.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                claude::MARKETPLACE_NAME,
                 install
                     .loaded
                     .iter()
                     .map(|plugin| plugin.dir.display().to_string())
                     .collect::<Vec<_>>()
                     .join(", ")
-            )
-        };
-        cleanup.push(format!(
-            "leftover Dev Map plugin cache version(s) {names} under {}: Claude Code does not \
-             load them ({active}); safe to delete",
-            install.cache.display()
-        ));
-    }
-    // A third state, neither loaded nor a leftover: the record still names a
-    // cache copy, but the plugin loads in place. Not deletable — the record
-    // names it — and not checked, because no session reads it.
-    if install
-        .loaded
-        .iter()
-        .any(|plugin| plugin.origin == claude::LoadOrigin::InPlace)
-        && !install.recorded.is_empty()
-    {
-        cleanup.push(format!(
-            "installed_plugins.json names {}, but the {} marketplace is a local directory, so \
-             sessions load the plugin in place from {}; the cache copy is not checked",
-            install
-                .recorded
-                .iter()
-                .map(|dir| dir.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", "),
-            claude::MARKETPLACE_NAME,
-            install
-                .loaded
-                .iter()
-                .map(|plugin| plugin.dir.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-    if install.enabled != Some(false) {
-        for plugin in &install.loaded {
-            let dir = &plugin.dir;
-            if !dir.is_dir() {
-                let named_by = match plugin.origin {
-                    claude::LoadOrigin::InstallRecord => {
-                        "installed_plugins.json names this install"
-                    }
-                    claude::LoadOrigin::InPlace => {
-                        "the local marketplace loads the plugin in place from here"
-                    }
-                };
-                issues.push(format!(
-                    "{}: {named_by}, and it does not exist",
-                    dir.display()
-                ));
-                continue;
-            }
-            let hooks = dir.join("hooks").join("hooks.json");
-            let mcp = dir.join(".mcp.json");
-            if !hooks.is_file() || !mcp.is_file() {
-                issues.push(format!(
-                    "{}: installed plugin dir is missing hooks/hooks.json or .mcp.json at root \
-                     (malformed layout)",
-                    dir.display()
-                ));
-                continue;
-            }
-            match plugin.version.as_deref() {
-                Some(version) if version == binary_version => {}
-                Some(version) => issues.push(format!(
-                    "{}: installed plugin version {version} does not match binary {binary_version}",
-                    dir.display()
-                )),
-                None => issues.push(format!(
-                    "{}: no version could be read for the loaded plugin (`version` in \
-                     .claude-plugin/plugin.json for an in-place copy, the directory name for a \
-                     cached one); its version is unchecked",
-                    dir.display()
-                )),
-            }
-            if let Ok(text) = integrate::read_host_config(&hooks) {
-                if text.contains("\"args\"") || text.contains("\"async\"") {
-                    issues.push(format!(
-                        "{}: hooks still use args/async; regenerate with `devmap claude plugin` \
-                         (shell-form required for Cursor/Codex)",
-                        hooks.display()
-                    ));
+            ));
+        }
+        if install.enabled != Some(false) {
+            for plugin in &install.loaded {
+                let dir = &plugin.dir;
+                let canonical = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+                if !checked_dirs.insert(canonical) {
+                    continue;
                 }
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-                    if let Some(groups) = value
-                        .pointer("/hooks/SessionEnd")
-                        .and_then(|v| v.as_array())
-                    {
-                        for group in groups {
-                            if let Some(handlers) = group.get("hooks").and_then(|v| v.as_array()) {
-                                for handler in handlers {
-                                    if let Some(timeout) =
-                                        handler.get("timeout").and_then(serde_json::Value::as_f64)
-                                    {
-                                        if timeout > f64::from(claude::SESSION_END_MAX_TIMEOUT_SECS)
+                if !dir.is_dir() {
+                    let named_by = match plugin.origin {
+                        claude::LoadOrigin::InstallRecord => {
+                            "installed_plugins.json names this install"
+                        }
+                        claude::LoadOrigin::InPlace => {
+                            "the local marketplace loads the plugin in place from here"
+                        }
+                    };
+                    issues.push(format!(
+                        "{prefix}{}: {named_by}, and it does not exist",
+                        dir.display()
+                    ));
+                    continue;
+                }
+                let hooks = dir.join("hooks").join("hooks.json");
+                let mcp = dir.join(".mcp.json");
+                if !hooks.is_file() || !mcp.is_file() {
+                    issues.push(format!(
+                        "{prefix}{}: installed plugin dir is missing hooks/hooks.json or .mcp.json at \
+                         root (malformed layout)",
+                        dir.display()
+                    ));
+                    continue;
+                }
+                match plugin.version.as_deref() {
+                    Some(version) if version == binary_version => {
+                        let drifted = plugin_content_digest_drift(dir);
+                        if !drifted.is_empty() {
+                            issues.push(format!(
+                                "{prefix}{}: installed plugin content digest differs from binary \
+                                 {binary_version} ({} drifted file(s): {}); regenerate with \
+                                 `devmap claude plugin`",
+                                dir.display(),
+                                drifted.len(),
+                                drifted.join(", ")
+                            ));
+                        }
+                    }
+                    Some(version) => issues.push(format!(
+                        "{prefix}{}: installed plugin version {version} does not match binary \
+                         {binary_version}",
+                        dir.display()
+                    )),
+                    None => issues.push(format!(
+                        "{prefix}{}: no version could be read for the loaded plugin (`version` in \
+                         .claude-plugin/plugin.json for an in-place copy, the directory name for a \
+                         cached one); its version is unchecked",
+                        dir.display()
+                    )),
+                }
+                if let Ok(text) = integrate::read_host_config(&hooks) {
+                    if text.contains("\"args\"") || text.contains("\"async\"") {
+                        issues.push(format!(
+                            "{prefix}{}: hooks still use args/async; regenerate with `devmap claude \
+                             plugin` (shell-form required for Cursor/Codex)",
+                            hooks.display()
+                        ));
+                    }
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                        if let Some(groups) = value
+                            .pointer("/hooks/SessionEnd")
+                            .and_then(|v| v.as_array())
+                        {
+                            for group in groups {
+                                if let Some(handlers) =
+                                    group.get("hooks").and_then(|v| v.as_array())
+                                {
+                                    for handler in handlers {
+                                        if let Some(timeout) = handler
+                                            .get("timeout")
+                                            .and_then(serde_json::Value::as_f64)
                                         {
-                                            issues.push(format!(
-                                                "{}: SessionEnd timeout {timeout} exceeds host \
-                                                 budget (max {})",
-                                                hooks.display(),
-                                                claude::SESSION_END_MAX_TIMEOUT_SECS
-                                            ));
+                                            if timeout
+                                                > f64::from(claude::SESSION_END_MAX_TIMEOUT_SECS)
+                                            {
+                                                issues.push(format!(
+                                                    "{prefix}{}: SessionEnd timeout {timeout} exceeds \
+                                                     host budget (max {})",
+                                                    hooks.display(),
+                                                    claude::SESSION_END_MAX_TIMEOUT_SECS
+                                                ));
+                                            }
                                         }
-                                    }
-                                    if let Some(command) =
-                                        handler.get("command").and_then(serde_json::Value::as_str)
-                                    {
-                                        if let Some(why) = claude::command_word_defect(command) {
-                                            issues.push(format!(
-                                                "{}: hook command {:?} starts with an executable \
-                                                 that {why}; use an absolute shell-form path",
-                                                hooks.display(),
-                                                command.trim()
-                                            ));
+                                        if let Some(command) = handler
+                                            .get("command")
+                                            .and_then(serde_json::Value::as_str)
+                                        {
+                                            if let Some(why) = claude::command_word_defect(command)
+                                            {
+                                                issues.push(format!(
+                                                    "{prefix}{}: hook command {:?} starts with an \
+                                                     executable that {why}; use an absolute \
+                                                     shell-form path",
+                                                    hooks.display(),
+                                                    command.trim()
+                                                ));
+                                            }
                                         }
                                     }
                                 }
@@ -3048,5 +3139,30 @@ export const Hook = async () => ({
                 host
             );
         }
+    }
+
+    #[test]
+    fn windows_path_detection_finds_devmap_exe() {
+        let base =
+            std::env::temp_dir().join(format!("devmap-win-path-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let exe_a = dir_a.join("devmap.exe");
+        let bin_b = dir_b.join("devmap");
+        std::fs::write(&exe_a, b"fake exe").unwrap();
+        std::fs::write(&bin_b, b"fake posix").unwrap();
+
+        let win_found = resolve_devmap_in_path_dirs([dir_a.clone(), dir_b.clone()], true);
+        assert_eq!(win_found.len(), 2, "win_found = {win_found:?}");
+        assert_eq!(win_found[0], exe_a.canonicalize().unwrap());
+
+        let posix_found = resolve_devmap_in_path_dirs([dir_a, dir_b], false);
+        assert_eq!(posix_found.len(), 1, "posix_found = {posix_found:?}");
+        assert_eq!(posix_found[0], bin_b.canonicalize().unwrap());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

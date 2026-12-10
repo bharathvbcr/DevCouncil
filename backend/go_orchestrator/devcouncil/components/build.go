@@ -193,6 +193,9 @@ func healthCheck(id, bin string, p Prober) error {
 			return err
 		}
 		db := filepath.Join(scratch, "state.sqlite")
+		if _, err := ask("--db", db, "local-repository"); err != nil {
+			return err
+		}
 		if _, err := ask("--db", db, "ready"); err != nil {
 			return err
 		}

@@ -17,7 +17,39 @@ type fakeRunner struct {
 
 func (f *fakeRunner) Run(name string, args []string, dir string, env []string) error {
 	f.calls = append(f.calls, name+" "+strings.Join(args, " "))
-	return writeGoBuildOutput(name, args)
+	if err := writeGoBuildOutput(name, args); err != nil {
+		return err
+	}
+	return writeCargoInstallOutput(name, args)
+}
+
+// writeCargoInstallOutput leaves what a successful `cargo install --root dir ... pkg`
+// leaves: the package's binary under dir/bin/<bin>.
+func writeCargoInstallOutput(name string, args []string) error {
+	if name != "cargo" || len(args) == 0 || args[0] != "install" {
+		return nil
+	}
+	var root string
+	for i := range len(args) - 1 {
+		if args[i] == "--root" {
+			root = args[i+1]
+			break
+		}
+	}
+	if root == "" {
+		return nil
+	}
+	pkg := args[len(args)-1]
+	for _, c := range Catalog {
+		if c.Package == pkg {
+			bindir := filepath.Join(root, "bin")
+			if err := os.MkdirAll(bindir, 0o755); err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(bindir, rustBinaryName(c.Binary)), []byte("remote "+c.ID), 0o755)
+		}
+	}
+	return nil
 }
 
 // writeGoBuildOutput leaves what a successful `go build -o out` leaves: a file
@@ -316,7 +348,7 @@ func TestRemoteInstallPinsTheHostsReleaseTag(t *testing.T) {
 	}
 	r := &fakeRunner{}
 	prefix := t.TempDir()
-	if err := Install(cs, Options{Prefix: prefix, Runner: r, LookPath: noPath}); err != nil {
+	if err := Install(cs, Options{Prefix: prefix, Runner: r, Prober: healthyProber{}, LookPath: noPath, NoRefresh: true}); err != nil {
 		t.Fatal(err)
 	}
 	if len(r.calls) != len(RustIDs(cs)) {
@@ -334,7 +366,7 @@ func TestRemoteInstallRecordsItsRefAndListPrintsIt(t *testing.T) {
 	noCheckoutEnv(t)
 	prefix := t.TempDir()
 	cs, _ := Resolve([]string{"devmap"})
-	if err := Install(cs, Options{Prefix: prefix, Runner: &fakeRunner{}, LookPath: noPath}); err != nil {
+	if err := Install(cs, Options{Prefix: prefix, Runner: &fakeRunner{}, Prober: healthyProber{}, LookPath: noPath, NoRefresh: true}); err != nil {
 		t.Fatal(err)
 	}
 	st, err := LoadState(prefix)
@@ -429,7 +461,7 @@ func TestRevPinsARemoteInstall(t *testing.T) {
 	noCheckoutEnv(t)
 	prefix := t.TempDir()
 	r := &fakeRunner{}
-	code := runInstall([]string{"devmap", "--rev", "0123abc", "--prefix", prefix}, Options{Runner: r, HostVersion: "0.2.5-dev", LookPath: noPath})
+	code := runInstall([]string{"devmap", "--rev", "0123abc", "--prefix", prefix, "--no-refresh"}, Options{Runner: r, Prober: healthyProber{}, HostVersion: "0.2.5-dev", LookPath: noPath})
 	if code != 0 {
 		t.Fatalf("exit %d", code)
 	}

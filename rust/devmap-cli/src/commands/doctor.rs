@@ -135,7 +135,8 @@ fn doctor_report(
 /// the others are missing. A check that could not run is a warning, never
 /// silence: the receipt is per-workspace state and is not version-controlled.
 fn skills_receipt_warning(root: &Path) -> Option<String> {
-    if !root.join(".devcouncil-skills.json").is_file() {
+    let receipt_path = root.join(".devcouncil-skills.json");
+    if !receipt_path.is_file() {
         return None;
     }
     let destinations: Vec<&str> = crate::skills::DEFAULT_DESTINATIONS
@@ -143,6 +144,14 @@ fn skills_receipt_warning(root: &Path) -> Option<String> {
         .copied()
         .filter(|dest| root.join(dest).is_dir())
         .collect();
+    if destinations.is_empty() {
+        return Some(
+            "skills receipt `.devcouncil-skills.json` exists, but none of the default skill \
+             directories (.claude/skills, .cursor/skills, .agents/skills) are present; run \
+             `devmap skills install` to reinstall them"
+                .to_string(),
+        );
+    }
     match crate::skills::install_devmap_skills(root, &destinations, false, true) {
         Ok(report) if report.check_ok => None,
         Ok(report) => Some(format!(
