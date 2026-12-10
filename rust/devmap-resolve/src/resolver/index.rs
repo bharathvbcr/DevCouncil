@@ -1631,6 +1631,13 @@ impl Resolver {
                 ) {
                     continue;
                 }
+                if family == LangFamily::Swift
+                    && self
+                        .resolve_heritage_source_symbol(ext, reference)
+                        .is_none()
+                {
+                    continue;
+                }
                 let Some(subtype) = reference
                     .enclosing_symbol
                     .as_deref()

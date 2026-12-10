@@ -300,6 +300,7 @@ fn is_modifier_node(kind: &str) -> bool {
             | "comment"
             | "line_comment"
             | "block_comment"
+            | "lifetime"
     )
 }
 
@@ -434,6 +435,9 @@ fn heritage_clauses<'a>(
         (
             "typescript" | "tsx" | "javascript",
             "class_declaration" | "class"
+        ) | (
+            "typescript" | "tsx",
+            "abstract_class_declaration" | "interface_declaration"
         ) | ("python", "class_definition")
             | (
                 "java",
@@ -456,7 +460,7 @@ fn heritage_clauses<'a>(
                 "class_definition" | "object_definition" | "trait_definition"
             )
             | ("dart", "class_declaration")
-            | ("rust", "impl_item")
+            | ("rust", "impl_item" | "trait_item")
             | ("objc", "class_interface" | "class_implementation")
             | ("solidity", "contract_declaration" | "interface_declaration")
             | ("go", "type_spec")
@@ -477,6 +481,8 @@ fn heritage_clauses<'a>(
                 collect_ts_heritage(child, &mut clauses);
                 continue;
             }
+            ("typescript" | "tsx", "extends_type_clause") => Relation::Extends,
+            ("rust", "trait_bounds") if container == "trait_item" => Relation::Extends,
             // Python states no relation: `class W(Base, Mixin)` is an
             // `argument_list` and a metaclass keyword argument lives there too.
             // Only the positional entries are bases: `metaclass=M` and any
@@ -758,7 +764,7 @@ pub(crate) fn push_heritage_references(
             (declarer, enclosing)
         }
     } else {
-        let declarer = if lang == "rust" {
+        let declarer = if lang == "rust" && node.kind() == "impl_item" {
             node.child_by_field_name("type").map(|n| text(n, source))
         } else {
             declared_type_name(node, source)
