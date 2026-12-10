@@ -3,7 +3,6 @@ package gate
 import (
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
@@ -102,7 +101,7 @@ func TestASubstitutionKeepsItsInnerRefusalsSeverity(t *testing.T) {
 
 	// Soft is now soft everywhere it appears: the dev posture demotes it, just
 	// as it demotes `date` written on its own.
-	dev := newGate(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+	dev := newGate(t, map[string]string{KeyHarnessPosture: PostureDev})
 	if d, err := dev.EvaluateCommand(`echo "$(date)"`, task); err != nil || d.Blocked() {
 		t.Errorf("a soft inner refusal must be demotable like the same command alone: %+v %v", d, err)
 	}
@@ -118,7 +117,7 @@ func TestASubstitutionCannotLaunderAHardRefusal(t *testing.T) {
 		"echo `git commit --no-gpg-sign -m x`",
 		"echo $(echo $(git push -f))",
 	} {
-		g := newGate(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+		g := newGate(t, map[string]string{KeyHarnessPosture: PostureDev})
 		d, err := g.EvaluateCommand(cmd, task)
 		if err != nil {
 			t.Fatal(err)

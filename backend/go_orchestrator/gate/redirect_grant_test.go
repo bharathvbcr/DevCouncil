@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/grants"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
@@ -62,14 +61,14 @@ func TestACommandGrantDoesNotClearAFileRefusal(t *testing.T) {
 		},
 		{
 			name:      "agent self-grant on command.not_allowed",
-			overrides: map[string]string{flags.GrantsAgentCommands: "true"},
+			overrides: map[string]string{KeyGrantsAgentCommands: "true"},
 			by:        &grants.Grantor{Authority: grants.Agent, ID: "executor"},
 		},
 		{
 			name: "command mode advisory, file mode enforcing, no grant at all",
 			overrides: map[string]string{
-				flags.PolicyCommandMode: flags.ModeAdvisory,
-				flags.PolicyFileMode:    flags.ModeEnforce,
+				KeyPolicyCommandMode: ModeAdvisory,
+				KeyPolicyFileMode:    ModeEnforce,
 			},
 		},
 	} {

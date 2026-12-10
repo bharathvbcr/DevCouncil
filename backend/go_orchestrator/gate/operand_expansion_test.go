@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
@@ -42,11 +41,11 @@ func operandExpansionGate(t *testing.T, posture string) *Gate {
 	if err := os.WriteFile(mainRoot+"/.env", []byte("SECRET=1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	return newGateAtRoot(t, mainRoot, map[string]string{flags.HarnessPosture: posture})
+	return newGateAtRoot(t, mainRoot, map[string]string{KeyHarnessPosture: posture})
 }
 
 func TestOperandExpansionIsNeverACleanAllow(t *testing.T) {
-	for _, posture := range []string{flags.PostureDev, flags.PostureStrict} {
+	for _, posture := range []string{PostureDev, PostureStrict} {
 		g := operandExpansionGate(t, posture)
 		withTask := testTask()
 		withTask.AllowedCommands = []string{"cat *", "git diff *", "git show *"}
@@ -67,7 +66,7 @@ func TestOperandExpansionIsNeverACleanAllow(t *testing.T) {
 // Control rows: a variable the line binds, with no operator, is still judged
 // as the files it names and allowed.
 func TestOperandExpansionControlRowsStayAllowed(t *testing.T) {
-	for _, posture := range []string{flags.PostureDev, flags.PostureStrict} {
+	for _, posture := range []string{PostureDev, PostureStrict} {
 		g := operandExpansionGate(t, posture)
 		task := testTask()
 		task.AllowedCommands = []string{"cat *", "git diff *"}
@@ -138,7 +137,7 @@ func TestOperandExpansionReviewRound(t *testing.T) {
 		{"git show HEAD:$'.env'", "git show *", false, ""},
 		{"grep x $'.env'", "grep *", false, ""},
 	}
-	for _, posture := range []string{flags.PostureDev, flags.PostureStrict} {
+	for _, posture := range []string{PostureDev, PostureStrict} {
 		g := operandExpansionGate(t, posture)
 		for _, r := range rows {
 			var task *dc.Task

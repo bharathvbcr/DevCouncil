@@ -12,7 +12,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/configfile"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
 
@@ -94,7 +94,7 @@ func Load(root string) Snapshot {
 		VerificationOrigin: OriginDefault,
 		ConfigPath:         path,
 	}
-	f, err := flags.OpenRegular(path)
+	f, err := configfile.OpenRegular(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return snap
@@ -104,7 +104,7 @@ func Load(root string) Snapshot {
 	}
 	snap.ConfigPresent = true
 	defer func() { _ = f.Close() }()
-	layer, err := flags.ParseConfigLayer(f)
+	layer, err := configfile.ParseConfigLayer(f)
 	if err != nil {
 		return failClosed(snap, fmt.Sprintf("%s: %v", path, err))
 	}

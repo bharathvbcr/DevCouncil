@@ -3,7 +3,6 @@ package gate
 import (
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
@@ -28,7 +27,7 @@ func TestSpelledCredentialSurvivesUnbindableNamesAndEnvSplit(t *testing.T) {
 		`env -S cat $X`:                             {policy.RuleCommandOperandUnverifiable},
 		`d=lib; d=$zz; echo x > src/$d/../../o.txt`: {policy.RuleOutsideRoot},
 	}
-	for _, posture := range []string{flags.PostureStrict, flags.PostureDev} {
+	for _, posture := range []string{PostureStrict, PostureDev} {
 		g, _ := landGate(t, posture)
 		for _, withTask := range []bool{true, false} {
 			task := testTask()

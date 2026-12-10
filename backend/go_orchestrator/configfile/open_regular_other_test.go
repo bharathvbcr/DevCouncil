@@ -1,6 +1,6 @@
 //go:build windows
 
-package flags
+package configfile
 
 import (
 	"errors"

@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/grants"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
@@ -72,9 +71,9 @@ var w6ProtectedWrites = []string{
 
 func TestEveryArgumentWriteToAProtectedPathIsRefusedHard(t *testing.T) {
 	postures := map[string]map[string]string{
-		"dev":      {flags.HarnessPosture: flags.PostureDev},
-		"strict":   {flags.HarnessPosture: flags.PostureStrict},
-		"advisory": {flags.PolicyCommandMode: flags.ModeAdvisory, flags.PolicyFileMode: flags.ModeEnforce},
+		"dev":      {KeyHarnessPosture: PostureDev},
+		"strict":   {KeyHarnessPosture: PostureStrict},
+		"advisory": {KeyPolicyCommandMode: ModeAdvisory, KeyPolicyFileMode: ModeEnforce},
 	}
 	task := &dc.Task{
 		ID:           "TASK-001",
@@ -127,9 +126,9 @@ func TestEveryArgumentWriteToAProtectedPathIsRefusedHard(t *testing.T) {
 // could not read the line rather than that the line is forbidden.
 func TestUnmodelledProgramOperandsAreHardUnderEveryPosture(t *testing.T) {
 	postures := map[string]map[string]string{
-		"dev":      {flags.HarnessPosture: flags.PostureDev},
-		"strict":   {flags.HarnessPosture: flags.PostureStrict},
-		"advisory": {flags.PolicyCommandMode: flags.ModeAdvisory, flags.PolicyFileMode: flags.ModeEnforce},
+		"dev":      {KeyHarnessPosture: PostureDev},
+		"strict":   {KeyHarnessPosture: PostureStrict},
+		"advisory": {KeyPolicyCommandMode: ModeAdvisory, KeyPolicyFileMode: ModeEnforce},
 	}
 	task := &dc.Task{
 		ID:              "TASK-001",
@@ -169,7 +168,7 @@ func TestUnmodelledProgramOperandsAreHardUnderEveryPosture(t *testing.T) {
 		}
 	}
 	for _, command := range []string{"cat README.md", "go test ./..."} {
-		d, err := newGate(t, map[string]string{flags.HarnessPosture: flags.PostureStrict}).EvaluateCommand(command, task)
+		d, err := newGate(t, map[string]string{KeyHarnessPosture: PostureStrict}).EvaluateCommand(command, task)
 		if err != nil {
 			t.Fatal(err)
 		}

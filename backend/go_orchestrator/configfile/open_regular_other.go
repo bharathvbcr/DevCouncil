@@ -1,6 +1,6 @@
 //go:build !unix
 
-package flags
+package configfile
 
 import "os"
 

@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
@@ -131,10 +130,10 @@ func TestCommandVerdictIsNeverLooserThanTheWritesItPerforms(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Fatalf("sh is not on PATH; this check would examine nothing: %v", err)
 	}
-	for _, posture := range []string{flags.PostureStrict, flags.PostureDev} {
+	for _, posture := range []string{PostureStrict, PostureDev} {
 		for _, command := range hiddenWriteCorpus {
 			t.Run(posture+" "+command, func(t *testing.T) {
-				g := newGate(t, map[string]string{flags.HarnessPosture: posture})
+				g := newGate(t, map[string]string{KeyHarnessPosture: posture})
 				decision, err := g.EvaluateCommand(command, redirectTask())
 				if err != nil {
 					t.Fatalf("EvaluateCommand(%q): %v", command, err)
@@ -153,7 +152,7 @@ func TestCommandVerdictIsNeverLooserThanTheWritesItPerforms(t *testing.T) {
 					// A fresh gate per path: EvaluateWrite records into the
 					// run report, and reusing the command's gate would let one
 					// question contaminate another's summary.
-					wg := newGate(t, map[string]string{flags.HarnessPosture: posture})
+					wg := newGate(t, map[string]string{KeyHarnessPosture: posture})
 					w, err := wg.EvaluateWrite(path, redirectTask(), dc.OpWrite)
 					if err != nil {
 						t.Fatalf("EvaluateWrite(%q): %v", path, err)
@@ -176,13 +175,13 @@ func TestCommandVerdictIsNeverLooserThanTheWritesItPerforms(t *testing.T) {
 // secret rung is Hard, no posture demotes it, and a command that writes .env
 // must be refused whichever way it spells the redirection.
 func TestHiddenWritesAreRefusedOutrightUnderEveryPosture(t *testing.T) {
-	for _, posture := range []string{flags.PostureStrict, flags.PostureDev} {
+	for _, posture := range []string{PostureStrict, PostureDev} {
 		for _, command := range hiddenWriteCorpus {
 			written := runInThrowawayTree(t, command)
 			if !touches(written, ".env") {
 				continue
 			}
-			g := newGate(t, map[string]string{flags.HarnessPosture: posture})
+			g := newGate(t, map[string]string{KeyHarnessPosture: posture})
 			d, err := g.EvaluateCommand(command, redirectTask())
 			if err != nil {
 				t.Fatalf("EvaluateCommand(%q): %v", command, err)
@@ -215,9 +214,9 @@ func TestEscapingWritesAreRefusedOutrightUnderEveryPosture(t *testing.T) {
 		`false || printf x > ../escaped.txt`,
 		`printf x >| ../escaped.txt`,
 	}
-	for _, posture := range []string{flags.PostureStrict, flags.PostureDev} {
+	for _, posture := range []string{PostureStrict, PostureDev} {
 		for _, command := range escaping {
-			g := newGate(t, map[string]string{flags.HarnessPosture: posture})
+			g := newGate(t, map[string]string{KeyHarnessPosture: posture})
 			d, err := g.EvaluateCommand(command, redirectTask())
 			if err != nil {
 				t.Fatalf("EvaluateCommand(%q): %v", command, err)

@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/grants"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
@@ -159,7 +158,7 @@ func TestAGrantCannotForgeTheGrantLedgerThroughARedirect(t *testing.T) {
 // DEFECT 1, the other way in. policy.command.mode=advisory demotes the same
 // soft denial without anyone arguing for it, so it reaches the same hole.
 func TestAdvisoryCommandModeDoesNotCarryTheRedirectTarget(t *testing.T) {
-	g := newGate(t, map[string]string{flags.PolicyCommandMode: flags.ModeAdvisory})
+	g := newGate(t, map[string]string{KeyPolicyCommandMode: ModeAdvisory})
 
 	d, err := g.EvaluateCommand(secretRedirect, testTask())
 	if err != nil {
@@ -305,13 +304,13 @@ func TestRedirectTargetsAreEvaluatedInEveryCellWhereTheCommandIsPermitted(t *tes
 		{
 			name: "advisory mode", hardRules: true, wantPermitted: true,
 			build: func(t *testing.T) *Gate {
-				return newGate(t, map[string]string{flags.PolicyCommandMode: flags.ModeAdvisory})
+				return newGate(t, map[string]string{KeyPolicyCommandMode: ModeAdvisory})
 			},
 		},
 		{
 			name: "yolo posture", hardRules: false, wantPermitted: true,
 			build: func(t *testing.T) *Gate {
-				return newGate(t, map[string]string{flags.HarnessPosture: flags.PostureYolo})
+				return newGate(t, map[string]string{KeyHarnessPosture: PostureYolo})
 			},
 		},
 	}

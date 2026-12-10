@@ -8,7 +8,6 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
@@ -20,19 +19,19 @@ import (
 // against the task from one taken without it.
 func enforcingGate(t *testing.T, root string) *gate.Gate {
 	t.Helper()
-	reg, err := flags.NewHarnessRegistry("")
+	settings, err := gate.LoadSettings("")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for key, value := range map[string]string{
-		flags.PolicyFileMode:  flags.ModeEnforce,
-		flags.PolicyHardRules: "true",
+		gate.KeyPolicyFileMode:  gate.ModeEnforce,
+		gate.KeyPolicyHardRules: "true",
 	} {
-		if err := reg.Set(flags.Human, key, value); err != nil {
+		if err := settings.Set(key, value); err != nil {
 			t.Fatal(err)
 		}
 	}
-	g, err := gate.New(reg, root, nil)
+	g, err := gate.New(settings, root, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

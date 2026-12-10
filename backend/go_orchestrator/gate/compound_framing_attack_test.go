@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
@@ -125,7 +124,7 @@ func attackCommand(cmd, sib string) string {
 }
 
 func TestCompoundFramingAttackRound(t *testing.T) {
-	for _, posture := range []string{flags.PostureDev, flags.PostureStrict} {
+	for _, posture := range []string{PostureDev, PostureStrict} {
 		for _, withTask := range []bool{false, true} {
 			mainRoot, wtB, _ := setupGateWorktreeEnv(t)
 			for _, root := range []string{mainRoot, wtB} {
@@ -133,7 +132,7 @@ func TestCompoundFramingAttackRound(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			g := newGateAtRoot(t, mainRoot, map[string]string{flags.HarnessPosture: posture})
+			g := newGateAtRoot(t, mainRoot, map[string]string{KeyHarnessPosture: posture})
 			var task *dc.Task
 			if withTask {
 				task = testTask()
@@ -164,7 +163,7 @@ func TestCompoundFramingAttackRound(t *testing.T) {
 				if d.Clean() {
 					t.Errorf("%s: %q must never be a clean allow, got %+v", name, c, d)
 				}
-				if posture == flags.PostureStrict && !d.Blocked() {
+				if posture == PostureStrict && !d.Blocked() {
 					t.Errorf("%s: %q must be refused under strict, got action=%s", name, c, d.Action)
 				}
 			}

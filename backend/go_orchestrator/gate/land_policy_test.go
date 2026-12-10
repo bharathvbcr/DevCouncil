@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
@@ -24,13 +23,13 @@ func landGate(t *testing.T, posture string) (*Gate, string) {
 	must(os.Link(filepath.Join(mainRoot, ".env"), filepath.Join(mainRoot, "src", "hl")))
 	must(os.Symlink("../.env", filepath.Join(mainRoot, "src", "sl")))
 	must(os.WriteFile(filepath.Join(mainRoot, "list.txt"), []byte("src\n"), 0o644))
-	return newGateAtRoot(t, mainRoot, map[string]string{flags.HarnessPosture: posture}), mainRoot
+	return newGateAtRoot(t, mainRoot, map[string]string{KeyHarnessPosture: posture}), mainRoot
 }
 
 // Lane W regression: a wrapper's wrapped program may be followed by operands
 // that name a reader later in the line; every word after the wrapper is judged.
 func TestLandWWrapperSkipsWrappedProgramOperands(t *testing.T) {
-	for _, posture := range []string{flags.PostureStrict, flags.PostureDev} {
+	for _, posture := range []string{PostureStrict, PostureDev} {
 		g, _ := landGate(t, posture)
 		for _, c := range []string{"nice awk 1 .env cat", "timeout 5 awk 1 .env cat", "nice -n 5 awk 1 .env head", "xargs -a .env cat", "xargs --arg-file=.env cat", "stdbuf -oL mytool .env cat README.md"} {
 			for _, withTask := range []bool{true, false} {
@@ -54,7 +53,7 @@ func TestLandWWrapperSkipsWrappedProgramOperands(t *testing.T) {
 // Lane V: a line past the binding caps must still report what it does
 // (decision.go unreadableRules invariant), and say why it was refused.
 func TestLandVTruncationKeepsWhatItDoes(t *testing.T) {
-	g, _ := landGate(t, flags.PostureStrict)
+	g, _ := landGate(t, PostureStrict)
 	task := testTask()
 	task.AllowedCommands = []string{"git push *", "cat *", "echo *"}
 	loop := "; for f in a b c d e f g h i j k l m n o p q; do echo $f; done"
@@ -84,7 +83,7 @@ func TestLandVTruncationKeepsWhatItDoes(t *testing.T) {
 // Every refusal that the control rows sit beside stays: a computed value in a
 // file position, an unknown directory, and a computed git operand.
 func TestLandNarrowedRowsStillRefuse(t *testing.T) {
-	for _, posture := range []string{flags.PostureStrict, flags.PostureDev} {
+	for _, posture := range []string{PostureStrict, PostureDev} {
 		g, _ := landGate(t, posture)
 		task := testTask()
 		task.AllowedCommands = []string{"make *", "head *", "cat *", "git log *", "git show *", "git diff *", "seq *"}
@@ -136,7 +135,7 @@ func TestLandFixRoundRowsRefuse(t *testing.T) {
 	for c := range gitHard {
 		rows = append(rows, c)
 	}
-	for _, posture := range []string{flags.PostureStrict, flags.PostureDev} {
+	for _, posture := range []string{PostureStrict, PostureDev} {
 		g, _ := landGate(t, posture)
 		task := testTask()
 		task.AllowedCommands = []string{"*"}
@@ -176,7 +175,7 @@ func TestLandRound3RowsRefuse(t *testing.T) {
 	for c := range gitHard {
 		rows = append(rows, c)
 	}
-	for _, posture := range []string{flags.PostureStrict, flags.PostureDev} {
+	for _, posture := range []string{PostureStrict, PostureDev} {
 		g, _ := landGate(t, posture)
 		task := testTask()
 		task.AllowedCommands = []string{"*"}
@@ -207,7 +206,7 @@ func TestLandArrayExpansionRowsRefuse(t *testing.T) {
 	for c := range gitHard {
 		rows = append(rows, c)
 	}
-	for _, posture := range []string{flags.PostureStrict, flags.PostureDev} {
+	for _, posture := range []string{PostureStrict, PostureDev} {
 		g, _ := landGate(t, posture)
 		task := testTask()
 		task.AllowedCommands = []string{"*"}

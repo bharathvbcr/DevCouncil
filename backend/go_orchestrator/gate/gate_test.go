@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/grants"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
@@ -40,21 +39,18 @@ func testTask() *dc.Task {
 // test. The dev posture has its own tests below.
 func newGate(t *testing.T, overrides map[string]string) *Gate {
 	t.Helper()
-	reg := flags.New()
-	if err := flags.DefineHarnessFlags(reg); err != nil {
-		t.Fatalf("define: %v", err)
-	}
-	merged := map[string]string{flags.HarnessPosture: flags.PostureStrict}
+	settings := NewSettings()
+	merged := map[string]string{KeyHarnessPosture: PostureStrict}
 	for k, v := range overrides {
 		merged[k] = v
 	}
 	overrides = merged
 	if len(overrides) > 0 {
-		if err := reg.LoadConfig(overrides); err != nil {
+		if err := settings.LoadConfig(overrides); err != nil {
 			t.Fatalf("config: %v", err)
 		}
 	}
-	g, err := New(reg, t.TempDir(), nil)
+	g, err := New(settings, t.TempDir(), nil)
 	if err != nil {
 		t.Fatalf("new gate: %v", err)
 	}
@@ -195,7 +191,7 @@ func TestAgentMayGrantOnlyScopeRulesInItsOwnTask(t *testing.T) {
 }
 
 func TestAgentGrantsCanBeDisabledByFlag(t *testing.T) {
-	g := newGate(t, map[string]string{flags.GrantsAgentEnabled: "false"})
+	g := newGate(t, map[string]string{KeyGrantsAgentEnabled: "false"})
 	task := testTask()
 	d, _ := g.EvaluateWrite("internal/other.go", task, dc.OpWrite)
 
@@ -209,7 +205,7 @@ func TestAgentGrantsCanBeDisabledByFlag(t *testing.T) {
 		t.Fatalf("human grant should still work: %v", err)
 	}
 	rep := g.Report()
-	if len(rep.WeakenedFlags) != 1 || !strings.Contains(rep.WeakenedFlags[0], flags.GrantsAgentEnabled) {
+	if len(rep.WeakenedFlags) != 1 || !strings.Contains(rep.WeakenedFlags[0], KeyGrantsAgentEnabled) {
 		t.Fatalf("weakened flags = %v, want the agent-grants flag named", rep.WeakenedFlags)
 	}
 }
@@ -234,14 +230,14 @@ func TestAgentGrantIsSingleUse(t *testing.T) {
 }
 
 func TestAdvisoryModeDemotesSoftDenialsButNotHardOnes(t *testing.T) {
-	g := newGate(t, map[string]string{flags.PolicyFileMode: flags.ModeAdvisory})
+	g := newGate(t, map[string]string{KeyPolicyFileMode: ModeAdvisory})
 	task := testTask()
 
 	soft, _ := g.EvaluateWrite("internal/other.go", task, dc.OpWrite)
 	if soft.Blocked() {
 		t.Fatal("advisory mode should not block a soft denial")
 	}
-	if soft.Demoted == "" || !strings.Contains(soft.Demoted, flags.PolicyFileMode) {
+	if soft.Demoted == "" || !strings.Contains(soft.Demoted, KeyPolicyFileMode) {
 		t.Fatalf("a demoted allow must name the flag responsible, got %q", soft.Demoted)
 	}
 	if soft.Rule != policy.RuleUnplannedScope {
@@ -314,11 +310,7 @@ func TestForbiddenChangeIsSoftButNotAgentGrantable(t *testing.T) {
 // TestDevPostureReportsInsteadOfBlocking is the shipped default: a soft scope
 // violation must be visible and must not stop the work.
 func TestDevPostureReportsInsteadOfBlocking(t *testing.T) {
-	reg := flags.New()
-	if err := flags.DefineHarnessFlags(reg); err != nil {
-		t.Fatal(err)
-	}
-	g, err := New(reg, t.TempDir(), nil)
+	g, err := New(NewSettings(), t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -333,7 +325,7 @@ func TestDevPostureReportsInsteadOfBlocking(t *testing.T) {
 	if d.Rule != policy.RuleUnplannedScope {
 		t.Fatalf("rule = %q, want the rule that would have fired to be recorded anyway", d.Rule)
 	}
-	if d.Demoted == "" || !strings.Contains(d.Demoted, flags.HarnessPosture) {
+	if d.Demoted == "" || !strings.Contains(d.Demoted, KeyHarnessPosture) {
 		t.Fatalf("demoted = %q, want it to name harness.posture as the reason", d.Demoted)
 	}
 	if d.Clean() {
@@ -341,7 +333,7 @@ func TestDevPostureReportsInsteadOfBlocking(t *testing.T) {
 	}
 
 	rep := g.Report()
-	if rep.Posture != flags.PostureDev {
+	if rep.Posture != PostureDev {
 		t.Fatalf("report posture = %q", rep.Posture)
 	}
 	if rep.Strict() {
@@ -356,11 +348,7 @@ func TestDevPostureReportsInsteadOfBlocking(t *testing.T) {
 // Development friction is a scope disagreement; a write to a credential file is
 // not, and no posture turns one into the other.
 func TestDevPostureStillBlocksHardRules(t *testing.T) {
-	reg := flags.New()
-	if err := flags.DefineHarnessFlags(reg); err != nil {
-		t.Fatal(err)
-	}
-	g, err := New(reg, t.TempDir(), nil)
+	g, err := New(NewSettings(), t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,17 +371,14 @@ func TestDevPostureStillBlocksHardRules(t *testing.T) {
 
 // TestExplicitModeOverridesThePosture: an operator who typed a value meant it.
 func TestExplicitModeOverridesThePosture(t *testing.T) {
-	reg := flags.New()
-	if err := flags.DefineHarnessFlags(reg); err != nil {
-		t.Fatal(err)
-	}
-	if err := reg.LoadConfig(map[string]string{
-		flags.HarnessPosture: flags.PostureDev,
-		flags.PolicyFileMode: flags.ModeEnforce,
+	settings := NewSettings()
+	if err := settings.LoadConfig(map[string]string{
+		KeyHarnessPosture: PostureDev,
+		KeyPolicyFileMode: ModeEnforce,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	g, err := New(reg, t.TempDir(), nil)
+	g, err := New(settings, t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -457,7 +442,7 @@ func TestARefusedOverrideIsNotAnnounced(t *testing.T) {
 // promises: nothing soft reaches the operator as a question, because nothing
 // soft is left blocked for the approval seam to escalate.
 func TestYoloPostureAllowsSoftDenialsWithoutAsking(t *testing.T) {
-	g := newGate(t, map[string]string{flags.HarnessPosture: flags.PostureYolo})
+	g := newGate(t, map[string]string{KeyHarnessPosture: PostureYolo})
 
 	d, err := g.EvaluateWrite("internal/unplanned.go", testTask(), dc.OpWrite)
 	if err != nil {
@@ -472,7 +457,7 @@ func TestYoloPostureAllowsSoftDenialsWithoutAsking(t *testing.T) {
 	if d.Rule != policy.RuleUnplannedScope {
 		t.Fatalf("rule = %q, want the rule that would have fired recorded anyway", d.Rule)
 	}
-	if d.Demoted == "" || !strings.Contains(d.Demoted, flags.PostureYolo) {
+	if d.Demoted == "" || !strings.Contains(d.Demoted, PostureYolo) {
 		t.Fatalf("demoted = %q, want it to name the yolo posture as the reason", d.Demoted)
 	}
 	if d.Clean() {
@@ -488,7 +473,7 @@ func TestYoloPostureAllowsSoftDenialsWithoutAsking(t *testing.T) {
 	}
 
 	rep := g.Report()
-	if rep.Posture != flags.PostureYolo || rep.Demoted != 2 {
+	if rep.Posture != PostureYolo || rep.Demoted != 2 {
 		t.Fatalf("report = %+v, want both demotions counted under the yolo posture", rep)
 	}
 	if rep.Strict() {
@@ -508,7 +493,7 @@ func TestYoloPostureAllowsSoftDenialsWithoutAsking(t *testing.T) {
 // and the run summary has to say the rules did not run even when nothing was
 // denied — "nothing was denied" and "nothing was asked" are different facts.
 func TestYoloPostureAlsoDisablesHardRules(t *testing.T) {
-	g := newGate(t, map[string]string{flags.HarnessPosture: flags.PostureYolo})
+	g := newGate(t, map[string]string{KeyHarnessPosture: PostureYolo})
 	task := testTask()
 	task.PlannedFiles = append(task.PlannedFiles, dc.PlannedFile{Path: "**", AllowedChange: dc.ChangeModify})
 
@@ -558,8 +543,8 @@ func TestYoloPostureAlsoDisablesHardRules(t *testing.T) {
 // rules kept has to be able to say so, and saying so has to work.
 func TestExplicitHardRulesSurviveYolo(t *testing.T) {
 	g := newGate(t, map[string]string{
-		flags.HarnessPosture:  flags.PostureYolo,
-		flags.PolicyHardRules: "true",
+		KeyHarnessPosture:  PostureYolo,
+		KeyPolicyHardRules: "true",
 	})
 	task := testTask()
 	task.PlannedFiles = append(task.PlannedFiles, dc.PlannedFile{Path: "**", AllowedChange: dc.ChangeModify})

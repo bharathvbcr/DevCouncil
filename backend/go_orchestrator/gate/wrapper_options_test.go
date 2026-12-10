@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
@@ -66,7 +65,7 @@ func TestWrapperOptionsReachOperandRungs(t *testing.T) {
 	allowed := []string{
 		"env -i go test ./...", "timeout 60 go build ./...", "nice -n 10 make", "env FOO=1 cat README.md", "sudo -u root ls",
 	}
-	for _, posture := range []string{flags.PostureStrict, flags.PostureDev} {
+	for _, posture := range []string{PostureStrict, PostureDev} {
 		g, _ := landGate(t, posture)
 		for _, withTask := range []bool{true, false} {
 			var task *dc.Task
@@ -81,7 +80,7 @@ func TestWrapperOptionsReachOperandRungs(t *testing.T) {
 				}
 				t.Logf("ROW %s task=%v %q -> %s %s %q %v", posture, withTask, row.line, d.Action, d.Severity, d.Rule, d.Degraded)
 				want := row.rules
-				if posture == flags.PostureStrict && slices.Contains(want, policy.RuleCommandDirectoryChange) {
+				if posture == PostureStrict && slices.Contains(want, policy.RuleCommandDirectoryChange) {
 					// As for a plain cd, strict reports the scope refusal first.
 					want = append(slices.Clone(want), policy.RuleUnplannedScope, policy.RuleNoTask)
 				}

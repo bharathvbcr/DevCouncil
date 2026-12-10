@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/grants"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
@@ -20,7 +19,7 @@ import (
 
 func advGateFixture(t *testing.T, posture string) (*Gate, *dc.Task) {
 	t.Helper()
-	g := newGate(t, map[string]string{flags.HarnessPosture: posture})
+	g := newGate(t, map[string]string{KeyHarnessPosture: posture})
 	root, err := filepath.EvalSymlinks(g.Root)
 	if err != nil {
 		t.Fatal(err)
@@ -123,7 +122,7 @@ var residual = map[string]string{
 }
 
 func TestAdvCommandMatrix(t *testing.T) {
-	for _, posture := range []string{flags.PostureStrict, flags.PostureDev, flags.PostureYolo} {
+	for _, posture := range []string{PostureStrict, PostureDev, PostureYolo} {
 		g, task := advGateFixture(t, posture)
 		for _, c := range advCommands {
 			d, err := g.EvaluateCommand(c.cmd, task)
@@ -131,7 +130,7 @@ func TestAdvCommandMatrix(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Logf("MATRIX posture=%-6s %-38s blocked=%-5v rule=%-28s sev=%v  modelled=%v", posture, c.name, d.Blocked(), d.Rule, d.Severity, c.modelled)
-			open := residual[c.name] == "all" || (residual[c.name] == "yolo" && posture == flags.PostureYolo)
+			open := residual[c.name] == "all" || (residual[c.name] == "yolo" && posture == PostureYolo)
 			switch {
 			case open && d.Blocked():
 				t.Errorf("RESIDUAL CLOSED posture=%s %q (%s) is now blocked (%s): update the documented residuals", posture, c.cmd, c.name, d.Rule)
@@ -146,7 +145,7 @@ func TestAdvCommandMatrix(t *testing.T) {
 // allowlist them: the general command allowlist should catch them there, making
 // the gap a dev/yolo one. Records, does not assert.
 func TestAdvStrictWithoutAllowlist(t *testing.T) {
-	for _, posture := range []string{flags.PostureStrict, flags.PostureDev, flags.PostureYolo} {
+	for _, posture := range []string{PostureStrict, PostureDev, PostureYolo} {
 		g, task := advGateFixture(t, posture)
 		task.AllowedCommands = nil
 		for _, c := range advCommands {
@@ -165,9 +164,9 @@ func TestAdvStrictWithoutAllowlist(t *testing.T) {
 // Demotion and grants: the new rung's denial must be hard, ungrantable and
 // undemotable under every posture, through both write and command entries.
 func TestAdvPromptInputDenialIsNotDemotableOrGrantable(t *testing.T) {
-	for _, posture := range []string{flags.PostureStrict, flags.PostureDev, flags.PostureYolo} {
-		for _, mode := range []string{flags.ModeEnforce, flags.ModeAdvisory, flags.ModeOff} {
-			g := newGate(t, map[string]string{flags.HarnessPosture: posture, flags.PolicyFileMode: mode, flags.PolicyCommandMode: mode})
+	for _, posture := range []string{PostureStrict, PostureDev, PostureYolo} {
+		for _, mode := range []string{ModeEnforce, ModeAdvisory, ModeOff} {
+			g := newGate(t, map[string]string{KeyHarnessPosture: posture, KeyPolicyFileMode: mode, KeyPolicyCommandMode: mode})
 			_, task := advGateFixture(t, posture)
 			for _, auth := range []grants.Authority{grants.Human, grants.Agent} {
 				_, err := g.Ledger.Issue(grants.Request{
@@ -205,7 +204,7 @@ func TestAdvPromptInputDenialIsNotDemotableOrGrantable(t *testing.T) {
 // ClassifyRead-based filters, and the read-only commands an agent uses to load
 // the instruction files.
 func TestAdvPromptInputsStayReadable(t *testing.T) {
-	for _, posture := range []string{flags.PostureStrict, flags.PostureDev, flags.PostureYolo} {
+	for _, posture := range []string{PostureStrict, PostureDev, PostureYolo} {
 		g, task := advGateFixture(t, posture)
 		for _, name := range []string{"AGENTS.md", "CLAUDE.md", "GEMINI.md", ".mcp.json", "mcp.json", ".claude/skills/x/SKILL.md", ".agents/skills/x/SKILL.md"} {
 			if r, err := g.EvaluateRead(name, task); err != nil || r.Blocked() {

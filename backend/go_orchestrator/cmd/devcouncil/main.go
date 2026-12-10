@@ -25,7 +25,6 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/skills"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/durablelog"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
@@ -428,7 +427,7 @@ func dcstoreClient(root, db string) *store.Client {
 // rung falls back to same-directory, which is narrower than the neighbour
 // relation, never wider.
 func openGate(root string) (*gate.Gate, error) {
-	regFlags, err := flags.NewHarnessRegistry(filepath.Join(root, ".devcouncil", "config.yaml"))
+	settings, err := gate.LoadSettings(filepath.Join(root, ".devcouncil", "config.yaml"))
 	if err != nil {
 		return nil, err
 	}
@@ -450,7 +449,7 @@ func openGate(root string) (*gate.Gate, error) {
 	}
 	// The gate's Matcher stays nil: fnmatch decides every pattern question
 	// (docs/gusset-candidates.md).
-	return gate.New(regFlags, root, subsystems)
+	return gate.New(settings, root, subsystems)
 }
 
 // newMCPRegistry is the registry runMCP serves: its write gate follows
