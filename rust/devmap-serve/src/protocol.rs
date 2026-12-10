@@ -937,6 +937,9 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             since,
             depth,
         } => {
+            if symptom.trim().is_empty() {
+                return Err("suspects requires a non-empty symptom".to_string());
+            }
             if symptom.len() > MAX_QUERY_BYTES {
                 return Err(format!("symptom exceeds {MAX_QUERY_BYTES} bytes"));
             }
@@ -1019,31 +1022,56 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             }
             return Ok(());
         }
-        IpcCommand::Search { query, budget, .. } => (query.as_str(), *budget, 1, None),
+        IpcCommand::Search { query, budget, .. } => {
+            if query.trim().is_empty() {
+                return Err("search requires a non-empty query".to_string());
+            }
+            (query.as_str(), *budget, 1, None)
+        }
         IpcCommand::Ask {
             query,
             budget,
             min_confidence,
             ..
+        } => {
+            if query.trim().is_empty() {
+                return Err("ask requires a non-empty query".to_string());
+            }
+            (query.as_str(), *budget, 1, Some(*min_confidence))
         }
-        | IpcCommand::AskEvidence {
+        IpcCommand::AskEvidence {
             query,
             budget,
             min_confidence,
             ..
-        } => (query.as_str(), *budget, 1, Some(*min_confidence)),
+        } => {
+            if query.trim().is_empty() {
+                return Err("ask_evidence requires a non-empty query".to_string());
+            }
+            (query.as_str(), *budget, 1, Some(*min_confidence))
+        }
         IpcCommand::Deps {
             target,
             budget,
             min_confidence,
             ..
-        } => (target.as_str(), *budget, 1, Some(*min_confidence)),
+        } => {
+            if target.trim().is_empty() {
+                return Err("deps requires a non-empty target".to_string());
+            }
+            (target.as_str(), *budget, 1, Some(*min_confidence))
+        }
         IpcCommand::Impact {
             target,
             budget,
             depth,
             ..
-        } => (target.as_str(), *budget, *depth, None),
+        } => {
+            if target.trim().is_empty() {
+                return Err("impact requires a non-empty target".to_string());
+            }
+            (target.as_str(), *budget, *depth, None)
+        }
         IpcCommand::Trace {
             from,
             to,
@@ -1051,6 +1079,9 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             depth,
             ..
         } => {
+            if from.trim().is_empty() {
+                return Err("trace requires a non-empty from".to_string());
+            }
             if to
                 .as_ref()
                 .is_some_and(|value| value.len() > MAX_QUERY_BYTES)
@@ -1076,6 +1107,13 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                     targets.len()
                 ));
             }
+            if let Some((index, _)) = targets
+                .iter()
+                .enumerate()
+                .find(|(_, t)| t.trim().is_empty())
+            {
+                return Err(format!("neighbors target[{index}] must not be blank"));
+            }
             // The scalar check below sees one string; this request carries a
             // list, and an over-long entry buried at index 9 must not ride in
             // because index 0 was short.
@@ -1088,7 +1126,12 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             ("", *budget, *depth, Some(*min_confidence))
         }
         IpcCommand::Dead { budget } => ("", *budget, 1, None),
-        IpcCommand::Skeleton { file, budget } => (file.as_str(), *budget, 1, None),
+        IpcCommand::Skeleton { file, budget } => {
+            if file.trim().is_empty() {
+                return Err("skeleton requires a non-empty file".to_string());
+            }
+            (file.as_str(), *budget, 1, None)
+        }
         IpcCommand::Explore {
             query,
             limit,
@@ -1097,6 +1140,9 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             min_confidence,
             ..
         } => {
+            if query.trim().is_empty() {
+                return Err("explore requires a non-empty query".to_string());
+            }
             // Refused, not clamped: a caller that asked for 500 definitions and
             // silently received 100 cannot tell a capped list from the whole
             // match set, which is the one thing every count here exists to
@@ -1151,6 +1197,13 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                     targets.len()
                 ));
             }
+            if let Some((index, _)) = targets
+                .iter()
+                .enumerate()
+                .find(|(_, t)| t.trim().is_empty())
+            {
+                return Err(format!("affected target[{index}] must not be blank"));
+            }
             // The scalar check below sees one string; this request carries a
             // list, so an over-long entry at index 9 must not ride in because
             // index 0 was short.
@@ -1167,7 +1220,12 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             budget,
             min_confidence,
             ..
-        } => (file.as_str(), *budget, 1, Some(*min_confidence)),
+        } => {
+            if file.trim().is_empty() {
+                return Err("preview requires a non-empty file".to_string());
+            }
+            (file.as_str(), *budget, 1, Some(*min_confidence))
+        }
         IpcCommand::Clones {
             budget, kind, path, ..
         } => {
@@ -5170,6 +5228,175 @@ mod hardening_limit_tests {
         );
         drop(store);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_request_rejects_empty_and_whitespace_core_fields_and_array_items() {
+        let req = |command| IpcRequest {
+            version: PROTOCOL_VERSION,
+            command,
+        };
+
+        for blank in ["", "   ", "\t\n"] {
+            let cases: Vec<(&str, IpcCommand)> = vec![
+                (
+                    "search",
+                    IpcCommand::Search {
+                        query: blank.to_string(),
+                        budget: 2_000,
+                        semantic: false,
+                        paths: Vec::new(),
+                        languages: Vec::new(),
+                        kinds: Vec::new(),
+                    },
+                ),
+                (
+                    "ask",
+                    IpcCommand::Ask {
+                        query: blank.to_string(),
+                        budget: 2_000,
+                        min_confidence: devmap_query::ASK_DEFAULT_MIN_CONFIDENCE,
+                        paths: Vec::new(),
+                        languages: Vec::new(),
+                    },
+                ),
+                (
+                    "ask_evidence",
+                    IpcCommand::AskEvidence {
+                        query: blank.to_string(),
+                        budget: 2_000,
+                        min_confidence: devmap_query::ASK_DEFAULT_MIN_CONFIDENCE,
+                        paths: Vec::new(),
+                        languages: Vec::new(),
+                    },
+                ),
+                (
+                    "deps",
+                    IpcCommand::Deps {
+                        target: blank.to_string(),
+                        budget: 2_000,
+                        min_confidence: 0.0,
+                        min_rung: None,
+                    },
+                ),
+                (
+                    "impact",
+                    IpcCommand::Impact {
+                        target: blank.to_string(),
+                        budget: 2_000,
+                        depth: 3,
+                        min_rung: None,
+                        layers: false,
+                    },
+                ),
+                (
+                    "trace.from",
+                    IpcCommand::Trace {
+                        from: blank.to_string(),
+                        to: None,
+                        budget: 2_000,
+                        depth: 3,
+                        min_rung: None,
+                    },
+                ),
+                (
+                    "skeleton",
+                    IpcCommand::Skeleton {
+                        file: blank.to_string(),
+                        budget: 2_000,
+                    },
+                ),
+                (
+                    "explore",
+                    IpcCommand::Explore {
+                        query: blank.to_string(),
+                        paths: Vec::new(),
+                        languages: Vec::new(),
+                        kinds: Vec::new(),
+                        limit: 20,
+                        budget: 2_000,
+                        depth: 3,
+                        min_confidence: 0.0,
+                    },
+                ),
+                (
+                    "preview",
+                    IpcCommand::Preview {
+                        file: blank.to_string(),
+                        content: "fn a() {}".to_string(),
+                        budget: 2_000,
+                        min_confidence: devmap_query::PREVIEW_CALLER_MIN_CONFIDENCE,
+                    },
+                ),
+                (
+                    "suspects.symptom",
+                    IpcCommand::Suspects {
+                        symptom: blank.to_string(),
+                        since: "HEAD~1".to_string(),
+                        depth: 3,
+                    },
+                ),
+                (
+                    "neighbors.targets",
+                    IpcCommand::Neighbors {
+                        targets: vec!["src/lib.rs".to_string(), blank.to_string()],
+                        budget: 2_000,
+                        depth: 3,
+                        min_confidence: 0.0,
+                        min_rung: None,
+                    },
+                ),
+                (
+                    "affected.targets",
+                    IpcCommand::Affected {
+                        targets: vec!["src/lib.rs".to_string(), blank.to_string()],
+                        budget: 2_000,
+                        depth: 3,
+                        min_confidence: 0.0,
+                    },
+                ),
+                (
+                    "search.paths",
+                    IpcCommand::Search {
+                        query: "foo".to_string(),
+                        budget: 2_000,
+                        semantic: false,
+                        paths: vec![blank.to_string()],
+                        languages: Vec::new(),
+                        kinds: Vec::new(),
+                    },
+                ),
+                (
+                    "search.languages",
+                    IpcCommand::Search {
+                        query: "foo".to_string(),
+                        budget: 2_000,
+                        semantic: false,
+                        paths: Vec::new(),
+                        languages: vec![blank.to_string()],
+                        kinds: Vec::new(),
+                    },
+                ),
+                (
+                    "search.kinds",
+                    IpcCommand::Search {
+                        query: "foo".to_string(),
+                        budget: 2_000,
+                        semantic: false,
+                        paths: Vec::new(),
+                        languages: Vec::new(),
+                        kinds: vec![blank.to_string()],
+                    },
+                ),
+            ];
+
+            for (label, cmd) in cases {
+                assert!(
+                    validate_request(&req(cmd)).is_err(),
+                    "{label} must reject blank input {blank:?}"
+                );
+            }
+        }
     }
 }
 

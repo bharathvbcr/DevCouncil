@@ -1558,7 +1558,7 @@ scope echoes the filters that were applied, and total counts only matches that p
             json!({
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "maxLength": 4096,
+                    "query": {"type": "string", "minLength": 1, "maxLength": 4096,
                         "description": "Symbol name or prefix to search for."},
                     "budget": budget_prop(2000),
                     "semantic": {"type": "boolean", "default": false,
@@ -1588,7 +1588,7 @@ says the matches were withheld for confidence rather than absent.",
             json!({
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "maxLength": 4096,
+                    "query": {"type": "string", "minLength": 1, "maxLength": 4096,
                         "description": "A plain-language question or description of behaviour."},
                     "budget": budget_prop(2000),
                     "min_confidence": confidence_prop_defaulting(devmap_query::ASK_DEFAULT_MIN_CONFIDENCE),
@@ -1616,7 +1616,7 @@ for a known name. Pass `paths` / `languages` to rank within one subtree or langu
             json!({
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "maxLength": 4096,
+                    "query": {"type": "string", "minLength": 1, "maxLength": 4096,
                         "description": "A plain-language question or description of behaviour."},
                     "budget": budget_prop(2000),
                     "min_confidence": confidence_prop_defaulting(devmap_query::ASK_DEFAULT_MIN_CONFIDENCE),
@@ -1633,7 +1633,7 @@ symbol name. An empty list is complete: read `note` for the inbound edges it lef
             json!({
                 "type": "object",
                 "properties": {
-                    "target": {"type": "string", "maxLength": 4096,
+                    "target": {"type": "string", "minLength": 1, "maxLength": 4096,
                         "description": "File path or symbol name."},
                     "budget": budget_prop(2000),
                     "min_confidence": confidence_prop(),
@@ -1655,7 +1655,7 @@ describe different graphs.",
             json!({
                 "type": "object",
                 "properties": {
-                    "target": {"type": "string", "maxLength": 4096,
+                    "target": {"type": "string", "minLength": 1, "maxLength": 4096,
                         "description": "File path or symbol name."},
                     "budget": budget_prop(2000),
                     "depth": depth_prop(3),
@@ -1674,7 +1674,7 @@ is supplied.",
             json!({
                 "type": "object",
                 "properties": {
-                    "from": {"type": "string", "maxLength": 4096,
+                    "from": {"type": "string", "minLength": 1, "maxLength": 4096,
                         "description": "Origin symbol or file."},
                     "to": {"type": "string", "maxLength": 4096,
                         "description": "Optional destination; when set, returns paths between the two."},
@@ -1695,7 +1695,7 @@ underneath the answer.",
                 "properties": {
                     "targets": {
                         "type": "array",
-                        "items": {"type": "string", "maxLength": 4096},
+                        "items": {"type": "string", "minLength": 1, "maxLength": 4096},
                         "minItems": 1,
                         "maxItems": devmap_query::MAX_NEIGHBOR_TARGETS,
                         "description": "Symbols or file paths. More than the maximum is refused, never silently trimmed."
@@ -1753,7 +1753,7 @@ and a path the index does not contain are different envelopes (`presence`: `inde
             json!({
                 "type": "object",
                 "properties": {
-                    "file": {"type": "string", "maxLength": 4096,
+                    "file": {"type": "string", "minLength": 1, "maxLength": 4096,
                         "description": "Repository-relative path, or an absolute path under the indexed root."},
                     "budget": budget_prop(2000)
                 },
@@ -1788,7 +1788,7 @@ writes nothing.",
             json!({
                 "type": "object",
                 "properties": {
-                    "file": {"type": "string", "maxLength": 4096,
+                    "file": {"type": "string", "minLength": 1, "maxLength": 4096,
                         "description": "Repository-relative path of the file being edited."},
                     "content": {"type": "string",
                         "description": "Proposed full replacement content for that file."},
@@ -1813,7 +1813,7 @@ writes nothing.",
             json!({
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "maxLength": 4096,
+                    "query": {"type": "string", "minLength": 1, "maxLength": 4096,
                         "description": "Symbol name or fragment to explore around."},
                     "path": singular_filter_prop(
                         "One repository-relative path prefix. Same as a single entry of paths."),
@@ -1855,7 +1855,7 @@ writes nothing.",
                 "properties": {
                     "targets": {
                         "type": "array",
-                        "items": {"type": "string", "maxLength": 4096},
+                        "items": {"type": "string", "minLength": 1, "maxLength": 4096},
                         "minItems": 1,
                         // Declared because it is enforced: `validate_request`
                         // refuses a longer list rather than trimming it.
@@ -1876,7 +1876,7 @@ writes nothing.",
             json!({
                 "type": "object",
                 "properties": {
-                    "symptom": {"type": "string", "maxLength": 4096,
+                    "symptom": {"type": "string", "minLength": 1, "maxLength": 4096,
                         "description": "A symbol name, a `file::symbol` node id, or a file path."},
                     "since": {"type": "string", "maxLength": 4096,
                         "description": "The last known-good revision. Commits after it are the \
@@ -3163,6 +3163,11 @@ nothing.",
                     "{key} accepts at most {maximum} entries, got {}",
                     items.len()
                 ));
+            }
+        }
+        if let Some(item_rules) = rules.get("items") {
+            for (index, item) in items.iter().enumerate() {
+                check_constraints(&format!("{key}[{index}]"), item, item_rules)?;
             }
         }
     }
@@ -6079,5 +6084,96 @@ mod cache_open_stat_and_poison_tests {
         let after_mid = slot.get().expect("fresh store after recover_from_poison");
         assert!(!Arc::ptr_eq(&before_mid, &after_mid));
         assert!(!after_mid.is_poisoned());
+    }
+
+    #[test]
+    fn core_schemas_declare_min_length_and_check_constraints_enforces_array_items() {
+        let specs = super::tool_specs();
+        let spec_for = |tool: &str| {
+            specs
+                .iter()
+                .find(|s| s["name"] == json!(tool))
+                .unwrap_or_else(|| panic!("missing tool spec for {tool}"))
+        };
+
+        for (tool, field) in [
+            ("devmap_search", "query"),
+            ("devmap_ask", "query"),
+            ("devmap_ask_evidence", "query"),
+            ("devmap_dependencies", "target"),
+            ("devmap_impact", "target"),
+            ("devmap_trace", "from"),
+            ("devmap_skeleton", "file"),
+            ("devmap_preview", "file"),
+            ("devmap_explore", "query"),
+            ("devmap_suspects", "symptom"),
+        ] {
+            let prop = &spec_for(tool)["inputSchema"]["properties"][field];
+            assert_eq!(
+                prop["minLength"],
+                json!(1),
+                "{tool}.{field} must declare minLength: 1"
+            );
+        }
+
+        for tool in ["devmap_neighbors", "devmap_affected_tests"] {
+            let items = &spec_for(tool)["inputSchema"]["properties"]["targets"]["items"];
+            assert_eq!(
+                items["minLength"],
+                json!(1),
+                "{tool}.targets.items must declare minLength: 1"
+            );
+        }
+
+        // Empty required strings are rejected before IPC deserialization.
+        for (tool, args) in [
+            ("devmap_search", json!({"query": ""})),
+            ("devmap_ask", json!({"query": ""})),
+            ("devmap_ask_evidence", json!({"query": ""})),
+            ("devmap_dependencies", json!({"target": ""})),
+            ("devmap_impact", json!({"target": ""})),
+            ("devmap_trace", json!({"from": ""})),
+            ("devmap_skeleton", json!({"file": ""})),
+            ("devmap_preview", json!({"file": "", "content": "x"})),
+            ("devmap_explore", json!({"query": ""})),
+            ("devmap_suspects", json!({"symptom": "", "since": "HEAD~1"})),
+        ] {
+            assert!(
+                super::to_ipc_command(tool, Some(&args)).is_err(),
+                "{tool} with empty required field must be refused"
+            );
+        }
+
+        // Empty array elements in targets, paths, languages, and kinds are rejected by check_constraints.
+        for (tool, args) in [
+            ("devmap_neighbors", json!({"targets": ["foo", ""]})),
+            ("devmap_affected_tests", json!({"targets": [""]})),
+            ("devmap_search", json!({"query": "foo", "paths": [""]})),
+            (
+                "devmap_search",
+                json!({"query": "foo", "languages": ["rust", ""]}),
+            ),
+            ("devmap_search", json!({"query": "foo", "kinds": [""]})),
+            ("devmap_ask", json!({"query": "foo", "paths": [""]})),
+            ("devmap_ask", json!({"query": "foo", "languages": [""]})),
+        ] {
+            let err = super::to_ipc_command(tool, Some(&args))
+                .expect_err(&format!("{tool} with empty array item must be refused"));
+            assert!(
+                err.message.contains("at least 1 characters"),
+                "unexpected error for {tool}: {}",
+                err.message
+            );
+        }
+
+        // Empty preview replacement content remains valid when file is non-empty.
+        assert!(
+            super::to_ipc_command(
+                "devmap_preview",
+                Some(&json!({"file": "src/lib.rs", "content": ""}))
+            )
+            .is_ok(),
+            "preview with empty content must remain valid"
+        );
     }
 }

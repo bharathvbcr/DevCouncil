@@ -338,8 +338,8 @@ impl<'a> StoreQueryEngine<'a> {
         filter: Option<&crate::scope::NameQueryFilter>,
     ) -> anyhow::Result<Response<SymbolHit>> {
         self.exit(|| {
-            if req.query.trim().is_empty() && filter.is_none() {
-                return Ok(budget_take(Vec::new(), req.token_budget, |_| 0));
+            if req.query.trim().is_empty() {
+                anyhow::bail!("search requires a non-empty query");
             }
             let page = search_page_size(req.token_budget);
             let pool = search_rank_pool_size(req.token_budget);
@@ -2939,6 +2939,9 @@ impl<'a> StoreQueryEngine<'a> {
     ) -> anyhow::Result<Response<SymbolHit>> {
         self.exit(|| {
             self.cancel.check()?;
+            if query.trim().is_empty() {
+                anyhow::bail!("search requires a non-empty query");
+            }
             let Some((mut snapshot, resolved)) = self.ranking_corpus(scope)? else {
                 return Ok(unavailable_response(ResolutionAvailability::Unavailable {
                     reason: "no persisted generation is available".to_string(),
@@ -3186,7 +3189,10 @@ impl<'a> StoreQueryEngine<'a> {
     ) -> anyhow::Result<Response<SymbolHit>> {
         let coverage_gap = search_coverage_gap(analysis_status_gap(snapshot.analysis.as_ref()));
         let symbols = snapshot.rows;
-        if symbols.is_empty() || query.trim().is_empty() {
+        if query.trim().is_empty() {
+            anyhow::bail!("search requires a non-empty query");
+        }
+        if symbols.is_empty() {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
             response.walk_incomplete = coverage_gap;
             return Ok(response);
@@ -3492,6 +3498,9 @@ impl<'a> StoreQueryEngine<'a> {
         Option<crate::scope::ResolvedScope>,
     )> {
         self.cancel.check()?;
+        if query.trim().is_empty() {
+            anyhow::bail!("ask requires a non-empty query");
+        }
         let min_confidence = devmap_store::checked_min_confidence(min_confidence)?;
         let Some((snapshot, resolved)) = self.ranking_corpus(scope)? else {
             return Ok((
@@ -3527,7 +3536,10 @@ impl<'a> StoreQueryEngine<'a> {
     ) -> anyhow::Result<(Response<SymbolHit>, Vec<String>)> {
         let coverage_gap = search_coverage_gap(analysis_status_gap(snapshot.analysis.as_ref()));
         let symbols = snapshot.rows;
-        if symbols.is_empty() || query.trim().is_empty() {
+        if query.trim().is_empty() {
+            anyhow::bail!("ask requires a non-empty query");
+        }
+        if symbols.is_empty() {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
             response.walk_incomplete = coverage_gap;
             return Ok((response, Vec::new()));

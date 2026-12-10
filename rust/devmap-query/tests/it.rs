@@ -63,6 +63,8 @@ mod ask_scope;
 mod attack2_exit_close;
 #[cfg(feature = "parse")]
 mod attack3_verdict_pin;
+#[cfg(feature = "parse")]
+mod blank_query_validation;
 mod common;
 #[cfg(feature = "parse")]
 mod coupling_spans_inheritance;
