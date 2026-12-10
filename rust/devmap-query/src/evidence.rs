@@ -130,6 +130,8 @@ pub struct EvidencePack {
     /// `related_tests_outside_scope` counts what that left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<crate::scope::ScopeReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<crate::model::RecoveryHint>,
 }
 
 impl EvidencePack {
@@ -172,6 +174,7 @@ pub fn assemble(
         walk_incomplete,
         honesty,
         scope,
+        recovery,
         ..
     } = response;
 
@@ -257,6 +260,7 @@ pub fn assemble(
         walk_incomplete,
         honesty,
         scope,
+        recovery,
     })
 }
 

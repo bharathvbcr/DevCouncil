@@ -57,6 +57,7 @@ impl<'a> QueryEngine<'a> {
                 unresolved_namesakes: None,
                 note: None,
                 scope: None,
+                recovery: None,
             };
         }
         let q_lower = req.query.to_lowercase();
@@ -171,6 +172,9 @@ impl<'a> QueryEngine<'a> {
         );
         let note = empty_single_term_search_note(response.total, &req.query);
         attach_component_note(&mut response, note);
+        if response.total == 0 && !req.query.trim().is_empty() {
+            response.recovery = Some(crate::recovery::search_empty_hint(req.query.trim()));
+        }
         response
     }
 

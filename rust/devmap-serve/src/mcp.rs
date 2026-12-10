@@ -2134,6 +2134,24 @@ fn with_repo_path_guidance(description: &str) -> String {
     }
 }
 
+/// Optional structured recovery guidance attached to built-index misses,
+/// zero-result queries, and Cypher syntax refusals.
+fn recovery_schema() -> Value {
+    json!({
+        "type": ["object", "null"],
+        "description": "Present on built-index misses or zero-result queries: `kind`, plain-language \
+    `message`, optional bounded `suggestions` (up to 5 close symbols, paths, routes, or templates), \
+    and optional `next_tool`.",
+        "properties": {
+            "kind": {"type": "string"},
+            "message": {"type": "string"},
+            "suggestions": {"type": "array", "items": {"type": "string"}},
+            "next_tool": {"type": ["string", "null"]}
+        },
+        "required": ["kind", "message"]
+    })
+}
+
 /// The budget envelope every ranked answer is wrapped in.
 ///
 /// `devmap_query::Response<T>` in schema form. The fields listed as required are
@@ -2158,6 +2176,7 @@ fn budgeted_envelope(items: &str) -> Value {
     schema["properties"]["recovery_action"] = json!({"type": "object",
         "description": "Structured recovery command (`command`, `summary`) when \
     `index_state` is not `ready`; omitted on healthy `ready` answers."});
+    schema["properties"]["recovery"] = recovery_schema();
     if let Some(required) = schema["required"].as_array_mut() {
         required.insert(0, json!("index_state"));
     }
@@ -2267,7 +2286,8 @@ re-ranked by personalized PageRank over call edges. Read `truncated` and `walk_i
                     "description": "The whole pack, after folding and including `related_tests`; never over `budget`."},
                 "resolution": {"type": ["string", "object"]},
                 "walk_incomplete": {"type": ["string", "null"],
-                    "description": "Present only when the producer stopped early; the answer is partial by an unknown amount."}
+                    "description": "Present only when the producer stopped early; the answer is partial by an unknown amount."},
+                "recovery": recovery_schema()
             },
             "required": ["files", "related_tests", "shown", "hidden", "total", "truncated",
                 "tokens_used", "resolution"],
@@ -2305,7 +2325,8 @@ Candidate list to verify, not a delete list.",
                 "total": {"type": "integer"},
                 "truncated": {"type": "boolean"},
                 "walk_incomplete": {"type": ["string", "null"],
-                    "description": "Present only when the producer stopped early — distinct from budget truncation."}
+                    "description": "Present only when the producer stopped early — distinct from budget truncation."},
+                "recovery": recovery_schema()
             },
             "required": ["index_state", "source_freshness", "file", "presence", "items", "shown", "hidden", "total", "truncated"],
             "additionalProperties": true
@@ -2494,7 +2515,8 @@ Candidate list to verify, not a delete list.",
         framework."},
                 "risk": {"type": "string"},
                 "risk_reason": {"type": "string"},
-                "scan": {"type": "object"}
+                "scan": {"type": "object"},
+                "recovery": recovery_schema()
             },
             "required": ["route", "found", "consumers", "shape_mismatches", "risk",
                          "risk_reason", "scan"],
@@ -2516,7 +2538,8 @@ Candidate list to verify, not a delete list.",
                 "limit_requested": {"type": "integer"},
                 "limit_applied": {"type": "integer"},
                 "limit_capped": {"type": "boolean",
-                    "description": "True when a LIMIT above the server ceiling was cut to it."}
+                    "description": "True when a LIMIT above the server ceiling was cut to it."},
+                "recovery": recovery_schema()
             },
             "required": ["ok", "rows", "shown", "total", "truncated", "limit_applied"],
             "additionalProperties": true
@@ -2663,7 +2686,8 @@ Candidate list to verify, not a delete list.",
                 "tokens_used": {"type": "integer"},
                 "walk_incomplete": {"type": ["string", "null"],
                     "description": "Set when the page cap cut the read, so hidden includes sites \
-        this page never loaded, or when no generation was available."}
+        this page never loaded, or when no generation was available."},
+                "recovery": recovery_schema()
             },
             "required": ["index_state", "query", "exact", "items", "shown", "hidden", "total",
                 "truncated", "tokens_used"],
@@ -6716,6 +6740,79 @@ mod cache_open_stat_and_poison_tests {
             skeleton_reply["result"]["isError"],
             json!(false),
             "non-search tool must succeed immediately without 30s lockout: {skeleton_reply}"
+        );
+    }
+
+    #[test]
+    fn output_schemas_declare_optional_recovery_and_accept_with_or_without_it() {
+        for cmd in [
+            "search",
+            "ask",
+            "ask_evidence",
+            "deps",
+            "impact",
+            "trace",
+            "skeleton",
+            "literals",
+            "api_impact",
+            "cypher",
+        ] {
+            let schema = super::describe_output(cmd);
+            let props = schema["properties"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{cmd}: expected object properties"));
+            assert!(
+                props.contains_key("recovery"),
+                "{cmd}: outputSchema must declare optional `recovery` field"
+            );
+            let required = schema["required"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+                .unwrap_or_default();
+            assert!(
+                !required.contains(&"recovery"),
+                "{cmd}: `recovery` must be optional, not required"
+            );
+        }
+
+        // Validate structuredContent with and without `recovery`.
+        let base_skeleton = json!({
+            "repository": {"name": "demo", "root": "/tmp/demo"},
+            "file": "src/missing.py",
+            "presence": "not_in_index",
+            "index_state": "ready",
+            "source_freshness": {"fresh": null, "reason": "not verified in this unit test"},
+            "items": [],
+            "shown": 0,
+            "hidden": 0,
+            "total": 0,
+            "truncated": false
+        });
+        assert_eq!(
+            super::structured_content_violation("devmap_skeleton", &base_skeleton),
+            None
+        );
+        let with_recovery = json!({
+            "repository": {"name": "demo", "root": "/tmp/demo"},
+            "file": "src/missing.py",
+            "presence": "not_in_index",
+            "index_state": "ready",
+            "source_freshness": {"fresh": null, "reason": "not verified in this unit test"},
+            "items": [],
+            "shown": 0,
+            "hidden": 0,
+            "total": 0,
+            "truncated": false,
+            "recovery": {
+                "kind": "file_not_in_index",
+                "message": "'src/missing.py' is not in the index.",
+                "suggestions": ["src/main.py"],
+                "next_tool": "devmap_search"
+            }
+        });
+        assert_eq!(
+            super::structured_content_violation("devmap_skeleton", &with_recovery),
+            None
         );
     }
 }

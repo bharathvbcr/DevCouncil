@@ -219,6 +219,71 @@ pub(crate) fn emit_unavailable(reason: &str) {
     outln!("unavailable: {reason}");
 }
 
+/// Escape terminal control characters (ANSI/OSC escapes, newlines, etc.) so
+/// repository-controlled paths or symbol names cannot inject terminal controls.
+fn sanitize_terminal_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Render an optional structured recovery hint in CLI text output.
+///
+/// `already_printed` avoids echoing `recovery.message` verbatim right after an
+/// identical `unavailable:` or `note:` line, while still printing suggestions
+/// and the recommended next tool.
+fn recovery_lines(
+    recovery: &devmap_query::RecoveryHint,
+    already_printed: Option<&str>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let duplicated = already_printed.is_some_and(|prior| prior.contains(&recovery.message));
+    if !duplicated && !recovery.message.is_empty() {
+        lines.push(format!(
+            "hint: {}",
+            sanitize_terminal_text(&recovery.message)
+        ));
+    }
+    if !recovery.suggestions.is_empty() {
+        let escaped: Vec<String> = recovery
+            .suggestions
+            .iter()
+            .map(|s| sanitize_terminal_text(s))
+            .collect();
+        lines.push(format!("suggestions: {}", escaped.join(", ")));
+    }
+    if let Some(next_tool) = &recovery.next_tool {
+        lines.push(format!("next: {}", sanitize_terminal_text(next_tool)));
+    }
+    lines
+}
+
+pub(crate) fn emit_recovery(
+    recovery: Option<&devmap_query::RecoveryHint>,
+    already_printed: Option<&str>,
+) {
+    let Some(recovery) = recovery else {
+        return;
+    };
+    for line in recovery_lines(recovery, already_printed) {
+        outln!("{line}");
+    }
+}
+
+/// Render a `"recovery"` JSON object produced by JSON-value query surfaces
+/// (`api_impact`, `cypher`).
+pub(crate) fn emit_recovery_json(value: &serde_json::Value) {
+    if let Ok(hint) = serde_json::from_value::<devmap_query::RecoveryHint>(value.clone()) {
+        emit_recovery(Some(&hint), None);
+    }
+}
+
 /// The line a truncated result must carry, if any.
 ///
 /// Split from the printing so the *policy* can be asserted directly. Mutation
@@ -297,6 +362,7 @@ pub(crate) fn emit_source_freshness(freshness: &devmap_query::SourceFreshness) {
 pub(crate) fn emit_search(resp: &devmap_query::Response<devmap_query::SymbolHit>, verbose: bool) {
     if let ResolutionAvailability::Unavailable { reason } = &resp.resolution {
         emit_unavailable(reason);
+        emit_recovery(resp.recovery.as_ref(), Some(reason));
         return;
     }
     emit_scope(resp.scope.as_ref());
@@ -325,6 +391,7 @@ pub(crate) fn emit_search(resp: &devmap_query::Response<devmap_query::SymbolHit>
     if let Some(note) = &resp.note {
         outln!("note: {note}");
     }
+    emit_recovery(resp.recovery.as_ref(), resp.note.as_deref());
     emit_source_freshness(&resp.source_freshness);
 }
 
@@ -469,6 +536,7 @@ pub(crate) fn emit_edges(
 ) {
     if let ResolutionAvailability::Unavailable { reason } = &resp.resolution {
         emit_unavailable(reason);
+        emit_recovery(resp.recovery.as_ref(), Some(reason));
         return;
     }
     if resp.items.is_empty() {
@@ -511,6 +579,7 @@ pub(crate) fn emit_edges(
     if let Some(note) = &resp.note {
         outln!("note: {note}");
     }
+    emit_recovery(resp.recovery.as_ref(), resp.note.as_deref());
     emit_source_freshness(&resp.source_freshness);
 }
 
@@ -523,6 +592,7 @@ pub(crate) fn emit_blast_radius(radius: &devmap_query::BlastRadius, verbose: boo
     }
     if let ResolutionAvailability::Unavailable { reason } = &radius.layers.resolution {
         emit_unavailable(reason);
+        emit_recovery(radius.layers.recovery.as_ref(), Some(reason));
         return;
     }
     outln!("blast radius: {} impacted", radius.total_impacted);
@@ -794,6 +864,42 @@ mod tests {
         assert!(
             unverified_line.contains("walk disabled"),
             "{unverified_line}"
+        );
+    }
+
+    #[test]
+    fn recovery_lines_renders_hint_suggestions_and_next_tool_without_duplicating_prior_text() {
+        let hint = devmap_query::RecoveryHint {
+            kind: devmap_query::RecoveryKind::SymbolNotFound,
+            message: "'foo' was not found in the index.".into(),
+            suggestions: vec!["src/a.rs::foo_bar".into()],
+            next_tool: Some("devmap_search".into()),
+        };
+        let full = recovery_lines(&hint, None);
+        assert_eq!(
+            full,
+            vec![
+                "hint: 'foo' was not found in the index.",
+                "suggestions: src/a.rs::foo_bar",
+                "next: devmap_search",
+            ]
+        );
+        let deduped = recovery_lines(&hint, Some("'foo' was not found in the index."));
+        assert_eq!(
+            deduped,
+            vec!["suggestions: src/a.rs::foo_bar", "next: devmap_search"]
+        );
+
+        let untrusted = devmap_query::RecoveryHint {
+            kind: devmap_query::RecoveryKind::FileNotInIndex,
+            message: "bad\x1b[31mmsg\nline".into(),
+            suggestions: vec!["src/\x1b]0;title\x07file.rs".into()],
+            next_tool: Some("devmap_search".into()),
+        };
+        let sanitized = recovery_lines(&untrusted, None);
+        assert!(
+            sanitized.iter().all(|l| !l.chars().any(char::is_control)),
+            "control bytes must be escaped in CLI recovery lines: {sanitized:?}"
         );
     }
 }

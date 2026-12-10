@@ -37,6 +37,7 @@ pub mod overlay;
 mod page;
 pub mod params;
 pub mod query_match;
+pub mod recovery;
 pub mod rung;
 pub mod scope;
 pub mod snapshots;
