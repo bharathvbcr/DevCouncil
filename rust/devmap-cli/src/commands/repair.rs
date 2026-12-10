@@ -60,8 +60,16 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     Store::refuse_a_live_foreign_owner_before_open(&db, &root)?;
     let _writer = Store::lock_writer_at(&db, Store::WRITER_LOCK_WAIT)?;
     let before = Store::stored_schema_version(&db)?;
-    let store = Store::open(&db)?;
-    drop(_writer); // Page-size conversion acquires its own writer guard.
+    let store = if *fts {
+        Store::open_tolerating_full_text_damage(&db).with_context(|| {
+            "FTS repair could not open the store. If this says the database disk image is \
+             malformed, canonical tables outside the full-text index are damaged: move or \
+             delete the store and run `devmap build` to rebuild it from source"
+        })?
+    } else {
+        Store::open(&db)?
+    };
+    drop(_writer); // Page-size conversion and FTS repair acquire their own writer guard.
     if cli.db.is_none() {
         store.validate_repo_root(&cli.root_hint())?;
     }

@@ -1,13 +1,23 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	json "encoding/json/v2"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/console"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gatescfg"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
+
+const devmapDoctorBudget = 15 * time.Second
 
 const doctorHelp = `devcouncil doctor — which store next_task reads, and what it holds
 
@@ -39,11 +49,13 @@ type doctorReport struct {
 	// ReadyItems is every ready, unheld item of this repository. Offered is how
 	// many of them next_task hands out under GateMode; Blocked is the ones with
 	// a blocking gap, which only advisory and off offer, and last.
-	ReadyItems int      `json:"ready_items"`
-	Offered    int      `json:"offered_by_next_task"`
-	Blocked    int      `json:"blocked_by_gaps"`
-	NextTask   string   `json:"next_task,omitempty"`
-	Problems   []string `json:"problems,omitempty"`
+	ReadyItems               int      `json:"ready_items"`
+	Offered                  int      `json:"offered_by_next_task"`
+	Blocked                  int      `json:"blocked_by_gaps"`
+	NextTask                 string   `json:"next_task,omitempty"`
+	DevmapDB                 string   `json:"devmap_db,omitempty"`
+	DevmapSearchIndexDamaged bool     `json:"devmap_search_index_damaged,omitempty"`
+	Problems                 []string `json:"problems,omitempty"`
 	// MCP is present only under --mcp.
 	MCP []mcpProbe `json:"mcp,omitempty"`
 }
@@ -101,14 +113,23 @@ func runDoctor(args []string) int {
 	return 0
 }
 
-// inspectStore asks the store the questions next_task depends on. Every
-// question that cannot be answered is a problem, never a zero.
+// inspectStore asks the store the questions next_task depends on, and inspects
+// the workspace devmap store when present. Every question that cannot be
+// answered is a problem, never a zero.
 func inspectStore(root string) doctorReport {
 	snap := gatescfg.Resolve(root)
 	report := doctorReport{
 		Root: root, WorkbenchDB: gatescfg.DefaultWorkbenchDB(root), DBOrigin: gatescfg.OriginDefault,
 		ConfigPath: snap.ConfigPath, GateMode: snap.VerificationMode,
 	}
+	ctx := console.Context()
+	inspectWorkbenchStore(ctx, root, snap, &report)
+	inspectDevmapStore(ctx, root, &report)
+	report.OK = len(report.Problems) == 0
+	return report
+}
+
+func inspectWorkbenchStore(ctx context.Context, root string, snap gatescfg.Snapshot, report *doctorReport) {
 	if snap.Error != "" {
 		report.Problems = append(report.Problems, "gate config: "+snap.Error)
 	}
@@ -116,34 +137,33 @@ func inspectStore(root string) doctorReport {
 	report.WorkbenchDB, report.DBOrigin = loc.Path, loc.Origin
 	if err != nil {
 		report.Problems = append(report.Problems, "workbench.db: "+err.Error())
-		return report
+		return
 	}
 	if _, err := os.Stat(loc.Path); err != nil {
 		report.Problems = append(report.Problems, fmt.Sprintf("no task store at %s (create a task with `devcouncil task create`)", loc.Path))
-		return report
+		return
 	}
 	client := dcstoreClient(root, loc.Path)
 	if client == nil {
 		report.Problems = append(report.Problems, "no dcstore can run against the task store (`devcouncil install dcstore`)")
-		return report
+		return
 	}
 	defer client.Close()
-	ctx := console.Context()
 	if err := client.Available(ctx); err != nil {
 		report.Problems = append(report.Problems, err.Error())
-		return report
+		return
 	}
 	// All of it, then what the gate mode lets next_task offer: two asks, so the
 	// difference is visible rather than assumed.
 	all, err := client.ReadyTasks(ctx, store.ReadyAdvisory)
 	if err != nil {
 		report.Problems = append(report.Problems, "ready: "+err.Error())
-		return report
+		return
 	}
 	offered, err := client.ReadyTasks(ctx, store.ReadyMode(report.GateMode))
 	if err != nil {
 		report.Problems = append(report.Problems, "ready: "+err.Error())
-		return report
+		return
 	}
 	report.ReadyItems, report.Offered = len(all), len(offered)
 	for _, t := range all {
@@ -154,12 +174,78 @@ func inspectStore(root string) doctorReport {
 	if len(offered) > 0 {
 		report.NextTask = offered[0].ID
 	}
-	report.OK = len(report.Problems) == 0
-	return report
+}
+
+type devmapDoctorPayload struct {
+	SearchIndexDamaged *bool  `json:"search_index_damaged"`
+	SearchIndexWarning string `json:"search_index_warning"`
+}
+
+// inspectDevmapStore runs a strictly read-only `devmap doctor` probe when a
+// workspace devmap store exists at `.devcouncil/codeintel/devmap.sqlite`.
+// It never creates a store or migrates schemas.
+func inspectDevmapStore(parent context.Context, root string, report *doctorReport) {
+	dbPath := filepath.Join(root, ".devcouncil", "codeintel", "devmap.sqlite")
+	info, err := os.Stat(dbPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return
+		}
+		report.DevmapDB = dbPath
+		report.Problems = append(report.Problems, fmt.Sprintf("devmap store %s: %v", dbPath, err))
+		return
+	}
+	if info.IsDir() {
+		report.DevmapDB = dbPath
+		report.Problems = append(report.Problems, fmt.Sprintf("devmap store %s is a directory, not a file", dbPath))
+		return
+	}
+	report.DevmapDB = dbPath
+	bin, err := resolveDevmap(root)
+	if err != nil {
+		report.Problems = append(report.Problems, "devmap store: "+err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(parent, devmapDoctorBudget)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "--json", "--root", root, "--db", dbPath, "doctor")
+	proc.ConfigureGroup(cmd)
+	cmd.Env = append(os.Environ(), "DEVMAP_AUTOSPAWN=0")
+	cmd.WaitDelay = 2 * time.Second
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			detail = err.Error()
+		}
+		report.Problems = append(report.Problems, fmt.Sprintf("devmap store (%s): %s", dbPath, detail))
+		return
+	}
+	var payload devmapDoctorPayload
+	if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
+		report.Problems = append(report.Problems, fmt.Sprintf("devmap doctor output unreadable: %v", err))
+		return
+	}
+	damaged := payload.SearchIndexDamaged != nil && *payload.SearchIndexDamaged
+	if damaged {
+		report.DevmapSearchIndexDamaged = true
+	}
+	warning := strings.TrimSpace(payload.SearchIndexWarning)
+	if damaged || warning != "" {
+		if warning == "" {
+			warning = "the full-text index (`nodes_fts`) is damaged; rebuild it with `devmap repair --fts`"
+		}
+		report.Problems = append(report.Problems, "devmap search index: "+warning)
+	}
 }
 
 func printDoctor(r doctorReport) {
 	console.Printf("task store:   %s (%s)\n", r.WorkbenchDB, r.DBOrigin)
+	if r.DevmapDB != "" {
+		console.Printf("devmap store: %s\n", r.DevmapDB)
+	}
 	console.Printf("gate mode:    %s\n", r.GateMode)
 	if r.ReadyItems > 0 || r.OK {
 		console.Printf("ready items:  %d (%d offered by next_task under %s, %d blocked by gaps)\n",

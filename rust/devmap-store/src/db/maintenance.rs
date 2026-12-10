@@ -7,6 +7,14 @@ use rusqlite::{params, Connection, Result, TransactionBehavior};
 use std::ops::{Deref, DerefMut};
 use std::sync::MutexGuard;
 
+struct FtsSourceRow {
+    payload_id: i64,
+    ord: usize,
+    name: String,
+    qualified_name: String,
+    path: String,
+}
+
 /// The store's connection with `foreign_keys` switched off, switched back on
 /// by [`Self::restore`] on the way out and by `Drop` on every other way out.
 ///
@@ -503,20 +511,78 @@ impl Store {
         }
     }
 
-    /// Rebuild the full-text index from the latest generation's symbol rows.
+    /// Populate `nodes_fts` from every retained payload's symbols in `tx`.
     ///
-    /// The index is dropped and recreated rather than emptied. `DELETE FROM
-    /// nodes_fts` has to read the index to remove each row's postings, so on
-    /// exactly the damage this exists for — a corrupt structure record, the
-    /// "database disk image is malformed" that `status` and search now name —
-    /// it failed with the same error. Dropping an FTS5 table drops its shadow
-    /// tables without reading them. The definition is taken from the store's
-    /// own `sqlite_master`, so the table comes back as this store had it rather
-    /// than as a second copy of the DDL here would say.
+    /// Separated so in-place repair and the clean-clone fallback share the
+    /// exact same symbol query and rowid encoding.
+    fn populate_fts_in_tx(tx: &Connection) -> Result<()> {
+        let collected = Self::read_fts_source_rows(tx)?;
+        Self::insert_fts_rows(tx, &collected)
+    }
+
+    fn read_fts_source_rows(conn: &Connection) -> Result<Vec<FtsSourceRow>> {
+        let mut stmt = conn.prepare(
+            "SELECT n.payload_id, n.ord_in_file, n.name, n.qualified_name, p.path
+             FROM payload_nodes n
+             JOIN file_payloads fp ON fp.payload_id = n.payload_id
+             JOIN paths p ON p.id = fp.file_id
+             ORDER BY n.payload_id, n.ord_in_file",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(FtsSourceRow {
+                payload_id: row.get::<_, i64>(0)?,
+                ord: row.get::<_, u32>(1)? as usize,
+                name: row.get::<_, String>(2)?,
+                qualified_name: row.get::<_, String>(3)?,
+                path: row.get::<_, String>(4)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>>>()
+    }
+
+    fn insert_fts_rows(tx: &Connection, rows: &[FtsSourceRow]) -> Result<()> {
+        for row in rows {
+            let fts_rowid = Self::fts_rowid(row.payload_id, row.ord)?;
+            tx.prepare_cached(
+                "INSERT INTO nodes_fts (rowid, name, qualified_name, path) VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![fts_rowid, row.name, row.qualified_name, row.path])?;
+        }
+        Ok(())
+    }
+
+    /// Rebuild the full-text index from every retained payload's symbol rows.
+    ///
+    /// First attempts an in-place `DROP TABLE nodes_fts`, recreate, and
+    /// repopulate. When a shadow table's B-tree pages are damaged, SQLite
+    /// fails `DROP TABLE nodes_fts` itself with `SQLITE_CORRUPT`; in that case
+    /// this falls back to cloning all healthy non-FTS tables into a clean
+    /// sibling file, rebuilding `nodes_fts`, verifying integrity, and
+    /// atomically swapping the store file under the writer lock.
+    ///
+    /// If canonical non-FTS tables (such as `payload_nodes`) are also
+    /// unreadable, repair aborts without modifying the original store file.
     pub fn repair_fts(&self) -> Result<()> {
+        let _writer = if let Some(db_path) = self.db_path.as_deref() {
+            let lock_path = Self::writer_lock_path(db_path);
+            let held_here = super::held_writer_locks()
+                .as_ref()
+                .and_then(|held| held.get(&lock_path))
+                .is_some_and(|holder| *holder == std::thread::current().id());
+            if held_here {
+                None
+            } else {
+                Some(
+                    self.lock_writer(Self::WRITER_LOCK_WAIT)
+                        .map_err(|error| refusal(format!("{error:#}")))?,
+                )
+            }
+        } else {
+            None
+        };
+
         let mut conn = lock_conn(&self.conn)?;
-        let tx = conn.transaction()?;
-        let definition: String = tx
+        let definition: String = conn
             .query_row(
                 "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'nodes_fts'",
                 [],
@@ -529,45 +595,297 @@ impl Store {
                      DevMap store — run `devmap build`",
                 )
             })?;
-        tx.execute_batch("DROP TABLE nodes_fts")?;
-        tx.execute_batch(&definition)?;
-        // Every payload's symbols, not only the latest generation's: the index
-        // holds a row per symbol of every payload a retained generation names,
-        // and a payload shared by two of them is one set of rows. Rows the
-        // retention prune has not yet collected go back too, which is what the
-        // index held before it was damaged.
-        {
-            let mut stmt = tx.prepare(
-                "SELECT n.payload_id, n.ord_in_file, n.name, n.qualified_name, p.path
-                 FROM payload_nodes n
-                 JOIN file_payloads fp ON fp.payload_id = n.payload_id
-                 JOIN paths p ON p.id = fp.file_id
-                 ORDER BY n.payload_id, n.ord_in_file",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, u32>(1)? as usize,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            })?;
-            let collected: Vec<_> = rows.collect::<Result<Vec<_>>>()?;
-            drop(stmt);
-            for (payload_id, ord, name, qn, path) in collected {
-                let fts_rowid = Self::fts_rowid(payload_id, ord)?;
-                tx.prepare_cached(
-                    "INSERT INTO nodes_fts (rowid, name, qualified_name, path) VALUES (?1, ?2, ?3, ?4)",
-                )?
-                .execute(params![fts_rowid, name, qn, path])?;
-            }
+
+        let is_corrupt = |error: &rusqlite::Error| {
+            error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt)
+        };
+
+        // Attempt in-place drop + rebuild first. Keep canonical table reads
+        // distinct from FTS5 mutations so a corrupt `payload_nodes` table
+        // rolls back immediately instead of triggering a pointless clone.
+        enum InPlaceOutcome {
+            Repaired,
+            NeedsCleanClone(rusqlite::Error),
         }
-        tx.commit()?;
-        // The memo described the index this just replaced.
+
+        let in_place = (|| -> Result<InPlaceOutcome> {
+            let tx = conn.transaction()?;
+            if let Err(error) = tx.execute_batch("DROP TABLE nodes_fts") {
+                return if is_corrupt(&error) {
+                    Ok(InPlaceOutcome::NeedsCleanClone(error))
+                } else {
+                    Err(error)
+                };
+            }
+            if let Err(error) = tx.execute_batch(&definition) {
+                return if is_corrupt(&error) {
+                    Ok(InPlaceOutcome::NeedsCleanClone(error))
+                } else {
+                    Err(error)
+                };
+            }
+            // Canonical tables: if these fail with SQLITE_CORRUPT, roll back
+            // and return the error directly.
+            let collected = Self::read_fts_source_rows(&tx)?;
+            if let Err(error) = Self::insert_fts_rows(&tx, &collected) {
+                return if is_corrupt(&error) {
+                    Ok(InPlaceOutcome::NeedsCleanClone(error))
+                } else {
+                    Err(error)
+                };
+            }
+            if let Err(error) = tx.commit() {
+                return if is_corrupt(&error) {
+                    Ok(InPlaceOutcome::NeedsCleanClone(error))
+                } else {
+                    Err(error)
+                };
+            }
+            if let Some(detail) = Self::check_full_text_index_integrity(&conn)? {
+                return Ok(InPlaceOutcome::NeedsCleanClone(refusal(format!(
+                    "in-place FTS5 rebuild left index damaged: {detail}"
+                ))));
+            }
+            Ok(InPlaceOutcome::Repaired)
+        })()?;
+
+        if let InPlaceOutcome::NeedsCleanClone(corrupt_err) = in_place {
+            let Some(db_path) = self.db_path.as_deref() else {
+                return Err(corrupt_err);
+            };
+            self.repair_fts_by_clean_clone(&mut conn, db_path, &definition)?;
+        }
+
+        // The memos described the index/file this just replaced.
         if let Ok(mut cache) = self.fts_reachable.lock() {
             *cache = None;
         }
+        if let Ok(mut cache) = self.generation_counts.lock() {
+            *cache = None;
+        }
+        if let Ok(mut cache) = self.edge_index.lock() {
+            *cache = None;
+        }
+        if let Ok(mut cache) = self.generation_analysis_status.lock() {
+            *cache = None;
+        }
+        Ok(())
+    }
+
+    /// Clean-clone fallback for [`Store::repair_fts`]: copy every non-FTS
+    /// table, index, view, and `sqlite_sequence` entry into a clean sibling
+    /// file, rebuild `nodes_fts`, verify integrity, and atomically swap the
+    /// file under the writer lock.
+    fn repair_fts_by_clean_clone(
+        &self,
+        conn: &mut Connection,
+        db_path: &std::path::Path,
+        fts_definition: &str,
+    ) -> Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // Ownership-first rule: prove the owner record is still readable
+        // before creating or swapping any file.
+        Self::refuse_writes_when_owner_unreadable(db_path)?;
+
+        static CLONE_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = CLONE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = db_path.as_os_str().to_os_string();
+        tmp_name.push(format!(".fts-repair-{}-{seq}.tmp", std::process::id()));
+        let tmp_path = std::path::PathBuf::from(tmp_name);
+
+        struct TempCloneGuard {
+            path: std::path::PathBuf,
+            armed: bool,
+        }
+        impl Drop for TempCloneGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    crate::seed::discard_staged(&self.path);
+                }
+            }
+        }
+        let mut guard = TempCloneGuard {
+            path: tmp_path.clone(),
+            armed: true,
+        };
+
+        let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+        let user_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+
+        let is_fts_object =
+            |name: &str| -> bool { name == "nodes_fts" || Self::FTS_SHADOW_TABLES.contains(&name) };
+
+        // Read schema definitions from source `sqlite_master`.
+        let mut tables: Vec<(String, String)> = Vec::new();
+        let mut indexes: Vec<String> = Vec::new();
+        let mut views: Vec<String> = Vec::new();
+        let mut has_sqlite_sequence = false;
+        {
+            let mut stmt = conn.prepare(
+                "SELECT type, name, tbl_name, sql
+                 FROM sqlite_master
+                 WHERE sql IS NOT NULL
+                 ORDER BY rowid",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            for entry in rows {
+                let (kind, name, tbl_name, sql) = entry?;
+                if name == "sqlite_sequence" {
+                    has_sqlite_sequence = true;
+                    continue;
+                }
+                if is_fts_object(&name) || is_fts_object(&tbl_name) {
+                    continue;
+                }
+                match kind.as_str() {
+                    "table" => tables.push((name, sql)),
+                    "index" => indexes.push(sql),
+                    "view" => views.push(sql),
+                    _ => {}
+                }
+            }
+        }
+
+        // Build and verify the clean sibling database.
+        {
+            let mut tmp_conn = Connection::open(&tmp_path)?;
+            Self::harden_connection(&tmp_conn)?;
+            tmp_conn.pragma_update(None, "page_size", page_size)?;
+            tmp_conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+            tmp_conn.pragma_update(None, "synchronous", "NORMAL")?;
+            tmp_conn.pragma_update(None, "temp_store", "MEMORY")?;
+            tmp_conn.pragma_update(None, "foreign_keys", "OFF")?;
+            Self::enable_wal(&tmp_conn)?;
+
+            let tmp_tx = tmp_conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for (name, create_sql) in &tables {
+                tmp_tx.execute_batch(create_sql)?;
+                let escaped = name.replace('"', "\"\"");
+                let columns: Vec<String> = {
+                    let mut col_stmt =
+                        conn.prepare(&format!("PRAGMA table_info(\"{escaped}\")"))?;
+                    let mapped = col_stmt.query_map([], |row| row.get::<_, String>(1))?;
+                    mapped.collect::<Result<Vec<_>>>()?
+                };
+                if columns.is_empty() {
+                    continue;
+                }
+                let col_list: String = columns
+                    .iter()
+                    .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let placeholders: String = (1..=columns.len())
+                    .map(|idx| format!("?{idx}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let select_sql = format!("SELECT {col_list} FROM \"{escaped}\"");
+                let insert_sql =
+                    format!("INSERT INTO \"{escaped}\" ({col_list}) VALUES ({placeholders})");
+
+                let mut src_stmt = conn.prepare(&select_sql)?;
+                let mut dst_stmt = tmp_tx.prepare(&insert_sql)?;
+                let mut src_rows = src_stmt.query([])?;
+                while let Some(row) = src_rows.next()? {
+                    let mut values = Vec::with_capacity(columns.len());
+                    for idx in 0..columns.len() {
+                        values.push(row.get::<_, rusqlite::types::Value>(idx)?);
+                    }
+                    dst_stmt.execute(rusqlite::params_from_iter(values.iter()))?;
+                }
+            }
+
+            if has_sqlite_sequence {
+                let seq_rows: Vec<(String, i64)> = {
+                    let mut stmt = conn.prepare("SELECT name, seq FROM sqlite_sequence")?;
+                    let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                    mapped.collect::<Result<Vec<_>>>()?
+                };
+                tmp_tx.execute("DELETE FROM sqlite_sequence", [])?;
+                for (name, seq_val) in seq_rows {
+                    if !is_fts_object(&name) {
+                        tmp_tx.execute(
+                            "INSERT INTO sqlite_sequence (name, seq) VALUES (?1, ?2)",
+                            params![name, seq_val],
+                        )?;
+                    }
+                }
+            }
+
+            for sql in &indexes {
+                tmp_tx.execute_batch(sql)?;
+            }
+            for sql in &views {
+                tmp_tx.execute_batch(sql)?;
+            }
+
+            tmp_tx.execute_batch(fts_definition)?;
+            Self::populate_fts_in_tx(&tmp_tx)?;
+            tmp_tx.pragma_update(None, "user_version", user_version)?;
+            tmp_tx.commit()?;
+
+            tmp_conn.pragma_update(None, "foreign_keys", "ON")?;
+            Self::validate_schema(&tmp_conn)?;
+            if let Some(detail) = Self::check_full_text_index_integrity(&tmp_conn)? {
+                return Err(refusal(format!(
+                    "rebuilt full-text index failed integrity verification: {detail}"
+                )));
+            }
+            let quick: String = tmp_conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+            if !quick.eq_ignore_ascii_case("ok") {
+                return Err(refusal(format!(
+                    "rebuilt store failed PRAGMA quick_check: {quick}"
+                )));
+            }
+            let _ = tmp_conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        }
+
+        // Remove any lingering temp sidecars before swapping.
+        for suffix in crate::seed::SQLITE_SIDECARS {
+            let _ = std::fs::remove_file(crate::seed::sidecar(&tmp_path, suffix));
+        }
+
+        // Close the open file handle to `db_path` before removing its sidecars
+        // and atomically replacing it with the clean clone.
+        *conn = Connection::open_in_memory()?;
+
+        for suffix in crate::seed::SQLITE_SIDECARS {
+            let sidecar = crate::seed::sidecar(db_path, suffix);
+            if let Err(error) = crate::seed::remove_file_if_present(&sidecar) {
+                let _ = Self::reopen_repaired_connection(conn, db_path);
+                return Err(refusal(format!(
+                    "could not remove stale sidecar {} before swapping repaired store: {error:#}",
+                    sidecar.display()
+                )));
+            }
+        }
+
+        if let Err(error) = std::fs::rename(&tmp_path, db_path) {
+            let _ = Self::reopen_repaired_connection(conn, db_path);
+            return Err(refusal(format!(
+                "could not swap repaired store into {}: {error}",
+                db_path.display()
+            )));
+        }
+        guard.armed = false;
+
+        Self::reopen_repaired_connection(conn, db_path)
+    }
+
+    fn reopen_repaired_connection(conn: &mut Connection, db_path: &std::path::Path) -> Result<()> {
+        let fresh = Connection::open(db_path)?;
+        Self::harden_connection(&fresh)?;
+        Self::configure_connection(&fresh)?;
+        Self::enable_wal(&fresh)?;
+        *conn = fresh;
         Ok(())
     }
 
