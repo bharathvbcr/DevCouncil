@@ -1340,6 +1340,9 @@ mod tests {
         let mut expected = Vec::new();
         let mut mismatched = Vec::new();
         for language in &languages {
+            if !cfg!(devmap_has_vendored_grammars) && matches!(*language, "vue" | "liquid") {
+                continue;
+            }
             let compiled = grammar_version_for(language);
             if compiled != format!("unavailable:{language}") {
                 expected.push(format!("    ({language:?}, {compiled:?}),"));
@@ -1410,6 +1413,9 @@ mod tests {
         ];
         let mut seen = std::collections::BTreeSet::new();
         for language in linked {
+            if !cfg!(devmap_has_vendored_grammars) && matches!(language, "vue" | "liquid") {
+                continue;
+            }
             let identity = grammar_version_for(language);
             assert!(
                 !identity.starts_with("unavailable:"),
