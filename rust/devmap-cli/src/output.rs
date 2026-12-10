@@ -209,7 +209,7 @@ pub(crate) fn emit_truncation(
     }
 }
 
-pub(crate) fn emit_search(resp: &devmap_query::Response<devmap_query::SymbolHit>) {
+pub(crate) fn emit_search(resp: &devmap_query::Response<devmap_query::SymbolHit>, verbose: bool) {
     if let ResolutionAvailability::Unavailable { reason } = &resp.resolution {
         emit_unavailable(reason);
         return;
@@ -232,6 +232,9 @@ pub(crate) fn emit_search(resp: &devmap_query::Response<devmap_query::SymbolHit>
         resp.truncated,
         Some(WIDEN_BUDGET),
     );
+    if let Some(reason) = &resp.walk_incomplete {
+        emit_walk_incomplete(reason, verbose);
+    }
 }
 
 /// One line naming what a scoped answer was ranked over, so a short list in
@@ -291,7 +294,7 @@ const WALK_INCOMPLETE_TEXT_CHARS: usize = 160;
 /// line, with the flags that carry the whole of it. The reason is a paragraph
 /// of several coverage clauses (up to a thousand characters) and every
 /// command repeated it; `--json` and `--verbose` keep it whole.
-fn walk_incomplete_line(reason: &str, verbose: bool) -> String {
+pub(crate) fn walk_incomplete_line(reason: &str, verbose: bool) -> String {
     if verbose {
         return format!("warning: {reason}");
     }
@@ -592,6 +595,26 @@ mod tests {
             walk_incomplete_line(reason, false),
             walk_incomplete_line(reason, true)
         );
+    }
+
+    /// A search coverage caveat formats as a single-line warning in default
+    /// mode and preserves the full text under `--verbose`.
+    #[test]
+    fn a_search_walk_incomplete_reason_formats_compact_and_verbose() {
+        let reason = "the corpus behind this answer is not a complete read of the repository, \
+                      so a name that matches nothing here may still be declared in a file that \
+                      was never indexed: the analysis is partial: 1 file(s) partially parsed \
+                      (ERROR/MISSING in syntax tree); 2 file(s) failed to parse";
+        let compact = walk_incomplete_line(reason, false);
+        assert!(compact.starts_with("warning: "), "{compact}");
+        assert!(!compact.contains('\n'), "{compact:?}");
+        assert!(compact.contains("+1 more caveats;"), "{compact}");
+        assert!(
+            compact.contains("--verbose") && compact.contains("--json"),
+            "{compact}"
+        );
+        let full = walk_incomplete_line(reason, true);
+        assert_eq!(full, format!("warning: {reason}"));
     }
 
     /// `ensure_parent` actually creates the directory it promises.
