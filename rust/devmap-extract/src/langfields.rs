@@ -237,7 +237,7 @@ struct FieldType {
 /// length-and-prefix switch where a `&[(&str, _)]` scan stays eighteen
 /// comparisons. [`extracts_field_types`] asks it, so the published list cannot
 /// drift from the arms.
-fn field_node_kinds(lang: &str) -> Option<&'static [&'static str]> {
+pub(crate) fn field_node_kinds(lang: &str) -> Option<&'static [&'static str]> {
     Some(match lang {
         // Metal borrows the `cpp` grammar and arrives here as `cpp`, exactly as
         // it does in `langimports`.

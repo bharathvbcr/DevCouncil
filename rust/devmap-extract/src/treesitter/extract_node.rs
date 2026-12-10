@@ -1849,5 +1849,4 @@ pub(super) fn extract_node(
     // takes `c_family`, so the one position that serves every grammar — and
     // keeps serving one that gains a specialised arm later — is this one.
     let _ = crate::langfields::extract_field_type(lang, node, source, file_symbol_name, references);
-    maybe_push_name_reference(node, source, lang, file_symbol_name, references);
 }
