@@ -213,3 +213,8 @@ required-features = ["parse"]
 [[test]]
 name = "c_header_reparse_and_statics_roundtrip"
 required-features = ["parse"]
+
+# v31 normalized ledger, reason templates, live-source index, and count guard tests.
+[[test]]
+name = "v31_normalized_ledger"
+required-features = ["parse"]

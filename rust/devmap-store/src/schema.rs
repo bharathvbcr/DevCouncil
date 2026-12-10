@@ -1777,7 +1777,104 @@ pub const MIGRATION_V29_TO_V30: &str = r#"
 ALTER TABLE generations ADD COLUMN policy_rule_set TEXT;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 30;
+/// The `generation_unresolved` view definition for schema v31.
+///
+/// Defined once so `MIGRATION_V30_TO_V31` (fresh stores) and
+/// `Store::migrate_to_v31` (populated v30 stores) emit the exact same view SQL
+/// that `reject_redefined_views` checks.
+pub const GENERATION_UNRESOLVED_VIEW_V31: &str = r#"
+CREATE VIEW generation_unresolved AS
+SELECT g.id             AS generation_id,
+       u.unresolved_id  AS ordinal,
+       p.path           AS source_file,
+       s.name           AS source_symbol,
+       u.callee_name    AS callee_name,
+       replace(replace(r.text, '{{file}}', p.path), '{{callee}}', u.callee_name) AS reason,
+       c.text           AS classification,
+       u.receiver       AS receiver
+  FROM unresolved_rows u
+  JOIN generations g
+    ON g.id >= u.valid_from
+   AND (+u.valid_to IS NULL OR g.id < u.valid_to)
+  JOIN paths p            ON p.id = u.source_file_id
+  JOIN symbols s          ON s.id = u.source_symbol_id
+  JOIN unresolved_texts r ON r.id = u.reason_id
+  JOIN unresolved_texts c ON c.id = u.classification_id;
+"#;
+
+/// The partial index on live `unresolved_rows(source_file_id)` added in v31.
+///
+/// Defined once so `MIGRATION_V30_TO_V31`, `Store::migrate_to_v31`, and the
+/// cold-build index rebuild in `db/write.rs` execute the exact same DDL.
+pub const UNRESOLVED_LIVE_SOURCE_INDEX_V31: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_live_source
+    ON unresolved_rows(source_file_id) WHERE valid_to IS NULL;
+"#;
+
+/// v31: intern `unresolved_rows.source_symbol` into `symbols(id, name)`,
+/// templatize path/callee-embedded reason strings in `unresolved_texts`
+/// (expanded in `generation_unresolved`), and add the partial index
+/// `idx_unresolved_rows_live_source` for scoped incremental diff lookups.
+pub const MIGRATION_V30_TO_V31: &str = r#"
+CREATE TABLE IF NOT EXISTS symbols (
+    id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE unresolved_rows_v31 (
+    unresolved_id     INTEGER PRIMARY KEY,
+    source_file_id    INTEGER NOT NULL REFERENCES paths(id),
+    source_symbol_id  INTEGER NOT NULL REFERENCES symbols(id),
+    callee_name       TEXT NOT NULL,
+    reason_id         INTEGER NOT NULL REFERENCES unresolved_texts(id),
+    classification_id INTEGER NOT NULL REFERENCES unresolved_texts(id),
+    receiver          TEXT,
+    valid_from        INTEGER NOT NULL,
+    valid_to          INTEGER,
+    CHECK (valid_to IS NULL OR valid_to > valid_from)
+);
+
+INSERT OR IGNORE INTO symbols (name) SELECT DISTINCT source_symbol FROM unresolved_rows ORDER BY source_symbol;
+
+INSERT INTO unresolved_rows_v31
+    (unresolved_id, source_file_id, source_symbol_id, callee_name,
+     reason_id, classification_id, receiver, valid_from, valid_to)
+SELECT u.unresolved_id, u.source_file_id, s.id, u.callee_name,
+       u.reason_id, u.classification_id, u.receiver, u.valid_from, u.valid_to
+  FROM unresolved_rows u
+  JOIN symbols s ON s.name = u.source_symbol;
+
+DROP VIEW IF EXISTS generation_unresolved;
+DROP TABLE unresolved_rows;
+ALTER TABLE unresolved_rows_v31 RENAME TO unresolved_rows;
+
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_closed
+    ON unresolved_rows(valid_to) WHERE valid_to IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_callee
+    ON unresolved_rows(callee_name);
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_live_source
+    ON unresolved_rows(source_file_id) WHERE valid_to IS NULL;
+
+CREATE VIEW generation_unresolved AS
+SELECT g.id             AS generation_id,
+       u.unresolved_id  AS ordinal,
+       p.path           AS source_file,
+       s.name           AS source_symbol,
+       u.callee_name    AS callee_name,
+       replace(replace(r.text, '{{file}}', p.path), '{{callee}}', u.callee_name) AS reason,
+       c.text           AS classification,
+       u.receiver       AS receiver
+  FROM unresolved_rows u
+  JOIN generations g
+    ON g.id >= u.valid_from
+   AND (+u.valid_to IS NULL OR g.id < u.valid_to)
+  JOIN paths p            ON p.id = u.source_file_id
+  JOIN symbols s          ON s.id = u.source_symbol_id
+  JOIN unresolved_texts r ON r.id = u.reason_id
+  JOIN unresolved_texts c ON c.id = u.classification_id;
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 31;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -1809,13 +1906,14 @@ pub const CURRENT_SCHEMA_VERSION: i32 = 30;
 ///
 /// Writers stay exact-match: a binary never migrates or writes a store newer
 /// than itself, whatever this floor says.
-pub const MIN_READER_SCHEMA_VERSION: i32 = 30;
+pub const MIN_READER_SCHEMA_VERSION: i32 = 31;
 
 /// `(schema, floor)` for every schema since the floor was introduced, oldest
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
 /// MIN_READER_SCHEMA_VERSION)`; a unit test holds that, so bumping the schema
 /// without deciding the new floor fails rather than silently inheriting one.
-pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[(26, 25), (27, 25), (28, 28), (29, 29), (30, 30)];
+pub const SCHEMA_READER_FLOORS: &[(i32, i32)] =
+    &[(26, 25), (27, 25), (28, 28), (29, 29), (30, 30), (31, 31)];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
 ///
@@ -1894,6 +1992,9 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V28_TO_V29,
     // v30 adds `policy_rule_set` on `generations`.
     MIGRATION_V29_TO_V30,
+    // v31 interns `unresolved_rows.source_symbol` into `symbols`, templatizes
+    // unresolved reasons, and adds `idx_unresolved_rows_live_source`.
+    MIGRATION_V30_TO_V31,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

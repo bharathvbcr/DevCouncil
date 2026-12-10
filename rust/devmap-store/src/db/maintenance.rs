@@ -826,6 +826,14 @@ impl Store {
         } else {
             0
         };
+        let symbols_retired = if ledger_rows_deleted > 0 {
+            tx.execute(
+                "DELETE FROM symbols WHERE id NOT IN (SELECT source_symbol_id FROM unresolved_rows)",
+                [],
+            )?
+        } else {
+            0
+        };
 
         // Foreign keys are off, so nothing has refused a retirement that left a
         // row pointing at what it deleted: ask, once, before committing. Only
@@ -838,6 +846,9 @@ impl Store {
         }
         if texts_retired > 0 {
             refuse_dangling_references(&tx, "unresolved_texts")?;
+        }
+        if symbols_retired > 0 {
+            refuse_dangling_references(&tx, "symbols")?;
         }
 
         // FTS5 deletes only tombstone their postings; without a merge the freed

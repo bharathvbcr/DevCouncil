@@ -20,6 +20,7 @@ mod migrate;
 mod open;
 mod pending;
 mod query;
+mod unresolved_reason;
 mod write;
 
 /// A refusal this store raises itself — a future schema, a read-only file, a
@@ -1800,6 +1801,15 @@ impl RowSetDigest {
             .wrapping_add(identity_digest(&(ROW_DIGEST_SALT, identity)));
     }
 
+    /// Combine two digests produced from disjoint partitions of a file's rows.
+    /// Addition modulo 2^64 is associative and commutative, so partitioning
+    /// across threads produces the exact same digest as a single serial fold.
+    fn merge(&mut self, other: Self) {
+        self.rows = self.rows.wrapping_add(other.rows);
+        self.lo = self.lo.wrapping_add(other.lo);
+        self.hi = self.hi.wrapping_add(other.hi);
+    }
+
     /// The three columns as SQLite stores them.
     ///
     /// SQLite has no unsigned integer type, so the same two's-complement
@@ -1934,26 +1944,30 @@ fn edge_tuple<'a>(
     }
 }
 
-/// The same identity for one row of the unresolved-call ledger.
-///
-/// Three of the six fields are ids since v22, which is what the row stores.
-/// The two long ones went that way — a reason averages 130 bytes and a path 40
-/// — so a live row read back for comparison costs three integers instead of
-/// three strings, and the digest folded into `generation_file_digests` hashes
-/// twenty-odd bytes a row instead of two hundred and seventy.
-///
-/// The ids are only an identity because `unresolved_texts` and `paths` are both
-/// `AUTOINCREMENT`: an id never comes back meaning different text, so two
-/// digests taken generations apart are comparable.
+/// The same identity for one row of the unresolved-call ledger, as stored in
+/// schema v31 (all four interned columns are integer ids).
 #[cfg(feature = "parse")]
 #[derive(PartialEq, Eq, Hash)]
 struct UnresolvedTuple<'a> {
     source_file_id: u32,
-    source_symbol: std::borrow::Cow<'a, str>,
+    source_symbol_id: i64,
     callee_name: std::borrow::Cow<'a, str>,
     reason_id: i64,
     classification_id: i64,
     receiver: Option<std::borrow::Cow<'a, str>>,
+}
+
+/// The in-memory identity for one row of the unresolved-call ledger, hashed
+/// into `digest_rows` before querying SQLite (`symbols` / `unresolved_texts`).
+#[cfg(feature = "parse")]
+#[derive(Hash)]
+struct UnresolvedDigestTuple<'a> {
+    source_file_id: u32,
+    source_symbol: &'a str,
+    callee_name: &'a str,
+    reason_template: &'a str,
+    classification: &'a str,
+    receiver: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2857,7 +2871,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
         &[
             "unresolved_id",
             "source_file_id",
-            "source_symbol",
+            "source_symbol_id",
             "callee_name",
             "reason_id",
             "classification_id",
@@ -2866,7 +2880,9 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "valid_to",
         ],
     ),
-    // v22's interning pool. Listed for the reason v17's and v18's base tables
+    // v31's symbol interning pool (`unresolved_rows.source_symbol_id -> symbols.id`).
+    ("symbols", &["id", "name"]),
+    // v22's interning pool (v31 stores static reason templates and classifications).
     // are: the `generation_unresolved` view joins it, and `PRAGMA table_info`
     // on a view says nothing about what the view is *over*, so a migration that
     // built the pool with the wrong columns would pass the gate and fail at the

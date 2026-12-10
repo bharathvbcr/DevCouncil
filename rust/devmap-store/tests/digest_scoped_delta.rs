@@ -117,11 +117,13 @@ const UNRESOLVED_COLUMNS: &str = "source_file, source_symbol, callee_name, reaso
 /// It reads the base table rather than the view on purpose: the view is scoped
 /// to a generation, and what these tests compare is every stored row including
 /// the closed ones no generation can see.
-const UNRESOLVED_ROW_COLUMNS: &str = "up.path, u.source_symbol, u.callee_name, ur.text, uc.text,
+const UNRESOLVED_ROW_COLUMNS: &str = "up.path, us.name, u.callee_name,
+     replace(replace(ur.text, '{{file}}', up.path), '{{callee}}', u.callee_name), uc.text,
      COALESCE(u.receiver, '<none>')";
 
 const UNRESOLVED_ROW_SOURCE: &str = "FROM unresolved_rows u
        JOIN paths up            ON up.id = u.source_file_id
+       JOIN symbols us          ON us.id = u.source_symbol_id
        JOIN unresolved_texts ur ON ur.id = u.reason_id
        JOIN unresolved_texts uc ON uc.id = u.classification_id";
 
