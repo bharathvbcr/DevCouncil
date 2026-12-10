@@ -214,8 +214,10 @@ pub(crate) fn decode_value<'a>(value: ValueRef<'a>, what: &str) -> rusqlite::Res
 /// Both the cached-read path of an incremental build and
 /// [`Store::latest_extractions_until`](crate::Store::latest_extractions_until)
 /// decode stored documents on rayon, holding the connection mutex for the
-/// SELECT alone. Taking the bytes under the guard and decoding after it is
-/// released keeps decompression and JSON parsing off the mutex.
+/// SELECT alone; [`Store::latest_extraction_for_path`](crate::Store::latest_extraction_for_path)
+/// does the same for a single file. Taking the bytes under the guard and
+/// decoding after it is released keeps decompression and JSON parsing off the
+/// mutex.
 pub(crate) enum StoredDocument {
     Text(String),
     Frame(Vec<u8>),

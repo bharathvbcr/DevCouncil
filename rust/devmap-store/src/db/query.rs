@@ -1145,23 +1145,29 @@ impl Store {
     pub fn latest_extraction_for_path(&self, path: &str) -> Result<Option<Extraction>> {
         self.latest_extraction_for_path_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let conn = lock_conn(&self.conn)?;
-        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+        // The raw bytes are copied out under the connection guard and the
+        // snapshot; zstd inflation and JSON parsing run after both are
+        // released, so one large file does not hold the connection mutex.
+        let doc: Option<crate::payload_codec::StoredDocument> = {
+            let conn = lock_conn(&self.conn)?;
+            let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+                return Ok(None);
+            };
+            snapshot
+                .query_row(
+                    "SELECT f.extraction_json
+                     FROM generation_files f
+                     JOIN paths p ON p.id = f.file_id
+                     WHERE f.generation_id = ?1 AND p.path = ?2",
+                    params![gen, path],
+                    |row| crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, path),
+                )
+                .optional()?
+        };
+        let Some(doc) = doc else {
             return Ok(None);
         };
-        let json: Option<String> = snapshot
-            .query_row(
-                "SELECT f.extraction_json
-                 FROM generation_files f
-                 JOIN paths p ON p.id = f.file_id
-                 WHERE f.generation_id = ?1 AND p.path = ?2",
-                params![gen, path],
-                |row| Ok(crate::payload_codec::decode_value(row.get_ref(0)?, path)?.into_owned()),
-            )
-            .optional()?;
-        let Some(json) = json else {
-            return Ok(None);
-        };
+        let json = doc.into_json(path)?;
         let extraction = serde_json::from_str(&json).map_err(|error| {
             refusal(format!("stored extraction for {path} is invalid: {error}"))
         })?;

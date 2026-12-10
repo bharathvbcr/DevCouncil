@@ -608,3 +608,104 @@ fn a_prune_that_commits_leaves_foreign_keys_on() {
     assert_eq!(store.prune_generations_except_latest(1).expect("prune"), 2);
     assert_eq!(foreign_keys_pragma(&store), 1);
 }
+
+#[test]
+fn latest_extractions_until_drops_connection_guard_before_decode_and_honors_stop() {
+    let dir = std::env::temp_dir().join(format!(
+        "devmap-extractions-drop-lock-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let db = dir.join("devmap.sqlite");
+    let store = Store::open(&db).expect("store");
+
+    let json_a = r#"{"file_path":"a.py","language":"python","content_hash":1,"parse_outcome":"Clean","symbols":[],"imports":[],"calls":[]}"#;
+    let json_b = r#"{"file_path":"b.py","language":"python","content_hash":2,"parse_outcome":"Clean","symbols":[],"imports":[],"calls":[]}"#;
+    let blob_a = crate::payload_codec::compress_document(json_a).expect("zstd a");
+    let blob_b = crate::payload_codec::compress_document(json_b).expect("zstd b");
+    {
+        let conn = lock_conn(&store.conn).expect("writer");
+        conn.execute(
+            "INSERT INTO generations (id, created_at, head_sha, analysis_json)
+             VALUES (1, 1.0, 'abc', '{}')",
+            [],
+        )
+        .expect("gen");
+        conn.execute(
+            "INSERT INTO paths (id, path) VALUES (1, 'a.py'), (2, 'b.py')",
+            [],
+        )
+        .expect("paths");
+        conn.execute(
+            "INSERT INTO file_payloads (payload_id, file_id, content_hash, language, parse_outcome_json, engine_json, extraction_json)
+             VALUES (1, 1, 1, 'python', '\"Ok\"', '\"TreeSitter\"', ?1),
+                    (2, 2, 2, 'python', '\"Ok\"', '\"TreeSitter\"', ?2)",
+            params![blob_a, blob_b],
+        )
+        .expect("payloads");
+        conn.execute(
+            "INSERT INTO file_rows (file_id, payload_id, valid_from)
+             VALUES (1, 1, 1), (2, 2, 1)",
+            [],
+        )
+        .expect("refs");
+    }
+
+    // 1. The decode phase runs with the connection mutex released: calls 1..=2
+    //    of `stop` happen during the 2-row SQLite scan, call 3 just before the
+    //    first decode chunk, after the guard has been dropped.
+    let mut calls = 0usize;
+    let mut checked_during_decode = false;
+    let got = store
+        .latest_extractions_until(&mut || {
+            calls += 1;
+            if calls == 3 {
+                assert!(
+                    store.conn.try_lock().is_ok(),
+                    "connection mutex must be free while decoding"
+                );
+                checked_during_decode = true;
+            }
+            false
+        })
+        .expect("latest_extractions_until")
+        .expect("not stopped");
+    assert!(
+        checked_during_decode,
+        "must have verified the free connection during decode"
+    );
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].file_path, "a.py");
+    assert_eq!(got[1].file_path, "b.py");
+
+    // 2. `stop` cancels at the decode boundary, after the scan.
+    let mut decode_calls = 0usize;
+    let stopped = store
+        .latest_extractions_until(&mut || {
+            decode_calls += 1;
+            decode_calls >= 3
+        })
+        .expect("stopped cleanly");
+    assert!(
+        stopped.is_none(),
+        "stop callback must abort before decoding"
+    );
+
+    // 3. `latest_extraction_for_path` decodes compressed payloads off the lock.
+    let single = store
+        .latest_extraction_for_path("b.py")
+        .expect("single read")
+        .expect("present");
+    assert_eq!(single.file_path, "b.py");
+    assert!(store
+        .latest_extraction_for_path("missing.py")
+        .expect("single read")
+        .is_none());
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
