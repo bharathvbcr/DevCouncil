@@ -152,7 +152,7 @@ fn calibrate(unit: &str, work: &dyn Fn(&str)) -> (usize, Duration) {
 /// separator of one long line.
 #[test]
 fn repeated_credential_assignments_scale_linearly() {
-    let shapes: [(&str, &str); 15] = [
+    let shapes: [(&str, &str); 16] = [
         // Every `:` is a credential key's, and the type after it runs to the
         // end of the line: the annotation check reads a bounded prefix.
         ("token: type run", "token:a:"),
@@ -167,6 +167,7 @@ fn repeated_credential_assignments_scale_linearly() {
         ("password= bare", "password="),
         ("password= unquoted run", "password=Ab12345678Ab12345678,"),
         ("quoted", "password=\"Ab12345678\" "),
+        ("escaped quoted", "password=\"a\\\"Ab12345678\" "),
         ("curl -u", "curl -u a:Ab12345678 "),
         ("curl bare", "curl -u "),
         ("docker login", "docker login -p Ab12345678 "),
