@@ -1084,7 +1084,7 @@ fn kotlin_lambda_param_of(lambda: Node, source: &str, name: &str) -> Option<(Str
                         let count = callee.named_child_count();
                         if count >= 2 {
                             let recv = get_node_text(callee.named_child(0)?, source);
-                            let method = get_node_text(callee.named_child(count - 1)?, source);
+                            let method = get_node_text(callee.named_child(u32::try_from(count - 1).ok()?)?, source);
                             format!("{recv}.{method}")
                         } else {
                             return None;

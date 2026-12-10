@@ -128,7 +128,7 @@ fn kotlin_expr_body_return(callable: Node, source: &str) -> Option<String> {
         "identifier" => callee,
         "navigation_expression" => {
             let count = callee.named_child_count();
-            callee.named_child(count.checked_sub(1)?)?
+            callee.named_child(u32::try_from(count.checked_sub(1)?).ok()?)?
         }
         _ => return None,
     };
