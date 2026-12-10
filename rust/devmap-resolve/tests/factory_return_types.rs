@@ -1502,3 +1502,38 @@ func Use() {
         "the interface arm is JS/TS only: {before:?}"
     );
 }
+
+#[test]
+fn a_cpp_auto_local_from_a_struct_or_smart_pointer_factory_dispatches_to_its_type() {
+    let source = "\
+struct Lease {
+    void zzrenew() {}
+};
+
+struct Lease *make_struct_lease() { return nullptr; }
+const struct Lease *make_const_lease() { return nullptr; }
+std::unique_ptr<Lease> make_unique_lease() { return nullptr; }
+
+void use_struct() {
+    auto a = make_struct_lease();
+    a->zzrenew();
+}
+
+void use_const() {
+    auto b = make_const_lease();
+    b->zzrenew();
+}
+
+void use_unique() {
+    auto c = make_unique_lease();
+    c->zzrenew();
+}
+";
+    for caller in ["a.cpp::use_struct", "a.cpp::use_const", "a.cpp::use_unique"] {
+        let targets = calls_from(&[("a.cpp", source)], caller);
+        assert!(
+            targets.iter().any(|t| t == "a.cpp::Lease.zzrenew"),
+            "{caller}: expected a.cpp::Lease.zzrenew, got {targets:?}"
+        );
+    }
+}

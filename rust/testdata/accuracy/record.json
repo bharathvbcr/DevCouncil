@@ -1670,7 +1670,7 @@
               },
               "chain": {
                 "correct": 413,
-                "rate": 0.9975845410628019,
+                "rate": 0.997584541062802,
                 "total": 414
               },
               "composite binding": {
@@ -1690,7 +1690,7 @@
               },
               "element": {
                 "correct": 70,
-                "rate": 0.9859154929577465,
+                "rate": 0.9859154929577464,
                 "total": 71
               },
               "element binding": {
@@ -1775,7 +1775,7 @@
               },
               "range var": {
                 "correct": 136,
-                "rate": 0.9927007299270073,
+                "rate": 0.9927007299270072,
                 "total": 137
               },
               "type assertion": {
@@ -1809,7 +1809,7 @@
               "not_extracted": 0
             },
             "present": 61579,
-            "rate": 0.9975377039088951,
+            "rate": 0.9975377039088952,
             "total": 61731
           },
           "unique_global_precision": {
@@ -1955,7 +1955,7 @@
           "oracle_judged": {
             "calls": {
               "correct": 12706,
-              "rate": 0.9983499646420995,
+              "rate": 0.9983499646420996,
               "total": 12727
             },
             "heritage": {
@@ -1973,7 +1973,7 @@
             "by_construct": {
               "bare": {
                 "correct": 23754,
-                "rate": 0.9938496297226057,
+                "rate": 0.9938496297226056,
                 "total": 23901
               },
               "constructor": {
@@ -1983,7 +1983,7 @@
               },
               "jsx": {
                 "correct": 2476,
-                "rate": 0.9995962858296327,
+                "rate": 0.9995962858296328,
                 "total": 2477
               },
               "module_qualified": {
@@ -2008,7 +2008,7 @@
               },
               "value": {
                 "correct": 4122,
-                "rate": 0.9271255060728745,
+                "rate": 0.9271255060728744,
                 "total": 4446
               }
             },
@@ -2452,6 +2452,72 @@
       },
       "name": "scholarlm",
       "parse_failed_files": 8
+    },
+    {
+      "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 0 file(s) failed to parse, 0 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound; findings in every language are capped below the confident tier; 25 of the 54 file(s) listed under `partial_parse` parsed with ERROR/MISSING regions that can hide a declaration or call, so those inside the charged regions are absent (the other 29 hold only regions the extraction accounts for)\" }",
+      "corpus_commit": "b753d79b75a3e4825dbce8e1636afdfc1508967f",
+      "date": "2026-12-10",
+      "dead_rows_exempt": 1143,
+      "dead_rows_total": 1416,
+      "devmap_commit": "b049bf73d2b3d6818fc34306f3eac7b1e56cad97",
+      "includes_commits": [
+        "d0552ae16cc969a98d2055bd90efba473306c278",
+        "12dbea1b41fa77041e60015241593e0af85a86ce",
+        "c741fb54d97577a1e035daf70d82138cbbd24897",
+        "f302675b4aec6cc0ffa870a0126c15585681835a",
+        "c06a3ca813aa7e6c81fdc084c4947df418192312",
+        "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+        "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+        "5a990463dd61464d9721dffc973acaae9f95c8e4"
+      ],
+      "languages": {
+        "c": {
+          "ambiguous_global_edges": 0,
+          "dead_rows_by_tier": {
+            "0.4": 7,
+            "0.9": 257
+          },
+          "high_confidence_edges": 8611,
+          "net_resolution_permille": 522,
+          "unattributed_rows": 8119,
+          "unresolved_rows_by_class": {
+            "local_binding": 82,
+            "no_namesake": 426,
+            "unresolved": 7553,
+            "unresolved_member": 484
+          },
+          "use_edges": 8611,
+          "use_edges_by_resolution": {
+            "SameFile": 3801,
+            "UniqueGlobal": 4810
+          }
+        },
+        "java": {
+          "ambiguous_global_edges": 0,
+          "dead_rows_by_tier": {
+            "0.4": 7,
+            "0.9": 2
+          },
+          "high_confidence_edges": 1478,
+          "net_resolution_permille": 588,
+          "unattributed_rows": 1050,
+          "unresolved_rows_by_class": {
+            "external": 2138,
+            "no_namesake": 386,
+            "uninferred_receiver": 683,
+            "unresolved": 367
+          },
+          "use_edges": 1478,
+          "use_edges_by_resolution": {
+            "ImportScoped": 236,
+            "ReceiverType": 216,
+            "SameFile": 519,
+            "SamePackage": 507
+          }
+        }
+      },
+      "name": "zstd-jni",
+      "parse_failed_files": 0
     }
   ],
   "open_gates": [
@@ -2570,18 +2636,15 @@
     "SalEdge: typescript: recall card target 0.850 is unmeasured (no labels), so it cannot pass",
     "SalEdge: typescript: recall is unmeasured (no labels), so it cannot pass",
     "zstd-jni: c: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
-    "zstd-jni: c: AmbiguousGlobal edges are unmeasured (no label-free measurement), so the =0 gate cannot pass",
     "zstd-jni: c: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
     "zstd-jni: c: confident edge precision is unmeasured (no labels), so it cannot pass",
-    "zstd-jni: c: corpora.json sets no recall for c, so it is ungated",
     "zstd-jni: c: honest-miss rate is unmeasured (no labels), so it cannot pass",
+    "zstd-jni: c: recall card target 0.850 is unmeasured (no labels), so it cannot pass",
+    "zstd-jni: c: recall is unmeasured (no labels), so it cannot pass",
     "zstd-jni: java: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
-    "zstd-jni: java: AmbiguousGlobal edges are unmeasured (no label-free measurement), so the =0 gate cannot pass",
-    "zstd-jni: java: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
     "zstd-jni: java: confident edge precision is unmeasured (no labels), so it cannot pass",
     "zstd-jni: java: corpora.json sets no recall for java, so it is ungated",
-    "zstd-jni: java: honest-miss rate is unmeasured (no labels), so it cannot pass",
-    "zstd-jni: no label-free measurement at the pinned commit b753d79b75a3e4825dbce8e1636afdfc1508967f"
+    "zstd-jni: java: honest-miss rate is unmeasured (no labels), so it cannot pass"
   ],
   "schema": 1,
   "superseded": [
