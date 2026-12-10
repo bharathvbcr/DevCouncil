@@ -258,8 +258,23 @@ fn on_command_stack<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn bound_allocator_arenas() {
+    // Cap glibc per-thread malloc arenas before spawning runtime worker threads
+    // so long-lived MCP/daemon processes do not retain 1+ GiB per worker thread
+    // in fragmented arenas.
+    // SAFETY: `mallopt(M_ARENA_MAX, 2)` is a standard glibc tuning call invoked
+    // once at process startup before worker threads are created.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn bound_allocator_arenas() {}
+
+fn main() -> std::process::ExitCode {
+    bound_allocator_arenas();
     // Held to the end of `main`: a detached hook build on Windows removes its
     // coalescing lock when it finishes (see `hook::spawn_detached_with_cleanup`).
     let _owned_lock = hook::OwnedLock::from_env();
@@ -282,6 +297,27 @@ async fn main() -> std::process::ExitCode {
     if !cli.command.serves() {
         restore_default_sigpipe();
     }
+    let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+    rt_builder.enable_all();
+    if cli.command.serves() {
+        // Bound the blocking thread pool for long-lived MCP and daemon
+        // processes to prevent per-thread allocator arena proliferation.
+        rt_builder.max_blocking_threads(4);
+    }
+    let runtime = rt_builder.build().unwrap_or_else(|error| {
+        diagnostic(format_args!(
+            "DevMap could not start async runtime: {error}"
+        ));
+        std::process::exit(1);
+    });
+    runtime.block_on(async_main(cli, matches, started))
+}
+
+async fn async_main(
+    cli: Cli,
+    matches: clap::ArgMatches,
+    started: Instant,
+) -> std::process::ExitCode {
     let progress = matches!(cli.command, Commands::Build(_))
         .then(|| ProgressReporter::new(cli.progress, cli.json, cli.verbose));
     let presentation = presentation::Session::start(&cli);

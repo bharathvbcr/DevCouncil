@@ -3478,6 +3478,8 @@ impl<'a> StoreQueryEngine<'a> {
     ///
     /// The third value is the checked scope, `None` when unscoped or when no
     /// generation exists.
+    /// [`Self::ask_ranked`] over an already loaded — and, under a scope,
+    /// already narrowed — corpus.
     #[allow(clippy::type_complexity)]
     fn ask_ranked(
         &self,
@@ -3493,6 +3495,61 @@ impl<'a> StoreQueryEngine<'a> {
     )> {
         self.cancel.check()?;
         let min_confidence = devmap_store::checked_min_confidence(min_confidence)?;
+        let is_unscoped_base =
+            scope.is_none() && self.stacked.filter(|s| s.has_delta_changes()).is_none();
+        if is_unscoped_base {
+            let Some(current_gen) = self.store.latest_generation_id()? else {
+                return Ok((
+                    unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: "no persisted generation is available".to_string(),
+                    }),
+                    Vec::new(),
+                    None,
+                ));
+            };
+            let cached = if let Some(hit) = self
+                .store
+                .cached_semantic_index::<CachedAskCorpus>(current_gen)
+            {
+                hit
+            } else {
+                let Some(page) = self.store.all_symbols_page()? else {
+                    return Ok((
+                        unavailable_response(ResolutionAvailability::Unavailable {
+                            reason: "no persisted generation is available".to_string(),
+                        }),
+                        Vec::new(),
+                        None,
+                    ));
+                };
+                let generation = page.generation;
+                let index = std::sync::Arc::new(crate::semantic::SemanticIndex::build_for_symbols(
+                    &page.rows,
+                    &self.cancel,
+                )?);
+                let entry = std::sync::Arc::new(CachedAskCorpus { index, page });
+                self.store
+                    .cache_semantic_index(generation, std::sync::Arc::clone(&entry));
+                entry
+            };
+            let wt_root = self
+                .stacked
+                .map(|s| s.worktree_root().to_string_lossy().into_owned());
+            let repo_root = wt_root.as_deref().or(cached.page.repo_root.as_deref());
+            let (response, qualified) = self.ask_ranked_with_index(
+                query,
+                token_budget,
+                min_confidence,
+                shape,
+                &cached.page.rows,
+                repo_root,
+                cached.page.analysis.as_ref(),
+                &cached.index,
+                None,
+            )?;
+            return Ok((response, qualified, None));
+        }
+
         let Some((snapshot, resolved)) = self.ranking_corpus(scope)? else {
             return Ok((
                 unavailable_response(ResolutionAvailability::Unavailable {
@@ -3532,28 +3589,42 @@ impl<'a> StoreQueryEngine<'a> {
             response.walk_incomplete = coverage_gap;
             return Ok((response, Vec::new()));
         }
-
-        // The docstring read decodes every payload of the generation while
-        // holding the store's connection, so a caller that has already gone is
-        // asked first, and again between rows.
         self.cancel.check()?;
-        let extractions = if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
-            stacked.merged_extractions_cancellable(&self.cancel)?
-        } else {
-            latest_extractions_cancellable(self.store, &self.cancel)?
-        };
-        let docstrings = crate::ask::docstring_by_qualified_name(&extractions);
-        let texts: Vec<String> = symbols
-            .iter()
-            .map(|symbol| {
-                crate::ask::seed_text(
-                    &symbol.name,
-                    &symbol.qualified_name,
-                    docstrings.get(&symbol.qualified_name).map(String::as_str),
-                )
-            })
-            .collect();
-        let index = crate::semantic::SemanticIndex::build(&texts, &self.cancel)?;
+        let index = crate::semantic::SemanticIndex::build_for_symbols(&symbols, &self.cancel)?;
+        self.ask_ranked_with_index(
+            query,
+            token_budget,
+            min_confidence,
+            shape,
+            &symbols,
+            snapshot.repo_root.as_deref(),
+            snapshot.analysis.as_ref(),
+            &index,
+            scope,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ask_ranked_with_index(
+        &self,
+        query: &str,
+        token_budget: u32,
+        min_confidence: f32,
+        shape: crate::ask::AskShape,
+        symbols: &[devmap_store::StoredSymbol],
+        repo_root: Option<&str>,
+        analysis: Option<&devmap_analyze::model::AnalysisDisclosure>,
+        index: &crate::semantic::SemanticIndex,
+        scope: Option<&crate::scope::ResolvedScope>,
+    ) -> anyhow::Result<(Response<SymbolHit>, Vec<String>)> {
+        let coverage_gap = search_coverage_gap(analysis_status_gap(analysis));
+        if symbols.is_empty() || query.trim().is_empty() {
+            let mut response = budget_take(Vec::new(), token_budget, |_| 0);
+            response.walk_incomplete = coverage_gap;
+            return Ok((response, Vec::new()));
+        }
+
+        self.cancel.check()?;
         let scored = index.score_terms(&crate::ask::question_terms(query), &self.cancel)?;
         if scored.is_empty() {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
@@ -3569,7 +3640,7 @@ impl<'a> StoreQueryEngine<'a> {
             crate::ask::AskShape::Hits => None,
         };
         let shaped = |ordered: Vec<(usize, f32)>| match &test_symbols {
-            Some(tests) => crate::ask::implementation_first(&symbols, ordered, tests),
+            Some(tests) => crate::ask::implementation_first(symbols, ordered, tests),
             None => ordered,
         };
 
@@ -3595,9 +3666,9 @@ impl<'a> StoreQueryEngine<'a> {
             // the TF-IDF order rather than inventing a graph walk.
             let ordered = shaped(scored);
             return self.ask_hits_from_seeds(
-                &symbols,
+                symbols,
                 &ordered,
-                snapshot.repo_root.as_deref(),
+                repo_root,
                 token_budget,
                 coverage_gap,
                 coverage_note,
@@ -3605,42 +3676,69 @@ impl<'a> StoreQueryEngine<'a> {
             );
         };
 
-        // Node set: every seed, plus every endpoint of an admitted Calls edge.
-        // Seeds that never appear on an edge still keep their personalization
-        // mass; endpoints outside the seed set exist so mass can flow along
-        // the graph before we re-rank the seed set alone.
-        //
-        // Under a scope, only edges with both ends in scope add nodes, so mass
-        // cannot leave the scope and come back through code the caller
-        // excluded. `call_adjacency` joins by node, so those edges are then
-        // absent from the walk too.
-        let mut nodes: Vec<String> = seed_positions
-            .iter()
-            .map(|&position| symbols[position].qualified_name.clone())
-            .collect();
-        // Membership through a set: the linear scan this replaced was
-        // O(nodes × edges) — every admitted edge searched the whole list twice.
-        let mut known: std::collections::HashSet<String> = nodes.iter().cloned().collect();
+        // Node set and call adjacency in a single pass over `edges` borrowing
+        // `&str` directly from `symbols` and `edges` (zero per-node `String`
+        // clones): every seed plus every endpoint of an admitted Calls edge.
+        // Under a scope, only edges with both ends in scope add nodes or edges.
+        let mut node_rank: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::with_capacity(seed_positions.len());
+        let mut outbound: Vec<Vec<usize>> = Vec::with_capacity(seed_positions.len());
+        for &position in &seed_positions {
+            let name = symbols[position].qualified_name.as_str();
+            if !node_rank.contains_key(name) {
+                let idx = outbound.len();
+                node_rank.insert(name, idx);
+                outbound.push(Vec::new());
+            }
+        }
+        let mut any_call_touched_seed = false;
+        let mut admitted_call_touched_seed = false;
         for id in 0..edges.len() as u32 {
             self.cancel.check_every(id as usize)?;
-            if edges.kind(id) != EdgeKind::Calls || !edges.admits(id, min_confidence) {
+            if edges.kind(id) != EdgeKind::Calls {
                 continue;
+            }
+            let source = edges.source_symbol(id);
+            let target = edges.target_symbol(id);
+            let touches_seed = seed_names.contains(source) || seed_names.contains(target);
+            if touches_seed {
+                any_call_touched_seed = true;
+            }
+            if !edges.admits(id, min_confidence) {
+                continue;
+            }
+            if touches_seed {
+                admitted_call_touched_seed = true;
             }
             if scope.is_some_and(|scope| {
                 !scope.contains(edges.source_file(id)) || !scope.contains(edges.target_file(id))
             }) {
                 continue;
             }
-            for name in [edges.source_symbol(id), edges.target_symbol(id)] {
-                if !known.contains(name) {
-                    known.insert(name.to_string());
-                    nodes.push(name.to_string());
-                }
+            let from = if let Some(&idx) = node_rank.get(source) {
+                idx
+            } else {
+                let idx = outbound.len();
+                node_rank.insert(source, idx);
+                outbound.push(Vec::new());
+                idx
+            };
+            let to = if let Some(&idx) = node_rank.get(target) {
+                idx
+            } else {
+                let idx = outbound.len();
+                node_rank.insert(target, idx);
+                outbound.push(Vec::new());
+                idx
+            };
+            if from != to {
+                outbound[from].push(to);
             }
         }
-
-        let (outbound, any_call_touched_seed, admitted_call_touched_seed) =
-            crate::ask::call_adjacency(&edges, &nodes, &seed_names, min_confidence);
+        for neighbours in &mut outbound {
+            neighbours.sort_unstable();
+            neighbours.dedup();
+        }
 
         if any_call_touched_seed && !admitted_call_touched_seed {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
@@ -3651,12 +3749,7 @@ impl<'a> StoreQueryEngine<'a> {
             return Ok((response, Vec::new()));
         }
 
-        let mut personalization = vec![0.0; nodes.len()];
-        let mut node_rank: std::collections::HashMap<&str, usize> =
-            std::collections::HashMap::with_capacity(nodes.len());
-        for (i, name) in nodes.iter().enumerate() {
-            node_rank.insert(name.as_str(), i);
-        }
+        let mut personalization = vec![0.0; outbound.len()];
         for &(position, score) in &scored {
             let name = symbols[position].qualified_name.as_str();
             if let Some(&i) = node_rank.get(name) {
@@ -3704,9 +3797,9 @@ impl<'a> StoreQueryEngine<'a> {
         let ordered = shaped(ordered);
 
         self.ask_hits_from_seeds(
-            &symbols,
+            symbols,
             &ordered,
-            snapshot.repo_root.as_deref(),
+            repo_root,
             token_budget,
             coverage_gap,
             coverage_note,
@@ -4525,6 +4618,14 @@ pub fn graph_core_for_store_cancellable(
 /// Every extraction of the latest generation, abandoned between rows once
 /// `cancel` is tripped. The decode holds the store's connection, so stopping
 /// between rows is what hands it back to the next query.
+/// Generation-scoped ask corpus cached on `Store::semantic_index` so warm
+/// unscoped `ask` / `ask_evidence` calls avoid both re-scanning `payload_nodes`
+/// and rebuilding `SemanticIndex`.
+pub(crate) struct CachedAskCorpus {
+    pub(crate) index: std::sync::Arc<crate::semantic::SemanticIndex>,
+    pub(crate) page: devmap_store::SearchPage,
+}
+
 fn latest_extractions_cancellable(
     store: &Store,
     cancel: &Cancel,
