@@ -7,6 +7,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/console"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gatescfg"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/integrate"
 )
 
 const doctorHelp = `devcouncil doctor — which store next_task reads, and what it holds
@@ -111,6 +112,10 @@ func inspectStore(root string) doctorReport {
 	}
 	if snap.Error != "" {
 		report.Problems = append(report.Problems, "gate config: "+snap.Error)
+	}
+	selfBin, _ := os.Executable()
+	if codexProblems := integrate.CheckCodexRegistration(root, selfBin, ""); len(codexProblems) > 0 {
+		report.Problems = append(report.Problems, codexProblems...)
 	}
 	loc, err := gatescfg.ResolveWorkbenchDB(root)
 	report.WorkbenchDB, report.DBOrigin = loc.Path, loc.Origin

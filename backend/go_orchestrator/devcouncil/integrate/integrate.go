@@ -1,6 +1,7 @@
 package integrate
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -255,6 +256,81 @@ func devcouncilServer(selfBin, root string) devmap.Server {
 		// Written only for hosts that honour it; DevMap's table decides.
 		Cwd: root,
 	}
+}
+
+const codexConfigRel = ".codex/config.toml"
+
+// CheckCodexRegistration inspects `.devcouncil-integrate-codex.json` and
+// `.codex/config.toml` in read-only mode. When Codex integration is present,
+// it checks `[mcp_servers.devcouncil]` via `devmap integrate codex --scope
+// project --check` and returns any parse errors, refusals, or drift without
+// modifying any files.
+func CheckCodexRegistration(root, selfBin, devmapBin string) []string {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return []string{"codex integration: " + err.Error()}
+	}
+	repo, err := os.OpenRoot(absRoot)
+	if err != nil {
+		return []string{"codex integration: " + err.Error()}
+	}
+	defer func() { _ = repo.Close() }()
+
+	var problems []string
+	receipt, receiptErr := readAppliedReceipt(repo, "codex")
+	if receiptErr != nil {
+		problems = append(problems, "codex integration: "+receiptErr.Error())
+	}
+	configBytes, _, configErr := readHookFile(repo, codexConfigRel)
+	if configErr != nil && !errors.Is(configErr, fs.ErrNotExist) {
+		problems = append(problems, fmt.Sprintf("codex integration: %s: %v", codexConfigRel, configErr))
+		return problems
+	}
+
+	hasReceipt := receipt != nil || receiptErr != nil
+	hasConfig := configErr == nil
+	if !hasReceipt && !hasConfig {
+		return nil
+	}
+
+	if selfBin == "" {
+		if selfBin, err = os.Executable(); err != nil {
+			problems = append(problems, "codex integration: cannot name this devcouncil binary: "+err.Error())
+			return problems
+		}
+	}
+	runnable, err := devmap.ResolveOutside(devmapBin, absRoot)
+	if err != nil {
+		problems = append(problems, "codex integration: cannot check "+codexConfigRel+": "+err.Error())
+		return problems
+	}
+	report, err := devmap.New(runnable, absRoot).IntegrateProject(
+		context.Background(),
+		"codex",
+		devmap.InstallCheck,
+		[]devmap.Server{devcouncilServer(selfBin, absRoot)},
+		"",
+	)
+	if err != nil {
+		problems = append(problems, "codex integration: "+err.Error())
+		return problems
+	}
+
+	// Without an apply receipt, a valid user-owned `.codex/config.toml` that
+	// does not mention `devcouncil` is not drift.
+	if !hasReceipt && !bytes.Contains(configBytes, []byte("devcouncil")) {
+		return problems
+	}
+
+	for _, asset := range report.Servers {
+		if devmap.RelativeTo(absRoot, asset.Path) == codexConfigRel && asset.Changed {
+			problems = append(problems, fmt.Sprintf(
+				"codex integration: %s: [mcp_servers.devcouncil] drifted (%s); run `devcouncil integrate codex --apply`",
+				codexConfigRel, asset.Note,
+			))
+		}
+	}
+	return problems
 }
 
 func (m Mode) install() (devmap.InstallMode, error) {

@@ -139,7 +139,21 @@ type Skill struct {
 // an error, and so is a check that produced no report — a check that could
 // not run must not read as one that ran.
 func (c *Client) Integrate(ctx context.Context, host string, mode InstallMode, servers []Server, command string) (*IntegrateReport, error) {
+	return c.integrateScope(ctx, host, "", mode, servers, command)
+}
+
+// IntegrateProject runs `devmap integrate <host> --scope project` so only
+// project-scoped documents (such as `.codex/config.toml`) are inspected or
+// updated, leaving user-level host configuration untouched.
+func (c *Client) IntegrateProject(ctx context.Context, host string, mode InstallMode, servers []Server, command string) (*IntegrateReport, error) {
+	return c.integrateScope(ctx, host, "project", mode, servers, command)
+}
+
+func (c *Client) integrateScope(ctx context.Context, host, scope string, mode InstallMode, servers []Server, command string) (*IntegrateReport, error) {
 	args := []string{"integrate", host, "--project-root", c.Root}
+	if scope != "" {
+		args = append(args, "--scope", scope)
+	}
 	if command != "" {
 		args = append(args, "--binary", command)
 	}
