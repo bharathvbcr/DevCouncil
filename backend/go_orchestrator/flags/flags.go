@@ -700,6 +700,9 @@ func validate(d Def, raw string) error {
 			return fmt.Errorf("expected a duration of at least %s, got %q", d.MinDuration, raw)
 		}
 	case KindEnum:
+		if raw == "" && d.Default == "" {
+			return nil
+		}
 		for _, v := range d.Values {
 			if v == raw {
 				return nil
