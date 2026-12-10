@@ -279,11 +279,13 @@ impl Resolver {
             }
         }
 
-        // A Rust function named as a value through a module path:
-        // `commands::run` in `generate_handler![..]`, `.map(util::helper)`. The
-        // call ladder's rung 2d' places the module the same way and binds only
-        // a function in the one file that path names. A bare first segment is a
-        // module only when nothing here binds that name.
+        // A Rust item named through a module path:
+        // `commands::run` in `generate_handler![..]`, `.map(util::helper)`,
+        // `crate::query_match::StartQuery`, `crate::runner::Runner`. The
+        // call ladder's rung 2d' places the module the same way and binds a
+        // function, struct, variable, enum, or trait in the one file that path
+        // names. A bare first segment is a module only when nothing here binds
+        // that name.
         if family == LangFamily::Rust && !Self::receiver_is_self(receiver) {
             let site = Site::of(reference.span.start_byte);
             let bare_root_is_free = !Self::is_plain_ident(receiver)
