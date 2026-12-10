@@ -1275,12 +1275,43 @@ mod tests {
                 .save_generation(&extractions, &resolution, &analysis)
                 .unwrap();
 
+            // Depth 3, not 2: the inbound walk follows containment, so the
+            // test functions at depth 2 still have one inbound edge (their
+            // file node, `tests/all_test.rs`) and a depth-2 walk is honestly
+            // reported as "stopped at depth 2" since #103 carries
+            // `walk_incomplete` into `WalkCompleteness`. At depth 3 the walk
+            // runs out of graph, so a depth-cap reason here would be a defect.
+            //
+            // What remains is the namesake cap: more than
+            // `MAX_NEIGHBOR_TARGETS` seeds is necessarily more than
+            // `MAX_NAMESAKE_NAMES` names, and devmap-query reports the names it
+            // did not look up rather than letting a capped ledger check read
+            // as a clean one. That reason is expected; any other (unmatched
+            // target, truncation, omitted band members, depth cap, a failed
+            // query) would mean the multi-seed walk lost something.
+            // `affected_tests` reads no namesake ledger, so it must be fully
+            // complete.
+            let depth = 3;
+            let only_namesake_cap = |completeness: &dc_regress::WalkCompleteness, what: &str| {
+                let reason = completeness.reason().unwrap_or_else(|| {
+                    panic!("{what}: expected the namesake-cap reason, got {completeness:?}")
+                });
+                assert!(
+                    reason.contains("unresolved_namesakes.names_not_checked"),
+                    "{what}: expected the namesake-cap reason: {reason}"
+                );
+                for clause in reason.split(';').map(str::trim).filter(|c| !c.is_empty()) {
+                    assert!(
+                        clause.starts_with("the unresolved ledger was checked for")
+                            || clause.contains("unresolved_namesakes.names_not_checked"),
+                        "{what}: unexpected incompleteness clause {clause:?} in {reason}"
+                    );
+                }
+            };
+
             let graph = StoreGraph::new(&store, &root).unwrap();
-            let (impacted, impact_completeness) = graph.impacted(&seeds, 2);
-            assert!(
-                !impact_completeness.is_incomplete(),
-                "expected complete multi-seed impacted walk: {impact_completeness:?}"
-            );
+            let (impacted, impact_completeness) = graph.impacted(&seeds, depth);
+            only_namesake_cap(&impact_completeness, "multi-seed impacted");
             for i in 0..seed_count {
                 let expected = format!("src/callers.rs::caller_{i}");
                 assert!(
@@ -1289,17 +1320,23 @@ mod tests {
                 );
             }
 
-            // An unmatched seed must still flip incomplete = true.
+            // An unmatched seed must still be reported, by name.
             let mut with_missing = seeds.clone();
             with_missing.push("src/lib.rs::does_not_exist".to_string());
-            let (_, missing_completeness) = graph.impacted(&with_missing, 2);
+            let (_, missing_completeness) = graph.impacted(&with_missing, depth);
+            let missing_reason = missing_completeness
+                .reason()
+                .expect("unmatched seed must mark impacted as incomplete with a reason");
             assert!(
-                missing_completeness.is_incomplete(),
-                "unmatched seed must mark impacted as incomplete"
+                missing_reason.contains("unmatched target")
+                    && missing_reason.contains("src/lib.rs::does_not_exist"),
+                "unmatched seed must be named in the impacted reason: {missing_reason}"
             );
 
             // Multi-chunk affected_tests with hoisted test symbols.
-            let (tests, tests_completeness) = graph.affected_tests(&seeds, 2);
+            let (tests, tests_completeness) = graph.affected_tests(&seeds, depth);
+            // affected_tests reads no namesake ledger, so at a depth the
+            // walk exhausts it must come back complete across both chunks.
             assert!(
                 !tests_completeness.is_incomplete(),
                 "expected complete affected_tests: {tests_completeness:?}"
