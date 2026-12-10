@@ -55,9 +55,22 @@ import (
 // names the remedy and the code that reads it cannot drift apart.
 const BinaryEnv = "MANVI_VERIFY_BINARY"
 
-// SchemaVersion must match dcverify's `health.schema_version`. A mismatch is
-// refused rather than decoded through the wrong shape.
-const SchemaVersion = 1
+// SchemaVersion must match dcverify's `health.schema_version` and
+// `check.schema_version`. A mismatch is refused rather than decoded through
+// the wrong shape.
+const SchemaVersion = 2
+
+// EvidenceSchemaVersion must match dc_evidence::SCHEMA_VERSION and the
+// `evidence_schema_version` reported by `dcverify evidence-check`.
+const EvidenceSchemaVersion = 1
+
+// EvidenceVerdict* constants spell the verdicts `dcverify evidence-check` may
+// return. Anything outside this set is refused by EvidenceCheck.
+const (
+	EvidenceVerdictPassed     = "passed"
+	EvidenceVerdictFailed     = "failed"
+	EvidenceVerdictIncomplete = "incomplete"
+)
 
 // identity is how the binary names itself to a health probe. A binary that
 // answers with anything else is some other program that happens to sit at the
@@ -170,6 +183,10 @@ type Client struct {
 	Root string
 	// Timeout bounds one invocation. Zero means defaultTimeout.
 	Timeout time.Duration
+	// Env, when non-nil, supplies the environment passed to the dcverify child
+	// process (e.g. childenv.Inherit() to strip provider credentials). When nil,
+	// os/exec inherits the current process environment.
+	Env func() []string
 
 	// maxOutput and maxStderr bound what one invocation may hand back, in
 	// bytes. They are fields rather than the constants they shadow so a test
@@ -228,6 +245,9 @@ type Request struct {
 	// coverage gate does not run — see Coverage.Measured for why that is not
 	// the same as a diff with no coverage gaps.
 	CoveragePath string
+	// Timeout, when positive, overrides Client.Timeout and effectiveTimeout for
+	// this invocation (e.g. a caller-computed multi-file Lean deadline).
+	Timeout time.Duration
 }
 
 // Finding is one rigor finding: a gate, where it fired, and what it saw.
@@ -371,13 +391,12 @@ type Result struct {
 	// checks could not analyse from the syntax tree (a syntax error, a source
 	// too large, a parse past its time budget) and read with the weaker line
 	// checks instead. A file listed here has not had the examination an
-	// unlisted one has, so the host reports the run degraded. An older
-	// verifier sends none, which reads as no degradation reported.
-	//
-	// The list also carries a binary file the secret scan could not read, as
-	// "path: secret scan skipped (binary file not read: reason)". SplitDegraded
-	// tells the two kinds apart.
+	// unlisted one has, so the host reports the run degraded.
 	StubASTDegraded []string `json:"stub_ast_degraded"`
+
+	// BinaryScanDegraded lists binary files, as "path: binary file not read: reason",
+	// whose bytes could not be read from the working tree for secret scanning.
+	BinaryScanDegraded []string `json:"binary_scan_degraded"`
 
 	// The coverage arrays as they arrive. Callers read Coverage instead, which
 	// carries the same data with the measured/unmeasured distinction that makes
@@ -396,6 +415,7 @@ type Result struct {
 type wireResult struct {
 	OK                    bool          `json:"ok"`
 	Error                 string        `json:"error"`
+	SchemaVersion         *int          `json:"schema_version"`
 	Files                 int           `json:"files"`
 	InScope               []string      `json:"in_scope"`
 	Orphans               []string      `json:"orphans"`
@@ -408,18 +428,9 @@ type wireResult struct {
 	RunnerHijackChecked   bool          `json:"runner_hijack_checked"`
 	LeanTCBChecked        bool          `json:"lean_tcb_checked"`
 	StubASTDegraded       []string      `json:"stub_ast_degraded"`
-	// A pointer so its ABSENCE is detectable. A verifier built before the
-	// substance gate existed emits no `substance` key, which decodes into a
-	// zero value — nought added lines, judged false — and that is
-	// indistinguishable from a real measurement of a diff too small to judge.
-	// A measurement that never ran must not read as one that ran and declined
-	// to conclude, so nil is refused in validate rather than defaulted.
-	//
-	// This is why the schema version does not move. A version bump would
-	// refuse an old binary too, but it would equally refuse a *new* binary
-	// paired with an older host for a field that host never reads, which is a
-	// cost the additive rule exists to avoid. Detecting the absent key is
-	// exact, and it fails in only the direction that is actually unsafe.
+	BinaryScanDegraded    []string      `json:"binary_scan_degraded"`
+	// A pointer so its ABSENCE is detectable even if a synthetic reply claims
+	// schema_version 2 without populating substance.
 	Substance *Substance `json:"substance"`
 }
 
@@ -438,30 +449,6 @@ func boundedHead(b []byte, limit int) string {
 		cut--
 	}
 	return string(b[:cut]) + "…"
-}
-
-// BinaryScanSkippedMarker is what dcverify writes between a path and its
-// reason when the secret scan could not read a binary file. The wire's one
-// degradation list, stub_ast_degraded, carries both kinds of entry, and the
-// public JSON contract has no second key for them, so the kind is in the text.
-// It is the exact text of rust/dc-verify/src/bin/dcverify.rs
-// (BINARY_SCAN_SKIPPED); a test in this package pins the two together.
-const BinaryScanSkippedMarker = ": secret scan skipped ("
-
-// SplitDegraded separates StubASTDegraded into the files the stub checks read
-// with the weaker line checks and the binary files the secret scan could not
-// read. Both are degradations; they are different checks, and an operator told
-// "stub detection read N files" about a skipped credential scan cannot tell
-// that a binary file was never looked at.
-func SplitDegraded(entries []string) (stub, binaryScan []string) {
-	for _, entry := range entries {
-		if strings.Contains(entry, BinaryScanSkippedMarker) {
-			binaryScan = append(binaryScan, entry)
-		} else {
-			stub = append(stub, entry)
-		}
-	}
-	return stub, binaryScan
 }
 
 // Coverage returns the coverage answer together with whether it was measured.
@@ -519,6 +506,9 @@ func (r *Result) GatesRun() []string {
 // finding list.
 var ErrNoBinary = errors.New("no dcverify binary configured")
 
+// ErrTimedOut is wrapped by errors returned when dcverify exceeds its deadline.
+var ErrTimedOut = errors.New("verifier timed out")
+
 // Check runs the rigor gates over one diff.
 //
 // Every error here names a fault, and none of them is reachable by a diff that
@@ -544,8 +534,20 @@ func (c *Client) Check(ctx context.Context, req Request) (*Result, error) {
 	}
 
 	var wire wireResult
-	if err := c.run(ctx, args, req.Diff, &wire); err != nil {
+	if err := c.runWithTimeout(ctx, req.Timeout, args, req.Diff, &wire); err != nil {
 		return nil, err
+	}
+	if wire.SchemaVersion == nil {
+		return nil, fmt.Errorf(
+			"%s reported no schema_version in check reply; expected schema %d — "+
+				"rebuild dcverify (`cargo build -p dc-verify --bin dcverify`) or point %s at a compatible binary",
+			c.Binary, SchemaVersion, BinaryEnv)
+	}
+	if *wire.SchemaVersion != SchemaVersion {
+		return nil, fmt.Errorf(
+			"%s check reply speaks schema %d, this harness speaks %d — "+
+				"rebuild dcverify (`cargo build -p dc-verify --bin dcverify`) or point %s at a compatible binary",
+			c.Binary, *wire.SchemaVersion, SchemaVersion, BinaryEnv)
 	}
 	out := &Result{
 		OK:                    wire.OK,
@@ -559,6 +561,7 @@ func (c *Client) Check(ctx context.Context, req Request) (*Result, error) {
 		RunnerHijackChecked:   wire.RunnerHijackChecked,
 		LeanTCBChecked:        wire.LeanTCBChecked,
 		StubASTDegraded:       wire.StubASTDegraded,
+		BinaryScanDegraded:    wire.BinaryScanDegraded,
 		coverageGaps:          wire.CoverageGaps,
 		coverageUnmeasured:    wire.CoverageUnmeasured,
 		coverageSkippedByType: wire.CoverageSkippedByType,
@@ -601,11 +604,18 @@ func encodePlanned(planned []string) (string, error) {
 
 // run is the one place this package execs the verifier.
 //
-// Both operations go through it so the bound, the caps, the group isolation
+// Every operation goes through it so the bound, the caps, the group isolation
 // and — most of all — the refusal to read a reply as an answer unless it says
-// ok cannot be present at one call site and missing at the other.
+// ok cannot be present at one call site and missing at another.
 func (c *Client) run(ctx context.Context, args []string, stdin string, out any) error {
-	timeout := c.effectiveTimeout()
+	return c.runWithTimeout(ctx, 0, args, stdin, out)
+}
+
+func (c *Client) runWithTimeout(ctx context.Context, timeoutOverride time.Duration, args []string, stdin string, out any) error {
+	timeout := timeoutOverride
+	if timeout <= 0 {
+		timeout = c.effectiveTimeout()
+	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -614,6 +624,9 @@ func (c *Client) run(ctx context.Context, args []string, stdin string, out any) 
 	// flag *values*. None of them is a command, and none reaches here from a
 	// model.
 	cmd := exec.CommandContext(ctx, c.Binary, args...)
+	if c.Env != nil {
+		cmd.Env = c.Env()
+	}
 	// See proc.ConfigureGroup. The verifier spawns nothing today, which is
 	// exactly the argument that was made at the boundaries where a grandchild
 	// later appeared and held the pipe open past the deadline.
@@ -625,11 +638,17 @@ func (c *Client) run(ctx context.Context, args []string, stdin string, out any) 
 	cmd.Stderr = stderr
 	cmd.WaitDelay = waitDelay
 
-	runErr, timedOut := proc.RunBounded(ctx, cmd.Run)
+	runErr, timedOut := proc.RunBounded(ctx, func() error {
+		err := cmd.Run()
+		if cmd.Process != nil {
+			proc.KillGroup(cmd.Process.Pid)
+		}
+		return err
+	})
 	if timedOut {
 		// RunBounded abandons the goroutine on a deadline, so the buffers may
 		// still be written. Nothing below reads them on this path.
-		return fmt.Errorf("verifier timed out after %s", timeout)
+		return fmt.Errorf("%w after %s", ErrTimedOut, timeout)
 	}
 	if stdout.Overflowed() {
 		// Refused rather than decoded from the prefix. A truncated reply can
@@ -835,9 +854,152 @@ func okOf(out any) (bool, string) {
 		return reply.OK, reply.Error
 	case *healthReply:
 		return reply.OK, reply.Error
+	case *wireEvidenceReport:
+		return reply.OK, reply.Error
 	default:
 		return false, "the client decoded a reply shape it does not know how to check"
 	}
+}
+
+// EvidenceRequest holds the inputs for `dcverify evidence-check`.
+// Every flag in rust/dc-verify/src/evidence_cli.rs is required on the CLI.
+type EvidenceRequest struct {
+	ContractPath             string
+	BundlePath               string
+	ArtifactsRoot            string
+	ExpectedContractSHA256   string
+	ExpectedCapabilitySHA256 string
+	ExpectedRunID            string
+	ExpectedSessionID        string
+	ExpectedEpoch            uint64
+	// Timeout, when positive, overrides Client.Timeout for this invocation.
+	Timeout time.Duration
+}
+
+// EvidenceCriterionResult is one criterion's verdict in an EvidenceReport.
+type EvidenceCriterionResult struct {
+	ID       string `json:"id"`
+	Required bool   `json:"required"`
+	Verdict  string `json:"verdict"`
+	Reason   string `json:"reason"`
+}
+
+// EvidenceIssue is one protocol or integrity issue in an EvidenceReport.
+type EvidenceIssue struct {
+	Code    string `json:"code"`
+	Verdict string `json:"verdict"`
+}
+
+// EvidenceReport is the typed reply from `dcverify evidence-check`.
+type EvidenceReport struct {
+	OK                    bool                      `json:"ok"`
+	EvidenceSchemaVersion int                       `json:"evidence_schema_version"`
+	Verdict               string                    `json:"verdict"`
+	ContractSHA256        string                    `json:"contract_sha256"`
+	BundleSHA256          string                    `json:"bundle_sha256"`
+	RunID                 string                    `json:"run_id"`
+	Criteria              []EvidenceCriterionResult `json:"criteria"`
+	Issues                []EvidenceIssue           `json:"issues"`
+}
+
+type wireEvidenceReport struct {
+	OK                    bool                      `json:"ok"`
+	Error                 string                    `json:"error"`
+	EvidenceSchemaVersion *int                      `json:"evidence_schema_version"`
+	Verdict               string                    `json:"verdict"`
+	ContractSHA256        string                    `json:"contract_sha256"`
+	BundleSHA256          string                    `json:"bundle_sha256"`
+	RunID                 string                    `json:"run_id"`
+	Criteria              []EvidenceCriterionResult `json:"criteria"`
+	Issues                []EvidenceIssue           `json:"issues"`
+}
+
+// EvidenceCheck runs `dcverify evidence-check` over an evidence bundle and
+// validates the report schema version and verdict vocabulary before returning.
+func (c *Client) EvidenceCheck(ctx context.Context, req EvidenceRequest) (*EvidenceReport, error) {
+	if c == nil || c.Binary == "" {
+		return nil, ErrNoBinary
+	}
+	switch {
+	case req.ContractPath == "":
+		return nil, errors.New("evidence-check requires ContractPath")
+	case req.BundlePath == "":
+		return nil, errors.New("evidence-check requires BundlePath")
+	case req.ArtifactsRoot == "":
+		return nil, errors.New("evidence-check requires ArtifactsRoot")
+	case req.ExpectedContractSHA256 == "":
+		return nil, errors.New("evidence-check requires ExpectedContractSHA256")
+	case req.ExpectedCapabilitySHA256 == "":
+		return nil, errors.New("evidence-check requires ExpectedCapabilitySHA256")
+	case req.ExpectedRunID == "":
+		return nil, errors.New("evidence-check requires ExpectedRunID")
+	case req.ExpectedSessionID == "":
+		return nil, errors.New("evidence-check requires ExpectedSessionID")
+	case req.ExpectedEpoch == 0:
+		return nil, errors.New("evidence-check requires a positive ExpectedEpoch")
+	}
+
+	args := []string{
+		"evidence-check",
+		"--contract", req.ContractPath,
+		"--bundle", req.BundlePath,
+		"--artifacts-root", req.ArtifactsRoot,
+		"--expected-contract-sha256", req.ExpectedContractSHA256,
+		"--expected-capability-sha256", req.ExpectedCapabilitySHA256,
+		"--expected-run-id", req.ExpectedRunID,
+		"--expected-session-id", req.ExpectedSessionID,
+		"--expected-epoch", strconv.FormatUint(req.ExpectedEpoch, 10),
+	}
+
+	var wire wireEvidenceReport
+	if err := c.runWithTimeout(ctx, req.Timeout, args, "", &wire); err != nil {
+		return nil, err
+	}
+	if wire.EvidenceSchemaVersion == nil {
+		return nil, fmt.Errorf(
+			"%s reported no evidence_schema_version in evidence-check reply; expected %d",
+			c.Binary, EvidenceSchemaVersion)
+	}
+	if *wire.EvidenceSchemaVersion != EvidenceSchemaVersion {
+		return nil, fmt.Errorf(
+			"%s evidence-check speaks evidence schema %d, this client speaks %d",
+			c.Binary, *wire.EvidenceSchemaVersion, EvidenceSchemaVersion)
+	}
+	out := &EvidenceReport{
+		OK:                    wire.OK,
+		EvidenceSchemaVersion: *wire.EvidenceSchemaVersion,
+		Verdict:               wire.Verdict,
+		ContractSHA256:        wire.ContractSHA256,
+		BundleSHA256:          wire.BundleSHA256,
+		RunID:                 wire.RunID,
+		Criteria:              wire.Criteria,
+		Issues:                wire.Issues,
+	}
+	if err := validateEvidenceReport(out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func validEvidenceVerdict(v string) bool {
+	return v == EvidenceVerdictPassed || v == EvidenceVerdictFailed || v == EvidenceVerdictIncomplete
+}
+
+func validateEvidenceReport(r *EvidenceReport) error {
+	if !validEvidenceVerdict(r.Verdict) {
+		return fmt.Errorf("evidence-check reported unknown verdict %q", r.Verdict)
+	}
+	for _, cr := range r.Criteria {
+		if !validEvidenceVerdict(cr.Verdict) {
+			return fmt.Errorf("evidence-check criterion %q reported unknown verdict %q", cr.ID, cr.Verdict)
+		}
+	}
+	for _, iss := range r.Issues {
+		if !validEvidenceVerdict(iss.Verdict) {
+			return fmt.Errorf("evidence-check issue %q reported unknown verdict %q", iss.Code, iss.Verdict)
+		}
+	}
+	return nil
 }
 
 // healthReply is the handshake a caller probes the binary with.
@@ -864,11 +1026,9 @@ func (c *Client) Available(ctx context.Context) error {
 	if c == nil || c.Binary == "" {
 		return ErrNoBinary
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
 
 	var health healthReply
-	if err := c.run(ctx, []string{"health"}, "", &health); err != nil {
+	if err := c.runWithTimeout(ctx, 10*time.Second, []string{"health"}, "", &health); err != nil {
 		return err
 	}
 	if health.Verifier != identity {
@@ -876,11 +1036,13 @@ func (c *Client) Available(ctx context.Context) error {
 	}
 	if health.SchemaVersion == nil {
 		return fmt.Errorf("%s reported no schema_version, so this harness cannot tell whether it "+
-			"speaks schema %d", c.Binary, SchemaVersion)
+			"speaks schema %d — rebuild dcverify (`cargo build -p dc-verify --bin dcverify`) or point %s at a compatible binary",
+			c.Binary, SchemaVersion, BinaryEnv)
 	}
 	if *health.SchemaVersion != SchemaVersion {
-		return fmt.Errorf("%s speaks schema %d, this harness speaks %d",
-			c.Binary, *health.SchemaVersion, SchemaVersion)
+		return fmt.Errorf("%s speaks schema %d, this harness speaks %d — "+
+			"rebuild dcverify (`cargo build -p dc-verify --bin dcverify`) or point %s at a compatible binary",
+			c.Binary, *health.SchemaVersion, SchemaVersion, BinaryEnv)
 	}
 	return nil
 }

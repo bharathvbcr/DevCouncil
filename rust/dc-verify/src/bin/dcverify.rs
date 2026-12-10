@@ -79,7 +79,7 @@ fn main() -> ExitCode {
 const KNOWN_FLAGS: &[&str] = &["planned", "coverage", "root"];
 const IDENTITY: &str = "dc-verify";
 const COMPONENT_ID: &str = "dcverify";
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = dc_verify::SCHEMA_VERSION;
 
 fn run(args: &[String]) -> Result<String, String> {
     if wants_version(args) {
@@ -137,12 +137,13 @@ fn run(args: &[String]) -> Result<String, String> {
 
     match positional.first().copied() {
         Some("health") => Ok(format!(
-            "{{\"ok\":true,\"id\":{},\"component\":{},\"version\":{},\"verifier\":{},\"schema_version\":{},\"evidence_schema_versions\":[1]}}",
+            "{{\"ok\":true,\"id\":{},\"component\":{},\"version\":{},\"verifier\":{},\"schema_version\":{},\"evidence_schema_versions\":[{}]}}",
             quote(COMPONENT_ID),
             quote(IDENTITY),
             quote(env!("CARGO_PKG_VERSION")),
             quote(IDENTITY),
-            SCHEMA_VERSION
+            SCHEMA_VERSION,
+            dc_evidence::SCHEMA_VERSION
         )),
         Some("check") | None => check(
             &planned,
@@ -238,6 +239,11 @@ fn check(
     let mut lean_checked_files = lean_tcb.checked_files;
     // A binary marker with no hunk carries none of the file's bytes. A text
     // hunk elsewhere in the same diff does not make that path scanned.
+    let mut stub_degraded: Vec<String> = stubs
+        .unparsed
+        .iter()
+        .map(|u| format!("{}: {}", u.path, u.reason))
+        .collect();
     let mut binary_degraded = Vec::new();
     scan_binary_paths(
         &diff,
@@ -245,6 +251,7 @@ fn check(
         &scope.in_scope,
         root,
         &mut findings,
+        &mut stub_degraded,
         &mut binary_degraded,
         &mut lean_checked_files,
     );
@@ -275,9 +282,10 @@ fn check(
     let substance = dc_verify::substance::measure(&files);
 
     Ok(format!(
-        "{{\"ok\":true,\"files\":{},\"stub_ast_parsed_files\":{},\"runner_hijack_checked\":true,\"lean_tcb_checked\":{},\"in_scope\":{},\"orphans\":{},\
+        "{{\"ok\":true,\"schema_version\":{},\"files\":{},\"stub_ast_parsed_files\":{},\"runner_hijack_checked\":true,\"lean_tcb_checked\":{},\"in_scope\":{},\"orphans\":{},\
          \"untouched_planned\":{},\"findings\":{},\"coverage_unmeasured\":{},\"coverage_gaps\":{},\
-         \"coverage_skipped_by_type\":{},\"substance\":{},\"stub_ast_degraded\":{}}}",
+         \"coverage_skipped_by_type\":{},\"substance\":{},\"stub_ast_degraded\":{},\"binary_scan_degraded\":{}}}",
+        SCHEMA_VERSION,
         // Changed paths, not diff entries: a rename is two, and scope
         // classification judged both.
         dc_verify::changed_paths(&files).count(),
@@ -297,17 +305,10 @@ fn check(
         string_array(&coverage.skipped_by_type),
         substance_object(&substance),
         // Files the tree could not analyse, which took the weaker substring
-        // checks. Additive: a host that does not read it sees the reply it
-        // always did.
-        string_array(&{
-            let mut degraded: Vec<String> = stubs
-                .unparsed
-                .iter()
-                .map(|u| format!("{}: {}", u.path, u.reason))
-                .collect();
-            degraded.extend(binary_degraded);
-            degraded
-        }),
+        // checks.
+        string_array(&stub_degraded),
+        // Binary files the secret scan could not read from the working tree.
+        string_array(&binary_degraded),
     ))
 }
 
@@ -356,42 +357,34 @@ fn unbounded_device(kind: &std::fs::FileType) -> bool {
     }
 }
 
-/// What `dcverify` writes between a path and its reason when the secret scan
-/// could not read a binary file's bytes.
-///
-/// `stub_ast_degraded` is the one degradation list on the wire, and the JSON
-/// contract is public, so this kind of entry has no key of its own: the kind is
-/// in the text, and the Go host (`dcverify.BinaryScanSkippedMarker`) reads it
-/// from there. An entry that said only "path: reason" read as a stub-detection
-/// fallback, and an operator could not tell a credential scan had skipped a
-/// file.
-const BINARY_SCAN_SKIPPED: &str = ": secret scan skipped (";
-
-fn binary_scan_skipped(path: &str, reason: &str) -> String {
-    format!("{path}{BINARY_SCAN_SKIPPED}binary file not read: {reason})")
+fn binary_scan_degraded_entry(path: &str, reason: &str) -> String {
+    format!("{path}: binary file not read: {reason}")
 }
 
 /// Planned paths whose diff section is a binary marker and no hunk.
 ///
 /// Their bytes are not in the diff. Read the working-tree file under the
 /// same cap, without following a symlink, and secret-scan it. A path that
-/// cannot be read degrades the verdict instead of scanning clean. A path the
-/// diff deletes has no working-tree file, so there is nothing to read and it
-/// is not asked for.
+/// cannot be read degrades the verdict (via `binary_scan_degraded`) instead of
+/// scanning clean. A path the diff deletes has no working-tree file, so there
+/// is nothing to read and it is not asked for.
 ///
 /// A file in a language the stub checks parse is also stub-scanned, from the
 /// bytes just read. git marks a source file binary when it holds a NUL byte or
 /// when `.gitattributes` says `-diff`, and then prints no hunk, so the stub
 /// scan the diff feeds would otherwise never see it. The file's lines are all
 /// treated as added: the diff does not say which changed. A file the tree
-/// could not analyse, or too large for it, is reported degraded like any other.
+/// could not analyse, or too large for it, is reported in `stub_ast_degraded`
+/// like any other.
+#[allow(clippy::too_many_arguments)]
 fn scan_binary_paths(
     diff: &str,
     files: &[dc_verify::FileDiff],
     in_scope: &[String],
     root: Option<&std::path::Path>,
     findings: &mut Vec<Finding>,
-    degraded: &mut Vec<String>,
+    stub_degraded: &mut Vec<String>,
+    binary_degraded: &mut Vec<String>,
     lean_checked_files: &mut usize,
 ) {
     for section in binary_sections_without_hunks(diff) {
@@ -399,7 +392,7 @@ fn scan_binary_paths(
         // has already named the file (rename and copy lines included), so the
         // path comes from there and not from re-reading the header.
         let Some(parsed) = files.get(section) else {
-            degraded.push(binary_scan_skipped(
+            binary_degraded.push(binary_scan_degraded_entry(
                 "a binary section",
                 "the diff parser did not name it",
             ));
@@ -420,9 +413,16 @@ fn scan_binary_paths(
         }
         match read_binary_post_image(root, spelled) {
             Ok(text) => {
-                scan_binary_text(root, spelled, &text, findings, degraded, lean_checked_files);
+                scan_binary_text(
+                    root,
+                    spelled,
+                    &text,
+                    findings,
+                    stub_degraded,
+                    lean_checked_files,
+                );
             }
-            Err(reason) => degraded.push(binary_scan_skipped(spelled, &reason)),
+            Err(reason) => binary_degraded.push(binary_scan_degraded_entry(spelled, &reason)),
         }
     }
 }

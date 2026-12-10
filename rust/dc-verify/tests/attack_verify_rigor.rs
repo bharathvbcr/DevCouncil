@@ -501,7 +501,9 @@ fn check(root: &std::path::Path, planned: &str, diff: &[u8]) -> Run {
 }
 
 fn degraded_nonempty(reply: &str) -> bool {
-    reply.contains("stub_ast_degraded\":[") && !reply.contains("stub_ast_degraded\":[]")
+    (reply.contains("stub_ast_degraded\":[") && !reply.contains("stub_ast_degraded\":[]"))
+        || (reply.contains("binary_scan_degraded\":[")
+            && !reply.contains("binary_scan_degraded\":[]"))
 }
 
 #[test]

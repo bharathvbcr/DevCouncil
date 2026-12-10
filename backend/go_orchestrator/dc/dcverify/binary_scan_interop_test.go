@@ -13,11 +13,8 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
-// The kind of a degradation travels in the text of a stub_ast_degraded entry,
-// because the public JSON contract has no second key for it. This is the real
-// binary's side of that agreement: what it writes must be what SplitDegraded
-// reads, so a binary the secret scan could not read is never reported as a file
-// the stub checks fell back on.
+// A binary the secret scan could not read is reported in BinaryScanDegraded
+// rather than StubASTDegraded, so it is never confused with a stub fallback.
 func TestABinaryTheSecretScanCouldNotReadIsToldApartFromAStubFallback(t *testing.T) {
 	root := t.TempDir()
 	outside := filepath.Join(t.TempDir(), "target")
@@ -34,11 +31,10 @@ func TestABinaryTheSecretScanCouldNotReadIsToldApartFromAStubFallback(t *testing
 	if err != nil {
 		t.Fatalf("check: %v", err)
 	}
-	stub, binaryScan := SplitDegraded(result.StubASTDegraded)
-	if len(stub) != 0 {
-		t.Fatalf("a skipped binary secret scan was reported as a stub fallback: %q", stub)
+	if len(result.StubASTDegraded) != 0 {
+		t.Fatalf("a skipped binary secret scan was reported as a stub fallback: %q", result.StubASTDegraded)
 	}
-	if len(binaryScan) != 1 || !strings.HasPrefix(binaryScan[0], "blob.bin"+BinaryScanSkippedMarker) {
-		t.Fatalf("binary secret-scan degradations = %q, want one entry for blob.bin", binaryScan)
+	if len(result.BinaryScanDegraded) != 1 || !strings.HasPrefix(result.BinaryScanDegraded[0], "blob.bin: binary file not read: ") {
+		t.Fatalf("binary secret-scan degradations = %q, want one entry for blob.bin", result.BinaryScanDegraded)
 	}
 }

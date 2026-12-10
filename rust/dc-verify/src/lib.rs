@@ -23,6 +23,12 @@ pub mod rigor;
 pub mod stub_ast;
 pub mod substance;
 
+/// Wire schema version spoken by the `dcverify` CLI (`health` and `check`).
+///
+/// Pinned to `protocols/schema-versions/v1.json` by `tests/schema_versions_manifest.rs`
+/// and matched by `backend/go_orchestrator/dc/dcverify.SchemaVersion`.
+pub const SCHEMA_VERSION: u32 = 2;
+
 use std::fmt;
 
 /// How a file was changed.

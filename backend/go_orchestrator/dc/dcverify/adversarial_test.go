@@ -143,8 +143,22 @@ func TestAReplyThatSaysOKButCannotBeBelievedIsRefused(t *testing.T) {
 		profile bool
 	}{
 		{
-			name: "a finding from a gate this client cannot map",
+			name: "a check reply carrying no schema version",
 			json: `{"ok":true,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+				`"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],` +
+				`"coverage_skipped_by_type":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
+			want: "no schema_version",
+		},
+		{
+			name: "a check reply speaking schema v1 instead of v2",
+			json: `{"ok":true,"schema_version":1,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+				`"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],` +
+				`"coverage_skipped_by_type":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
+			want: "speaks schema 1",
+		},
+		{
+			name: "a finding from a gate this client cannot map",
+			json: `{"ok":true,"schema_version":2,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[{"gate":"licence_scan","severity":"blocking","path":"src/a.go","line":4,` +
 				`"evidence":"x","message":"y"}],"coverage_unmeasured":[],"coverage_gaps":[],` +
 				`"coverage_skipped_by_type":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
@@ -152,7 +166,7 @@ func TestAReplyThatSaysOKButCannotBeBelievedIsRefused(t *testing.T) {
 		},
 		{
 			name: "a severity outside the two that exist",
-			json: `{"ok":true,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[{"gate":"secret_scan","severity":"informational","path":"src/a.go","line":4,` +
 				`"evidence":"x","message":"y"}],"coverage_unmeasured":[],"coverage_gaps":[],` +
 				`"coverage_skipped_by_type":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
@@ -160,7 +174,7 @@ func TestAReplyThatSaysOKButCannotBeBelievedIsRefused(t *testing.T) {
 		},
 		{
 			name: "a finding on line zero, which names no line",
-			json: `{"ok":true,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[{"gate":"stub_detection","severity":"advisory","strength":"derived","path":"src/a.go","line":0,` +
 				`"evidence":"x","message":"y"}],"coverage_unmeasured":[],"coverage_gaps":[],` +
 				`"coverage_skipped_by_type":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
@@ -168,7 +182,7 @@ func TestAReplyThatSaysOKButCannotBeBelievedIsRefused(t *testing.T) {
 		},
 		{
 			name: "a finding against an absolute path",
-			json: `{"ok":true,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[{"gate":"secret_scan","severity":"blocking","strength":"derived","path":"/etc/passwd","line":1,` +
 				`"evidence":"x","message":"y"}],"coverage_unmeasured":[],"coverage_gaps":[],` +
 				`"coverage_skipped_by_type":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
@@ -176,7 +190,7 @@ func TestAReplyThatSaysOKButCannotBeBelievedIsRefused(t *testing.T) {
 		},
 		{
 			name: "a finding carrying a strength this client does not know",
-			json: `{"ok":true,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[{"gate":"secret_scan","severity":"blocking","strength":"probably",` +
 				`"path":"src/a.go","line":1,"evidence":"x","message":"y"}],` +
 				`"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":[],` +
@@ -190,7 +204,7 @@ func TestAReplyThatSaysOKButCannotBeBelievedIsRefused(t *testing.T) {
 			// would report "nought added lines, not judged", which is what a
 			// real measurement of a tiny diff looks like.
 			name: "a reply from a verifier that predates the substance gate",
-			json: `{"ok":true,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],` +
 				`"coverage_skipped_by_type":[]}`,
 			want: "predates the substance gate",
@@ -200,7 +214,7 @@ func TestAReplyThatSaysOKButCannotBeBelievedIsRefused(t *testing.T) {
 			// see: the parts no longer add up to the whole, so every ratio
 			// derived from them is wrong by an unknown amount.
 			name: "substance classes that do not sum to the added lines",
-			json: `{"ok":true,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],` +
 				`"coverage_skipped_by_type":[],` +
 				`"substance":{"added_lines":40,"substantive_lines":5,"trivial":5,"moved":0,` +
@@ -209,7 +223,7 @@ func TestAReplyThatSaysOKButCannotBeBelievedIsRefused(t *testing.T) {
 		},
 		{
 			name: "substance reporting low on a diff it never judged",
-			json: `{"ok":true,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],` +
 				`"coverage_skipped_by_type":[],` +
 				`"substance":{"added_lines":4,"substantive_lines":1,"trivial":3,"moved":0,` +
@@ -218,14 +232,14 @@ func TestAReplyThatSaysOKButCannotBeBelievedIsRefused(t *testing.T) {
 		},
 		{
 			name: "a scope classification that climbs out of the repository",
-			json: `{"ok":true,"files":1,"in_scope":["../elsewhere/a.go"],"orphans":[],` +
+			json: `{"ok":true,"schema_version":2,"files":1,"in_scope":["../elsewhere/a.go"],"orphans":[],` +
 				`"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],` +
 				`"coverage_skipped_by_type":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
 			want: "climbs out",
 		},
 		{
 			name: "more files counted than classified",
-			json: `{"ok":true,"files":9,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"files":9,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
 			want: "classified",
 		},
@@ -234,14 +248,14 @@ func TestAReplyThatSaysOKButCannotBeBelievedIsRefused(t *testing.T) {
 			// be found uncovered; a reply that reports gaps anyway is either a
 			// different binary or a measurement nobody made.
 			name: "coverage gaps with no coverage profile supplied",
-			json: `{"ok":true,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[],"coverage_unmeasured":[],"coverage_gaps":[{"path":"src/a.go",` +
 				`"added_lines":3,"uncovered_lines":[1,2]}],"coverage_skipped_by_type":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
 			want: "without a coverage profile",
 		},
 		{
 			name: "a coverage gap naming no uncovered line",
-			json: `{"ok":true,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[],"coverage_unmeasured":[],"coverage_gaps":[{"path":"src/a.go",` +
 				`"added_lines":3,"uncovered_lines":[]}],"coverage_skipped_by_type":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
 			want:    "not a gap",
@@ -249,7 +263,7 @@ func TestAReplyThatSaysOKButCannotBeBelievedIsRefused(t *testing.T) {
 		},
 		{
 			name: "more lines uncovered than the diff added",
-			json: `{"ok":true,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[],"coverage_unmeasured":[],"coverage_gaps":[{"path":"src/a.go",` +
 				`"added_lines":1,"uncovered_lines":[1,2,3]}],"coverage_skipped_by_type":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
 			want:    "above one is not a measurement",
@@ -257,7 +271,7 @@ func TestAReplyThatSaysOKButCannotBeBelievedIsRefused(t *testing.T) {
 		},
 		{
 			name: "a coverage gap reporting no added lines to cover",
-			json: `{"ok":true,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[],"coverage_unmeasured":[],"coverage_gaps":[{"path":"src/a.go",` +
 				`"added_lines":0,"uncovered_lines":[1]}],"coverage_skipped_by_type":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
 			want:    "nothing to cover",
@@ -265,7 +279,7 @@ func TestAReplyThatSaysOKButCannotBeBelievedIsRefused(t *testing.T) {
 		},
 		{
 			name: "a negative file count",
-			json: `{"ok":true,"files":-1,"in_scope":[],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"files":-1,"in_scope":[],"orphans":[],"untouched_planned":[],` +
 				`"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
 			want: "not a count",
 		},
@@ -294,9 +308,9 @@ func TestAReplyThatSaysOKButCannotBeBelievedIsRefused(t *testing.T) {
 // cleanReply is a well-formed report over a one-file diff with nothing found.
 // It is the reply the honesty tests below build on, because the whole question
 // they ask is what a *clean* report is allowed to claim.
-const cleanReply = `{"ok":true,"files":1,"in_scope":["src/a.go"],"orphans":[],` +
+const cleanReply = `{"ok":true,"schema_version":2,"files":1,"in_scope":["src/a.go"],"orphans":[],` +
 	`"untouched_planned":[],"findings":[],"coverage_unmeasured":["src/a.go"],` +
-	`"coverage_gaps":[],"coverage_skipped_by_type":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`
+	`"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_degraded":[],"binary_scan_degraded":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`
 
 // TestACleanReportWithNoProfileNeverClaimsCoverageRan is the honesty property
 // the whole package exists for.
@@ -588,8 +602,8 @@ func TestTheHealthProbeRefusesTheWrongProcess(t *testing.T) {
 		},
 		{
 			name: "a schema this harness does not speak",
-			json: `{"ok":true,"verifier":"dc-verify","schema_version":2}`,
-			want: "speaks schema 2",
+			json: `{"ok":true,"verifier":"dc-verify","schema_version":1}`,
+			want: "speaks schema 1",
 		},
 		{
 			// Absent rather than wrong. Without the pointer this decodes to 0,

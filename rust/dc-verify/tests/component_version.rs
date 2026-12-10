@@ -97,7 +97,7 @@ fn health_reports_version_and_id() {
         "health missing verifier: {stdout}"
     );
     assert!(
-        stdout.contains("\"schema_version\":1"),
+        stdout.contains("\"schema_version\":2"),
         "health missing schema_version: {stdout}"
     );
 }
