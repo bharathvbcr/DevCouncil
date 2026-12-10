@@ -124,7 +124,7 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
         Commands::Skills(_) => ("Skills", "Packing your toolkit"),
         Commands::Agents(_) => ("Agents", "Installing host agents"),
         Commands::Integrate(_) => ("Host integration", "Connecting your tools"),
-        Commands::Ask(_) => ("Ask", "Finding symbols by what they do"),
+        Commands::Ask(_) | Commands::AskEvidence(_) => ("Ask", "Finding symbols by what they do"),
         Commands::Skeleton(_) => ("Skeleton", "Listing signatures without bodies"),
         Commands::Seed(_) => ("Seed", "Cloning worktree index"),
     })

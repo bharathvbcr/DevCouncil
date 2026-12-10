@@ -36,45 +36,44 @@ pub(crate) struct Args {
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
-    match args {
-        Args {
-            question,
-            budget,
-            min_confidence,
-            evidence: true,
-            paths,
-            languages,
-        } => {
-            let scope = devmap_query::SymbolScope::new(paths, languages)?;
-            let store = open_for_read(cli)?;
-            let engine = store.engine();
-            let pack =
-                engine.ask_evidence_scoped(question, *budget, *min_confidence, scope.as_ref())?;
-            if cli.json {
-                store.emit_answer(cli, serde_json::to_value(&pack)?)?;
-            } else {
-                emit_evidence_pack(&pack, cli.verbose);
-                store.warn_incomplete()?;
-            }
+    run_with_evidence(cli, args, args.evidence)
+}
+
+pub(crate) fn run_evidence(cli: &Cli, args: &Args) -> anyhow::Result<()> {
+    run_with_evidence(cli, args, true)
+}
+
+fn run_with_evidence(cli: &Cli, args: &Args, evidence: bool) -> anyhow::Result<()> {
+    let Args {
+        question,
+        budget,
+        min_confidence,
+        paths,
+        languages,
+        ..
+    } = args;
+    if evidence {
+        let scope = devmap_query::SymbolScope::new(paths, languages)?;
+        let store = open_for_read(cli)?;
+        let engine = store.engine();
+        let pack =
+            engine.ask_evidence_scoped(question, *budget, *min_confidence, scope.as_ref())?;
+        if cli.json {
+            store.emit_answer(cli, serde_json::to_value(&pack)?)?;
+        } else {
+            emit_evidence_pack(&pack, cli.verbose);
+            store.warn_incomplete()?;
         }
-        Args {
-            question,
-            budget,
-            min_confidence,
-            evidence: false,
-            paths,
-            languages,
-        } => {
-            let scope = devmap_query::SymbolScope::new(paths, languages)?;
-            let store = open_for_read(cli)?;
-            let engine = store.engine();
-            let resp = engine.ask_scoped(question, *budget, *min_confidence, scope.as_ref())?;
-            if cli.json {
-                store.emit_answer(cli, serde_json::to_value(&resp)?)?;
-            } else {
-                emit_search(&resp);
-                store.warn_incomplete()?;
-            }
+    } else {
+        let scope = devmap_query::SymbolScope::new(paths, languages)?;
+        let store = open_for_read(cli)?;
+        let engine = store.engine();
+        let resp = engine.ask_scoped(question, *budget, *min_confidence, scope.as_ref())?;
+        if cli.json {
+            store.emit_answer(cli, serde_json::to_value(&resp)?)?;
+        } else {
+            emit_search(&resp);
+            store.warn_incomplete()?;
         }
     }
     Ok(())
