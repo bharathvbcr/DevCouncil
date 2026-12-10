@@ -1012,6 +1012,35 @@ impl Resolver {
         // are transparent. `Vec<Service>` is still refused here, exactly as
         // before, because `Vec` is not in that list.
         s = devmap_extract::deref::strip_deref_transparent(s);
+        // TypeScript/JavaScript transparent wrappers: `Readonly<T>` and
+        // single-nominal nullable unions (`T | null`, `T | undefined`, and
+        // combinations thereof). Multi-type unions (`A | B`) and container
+        // generics (`Array<T>`, `Promise<T>`) are refused below.
+        loop {
+            let trimmed = s.trim();
+            if let Some(inner) = Self::strip_outer_parens(trimmed) {
+                s = inner;
+                continue;
+            }
+            if let Some(inner) = Self::strip_readonly_wrapper(trimmed) {
+                s = inner;
+                continue;
+            }
+            if let Some(union_parts) = Self::split_top_level_union(trimmed) {
+                let mut non_nullish = union_parts
+                    .into_iter()
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty() && *part != "null" && *part != "undefined");
+                let only = non_nullish.next()?;
+                if non_nullish.next().is_some() {
+                    return None;
+                }
+                s = only;
+                continue;
+            }
+            s = trimmed;
+            break;
+        }
         // A Rust trait object or opaque type, `dyn Render` / `impl Render`: the
         // value is "some Render", so the trait is the type a method on it is
         // looked up in — which reaches the trait's declaration of the method,
@@ -1033,6 +1062,67 @@ impl Resolver {
         }
         let bare = s.rsplit("::").next()?.rsplit('.').next()?.trim();
         Self::is_plain_ident(bare).then(|| bare.to_string())
+    }
+
+    fn strip_outer_parens(s: &str) -> Option<&str> {
+        let inner = s.strip_prefix('(')?.strip_suffix(')')?;
+        let mut depth = 0usize;
+        for ch in inner.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    if depth == 0 {
+                        return None;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        (depth == 0).then(|| inner.trim())
+    }
+
+    fn strip_readonly_wrapper(s: &str) -> Option<&str> {
+        let inner = s.strip_prefix("Readonly<")?.strip_suffix('>')?;
+        let mut depth = 0usize;
+        for ch in inner.chars() {
+            match ch {
+                '<' => depth += 1,
+                '>' => {
+                    if depth == 0 {
+                        return None;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        (depth == 0).then(|| inner.trim())
+    }
+
+    fn split_top_level_union(s: &str) -> Option<Vec<&str>> {
+        let mut parts = Vec::new();
+        let mut angle_depth = 0usize;
+        let mut paren_depth = 0usize;
+        let mut start = 0usize;
+        for (idx, ch) in s.char_indices() {
+            match ch {
+                '<' => angle_depth += 1,
+                '>' => angle_depth = angle_depth.saturating_sub(1),
+                '(' => paren_depth += 1,
+                ')' => paren_depth = paren_depth.saturating_sub(1),
+                '|' if angle_depth == 0 && paren_depth == 0 => {
+                    parts.push(&s[start..idx]);
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        parts.push(&s[start..]);
+        Some(parts)
     }
 
     pub(super) fn lookup_declared_type_name(
@@ -1244,6 +1334,11 @@ impl Resolver {
                 .field_type_on(file, owner, field)
                 .or_else(|| self.rust_field_type_elsewhere(file, owner, field));
         }
+        if self.family_of_file(file) == Some(LangFamily::JsTs) {
+            return self
+                .field_type_on(file, owner, field)
+                .or_else(|| self.jsts_field_type_elsewhere(file, owner, field));
+        }
         if self.family_of_file(file) != Some(LangFamily::Python) {
             return self.field_type_on(file, owner, field);
         }
@@ -1321,6 +1416,88 @@ impl Resolver {
             structs.next().is_none().then(|| path.clone())
         })?;
         (owner_file != file).then_some((owner_file, owner))
+    }
+
+    /// A JS/TS field of a type declared in *another* file: `h.svc.run()`
+    /// written in `app.ts` with `class Holder { svc: Svc }` in `holder.ts`.
+    ///
+    /// Mirrors [`Self::rust_field_type_elsewhere`]: locates the declaring file
+    /// via `import_bindings` (handling aliased/default imports) or a unique
+    /// indexed JS/TS type, then hands on the field's written type only when it
+    /// denotes one type from the reader's scope as well.
+    fn jsts_field_type_elsewhere(&self, file: &str, owner: &str, field: &str) -> Option<String> {
+        let (owner_file, owner_name) = self.jsts_type_elsewhere(file, owner)?;
+        let nominal = self.field_type_on(&owner_file, &owner_name, field)?;
+        (self.unique_indexed_type(LangFamily::JsTs, &nominal)
+            || self.unique_js_ts_interface(&nominal)
+            || self.names_one_type_in_both(file, &owner_file, &nominal)
+            || self.jsts_names_same_type(file, &owner_file, &nominal))
+        .then_some(nominal)
+    }
+
+    /// The file and declared name of the JS/TS type `owner` when it is not
+    /// declared in `file`: the file this one imports it from, else the one
+    /// indexed JS/TS class/struct/interface of that name.
+    fn jsts_type_elsewhere(&self, file: &str, owner: &str) -> Option<(String, String)> {
+        let owner = Self::admissible_nominal_type(owner)?;
+        let imported = self
+            .import_bindings
+            .get(file)
+            .and_then(|bindings| bindings.get(&owner))
+            .map(|(target_file, declared)| (target_file.clone(), declared.clone()));
+        let (owner_file, owner_name) = imported.or_else(|| {
+            if self.names_a_non_local_import(file, &owner) {
+                return None;
+            }
+            let mut types = self
+                .symbol_index
+                .get(&owner)?
+                .iter()
+                .filter(|(_, kind, family, _)| {
+                    LangFamily::JsTs.admits(*family)
+                        && matches!(
+                            kind,
+                            SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface
+                        )
+                });
+            let (path, ..) = types.next()?;
+            types
+                .next()
+                .is_none()
+                .then(|| (path.clone(), owner.clone()))
+        })?;
+        (owner_file != file).then_some((owner_file, owner_name))
+    }
+
+    /// True when both `file` and `owner_file` bind `nominal` (either via a
+    /// local declaration or `import_bindings`) to the exact same `(file, name)`.
+    fn jsts_names_same_type(&self, file: &str, owner_file: &str, nominal: &str) -> bool {
+        let resolve_in = |f: &str| -> Option<(String, String)> {
+            if let Some((target, declared)) =
+                self.import_bindings.get(f).and_then(|b| b.get(nominal))
+            {
+                return Some((target.clone(), declared.clone()));
+            }
+            self.symbol_index.get(nominal).and_then(|candidates| {
+                let mut local = candidates.iter().filter(|(path, kind, family, _)| {
+                    path == f
+                        && LangFamily::JsTs.admits(*family)
+                        && matches!(
+                            kind,
+                            SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface
+                        )
+                });
+                let (path, ..) = local.next()?;
+                local
+                    .next()
+                    .is_none()
+                    .then(|| (path.clone(), nominal.to_string()))
+            })
+        };
+        let Some(here) = resolve_in(file) else {
+            return false;
+        };
+        resolve_in(owner_file).as_ref() == Some(&here)
     }
 
     /// The deref-transparent wrappers a Rust receiver holds its value
@@ -1606,5 +1783,71 @@ impl Resolver {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Resolver;
+
+    #[test]
+    fn admissible_nominal_type_unwraps_jsts_nullable_and_readonly() {
+        assert_eq!(
+            Resolver::admissible_nominal_type("Svc | null").as_deref(),
+            Some("Svc")
+        );
+        assert_eq!(
+            Resolver::admissible_nominal_type("null | Svc").as_deref(),
+            Some("Svc")
+        );
+        assert_eq!(
+            Resolver::admissible_nominal_type("Svc | undefined").as_deref(),
+            Some("Svc")
+        );
+        assert_eq!(
+            Resolver::admissible_nominal_type("undefined | Svc | null").as_deref(),
+            Some("Svc")
+        );
+        assert_eq!(
+            Resolver::admissible_nominal_type("Readonly<Svc>").as_deref(),
+            Some("Svc")
+        );
+        assert_eq!(
+            Resolver::admissible_nominal_type("Readonly<Svc | null>").as_deref(),
+            Some("Svc")
+        );
+        assert_eq!(
+            Resolver::admissible_nominal_type("Readonly<Svc> | undefined").as_deref(),
+            Some("Svc")
+        );
+        assert_eq!(
+            Resolver::admissible_nominal_type("(Svc | null)").as_deref(),
+            Some("Svc")
+        );
+    }
+
+    #[test]
+    fn admissible_nominal_type_refuses_multi_unions_and_containers() {
+        assert_eq!(Resolver::admissible_nominal_type("Svc | Other"), None);
+        assert_eq!(
+            Resolver::admissible_nominal_type("Svc | Other | null"),
+            None
+        );
+        assert_eq!(Resolver::admissible_nominal_type("null | undefined"), None);
+        assert_eq!(Resolver::admissible_nominal_type("Array<Svc>"), None);
+        assert_eq!(Resolver::admissible_nominal_type("Promise<Svc>"), None);
+        assert_eq!(
+            Resolver::admissible_nominal_type("Promise<Svc | null>"),
+            None
+        );
+        assert_eq!(
+            Resolver::admissible_nominal_type("Readonly<Array<Svc>>"),
+            None
+        );
+        assert_eq!(
+            Resolver::admissible_nominal_type("Readonly<Svc | Other>"),
+            None
+        );
+        assert_eq!(Resolver::admissible_nominal_type("Svc[] | null"), None);
     }
 }

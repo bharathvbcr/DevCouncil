@@ -800,8 +800,13 @@ impl Resolver {
                             // a protocol extension or base class supplies.
                             // Rust: a method the impl does not write is the
                             // default body of a trait the type implements.
+                            // JsTs: a method the subclass does not write is the
+                            // one a base class supplies via `extends`.
                             let inherited = (own.is_none()
-                                && matches!(family, LangFamily::Swift | LangFamily::Rust)
+                                && matches!(
+                                    family,
+                                    LangFamily::Swift | LangFamily::Rust | LangFamily::JsTs
+                                )
                                 && !self.type_methods.contains_key(&key))
                             .then(|| {
                                 self.inherited_method(family, &class_type, &call.callee_name)

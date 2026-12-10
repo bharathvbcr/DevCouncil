@@ -57,9 +57,9 @@
     },
     "accuracy/ts": {
       "go": 1000,
-      "javascript": null,
-      "tsx": 939,
-      "typescript": 929
+      "javascript": 1000,
+      "tsx": 952,
+      "typescript": 930
     },
     "barrel_reexport": {
       "python": 1000

@@ -166,9 +166,9 @@ impl Resolver {
                         },
                     ));
                 }
-                // Swift: a member the type does not write is the one a
+                // Swift and JsTs: a member the type does not write is the one a
                 // superclass supplies, as it is for a call.
-                if family == LangFamily::Swift
+                if matches!(family, LangFamily::Swift | LangFamily::JsTs)
                     && !self.type_methods.contains_key(&(
                         family,
                         class_type.clone(),
