@@ -745,6 +745,10 @@ impl Store {
             "DELETE FROM digest_rows WHERE valid_to IS NOT NULL AND valid_to <= ?1",
             params![cutoff],
         )?;
+        tx.execute(
+            "DELETE FROM analysis_contribution_rows WHERE valid_to IS NOT NULL AND valid_to <= ?1",
+            params![cutoff],
+        )?;
 
         // A payload outlives its generations only for as long as some range
         // still names it. Closing and deleting the ranges above frees nothing on
@@ -785,6 +789,7 @@ impl Store {
             "DELETE FROM paths WHERE id NOT IN (SELECT file_id FROM file_payloads)
                 AND id NOT IN (SELECT file_id FROM file_rows)
                 AND id NOT IN (SELECT file_id FROM digest_rows)
+                AND id NOT IN (SELECT file_id FROM analysis_contribution_rows)
                 AND id NOT IN (SELECT source_file_id FROM edge_rows)
                 AND id NOT IN (SELECT target_file_id FROM edge_rows)
                 AND id NOT IN (SELECT source_file_id FROM unresolved_rows)",

@@ -116,6 +116,8 @@ pub(super) struct PayloadJson {
     extraction_json_bytes: usize,
     /// [`entry_wiring_json`] of the extraction.
     entry_wiring: String,
+    /// Compressed `ExtractionIndexStub` JSON frame (schema v31).
+    index_stub: Vec<u8>,
     /// [`payload_digest`] of the three documents *as text*, taken before the
     /// extraction is compressed, where they are made, so that it is computed on
     /// a serializer thread and never on the one holding the writer lock, and so
@@ -132,6 +134,7 @@ impl PayloadJson {
         engine: String,
         extraction: &str,
         entry_wiring: String,
+        index_stub: Vec<u8>,
     ) -> Result<Self> {
         let digest = payload_digest(&parse_outcome, &engine, extraction);
         Ok(Self {
@@ -140,6 +143,7 @@ impl PayloadJson {
             extraction: compress_document(extraction)?,
             extraction_json_bytes: extraction.len(),
             entry_wiring,
+            index_stub,
             digest,
         })
     }
@@ -155,6 +159,7 @@ impl PayloadJson {
             String::new(),
             &"x".repeat(bytes),
             "[]".to_string(),
+            compress_document("{}").expect("empty stub compresses"),
         )
         .expect("a document of x's compresses")
     }
@@ -244,7 +249,22 @@ pub(super) fn serialize_payload(extraction: &Extraction) -> Result<PayloadJson> 
         ))
     })?;
     let entry_wiring = entry_wiring_json(&durable_extraction.wiring)?;
-    PayloadJson::new(parse_outcome, engine, &extraction_json, entry_wiring)
+    let index_stub_json = serde_json::to_string(&durable_extraction.to_index_stub()).map_err(
+        |error| {
+            refusal(format!(
+                "index stub serialization failed for {}: {error}",
+                extraction.file_path
+            ))
+        },
+    )?;
+    let index_stub = compress_document(&index_stub_json)?;
+    PayloadJson::new(
+        parse_outcome,
+        engine,
+        &extraction_json,
+        entry_wiring,
+        index_stub,
+    )
 }
 
 /// Runs `serialize` on `extraction`, turning a panic into the extraction's
@@ -486,11 +506,12 @@ impl Store {
             engine_json,
             extraction_frame,
             entry_wiring_json,
+            index_stub_frame,
             payload_digest,
         } = payload;
-        if let Some(id) = tx
+        if let Some((id, has_stub)) = tx
             .prepare_cached(
-                "SELECT payload_id FROM file_payloads
+                "SELECT payload_id, index_stub_json IS NOT NULL FROM file_payloads
                   WHERE file_id = ?1 AND content_hash = ?2 AND language = ?3
                     AND COALESCE(grammar_version, '') = ?4
                     AND COALESCE(analyzer_version, '') = ?5
@@ -505,18 +526,25 @@ impl Store {
                     analyzer_version,
                     payload_digest
                 ],
-                |row| row.get::<_, i64>(0),
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
             )
             .optional()?
         {
+            if !has_stub {
+                tx.prepare_cached(
+                    "UPDATE file_payloads SET index_stub_json = ?2
+                      WHERE payload_id = ?1 AND index_stub_json IS NULL",
+                )?
+                .execute(params![id, index_stub_frame])?;
+            }
             return Ok((id, PayloadState::Reused));
         }
         tx.prepare_cached(
             "INSERT INTO file_payloads
              (file_id, content_hash, language, grammar_version, analyzer_version,
               parse_outcome_json, engine_json, extraction_json, payload_digest,
-              entry_wiring_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+              entry_wiring_json, index_stub_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?
         .execute(params![
             file_id,
@@ -528,7 +556,8 @@ impl Store {
             engine_json,
             extraction_frame,
             payload_digest,
-            entry_wiring_json
+            entry_wiring_json,
+            index_stub_frame
         ])?;
         Ok((tx.last_insert_rowid(), PayloadState::New))
     }
@@ -1010,6 +1039,31 @@ impl Store {
                 1 + unaccounted.count()
             )));
         }
+        // Pre-serialize and zstd-compress per-file analysis contributions BEFORE
+        // acquiring the SQLite connection lock so lock_conn is never held across
+        // JSON serialization or compression.
+        let precompressed_contributions: Option<Vec<(String, Vec<u8>)>> =
+            if let Some(ref contribs) = opts.analysis_contributions {
+                use rayon::prelude::*;
+                let _charge = charge(&mut spent.serialize);
+                let compressed = contribs
+                    .par_iter()
+                    .map(|c| {
+                        let json = serde_json::to_string(c).map_err(|error| {
+                            refusal(format!(
+                                "analysis contribution serialization failed for {}: {error}",
+                                c.file_path
+                            ))
+                        })?;
+                        let frame = compress_document(&json)?;
+                        Ok((c.file_path.clone(), frame))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Some(compressed)
+            } else {
+                None
+            };
+
         let mut conn = lock_conn(&self.conn)?;
         let tx = conn.transaction_with_behavior(Self::GENERATION_TX_BEHAVIOR)?;
         if let Some(root) = &opts.repo_root {
@@ -1069,9 +1123,16 @@ impl Store {
             policy_rule_set.or(prev_policy_rule_set.as_deref());
 
         tx.execute(
-            "INSERT INTO generations (created_at, head_sha, analysis_json, repo_root, policy_rule_set)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![now, head_sha, analysis_json, repo_root, effective_policy_rule_set],
+            "INSERT INTO generations (created_at, head_sha, analysis_json, repo_root, policy_rule_set, resolution_budget_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                now,
+                head_sha,
+                analysis_json,
+                repo_root,
+                effective_policy_rule_set,
+                opts.resolution_budget_json.as_deref()
+            ],
         )?;
         let gen_id = u32::try_from(tx.last_insert_rowid()).map_err(|_| {
             refusal("generation ID space exhausted; cannot represent another generation")
@@ -1086,11 +1147,18 @@ impl Store {
             )
             .optional()?;
 
+        if opts.spliced_resolution && prev_gen.is_none() {
+            return Err(refusal(
+                "spliced_resolution requires a previous generation in the store",
+            ));
+        }
+
         let affected: std::collections::HashSet<String> =
             opts.affected_paths.iter().cloned().collect();
         let deleted: std::collections::HashSet<String> =
             opts.deleted_paths.iter().cloned().collect();
-        let full_rewrite = affected.is_empty() && deleted.is_empty();
+        let full_rewrite = !opts.spliced_resolution && affected.is_empty() && deleted.is_empty();
+        let spliced_resolution = opts.spliced_resolution && prev_gen.is_some();
 
         // Which prior rows may be reused at all.
         //
@@ -1297,6 +1365,7 @@ impl Store {
                         extraction: extraction_frame,
                         extraction_json_bytes: _,
                         entry_wiring,
+                        index_stub: index_stub_frame,
                         digest,
                     } = documents?;
                     let file_id =
@@ -1320,6 +1389,7 @@ impl Store {
                                 engine_json: &engine_json,
                                 extraction_frame: &extraction_frame,
                                 entry_wiring_json: &entry_wiring,
+                                index_stub_frame: &index_stub_frame,
                                 payload_digest: &digest,
                             },
                         )?
@@ -1478,7 +1548,37 @@ impl Store {
         // source file never enters the affected set. Its digest moves with it
         // and its comparison runs. Scoping on the affected set instead would
         // reintroduce the staleness this loop refuses.
-        let scope_by_digest = !opts.verify_every_row && !full_rewrite && prev_gen.is_some();
+        // For spliced_resolution, compute the exact set of path IDs whose
+        // edge_rows, unresolved_rows, digest_rows, and analysis_contribution_rows
+        // are replaced/closed in this generation. Unchanged files keep their
+        // open validity-ranged rows untouched.
+        let mut spliced_file_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut deleted_file_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        if spliced_resolution {
+            let mut lookup_path = tx.prepare_cached("SELECT id FROM paths WHERE path = ?1")?;
+            for path in affected.iter().chain(deleted.iter()) {
+                let id = if let Some(&cached) = path_ids.get(path) {
+                    Some(cached)
+                } else {
+                    let found: Option<u32> = lookup_path
+                        .query_row(params![path], |row| row.get(0))
+                        .optional()?;
+                    if let Some(id) = found {
+                        path_ids.insert(path.clone(), id);
+                    }
+                    found
+                };
+                if let Some(id) = id {
+                    spliced_file_ids.insert(id);
+                    if deleted.contains(path) {
+                        deleted_file_ids.insert(id);
+                    }
+                }
+            }
+        }
+
+        let scope_by_digest =
+            !spliced_resolution && !opts.verify_every_row && !full_rewrite && prev_gen.is_some();
         let mut stored_edge_digests: std::collections::HashMap<u32, RowSetDigest> =
             std::collections::HashMap::new();
         let mut stored_unresolved_digests: std::collections::HashMap<u32, RowSetDigest> =
@@ -1493,31 +1593,49 @@ impl Store {
             std::collections::HashMap::new();
         {
             let _charge = charge(&mut spent.digests);
-            // Both sides keyed by `paths.id`, and the join to `paths` gone with
-            // the reason for it.
-            //
-            // Until v22 the ledger stored `source_file` as text while
-            // `edge_rows` stored an id, so this statement had to fetch the path
-            // as well and the two scans below compared against different keys
-            // for the same file. The ledger stores `source_file_id` now, so
-            // there is one key, one column, and no per-row translation on
-            // either side.
-            let mut stmt = tx.prepare(
-                "SELECT file_id, row_id, edge_rows, edge_lo, edge_hi,
-                        unresolved_rows, unresolved_lo, unresolved_hi
-                   FROM digest_rows
-                  WHERE valid_to IS NULL",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let file_id: u32 = row.get(0)?;
-                let edges = RowSetDigest::from_columns(row.get(2)?, row.get(3)?, row.get(4)?);
-                let unresolved = RowSetDigest::from_columns(row.get(5)?, row.get(6)?, row.get(7)?);
-                if scope_by_digest {
-                    stored_edge_digests.insert(file_id, edges);
-                    stored_unresolved_digests.insert(file_id, unresolved);
+            if spliced_resolution {
+                let spliced_list: Vec<u32> = spliced_file_ids.iter().copied().collect();
+                for chunk in spliced_list.chunks(500) {
+                    let placeholders = (0..chunk.len())
+                        .map(|i| format!("?{}", i + 1))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let sql = format!(
+                        "SELECT file_id, row_id, edge_rows, edge_lo, edge_hi,
+                                unresolved_rows, unresolved_lo, unresolved_hi
+                           FROM digest_rows
+                          WHERE valid_to IS NULL AND file_id IN ({placeholders})"
+                    );
+                    let mut stmt = tx.prepare(&sql)?;
+                    let mut rows = stmt.query(params_from_iter(chunk.iter()))?;
+                    while let Some(row) = rows.next()? {
+                        let file_id: u32 = row.get(0)?;
+                        let edges =
+                            RowSetDigest::from_columns(row.get(2)?, row.get(3)?, row.get(4)?);
+                        let unresolved =
+                            RowSetDigest::from_columns(row.get(5)?, row.get(6)?, row.get(7)?);
+                        open_digests.insert(file_id, (row.get(1)?, edges, unresolved));
+                    }
                 }
-                open_digests.insert(file_id, (row.get(1)?, edges, unresolved));
+            } else {
+                let mut stmt = tx.prepare(
+                    "SELECT file_id, row_id, edge_rows, edge_lo, edge_hi,
+                            unresolved_rows, unresolved_lo, unresolved_hi
+                       FROM digest_rows
+                      WHERE valid_to IS NULL",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let file_id: u32 = row.get(0)?;
+                    let edges = RowSetDigest::from_columns(row.get(2)?, row.get(3)?, row.get(4)?);
+                    let unresolved =
+                        RowSetDigest::from_columns(row.get(5)?, row.get(6)?, row.get(7)?);
+                    if scope_by_digest {
+                        stored_edge_digests.insert(file_id, edges);
+                        stored_unresolved_digests.insert(file_id, unresolved);
+                    }
+                    open_digests.insert(file_id, (row.get(1)?, edges, unresolved));
+                }
             }
         }
 
@@ -1673,7 +1791,71 @@ impl Store {
         // key is built per row and dropped, so the peak is this map plus the
         // ids that need closing, not a second copy of the generation.
         let mut close_edges: Vec<i64> = Vec::new();
-        {
+        if spliced_resolution {
+            let mut close_seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+            let spliced_list: Vec<u32> = spliced_file_ids.iter().copied().collect();
+            for chunk in spliced_list.chunks(500) {
+                let placeholders = (0..chunk.len())
+                    .map(|i| format!("?{}", i + 1))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT edge_id, source_file_id, target_file_id, source_symbol,
+                            target_symbol, edge_kind, confidence, resolution, candidate_total
+                     FROM edge_rows
+                     WHERE valid_to IS NULL AND source_file_id IN ({placeholders})"
+                );
+                let mut stmt = tx.prepare(&sql)?;
+                let mut rows = stmt.query(params_from_iter(chunk.iter()))?;
+                while let Some(row) = rows.next()? {
+                    let source_file_id: u32 = row.get(1)?;
+                    let edge_id: i64 = row.get(0)?;
+                    let live = EdgeTuple {
+                        source_file_id,
+                        target_file_id: row.get(2)?,
+                        source_symbol: std::borrow::Cow::Owned(row.get(3)?),
+                        target_symbol: std::borrow::Cow::Owned(row.get(4)?),
+                        edge_kind: std::borrow::Cow::Owned(row.get(5)?),
+                        confidence: row.get::<_, f64>(6)?.to_bits(),
+                        resolution: row
+                            .get::<_, Option<String>>(7)?
+                            .map(std::borrow::Cow::Owned),
+                        candidate_total: row.get(8)?,
+                    };
+                    let still_valid = claim_matching_candidate(
+                        &edge_buckets,
+                        &edge_chain,
+                        &mut edge_matched,
+                        &live,
+                        edge_identity,
+                    );
+                    if !still_valid && close_seen.insert(edge_id) {
+                        close_edges.push(edge_id);
+                    }
+                }
+            }
+            if !deleted_file_ids.is_empty() {
+                let deleted_list: Vec<u32> = deleted_file_ids.iter().copied().collect();
+                for chunk in deleted_list.chunks(500) {
+                    let placeholders = (0..chunk.len())
+                        .map(|i| format!("?{}", i + 1))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let sql = format!(
+                        "SELECT edge_id FROM edge_rows
+                         WHERE valid_to IS NULL AND target_file_id IN ({placeholders})"
+                    );
+                    let mut stmt = tx.prepare(&sql)?;
+                    let mut rows = stmt.query(params_from_iter(chunk.iter()))?;
+                    while let Some(row) = rows.next()? {
+                        let edge_id: i64 = row.get(0)?;
+                        if close_seen.insert(edge_id) {
+                            close_edges.push(edge_id);
+                        }
+                    }
+                }
+            }
+        } else {
             let mut stmt = tx.prepare(
                 "SELECT edge_id, source_file_id, target_file_id, source_symbol,
                         target_symbol, edge_kind, confidence, resolution, candidate_total
@@ -1797,9 +1979,19 @@ impl Store {
         // 30 randomised deletion builds (6–25 files, up to a third removed)
         // held it exactly. Exempting the case would have left the watcher, the
         // most frequent writer of all, unguarded precisely when it deletes.
-        if edge_ord as usize != analysis.total_edges {
+        let stored_edge_count: usize = if spliced_resolution {
+            let live: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM edge_rows WHERE valid_to IS NULL",
+                [],
+                |row| row.get(0),
+            )?;
+            live as usize
+        } else {
+            edge_ord as usize
+        };
+        if stored_edge_count != analysis.total_edges {
             return Err(refusal(format!(
-                "generation would store {edge_ord} edges but its analysis was computed over {}; \
+                "generation would store {stored_edge_count} edges but its analysis was computed over {}; \
                  dead-code and community results would describe a different graph than the one stored",
                 analysis.total_edges
             )));
@@ -2232,7 +2424,25 @@ impl Store {
             // pool here sees what it saw when it was read first.
             const UNASSIGNED: i64 = i64::MIN;
             let mut slot_ids: Vec<i64> = vec![UNASSIGNED; slot_text.len()];
-            {
+            if spliced_resolution {
+                for chunk in slot_text.chunks(500) {
+                    let placeholders = (0..chunk.len())
+                        .map(|i| format!("?{}", i + 1))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let sql = format!(
+                        "SELECT id, text FROM unresolved_texts WHERE text IN ({placeholders})"
+                    );
+                    let mut stmt = tx.prepare(&sql)?;
+                    let mut rows = stmt.query(params_from_iter(chunk.iter()))?;
+                    while let Some(row) = rows.next()? {
+                        let text = row.get_ref(1)?.as_str()?;
+                        if let Some(slot) = slot_of_text.get(text) {
+                            slot_ids[*slot as usize] = row.get(0)?;
+                        }
+                    }
+                }
+            } else {
                 let mut stmt = tx.prepare("SELECT id, text FROM unresolved_texts")?;
                 let mut rows = stmt.query([])?;
                 while let Some(row) = rows.next()? {
@@ -2353,7 +2563,50 @@ impl Store {
                 .collect();
 
             let mut close_rows: Vec<i64> = Vec::new();
-            {
+            if spliced_resolution {
+                let spliced_list: Vec<u32> = spliced_file_ids.iter().copied().collect();
+                for chunk in spliced_list.chunks(500) {
+                    let placeholders = (0..chunk.len())
+                        .map(|i| format!("?{}", i + 1))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let sql = format!(
+                        "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
+                                reason_id, classification_id, receiver
+                         FROM unresolved_rows
+                         WHERE valid_to IS NULL AND source_file_id IN ({placeholders})"
+                    );
+                    let mut stmt = tx.prepare(&sql)?;
+                    let mut rows = stmt.query(params_from_iter(chunk.iter()))?;
+                    while let Some(row) = rows.next()? {
+                        let source_file_id: u32 = row.get(1)?;
+                        let unresolved_id: i64 = row.get(0)?;
+                        let live = UnresolvedTuple {
+                            source_file_id,
+                            source_symbol: std::borrow::Cow::Owned(row.get(2)?),
+                            callee_name: std::borrow::Cow::Owned(row.get(3)?),
+                            reason_id: row.get(4)?,
+                            classification_id: row.get(5)?,
+                            receiver: row
+                                .get::<_, Option<String>>(6)?
+                                .map(std::borrow::Cow::Owned),
+                        };
+                        let (ledger_buckets, ledger_chain) = ledger_index.get_or_insert_with(|| {
+                            bucket_identities(resolution.unresolved.len(), ledger_identity)
+                        });
+                        let still_valid = claim_matching_candidate(
+                            ledger_buckets,
+                            ledger_chain,
+                            &mut ledger_matched,
+                            &live,
+                            ledger_identity,
+                        );
+                        if !still_valid {
+                            close_rows.push(unresolved_id);
+                        }
+                    }
+                }
+            } else {
                 let mut stmt = tx.prepare(
                     "SELECT unresolved_id, source_file_id, source_symbol, callee_name, reason_id,
                             classification_id, receiver
@@ -2627,6 +2880,54 @@ impl Store {
                     unresolved_hi,
                     gen_id,
                 ])?;
+            }
+        }
+
+        // Persist per-file analysis contributions (schema v31).
+        // On a spliced write, only close/replace rows for `spliced_file_ids`
+        // (unchanged files retain their open validity-ranged rows). On a full
+        // write, close all currently open rows and insert the new set (or leave
+        // closed if the caller omitted contributions, forcing the next
+        // incremental build to fall back cleanly to full).
+        {
+            if let Some(contribs) = precompressed_contributions {
+                if spliced_resolution {
+                    let mut close_contrib = tx.prepare_cached(
+                        "UPDATE analysis_contribution_rows SET valid_to = ?2
+                          WHERE file_id = ?1 AND valid_to IS NULL",
+                    )?;
+                    for file_id in &spliced_file_ids {
+                        close_contrib.execute(params![file_id, gen_id])?;
+                    }
+                } else {
+                    tx.execute(
+                        "UPDATE analysis_contribution_rows SET valid_to = ?1
+                          WHERE valid_to IS NULL",
+                        params![gen_id],
+                    )?;
+                }
+                let mut by_file_id: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+                for (path, frame) in contribs {
+                    if deleted.contains(&path) {
+                        continue;
+                    }
+                    let file_id = Self::ensure_path_id_cached(&tx, &mut path_ids, &path)?;
+                    by_file_id.insert(file_id, frame);
+                }
+                let mut insert_contrib = tx.prepare_cached(
+                    "INSERT INTO analysis_contribution_rows
+                     (file_id, contribution_json, valid_from, valid_to)
+                     VALUES (?1, ?2, ?3, NULL)",
+                )?;
+                for (file_id, frame) in by_file_id {
+                    insert_contrib.execute(params![file_id, frame, gen_id])?;
+                }
+            } else if !spliced_resolution {
+                tx.execute(
+                    "UPDATE analysis_contribution_rows SET valid_to = ?1
+                      WHERE valid_to IS NULL",
+                    params![gen_id],
+                )?;
             }
         }
 

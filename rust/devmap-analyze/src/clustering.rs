@@ -109,12 +109,49 @@ pub fn detect_communities(
         adj[a].insert(b, w);
         adj[b].insert(a, w);
     }
+    detect_communities_from_adj(&names, adj)
+}
+
+pub(crate) fn detect_communities_from_weights(
+    names: BTreeSet<String>,
+    weights: BTreeMap<(String, String), f64>,
+) -> CommunityDetection {
+    let names: Vec<String> = names.into_iter().collect();
+    if names.is_empty() {
+        return CommunityDetection {
+            communities: Vec::new(),
+            degraded: None,
+        };
+    }
+    let index: BTreeMap<&str, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+    let mut adj: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); names.len()];
+    for ((left, right), w) in weights {
+        let (Some(&a), Some(&b)) = (index.get(left.as_str()), index.get(right.as_str())) else {
+            continue;
+        };
+        if a == b || w <= 0.0 {
+            continue;
+        }
+        *adj[a].entry(b).or_insert(0.0) += w;
+        *adj[b].entry(a).or_insert(0.0) += w;
+    }
+    detect_communities_from_adj(&names, adj)
+}
+
+fn detect_communities_from_adj(
+    names: &[String],
+    adj: Vec<BTreeMap<usize, f64>>,
+) -> CommunityDetection {
     let base = Graph { adj };
 
     let (partition, converged) = louvain(&base, MAX_PASSES, MAX_LOCAL_ROUNDS);
     let partition = split_disconnected(&base, &partition);
     CommunityDetection {
-        communities: emit(&names, &base, &partition),
+        communities: emit(names, &base, &partition),
         degraded: (!converged).then(|| {
             format!(
                 "community detection stopped at its iteration ceiling \

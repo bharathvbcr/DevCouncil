@@ -3143,6 +3143,124 @@ impl Extraction {
         crate::secret::withhold_secret_values(&mut durable);
         durable
     }
+
+    /// Lightweight symbol, import, and type-index stub for unchanged files during
+    /// proportional incremental resolution (schema v31).
+    ///
+    /// Retains every fact `Resolver::index_extractions` reads while stripping
+    /// bulky per-site payloads (`literals`, non-index `calls` and `references`,
+    /// `local_bindings`, `local_extents`, `routes`, `diagnostics`, `docstring`,
+    /// `body_signature`, `declaration_hash`, `source_code`). Also records
+    /// `mentioned_names` so affected-closure computation never needs to decode
+    /// full `extraction_json` payloads for unchanged files.
+    pub fn to_index_stub(&self) -> ExtractionIndexStub {
+        let mut mentioned_set: BTreeSet<String> = BTreeSet::new();
+        for call in &self.calls {
+            mentioned_set.insert(call.callee_name.clone());
+        }
+        for reference in &self.references {
+            mentioned_set.insert(reference.name.clone());
+        }
+        for import in &self.imports {
+            for name in &import.imported_names {
+                mentioned_set.insert(name.clone());
+            }
+        }
+
+        let swift_field_starts: Vec<(&str, usize)> = if self.language == "swift" {
+            self.symbols
+                .iter()
+                .filter(|sym| sym.kind == SymbolKind::Field)
+                .filter_map(|sym| {
+                    let owner = sym.qualified_name.rsplit_once('.').map(|(o, _)| o)?;
+                    Some((owner, sym.span.start_byte))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut stub = self.clone();
+        stub.source_code = None;
+        stub.diagnostics.clear();
+        stub.literals.clear();
+        stub.routes.clear();
+        stub.rust_implicit_calls.clear();
+        stub.rust_try_conversions.clear();
+        stub.local_bindings.clear();
+        stub.local_extents.clear();
+        stub.dynamic_dispatch.clear();
+        stub.go_interface_methods.clear();
+        stub.go_method_params.clear();
+
+        for sym in &mut stub.symbols {
+            sym.docstring = None;
+            sym.body_signature = None;
+            sym.declaration_hash = None;
+        }
+
+        stub.references.retain(|reference| {
+            if reference.assigned_to.is_some()
+                || matches!(
+                    reference.kind,
+                    ReferenceKind::Heritage | ReferenceKind::HeritageInterface
+                )
+                || (reference.kind == ReferenceKind::Type && reference.enclosing_symbol.is_some())
+            {
+                return true;
+            }
+            if !swift_field_starts.is_empty() {
+                if let Some(owner) = reference.enclosing_symbol.as_deref() {
+                    if swift_field_starts.iter().any(|(field_owner, field_start)| {
+                        *field_owner == owner
+                            && reference.span.end_byte <= *field_start
+                            && field_start.saturating_sub(reference.span.end_byte) <= 50
+                    }) {
+                        return true;
+                    }
+                }
+            }
+            false
+        });
+
+        // Retain only calls that can supply `initializer_shape` for a retained
+        // `assigned_to` reference.
+        let assigned_call_spans: BTreeSet<(usize, usize)> = stub
+            .references
+            .iter()
+            .filter(|r| r.assigned_to.is_some())
+            .map(|r| (r.span.start_byte, r.span.end_byte))
+            .collect();
+        if assigned_call_spans.is_empty() {
+            stub.calls.clear();
+        } else {
+            stub.calls.retain(|call| {
+                assigned_call_spans.iter().any(|&(rs, re)| {
+                    call.span.start_byte <= rs && re <= call.span.end_byte
+                        || rs <= call.span.start_byte && call.span.end_byte <= re
+                })
+            });
+        }
+
+        crate::secret::withhold_secret_values(&mut stub);
+
+        ExtractionIndexStub {
+            extraction: stub,
+            mentioned_names: mentioned_set.into_iter().collect(),
+        }
+    }
+}
+
+/// Compact per-file index stub persisted in schema v31 (`file_payloads.index_stub_json`).
+///
+/// Used by incremental builds to populate `Resolver` indexes and compute
+/// affected closures for unchanged files without decoding full `Extraction`
+/// JSON payloads.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractionIndexStub {
+    pub extraction: Extraction,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentioned_names: Vec<String>,
 }
 
 /// What the extractor can observe in a file read by `engine` under

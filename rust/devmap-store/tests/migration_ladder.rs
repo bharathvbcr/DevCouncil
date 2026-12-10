@@ -189,6 +189,14 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
+        // MIGRATION_V30_TO_V31: index_stub_json, resolution_budget_json,
+        // analysis_contribution_rows, and idx_unresolved_rows_source.
+        31 => {
+            "DROP INDEX IF EXISTS idx_unresolved_rows_source;
+             DROP TABLE IF EXISTS analysis_contribution_rows;
+             ALTER TABLE generations DROP COLUMN resolution_budget_json;
+             ALTER TABLE file_payloads DROP COLUMN index_stub_json;"
+        }
         // MIGRATION_V29_TO_V30: `generations.policy_rule_set`.
         30 => v27_shape::REDUCE_V30_TO_V29,
         // MIGRATION_V28_TO_V29: `entry_wiring_json`. The frames in

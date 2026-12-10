@@ -292,6 +292,37 @@ impl Store {
         Ok(())
     }
 
+    /// The v31 rung: add `file_payloads.index_stub_json`,
+    /// `generations.resolution_budget_json`, `analysis_contribution_rows`, and
+    /// `idx_unresolved_rows_source` ([`crate::schema::MIGRATION_V30_TO_V31`]).
+    ///
+    /// Each `ADD COLUMN` is probed individually so a partially migrated store
+    /// or re-entrant opener converges cleanly.
+    fn migrate_to_v31(conn: &Connection) -> Result<()> {
+        if !Self::has_column(conn, "file_payloads", "index_stub_json")? {
+            conn.execute_batch("ALTER TABLE file_payloads ADD COLUMN index_stub_json BLOB;")?;
+        }
+        if !Self::has_column(conn, "generations", "resolution_budget_json")? {
+            conn.execute_batch("ALTER TABLE generations ADD COLUMN resolution_budget_json TEXT;")?;
+        }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS analysis_contribution_rows (
+                row_id            INTEGER PRIMARY KEY,
+                file_id           INTEGER NOT NULL REFERENCES paths(id),
+                contribution_json BLOB NOT NULL,
+                valid_from        INTEGER NOT NULL,
+                valid_to          INTEGER
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_analysis_contribution_rows_file
+                ON analysis_contribution_rows(file_id) WHERE valid_to IS NULL;
+            CREATE INDEX IF NOT EXISTS idx_analysis_contribution_rows_closed
+                ON analysis_contribution_rows(valid_to) WHERE valid_to IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_unresolved_rows_source
+                ON unresolved_rows(source_file_id);",
+        )?;
+        Ok(())
+    }
+
     /// Compress every stored extraction that is still text and give every
     /// payload that has none its `entry_wiring_json`, one payload at a time.
     ///
@@ -801,6 +832,7 @@ impl Store {
             Self::migrate_to_v28(tx)?;
             Self::migrate_to_v29(tx)?;
             Self::migrate_to_v30(tx)?;
+            Self::migrate_to_v31(tx)?;
             // That rung drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -1228,6 +1260,11 @@ impl Store {
             Self::migrate_to_v30(conn)?;
             conn.execute("PRAGMA user_version = 30", [])?;
             version = 30;
+        }
+        if version == 30 {
+            Self::migrate_to_v31(conn)?;
+            conn.execute("PRAGMA user_version = 31", [])?;
+            version = 31;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

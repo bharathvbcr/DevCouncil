@@ -160,7 +160,7 @@ pub(super) fn keyed_ledger_sql(
                             ORDER BY p.path, u.source_symbol, u.unresolved_id
                         ) AS rn
                  FROM unresolved_rows u
-                 JOIN paths p            ON p.id = u.source_file_id
+                 CROSS JOIN paths p      ON p.id = u.source_file_id
                  JOIN unresolved_texts c ON c.id = u.classification_id
                  WHERE {key_filter}
                    AND u.valid_from <= ?

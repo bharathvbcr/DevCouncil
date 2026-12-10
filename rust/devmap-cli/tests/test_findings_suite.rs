@@ -317,6 +317,7 @@ fn b3_measure_one_file_edit(n: usize) -> B3WriteSet {
                     discovery_refusals: None,
                     over_limit: None,
                     verify_every_row: false,
+                    ..GenerationWriteOpts::default()
                 },
             )
             .unwrap();

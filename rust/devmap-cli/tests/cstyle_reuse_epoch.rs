@@ -210,7 +210,11 @@ fn stage_store(label: &str, older_extractor: bool) -> ScratchDir {
     let legacy = state.join("resolution-reuse-1");
     let current = state.join(devmap_resolve::resolver::resolution_reuse_dir_name());
     if current != legacy {
-        std::fs::rename(&current, &legacy).unwrap();
+        if current.exists() {
+            std::fs::rename(&current, &legacy).unwrap();
+        } else {
+            std::fs::create_dir_all(&legacy).unwrap();
+        }
     }
     let stale = serde_json::to_value(ResolvedEdge::resolved(
         "java/Cls.java".into(),

@@ -46,6 +46,7 @@ fn build_repo(root: &Path, files: &[(&str, &str)]) {
                 discovery_refusals: None,
                 over_limit: None,
                 verify_every_row: false,
+                ..GenerationWriteOpts::default()
             },
         )
         .unwrap();

@@ -1102,6 +1102,7 @@ fn test_incremental_store() -> anyhow::Result<()> {
         discovery_refusals: None,
         over_limit: None,
         verify_every_row: false,
+        ..GenerationWriteOpts::default()
     };
 
     let gen2 = store.save_generation_with_opts(&exts2, &resolution2, &analysis2, opts)?;

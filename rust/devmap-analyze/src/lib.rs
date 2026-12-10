@@ -1,5 +1,6 @@
 pub mod clones;
 pub mod clustering;
+pub mod contributions;
 pub mod dead_clusters;
 pub mod dead_tier;
 pub mod graph_intel;
@@ -24,6 +25,11 @@ pub use clones::{
     path_is_under, CloneCandidate, CloneCoverage, CloneGroup, CloneKind, CloneMember, CloneSummary,
 };
 pub use clustering::{detect_communities, CommunityDetection};
+pub use contributions::{
+    analyze_from_contributions, build_contributions_from_resolution, build_file_contribution,
+    strip_extraction_for_analysis, AmbiguousSiteEvidence, FileAnalysisContribution,
+    UnresolvedSiteEvidence,
+};
 pub use dead_clusters::{
     dead_clusters, DeadClusterReport, DeadClusterScan, DEAD_CLUSTER_CAP, DEAD_CLUSTER_CONFIDENCE,
     DEAD_CLUSTER_MEMBER_CAP, DEAD_CLUSTER_QUALIFIED_CONFIDENCE,

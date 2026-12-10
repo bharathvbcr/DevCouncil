@@ -2159,7 +2159,7 @@ pub(crate) fn unresolved_namesake_names(resolution: &ResolutionResult) -> HashSe
 /// The one predicate for "this ledger row may be a call to a symbol of its
 /// name", shared by the veto and by the site evidence an unconfirmed row
 /// carries — so the count a reader sees is the count that demoted the row.
-fn is_namesake_veto_row(row: &UnresolvedReference) -> bool {
+pub(crate) fn is_namesake_veto_row(row: &UnresolvedReference) -> bool {
     matches!(
         row.kind,
         UnresolvedKind::Call | UnresolvedKind::Reference | UnresolvedKind::Route
@@ -2183,7 +2183,7 @@ fn is_namesake_veto_row(row: &UnresolvedReference) -> bool {
 ///
 /// Shared by the liveness join and the site evidence, so an edge counted as an
 /// ambiguous caller is exactly an edge that made the row `only_ambiguous_callers`.
-fn is_ambiguous_edge(edge: &ResolvedEdge) -> bool {
+pub(crate) fn is_ambiguous_edge(edge: &ResolvedEdge) -> bool {
     !matches!(
         edge.edge_kind,
         EdgeKind::Contains | EdgeKind::Defines | EdgeKind::MemberOf
@@ -2537,7 +2537,7 @@ fn attach_site_evidence(
 
 /// The byte offset of the first site in `enclosing` that names `callee`: a
 /// call, else a reference, else the enclosing symbol's own start.
-fn site_byte(ext: &Extraction, enclosing: &str, callee: &str) -> Option<u32> {
+pub(crate) fn site_byte(ext: &Extraction, enclosing: &str, callee: &str) -> Option<u32> {
     let call = ext
         .calls
         .iter()
@@ -3169,7 +3169,7 @@ type CallIndex = (HashSet<(String, String)>, HashSet<(String, String)>);
 /// symbol nothing calls. Doing the same for `called_symbols` would silently
 /// exempt every same-named method in the file, which is a different and much
 /// worse trade.
-fn record_ambiguous(set: &mut HashSet<(String, String)>, file: &str, symbol: &str) {
+pub(crate) fn record_ambiguous(set: &mut HashSet<(String, String)>, file: &str, symbol: &str) {
     set.insert((file.to_string(), symbol.to_string()));
     if let Some(short_name) = symbol.rsplit("::").next() {
         set.insert((file.to_string(), short_name.to_string()));
@@ -3191,6 +3191,21 @@ fn ambiguous_ledger_rows(
     resolution: &ResolutionResult,
 ) -> impl Iterator<Item = (&UnresolvedReference, &[(String, String)])> {
     resolution.unresolved.iter().filter_map(|row| {
+        if row.kind != UnresolvedKind::Call {
+            return None;
+        }
+        match &row.resolution {
+            Resolution::AmbiguousGlobal { candidates, .. }
+            | Resolution::CappedGlobal { candidates, .. } => Some((row, &candidates[..])),
+            _ => None,
+        }
+    })
+}
+
+pub(crate) fn ambiguous_ledger_rows_slice<'a>(
+    rows: &'a [&'a UnresolvedReference],
+) -> impl Iterator<Item = (&'a UnresolvedReference, &'a [(String, String)])> {
+    rows.iter().copied().filter_map(|row| {
         if row.kind != UnresolvedKind::Call {
             return None;
         }
@@ -3365,6 +3380,22 @@ fn symbol_exemption_index(
     // interface method is a call, so the heritage exemption would spare every
     // conformer and the `reached_by_dispatch` verdict would never run.
     let dispatch_only = dispatch_only_symbols(resolution);
+    symbol_exemption_index_from_maps(
+        extractions,
+        &supertypes,
+        &dispatch_only,
+        called,
+        ambiguous,
+    )
+}
+
+fn symbol_exemption_index_from_maps(
+    extractions: &[Extraction],
+    supertypes: &HashMap<(&str, &str), Vec<(&str, &str)>>,
+    dispatch_only: &HashSet<(String, String)>,
+    called: &HashSet<(String, String)>,
+    ambiguous: &HashSet<(String, String)>,
+) -> HashMap<(String, String), String> {
     let go_interface_specs = go_interface_specs_by_package(extractions);
     let c_header_exports = c_header_exported_names(extractions);
     let go_build_variants = go_build_variant_identities(extractions);
@@ -4158,6 +4189,385 @@ pub fn analyze_liveness_with_coverage(
             .iter()
             .map(|name| name.to_string())
             .collect(),
+    }
+}
+
+fn attach_site_evidence_from_contributions(
+    contributions: &[crate::contributions::FileAnalysisContribution],
+    reports: &mut [DeadSymbolReport],
+    pending: &[(usize, &str, &ExtractedSymbol)],
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut by_target: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (slot, (_, file, sym)) in pending.iter().enumerate() {
+        by_target
+            .entry((file, sym.qualified_name.as_str()))
+            .or_default()
+            .push(slot);
+        by_target
+            .entry((file, sym.name.as_str()))
+            .or_default()
+            .push(slot);
+        by_name.entry(sym.name.as_str()).or_default().push(slot);
+    }
+
+    // Per slot: (sites, Option<(path, enclosing, first_byte)>)
+    type ContributionSlot<'a> = (u32, Option<(&'a str, &'a str, Option<u32>)>);
+    let mut found: Vec<ContributionSlot<'_>> = vec![(0, None); pending.len()];
+
+    for c in contributions {
+        for ev in &c.ambiguous_evidence {
+            let short = ev
+                .target_symbol
+                .rsplit("::")
+                .next()
+                .unwrap_or(ev.target_symbol.as_str());
+            let member = short.rsplit('.').next().unwrap_or(short);
+            let mut slots: Vec<usize> = Vec::new();
+            for form in [ev.target_symbol.as_str(), short, member] {
+                if let Some(hit) = by_target.get(&(ev.target_file.as_str(), form)) {
+                    slots.extend(hit.iter().copied());
+                }
+            }
+            slots.sort_unstable();
+            slots.dedup();
+            for slot in slots {
+                let entry = &mut found[slot];
+                entry.0 = entry.0.saturating_add(ev.sites);
+                let candidate = (c.file_path.as_str(), ev.first_enclosing.as_str(), ev.first_byte);
+                if entry
+                    .1
+                    .is_none_or(|best| (candidate.0, candidate.1) < (best.0, best.1))
+                {
+                    entry.1 = Some(candidate);
+                }
+            }
+        }
+        for ev in &c.unresolved_evidence {
+            let Some(slots) = by_name.get(ev.callee_name.as_str()) else {
+                continue;
+            };
+            for &slot in slots {
+                let entry = &mut found[slot];
+                entry.0 = entry.0.saturating_add(ev.sites);
+                let candidate = (c.file_path.as_str(), ev.first_enclosing.as_str(), ev.first_byte);
+                if entry
+                    .1
+                    .is_none_or(|best| (candidate.0, candidate.1) < (best.0, best.1))
+                {
+                    entry.1 = Some(candidate);
+                }
+            }
+        }
+    }
+
+    for (slot, (index, _, _)) in pending.iter().enumerate() {
+        let (sites, first) = found[slot];
+        let Some(report) = reports.get_mut(*index) else {
+            continue;
+        };
+        report.evidence = Some(DeadEvidence {
+            sites,
+            first_path: first.map(|(path, _, _)| path.to_string()),
+            first_byte: first.and_then(|(_, _, byte)| byte),
+            first_line: None,
+        });
+    }
+}
+
+pub(crate) fn analyze_liveness_from_summary(
+    extractions: &[Extraction],
+    summary: &crate::contributions::MergedGraphSummary<'_>,
+    discovery: DiscoveryCoverage,
+) -> LivenessOutcome {
+    let mut coverage = extraction_coverage(extractions);
+    coverage.discovery_refused_files = discovery.charged();
+    for (_, language) in discovery.charged_over_limit() {
+        coverage.over_limit_files += 1;
+        *coverage
+            .blind_by_language
+            .entry(language.to_string())
+            .or_default() += 1;
+    }
+
+    let called_symbols = &summary.called_symbols;
+    let ambiguous_symbols = &summary.ambiguous_symbols;
+    let dispatch_only = &summary.dispatch_only;
+    let supertypes = &summary.supertypes;
+    let unresolved_names = &summary.unresolved_names;
+
+    let exemptions = symbol_exemption_index_from_maps(
+        extractions,
+        supertypes,
+        dispatch_only,
+        called_symbols,
+        ambiguous_symbols,
+    );
+    let exempt_names: std::collections::BTreeSet<String> = exemptions
+        .keys()
+        .map(|(_, qualified_name)| qualified_name.clone())
+        .collect();
+
+    let mut reports = Vec::new();
+    let mut pending: Vec<(usize, &str, &ExtractedSymbol)> = Vec::new();
+    let scopes = manifest_scopes(extractions);
+    let external_bases = external_supertypes(extractions, supertypes);
+
+    for ext in extractions {
+        let is_parse_failed = matches!(
+            ext.parse_outcome,
+            ParseOutcome::Failed { .. }
+                | ParseOutcome::Fallback { .. }
+                | ParseOutcome::Skipped { .. }
+        );
+        let file_is_call_blind = ext.is_call_blind();
+        let own_file_note = charged_partial_note(ext);
+
+        let cap = |confidence: f32| {
+            if file_is_call_blind {
+                coverage.cap_call_blind_file_for(ext.code_language(), confidence)
+            } else {
+                coverage.cap_for(ext.code_language(), confidence)
+            }
+        };
+
+        let file_wiring: Vec<_> = ext
+            .wiring
+            .iter()
+            .filter(|w| w.target_symbol == ext.file_path)
+            .collect();
+
+        let exempting_wiring = file_wiring.iter().copied().find(|w| {
+            (w.kind == WiringKind::ScriptEntry
+                && script_entry_exempts_its_symbols(ext.language.as_str()))
+                || matches!(
+                    w.kind,
+                    WiringKind::Vendored
+                        | WiringKind::TestFile
+                        | WiringKind::Fixture
+                        | WiringKind::GeneratedFile
+                        | WiringKind::StructuralExempt
+                        | WiringKind::FrameworkDecorator
+                        | WiringKind::Launcher
+                        | WiringKind::ReExportPackage
+                        | WiringKind::AllowUnwired
+                )
+        });
+        let is_file_exempt = is_parse_failed
+            || matches!(ext.file_liveness(), FileLiveness::NotCode { .. })
+            || exempting_wiring.is_some();
+        let script_callable_claim = file_wiring.iter().copied().find(|w| {
+            w.kind == WiringKind::ScriptEntry
+                && script_entry_exempts_callables(ext.language.as_str())
+        });
+
+        let file_reason = if matches!(ext.parse_outcome, ParseOutcome::Fallback { .. }) {
+            Some(
+                "Declarations recovered by pattern, no call extraction — \
+                 excluded from dead code candidates"
+                    .to_string(),
+            )
+        } else if let ParseOutcome::Skipped { reason } = &ext.parse_outcome {
+            Some(format!("{reason} — excluded from dead code candidates"))
+        } else if is_parse_failed {
+            Some("Parse failed — excluded from dead code candidates".to_string())
+        } else {
+            exempting_wiring.map(|w| w.details.clone())
+        };
+
+        let file_names: BTreeSet<&str> = ext
+            .symbols
+            .iter()
+            .map(|symbol| symbol.qualified_name.as_str())
+            .collect();
+        let mut overlaps_by_identity: HashMap<&str, bool> = HashMap::new();
+        for sym in &ext.symbols {
+            let overlaps = match &ext.parse_outcome {
+                ParseOutcome::Partial { error_ranges, .. } => error_ranges.iter().any(|range| {
+                    sym.span.start_byte < range.end_byte && range.start_byte < sym.span.end_byte
+                }),
+                ParseOutcome::Clean
+                | ParseOutcome::Failed { .. }
+                | ParseOutcome::Fallback { .. }
+                | ParseOutcome::Skipped { .. } => false,
+            };
+            let identity = cfg_canonical(sym.qualified_name.as_str(), &file_names);
+            *overlaps_by_identity.entry(identity).or_default() |= overlaps;
+        }
+        let mut reported: HashSet<&str> = HashSet::new();
+
+        for sym in &ext.symbols {
+            if is_never_dead_candidate(sym.kind) || sym.name.starts_with('_') {
+                continue;
+            }
+            let identity = cfg_canonical(sym.qualified_name.as_str(), &file_names);
+            if identity != sym.qualified_name.as_str() {
+                continue;
+            }
+            if !reported.insert(identity) {
+                continue;
+            }
+
+            let is_called = called_symbols.contains(&(ext.file_path.clone(), sym.name.clone()))
+                || called_symbols.contains(&(ext.file_path.clone(), sym.qualified_name.clone()));
+            let is_ambiguously_called = ambiguous_symbols
+                .contains(&(ext.file_path.clone(), sym.name.clone()))
+                || ambiguous_symbols.contains(&(ext.file_path.clone(), sym.qualified_name.clone()));
+
+            let overlaps_parse_error = overlaps_by_identity
+                .get(sym.qualified_name.as_str())
+                .copied()
+                .unwrap_or(false);
+
+            let is_exported = sym.is_exported;
+            let symbol_exemption: Option<&str> = exemptions
+                .get(&(ext.file_path.clone(), sym.qualified_name.clone()))
+                .map(String::as_str);
+
+            let script_spared = script_callable_claim.is_some() && sym.kind != SymbolKind::Variable;
+            let unspared = !is_file_exempt
+                && !script_spared
+                && symbol_exemption.is_none()
+                && !overlaps_parse_error;
+            let identity = dead_symbol_identity(sym, &ext.file_path);
+            let language = ext.code_language();
+            let dispatch_reason = (!is_called && !is_exported && unspared)
+                .then(|| {
+                    unconfirmed_dispatch_reason(ext, sym, &identity, supertypes, &external_bases)
+                })
+                .flatten();
+
+            if !is_called && is_ambiguously_called && !is_exported && unspared {
+                pending.push((reports.len(), ext.file_path.as_str(), sym));
+                reports.push(DeadSymbolReport {
+                    symbol_name: identity,
+                    file_path: ext.file_path.clone(),
+                    confidence: cap(0.4),
+                    is_exempt: false,
+                    exemption_reason: Some(
+                        if dispatch_only
+                            .contains(&(ext.file_path.clone(), sym.qualified_name.clone()))
+                            || dispatch_only.contains(&(ext.file_path.clone(), sym.name.clone()))
+                        {
+                            REACHED_BY_DISPATCH
+                        } else {
+                            "only_ambiguous_callers"
+                        }
+                        .to_string(),
+                    ),
+                    evidence: Some(DeadEvidence::none()),
+                });
+            } else if !is_called
+                && !is_exported
+                && unspared
+                && unresolved_names.contains(sym.name.as_str())
+            {
+                pending.push((reports.len(), ext.file_path.as_str(), sym));
+                reports.push(DeadSymbolReport {
+                    symbol_name: identity,
+                    file_path: ext.file_path.clone(),
+                    confidence: cap(0.4),
+                    is_exempt: false,
+                    exemption_reason: Some(UNRESOLVED_NAMESAKE_REASON.to_string()),
+                    evidence: Some(DeadEvidence::none()),
+                });
+            } else if let Some(reason) = dispatch_reason {
+                pending.push((reports.len(), ext.file_path.as_str(), sym));
+                reports.push(DeadSymbolReport {
+                    symbol_name: identity,
+                    file_path: ext.file_path.clone(),
+                    confidence: cap(0.4),
+                    is_exempt: false,
+                    exemption_reason: Some(reason),
+                    evidence: Some(DeadEvidence::none()),
+                });
+            } else if !is_called && !is_exported && unspared {
+                let confidence = cap(0.9);
+                if confidence > HIGHEST_DEGRADED_CONFIDENCE && !confident_tier_eligible(language) {
+                    reports.push(DeadSymbolReport {
+                        symbol_name: identity,
+                        file_path: ext.file_path.clone(),
+                        confidence: UNPROVEN_TIER_CONFIDENCE,
+                        is_exempt: false,
+                        exemption_reason: Some(with_file_note(
+                            confident_tier_unproven_reason(language),
+                            &own_file_note,
+                        )),
+                        evidence: Some(DeadEvidence::none()),
+                    });
+                } else {
+                    reports.push(DeadSymbolReport {
+                        symbol_name: identity,
+                        file_path: ext.file_path.clone(),
+                        confidence,
+                        is_exempt: false,
+                        exemption_reason: if file_is_call_blind {
+                            Some(CALL_BLIND_REASON.to_string())
+                        } else if coverage.is_complete_for(language) {
+                            None
+                        } else {
+                            Some(with_file_note(
+                                COVERAGE_LOSS_REASON.to_string(),
+                                &own_file_note,
+                            ))
+                        },
+                        evidence: None,
+                    });
+                }
+            } else if let Some(proof) = (!is_called && is_exported && unspared)
+                .then(|| module_private_proof(ext, sym, &scopes, &external_bases, supertypes))
+                .flatten()
+            {
+                pending.push((reports.len(), ext.file_path.as_str(), sym));
+                reports.push(DeadSymbolReport {
+                    symbol_name: identity,
+                    file_path: ext.file_path.clone(),
+                    confidence: cap(UNPROVEN_TIER_CONFIDENCE),
+                    is_exempt: false,
+                    exemption_reason: Some(exported_unreferenced_reason(proof)),
+                    evidence: Some(DeadEvidence::none()),
+                });
+            } else if !is_called {
+                reports.push(DeadSymbolReport {
+                    symbol_name: identity,
+                    file_path: ext.file_path.clone(),
+                    confidence: 0.3,
+                    is_exempt: true,
+                    exemption_reason: if overlaps_parse_error {
+                        Some("Symbol overlaps a tree-sitter parse error".to_string())
+                    } else {
+                        symbol_exemption
+                            .map(str::to_string)
+                            .or_else(|| file_reason.clone())
+                            .or_else(|| {
+                                script_callable_claim
+                                    .filter(|_| script_spared)
+                                    .map(|w| w.details.clone())
+                            })
+                            .or_else(|| {
+                                Some(if is_exported {
+                                    EXPORTED_NOT_EXAMINED_REASON.to_string()
+                                } else {
+                                    FILE_EXEMPT_REASON.to_string()
+                                })
+                            })
+                    },
+                    evidence: None,
+                });
+            }
+        }
+    }
+
+    attach_site_evidence_from_contributions(summary.contributions, &mut reports, &pending);
+
+    LivenessOutcome {
+        reports,
+        coverage,
+        exempt_names,
+        unresolved_names: unresolved_names.clone(),
     }
 }
 

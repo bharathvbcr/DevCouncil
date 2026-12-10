@@ -759,28 +759,37 @@ impl Store {
         &self,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Vec<Extraction>>> {
-        let conn = lock_conn(&self.conn)?;
-        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
-            return Ok(Some(Vec::new()));
+        let raw_rows: Vec<(crate::payload_codec::StoredDocument, String)> = {
+            let conn = lock_conn(&self.conn)?;
+            let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+                return Ok(Some(Vec::new()));
+            };
+            let mut stmt = snapshot.prepare(
+                "SELECT f.extraction_json, p.path
+                 FROM generation_files f
+                 JOIN paths p ON p.id = f.file_id
+                 WHERE f.generation_id = ?1
+                 ORDER BY p.path",
+            )?;
+            let mut rows = stmt.query(params![gen])?;
+            let mut collected = Vec::new();
+            while let Some(row) = rows.next()? {
+                if stop() {
+                    return Ok(None);
+                }
+                let path: String = row.get(1)?;
+                let doc = crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, &path)?;
+                collected.push((doc, path));
+            }
+            collected
         };
-        let mut stmt = snapshot.prepare(
-            "SELECT f.extraction_json, p.path
-             FROM generation_files f
-             JOIN paths p ON p.id = f.file_id
-             WHERE f.generation_id = ?1
-             ORDER BY p.path",
-        )?;
-        let rows = stmt.query_map(params![gen], |row| {
-            let path: String = row.get(1)?;
-            let json = crate::payload_codec::decode_value(row.get_ref(0)?, &path)?.into_owned();
-            Ok((json, path))
-        })?;
-        let mut extractions = Vec::new();
-        for row in rows {
+        // SQLite connection lock is released before zstd decompression and JSON parsing.
+        let mut extractions = Vec::with_capacity(raw_rows.len());
+        for (doc, path) in raw_rows {
             if stop() {
                 return Ok(None);
             }
-            let (json, path) = row?;
+            let json = doc.into_json(&path)?;
             let extraction = serde_json::from_str(&json).map_err(|error| {
                 refusal(format!("stored extraction for {path} is invalid: {error}"))
             })?;
@@ -800,27 +809,313 @@ impl Store {
     /// is an addition, which is true but worth saying out loud rather than
     /// presenting as a diff against known content.
     pub fn latest_extraction_for_path(&self, path: &str) -> Result<Option<Extraction>> {
-        let conn = lock_conn(&self.conn)?;
-        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+        let doc: Option<crate::payload_codec::StoredDocument> = {
+            let conn = lock_conn(&self.conn)?;
+            let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+                return Ok(None);
+            };
+            snapshot
+                .query_row(
+                    "SELECT f.extraction_json
+                     FROM generation_files f
+                     JOIN paths p ON p.id = f.file_id
+                     WHERE f.generation_id = ?1 AND p.path = ?2",
+                    params![gen, path],
+                    |row| crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, path),
+                )
+                .optional()?
+        };
+        // SQLite connection lock is released before zstd decompression and JSON parsing.
+        let Some(doc) = doc else {
             return Ok(None);
         };
-        let json: Option<String> = snapshot
-            .query_row(
-                "SELECT f.extraction_json
-                 FROM generation_files f
-                 JOIN paths p ON p.id = f.file_id
-                 WHERE f.generation_id = ?1 AND p.path = ?2",
-                params![gen, path],
-                |row| Ok(crate::payload_codec::decode_value(row.get_ref(0)?, path)?.into_owned()),
-            )
-            .optional()?;
-        let Some(json) = json else {
-            return Ok(None);
-        };
+        let json = doc.into_json(path)?;
         let extraction = serde_json::from_str(&json).map_err(|error| {
             refusal(format!("stored extraction for {path} is invalid: {error}"))
         })?;
         Ok(Some(extraction))
+    }
+
+    /// Batch-fetch stored extractions for `paths` from the latest generation.
+    ///
+    /// Releases `lock_conn` before zstd decompression and JSON deserialization,
+    /// decoding the fetched payloads in parallel with `rayon`.
+    pub fn latest_extractions_for_paths(&self, paths: &[String]) -> Result<Vec<Extraction>> {
+        use rayon::prelude::*;
+
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let raw_rows: Vec<(crate::payload_codec::StoredDocument, String)> = {
+            let conn = lock_conn(&self.conn)?;
+            let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+                return Ok(Vec::new());
+            };
+            let mut collected = Vec::with_capacity(paths.len());
+            for chunk in paths.chunks(500) {
+                let placeholders = (0..chunk.len())
+                    .map(|i| format!("?{}", i + 2))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT f.extraction_json, p.path
+                     FROM generation_files f
+                     JOIN paths p ON p.id = f.file_id
+                     WHERE f.generation_id = ?1 AND p.path IN ({placeholders})"
+                );
+                let mut stmt = snapshot.prepare(&sql)?;
+                let mut bind_params: Vec<&dyn rusqlite::ToSql> =
+                    Vec::with_capacity(1 + chunk.len());
+                bind_params.push(&gen);
+                for p in chunk {
+                    bind_params.push(p);
+                }
+                let mut rows = stmt.query(bind_params.as_slice())?;
+                while let Some(row) = rows.next()? {
+                    let path: String = row.get(1)?;
+                    let doc =
+                        crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, &path)?;
+                    collected.push((doc, path));
+                }
+            }
+            collected
+        };
+        let mut extractions: Vec<Extraction> = raw_rows
+            .into_par_iter()
+            .map(|(doc, path)| {
+                let json = doc.into_json(&path)?;
+                serde_json::from_str::<Extraction>(&json).map_err(|error| {
+                    refusal(format!("stored extraction for {path} is invalid: {error}"))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        extractions.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+        Ok(extractions)
+    }
+
+    /// Fetch lightweight `ExtractionIndexStub`s for all files in the latest
+    /// generation whose path is not in `exclude`.
+    ///
+    /// Returns `Ok(None)` if there is no latest generation or if any unchanged
+    /// file lacks a stored `file_payloads.index_stub_json` (e.g. a store
+    /// migrated from v30 prior to its first v31 full build), signalling the
+    /// caller to fall back cleanly to full resolution.
+    ///
+    /// Releases `lock_conn` before zstd decompression and JSON deserialization.
+    pub fn latest_index_stubs_excluding(
+        &self,
+        exclude: &std::collections::HashSet<String>,
+    ) -> Result<Option<Vec<devmap_extract::model::ExtractionIndexStub>>> {
+        use rayon::prelude::*;
+
+        let raw_rows: Option<Vec<(String, Vec<u8>)>> = {
+            let conn = lock_conn(&self.conn)?;
+            let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+                return Ok(None);
+            };
+            let mut stmt = snapshot.prepare(
+                "SELECT p.path, fp.index_stub_json
+                 FROM file_rows fr
+                 JOIN file_payloads fp ON fp.payload_id = fr.payload_id
+                 JOIN paths p ON p.id = fr.file_id
+                 WHERE fr.valid_from <= ?1 AND (fr.valid_to IS NULL OR fr.valid_to > ?1)
+                 ORDER BY p.path",
+            )?;
+            let mut rows = stmt.query(params![gen])?;
+            let mut collected = Vec::new();
+            let mut missing_stub = false;
+            while let Some(row) = rows.next()? {
+                let path: String = row.get(0)?;
+                if exclude.contains(&path) {
+                    continue;
+                }
+                let stub_blob: Option<Vec<u8>> = row.get(1)?;
+                match stub_blob {
+                    Some(blob) => collected.push((path, blob)),
+                    None => {
+                        missing_stub = true;
+                        break;
+                    }
+                }
+            }
+            if missing_stub {
+                None
+            } else {
+                Some(collected)
+            }
+        };
+        let Some(raw_rows) = raw_rows else {
+            return Ok(None);
+        };
+        let stubs: Vec<devmap_extract::model::ExtractionIndexStub> = raw_rows
+            .into_par_iter()
+            .map(|(path, blob)| {
+                let json = crate::payload_codec::inflate_document(&blob, &path)?;
+                serde_json::from_str::<devmap_extract::model::ExtractionIndexStub>(&json).map_err(
+                    |error| refusal(format!("stored index stub for {path} is invalid: {error}")),
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(stubs))
+    }
+
+    /// Fetch stored `FileAnalysisContribution`s for all files in the latest
+    /// generation whose path is not in `exclude`.
+    ///
+    /// Returns `Ok(None)` if there is no latest generation or if any unchanged
+    /// file lacks a live `analysis_contribution_rows` entry, signalling the
+    /// caller to fall back cleanly to full resolution.
+    ///
+    /// Releases `lock_conn` before zstd decompression and JSON deserialization.
+    pub fn latest_analysis_contributions_excluding(
+        &self,
+        exclude: &std::collections::HashSet<String>,
+    ) -> Result<Option<Vec<devmap_analyze::FileAnalysisContribution>>> {
+        use rayon::prelude::*;
+
+        let raw_rows: Option<Vec<(String, Vec<u8>)>> = {
+            let conn = lock_conn(&self.conn)?;
+            let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+                return Ok(None);
+            };
+            let mut stmt = snapshot.prepare(
+                "SELECT p.path, acr.contribution_json
+                 FROM file_rows fr
+                 JOIN paths p ON p.id = fr.file_id
+                 LEFT JOIN analysis_contribution_rows acr
+                   ON acr.file_id = fr.file_id
+                  AND acr.valid_from <= ?1
+                  AND (acr.valid_to IS NULL OR acr.valid_to > ?1)
+                 WHERE fr.valid_from <= ?1 AND (fr.valid_to IS NULL OR fr.valid_to > ?1)
+                 ORDER BY p.path",
+            )?;
+            let mut rows = stmt.query(params![gen])?;
+            let mut collected = Vec::new();
+            let mut missing_contribution = false;
+            while let Some(row) = rows.next()? {
+                let path: String = row.get(0)?;
+                if exclude.contains(&path) {
+                    continue;
+                }
+                let blob: Option<Vec<u8>> = row.get(1)?;
+                match blob {
+                    Some(blob) => collected.push((path, blob)),
+                    None => {
+                        missing_contribution = true;
+                        break;
+                    }
+                }
+            }
+            if missing_contribution {
+                None
+            } else {
+                Some(collected)
+            }
+        };
+        let Some(raw_rows) = raw_rows else {
+            return Ok(None);
+        };
+        let contributions: Vec<devmap_analyze::FileAnalysisContribution> = raw_rows
+            .into_par_iter()
+            .map(|(path, blob)| {
+                let json = crate::payload_codec::inflate_document(&blob, &path)?;
+                serde_json::from_str::<devmap_analyze::FileAnalysisContribution>(&json).map_err(
+                    |error| {
+                        refusal(format!(
+                            "stored analysis contribution for {path} is invalid: {error}"
+                        ))
+                    },
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(contributions))
+    }
+
+    /// Returns `true` when the count of live `edge_rows` (`valid_to IS NULL`)
+    /// equals `total_edges` recorded in the latest generation's `analysis_json`
+    /// (or when there is no generation yet). A mismatch indicates externally
+    /// modified or drifted edge rows, so callers must fall back to a full
+    /// rewrite instead of splicing onto the previous generation.
+    pub fn live_edge_count_matches_latest_analysis(&self) -> Result<bool> {
+        let conn = lock_conn(&self.conn)?;
+        let expected: Option<i64> = conn
+            .query_row(
+                "SELECT CAST(json_extract(analysis_json, '$.total_edges') AS INTEGER)
+                 FROM generations
+                 ORDER BY id DESC
+                 LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(expected) = expected else {
+            return Ok(true);
+        };
+        let actual: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM edge_rows WHERE valid_to IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(actual == expected)
+    }
+
+    /// The `generations.resolution_budget_json` recorded on the latest generation,
+    /// if any.
+    pub fn latest_resolution_budget_json(&self) -> Result<Option<String>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(None);
+        };
+        let budget: Option<String> = snapshot
+            .query_row(
+                "SELECT resolution_budget_json FROM generations WHERE id = ?1",
+                params![gen],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(budget)
+    }
+
+    /// Distinct source file paths in the latest generation that have at least
+    /// one live edge whose target file is in `target_paths`.
+    ///
+    /// Uses `idx_edge_rows_target` so the lookup is O(|incoming edges to target_paths|).
+    pub fn latest_incoming_edge_source_files(&self, target_paths: &[String]) -> Result<Vec<String>> {
+        if target_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(Vec::new());
+        };
+        let mut sources = std::collections::BTreeSet::new();
+        for chunk in target_paths.chunks(500) {
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT DISTINCT sp.path
+                 FROM edge_rows e
+                 JOIN paths tp ON tp.id = e.target_file_id
+                 JOIN paths sp ON sp.id = e.source_file_id
+                 WHERE e.valid_from <= ?1 AND (e.valid_to IS NULL OR e.valid_to > ?1)
+                   AND tp.path IN ({placeholders})"
+            );
+            let mut stmt = snapshot.prepare(&sql)?;
+            let mut bind_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + chunk.len());
+            bind_params.push(&gen);
+            for p in chunk {
+                bind_params.push(p);
+            }
+            let mut rows = stmt.query(bind_params.as_slice())?;
+            while let Some(row) = rows.next()? {
+                sources.insert(row.get::<_, String>(0)?);
+            }
+        }
+        Ok(sources.into_iter().collect())
     }
 
     /// Call edges whose *target* is one of `names`, excluding those originating
