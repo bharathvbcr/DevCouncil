@@ -33,7 +33,6 @@ func isCLIStatusOnly(ctx context.Context) bool {
 
 var (
 	errWarmUnsupported = errors.New("devmap binary does not speak MCP over stdio")
-	errWarmFallbackCLI = errors.New("fallback to CLI invocation")
 )
 
 const (
@@ -635,9 +634,6 @@ func (c *Client) decodeWarmMCP(ctx context.Context, into any, timeout time.Durat
 		if callErr == nil {
 			return true, nil
 		}
-		if errors.Is(callErr, errWarmFallbackCLI) {
-			return false, nil
-		}
 		if retry && attempt == 0 {
 			c.dropWarmSession(sess)
 			continue
@@ -706,16 +702,8 @@ func (c *Client) dropWarmSession(target *mcpSession) {
 	}
 }
 
-func (c *Client) mapWarmToolArgs(ctx context.Context, args []string) (string, map[string]any, bool) {
+func (c *Client) mapWarmToolArgs(_ context.Context, args []string) (string, map[string]any, bool) {
 	switch args[0] {
-	case "status":
-		if len(args) != 1 || isCLIStatusOnly(ctx) {
-			return "", nil, false
-		}
-		return "devmap_status", map[string]any{
-			"repo_path": c.Root,
-		}, true
-
 	case "search":
 		// Expected CLI shape: ["search", "--budget", "<N>", "--", "<query>"]
 		if len(args) != 5 || args[1] != "--budget" || args[3] != "--" {
@@ -1001,9 +989,6 @@ func (c *Client) callWarmTool(
 		if strings.Contains(msg, "binary_replaced:") {
 			return true, fmt.Errorf("devmap %s detected binary replacement: %s", cliCmd, msg)
 		}
-		if cliCmd == "status" && strings.Contains(msg, "no DevMap store found") {
-			return false, errWarmFallbackCLI
-		}
 		return false, fmt.Errorf("devmap %s failed: %s", cliCmd, msg)
 	}
 
@@ -1036,9 +1021,6 @@ func (c *Client) callWarmTool(
 
 	if err := json.Unmarshal(bytes.TrimSpace(callRes.StructuredContent), into); err != nil {
 		return false, fmt.Errorf("devmap %s returned unparseable output: %w", cliCmd, err)
-	}
-	if st, ok := into.(*Status); ok && st.DBPath == "" && attribution.Repository.Store != "" {
-		st.DBPath = attribution.Repository.Store
 	}
 	return false, nil
 }
