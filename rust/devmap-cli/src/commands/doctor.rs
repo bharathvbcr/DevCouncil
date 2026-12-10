@@ -6,7 +6,7 @@ use devmap_store::Store;
 use crate::agents;
 use crate::cli::Cli;
 use crate::installation::{
-    binaries_skew_warning, build_identity_json, duplicate_mcp_registration_warning,
+    binaries_skew_warning, build_identity_json, duplicate_registration_message,
     host_command_defect_warning, inventory_devmap_binaries, mcp_registration_inventory,
     missing_binary_warning, plugin_cleanup_note, plugin_warning, post_tool_use_matcher_warning,
     profile_hooks_warning, stale_server_warning, stray_state_warning,
@@ -35,13 +35,16 @@ fn doctor_report(
     root: &std::path::Path,
 ) -> anyhow::Result<serde_json::Value> {
     let schema_version = Store::stored_schema_version(db)?;
+    let abs_root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
     let state_dir = devmap_extract::paths::state_dir(root);
     // Read-only: this handler already refuses to create a store, on the
     // grounds that a usability probe must not write into a tree it may not
     // own. Leaving a memo behind would be the same write by another name.
     let mut digests = crate::digest_cache::BinaryDigests::open_read_only(Some(&state_dir));
-    let binaries = inventory_devmap_binaries(&mut digests)?;
+    let binaries = inventory_devmap_binaries(&abs_root, &mut digests)?;
     let skew = binaries_skew_warning(&binaries);
+    let mcp_registrations = mcp_registration_inventory(&abs_root);
+    let duplicate_mcp = duplicate_registration_message(&mcp_registrations);
     let mismatches = doctor_edge_confidence_mismatches(db, schema_version);
     let mut report = serde_json::json!({
         // `null` when nothing was measured; the warning then says why.
@@ -57,22 +60,20 @@ fn doctor_report(
         "binaries": binaries,
         "binary_skew_warning": skew,
         "missing_binary_warning": missing_binary_warning(&binaries),
-        "host_command_defect_warning": host_command_defect_warning(
-            &std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf()),
-        ),
-        "duplicate_mcp_registration_warning": duplicate_mcp_registration_warning(),
+        "host_command_defect_warning": host_command_defect_warning(&abs_root),
+        "duplicate_mcp_registration_warning": duplicate_mcp,
         "stray_state_warning": stray_state_warning(),
         "skills_receipt_warning": skills_receipt_warning(root),
         "plugin_warning": plugin_warning(),
         "plugin_cleanup_note": plugin_cleanup_note(),
-        "profile_hooks_warning": profile_hooks_warning(&std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf())),
-        "post_tool_use_matcher_warning": post_tool_use_matcher_warning(&std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf())),
+        "profile_hooks_warning": profile_hooks_warning(&abs_root),
+        "post_tool_use_matcher_warning": post_tool_use_matcher_warning(&abs_root),
         "stale_server_warning": stale_server_warning(root),
         "hooks_marker_dir_warning": crate::hook::marker_dir_refusal(
             &crate::hook::canonicalize_existing(root).unwrap_or_else(|_| root.to_path_buf()),
         ),
         "session_log_warning": devmap_serve::session_log::live_log_cap_warning(db),
-        "mcp_registrations": mcp_registration_inventory(),
+        "mcp_registrations": mcp_registrations,
         "git": git_report(root),
     });
     extend_agent_tools(&mut report, root);

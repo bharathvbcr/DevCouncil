@@ -85,6 +85,8 @@ mod dependencies_close_attack;
 mod discovery_refusal_is_coverage_loss;
 mod doc_drift_reports_stale_references;
 mod doctor_gaps;
+#[cfg(unix)]
+mod doctor_host_registry_and_root;
 mod doctor_reports_edge_confidence;
 mod every_command_is_in_the_presentation_stress;
 mod every_test_target_declares_its_grammar_need;

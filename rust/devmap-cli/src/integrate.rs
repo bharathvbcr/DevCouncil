@@ -108,6 +108,11 @@ impl Host {
         }
     }
 
+    /// Every supported host in canonical declaration order.
+    pub(crate) fn all() -> &'static [Self] {
+        <Self as clap::ValueEnum>::value_variants()
+    }
+
     fn skill_destinations(self) -> &'static [&'static str] {
         match self {
             Self::Cursor => &[".cursor/skills"],
@@ -759,7 +764,7 @@ fn project_mcp_sites(host: Host, root: &Path) -> Vec<ProjectMcpSite> {
 
 /// How a host's project document is encoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DocFormat {
+pub(crate) enum DocFormat {
     Json,
     /// Codex. Written by [`merge_toml_server`], which keeps every byte
     /// outside the one table it owns.
@@ -777,12 +782,12 @@ enum DocFormat {
 /// The shapes are load-bearing: Antigravity nests servers under `mcpServers`,
 /// OpenCode under `mcp` with argv-array entries, Warp's file *is* the server
 /// map, and Codex is TOML under `mcp_servers`.
-struct HostMcpDoc {
+pub(crate) struct HostMcpDoc {
     /// Path relative to the repository root.
-    rel: &'static str,
-    format: DocFormat,
+    pub(crate) rel: &'static str,
+    pub(crate) format: DocFormat,
     /// Key the server map lives under, or `None` when the document root is it.
-    container: Option<&'static str>,
+    pub(crate) container: Option<&'static str>,
     /// Extra top-level keys to establish when creating the file.
     preamble: &'static [(&'static str, &'static str)],
     /// Whether entries name the program as an argv array (`command: [...]`)
@@ -800,7 +805,7 @@ struct HostMcpDoc {
 
 impl Host {
     /// The project-scoped server document this host reads.
-    fn project_document(self) -> HostMcpDoc {
+    pub(crate) fn project_document(self) -> HostMcpDoc {
         let json = |rel, container| HostMcpDoc {
             rel,
             format: DocFormat::Json,
@@ -847,7 +852,7 @@ impl Host {
     }
 
     /// The user-level server document this host reads, when it has one.
-    fn user_document(self, home: &Path) -> Option<(PathBuf, HostMcpDoc)> {
+    pub(crate) fn user_document(self, home: &Path) -> Option<(PathBuf, HostMcpDoc)> {
         let json = |rel, container| HostMcpDoc {
             rel,
             format: DocFormat::Json,
