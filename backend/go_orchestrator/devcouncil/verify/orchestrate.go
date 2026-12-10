@@ -160,7 +160,9 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 		}
 	}
 	meta.GateMode = in.GateMode
-	if meta.GateMode == "" {
+	if in.GateOrigin == "invalid" {
+		meta.GateMode = "enforce"
+	} else if meta.GateMode == "" {
 		meta.GateMode = "off"
 	}
 	meta.Env = in.EnvPolicy
@@ -185,6 +187,9 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	}
 	if in.EnvPolicy.Err != "" {
 		gaps = append(gaps, envConfigGap(taskID, in.EnvPolicy.Err))
+	}
+	if in.VerificationConfig.Err != "" {
+		gaps = append(gaps, verificationConfigGap(taskID, in.VerificationConfig.ConfigPath, in.VerificationConfig.Err))
 	}
 
 	workPresent := in.WorkPresent || (!in.DiffEmpty && len(in.ChangedFiles) > 0)
@@ -417,8 +422,8 @@ func Verdict(gaps []Gap, meta runMeta) (status string, passed bool, reasons []st
 // StatusFromGaps maps gaps to blocked/verified under gate_mode.
 //
 // off skips quality verification. advisory still blocks hard-safety gaps.
-// enforce blocks every gap marked Blocking. Unknown spellings cannot
-// silently enforce — they skip, matching gatescfg.Normalize.
+// enforce blocks every gap marked Blocking. Unknown spellings fail closed
+// rather than skipping, matching gatescfg.Normalize.
 func StatusFromGaps(gaps []Gap, gateMode string) (status string, passed bool) {
 	if verificationSkipped(gateMode) {
 		return "skipped", false
@@ -449,19 +454,25 @@ func verdictReasons(gaps []Gap, meta runMeta) []string {
 }
 
 func verificationSkipped(gateMode string) bool {
+	return verificationSkippedWithOrigin(gateMode, "default")
+}
+
+func verificationSkippedWithOrigin(gateMode, origin string) bool {
 	mode := strings.TrimSpace(strings.ToLower(gateMode))
 	switch mode {
-	case "advisory", "warn", "enforce", "true", "1", "yes":
-		return false
+	case "off", "false", "0", "no", "none":
+		return origin != "invalid"
+	case "":
+		return origin == "" || origin == "default"
 	default:
-		return true
+		return false
 	}
 }
 
 // ToMCP builds the leased verify_task payload.
 func ToMCP(taskID string, gaps []Gap, meta runMeta) MCPResult {
 	status, passed, reasons := Verdict(gaps, meta)
-	skipped := verificationSkipped(meta.GateMode)
+	skipped := verificationSkippedWithOrigin(meta.GateMode, meta.GateOrigin)
 	gaps = DemoteForMode(gaps, meta.GateMode)
 	blocking, advisory := SplitNextActions(gaps)
 	blockingGaps := make([]Gap, 0)
@@ -506,7 +517,7 @@ func ToMCP(taskID string, gaps []Gap, meta runMeta) MCPResult {
 // ToCLITask builds one CLI task entry.
 func ToCLITask(taskID string, gaps []Gap, meta runMeta) TaskCLIResult {
 	status, _, reasons := Verdict(gaps, meta)
-	skipped := verificationSkipped(meta.GateMode)
+	skipped := verificationSkippedWithOrigin(meta.GateMode, meta.GateOrigin)
 	gaps = DemoteForMode(gaps, meta.GateMode)
 	blocking, advisory := SplitNextActions(gaps)
 	blockingCount := 0
@@ -1164,7 +1175,8 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 		}
 	}
 	envPolicy := LoadEnvPolicy(root)
-	runCmd := RunCommandWithEnv(ctx, root, envPolicy)
+	verifyCfg := LoadVerificationConfig(root)
+	runCmd := RunCommandWithEnvAndTimeout(ctx, root, envPolicy, verifyCfg.Execution.CommandTimeoutDuration())
 	if resolvedSandbox == SandboxSeatbeltRO || resolvedSandbox == SandboxBwrapRO {
 		runCmd = RunSandboxedCommandWithEnv(ctx, root, envPolicy)
 	}
@@ -1180,25 +1192,26 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 		}
 	}
 	in := Input{
-		Requirements:    linked,
-		RequirementsErr: linkedErr,
-		Reviews:         reviews,
-		Root:            root,
-		Task:            task,
-		Sandbox:         resolvedSandbox,
-		OraclePaths:     readOnlyOracles,
-		GateMode:        gate.Mode,
-		GateOrigin:      gate.Origin,
-		GateConfigPath:  gate.ConfigPath,
-		GateConfigError: gate.Error,
-		EnvPolicy:       envPolicy,
-		Difficulty:      task.Difficulty,
-		GitErr:          gitErr,
-		AllowNoRigor:    allowNoRigor(),
-		RunCommand:      runCmd,
-		Rigor:           RigorClient(root),
-		CoveragePath:    coveragePath,
-		Lappi:           LappiAsker(),
+		Requirements:       linked,
+		RequirementsErr:    linkedErr,
+		Reviews:            reviews,
+		Root:               root,
+		Task:               task,
+		Sandbox:            resolvedSandbox,
+		OraclePaths:        readOnlyOracles,
+		GateMode:           gate.Mode,
+		GateOrigin:         gate.Origin,
+		GateConfigPath:     gate.ConfigPath,
+		GateConfigError:    gate.Error,
+		EnvPolicy:          envPolicy,
+		VerificationConfig: verifyCfg,
+		Difficulty:         task.Difficulty,
+		GitErr:             gitErr,
+		AllowNoRigor:       allowNoRigor(),
+		RunCommand:         runCmd,
+		Rigor:              RigorClient(root),
+		CoveragePath:       coveragePath,
+		Lappi:              LappiAsker(),
 	}
 	in.WithGitState(state)
 	began := time.Now().UTC()
