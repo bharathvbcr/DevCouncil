@@ -1496,12 +1496,10 @@ fn splice_toml_server(
     };
     let wanted = toml::Value::Table(entry.clone());
     // Extra keys and comments inside the table are the user's. A match on the
-    // keys this installer writes is already current, even when `env` is also set.
+    // keys this installer writes is already current, even when `env` is also set
+    // or carries extra user-added variables.
     if let Some(toml::Value::Table(have)) = current {
-        if entry
-            .iter()
-            .all(|(key, value)| have.get(key) == Some(value))
-        {
+        if toml_table_matches_owned(have, &entry) {
             return Ok(None);
         }
     } else if current == Some(&wanted) {
@@ -1514,6 +1512,7 @@ fn splice_toml_server(
     wrapper.insert(container.to_string(), toml::Value::Table(servers));
     let block = toml::to_string(&wrapper).map_err(|err| anyhow!("serialize {name}: {err}"))?;
 
+    let mut patched = false;
     let updated = if let Some(current) = current {
         let cannot_retarget = format!(
             "{}: [{container}.{name}] is not one block this command can replace \
@@ -1524,6 +1523,7 @@ fn splice_toml_server(
         // is replaced whole — including a stale subtable of a key we write.
         // Anything else is patched: a comment or a key we do not set stays.
         let rewritten = if server_has_user_lines(text, container, name, &entry, current) {
+            patched = true;
             patch_owned_toml_keys(text, container, name, &entry)
         } else {
             replace_toml_table(text, container, name, &block)
@@ -1548,7 +1548,7 @@ fn splice_toml_server(
         )
     })?;
     let mut expected = parsed;
-    overlay_server_keys(&mut expected, container, name, &entry)?;
+    overlay_server_keys(&mut expected, container, name, &entry, patched)?;
     if reparsed != expected {
         bail!(
             "{}: adding [{container}.{name}] would change other settings; refuse to rewrite it",
@@ -1848,44 +1848,210 @@ fn cut_toml_servers(
     Ok((Some(current), removed, note))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TomlStringState {
+    #[default]
+    Normal,
+    MultiBasic,
+    MultiLiteral,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TomlLineScan {
+    started_in_string: bool,
+    comment_start: Option<usize>,
+    bracket_delta: i32,
+    brace_delta: i32,
+}
+
+/// Scan one TOML line while tracking basic (`"..."`), literal (`'...'`),
+/// multiline basic (`"""..."""`), and multiline literal (`'''...'''`) strings.
+/// Locates the first `#` comment outside strings and tracks `[`/`]`/`{`/`}`
+/// depth outside strings.
+fn scan_toml_line(line: &str, state: &mut TomlStringState) -> TomlLineScan {
+    let bytes = line.as_bytes();
+    let started_in_string = *state != TomlStringState::Normal;
+    let mut comment_start = None;
+    let mut bracket_delta = 0i32;
+    let mut brace_delta = 0i32;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        match *state {
+            TomlStringState::Normal => match bytes[i] {
+                b'#' => {
+                    comment_start = Some(i);
+                    break;
+                }
+                b'"' => {
+                    if bytes[i..].starts_with(b"\"\"\"") {
+                        *state = TomlStringState::MultiBasic;
+                        i += 3;
+                    } else {
+                        i += 1;
+                        while i < bytes.len() {
+                            if bytes[i] == b'\\' {
+                                i = (i + 2).min(bytes.len());
+                            } else if bytes[i] == b'"' {
+                                i += 1;
+                                break;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+                b'\'' => {
+                    if bytes[i..].starts_with(b"'''") {
+                        *state = TomlStringState::MultiLiteral;
+                        i += 3;
+                    } else {
+                        i += 1;
+                        while i < bytes.len() {
+                            if bytes[i] == b'\'' {
+                                i += 1;
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                b'[' => {
+                    bracket_delta += 1;
+                    i += 1;
+                }
+                b']' => {
+                    bracket_delta -= 1;
+                    i += 1;
+                }
+                b'{' => {
+                    brace_delta += 1;
+                    i += 1;
+                }
+                b'}' => {
+                    brace_delta -= 1;
+                    i += 1;
+                }
+                _ => {
+                    i += 1;
+                }
+            },
+            TomlStringState::MultiBasic => {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i..].starts_with(b"\"\"\"") {
+                    let mut run = 0usize;
+                    while i + run < bytes.len() && bytes[i + run] == b'"' {
+                        run += 1;
+                    }
+                    i += run.min(5);
+                    *state = TomlStringState::Normal;
+                } else {
+                    i += 1;
+                }
+            }
+            TomlStringState::MultiLiteral => {
+                if bytes[i..].starts_with(b"'''") {
+                    let mut run = 0usize;
+                    while i + run < bytes.len() && bytes[i + run] == b'\'' {
+                        run += 1;
+                    }
+                    i += run.min(5);
+                    *state = TomlStringState::Normal;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    TomlLineScan {
+        started_in_string,
+        comment_start,
+        bracket_delta,
+        brace_delta,
+    }
+}
+
+fn parse_toml_header(code_before_comment: &str) -> Option<(bool, String)> {
+    let trimmed = code_before_comment.trim();
+    let (array, inner) = if let Some(rest) = trimmed.strip_prefix("[[") {
+        (true, rest.strip_suffix("]]")?)
+    } else {
+        (false, trimmed.strip_prefix('[')?.strip_suffix(']')?)
+    };
+    let key = inner
+        .split('.')
+        .map(|part| part.trim().trim_matches(|c| c == '"' || c == '\''))
+        .collect::<Vec<_>>()
+        .join(".");
+    Some((array, key))
+}
+
+fn line_ending(line: &str) -> &'static str {
+    if line.ends_with("\r\n") {
+        "\r\n"
+    } else if line.ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    }
+}
+
+fn extract_trailing_comment(line: &str, comment_start: Option<usize>) -> &str {
+    let Some(pos) = comment_start else {
+        return "";
+    };
+    let before = &line[..pos];
+    let ws_start = before.trim_end_matches([' ', '\t']).len();
+    line[ws_start..].trim_end_matches(['\r', '\n'])
+}
+
+fn toml_table_matches_owned(have: &toml::Table, owned: &toml::Table) -> bool {
+    owned
+        .iter()
+        .all(|(key, value)| match (have.get(key), value) {
+            (Some(toml::Value::Table(sub_have)), toml::Value::Table(sub_owned)) => {
+                toml_table_matches_owned(sub_have, sub_owned)
+            }
+            (Some(existing), expected) => existing == expected,
+            (None, _) => false,
+        })
+}
+
 /// Line range `[start, end)` of the `[<container>.<name>]` block and its
 /// subtables, or `None` when the header is not found exactly once. The caller
 /// re-parses whatever it builds from this, so a layout it misreads is refused
 /// rather than written.
 fn locate_toml_table(lines: &[&str], container: &str, name: &str) -> Option<(usize, usize)> {
     let own = format!("{container}.{name}");
-    let header_of = |line: &str| -> Option<(bool, String)> {
-        let trimmed = line.trim();
-        let (array, inner) = if let Some(rest) = trimmed.strip_prefix("[[") {
-            (true, rest.split_once("]]")?.0)
-        } else {
-            (false, trimmed.strip_prefix('[')?.split_once(']')?.0)
-        };
-        let key = inner
-            .split('.')
-            .map(|part| part.trim().trim_matches(|c| c == '"' || c == '\''))
-            .collect::<Vec<_>>()
-            .join(".");
-        Some((array, key))
-    };
-    let starts: Vec<usize> = lines
+    let nested = format!("{own}.");
+    let mut state = TomlStringState::Normal;
+    let mut headers: Vec<(usize, bool, String)> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let scan = scan_toml_line(line, &mut state);
+        if !scan.started_in_string {
+            let code = match scan.comment_start {
+                Some(pos) => &line[..pos],
+                None => line,
+            };
+            if let Some((array, key)) = parse_toml_header(code) {
+                headers.push((index, array, key));
+            }
+        }
+    }
+    let starts: Vec<usize> = headers
         .iter()
-        .enumerate()
-        .filter(|(_, line)| matches!(header_of(line), Some((false, ref key)) if *key == own))
-        .map(|(index, _)| index)
+        .filter(|(_, array, key)| !array && *key == own)
+        .map(|(index, _, _)| *index)
         .collect();
     let [start] = starts.as_slice() else {
         return None;
     };
-    let nested = format!("{own}.");
-    let end = lines
+    let end = headers
         .iter()
-        .enumerate()
-        .skip(start + 1)
-        .find(
-            |(_, line)| matches!(header_of(line), Some((_, ref key)) if !key.starts_with(&nested)),
-        )
-        .map_or(lines.len(), |(index, _)| index);
+        .find(|(index, _, key)| *index > *start && !key.starts_with(&nested))
+        .map_or(lines.len(), |(index, _, _)| *index);
     Some((*start, end))
 }
 
@@ -1902,8 +2068,9 @@ fn replace_toml_table(text: &str, container: &str, name: &str, block: &str) -> O
     Some(out)
 }
 
-/// True when the table holds a comment or a key `owned` does not set. Those
-/// lines are the user's; a whole-block replace would delete them.
+/// True when the table holds a comment (full-line or inline) or a key `owned`
+/// does not set. Those lines are the user's; a whole-block replace would
+/// delete them.
 fn server_has_user_lines(
     text: &str,
     container: &str,
@@ -1922,15 +2089,81 @@ fn server_has_user_lines(
     let Some((start, end)) = locate_toml_table(&lines, container, name) else {
         return true;
     };
-    lines[start + 1..end]
+    let mut state = TomlStringState::Normal;
+    lines[start..end]
         .iter()
-        .any(|line| line.trim().starts_with('#'))
+        .any(|line| scan_toml_line(line, &mut state).comment_start.is_some())
 }
 
-/// Rewrite only `owned` keys inside `[<container>.<name>]`. Comments, every
-/// other key, and subtables stay on their original lines. `None` when the
-/// table is not one header this editor can find, or a value will not render
-/// as a single assignment.
+struct TomlSubtableSection {
+    header_key: String,
+    header_line: String,
+    missing: Vec<String>,
+    body: Vec<String>,
+}
+
+/// Find the `[idx, span_end)` line span of an assignment to `key` in `body`,
+/// tracking multiline strings and `[`/`]`/`{`/`}` nesting.
+fn find_key_assignment_span(body: &[String], key: &str) -> Option<(usize, usize, Option<usize>)> {
+    let mut state = TomlStringState::Normal;
+    let mut idx = 0usize;
+    while idx < body.len() {
+        let scan = scan_toml_line(&body[idx], &mut state);
+        if !scan.started_in_string {
+            let code = match scan.comment_start {
+                Some(pos) => &body[idx][..pos],
+                None => body[idx].as_str(),
+            };
+            if assigns_key(code, key) {
+                let mut bracket_depth = scan.bracket_delta;
+                let mut brace_depth = scan.brace_delta;
+                let mut last_comment = scan.comment_start;
+                let mut span_end = idx + 1;
+                while (bracket_depth > 0 || brace_depth > 0 || state != TomlStringState::Normal)
+                    && span_end < body.len()
+                {
+                    let next_scan = scan_toml_line(&body[span_end], &mut state);
+                    bracket_depth += next_scan.bracket_delta;
+                    brace_depth += next_scan.brace_delta;
+                    last_comment = next_scan.comment_start;
+                    span_end += 1;
+                }
+                if bracket_depth != 0 || brace_depth != 0 || state != TomlStringState::Normal {
+                    return None;
+                }
+                return Some((idx, span_end, last_comment));
+            }
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// Patch non-table owned keys inside one TOML table body, preserving trailing
+/// inline comments and replacing the full span of multiline values.
+fn patch_scalar_or_array_key(
+    body: &mut Vec<String>,
+    missing: &mut Vec<String>,
+    key: &str,
+    value: &toml::Value,
+) -> Option<()> {
+    let rendered = render_assignment(key, value)?;
+    if let Some((idx, span_end, last_comment)) = find_key_assignment_span(body, key) {
+        let closing_line = &body[span_end - 1];
+        let comment = extract_trailing_comment(closing_line, last_comment);
+        let newline = line_ending(closing_line);
+        let replacement = format!("{rendered}{comment}{newline}");
+        body.splice(idx..span_end, [replacement]);
+    } else {
+        missing.push(format!("{rendered}\n"));
+    }
+    Some(())
+}
+
+/// Rewrite only `owned` keys inside `[<container>.<name>]` (and its owned
+/// nested tables such as `env`). Comments, inline comments, every other key,
+/// and user-added subtable keys stay on their original lines. `None` when the
+/// table is not one header this editor can find, or a value cannot be rendered.
 fn patch_owned_toml_keys(
     text: &str,
     container: &str,
@@ -1940,69 +2173,155 @@ fn patch_owned_toml_keys(
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let (start, end) = locate_toml_table(&lines, container, name)?;
     let nested = format!("{container}.{name}.");
-    let direct_end = lines
-        .iter()
-        .enumerate()
-        .skip(start + 1)
-        .take(end.saturating_sub(start + 1))
-        .find(|(_, line)| toml_header_key(line).is_some_and(|key| key.starts_with(&nested)))
-        .map_or(end, |(index, _)| index);
-    let mut body: Vec<String> = lines[start + 1..direct_end]
+
+    let mut state = TomlStringState::Normal;
+    let mut sub_headers: Vec<(usize, String)> = Vec::new();
+    for (index, line) in lines.iter().enumerate().take(end).skip(start + 1) {
+        let scan = scan_toml_line(line, &mut state);
+        if !scan.started_in_string {
+            let code = match scan.comment_start {
+                Some(pos) => &line[..pos],
+                None => line,
+            };
+            if let Some((false, key)) = parse_toml_header(code) {
+                if key.starts_with(&nested) {
+                    sub_headers.push((index, key));
+                }
+            }
+        }
+    }
+
+    let direct_end = sub_headers.first().map_or(end, |(index, _)| *index);
+    let mut direct_body: Vec<String> = lines[start + 1..direct_end]
         .iter()
         .map(|line| (*line).to_string())
         .collect();
-    let mut missing = Vec::new();
+    let mut direct_missing: Vec<String> = Vec::new();
+
+    let mut subtables: Vec<TomlSubtableSection> = Vec::new();
+    for (pos, (hdr_idx, hdr_key)) in sub_headers.iter().enumerate() {
+        let next_idx = sub_headers.get(pos + 1).map_or(end, |(index, _)| *index);
+        subtables.push(TomlSubtableSection {
+            header_key: hdr_key.clone(),
+            header_line: lines[*hdr_idx].to_string(),
+            missing: Vec::new(),
+            body: lines[hdr_idx + 1..next_idx]
+                .iter()
+                .map(|line| (*line).to_string())
+                .collect(),
+        });
+    }
+    let mut appended_subtables: Vec<String> = Vec::new();
+
     for (key, value) in owned {
-        let rendered = render_assignment(key, value)?;
-        let mut found = false;
-        for line in &mut body {
-            if assigns_key(line, key) {
-                let newline = if line.ends_with('\n') { "\n" } else { "" };
-                *line = format!("{rendered}{newline}");
-                found = true;
-                break;
+        if let toml::Value::Table(sub_owned) = value {
+            let sub_header_key = format!("{container}.{name}.{key}");
+            if let Some((idx, span_end, last_comment)) = find_key_assignment_span(&direct_body, key)
+            {
+                let snippet: String = direct_body[idx..span_end].concat();
+                let mut parsed_inline: toml::Table = snippet.parse().ok()?;
+                let Some(toml::Value::Table(mut merged_inline)) = parsed_inline.remove(key) else {
+                    return None;
+                };
+                for (sk, sv) in sub_owned {
+                    merged_inline.insert(sk.clone(), sv.clone());
+                }
+                let rendered = render_inline_table_assignment(key, &merged_inline)?;
+                let closing_line = &direct_body[span_end - 1];
+                let comment = extract_trailing_comment(closing_line, last_comment);
+                let newline = line_ending(closing_line);
+                let replacement = format!("{rendered}{comment}{newline}");
+                direct_body.splice(idx..span_end, [replacement]);
+            } else {
+                let matching: Vec<usize> = subtables
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.header_key == sub_header_key)
+                    .map(|(i, _)| i)
+                    .collect();
+                match matching.as_slice() {
+                    [sub_idx] => {
+                        let section = &mut subtables[*sub_idx];
+                        for (sk, sv) in sub_owned {
+                            if matches!(sv, toml::Value::Table(_)) {
+                                return None;
+                            }
+                            patch_scalar_or_array_key(
+                                &mut section.body,
+                                &mut section.missing,
+                                sk,
+                                sv,
+                            )?;
+                        }
+                    }
+                    [] => {
+                        let mut leaf = toml::Table::new();
+                        leaf.insert(key.clone(), toml::Value::Table(sub_owned.clone()));
+                        let mut server = toml::Table::new();
+                        server.insert(name.to_string(), toml::Value::Table(leaf));
+                        let mut wrapper = toml::Table::new();
+                        wrapper.insert(container.to_string(), toml::Value::Table(server));
+                        let sub_block = toml::to_string(&wrapper).ok()?;
+                        appended_subtables.push(sub_block);
+                    }
+                    _ => return None,
+                }
             }
-        }
-        if !found {
-            missing.push(format!("{rendered}\n"));
+        } else {
+            patch_scalar_or_array_key(&mut direct_body, &mut direct_missing, key, value)?;
         }
     }
+
     let mut out = lines[..start + 1].concat();
-    for line in &missing {
+    if (!direct_missing.is_empty() || !direct_body.is_empty()) && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    for line in &direct_missing {
         out.push_str(line);
     }
-    for line in &body {
+    for line in &direct_body {
         out.push_str(line);
     }
-    out.push_str(&lines[direct_end..].concat());
+    for section in &subtables {
+        out.push_str(&section.header_line);
+        if (!section.missing.is_empty() || !section.body.is_empty()) && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        for line in &section.missing {
+            out.push_str(line);
+        }
+        for line in &section.body {
+            out.push_str(line);
+        }
+    }
+    for sub_block in &appended_subtables {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str(sub_block);
+    }
+    if !appended_subtables.is_empty() && end < lines.len() && !out.ends_with("\n\n") {
+        out.push('\n');
+    }
+    out.push_str(&lines[end..].concat());
     Some(out)
 }
 
-fn toml_header_key(line: &str) -> Option<String> {
-    let trimmed = line.trim();
-    let inner = if let Some(rest) = trimmed.strip_prefix("[[") {
-        rest.split_once("]]")?.0
-    } else {
-        trimmed.strip_prefix('[')?.split_once(']')?.0
-    };
-    Some(
-        inner
-            .split('.')
-            .map(|part| part.trim().trim_matches(|c| c == '"' || c == '\''))
-            .collect::<Vec<_>>()
-            .join("."),
-    )
-}
-
-fn assigns_key(line: &str, key: &str) -> bool {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
+fn assigns_key(code_before_comment: &str, key: &str) -> bool {
+    let trimmed = code_before_comment.trim();
+    if trimmed.is_empty() {
         return false;
     }
     let Some((left, _)) = trimmed.split_once('=') else {
         return false;
     };
-    left.trim() == key
+    let lhs = left.trim();
+    lhs == key
+        || lhs.strip_prefix('"').and_then(|s| s.strip_suffix('"')) == Some(key)
+        || lhs.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) == Some(key)
 }
 
 fn render_assignment(key: &str, value: &toml::Value) -> Option<String> {
@@ -2016,12 +2335,44 @@ fn render_assignment(key: &str, value: &toml::Value) -> Option<String> {
     Some(line.to_string())
 }
 
+fn render_inline_table_assignment(key: &str, table: &toml::Table) -> Option<String> {
+    if table.is_empty() {
+        return Some(format!("{key} = {{}}"));
+    }
+    let mut pairs = Vec::with_capacity(table.len());
+    for (k, v) in table {
+        let rendered = if let toml::Value::Table(nested) = v {
+            render_inline_table_assignment(k, nested)?
+        } else {
+            render_assignment(k, v)?
+        };
+        pairs.push(rendered);
+    }
+    Some(format!("{key} = {{ {} }}", pairs.join(", ")))
+}
+
+fn merge_toml_table_keys(target: &mut toml::Table, owned: &toml::Table) {
+    for (key, value) in owned {
+        match (target.get_mut(key), value) {
+            (Some(toml::Value::Table(existing)), toml::Value::Table(sub_owned)) => {
+                merge_toml_table_keys(existing, sub_owned);
+            }
+            _ => {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
 /// Set `owned` on `[container.name]`, leaving every other key in that table.
+/// When `merge_nested` is true (in-place patching), nested `Table` values such
+/// as `env` are merged so user-added keys survive.
 fn overlay_server_keys(
     document: &mut toml::Table,
     container: &str,
     name: &str,
     owned: &toml::Table,
+    merge_nested: bool,
 ) -> anyhow::Result<()> {
     let slot = document
         .entry(container.to_string())
@@ -2035,8 +2386,12 @@ fn overlay_server_keys(
     let toml::Value::Table(table) = server else {
         bail!("`{container}.{name}` is not a table");
     };
-    for (key, value) in owned {
-        table.insert(key.clone(), value.clone());
+    if merge_nested {
+        merge_toml_table_keys(table, owned);
+    } else {
+        for (key, value) in owned {
+            table.insert(key.clone(), value.clone());
+        }
     }
     Ok(())
 }
@@ -4682,6 +5037,230 @@ command = \"x\"\n";
         let entry = registered(Host::Codex, &root, "devcouncil").unwrap();
         assert_eq!(entry["command"], spec.command);
         assert_eq!(entry["env"], json!(spec.env));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn codex_patches_commented_devcouncil_table_with_env_subtable_and_user_env_keys() {
+        let root = scratch("codex-patch-env-subtable");
+        let path = root.join(".codex/config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = "\
+# top comment\n\
+model = \"o3\"\n\
+\n\
+[mcp_servers.devcouncil]\n\
+# user note on devcouncil\n\
+command = \"/old/devcouncil\"\n\
+args = [\"mcp\"]\n\
+startup_timeout_sec = 30\n\
+\n\
+[mcp_servers.devcouncil.env]\n\
+# user env comment\n\
+USER_TOKEN = \"keep-me\"\n\
+DEVCOUNCIL_PROJECT_ROOT = \"/old/root\" # pin root\n\
+\n\
+[mcp_servers.theirs]\n\
+command = \"/opt/theirs\"\n";
+        fs::write(&path, original).unwrap();
+
+        let spec = devcouncil_spec(&root);
+        let outcome = register_server(Host::Codex, &root, &spec, false).unwrap();
+        assert!(outcome.changed);
+        let after = fs::read_to_string(&path).unwrap();
+        for keep in [
+            "# top comment",
+            "# user note on devcouncil",
+            "startup_timeout_sec = 30",
+            "# user env comment",
+            "USER_TOKEN = \"keep-me\"",
+            "# pin root",
+            "[mcp_servers.theirs]",
+            "command = \"/opt/theirs\"",
+        ] {
+            assert!(after.contains(keep), "lost {keep:?} in:\n{after}");
+        }
+        assert!(!after.contains("/old/devcouncil"), "{after}");
+        assert!(!after.contains("/old/root"), "{after}");
+        let entry = registered(Host::Codex, &root, "devcouncil").unwrap();
+        assert_eq!(entry["command"], spec.command);
+        assert_eq!(entry["args"], json!(["mcp"]));
+        assert_eq!(entry["startup_timeout_sec"], 30);
+        assert_eq!(entry["env"]["USER_TOKEN"], "keep-me");
+        assert_eq!(
+            entry["env"]["DEVCOUNCIL_PROJECT_ROOT"],
+            spec.env["DEVCOUNCIL_PROJECT_ROOT"]
+        );
+
+        // Once current, a second call is a no-op even with extra user env keys.
+        let second = register_server(Host::Codex, &root, &spec, false).unwrap();
+        assert!(
+            !second.changed,
+            "extra user env key caused rewrite:\n{after}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), after);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn codex_patches_inline_env_and_appends_missing_env_subtable() {
+        // Case 1: inline env table updated in place while preserving user keys and inline comment.
+        let root = scratch("codex-patch-inline-env");
+        let path = root.join(".codex/config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = "\
+[mcp_servers.devcouncil]\n\
+# keep this\n\
+command = \"/old/devcouncil\"\n\
+args = [\"mcp\"]\n\
+env = { USER_FLAG = \"1\", DEVCOUNCIL_PROJECT_ROOT = \"/old/root\" } # inline env\n";
+        fs::write(&path, original).unwrap();
+
+        let spec = devcouncil_spec(&root);
+        assert!(
+            register_server(Host::Codex, &root, &spec, false)
+                .unwrap()
+                .changed
+        );
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(after.contains("# keep this"), "{after}");
+        assert!(after.contains("# inline env"), "{after}");
+        assert!(after.contains("USER_FLAG = \"1\""), "{after}");
+        let entry = registered(Host::Codex, &root, "devcouncil").unwrap();
+        assert_eq!(entry["env"]["USER_FLAG"], "1");
+        assert_eq!(
+            entry["env"]["DEVCOUNCIL_PROJECT_ROOT"],
+            spec.env["DEVCOUNCIL_PROJECT_ROOT"]
+        );
+        assert!(
+            !register_server(Host::Codex, &root, &spec, true)
+                .unwrap()
+                .changed
+        );
+        fs::remove_dir_all(&root).ok();
+
+        // Case 2: commented table missing env altogether appends a new subtable.
+        let root2 = scratch("codex-append-env-subtable");
+        let path2 = root2.join(".codex/config.toml");
+        fs::create_dir_all(path2.parent().unwrap()).unwrap();
+        let original2 = "\
+[mcp_servers.devcouncil]\n\
+# keep comment\n\
+command = \"/old/devcouncil\"\n\
+args = [\"mcp\"]\n\
+\n\
+[mcp_servers.theirs]\n\
+command = \"/opt/theirs\"\n";
+        fs::write(&path2, original2).unwrap();
+
+        let spec2 = devcouncil_spec(&root2);
+        assert!(
+            register_server(Host::Codex, &root2, &spec2, false)
+                .unwrap()
+                .changed
+        );
+        let after2 = fs::read_to_string(&path2).unwrap();
+        assert!(after2.contains("# keep comment"), "{after2}");
+        assert!(after2.contains("[mcp_servers.devcouncil.env]"), "{after2}");
+        assert!(after2.contains("[mcp_servers.theirs]"), "{after2}");
+        let entry2 = registered(Host::Codex, &root2, "devcouncil").unwrap();
+        assert_eq!(entry2["command"], spec2.command);
+        assert_eq!(entry2["env"], json!(spec2.env));
+        fs::remove_dir_all(&root2).ok();
+    }
+
+    #[test]
+    fn codex_preserves_inline_comments_and_replaces_multiline_args_span() {
+        let root = scratch("codex-inline-comments-multiline-args");
+        let path = root.join(".codex/config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = "\
+[mcp_servers.devcouncil]\n\
+command = \"/old/devcouncil\"   # local binary\n\
+args = [\n\
+  \"old-subcommand\",\n\
+  \"--flag\",\n\
+] # keep args comment\n";
+        fs::write(&path, original).unwrap();
+
+        let spec = devcouncil_spec(&root);
+        assert!(
+            register_server(Host::Codex, &root, &spec, false)
+                .unwrap()
+                .changed
+        );
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(
+            after.contains("   # local binary"),
+            "lost command comment:\n{after}"
+        );
+        assert!(
+            after.contains(" # keep args comment"),
+            "lost args comment:\n{after}"
+        );
+        assert!(
+            !after.contains("old-subcommand"),
+            "left stale multiline arg:\n{after}"
+        );
+        assert!(
+            !after.contains("--flag"),
+            "left stale multiline arg:\n{after}"
+        );
+        let entry = registered(Host::Codex, &root, "devcouncil").unwrap();
+        assert_eq!(entry["command"], spec.command);
+        assert_eq!(entry["args"], json!(["mcp"]));
+        assert_eq!(entry["env"], json!(spec.env));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn codex_ignores_table_headers_inside_multiline_strings() {
+        let root = scratch("codex-multiline-strings");
+        let path = root.join(".codex/config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = "\
+note = \"\"\"\n\
+[mcp_servers.devcouncil]\n\
+command = \"fake\"\n\
+\"\"\"\n\
+\n\
+[mcp_servers.devcouncil]\n\
+command = \"/old/devcouncil\"\n\
+args = [\"mcp\"]\n\
+user_doc = '''\n\
+[mcp_servers.other]\n\
+command = \"also-fake\"\n\
+'''\n\
+\n\
+[mcp_servers.theirs]\n\
+command = \"/opt/theirs\"\n";
+        fs::write(&path, original).unwrap();
+
+        let spec = devcouncil_spec(&root);
+        assert!(
+            register_server(Host::Codex, &root, &spec, false)
+                .unwrap()
+                .changed
+        );
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(
+            after.contains("command = \"fake\""),
+            "touched multiline basic string:\n{after}"
+        );
+        assert!(
+            after.contains("command = \"also-fake\""),
+            "touched multiline literal string:\n{after}"
+        );
+        let entry = registered(Host::Codex, &root, "devcouncil").unwrap();
+        assert_eq!(entry["command"], spec.command);
+        assert_eq!(entry["args"], json!(["mcp"]));
+        assert_eq!(entry["env"], json!(spec.env));
+        assert_eq!(
+            entry["user_doc"],
+            "[mcp_servers.other]\ncommand = \"also-fake\"\n"
+        );
+        let theirs = registered(Host::Codex, &root, "theirs").unwrap();
+        assert_eq!(theirs["command"], "/opt/theirs");
         fs::remove_dir_all(&root).ok();
     }
 
