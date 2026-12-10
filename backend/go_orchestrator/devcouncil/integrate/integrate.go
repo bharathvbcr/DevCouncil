@@ -68,6 +68,8 @@ type Options struct {
 	// leaves the choice to devmap, which names itself. It is written, never
 	// run, so it must be absolute but need not exist yet.
 	DevmapCommand string
+	// RetireDuplicates forwards `--retire-duplicates` to `devmap integrate`.
+	RetireDuplicates bool
 }
 
 // Receipt records what was written or would be written.
@@ -206,8 +208,11 @@ func Run(opts Options) (*Receipt, error) {
 		foldAgents(receipt, root, mode, agentsReport)
 	}
 
-	report, err := client.Integrate(context.Background(), host, installMode,
-		[]devmap.Server{devcouncilServer(selfBin, root)}, opts.DevmapCommand)
+	report, err := client.IntegrateWithOptions(context.Background(), host, installMode,
+		[]devmap.Server{devcouncilServer(selfBin, root)}, devmap.IntegrateOptions{
+			Command:          opts.DevmapCommand,
+			RetireDuplicates: opts.RetireDuplicates,
+		})
 	if err != nil {
 		// Agents that landed stay landed. The receipt names them; the error
 		// is the MCP install that did not. An empty receipt still reads as
@@ -313,11 +318,25 @@ func foldReport(receipt *Receipt, root string, mode Mode, report *devmap.Integra
 	for _, differing := range report.SkillsDiffering {
 		receipt.Files[rel(differing)] = action(true)
 	}
+	for _, retired := range report.SkillsRetired {
+		receipt.Files[rel(retired)] = action(true)
+	}
+	for _, dup := range report.SkillsDuplicate {
+		receipt.Files[rel(dup)] = "needs_attention"
+	}
 	for _, group := range [][]devmap.Asset{report.GlobalMCP, report.ProjectMCP, report.Hooks, report.Servers} {
 		for _, asset := range group {
 			key := rel(asset.Path)
+			if asset.NeedsAttention {
+				receipt.Files[key] = "needs_attention"
+				continue
+			}
 			// One file can carry two entries (DevMap's and ours); a change to
-			// either is a change to the file.
+			// either is a change to the file, but never hide a needs_attention
+			// verdict on the same file.
+			if receipt.Files[key] == "needs_attention" {
+				continue
+			}
 			if receipt.Files[key] == "" || asset.Changed {
 				receipt.Files[key] = action(asset.Changed)
 			}

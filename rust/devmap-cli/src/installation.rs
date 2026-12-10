@@ -1313,9 +1313,13 @@ fn detect_devmap_providers(site: &McpConfigSite) -> Vec<DetectedProvider> {
 /// they stand (a plugin bundle source, a disabled plugin, a project server
 /// rejected by `disabledMcpjsonServers`).
 pub(crate) fn mcp_registration_inventory() -> serde_json::Value {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    mcp_registration_inventory_for(home.as_deref(), &cwd)
+    mcp_registration_inventory_for_root(&cwd)
+}
+
+pub(crate) fn mcp_registration_inventory_for_root(root: &Path) -> serde_json::Value {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    mcp_registration_inventory_for(home.as_deref(), root)
 }
 
 fn mcp_registration_inventory_for(home: Option<&Path>, cwd: &Path) -> serde_json::Value {
@@ -1369,6 +1373,10 @@ fn mcp_registration_inventory_of(
 
 pub(crate) fn duplicate_mcp_registration_warning() -> Option<String> {
     duplicate_registration_message(&mcp_registration_inventory())
+}
+
+pub(crate) fn duplicate_mcp_registration_warning_for_root(root: &Path) -> Option<String> {
+    duplicate_registration_message(&mcp_registration_inventory_for_root(root))
 }
 
 /// A duplicate is one host/profile loading `devmap_*` tools more than once — a
@@ -1474,7 +1482,9 @@ fn duplicate_registration_message(inventory: &serde_json::Value) -> Option<Strin
     if !counted_pinned.is_empty() {
         message.push_str(
             ". A pinned (--root/--db) entry beside an enabled plugin or embedded provider is \
-             counted: hosts do not collapse separate server registrations",
+             counted: hosts do not collapse separate server registrations; run `devmap integrate \
+             claude --retire-duplicates` (or `devcouncil integrate claude --apply \
+             --retire-duplicates`) to retire self-owned Claude project duplicates",
         );
     }
     if !other_pinned.is_empty() {

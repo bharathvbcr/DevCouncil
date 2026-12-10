@@ -51,9 +51,10 @@ type Server struct {
 
 // Asset is one host file an install examined.
 type Asset struct {
-	Path    string `json:"path"`
-	Changed bool   `json:"changed"`
-	Note    string `json:"note"`
+	Path           string `json:"path"`
+	Changed        bool   `json:"changed"`
+	NeedsAttention bool   `json:"needs_attention"`
+	Note           string `json:"note"`
 }
 
 // Guide is one agent guide an install examined.
@@ -68,6 +69,8 @@ type IntegrateReport struct {
 	Guides          []Guide  `json:"guides"`
 	SkillsWritten   []string `json:"skills_written"`
 	SkillsDiffering []string `json:"skills_differing"`
+	SkillsRetired   []string `json:"skills_retired"`
+	SkillsDuplicate []string `json:"skills_duplicate"`
 	GlobalMCP       []Asset  `json:"global_mcp"`
 	ProjectMCP      []Asset  `json:"project_mcp"`
 	Hooks           []Asset  `json:"hooks"`
@@ -77,6 +80,22 @@ type IntegrateReport struct {
 	// them: its own asset is not installed there, whatever Changed says.
 	KeptForeign []string `json:"kept_foreign"`
 	CheckOK     bool     `json:"check_ok"`
+}
+
+// IntegrateOptions configures optional flags forwarded to `devmap integrate`.
+type IntegrateOptions struct {
+	// Command, when set, is passed as `--binary`: the devmap path written into
+	// host entries. Empty sends no flag, and devmap writes its own path.
+	Command string
+	// RetireDuplicates forwards `--retire-duplicates` to retire self-owned
+	// project duplicates beside an enabled Claude plugin.
+	RetireDuplicates bool
+}
+
+// DoctorReport carries the integration health warnings from `devmap doctor --json`.
+type DoctorReport struct {
+	DuplicateMCPRegistrationWarning string `json:"duplicate_mcp_registration_warning"`
+	DuplicateSkillsWarning          string `json:"duplicate_skills_warning"`
 }
 
 // RemovedDocument is one host document `devmap integrate --remove` examined.
@@ -139,9 +158,17 @@ type Skill struct {
 // an error, and so is a check that produced no report — a check that could
 // not run must not read as one that ran.
 func (c *Client) Integrate(ctx context.Context, host string, mode InstallMode, servers []Server, command string) (*IntegrateReport, error) {
+	return c.IntegrateWithOptions(ctx, host, mode, servers, IntegrateOptions{Command: command})
+}
+
+// IntegrateWithOptions runs `devmap integrate <host>` with the given options.
+func (c *Client) IntegrateWithOptions(ctx context.Context, host string, mode InstallMode, servers []Server, opts IntegrateOptions) (*IntegrateReport, error) {
 	args := []string{"integrate", host, "--project-root", c.Root}
-	if command != "" {
-		args = append(args, "--binary", command)
+	if opts.Command != "" {
+		args = append(args, "--binary", opts.Command)
+	}
+	if opts.RetireDuplicates {
+		args = append(args, "--retire-duplicates")
 	}
 	var stdin []byte
 	if len(servers) > 0 {
@@ -159,6 +186,27 @@ func (c *Client) Integrate(ctx context.Context, host string, mode InstallMode, s
 	var report IntegrateReport
 	if err := c.install(ctx, &report, mode, stdin, args...); err != nil {
 		return nil, err
+	}
+	return &report, nil
+}
+
+// Doctor runs `devmap --root <abs_root> doctor --json` read-only and decodes
+// its integration health warnings.
+func (c *Client) Doctor(ctx context.Context) (*DoctorReport, error) {
+	absRoot, err := filepath.Abs(c.Root)
+	if err != nil {
+		return nil, fmt.Errorf("cannot make --root %q absolute: %w", c.Root, err)
+	}
+	out, err := c.invokeIn(ctx, os.TempDir(), c.Timeout, nil, "--root", absRoot, "doctor", "--json")
+	if err != nil {
+		return nil, err
+	}
+	if out.runErr != nil {
+		return nil, out.failure("doctor")
+	}
+	var report DoctorReport
+	if err := json.Unmarshal(out.stdout, &report); err != nil {
+		return nil, fmt.Errorf("devmap doctor returned unparseable output: %w", err)
 	}
 	return &report, nil
 }
@@ -359,7 +407,7 @@ func reportsDrift(report any) bool {
 // predatesFlag names the remedy when an installed devmap is older than the
 // contract: clap's refusal of an unknown flag says nothing about versions.
 func predatesFlag(err error, stderr []byte) error {
-	for _, flag := range []string{"--servers-stdin", "--library-stdin", "--agents-stdin"} {
+	for _, flag := range []string{"--servers-stdin", "--library-stdin", "--agents-stdin", "--retire-duplicates"} {
 		if bytes.Contains(stderr, []byte("unexpected argument '"+flag+"'")) {
 			return fmt.Errorf("%w; this devmap predates %s — install the devmap built from this release", err, flag)
 		}
