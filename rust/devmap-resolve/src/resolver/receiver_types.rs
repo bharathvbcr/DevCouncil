@@ -187,7 +187,7 @@ impl Resolver {
         if let Some(chained) = self.swift_chained_receiver(file, scope, name, binding) {
             return Some(chained);
         }
-        if name.contains('.') && !name.contains("::") {
+        if (name.contains('.') || name.contains("->")) && !name.contains("::") {
             if let Some(chained) = self.resolve_chained_receiver_type(file, scope, name, binding) {
                 return Some(chained);
             }
@@ -835,7 +835,7 @@ impl Resolver {
         chain: &str,
         binding: Option<&devmap_extract::model::LocalBinding>,
     ) -> Option<String> {
-        let (prefix, member) = chain.rsplit_once('.')?;
+        let (prefix, member) = Self::split_last_member(chain)?;
         if !Self::is_plain_ident(member) {
             return None;
         }
@@ -851,6 +851,25 @@ impl Resolver {
         // 2. Check if member is a method on base_type
         let family = self.family_of_file(file)?;
         self.method_return_nominal_type(family, file, scope, &base_type, member)
+    }
+
+    /// Split the rightmost `.`, `->`, or `?->` member access off a receiver
+    /// chain (`a.b.c` -> `("a.b", "c")`, `$this->a->b` -> `("$this->a", "b")`).
+    fn split_last_member(chain: &str) -> Option<(&str, &str)> {
+        let dot = chain.rfind('.');
+        let arrow = chain.rfind("->");
+        match (dot, arrow) {
+            (Some(d), Some(a)) if a > d => {
+                let prefix = chain[..a].strip_suffix('?').unwrap_or(&chain[..a]);
+                Some((prefix, &chain[a + 2..]))
+            }
+            (Some(d), _) => Some((&chain[..d], &chain[d + 1..])),
+            (None, Some(a)) => {
+                let prefix = chain[..a].strip_suffix('?').unwrap_or(&chain[..a]);
+                Some((prefix, &chain[a + 2..]))
+            }
+            (None, None) => None,
+        }
     }
 
     /// Evaluates the nominal return type of calling `method` on `base_type`.
@@ -919,23 +938,33 @@ impl Resolver {
         Some(nominal)
     }
 
-    /// `root.field` with exactly one hop of plain identifiers — the shape
-    /// `w.Priority.valid()` and `h.engine.tick()` need. Deeper chains and
-    /// `::` paths are refused: those need inference this resolver does not do.
+    /// `root.field` or `root->field` with exactly one hop of plain identifiers
+    /// — the shape `w.Priority.valid()`, `h.engine.tick()`, and
+    /// `$this->engine->tick()` need. Deeper chains and `::` paths are refused:
+    /// those need inference this resolver does not do (or are peeled by
+    /// [`Self::resolve_chained_receiver_type`]).
     pub(super) fn one_hop_field(receiver: &str) -> Option<(&str, &str)> {
         if receiver.contains("::") {
             return None;
         }
-        let (root, field) = receiver.split_once('.')?;
+        let (root, field) = receiver
+            .split_once('.')
+            .or_else(|| receiver.split_once("?->"))
+            .or_else(|| receiver.split_once("->"))?;
         if root.is_empty()
             || field.is_empty()
             || field.contains('.')
-            || !Self::is_plain_ident(root)
+            || field.contains("->")
+            || !Self::is_receiver_ident(root)
             || !Self::is_plain_ident(field)
         {
             return None;
         }
         Some((root, field))
+    }
+
+    fn is_receiver_ident(name: &str) -> bool {
+        Self::is_plain_ident(name.strip_prefix('$').unwrap_or(name))
     }
 
     pub(super) fn is_plain_ident(name: &str) -> bool {
@@ -1239,12 +1268,21 @@ impl Resolver {
         owner: &str,
         field: &str,
     ) -> Option<String> {
-        if self.family_of_file(file) == Some(LangFamily::Rust) {
+        let family = self.family_of_file(file);
+        if let Some(
+            family @ (LangFamily::Rust
+            | LangFamily::Java
+            | LangFamily::CSharp
+            | LangFamily::CStyle
+            | LangFamily::Php
+            | LangFamily::Ruby),
+        ) = family
+        {
             return self
                 .field_type_on(file, owner, field)
-                .or_else(|| self.rust_field_type_elsewhere(file, owner, field));
+                .or_else(|| self.field_type_elsewhere(family, file, owner, field));
         }
-        if self.family_of_file(file) != Some(LangFamily::Python) {
+        if family != Some(LangFamily::Python) {
             return self.field_type_on(file, owner, field);
         }
         let owner = Self::admissible_nominal_type(owner)?;
@@ -1269,23 +1307,27 @@ impl Resolver {
         .then_some(nominal)
     }
 
-    /// A Rust field of a type declared in *another* file: `self.inner.rt`
+    /// A field of a type declared in *another* file: e.g. `self.inner.rt`
     /// written in `buffer.rs` with `struct Inner { rt: Arc<Runtime> }` in
-    /// `inner.rs`.
+    /// `inner.rs`, or `$this->engine->tick()` in PHP / `self.engine.tick()` in
+    /// Ruby / fields on imported types in Java, C#, and C++.
     ///
     /// The field slots are keyed by the declaring file, so the reading file's
-    /// own lookup cannot see them, and every chain through a struct from
-    /// another module stopped at its first field — measured 2026-12-01 on a
-    /// three-file fixture, `self.inner.rt.run()` and the `Weak` upgrade of
-    /// `self.inner.runtime` both stayed untyped. The owner is the file this one
-    /// binds the name to with a `use`, else the one Rust struct of that name in
-    /// the corpus; the field's written type, a name in the owner's file, is
-    /// handed on only when it names one type from the reader's side as well —
-    /// the rule [`Self::field_type_through`] applies to Python.
-    fn rust_field_type_elsewhere(&self, file: &str, owner: &str, field: &str) -> Option<String> {
-        let (owner_file, owner) = self.rust_struct_elsewhere(file, owner)?;
+    /// own lookup cannot see them. The owner is the file this one binds the
+    /// name to via an import, else the unique same-family class/struct of that
+    /// name in the corpus; the field's written type, a name in the owner's
+    /// file, is handed on only when it names one type from the reader's side as
+    /// well — the rule [`Self::field_type_through`] applies to Python.
+    fn field_type_elsewhere(
+        &self,
+        family: LangFamily,
+        file: &str,
+        owner: &str,
+        field: &str,
+    ) -> Option<String> {
+        let (owner_file, owner) = self.type_elsewhere(family, file, owner)?;
         let nominal = self.field_type_on(&owner_file, &owner, field)?;
-        (self.unique_indexed_type(LangFamily::Rust, &nominal)
+        (self.unique_indexed_type(family, &nominal)
             || self.names_one_type_in_both(file, &owner_file, &nominal))
         .then_some(nominal)
     }
@@ -1293,33 +1335,44 @@ impl Resolver {
     /// The file declaring the Rust struct `owner` when it is not `file`: the
     /// file this one imports it from, else the one Rust struct of that name.
     fn rust_struct_elsewhere(&self, file: &str, owner: &str) -> Option<(String, String)> {
+        self.type_elsewhere(LangFamily::Rust, file, owner)
+    }
+
+    /// The file declaring a `family` class/struct `owner` when it is not
+    /// `file`: the file this one imports it from, else the unique same-family
+    /// class/struct of that name.
+    fn type_elsewhere(
+        &self,
+        family: LangFamily,
+        file: &str,
+        owner: &str,
+    ) -> Option<(String, String)> {
         let owner = Self::admissible_nominal_type(owner)?;
         let imported = self
             .import_bindings
             .get(file)
             .and_then(|bindings| bindings.get(&owner))
             .map(|(target_file, _)| target_file.clone());
-        let owner_file = imported.or_else(|| {
-            // A file that imports the name from outside the index, or from a
-            // local module the index does not hold, has said which `owner` it
-            // means, and the in-repo struct of that name is not it. A glob
-            // import from either counts too: a name a Rust file neither declares
-            // nor imports by name is in scope only through a glob, and that one
-            // may be where it comes from.
-            if self.names_a_non_local_import(file, &owner) {
-                return None;
-            }
-            let mut structs =
-                self.symbol_index
-                    .get(&owner)?
-                    .iter()
-                    .filter(|(_, kind, family, _)| {
-                        LangFamily::Rust.admits(*family)
+        let owner_file =
+            imported.or_else(|| {
+                // A file that imports the name from outside the index, or from a
+                // local module the index does not hold, has said which `owner` it
+                // means, and the in-repo type of that name is not it. A glob
+                // import from either counts too: a name a file neither declares
+                // nor imports by name is in scope only through a glob, and that one
+                // may be where it comes from.
+                if self.names_a_non_local_import(file, &owner) {
+                    return None;
+                }
+                let mut types = self.symbol_index.get(&owner)?.iter().filter(
+                    |(_, kind, candidate_family, _)| {
+                        family.admits(*candidate_family)
                             && matches!(kind, SymbolKind::Struct | SymbolKind::Class)
-                    });
-            let (path, ..) = structs.next()?;
-            structs.next().is_none().then(|| path.clone())
-        })?;
+                    },
+                );
+                let (path, ..) = types.next()?;
+                types.next().is_none().then(|| path.clone())
+            })?;
         (owner_file != file).then_some((owner_file, owner))
     }
 
@@ -1485,6 +1538,13 @@ impl Resolver {
         // only statement of the type, the same fallback the implicit-`self`
         // rung takes. A declaration always outranks it.
         .or_else(|| self.field_initializer_type(file, &owner, field))
+        // PHP property declarations record the `$` sigil (`public Engine $engine;`)
+        // while member access spells the property name without it (`$this->engine`).
+        .or_else(|| {
+            (self.family_of_file(file) == Some(LangFamily::Php) && !field.starts_with('$'))
+                .then(|| self.field_type_on(file, &owner, &format!("${field}")))
+                .flatten()
+        })
     }
 
     /// Whether `owner` declares `field` as a typed or initialized member.
