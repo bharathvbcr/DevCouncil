@@ -448,10 +448,84 @@ fn indexed_head_of(graph: &dc_regress_store::StoreGraph<'_>) -> anyhow::Result<S
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(try_from = "StrictRequestMap")]
 pub struct IpcRequest {
     pub version: u32,
-    #[serde(flatten)]
     pub command: IpcCommand,
+}
+
+/// The wire shape `IpcRequest` is read through once `cmd` has been checked.
+#[derive(Deserialize)]
+struct WireRequest {
+    version: u32,
+    #[serde(flatten)]
+    command: IpcCommand,
+}
+
+/// The request's top-level object, read with duplicate keys refused.
+///
+/// A plain `Map` keeps the last of two equal keys, which would let
+/// `"budget":10,"budget":999999` pass validation on one value and dispatch on
+/// another; the derived struct visitor refused that as a duplicate field, and
+/// this keeps the refusal. Every command field is a scalar or a list of
+/// strings, so the top level is the only place a key can repeat.
+pub struct StrictRequestMap(serde_json::Map<String, Value>);
+
+impl<'de> Deserialize<'de> for StrictRequestMap {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = StrictRequestMap;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a request object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut access: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut map = serde_json::Map::new();
+                while let Some(key) = access.next_key::<String>()? {
+                    if map.contains_key(&key) {
+                        return Err(serde::de::Error::custom(format_args!(
+                            "duplicate field `{key}`"
+                        )));
+                    }
+                    let value: Value = access.next_value()?;
+                    map.insert(key, value);
+                }
+                Ok(StrictRequestMap(map))
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+/// A command is named, never numbered. serde's tag matcher also accepts a
+/// variant *index*, so `{"cmd":1}` would silently select whichever variant is
+/// declared second (today `status`) — a guess, and one that moves whenever a
+/// variant is inserted above it. Anything but a string tag is refused here,
+/// before the derived matcher can read it as an index.
+impl TryFrom<StrictRequestMap> for IpcRequest {
+    type Error = String;
+
+    fn try_from(StrictRequestMap(map): StrictRequestMap) -> Result<Self, Self::Error> {
+        match map.get("cmd") {
+            None | Some(Value::String(_)) => {}
+            Some(other) => {
+                return Err(format!(
+                    "`cmd` must be a command name (a string), got {other}"
+                ))
+            }
+        }
+        let wire: WireRequest =
+            serde_json::from_value(Value::Object(map)).map_err(|error| error.to_string())?;
+        Ok(Self {
+            version: wire.version,
+            command: wire.command,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
