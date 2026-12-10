@@ -15,13 +15,20 @@ package verify
 // pairing below is the fix — a run either names the gates it applied or names
 // the reason it applied none, never neither and never both.
 //
-// Scope classification is deliberately *not* consumed here. dcverify also
-// splits the diff into in-scope and orphan files, but DetectOrphanDiffGaps
-// already owns that question on this side and its gap ids are pinned by the
-// goldens. Two producers of one finding is how the two answers come to
-// disagree, so the planned list is still sent — a reply whose scope arrays were
-// computed against nothing would be actively wrong — and only the findings and
-// the coverage answer are read back.
+// Scope classification stays owned by Go's DetectOrphanDiffGapsWith and
+// DetectDependencyRiskGapsWith (backed by policy.ScopeJudge), whose gap IDs
+// are pinned by the goldens. However, runDiffRigorGates performs a bounded
+// reconciliation check against dcverify's `result.Orphans` as defense in depth
+// against diff-parsing drift: any normalized orphan path that is not tool
+// state (policy.IsToolState) and is not already covered by `in.ChangedFiles`
+// (accounting for path normalization and dirty-submodule prefixes) is returned
+// in `rigorOutcome.orphans` so `verify.Run` can pass it through Go's
+// `DetectOrphanDiffGapsWith` and `DetectDependencyRiskGapsWith` with the
+// shared `ScopeJudge`. Deduplication invariant: paths already present in
+// `in.ChangedFiles` are filtered out before re-evaluation so Go and dcverify
+// never emit duplicate gap IDs, while routing unseen paths through Go's
+// detectors preserves `read_only`, `policy.IsToolState`, and
+// `IsAdvisoryNewTestPath` rules without inventing a second gap vocabulary.
 
 import (
 	"context"
@@ -96,6 +103,10 @@ type rigorOutcome struct {
 	// (stub detection on a file the syntax tree could not read). They do not
 	// block; they keep the run from being called verified.
 	degradedReasons []string
+	// orphans holds normalized paths reported in dcverify's result.Orphans that
+	// were not tool state and not already covered by Input.ChangedFiles.
+	// verify.Run routes them through Go's shared ScopeJudge detectors.
+	orphans []string
 }
 
 // rigorSkipped builds the outcome for a pass that did not happen.
@@ -209,6 +220,7 @@ func runDiffRigorGates(ctx context.Context, in Input, taskID string, planned []s
 		gaps:             gapsFromFindings(taskID, result.Findings),
 		applied:          result.GatesRun(),
 		coverageMeasured: result.Coverage().Measured,
+		orphans:          unseenOrphanPaths(in.ChangedFiles, result.Orphans),
 	}
 	stubDegraded, binaryScanDegraded := dcverify.SplitDegraded(result.StubASTDegraded)
 	if len(stubDegraded) > 0 {
@@ -244,6 +256,63 @@ func runDiffRigorGates(ctx context.Context, in Input, taskID string, planned []s
 		out.gaps = append(out.gaps, gap)
 	}
 	return out
+}
+
+// unseenOrphanPaths returns normalized paths from dcverify's result.Orphans
+// that are neither tool-owned state nor already covered by changedFiles.
+//
+// Matching uses dc.NormalizePlanPath so leading `./` and backslash differences
+// between Go's ChangedFiles and Rust's normalize_candidate do not emit
+// duplicate gaps. A path nested under a changed directory entry (e.g. a dirty
+// submodule whose inner files were synthesized into the diff by
+// attachMissingDiffBytes) is also treated as already covered.
+func unseenOrphanPaths(changedFiles, orphans []string) []string {
+	if len(orphans) == 0 {
+		return nil
+	}
+	seenChanged := make(map[string]struct{}, len(changedFiles))
+	changedDirs := make([]string, 0, len(changedFiles))
+	for _, cf := range changedFiles {
+		norm := strings.TrimSuffix(dc.NormalizePlanPath(cf), "/")
+		if norm == "" {
+			continue
+		}
+		if _, dup := seenChanged[norm]; !dup {
+			seenChanged[norm] = struct{}{}
+			changedDirs = append(changedDirs, norm)
+		}
+	}
+	seenOrphan := make(map[string]struct{}, len(orphans))
+	var unseen []string
+	for _, raw := range orphans {
+		norm := dc.NormalizePlanPath(raw)
+		if norm == "" || policy.IsToolState(norm) {
+			continue
+		}
+		trimmed := strings.TrimSuffix(norm, "/")
+		if _, ok := seenChanged[norm]; ok {
+			continue
+		}
+		if _, ok := seenChanged[trimmed]; ok {
+			continue
+		}
+		coveredByDir := false
+		for _, dir := range changedDirs {
+			if strings.HasPrefix(norm, dir+"/") {
+				coveredByDir = true
+				break
+			}
+		}
+		if coveredByDir {
+			continue
+		}
+		if _, dup := seenOrphan[norm]; dup {
+			continue
+		}
+		seenOrphan[norm] = struct{}{}
+		unseen = append(unseen, norm)
+	}
+	return unseen
 }
 
 // addToolStateSecretScan runs dcverify again, over the tool-owned state the diff

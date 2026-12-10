@@ -282,6 +282,10 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	// RigorApplied that a reader could take for "no findings".
 	rigor := runRigorGates(ctx, in, taskID, plannedExpectingChange(planned))
 	gaps = append(gaps, rigor.gaps...)
+	if len(rigor.orphans) > 0 {
+		gaps = append(gaps, DetectOrphanDiffGapsWith(judge, taskID, planned, rigor.orphans, in.AddedFiles)...)
+		gaps = append(gaps, DetectDependencyRiskGapsWith(judge, taskID, planned, rigor.orphans)...)
+	}
 	meta.RigorApplied = rigor.applied
 	meta.RigorSkippedReason = rigor.skippedReason
 	meta.CoverageMeasured = rigor.coverageMeasured
@@ -611,7 +615,7 @@ func CollectGitStateReport(ctx context.Context, root string) (state GitState, er
 	// no commits yet the empty tree, so what is staged or modified there is
 	// listed and read like any other change instead of being dropped.
 	base := "HEAD"
-	nameOut, err := runGit(ctx, git, gitListingLimit, append([]string{"diff", base, "--name-status", "-z"}, toolStateExcludes()...)...)
+	nameOut, err := runGit(ctx, git, gitListingLimit, append([]string{"diff", base, "--name-status", "-z", "--no-renames"}, toolStateExcludes()...)...)
 	headless := false
 	if err != nil {
 		noHead, headErr := hasNoHead(ctx, git)
@@ -625,7 +629,7 @@ func CollectGitStateReport(ctx context.Context, root string) (state GitState, er
 		if base, err = emptyTreeOID(ctx, git); err != nil {
 			return GitState{}, err
 		}
-		nameOut, err = runGit(ctx, git, gitListingLimit, append([]string{"diff", base, "--name-status", "-z"}, toolStateExcludes()...)...)
+		nameOut, err = runGit(ctx, git, gitListingLimit, append([]string{"diff", base, "--name-status", "-z", "--no-renames"}, toolStateExcludes()...)...)
 		if err != nil {
 			return GitState{}, err
 		}
@@ -641,7 +645,7 @@ func CollectGitStateReport(ctx context.Context, root string) (state GitState, er
 	// Unmerged paths are left out of the index view (--diff-filter=u): git prints
 	// a conflicted path as a `* Unmerged path` stub, which is no diff to parse,
 	// and the worktree view already carries it.
-	stagedOut, err := runGit(ctx, git, gitListingLimit, append([]string{"diff", "--cached", "--diff-filter=u", base, "--name-status", "-z"}, toolStateExcludes()...)...)
+	stagedOut, err := runGit(ctx, git, gitListingLimit, append([]string{"diff", "--cached", "--diff-filter=u", base, "--name-status", "-z", "--no-renames"}, toolStateExcludes()...)...)
 	if err != nil {
 		return GitState{}, err
 	}
@@ -777,8 +781,10 @@ type nameStatus struct {
 }
 
 // parseNameStatus reads `git diff --name-status -z`: a status word, then one
-// path (two for a rename or copy, whose destination is the path that changed),
-// each NUL-terminated. A record that stops short is an error, never a shorter
+// path (two for a rename or copy), each NUL-terminated. A rename (R*) emits
+// both its source path (marked deleted: true) and its destination path so a
+// rename away from an unplanned path is never dropped; a copy (C*) emits its
+// destination path. A record that stops short is an error, never a shorter
 // list.
 func parseNameStatus(listing []byte) ([]nameStatus, error) {
 	fields := strings.Split(string(listing), "\x00")
@@ -798,6 +804,18 @@ func parseNameStatus(listing []byte) ([]nameStatus, error) {
 		}
 		if i+paths > len(fields) {
 			return nil, fmt.Errorf("git diff --name-status ended inside a %q record", status)
+		}
+		if status[0] == 'R' {
+			src, dst := fields[i], fields[i+1]
+			i += paths
+			if src == "" || dst == "" {
+				return nil, fmt.Errorf("git diff --name-status named a %q change with no path", status)
+			}
+			out = append(out,
+				nameStatus{path: src, deleted: true},
+				nameStatus{path: dst},
+			)
+			continue
 		}
 		path := fields[i+paths-1]
 		i += paths
