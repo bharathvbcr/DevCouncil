@@ -329,10 +329,11 @@ type Task struct {
 	Difficulty string `json:"difficulty,omitempty"`
 	// PlannedFiles is the union the store returns: the plan, plus whatever an
 	// executor appended to it. Domain splits the two apart.
-	PlannedFiles     []dc.PlannedFile `json:"planned_files"`
-	AllowedCommands  []string         `json:"allowed_commands"`
-	ExpectedTests    []string         `json:"expected_tests"`
-	ForbiddenChanges []string         `json:"forbidden_changes"`
+	PlannedFiles       []dc.PlannedFile      `json:"planned_files"`
+	AllowedCommands    []string              `json:"allowed_commands"`
+	ExpectedTests      []string              `json:"expected_tests"`
+	VerificationChecks []dc.RunnerDescriptor `json:"verification_checks,omitempty"`
+	ForbiddenChanges   []string              `json:"forbidden_changes"`
 	// AgentAppendedRaw is the appended-scope column exactly as stored. It is
 	// kept in its wire form because the store's compare-and-swap compares text:
 	// a re-serialisation would differ in whitespace or in the bare-string form
@@ -386,6 +387,7 @@ func (t *Task) Domain() *dc.Task {
 		PlannedFiles:              planned,
 		AgentAppendedPlannedFiles: t.AgentAppended,
 		AllowedCommands:           t.AllowedCommands,
+		VerificationChecks:        t.VerificationChecks,
 		ForbiddenChanges:          dc.NormalizePlanPaths(t.ForbiddenChanges),
 		RequirementIDs:            t.RequirementIDs,
 		AcceptanceCriterionIDs:    t.AcceptanceCriterionIDs,

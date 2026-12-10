@@ -12,9 +12,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dc_verify::parse_unified;
-use dc_verify::rigor::{
-    GATE_STUB_ALLOWED, Severity, Strength, detect_stubs_report, detect_stubs_with,
-};
+use dc_verify::rigor::{Severity, Strength, detect_stubs_report, detect_stubs_with};
 
 const MODIFIED: &str = "diff --git a/src/lib.rs b/src/lib.rs
 --- a/src/lib.rs
@@ -89,13 +87,9 @@ new file mode 100644
         .iter()
         .find(|f| f.line == 4)
         .expect("a finding on line 4");
-    assert_eq!(b.gate, GATE_STUB_ALLOWED);
-    assert_eq!(b.severity, Severity::Advisory);
-    assert!(
-        b.message.contains("placeholder until the codec lands"),
-        "{}",
-        b.message
-    );
+    assert_eq!(b.gate, "stub_detection");
+    assert_eq!(b.severity, Severity::Blocking);
+    assert_eq!(b.strength, Strength::Proven);
 }
 
 /// Java and C# are parsed for placeholders, so their findings are `proven` —
@@ -189,18 +183,18 @@ new file mode 100644
     );
     assert!(empty.evidence.contains("onClose"), "{}", empty.evidence);
 
-    let allowed = findings
+    let retry = findings
         .iter()
-        .find(|f| f.gate == GATE_STUB_ALLOWED)
-        .expect("the covered placeholder is recorded");
-    assert_eq!(allowed.line, 9, "{findings:?}");
-    assert!(allowed.message.contains("TASK-31"), "{}", allowed.message);
-    assert_eq!(findings.len(), 2, "{findings:?}");
+        .find(|f| f.line == 9)
+        .expect("the placeholder remains in stub_detection despite inline allow-stub");
+    assert_eq!(
+        (retry.gate, retry.severity, retry.strength),
+        ("stub_detection", Severity::Advisory, Strength::Proven),
+        "{findings:?}"
+    );
 }
 
-/// In the substring fallback a marker on one function must not reach code
-/// that follows it at the same depth: the covering declaration has to be less
-/// indented than the placeholder.
+/// Inline allow-stub comments have no effect on the substring fallback path either.
 #[test]
 fn a_fallback_marker_does_not_cover_code_after_its_function() {
     let diff = "diff --git a/src/y.rs b/src/y.rs
@@ -217,7 +211,11 @@ fn a_fallback_marker_does_not_cover_code_after_its_function() {
         .iter()
         .find(|f| f.line == 2)
         .expect("a finding on line 2");
-    assert_eq!(a.gate, GATE_STUB_ALLOWED, "{findings:?}");
+    assert_eq!(
+        (a.gate, a.severity),
+        ("stub_detection", Severity::Blocking),
+        "{findings:?}"
+    );
     let b = findings
         .iter()
         .find(|f| f.line == 3)
@@ -226,6 +224,91 @@ fn a_fallback_marker_does_not_cover_code_after_its_function() {
         (b.gate, b.severity),
         ("stub_detection", Severity::Blocking),
         "the marker on `a` covered the placeholder after it: {findings:?}"
+    );
+}
+
+#[test]
+fn parses_javascript_ruby_c_cpp_and_bash_with_native_ast_and_degrades_unknown_code_extensions() {
+    let diff = "diff --git a/src/app.js b/src/app.js
+new file mode 100644
+--- /dev/null
++++ b/src/app.js
+@@ -0,0 +1,3 @@
++function compute() {
++    throw new Error(\"not implemented\");
++}
+diff --git a/src/service.rb b/src/service.rb
+new file mode 100644
+--- /dev/null
++++ b/src/service.rb
+@@ -0,0 +1,3 @@
++def calculate
++  raise NotImplementedError
++end
+diff --git a/src/native.c b/src/native.c
+new file mode 100644
+--- /dev/null
++++ b/src/native.c
+@@ -0,0 +1,2 @@
++void empty_fn(void) {
++}
+diff --git a/src/engine.cpp b/src/engine.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/engine.cpp
+@@ -0,0 +1,3 @@
++void run() {
++    throw \"not implemented\";
++}
+diff --git a/scripts/deploy.sh b/scripts/deploy.sh
+new file mode 100644
+--- /dev/null
++++ b/scripts/deploy.sh
+@@ -0,0 +1,3 @@
++deploy() {
++    :
++}
+diff --git a/src/unknown.php b/src/unknown.php
+new file mode 100644
+--- /dev/null
++++ b/src/unknown.php
+@@ -0,0 +1,2 @@
++<?php
++function f() { return 1; }
+";
+    let files = parse_unified(diff).unwrap();
+    let report = detect_stubs_report(&files, &|_| None);
+
+    // JavaScript has test rigor, so parsed_files == 1.
+    assert_eq!(report.parsed_files, 1, "{report:?}");
+
+    for (path, expected_sev) in [
+        ("src/app.js", Severity::Blocking),
+        ("src/service.rb", Severity::Blocking),
+        ("src/native.c", Severity::Advisory),
+        ("src/engine.cpp", Severity::Blocking),
+        ("scripts/deploy.sh", Severity::Advisory),
+    ] {
+        let f = report
+            .findings
+            .iter()
+            .find(|f| f.path == path && f.gate == "stub_detection")
+            .unwrap_or_else(|| panic!("expected AST finding for {path}: {report:?}"));
+        assert_eq!(
+            (f.severity, f.strength),
+            (expected_sev, Strength::Proven),
+            "{path}: {f:?}"
+        );
+    }
+
+    // Unknown code extension `.php` must degrade visibly instead of silently passing.
+    assert!(
+        report
+            .unparsed
+            .iter()
+            .any(|u| u.path == "src/unknown.php" && u.reason.contains("unsupported code language")),
+        "expected src/unknown.php in unparsed degraded list: {:?}",
+        report.unparsed
     );
 }
 

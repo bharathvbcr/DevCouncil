@@ -32,14 +32,13 @@ func TestFailedCommandOutputCannotForgeAnUnrunCheck(t *testing.T) {
 	for _, phrase := range phrases {
 		t.Run(phrase, func(t *testing.T) {
 			t.Setenv("DC_CHECK_OUTPUT", phrase)
-			// The runner hands the line to the platform's shell, which is
-			// cmd.exe on Windows (see verifyShell), so each platform spells the
-			// same two commands its own way: print the phrase, on stdout or on
-			// stderr, then fail.
-			commands := []string{`printf '%s\n' "$DC_CHECK_OUTPUT"; exit 1`, `printf '%s\n' "$DC_CHECK_OUTPUT" >&2; exit 1`}
-			if runtime.GOOS == "windows" {
-				commands = []string{`echo %DC_CHECK_OUTPUT%& exit 1`, `echo %DC_CHECK_OUTPUT% 1>&2& exit 1`}
+			// Direct exec (no shell pipes/redirects): print the phrase on stdout or
+			// stderr, then exit 1.
+			commands := []string{
+				`python3 -c "import os,sys; sys.stdout.write(os.environ.get('DC_CHECK_OUTPUT','')+'\n'); sys.exit(1)"`,
+				`python3 -c "import os,sys; sys.stderr.write(os.environ.get('DC_CHECK_OUTPUT','')+'\n'); sys.exit(1)"`,
 			}
+			_ = runtime.GOOS
 			for _, command := range commands {
 				outcome := verify.DefaultRunCommand(context.Background(), t.TempDir())(command)
 				if outcome.ExitCode != 1 {

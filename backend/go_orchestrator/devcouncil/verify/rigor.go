@@ -29,12 +29,77 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
+
+// LoadStubWaiverEvidence loads signed out-of-band stub waivers for taskID from
+// the DevCouncil store along with the repository's trusted ReviewSigners.
+func LoadStubWaiverEvidence(ctx context.Context, root string, client *store.Client, taskID string) StubWaiverEvidence {
+	ev := StubWaiverEvidence{}
+	ev.Signers, ev.SignersErr = dc.LoadReviewSigners(root)
+	if client == nil {
+		ev.ReadErr = fmt.Errorf("store unavailable")
+		return ev
+	}
+	waivers, err := client.StubWaivers(ctx, taskID)
+	if err != nil {
+		ev.ReadErr = err
+		return ev
+	}
+	ev.Waivers = waivers
+	return ev
+}
+
+// applySignedStubWaivers downgrades a blocking stub_detected finding to
+// advisory stub_declared only when a valid, non-expired, Ed25519-signed
+// StubWaiver in the store matches (taskID, file, line) and verifies against
+// ReviewSigners. Inline `allow-stub` comments in source code are never honored.
+func applySignedStubWaivers(taskID string, gaps []Gap, ev StubWaiverEvidence, now time.Time) []Gap {
+	if len(gaps) == 0 || len(ev.Waivers) == 0 || ev.ReadErr != nil || ev.SignersErr != nil {
+		return gaps
+	}
+	out := make([]Gap, len(gaps))
+	copy(out, gaps)
+	for i := range out {
+		g := &out[i]
+		if g.GapType != "stub_detected" || !g.Blocking || g.File == nil {
+			continue
+		}
+		line := 0
+		if g.Line != nil {
+			line = *g.Line
+		}
+		for _, sw := range ev.Waivers {
+			if sw.Err != nil {
+				continue
+			}
+			w := sw.Waiver
+			if err := w.Validate(); err != nil {
+				continue
+			}
+			if !w.Matches(taskID, *g.File, line, now) {
+				continue
+			}
+			if err := w.VerifySignature(ev.Signers); err != nil {
+				continue
+			}
+			g.GapType = "stub_declared"
+			g.Severity = "low"
+			g.Blocking = false
+			g.Evidence = append(append([]string(nil), g.Evidence...),
+				fmt.Sprintf("signed waiver #%d (key %s): %s", sw.ID, w.KeyID, w.Reason))
+			g.RecommendedFix = "Review the signed stub waiver and its reason; replace the stub before the work is called done."
+			break
+		}
+	}
+	return out
+}
 
 // RigorClient resolves the dcverify binary for a repository, or returns nil
 // when there is none to run.
@@ -393,11 +458,14 @@ func gapsFromFindings(taskID string, findings []dcverify.Finding) []Gap {
 				fix = "Resolve or justify the marker before marking the task done."
 			}
 		case dcverify.GateStubAllowed:
-			// A stub an `allow-stub: <reason>` marker declared intentional.
-			// Recorded rather than dropped, carrying the reason in the
-			// description, so a reviewer can see what was waved through.
-			severity = "low"
-			fix = "Review the declared stub and its reason; replace it before the work is called done."
+			// Inline `allow-stub` comments in source code are author-controlled
+			// and are never honored as a downgrade. Treat any GateStubAllowed
+			// finding emitted by an older dcverify binary as a blocking
+			// stub_detected finding; only a cryptographically signed StubWaiver
+			// verified by applySignedStubWaivers may downgrade it.
+			gapType = "stub_detected"
+			severity = "high"
+			fix = "Replace the placeholder with a real implementation, or record a signed stub waiver in the DevCouncil store."
 		case dcverify.GateAssertFreeTest, dcverify.GateSkippedTest:
 			severity = "medium"
 			fix = dc.RigorActionText(f.Gate, f.Path, f.Line, "")
@@ -428,6 +496,10 @@ func gapsFromFindings(taskID string, findings []dcverify.Finding) []Gap {
 			// agent, so the quote stops here.
 			evidence = "withheld: " + policy.WithheldSecretPath
 		}
+		blocking := f.Blocking()
+		if f.Gate == dcverify.GateStubAllowed {
+			blocking = true
+		}
 		gaps = append(gaps, Gap{
 			// The identity carries gate, path and line, so two findings in one
 			// file stay two gaps rather than collapsing into one in
@@ -439,7 +511,7 @@ func gapsFromFindings(taskID string, findings []dcverify.Finding) []Gap {
 			Description:    f.Message,
 			Evidence:       []string{f.Path + ":" + itoa(line) + ": " + evidence},
 			RecommendedFix: fix,
-			Blocking:       f.Blocking(),
+			Blocking:       blocking,
 			File:           filePtr(f.Path),
 			Line:           &line,
 		})

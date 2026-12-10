@@ -55,7 +55,7 @@ func TestGoldenLeasedVerifyShape(t *testing.T) {
 	if result.CoverageSkippedReason != "no diff to measure" {
 		t.Fatalf("coverage_skipped_reason=%q", result.CoverageSkippedReason)
 	}
-	if result.VerificationMode != "coarse" {
+	if result.VerificationMode != "structured" {
 		t.Fatalf("verification_mode=%q", result.VerificationMode)
 	}
 	if len(result.BlockingGaps) != 2 || result.BlockingGaps[0].GapType != "task_not_implemented" {

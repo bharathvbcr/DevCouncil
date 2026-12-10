@@ -135,7 +135,7 @@ func TestInspectTestRunnerOutcomeBlocksSilentExitZeroAndZeroTestRuns(t *testing.
 		},
 		{
 			name: "python -m pytest mid-run exit before summary",
-			cmd:  "python3 -m pytest -q",
+			cmd:  "python3 -m pytest",
 			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "..\n", OutputCaptured: true},
 		},
 		{
@@ -214,13 +214,17 @@ func TestInspectTestRunnerOutcomeBlocksSilentExitZeroAndZeroTestRuns(t *testing.
 	}{
 		{
 			cmd: "pytest tests/",
-			out: verify.CommandOutcome{ExitCode: 0, Stdout: "=== 4 passed in 0.03s ===\n", OutputCaptured: true},
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				ReportData:     []byte(`<testsuite name="pytest" tests="1"><testcase classname="tests.test_a" name="test_ok"/></testsuite>`),
+				OutputCaptured: true,
+			},
 		},
 		{
 			cmd: "cargo test -p core",
 			out: verify.CommandOutcome{
 				ExitCode:       0,
-				Stdout:         "Running unittests src/lib.rs\ntest x ... ok\ntest result: ok. 1 passed; 0 failed;\n",
+				Stdout:         `{"type":"suite","event":"started","test_count":1}` + "\n" + `{"type":"test","event":"ok","name":"test_x"}` + "\n" + `{"type":"suite","event":"ok","passed":1,"failed":0}` + "\n",
 				OutputCaptured: true,
 			},
 		},
@@ -234,7 +238,11 @@ func TestInspectTestRunnerOutcomeBlocksSilentExitZeroAndZeroTestRuns(t *testing.
 		},
 		{
 			cmd: "go test ./...",
-			out: verify.CommandOutcome{ExitCode: 0, Stdout: "ok  \texample.com/p\t0.012s\n", OutputCaptured: true},
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "{\"Action\":\"pass\",\"Package\":\"example.com/p\",\"Test\":\"TestP\"}\n",
+				OutputCaptured: true,
+			},
 		},
 		{
 			// Synthetic unit-test double (OutputCaptured == false, empty output)
@@ -373,18 +381,26 @@ func TestBlindAmendmentStripsPersuasiveCommentsAndEnforcesStartsBroken(t *testin
 		"T-AMEND",
 		"pytest tests/test_auth.py",
 		verify.CommandOutcome{ExitCode: 0, Stdout: "1 passed in 0.01s\n", OutputCaptured: true},
-		verify.CommandOutcome{ExitCode: 0, Stdout: "1 passed in 0.01s\n", OutputCaptured: true},
+		verify.CommandOutcome{
+			ExitCode:       0,
+			ReportData:     []byte(`<testsuite name="pytest" tests="1"><testcase classname="tests.test_auth" name="test_verify_token"/></testsuite>`),
+			OutputCaptured: true,
+		},
 	)
 	if len(vacuous) != 1 || vacuous[0].GapType != "acceptance_criteria_unproven" {
 		t.Fatalf("expected vacuous pre-fix test to block, got %+v", vacuous)
 	}
 
-	// Valid starts_broken (fails pre-fix, attested pass post-fix) passes cleanly!
+	// Valid starts_broken (fails pre-fix, attested pass post-fix via structured JUnit XML) passes cleanly!
 	valid := verify.VerifyAmendmentStartsBroken(
 		"T-AMEND",
 		"pytest tests/test_auth.py",
 		verify.CommandOutcome{ExitCode: 1, Stdout: "1 failed in 0.01s\n", OutputCaptured: true},
-		verify.CommandOutcome{ExitCode: 0, Stdout: "1 passed in 0.01s\n", OutputCaptured: true},
+		verify.CommandOutcome{
+			ExitCode:       0,
+			ReportData:     []byte(`<testsuite name="pytest" tests="1"><testcase classname="tests.test_auth" name="test_verify_token"/></testsuite>`),
+			OutputCaptured: true,
+		},
 	)
 	if len(valid) != 0 {
 		t.Fatalf("expected valid starts_broken amendment to pass, got %+v", valid)
@@ -409,20 +425,20 @@ func TestBlindAmendmentStripsPersuasiveCommentsAndEnforcesStartsBroken(t *testin
 }
 
 func TestCompoundShellRunnerAndSpoofedPytestProseBlockAsUnattested(t *testing.T) {
-	// 1. Compound command `cd sub && pytest` exiting 0 with empty output must NOT bypass attestation.
+	// 1. Compound shell command `cd sub && pytest` is rejected at validation time as invalid_verification_command.
 	compoundGaps := verify.RunVerificationCommands("T-COMPOUND", []string{"cd backend && pytest tests/"}, func(string) verify.CommandOutcome {
 		return verify.CommandOutcome{ExitCode: 0, Stdout: "", OutputCaptured: true}
 	})
-	if len(compoundGaps) != 1 || compoundGaps[0].GapType != "unattested_test_run" {
-		t.Fatalf("compound `cd backend && pytest` bypassed runner attestation: %+v", compoundGaps)
+	if len(compoundGaps) != 1 || compoundGaps[0].GapType != "invalid_verification_command" || !compoundGaps[0].Blocking {
+		t.Fatalf("compound `cd backend && pytest` was not rejected at validation time: %+v", compoundGaps)
 	}
 
-	// 2. Spoofed `print("1 passed"); os._exit(0)` without real pytest `in <dur>s` summary must block!
+	// 2. Spoofed `print("1 passed"); os._exit(0)` without structured JUnit XML report must block!
 	spoofGaps := verify.RunVerificationCommands("T-SPOOF", []string{"pytest tests/"}, func(string) verify.CommandOutcome {
 		return verify.CommandOutcome{ExitCode: 0, Stdout: "1 passed\n", OutputCaptured: true}
 	})
 	if len(spoofGaps) != 1 || spoofGaps[0].GapType != "unattested_test_run" {
-		t.Fatalf("spoofed `1 passed` prose bypassed pytest footer attestation: %+v", spoofGaps)
+		t.Fatalf("spoofed `1 passed` prose bypassed pytest structured report attestation: %+v", spoofGaps)
 	}
 }
 
@@ -495,7 +511,11 @@ func TestReadOnlyPlannedFilesAndWiredOracleComparatorBlockTamperingInVerifyRun(t
 	// Restore clean oracle and verify incomplete DevMapCone degrades an otherwise-clean run!
 	mustWrite("tests/oracle_test.go", "package src_test\n")
 	in.RunCommand = func(string) verify.CommandOutcome {
-		return verify.CommandOutcome{ExitCode: 0, Stdout: "ok  \texample.com/src\t0.01s\n", OutputCaptured: true}
+		return verify.CommandOutcome{
+			ExitCode:       0,
+			Stdout:         `{"Action":"pass","Package":"example.com/src","Test":"TestVal"}` + "\n",
+			OutputCaptured: true,
+		}
 	}
 	cleanGaps, cleanMeta := verify.Run(context.Background(), in)
 	degradedMCP := verify.ToMCP("T-RUN-ORACLE", cleanGaps, cleanMeta)
@@ -857,12 +877,16 @@ func TestDCVerifyEnforcesLean4TCBSoundnessAsHardSafetyGate(t *testing.T) {
 			ID:           "TASK-LEAN-UNSOUND",
 			PlannedFiles: []dc.PlannedFile{{Path: "Spec.lean", AllowedChange: dc.ChangeCreate}},
 		},
-		GateMode:     "advisory",
-		ChangedFiles: []string{"Spec.lean"},
-		AddedFiles:   map[string]struct{}{"Spec.lean": {}},
-		DiffContent:  unsoundDiff,
-		WorkPresent:  true,
-		Rigor:        dcverify.New(dcverifyBin, root),
+		GateMode:           "advisory",
+		ChangedFiles:       []string{"Spec.lean"},
+		AddedFiles:         map[string]struct{}{"Spec.lean": {}},
+		DiffContent:        unsoundDiff,
+		WorkPresent:        true,
+		Rigor:              dcverify.New(dcverifyBin, root),
+		VerificationChecks: []dc.RunnerDescriptor{{ID: "lean-check", Runner: "true"}},
+		RunDescriptor: func(dc.RunnerDescriptor) verify.CommandOutcome {
+			return verify.CommandOutcome{ExitCode: 0}
+		},
 	}
 	gaps, meta := verify.Run(ctx, in)
 	var leanGaps []verify.Gap

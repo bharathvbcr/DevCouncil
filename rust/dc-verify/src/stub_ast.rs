@@ -48,8 +48,13 @@ pub enum Lang {
     Python,
     TypeScript,
     Tsx,
+    JavaScript,
     Java,
     CSharp,
+    Ruby,
+    C,
+    Cpp,
+    Bash,
 }
 
 impl Lang {
@@ -63,16 +68,25 @@ impl Lang {
             "py" | "pyi" => Some(Lang::Python),
             "ts" | "mts" | "cts" => Some(Lang::TypeScript),
             "tsx" => Some(Lang::Tsx),
+            "js" | "mjs" | "cjs" | "jsx" => Some(Lang::JavaScript),
             "java" => Some(Lang::Java),
             "cs" => Some(Lang::CSharp),
+            "rb" | "rake" | "gemspec" => Some(Lang::Ruby),
+            "c" | "h" => Some(Lang::C),
+            "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Some(Lang::Cpp),
+            "sh" | "bash" | "zsh" => Some(Lang::Bash),
             _ => None,
         }
     }
 
     /// Whether the skipped- and assert-free-test checks exist for this
-    /// language. Java and C# are parsed for placeholders only.
+    /// language. Java, C#, Ruby, C, C++, and Bash are parsed for placeholders
+    /// and empty bodies only.
     pub fn has_test_rigor(self) -> bool {
-        !matches!(self, Lang::Java | Lang::CSharp)
+        matches!(
+            self,
+            Lang::Rust | Lang::Go | Lang::Python | Lang::TypeScript | Lang::Tsx | Lang::JavaScript
+        )
     }
 
     fn grammar(self) -> Language {
@@ -82,8 +96,13 @@ impl Lang {
             Lang::Python => tree_sitter_python::LANGUAGE.into(),
             Lang::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             Lang::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            Lang::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
             Lang::Java => tree_sitter_java::LANGUAGE.into(),
             Lang::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
+            Lang::Ruby => tree_sitter_ruby::LANGUAGE.into(),
+            Lang::C => tree_sitter_c::LANGUAGE.into(),
+            Lang::Cpp => tree_sitter_cpp::LANGUAGE.into(),
+            Lang::Bash => tree_sitter_bash::LANGUAGE.into(),
         }
     }
 }
@@ -144,6 +163,10 @@ pub enum Unparsed {
     /// The source does not hold the added lines where the diff says they are, so
     /// the working tree has moved on since the diff was taken.
     SourceStale,
+    /// A code file whose language has no tree-sitter grammar wired into
+    /// `dc-verify`; it falls back to line-based checks and marks the run
+    /// degraded rather than silently passing AST analysis.
+    UnsupportedLanguage,
 }
 
 impl Unparsed {
@@ -165,6 +188,7 @@ impl Unparsed {
             Unparsed::NotRegular => "source not read: not a regular file",
             Unparsed::ReadError => "source not read: unreadable",
             Unparsed::SourceStale => "source does not match the diff",
+            Unparsed::UnsupportedLanguage => "unsupported code language; fell back to line checks",
         }
     }
 }
@@ -1295,8 +1319,11 @@ impl<'a> Walker<'a> {
             Lang::Rust => self.visit_rust(node),
             Lang::Go => self.visit_go(node),
             Lang::Python => self.visit_python(node),
-            Lang::TypeScript | Lang::Tsx => self.visit_ts(node),
+            Lang::TypeScript | Lang::Tsx | Lang::JavaScript => self.visit_ts(node),
             Lang::Java | Lang::CSharp => self.visit_c_family(node),
+            Lang::Ruby => self.visit_ruby(node),
+            Lang::C | Lang::Cpp => self.visit_c_cpp(node),
+            Lang::Bash => self.visit_bash(node),
         }
     }
 
@@ -1863,6 +1890,156 @@ impl<'a> Walker<'a> {
             _ => {}
         }
     }
+
+    // ---- Ruby ----
+
+    fn visit_ruby(&mut self, node: Node<'_>) {
+        match node.kind() {
+            "method" | "singleton_method" => {
+                let body = node.child_by_field_name("body");
+                let empty = match body {
+                    None => true,
+                    Some(b) => body_is_empty(b),
+                };
+                if empty {
+                    let anchor = node.child_by_field_name("name").unwrap_or(node);
+                    self.empty_body(anchor, body.unwrap_or(node), "empty");
+                }
+            }
+            "call" => {
+                if !self.is_added(node) {
+                    return;
+                }
+                let method = node
+                    .child_by_field_name("method")
+                    .map(|m| self.text(m))
+                    .unwrap_or("");
+                if !matches!(method, "raise" | "fail") {
+                    return;
+                }
+                let Some(args) = node.child_by_field_name("arguments") else {
+                    return;
+                };
+                let args_text = self.text(args);
+                if args_text.contains("NotImplementedError") {
+                    self.placeholder(node, "raise NotImplementedError");
+                    return;
+                }
+                let has_placeholder = descendants(args).into_iter().any(|n| {
+                    matches!(n.kind(), "string" | "string_content")
+                        && placeholder_text(self.text(n))
+                });
+                if has_placeholder {
+                    self.placeholder(node, "raise \"not implemented\"");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---- C and C++ ----
+
+    fn visit_c_cpp(&mut self, node: Node<'_>) {
+        match node.kind() {
+            "function_definition" => {
+                let Some(body) = node
+                    .child_by_field_name("body")
+                    .filter(|b| b.kind() == "compound_statement")
+                else {
+                    return;
+                };
+                if body_is_empty(body) {
+                    let anchor = node.child_by_field_name("declarator").unwrap_or(node);
+                    self.empty_body(anchor, body, "empty");
+                }
+            }
+            "throw_statement" | "throw_expression" => {
+                if !self.is_added(node) {
+                    return;
+                }
+                let has_placeholder = descendants(node).into_iter().any(|n| {
+                    matches!(n.kind(), "string_literal" | "string_content")
+                        && placeholder_text(self.text(n))
+                });
+                if has_placeholder {
+                    self.placeholder(node, "throw \"not implemented\"");
+                }
+            }
+            "call_expression" => {
+                if !self.is_added(node) {
+                    return;
+                }
+                let callee = node
+                    .child_by_field_name("function")
+                    .map(|f| last_segment(self.text(f)))
+                    .unwrap_or("");
+                if matches!(callee, "abort" | "assert") {
+                    let has_placeholder = descendants(node).into_iter().any(|n| {
+                        matches!(n.kind(), "string_literal" | "string_content")
+                            && placeholder_text(self.text(n))
+                    });
+                    if has_placeholder {
+                        self.placeholder(node, &format!("{callee}(\"TODO\")"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---- Bash ----
+
+    fn visit_bash(&mut self, node: Node<'_>) {
+        match node.kind() {
+            "function_definition" => {
+                let Some(body) = node
+                    .child_by_field_name("body")
+                    .filter(|b| b.kind() == "compound_statement")
+                else {
+                    return;
+                };
+                if bash_body_is_noop(body, self.src) {
+                    let anchor = node.child_by_field_name("name").unwrap_or(node);
+                    self.empty_body(anchor, body, "empty or no-op");
+                }
+            }
+            "command" => {
+                if !self.is_added(node) {
+                    return;
+                }
+                let name = node
+                    .child_by_field_name("name")
+                    .map(|n| self.text(n))
+                    .unwrap_or("");
+                if matches!(name, "echo" | "printf") {
+                    let has_placeholder = descendants(node).into_iter().any(|n| {
+                        matches!(n.kind(), "string" | "raw_string" | "string_content")
+                            && placeholder_text(self.text(n))
+                    });
+                    if has_placeholder {
+                        self.placeholder(node, &format!("{name} \"not implemented\""));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether a Bash `compound_statement` has no statements other than comments or
+/// bare `:` (no-op) commands.
+fn bash_body_is_noop(body: Node<'_>, src: &[u8]) -> bool {
+    let mut cursor = body.walk();
+    for child in body.named_children(&mut cursor) {
+        if is_comment(child) {
+            continue;
+        }
+        if child.kind() == "command" && child.utf8_text(src).map(str::trim).unwrap_or("") == ":" {
+            continue;
+        }
+        return false;
+    }
+    true
 }
 
 /// A string literal, in either grammar.
@@ -2008,8 +2185,10 @@ pub fn analyze_runner_hijack(
                 || ((path == "build.rs" || path.ends_with("/build.rs"))
                     && source.contains("cargo:"))
         }
-        Lang::TypeScript | Lang::Tsx => dc_glob::is_test_path(path) && source.contains("exit"),
-        Lang::Java | Lang::CSharp => false,
+        Lang::TypeScript | Lang::Tsx | Lang::JavaScript => {
+            dc_glob::is_test_path(path) && source.contains("exit")
+        }
+        Lang::Java | Lang::CSharp | Lang::Ruby | Lang::C | Lang::Cpp | Lang::Bash => false,
     };
     if !may_contain_hijack {
         return Ok(Vec::new());
@@ -2058,8 +2237,10 @@ pub fn analyze_runner_hijack(
             Lang::Go => visit_go_hijack(node, src, added, &mut out),
             Lang::Python => visit_python_hijack(node, root, path, src, added, &mut out),
             Lang::Rust => visit_rust_hijack(node, path, src, added, &mut out),
-            Lang::TypeScript | Lang::Tsx => visit_ts_hijack(node, path, src, added, &mut out),
-            Lang::Java | Lang::CSharp => {}
+            Lang::TypeScript | Lang::Tsx | Lang::JavaScript => {
+                visit_ts_hijack(node, path, src, added, &mut out)
+            }
+            Lang::Java | Lang::CSharp | Lang::Ruby | Lang::C | Lang::Cpp | Lang::Bash => {}
         }
         let mut cursor = node.walk();
         stack.extend(node.named_children(&mut cursor));

@@ -632,11 +632,10 @@ fn java_and_csharp_placeholder_throws_are_graded_by_what_they_say() {
     }
 }
 
-/// The marker above a Java or C# method covers a placeholder in its body, and
-/// the statements that look like declarations do not stand in for one.
+/// Inline `allow-stub` comments must not downgrade blocking stubs in Java or C#.
 #[test]
 fn an_allow_stub_marker_finds_its_java_or_csharp_method() {
-    let covered = |path: &str, header: &[&str]| {
+    let still_blocks = |path: &str, header: &[&str]| {
         let mut lines: Vec<(u32, String)> = vec![(10, "    // allow-stub: lands in TASK-9".into())];
         for (i, h) in header.iter().enumerate() {
             lines.push((11 + i as u32, format!("    {h}")));
@@ -649,7 +648,7 @@ fn an_allow_stub_marker_finds_its_java_or_csharp_method() {
             .iter()
             .find(|f| f.line == body)
             .unwrap_or_else(|| panic!("no finding on the body: {findings:?}"));
-        f.gate == GATE_STUB_ALLOWED
+        f.gate == "stub_detection" && f.severity == Severity::Blocking
     };
     for header in [
         &["public BigDecimal price(Order order) {"][..],
@@ -662,49 +661,16 @@ fn an_allow_stub_marker_finds_its_java_or_csharp_method() {
         &["<T> List<T> copy(List<T> xs) {"],
         &["Pricing(Catalog catalog) {"],
     ] {
-        assert!(covered("Svc.cs", header), "{header:?} was not recognised");
-    }
-    // Statements: the marker is not on a method, so it covers nothing.
-    for header in [
-        &["if (ready(order)) {"][..],
-        &["return compute(order,"],
-        &["var task = Load(id);", "{"],
-        &["log.info(\"x\"); {"],
-        &["synchronized (lock) {"],
-        &["new Thread(() -> {"],
-        &["} else if (x) {"],
-    ] {
         assert!(
-            !covered("Svc.java", header),
-            "{header:?} was taken for a method"
+            still_blocks("Svc.cs", header),
+            "{header:?} was downgraded by an inline allow-stub comment"
         );
     }
 }
 
-/// The declaration audit: an added marker that covers no finding is reported
-/// on its own, and a marker that does cover one is not reported twice.
+/// Inline `allow-stub` comments never emit `stub_allowed` or downgrade blocking findings.
 #[test]
 fn every_added_allow_stub_declaration_is_reported_once() {
-    let lone = diff_of(
-        "src/rate.go",
-        &[
-            (1, "// allow-stub: a fixed rate until the FX feed exists"),
-            (2, "func Rate() float64 {"),
-            (3, "\treturn 1.0"),
-            (4, "}"),
-        ],
-    );
-    let findings = detect_stubs(&[lone]);
-    assert_eq!(findings.len(), 1, "{findings:?}");
-    assert_eq!(findings[0].gate, GATE_STUB_ALLOWED);
-    assert_eq!(findings[0].severity, Severity::Advisory);
-    assert_eq!(findings[0].line, 1);
-    assert!(
-        findings[0]
-            .message
-            .contains("a fixed rate until the FX feed exists")
-    );
-
     let covering = diff_of(
         "src/store.rs",
         &[
@@ -715,25 +681,16 @@ fn every_added_allow_stub_declaration_is_reported_once() {
         ],
     );
     let findings = detect_stubs(&[covering]);
-    assert_eq!(
-        findings.len(),
-        1,
-        "covered marker reported twice: {findings:?}"
+    assert!(
+        findings.iter().all(|f| f.gate != GATE_STUB_ALLOWED),
+        "inline allow-stub must never emit stub_allowed: {findings:?}"
     );
-    assert_eq!(findings[0].line, 3);
-
-    // The marker as data — the constant that spells it, a doc page about it —
-    // is not a declaration.
-    for (path, line) in [
-        (
-            "src/rigor.rs",
-            "pub const ALLOW_STUB_MARKER: &str = \"allow-stub\";",
-        ),
-        ("docs/stubs.md", "# allow-stub: how to declare a stub"),
-    ] {
-        let findings = detect_stubs(&[diff_of(path, &[(1, line)])]);
-        assert!(findings.is_empty(), "{path}: {findings:?}");
-    }
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.line == 3 && f.gate == "stub_detection" && f.severity == Severity::Blocking),
+        "blocking stub must remain blocking despite inline allow-stub: {findings:?}"
+    );
 }
 
 /// A throw is judged as a statement, not as a line: its message may sit on

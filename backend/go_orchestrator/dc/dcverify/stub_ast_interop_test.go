@@ -81,7 +81,9 @@ func TestTestRigorGatesAreClaimedOnlyForParsedLanguages(t *testing.T) {
 
 // A modified file is parsed from the working tree under --root, which is what
 // lets the gate tell a placeholder from the same bytes in a string literal.
-func TestTheBinaryParsesTheWorkingTreeAndHonoursAllowStub(t *testing.T) {
+// Inline `allow-stub` comments are author-controlled and no longer downgrade
+// blocking stubs; signed out-of-band waivers in the store replace them.
+func TestTheBinaryParsesTheWorkingTreeAndIgnoresInlineAllowStub(t *testing.T) {
 	c := client(t)
 	post := "pub fn a() -> u8 { 1 }\n" +
 		"pub fn b() -> &'static str { \"todo!()\" }\n" +
@@ -103,13 +105,20 @@ func TestTheBinaryParsesTheWorkingTreeAndHonoursAllowStub(t *testing.T) {
 +pub fn c() { todo!() }
 `
 	by := findingsByGate(t, c, diff)
-	if stubs := by[GateStubDetection]; len(stubs) != 0 {
-		t.Errorf("a string literal and an allowed stub still produced stub findings: %+v", stubs)
+	var blocking []Finding
+	for _, f := range by[GateStubDetection] {
+		if f.Line == 2 {
+			t.Errorf("string literal todo!() on line 2 should not produce a stub finding: %+v", f)
+		}
+		if f.Blocking() {
+			blocking = append(blocking, f)
+		}
 	}
-	allowed := by[GateStubAllowed]
-	if len(allowed) != 1 || allowed[0].Line != 4 || allowed[0].Blocking() ||
-		!strings.Contains(allowed[0].Message, "blocked on the v2 storage API") {
-		t.Fatalf("stub_allowed = %+v, want one advisory finding on line 4 carrying the reason", allowed)
+	if len(blocking) != 1 || blocking[0].Line != 4 || blocking[0].Strength != StrengthProven {
+		t.Fatalf("blocking stub_detection = %+v, want one proven blocking finding on line 4", blocking)
+	}
+	if allowed := by[GateStubAllowed]; len(allowed) != 0 {
+		t.Fatalf("stub_allowed = %+v, want empty (inline allow-stub comments must not downgrade stubs)", allowed)
 	}
 
 	// The same diff against a working tree that does not match it: the

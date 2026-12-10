@@ -12,7 +12,7 @@
 //! conservative about what it flags: a rigor check with a high false-positive
 //! rate gets turned off, and a gate nobody runs protects nothing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use crate::{ChangeStatus, FileDiff, stub_ast};
 
@@ -705,6 +705,12 @@ pub fn detect_stubs_report(
     let mut unparsed = Vec::new();
     for file in files {
         let lang = stub_ast::Lang::for_path(&file.path);
+        if lang.is_none() && is_unknown_code_extension(&file.path) {
+            unparsed.push(UnparsedFile {
+                path: file.path.clone(),
+                reason: stub_ast::Unparsed::UnsupportedLanguage.as_str(),
+            });
+        }
         let post_image = match post_image(file, source) {
             Ok(text) => Some(text),
             Err(PostImageMiss::TooLarge) => {
@@ -750,7 +756,6 @@ pub fn detect_stubs_report(
             _ => None,
         };
         let mut mine = Vec::new();
-        let mut scopes = Vec::new();
         if let Some(ast) = &ast {
             if lang.is_some_and(stub_ast::Lang::has_test_rigor) {
                 parsed_files += 1;
@@ -770,20 +775,11 @@ pub fn detect_stubs_report(
                     evidence: safe_evidence(evidence),
                     message: f.message.clone(),
                 });
-                scopes.push(Scope::Known(f.scope_line));
             }
         }
         let line_based = substring_findings(file, ast.is_none());
-        // A parsed file knows each placeholder's function; on the substring
-        // path it has to be inferred from the lines.
-        let unparsed = if ast.is_none() {
-            Scope::Infer
-        } else {
-            Scope::Known(None)
-        };
-        scopes.extend(line_based.iter().map(|_| unparsed));
         mine.extend(line_based);
-        apply_allow_stub(&mut mine, &scopes, file, lines.as_deref());
+        apply_allow_stub(&mut mine, file, lines.as_deref());
         findings.extend(mine);
     }
     StubReport {
@@ -855,11 +851,6 @@ fn substring_findings(file: &FileDiff, include_bodies: bool) -> Vec<Finding> {
         for (index, (line_no, content)) in file.added_lines.iter().enumerate() {
             let lowered = content.to_ascii_lowercase();
             let trimmed = lowered.trim();
-            if trimmed.contains(ALLOW_STUB_MARKER) {
-                // The declaration itself, not a stub. Its reason is recorded
-                // on the finding it covers.
-                continue;
-            }
 
             if include_bodies
                 && is_c_family_source(&file.path)
@@ -1420,300 +1411,105 @@ fn contains_word(text: &str, phrase: &str) -> bool {
 /// author has said the code beneath it is a stub, which is the strongest
 /// evidence of one there is, and a body the gate does not recognise — a
 /// constant return, a no-op — is exactly where nothing else would say so.
-fn apply_allow_stub(
-    findings: &mut Vec<Finding>,
-    scopes: &[Scope],
-    file: &FileDiff,
-    lines: Option<&[&str]>,
-) {
-    let added: HashMap<u32, &str> = file
-        .added_lines
-        .iter()
-        .map(|(n, s)| (*n, s.as_str()))
-        .collect();
-    let line_at = |n: u32| -> Option<&str> {
-        match lines {
-            Some(l) => l.get((n as usize).checked_sub(1)?).copied(),
-            None => added.get(&n).copied(),
-        }
-    };
-    let c_family = is_c_family_source(&file.path);
-    // The marker on `start`, or in the annotation lines directly above it,
-    // with the line it is on.
-    let declared_at = |start: u32| -> Option<(u32, String)> {
-        let mut n = start;
-        let mut first = true;
-        while let Some(text) = line_at(n) {
-            let trimmed = text.trim();
-            if !first && !is_annotation_line(trimmed, c_family) {
-                return None;
-            }
-            if let Some(r) = allow_stub_reason(trimmed) {
-                return Some((n, r));
-            }
-            first = false;
-            n = n.checked_sub(1).filter(|m| *m >= 1)?;
-        }
-        None
-    };
-    let mut covering: HashSet<u32> = HashSet::new();
-    for (finding, scope) in findings.iter_mut().zip(scopes) {
-        if finding.gate == "secret_scan" {
-            continue;
-        }
-        // A marker on the function covers a placeholder in its body.
-        let enclosing = match scope {
-            Scope::Known(line) => *line,
-            Scope::Infer => inferred_function_line(finding.line, &line_at, c_family),
-        };
-        let declared = declared_at(finding.line).or_else(|| enclosing.and_then(declared_at));
-        let reason = declared.map(|(marker_line, r)| {
-            covering.insert(marker_line);
-            r
-        });
-        match reason {
-            Some(r) if !r.is_empty() => {
-                finding.message = format!("stub allowed: {r} (was: {})", finding.message);
-                finding.gate = GATE_STUB_ALLOWED;
-                finding.severity = Severity::Advisory;
-            }
-            Some(_) => {
-                finding.message = format!(
-                    "{} (an {ALLOW_STUB_MARKER} marker covers this line but gives no reason, \
-                     so it is not honoured)",
-                    finding.message
-                );
-            }
-            None => {}
-        }
-    }
-
-    // Prose is where a marker is written about, not used.
-    if [".md", ".rst", ".txt"]
-        .iter()
-        .any(|ext| file.path.ends_with(ext))
-    {
-        return;
-    }
-    for (line_no, content) in &file.added_lines {
-        if covering.contains(line_no) {
-            continue;
-        }
-        let Some(reason) = declared_allow_stub(content) else {
-            continue;
-        };
-        let message = if reason.is_empty() {
-            format!(
-                "added an {ALLOW_STUB_MARKER} declaration with no reason over code no stub check \
-                 recognised; review what it declares"
-            )
-        } else {
-            format!(
-                "stub declared: {reason} (an {ALLOW_STUB_MARKER} declaration over code no stub \
-                 check recognised; review what it declares)"
-            )
-        };
-        findings.push(Finding {
-            gate: GATE_STUB_ALLOWED,
-            severity: Severity::Advisory,
-            strength: Strength::Derived,
-            path: file.path.clone(),
-            line: *line_no,
-            evidence: safe_evidence(content),
-            message,
-        });
-    }
-}
-
-/// The reason an allow-stub marker written as a comment gives, or `None` for a
-/// line where the marker is not in a comment — the constant that spells it, a
-/// test string quoting it.
-fn declared_allow_stub(line: &str) -> Option<String> {
-    let at = line.to_ascii_lowercase().find(ALLOW_STUB_MARKER)?;
-    let before = line[..at].trim_end();
-    ["//", "#", "/*", "*", "--", "<!--"]
-        .iter()
-        .any(|opener| before.ends_with(opener))
-        .then(|| allow_stub_reason(line.trim()))
-        .flatten()
-}
-
-/// Where a finding's enclosing function is, for [`apply_allow_stub`].
-#[derive(Debug, Clone, Copy)]
-enum Scope {
-    /// From the parse: the declaration line, or `None` for a finding that is
-    /// already anchored on one.
-    Known(Option<u32>),
-    /// Substring path: infer it with [`inferred_function_line`].
-    Infer,
-}
-
-/// How far above a finding the substring path looks for its function.
-const MAX_SCOPE_SEARCH_LINES: u32 = 400;
-
-/// The nearest line above `line` that declares a function and is indented
-/// less than `line` itself, on the substring path where there is no tree.
+/// Inline `allow-stub` comments no longer downgrade blocking findings.
 ///
-/// The indentation rule is what stops a marker on one function from covering
-/// code that follows it: a placeholder at the function's own depth is not in
-/// its body. A line that cannot be read ends the search, so with no working
-/// tree only the diff's own contiguous added lines are considered.
-///
-/// `c_family` also recognises Java and C# method declarations, which have no
-/// keyword; see [`declares_c_family_method`].
-fn inferred_function_line<'a>(
-    line: u32,
-    line_at: &dyn Fn(u32) -> Option<&'a str>,
-    c_family: bool,
-) -> Option<u32> {
-    let indent = |s: &str| s.len() - s.trim_start().len();
-    let own = indent(line_at(line)?);
-    let mut n = line;
-    for _ in 0..MAX_SCOPE_SEARCH_LINES {
-        n = n.checked_sub(1).filter(|m| *m >= 1)?;
-        let text = line_at(n)?;
-        if text.trim().is_empty() {
-            continue;
-        }
-        let trimmed = text.trim();
-        if indent(text) < own
-            && (declares_function(trimmed) || c_family && declares_c_family_method(trimmed))
-        {
-            return Some(n);
-        }
-    }
-    None
-}
+/// Stub waivers must be recorded out-of-band in the DevCouncil store and
+/// cryptographically signed by a trusted key in `.devcouncil/review_signers.json`
+/// (verified by the Go orchestrator). Source-code comments are author-controlled
+/// and must never affect finding severity or gate classification.
+fn apply_allow_stub(_findings: &mut [Finding], _file: &FileDiff, _lines: Option<&[&str]>) {}
 
-/// Whether a trimmed line opens a function in one of the languages whose
-/// keyword makes that recognisable from the line alone.
-fn declares_function(trimmed: &str) -> bool {
-    const MODIFIERS: &[&str] = &[
-        "pub",
-        "pub(crate)",
-        "pub(super)",
-        "async",
-        "unsafe",
-        "const",
-        "extern",
-        "export",
-        "default",
-        "static",
-        "public",
-        "private",
-        "protected",
-    ];
-    let mut words = trimmed.split_whitespace().peekable();
-    while words.peek().is_some_and(|w| MODIFIERS.contains(w)) {
-        words.next();
-    }
-    matches!(words.next(), Some("fn" | "def" | "func" | "function"))
-}
-
-/// Whether a trimmed Java or C# line opens a method or constructor.
+/// Whether `path` has a code/source file extension that `stub_ast::Lang::for_path`
+/// does not parse with a native tree-sitter grammar.
 ///
-/// These declare a method as `[annotations] [modifiers] [type] name(params)`,
-/// so the shape is: something before a `(`, ending in a bare identifier, with
-/// at least one word before that identifier, and not a statement. A statement
-/// gives itself away by its first word (`return`, `throw`, `if`, `new`, …),
-/// by an `=` before the parenthesis, by a qualified callee (`log.info(`), or
-/// by ending in `;` — which also excludes an abstract or interface method,
-/// which has no body to hold a placeholder.
-fn declares_c_family_method(trimmed: &str) -> bool {
-    const STATEMENT_WORDS: &[&str] = &[
-        "if",
-        "else",
-        "for",
-        "foreach",
-        "while",
-        "do",
-        "switch",
-        "case",
-        "catch",
-        "try",
-        "finally",
-        "using",
-        "lock",
-        "return",
-        "throw",
-        "new",
-        "await",
-        "yield",
-        "var",
-        "fixed",
-        "checked",
-        "unchecked",
-        "synchronized",
-        "assert",
-        "goto",
-        "break",
-        "continue",
-        "when",
-        "typeof",
-        "sizeof",
-        "nameof",
-        "default",
-        "}",
-    ];
-    if trimmed.ends_with(';') {
-        return false;
-    }
-    let Some(open) = trimmed.find('(') else {
+/// Non-code files (docs, configs, data, images, lockfiles) return false so they
+/// do not degrade a verification run; any unrecognized programming/scripting
+/// extension returns true so the run is explicitly marked degraded instead of
+/// silently falling back to substring checks.
+fn is_unknown_code_extension(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let Some((_, ext)) = name.rsplit_once('.') else {
         return false;
     };
-    let head = &trimmed[..open];
-    if head.contains('=') {
-        return false;
-    }
-    // Annotations (`@Override`) and attributes (`[HttpGet]`) on the same line
-    // precede the declaration rather than being part of it.
-    let words: Vec<&str> = head
-        .split_whitespace()
-        .filter(|w| !w.starts_with('@') && !w.starts_with('['))
-        .collect();
-    let is_identifier = |w: &str| {
-        w.starts_with(|c: char| c.is_alphabetic() || c == '_')
-            && w.chars().all(|c| c.is_alphanumeric() || c == '_')
-    };
-    match words[..] {
-        [first, .., name] => is_identifier(name) && !STATEMENT_WORDS.contains(&first),
-        // A constructor with no modifier, `Pricing(Catalog c) {`: one
-        // capitalised name whose parameter list closes on the line. A call
-        // statement of that shape would end in `;`, refused above.
-        [name] => {
-            is_identifier(name)
-                && name.starts_with(char::is_uppercase)
-                && trimmed.trim_end_matches('{').trim_end().ends_with(')')
-        }
-        [] => false,
-    }
-}
-
-/// A line that sits between a declaration and what it annotates.
-///
-/// In Java and C# that includes a C# attribute, `[HttpGet]`. Only there: in
-/// most other languages a line opening with `[` is a list or an index, and
-/// treating it as an annotation would let a marker reach across code.
-fn is_annotation_line(trimmed: &str, c_family: bool) -> bool {
-    (c_family && trimmed.starts_with('['))
-        || trimmed.starts_with("//")
-        || trimmed.starts_with('#')
-        || trimmed.starts_with("/*")
-        || trimmed.starts_with('*')
-        || trimmed.starts_with('@')
-        || trimmed.starts_with("--")
-}
-
-/// The reason an allow-stub marker on this line gives, `Some("")` for a
-/// marker with none, or `None` when there is no marker.
-fn allow_stub_reason(line: &str) -> Option<String> {
-    let at = line.to_ascii_lowercase().find(ALLOW_STUB_MARKER)?;
-    let rest = &line[at + ALLOW_STUB_MARKER.len()..];
-    let reason = rest
-        .trim_start_matches([':', '(', ' ', '\t', '='])
-        .trim_end_matches(['*', '/', ')', '>', '-', ' ', '\t'])
-        .trim();
-    Some(reason.to_string())
+    let ext = ext.to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "php"
+            | "swift"
+            | "kt"
+            | "kts"
+            | "scala"
+            | "sc"
+            | "dart"
+            | "lua"
+            | "luau"
+            | "ex"
+            | "exs"
+            | "erl"
+            | "hrl"
+            | "hs"
+            | "lhs"
+            | "ml"
+            | "mli"
+            | "zig"
+            | "nim"
+            | "pl"
+            | "pm"
+            | "r"
+            | "jl"
+            | "groovy"
+            | "clj"
+            | "cljs"
+            | "cljc"
+            | "fs"
+            | "fsx"
+            | "v"
+            | "sv"
+            | "sol"
+            | "m"
+            | "mm"
+            | "cu"
+            | "cuh"
+            | "pas"
+            | "sql"
+            | "tf"
+            | "hcl"
+            | "nix"
+            | "svelte"
+            | "astro"
+            | "vue"
+            | "elm"
+            | "f90"
+            | "f95"
+            | "for"
+            | "ada"
+            | "adb"
+            | "ads"
+            | "d"
+            | "cr"
+            | "gleam"
+            | "mojo"
+            | "wgsl"
+            | "glsl"
+            | "hlsl"
+            | "ps1"
+            | "psm1"
+            | "bat"
+            | "cmd"
+            | "awk"
+            | "tcl"
+            | "lisp"
+            | "scm"
+            | "rkt"
+            | "el"
+            | "vim"
+            | "coffee"
+            | "purs"
+            | "vala"
+            | "hx"
+            | "vb"
+            | "vbs"
+    )
 }
 
 /// Reports whether a line looks like a comment or a string literal, which is

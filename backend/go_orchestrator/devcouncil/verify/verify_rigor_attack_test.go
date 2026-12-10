@@ -40,8 +40,13 @@ func attackRun(t *testing.T, root, id string, planned ...dc.PlannedFile) attackO
 		return attackOutcome{refused: err}
 	}
 	in := verify.Input{
-		Task:     &store.Task{ID: id, Difficulty: "easy", PlannedFiles: planned},
-		GateMode: "enforce", Rigor: dcverify.New(testsupport.DCVerify(t), root),
+		Task:               &store.Task{ID: id, Difficulty: "easy", PlannedFiles: planned},
+		GateMode:           "enforce",
+		Rigor:              dcverify.New(testsupport.DCVerify(t), root),
+		VerificationChecks: []dc.RunnerDescriptor{{ID: "rigor-harness-check", Runner: "true"}},
+		RunDescriptor: func(dc.RunnerDescriptor) verify.CommandOutcome {
+			return verify.CommandOutcome{ExitCode: 0}
+		},
 	}
 	in.WithGitState(state)
 	gaps, meta := verify.Run(context.Background(), in)

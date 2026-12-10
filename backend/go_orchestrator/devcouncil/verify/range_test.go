@@ -224,6 +224,8 @@ fi
 }
 
 func TestRunRangePassAndAllowStubCounting(t *testing.T) {
+	// Even if an older dcverify binary emits stub_allowed for an inline
+	// allow-stub comment, verify treats it as a blocking stub_detected finding.
 	reply := `{"ok":true,"files":1,"in_scope":[],"orphans":["app.go"],"untouched_planned":[],"findings":[{"gate":"stub_allowed","severity":"advisory","strength":"derived","path":"app.go","line":4,"evidence":"// allow-stub: tracked in #1","message":"declared stub"}],"coverage_unmeasured":["app.go"],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"substance":{"added_lines":2,"substantive_lines":2,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"app.go","added_lines":2,"substantive_lines":2}]}}`
 	res := RunRange(context.Background(), RangeInput{
 		GateMode: "enforce",
@@ -235,11 +237,11 @@ func TestRunRangePassAndAllowStubCounting(t *testing.T) {
 		},
 		Rigor: fakeDCVerify(t, reply),
 	})
-	if res.Status != "verified" || !res.Passed {
-		t.Fatalf("status=%q passed=%t degraded=%+v", res.Status, res.Passed, res.Degraded)
+	if res.Status != "blocked" || res.Passed {
+		t.Fatalf("inline stub_allowed must block rather than pass: status=%q passed=%t", res.Status, res.Passed)
 	}
-	if res.StubAllowedCount != 1 || len(res.StubAllowed) != 1 {
-		t.Fatalf("StubAllowedCount=%d len=%d, want 1", res.StubAllowedCount, len(res.StubAllowed))
+	if res.BlockingGapCount != 1 {
+		t.Fatalf("BlockingGapCount=%d, want 1", res.BlockingGapCount)
 	}
 }
 

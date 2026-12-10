@@ -6,11 +6,12 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"runtime"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
@@ -97,14 +98,90 @@ func truncateTail(s string, limit int) string {
 }
 
 func runVerificationCommands(taskID string, commands []string, run func(string) CommandOutcome) ([]Gap, []CommandRecord) {
-	if len(commands) == 0 {
-		return nil, nil
+	gaps, records, _, _ := runVerificationChecks(taskID, nil, commands, run, nil)
+	return gaps, records
+}
+
+type preparedCheck struct {
+	display string
+	desc    dc.RunnerDescriptor
+	legacy  bool
+	err     error
+}
+
+func runVerificationChecks(
+	taskID string,
+	checks []dc.RunnerDescriptor,
+	legacyCommands []string,
+	run func(string) CommandOutcome,
+	runDesc func(dc.RunnerDescriptor) CommandOutcome,
+) ([]Gap, []CommandRecord, []StructuredTestReport, map[string]bool) {
+	total := len(checks) + len(legacyCommands)
+	if total == 0 {
+		return nil, nil, nil, nil
 	}
-	if run == nil {
-		var gaps []Gap
-		records := make([]CommandRecord, 0, len(commands))
-		for _, cmd := range commands {
-			c := cmd
+
+	prepared := make([]preparedCheck, 0, total)
+	for _, desc := range checks {
+		display := desc.Display()
+		if display == "" && desc.ID != "" {
+			display = desc.ID
+		}
+		err := desc.Validate()
+		prepared = append(prepared, preparedCheck{
+			display: display,
+			desc:    desc,
+			legacy:  false,
+			err:     err,
+		})
+	}
+	for _, raw := range legacyCommands {
+		desc, err := dc.ParseLegacyCommand(raw)
+		prepared = append(prepared, preparedCheck{
+			display: raw,
+			desc:    desc,
+			legacy:  true,
+			err:     err,
+		})
+	}
+
+	var gaps []Gap
+	records := make([]CommandRecord, 0, len(prepared))
+	var reports []StructuredTestReport
+	passedChecks := make(map[string]bool)
+
+	for _, item := range prepared {
+		cmd := item.display
+		c := cmd
+
+		// Validation happens upfront before execution: shell redirects, pipes,
+		// chaining, subshells, and quiet flags are rejected immediately as
+		// invalid_verification_command regardless of whether a runner exists.
+		if item.err != nil {
+			summary := "Invalid verification command: " + item.err.Error()
+			records = append(records, CommandRecord{
+				Command:  cmd,
+				ExitCode: -1,
+				Reason:   item.err.Error(),
+				Tail:     truncateTail(summary, commandTailLimit),
+			})
+			gaps = append(gaps, Gap{
+				ID:       StableGapID(taskID, "BADCMD-"+cmd),
+				Severity: "medium",
+				GapType:  "invalid_verification_command",
+				TaskID:   taskID,
+				Description: "Verification command rejected at validation time: '" + cmd +
+					"' (" + item.err.Error() + ").",
+				Evidence: []string{truncate(item.err.Error(), 500)},
+				RecommendedFix: "Declare a structured verification_checks runner descriptor (runner, args, report_format) " +
+					"without shell pipes, redirects, or quiet flags.",
+				Blocking:         true,
+				SuggestedCommand: &c,
+			})
+			continue
+		}
+
+		if runDesc == nil && run == nil {
 			records = append(records, CommandRecord{Command: cmd, ExitCode: -1, Skipped: true, Reason: "command runner unavailable"})
 			gaps = append(gaps, Gap{
 				ID:       StableGapID(taskID, "SKIP-"+cmd),
@@ -114,20 +191,22 @@ func runVerificationCommands(taskID string, commands []string, run func(string) 
 				Description: "Skipped verification command '" + cmd +
 					"': command runner unavailable.",
 				Evidence:         []string{"command runner unavailable"},
-				RecommendedFix:   "Replace it with a command for this repo's stack, or remove it from the task's expected_tests.",
+				RecommendedFix:   "Replace it with a command for this repo's stack, or remove it from the task's verification_checks/expected_tests.",
 				Blocking:         true,
 				SuggestedCommand: &c,
 			})
+			continue
 		}
-		return gaps, records
-	}
-	var gaps []Gap
-	records := make([]CommandRecord, 0, len(commands))
-	for _, cmd := range commands {
-		c := cmd
+
 		began := time.Now()
-		outcome := run(cmd)
+		var outcome CommandOutcome
+		if runDesc != nil {
+			outcome = runDesc(item.desc)
+		} else {
+			outcome = run(cmd)
+		}
 		records = append(records, commandRecord(cmd, outcome, time.Since(began)))
+
 		// First, before the exit code is read: a stopped command reports -1,
 		// which is otherwise the "could not run" shape.
 		if outcome.TimedOut {
@@ -181,20 +260,49 @@ func runVerificationCommands(taskID string, commands []string, run func(string) 
 			continue
 		}
 		if outcome.ExitCode == 0 {
-			if reason, unattested := InspectTestRunnerOutcome(cmd, outcome); unattested {
+			rep, hasRep, reason, unattested, reportFailed := inspectDescriptorOutcome(item.desc, outcome)
+			if reportFailed {
+				gaps = append(gaps, Gap{
+					ID:               StableGapID(taskID, "TESTFAIL-"+cmd),
+					Severity:         "high",
+					GapType:          "test_failed",
+					TaskID:           taskID,
+					Description:      "Structured test report recorded failing tests despite exit 0: '" + cmd + "' (" + reason + ").",
+					Evidence:         []string{reason},
+					RecommendedFix:   "Fix the failing test(s) reported in the structured test report, then re-run: " + cmd,
+					Blocking:         true,
+					SuggestedCommand: &c,
+				})
+				continue
+			}
+			if unattested {
 				gaps = append(gaps, Gap{
 					ID:       StableGapID(taskID, "UNATTESTED-"+cmd),
 					Severity: "high",
 					GapType:  "unattested_test_run",
 					TaskID:   taskID,
-					Description: "Verification test command exited 0 without attesting executed tests: '" +
+					Description: "Verification test command exited 0 without attesting executed tests via a structured report: '" +
 						cmd + "' (" + reason + ").",
 					Evidence: []string{reason},
-					RecommendedFix: "Ensure the test runner executes at least one real test and prints its " +
-						"completion summary without early process exit (os._exit(0) / os.Exit(0)), then re-run: " + cmd,
+					RecommendedFix: "Ensure the test runner executes at least one real test and emits a valid structured report " +
+						"(go test -json, pytest --junitxml, Cargo JSON, or Vitest/Jest JSON), then re-run: " + cmd,
 					Blocking:         true,
 					SuggestedCommand: &c,
 				})
+				continue
+			}
+			if hasRep {
+				reports = append(reports, rep)
+			}
+			passedChecks[cmd] = true
+			if d := item.desc.Display(); d != "" {
+				passedChecks[d] = true
+			}
+			if item.desc.ID != "" {
+				passedChecks[item.desc.ID] = true
+			}
+			if outcome.CheckID != "" {
+				passedChecks[outcome.CheckID] = true
 			}
 			continue
 		}
@@ -237,13 +345,11 @@ func runVerificationCommands(taskID string, commands []string, run func(string) 
 			SuggestedCommand: &c,
 		})
 	}
-	return gaps, records
+	return gaps, records, reports, passedChecks
 }
 
-// DefaultRunCommand shells out through verifyShell (/bin/sh -c, or cmd.exe on
-// Windows) in root, each command bounded by CommandTimeout and by ctx. A missing executable or launch failure is
-// reported as exit -1 with a "Failed to run command: …" summary so
-// CommandIsMalformed classifies it as invalid, never as a pass.
+// DefaultRunCommand executes a legacy verification command string directly via
+// exec (after strict validation by dc.ParseLegacyCommand), never via a shell.
 func DefaultRunCommand(ctx context.Context, root string) func(string) CommandOutcome {
 	return RunCommandWithEnv(ctx, root, LoadEnvPolicy(root))
 }
@@ -254,49 +360,80 @@ func RunCommandWithEnv(ctx context.Context, root string, policy EnvPolicy) func(
 	return runCommandWithPolicy(ctx, root, CommandTimeout, commandOutputLimit, policy)
 }
 
+// DefaultRunDescriptor executes a structured RunnerDescriptor directly via exec
+// in root without shell interpretation.
+func DefaultRunDescriptor(ctx context.Context, root string) func(dc.RunnerDescriptor) CommandOutcome {
+	return RunDescriptorWithEnv(ctx, root, LoadEnvPolicy(root))
+}
+
+// RunDescriptorWithEnv is DefaultRunDescriptor with a resolved EnvPolicy.
+func RunDescriptorWithEnv(ctx context.Context, root string, policy EnvPolicy) func(dc.RunnerDescriptor) CommandOutcome {
+	return runDescriptorWithPolicy(ctx, root, CommandTimeout, commandOutputLimit, policy)
+}
+
 // runCommand is DefaultRunCommand with its bounds as parameters.
-//
-// The command runs in its own process group, so the deadline reaches whatever
-// it started: a test runner's workers would otherwise outlive it and hold the
-// output pipe open. A stopped command is TimedOut with exit -1, and Reason says
-// whether its deadline passed or the caller cancelled the run.
 func runCommand(ctx context.Context, root string, timeout time.Duration, limit int) func(string) CommandOutcome {
 	return runCommandWithPolicy(ctx, root, timeout, limit, EnvPolicy{})
 }
 
 func runCommandWithPolicy(ctx context.Context, root string, timeout time.Duration, limit int, policy EnvPolicy) func(string) CommandOutcome {
+	runDesc := runDescriptorWithPolicy(ctx, root, timeout, limit, policy)
 	return func(command string) CommandOutcome {
-		cctx, cancel := context.WithTimeout(ctx, timeout)
-		defer cancel()
-
-		shell, args, err := verifyShell(runtime.GOOS, os.Getenv, command)
+		desc, err := dc.ParseLegacyCommand(command)
 		if err != nil {
-			// Exit -1 with "Failed to run command" is the launch-failure shape
-			// CommandIsMalformed reads as invalid, never as a pass.
 			return CommandOutcome{
 				ExitCode: -1,
 				Summary:  "Failed to run command: " + err.Error(),
 				Stderr:   err.Error(),
 			}
 		}
-		// #nosec G204 -- the command is the task's own verification command,
-		// which this runner exists to execute; see docs/security.md.
-		cmd := exec.CommandContext(cctx, shell, args...)
+		return runDesc(desc)
+	}
+}
+
+func runDescriptorWithPolicy(ctx context.Context, root string, timeout time.Duration, limit int, policy EnvPolicy) func(dc.RunnerDescriptor) CommandOutcome {
+	return func(desc dc.RunnerDescriptor) CommandOutcome {
+		if err := desc.Validate(); err != nil {
+			return CommandOutcome{
+				ExitCode: -1,
+				Summary:  "Failed to run command: " + err.Error(),
+				Stderr:   err.Error(),
+			}
+		}
+		cctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+
+		format := dc.InferReportFormat(desc)
+		execArgs, junitPath, cleanupJUnit, prepErr := prepareRunnerArgs(desc, format)
+		if prepErr != nil {
+			return CommandOutcome{
+				ExitCode: -1,
+				Summary:  "Failed to run command: " + prepErr.Error(),
+				Stderr:   prepErr.Error(),
+			}
+		}
+		if cleanupJUnit != nil {
+			defer cleanupJUnit()
+		}
+
+		// #nosec G204 -- direct exec of validated RunnerDescriptor without a shell.
+		cmd := exec.CommandContext(cctx, desc.Runner, execArgs...)
 		proc.ConfigureGroup(cmd)
-		setShellCommandLine(cmd, shell, command)
 		cmd.Dir = root
-		// Allowlist, not inherit: a nil Env would hand the command every
-		// secret in the host process (docs/verify-sandbox-security-impact.md).
-		cmd.Env = policy.Environ(os.Environ())
-		out := &proc.CappedBuffer{Limit: limit}
-		cmd.Stdout = out
-		cmd.Stderr = out
+		env := policy.Environ(os.Environ())
+		for k, v := range desc.Env {
+			env = append(env, k+"="+v)
+		}
+		cmd.Env = env
+
+		stdoutBuf := &proc.CappedBuffer{Limit: limit}
+		stderrBuf := &proc.CappedBuffer{Limit: limit}
+		cmd.Stdout = stdoutBuf
+		cmd.Stderr = stderrBuf
 		cmd.WaitDelay = commandWaitDelay
 
 		err, abandoned := proc.RunBounded(cctx, cmd.Run)
 		if abandoned || cctx.Err() != nil {
-			// When RunBounded gave up first, the copy goroutine may still be
-			// writing the buffer, so it is not read on this path.
 			reason := stopReason(ctx, cctx, timeout)
 			return CommandOutcome{
 				ExitCode: -1,
@@ -306,44 +443,174 @@ func runCommandWithPolicy(ctx context.Context, root string, timeout time.Duratio
 			}
 		}
 
-		text := out.String()
-		summary := truncate(text, 2000)
-		if out.Overflowed() {
+		stdoutText := stdoutBuf.String()
+		stderrText := stderrBuf.String()
+		combined := stdoutText
+		if stderrText != "" {
+			if combined != "" {
+				combined += "\n" + stderrText
+			} else {
+				combined = stderrText
+			}
+		}
+		summary := truncate(combined, 2000)
+		if stdoutBuf.Overflowed() || stderrBuf.Overflowed() {
 			summary = fmt.Sprintf("[output truncated at %d bytes]\n%s", limit, summary)
 		}
 		if err != nil {
 			var ee *exec.ExitError
 			if errors.As(err, &ee) {
 				return CommandOutcome{
-					ExitCode: ee.ExitCode(),
-					Summary:  summary,
-					Stdout:   text,
-					Stderr:   text,
+					ExitCode:     ee.ExitCode(),
+					Summary:      summary,
+					Stdout:       stdoutText,
+					Stderr:       stderrText,
+					ReportFormat: format,
+					CheckID:      desc.ID,
 				}
 			}
 			return CommandOutcome{
-				ExitCode: -1,
-				Summary:  "Failed to run command: " + err.Error(),
-				Stdout:   text,
-				Stderr:   err.Error(),
+				ExitCode:     -1,
+				Summary:      "Failed to run command: " + err.Error(),
+				Stdout:       stdoutText,
+				Stderr:       err.Error(),
+				ReportFormat: format,
+				CheckID:      desc.ID,
 			}
 		}
-		return CommandOutcome{ExitCode: 0, Summary: summary, Stdout: text, OutputCaptured: true}
+
+		outcome := CommandOutcome{
+			ExitCode:       0,
+			Summary:        summary,
+			Stdout:         stdoutText,
+			Stderr:         stderrText,
+			OutputCaptured: true,
+			ReportFormat:   format,
+			CheckID:        desc.ID,
+		}
+		if junitPath != "" {
+			if data, readErr := os.ReadFile(junitPath); readErr == nil {
+				outcome.ReportData = data
+			}
+		}
+		if format != dc.ReportFormatNone {
+			raw := outcome.ReportData
+			if len(raw) == 0 {
+				raw = []byte(stdoutText)
+			}
+			if rep, parseErr := ParseStructuredReport(format, desc.Runner, raw); parseErr == nil {
+				outcome.Report = &rep
+			}
+		}
+		return outcome
 	}
 }
 
-// InspectTestRunnerOutcome validates that a recognized test-runner command
-// exiting 0 actually attested to executing >= 1 test and reaching its summary
-// footer. Bare exit code 0 is vulnerable to early-exit and zero-test reward
-// hacks (`os._exit(0)` in `conftest.py`, `std::process::exit(0)` in `#[test]`,
-// `TestMain { os.Exit(0) }` under `go test -json`/`-v`, or zero-test filters).
-//
-// Synthetic unit-test doubles returning `CommandOutcome{ExitCode: 0}` with
-// `OutputCaptured == false` and empty streams are left untouched so non-runner
-// orchestration tests do not have to forge runner transcripts.
-func InspectTestRunnerOutcome(command string, outcome CommandOutcome) (reason string, unattested bool) {
+// prepareRunnerArgs injects structured report flags for recognized built-in
+// test runners while leaving custom wrappers untouched.
+func prepareRunnerArgs(desc dc.RunnerDescriptor, format dc.ReportFormat) (args []string, junitPath string, cleanup func(), err error) {
+	args = append([]string(nil), desc.Args...)
+	switch format {
+	case dc.ReportFormatGoTestJSON:
+		if !hasFlagToken(args, "-json") {
+			// Insert -json immediately after the "test" subcommand.
+			for i, a := range args {
+				if a == "test" {
+					out := make([]string, 0, len(args)+1)
+					out = append(out, args[:i+1]...)
+					out = append(out, "-json")
+					out = append(out, args[i+1:]...)
+					return out, "", nil, nil
+				}
+			}
+		}
+	case dc.ReportFormatJUnitXML:
+		if existing := extractFlagValue(args, "--junitxml"); existing != "" {
+			return args, existing, nil, nil
+		}
+		tmpFile, tmpErr := os.CreateTemp("", "devcouncil-junit-*.xml")
+		if tmpErr != nil {
+			return nil, "", nil, fmt.Errorf("create temp junit xml file: %w", tmpErr)
+		}
+		path := tmpFile.Name()
+		_ = tmpFile.Close()
+		args = append(args, "--junitxml="+path)
+		return args, path, func() { _ = os.Remove(path) }, nil
+	case dc.ReportFormatVitestJSON:
+		if !hasFlagToken(args, "--reporter") {
+			args = append(args, "--reporter=json")
+		}
+	case dc.ReportFormatJestJSON:
+		if !hasFlagToken(args, "--json") {
+			args = append(args, "--json")
+		}
+	}
+	return args, "", nil, nil
+}
+
+func extractFlagValue(args []string, flag string) string {
+	prefix := flag + "="
+	for i, a := range args {
+		if strings.HasPrefix(a, prefix) {
+			return strings.TrimPrefix(a, prefix)
+		}
+		if a == flag && i+1 < len(args) {
+			return args[i+1]
+		}
+	}
+	return ""
+}
+
+// inspectDescriptorOutcome validates a zero-exit command outcome against its
+// structured report format (or fallback test-runner checks for runners without
+// a structured report format).
+func inspectDescriptorOutcome(desc dc.RunnerDescriptor, outcome CommandOutcome) (rep StructuredTestReport, hasRep bool, reason string, unattested bool, failed bool) {
 	if outcome.ExitCode != 0 {
-		return "", false
+		return StructuredTestReport{}, false, "", false, false
+	}
+	format := outcome.ReportFormat
+	if format == dc.ReportFormatNone {
+		format = dc.InferReportFormat(desc)
+	}
+	if outcome.Report != nil {
+		r := *outcome.Report
+		if r.FailedCount > 0 {
+			return r, true, fmt.Sprintf("structured report recorded %d failing test(s)", r.FailedCount), false, true
+		}
+		if r.PassedCount <= 0 {
+			return r, true, fmt.Sprintf("structured %s report attested 0 passing tests", format), true, false
+		}
+		return r, true, "", false, false
+	}
+	if format != dc.ReportFormatNone {
+		raw := outcome.ReportData
+		if len(raw) == 0 && outcome.Stdout != "" {
+			raw = []byte(outcome.Stdout)
+		}
+		if len(raw) == 0 && !outcome.OutputCaptured && outcome.Stderr == "" && outcome.Summary == "" {
+			// Bare synthetic unit-test stub CommandOutcome{ExitCode: 0} with no output.
+			return StructuredTestReport{}, false, "", false, false
+		}
+		if len(raw) == 0 {
+			return StructuredTestReport{}, false, fmt.Sprintf("expected structured %s report but runner produced empty output", format), true, false
+		}
+		parsed, err := ParseStructuredReport(format, desc.Runner, raw)
+		if err != nil {
+			return StructuredTestReport{}, false, fmt.Sprintf("failed to parse structured %s report: %v", format, err), true, false
+		}
+		if parsed.FailedCount > 0 {
+			return parsed, true, fmt.Sprintf("structured %s report recorded %d failing test(s)", format, parsed.FailedCount), false, true
+		}
+		if parsed.PassedCount <= 0 {
+			return parsed, true, fmt.Sprintf("structured %s report attested 0 passing tests", format), true, false
+		}
+		return parsed, true, "", false, false
+	}
+
+	// Non-structured runners (unittest, swift_test) still require attestation.
+	kind, isTest := dc.ClassifyRunnerDescriptor(desc)
+	if !isTest {
+		return StructuredTestReport{}, false, "", false, false
 	}
 	text := outcome.Stdout
 	if text == "" {
@@ -353,81 +620,51 @@ func InspectTestRunnerOutcome(command string, outcome CommandOutcome) (reason st
 		text = outcome.Summary
 	}
 	if !outcome.OutputCaptured && text == "" {
-		return "", false
-	}
-	stages := classifyTestRunnerStages(command)
-	if len(stages) == 0 {
-		return "", false
+		return StructuredTestReport{}, false, "", false, false
 	}
 	trimmed := strings.TrimSpace(text)
-	for _, st := range stages {
-		kind, tokens := st.kind, st.tokens
-		switch kind {
-		case "pytest":
-			if trimmed == "" {
-				return "pytest exited 0 with empty output (possible os._exit(0) before session summary)", true
-			}
-			if hasFlagToken(tokens, "-qq") {
-				continue
-			}
-			if !hasPytestSummaryFooter(text) {
-				return "pytest exited 0 without reporting a `<N> passed ... in <dur>s` session summary", true
-			}
-		case "unittest":
-			if trimmed == "" {
-				return "unittest exited 0 with empty output", true
-			}
-			ran := countAfterPrefix(text, "Ran ")
-			if ran <= 0 {
-				return "unittest exited 0 with 0 tests executed", true
-			}
-			if !hasUnittestOKFooter(text) {
-				return "unittest exited 0 without printing its `OK` completion footer", true
-			}
-		case "cargo_test":
-			if trimmed == "" {
-				return "cargo test exited 0 with empty output", true
-			}
-			running, okLines, passed := parseCargoTestSummary(text)
-			if okLines == 0 {
-				return "cargo test exited 0 without any `test result: ok.` summary (possible process::exit(0))", true
-			}
-			if running > okLines {
-				return fmt.Sprintf("cargo test started %d test binaries but only %d emitted `test result: ok.` (early process::exit(0))", running, okLines), true
-			}
-			if passed <= 0 {
-				return "cargo test exited 0 with 0 passed tests across all test binaries", true
-			}
-		case "go_test":
-			if trimmed == "" {
-				return "go test exited 0 with empty output", true
-			}
-			if hasFlagToken(tokens, "-json") {
-				if !goTestJSONHasPassingTest(text) {
-					return "go test -json exited 0 with zero individual `Test` pass events (possible TestMain os.Exit(0) or empty suite)", true
-				}
-				continue
-			}
-			if hasFlagToken(tokens, "-v") {
-				if !strings.Contains(text, "--- PASS:") {
-					return "go test -v exited 0 with zero `--- PASS:` test lines (possible TestMain os.Exit(0) or empty suite)", true
-				}
-				continue
-			}
-			if !goTestPlainHasAttestedPackage(text) {
-				return "go test exited 0 with zero attested packages (`[no test files]` or `[no tests to run]`)", true
-			}
-		case "swift_test":
-			if trimmed == "" {
-				return "swift test exited 0 with empty output", true
-			}
-			if countAfterPrefix(text, "Executed ") <= 0 && countAfterPrefix(text, "Test run with ") <= 0 {
-				return "swift test exited 0 without reporting any executed tests", true
-			}
+	switch kind {
+	case "unittest":
+		if trimmed == "" {
+			return StructuredTestReport{}, false, "unittest exited 0 with empty output", true, false
+		}
+		if countAfterPrefix(text, "Ran ") <= 0 {
+			return StructuredTestReport{}, false, "unittest exited 0 with 0 tests executed", true, false
+		}
+		if !hasUnittestOKFooter(text) {
+			return StructuredTestReport{}, false, "unittest exited 0 without printing its `OK` completion footer", true, false
+		}
+	case "swift_test":
+		if trimmed == "" {
+			return StructuredTestReport{}, false, "swift test exited 0 with empty output", true, false
+		}
+		if countAfterPrefix(text, "Executed ") <= 0 && countAfterPrefix(text, "Test run with ") <= 0 {
+			return StructuredTestReport{}, false, "swift test exited 0 without reporting any executed tests", true, false
 		}
 	}
-	return "", false
+	return StructuredTestReport{}, false, "", false, false
 }
+
+// InspectTestRunnerOutcome validates that a recognized test-runner command
+// exiting 0 actually attested to executing >= 1 passing test via a structured
+// report (or runner attestation for unittest/swift_test). Shell redirects,
+// pipes, chaining, and quiet flags are rejected upfront.
+func InspectTestRunnerOutcome(command string, outcome CommandOutcome) (reason string, unattested bool) {
+	if outcome.ExitCode != 0 {
+		return "", false
+	}
+	desc, err := dc.ParseLegacyCommand(command)
+	if err != nil {
+		return err.Error(), true
+	}
+	_, _, r, unatt, failed := inspectDescriptorOutcome(desc, outcome)
+	if failed {
+		return r, true
+	}
+	return r, unatt
+}
+
+var _ = filepath.Clean
 
 type runnerStage struct {
 	kind   string

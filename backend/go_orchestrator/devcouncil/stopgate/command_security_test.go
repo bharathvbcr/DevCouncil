@@ -14,13 +14,12 @@ import (
 )
 
 // forgedFailingCommand prints the words a passing run would print and then
-// fails. The runner hands the line to the platform's shell, which is cmd.exe on
-// Windows, so the same command is spelled for it there.
+// fails, invoked directly without shell syntax.
 func forgedFailingCommand() string {
 	if runtime.GOOS == "windows" {
-		return `echo no tests ran& exit 1`
+		return `python -c "import sys; print('no tests ran'); sys.exit(1)"`
 	}
-	return "printf 'no tests ran\\n'; exit 1"
+	return `python3 -c "import sys; print('no tests ran'); sys.exit(1)"`
 }
 
 func TestRealStoreStopGateCannotPassAFailedCommandFromItsOutput(t *testing.T) {
@@ -30,7 +29,7 @@ func TestRealStoreStopGateCannotPassAFailedCommandFromItsOutput(t *testing.T) {
 		passed        bool
 	}{
 		{"forged output", forgedFailingCommand(), false},
-		{"successful command", "exit 0", true},
+		{"successful command", "true", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			root := t.TempDir()

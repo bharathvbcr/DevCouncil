@@ -3,6 +3,7 @@ package dc
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 )
 
 // Requirement and AcceptanceCriterion are the half of DevCouncil's task model
@@ -110,15 +111,34 @@ type AcceptanceCriterion struct {
 	// would still be listed, still look checked, and quietly stop being
 	// something the work has to satisfy.
 	Required bool `json:"required"`
+	// TestSelectors binds a unit_test or integration_test criterion to specific
+	// test names/selectors that must appear as passed in a structured test
+	// report.
+	TestSelectors []string `json:"test_selectors,omitempty"`
+	// CheckIDs binds a static_check criterion to specific verification check
+	// IDs (or command displays) that must pass during verification.
+	CheckIDs []string `json:"check_ids,omitempty"`
+}
+
+// Equal reports whether two AcceptanceCriterion definitions are identical.
+func (a AcceptanceCriterion) Equal(b AcceptanceCriterion) bool {
+	return a.ID == b.ID &&
+		a.Description == b.Description &&
+		a.Method == b.Method &&
+		a.Required == b.Required &&
+		slices.Equal(a.TestSelectors, b.TestSelectors) &&
+		slices.Equal(a.CheckIDs, b.CheckIDs)
 }
 
 // acceptanceWire decodes with Required as a pointer so an absent key is
 // distinguishable from an explicit false.
 type acceptanceWire struct {
-	ID          string             `json:"id"`
-	Description string             `json:"description"`
-	Method      VerificationMethod `json:"verification_method"`
-	Required    *bool              `json:"required"`
+	ID            string             `json:"id"`
+	Description   string             `json:"description"`
+	Method        VerificationMethod `json:"verification_method"`
+	Required      *bool              `json:"required"`
+	TestSelectors []string           `json:"test_selectors,omitempty"`
+	CheckIDs      []string           `json:"check_ids,omitempty"`
 }
 
 func (a *AcceptanceCriterion) UnmarshalJSON(data []byte) error {
@@ -139,6 +159,8 @@ func (a *AcceptanceCriterion) UnmarshalJSON(data []byte) error {
 	a.Description = w.Description
 	a.Method = w.Method
 	a.Required = w.Required == nil || *w.Required
+	a.TestSelectors = w.TestSelectors
+	a.CheckIDs = w.CheckIDs
 	return nil
 }
 

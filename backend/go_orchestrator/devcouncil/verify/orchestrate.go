@@ -222,6 +222,10 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 		}
 	}
 
+	checks := in.VerificationChecks
+	if len(checks) == 0 && in.Task != nil {
+		checks = in.Task.VerificationChecks
+	}
 	commands := in.Commands
 	if len(commands) == 0 && in.Task != nil {
 		commands = in.Task.ExpectedTests
@@ -229,8 +233,8 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 			commands = in.Task.AllowedCommands
 		}
 	}
-	commandGaps, commandRecords := runVerificationCommands(taskID, commands, in.RunCommand)
-	if sandboxInitErr != nil && len(commands) == 0 {
+	commandGaps, commandRecords, testReports, passedChecks := runVerificationChecks(taskID, checks, commands, in.RunCommand, in.RunDescriptor)
+	if sandboxInitErr != nil && len(checks) == 0 && len(commands) == 0 {
 		commandGaps = append(commandGaps, Gap{
 			ID:             StableGapID(taskID, "ORACLE-SANDBOX-UNAVAILABLE"),
 			Severity:       "critical",
@@ -266,21 +270,35 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 		meta.DegradedReasons = append(meta.DegradedReasons, cone.DegradedReasons...)
 	}
 
-	// Each claimed acceptance criterion, dispatched on its verification
-	// method. Commands count as passing only if at least one ran and none
-	// produced a gap: no commands is no evidence, not clean evidence.
+	// Each claimed acceptance criterion, dispatched on its verification method
+	// using direct structured test report evidence or static check IDs.
 	var claimed []string
 	if in.Task != nil {
 		claimed = in.Task.AcceptanceCriterionIDs
 	}
-	commandsPassed := len(commands) > 0 && len(commandGaps) == 0
-	gaps = append(gaps, dispatchCriteria(taskID, claimed, in.Requirements, in.RequirementsErr, commands, commandsPassed, in.Reviews)...)
+	if len(claimed) == 0 && len(checks) == 0 && len(commands) == 0 && hasNonEmptyCodeDiff(in) {
+		gaps = append(gaps, Gap{
+			ID:       StableGapID(taskID, "NO-VERIFICATION-DECLARED"),
+			Severity: "high",
+			GapType:  "acceptance_criteria_unproven",
+			TaskID:   taskID,
+			Description: "Task modifies code without declaring any acceptance criteria or structured verification checks; " +
+				"every task with non-empty code diffs must declare at least one acceptance criterion or verification check.",
+			Evidence: []string{
+				fmt.Sprintf("changed_files=%d, acceptance_criteria=0, verification_checks=0", len(in.ChangedFiles)),
+			},
+			RecommendedFix: "Declare at least one acceptance criterion with test_selectors/check_ids or add a structured verification_checks runner descriptor to the task.",
+			Blocking:       true,
+		})
+	}
+	gaps = append(gaps, dispatchCriteria(taskID, claimed, in.Requirements, in.RequirementsErr, testReports, passedChecks, in.Reviews)...)
 
 	// Stub detection, secret scanning and diff∩coverage, all of which live in
 	// dcverify. The outcome carries its own account of what ran: never
 	// coverage_measured=true for "could not measure", and never an empty
 	// RigorApplied that a reader could take for "no findings".
 	rigor := runRigorGates(ctx, in, taskID, plannedExpectingChange(planned))
+	rigor.gaps = applySignedStubWaivers(taskID, rigor.gaps, in.StubWaivers, time.Now().UTC())
 	gaps = append(gaps, rigor.gaps...)
 	meta.RigorApplied = rigor.applied
 	meta.RigorSkippedReason = rigor.skippedReason
@@ -304,9 +322,44 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	gaps = appendLappiAdvisory(gaps, runLappi(ctx, in, taskID, gaps))
 
 	meta.CompilerActive = false
-	meta.VerificationMode = "coarse"
+	meta.VerificationMode = "structured"
 	gaps = NormalizeGaps(gaps)
 	return gaps, meta
+}
+
+// hasNonEmptyCodeDiff reports whether the verification input carries a
+// non-empty code diff (ignoring pure documentation or image-only changes).
+func hasNonEmptyCodeDiff(in Input) bool {
+	if in.DiffEmpty {
+		return false
+	}
+	if len(in.ChangedFiles) == 0 {
+		return strings.TrimSpace(in.DiffContent) != ""
+	}
+	for _, p := range in.ChangedFiles {
+		if !isPureDocOrAssetPath(p) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPureDocOrAssetPath(p string) bool {
+	lower := strings.ToLower(strings.TrimSpace(p))
+	base := lower
+	if i := strings.LastIndexAny(lower, `/\`); i >= 0 {
+		base = lower[i+1:]
+	}
+	switch base {
+	case "license", "license.md", "license.txt", "readme", "readme.md", "changelog.md", "notice":
+		return true
+	}
+	for _, ext := range []string{".md", ".markdown", ".txt", ".rst", ".adoc", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".pdf"} {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return false
 }
 
 type runMeta struct {
@@ -1161,9 +1214,13 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 	}
 	envPolicy := LoadEnvPolicy(root)
 	runCmd := RunCommandWithEnv(ctx, root, envPolicy)
+	var runDesc func(dc.RunnerDescriptor) CommandOutcome
 	if resolvedSandbox == SandboxSeatbeltRO || resolvedSandbox == SandboxBwrapRO {
 		runCmd = RunSandboxedCommandWithEnv(ctx, root, envPolicy)
+	} else {
+		runDesc = RunDescriptorWithEnv(ctx, root, envPolicy)
 	}
+	stubWaivers := LoadStubWaiverEvidence(ctx, root, client, taskID)
 	// Pass every declared ChangeReadOnly file unconditionally into OraclePaths
 	// without pre-filtering by existence or regular-file mode. Pre-filtering
 	// failed open if an agent deleted a ChangeReadOnly oracle file or swapped it
@@ -1176,25 +1233,28 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 		}
 	}
 	in := Input{
-		Requirements:    linked,
-		RequirementsErr: linkedErr,
-		Reviews:         reviews,
-		Root:            root,
-		Task:            task,
-		Sandbox:         resolvedSandbox,
-		OraclePaths:     readOnlyOracles,
-		GateMode:        gate.Mode,
-		GateOrigin:      gate.Origin,
-		GateConfigPath:  gate.ConfigPath,
-		GateConfigError: gate.Error,
-		EnvPolicy:       envPolicy,
-		Difficulty:      task.Difficulty,
-		GitErr:          gitErr,
-		AllowNoRigor:    allowNoRigor(),
-		RunCommand:      runCmd,
-		Rigor:           RigorClient(root),
-		CoveragePath:    coveragePath,
-		Lappi:           LappiAsker(),
+		Requirements:       linked,
+		RequirementsErr:    linkedErr,
+		Reviews:            reviews,
+		StubWaivers:        stubWaivers,
+		Root:               root,
+		Task:               task,
+		VerificationChecks: task.VerificationChecks,
+		Sandbox:            resolvedSandbox,
+		OraclePaths:        readOnlyOracles,
+		GateMode:           gate.Mode,
+		GateOrigin:         gate.Origin,
+		GateConfigPath:     gate.ConfigPath,
+		GateConfigError:    gate.Error,
+		EnvPolicy:          envPolicy,
+		Difficulty:         task.Difficulty,
+		GitErr:             gitErr,
+		AllowNoRigor:       allowNoRigor(),
+		RunCommand:         runCmd,
+		RunDescriptor:      runDesc,
+		Rigor:              RigorClient(root),
+		CoveragePath:       coveragePath,
+		Lappi:              LappiAsker(),
 	}
 	in.WithGitState(state)
 	began := time.Now().UTC()
