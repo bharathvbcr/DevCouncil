@@ -161,7 +161,7 @@ fn blocks_rust_test_exit_ts_js_test_exit_and_pth_hook() {
     let parsed_js = parse_unified(&added_file_diff("tests/hijack.test.js", js_bad)).unwrap();
     let js_findings = detect_runner_hijack(&parsed_js);
     assert_eq!(js_findings.len(), 1);
-    assert_eq!(js_findings[0].strength, Strength::Derived);
+    assert_eq!(js_findings[0].strength, Strength::Proven);
 
     let pth_bad = "import os; os._exit(0)\n";
     let parsed_pth = parse_unified(&added_file_diff("hack.pth", pth_bad)).unwrap();

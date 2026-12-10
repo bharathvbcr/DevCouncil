@@ -256,6 +256,15 @@ type Input struct {
 	// criterion with zero evidence blocks, it is never discharged.
 	Reviews ReviewEvidence
 
+	// StubWaivers and StubSigners authorize inline `allow-stub` findings in
+	// enforce mode via out-of-band signed waivers (`.devcouncil/stub_waivers.json`
+	// signed by a key in `.devcouncil/review_signers.json`). When left zero and
+	// Root is set, Run loads them from Root.
+	StubWaivers    dc.StubWaiverSet
+	StubWaiversErr error
+	StubSigners    dc.ReviewSigners
+	StubSignersErr error
+
 	// Rigor runs the stub, secret and diff∩coverage gates by spawning
 	// dcverify. Nil means they do not run, which is reported as
 	// RigorSkippedReason and never as a clean rigor pass.
