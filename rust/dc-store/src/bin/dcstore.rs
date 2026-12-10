@@ -1209,6 +1209,22 @@ fn read_header(reader: &mut impl BufRead) -> Result<Option<String>, String> {
         .map_err(|_| "header is not UTF-8".to_string())
 }
 
+/// Framing protocol prefix and current version for `dcstore serve`.
+const SERVE_PROTOCOL_PREFIX: &str = "dcstore-serve/v";
+const SERVE_PROTOCOL_VERSION: &str = "dcstore-serve/v1";
+
+/// Parses a length header as a bounded count.
+fn parse_bounded_len(header: &str, limit: usize, what: &str) -> Result<usize, String> {
+    let value: usize = header
+        .trim()
+        .parse()
+        .map_err(|_| format!("{what} header {header:?} is not a number"))?;
+    if value > limit {
+        return Err(format!("{what} declares {value}, over the {limit} cap"));
+    }
+    Ok(value)
+}
+
 /// Reads one length header and parses it as a bounded count.
 fn read_bounded_len(
     reader: &mut impl BufRead,
@@ -1218,14 +1234,7 @@ fn read_bounded_len(
     let Some(header) = read_header(reader)? else {
         return Ok(None);
     };
-    let value: usize = header
-        .trim()
-        .parse()
-        .map_err(|_| format!("{what} header {header:?} is not a number"))?;
-    if value > limit {
-        return Err(format!("{what} declares {value}, over the {limit} cap"));
-    }
-    Ok(Some(value))
+    parse_bounded_len(&header, limit, what).map(Some)
 }
 
 /// Reads one framed request: an argument count, then that many
@@ -1236,9 +1245,19 @@ fn read_bounded_len(
 /// in raw, and it may legally contain newlines; a wire that split on them would
 /// silently cut such a request in half and run the front of it as a command.
 fn read_request(reader: &mut impl BufRead) -> Result<Option<Vec<String>>, String> {
-    let Some(count) = read_bounded_len(reader, MAX_SERVE_ARGS, "argument count")? else {
+    let Some(header) = read_header(reader)? else {
         return Ok(None);
     };
+    read_request_with_count_header(reader, &header).map(Some)
+}
+
+/// Reads the body of one framed request whose argument count header has already
+/// been read (used when a pre-handshake client opens directly with `<argc>\n`).
+fn read_request_with_count_header(
+    reader: &mut impl BufRead,
+    count_header: &str,
+) -> Result<Vec<String>, String> {
+    let count = parse_bounded_len(count_header, MAX_SERVE_ARGS, "argument count")?;
     let mut args = Vec::with_capacity(count);
     let mut declared_total = 0usize;
     for index in 0..count {
@@ -1271,7 +1290,7 @@ fn read_request(reader: &mut impl BufRead) -> Result<Option<Vec<String>>, String
         // credential into the caller's logs. Same rule as collect_args.
         args.push(String::from_utf8(buf).map_err(|_| format!("argument {index} is not UTF-8"))?);
     }
-    Ok(Some(args))
+    Ok(args)
 }
 
 /// Writes one framed reply: a status, a byte count, then the document.
@@ -1353,6 +1372,60 @@ fn serve(parsed: &Parsed) -> ExitCode {
     let stdout = std::io::stdout();
     let mut writer = std::io::BufWriter::new(stdout.lock());
     let mut store: Option<Store> = None;
+
+    // Optional additive framing version handshake on session start.
+    // A v1 client opens with `dcstore-serve/v1\n` and receives the same line back.
+    // An incompatible `dcstore-serve/v<N>` header is rejected with a structured
+    // `unsupported_protocol_version` error. A pre-handshake client that opens
+    // directly with `<argc>\n` is answered as its first request without a banner.
+    let first_header = match read_header(&mut reader) {
+        Ok(None) => return ExitCode::SUCCESS,
+        Ok(Some(header)) => header,
+        Err(message) => {
+            let _ = write_reply(
+                &mut writer,
+                "err",
+                &fatal_object(&format!("serve: {message}")),
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let trimmed = first_header.trim();
+    if trimmed.starts_with(SERVE_PROTOCOL_PREFIX) {
+        if trimmed != SERVE_PROTOCOL_VERSION {
+            let body = object(&[
+                ("ok", &json_bool(false)),
+                ("code", &quote("unsupported_protocol_version")),
+                (
+                    "error",
+                    &quote(&format!(
+                        "serve: unsupported framing version {trimmed:?} (supported: {SERVE_PROTOCOL_VERSION})"
+                    )),
+                ),
+            ]);
+            let _ = write_reply(&mut writer, "err", &body);
+            return ExitCode::from(2);
+        }
+        if writeln!(writer, "{SERVE_PROTOCOL_VERSION}").is_err() || writer.flush().is_err() {
+            return ExitCode::from(2);
+        }
+    } else {
+        let request = match read_request_with_count_header(&mut reader, &first_header) {
+            Ok(args) => args,
+            Err(message) => {
+                let _ = write_reply(
+                    &mut writer,
+                    "err",
+                    &fatal_object(&format!("serve: {message}")),
+                );
+                return ExitCode::from(2);
+            }
+        };
+        let (status, body) = serve_one(&mut store, db, &request);
+        if write_reply(&mut writer, status, &body).is_err() {
+            return ExitCode::from(2);
+        }
+    }
 
     loop {
         let request = match read_request(&mut reader) {

@@ -316,3 +316,102 @@ func TestACancelledCallReleasesItsSlot(t *testing.T) {
 	}
 	assertNoSlotsHeld(t, c)
 }
+
+// TestServeHandshakeNegotiatesV1WithLiveBinary verifies that a session against
+// the live dcstore binary negotiates dcstore-serve/v1 on its first exchange and
+// reuses the handshaked child on subsequent calls.
+func TestServeHandshakeNegotiatesV1WithLiveBinary(t *testing.T) {
+	c := client(t)
+	seedTask(t, c, "TASK-HS-1")
+	t.Cleanup(c.Close)
+
+	if err := c.Available(context.Background()); err != nil {
+		t.Fatalf("available: %v", err)
+	}
+	if c.oneShot.Load() {
+		t.Fatal("live dcstore fell back to one-shot unexpectedly")
+	}
+	if c.noHandshake.Load() {
+		t.Fatal("live dcstore was treated as pre-handshake unexpectedly")
+	}
+	child := idleChild(t, c)
+	if !child.handshaked {
+		t.Fatal("expected live dcstore child to complete dcstore-serve/v1 handshake")
+	}
+	assertNoSlotsHeld(t, c)
+}
+
+// TestServeHandshakeMismatchProducesExplicitError verifies that a server
+// advertising an incompatible framing version produces an explicit version
+// mismatch error instead of silently falling back or reporting a generic error.
+func TestServeHandshakeMismatchProducesExplicitError(t *testing.T) {
+	c := fakeClient(t, "dcstore-serve/v2\n")
+
+	err := c.Available(context.Background())
+	if err == nil {
+		t.Fatal("expected framing version mismatch error, got nil")
+	}
+	if !strings.Contains(err.Error(), "framing version mismatch") || !strings.Contains(err.Error(), "dcstore-serve/v2") {
+		t.Fatalf("expected explicit framing version mismatch naming v2, got: %v", err)
+	}
+	if c.oneShot.Load() {
+		t.Fatal("framing version mismatch must not silently fall back to one-shot")
+	}
+	assertNoSlotsHeld(t, c)
+}
+
+// TestServeHandshakeStructuredServerRejectionIsReported verifies that when a
+// server replies with a framed `err` carrying `unsupported_protocol_version`,
+// the client surfaces an explicit framing version mismatch error.
+func TestServeHandshakeStructuredServerRejectionIsReported(t *testing.T) {
+	body := `{"ok":false,"code":"unsupported_protocol_version","error":"serve: unsupported framing version \"dcstore-serve/v1\" (supported: dcstore-serve/v2)"}`
+	c := fakeClient(t, framedReply("err", body))
+
+	err := c.Available(context.Background())
+	if err == nil {
+		t.Fatal("expected framing version mismatch error, got nil")
+	}
+	if !strings.Contains(err.Error(), "framing version mismatch") {
+		t.Fatalf("expected explicit framing version mismatch error, got: %v", err)
+	}
+	if c.noHandshake.Load() {
+		t.Fatal("structured unsupported_protocol_version must not trigger pre-handshake fallback")
+	}
+	assertNoSlotsHeld(t, c)
+}
+
+// TestServeHandshakeFallbackForPreHandshakeBinary verifies that an older
+// `dcstore serve` binary that rejects `dcstore-serve/v1` as an argument count
+// header is transparently retried without the handshake header.
+func TestServeHandshakeFallbackForPreHandshakeBinary(t *testing.T) {
+	testsupport.RequireShellFakes(t)
+	dir := t.TempDir()
+	script := filepath.Join(dir, "pre-handshake-store.sh")
+	rejectBody := `{"ok":false,"error":"serve: argument count header \"dcstore-serve/v1\" is not a number"}`
+	okBody := fmt.Sprintf(`{"ok":true,"store":"dc-store","schema_version":%d,"exclusion_index":"verified","active_leases":0}`, SchemaVersion)
+	body := fmt.Sprintf(`#!/bin/sh
+IFS= read -r first
+if [ "$first" = "dcstore-serve/v1" ]; then
+  printf 'err\n%d\n%%s' '%s'
+  exit 2
+fi
+printf 'ok\n%d\n%%s' '%s'
+`, len(rejectBody), rejectBody, len(okBody), okBody)
+	// #nosec G306 -- test executable script
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c := New(script, filepath.Join(t.TempDir(), "state.sqlite"))
+	t.Cleanup(c.Close)
+
+	if err := c.Available(context.Background()); err != nil {
+		t.Fatalf("pre-handshake serve binary should succeed via fallback, got: %v", err)
+	}
+	if !c.noHandshake.Load() {
+		t.Fatal("client did not record that this binary predates the framing handshake")
+	}
+	if c.oneShot.Load() {
+		t.Fatal("pre-handshake serve binary should stay on serve transport, not one-shot")
+	}
+	assertNoSlotsHeld(t, c)
+}
