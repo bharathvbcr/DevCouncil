@@ -5,6 +5,7 @@
 //! bitsets for fast dirty node invalidation fulfilling Milestone 3 (F38).
 
 use devmap_extract::model::Extraction;
+use devmap_store::delta::DeltaResolvedEdgeRecord;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -229,6 +230,19 @@ pub struct WorktreeOverlay {
     pub added_extractions: HashMap<String, Extraction>,
     /// Added or modified dependency edges in the worktree.
     pub delta_edges: Vec<OverlayEdge>,
+    /// Unmodified base file paths whose base edges are invalidated and replaced
+    /// by pre-resolved edges persisted in `delta.sqlite`.
+    #[serde(default)]
+    pub invalidated_base_files: HashSet<String>,
+    /// Pre-resolved edges for dirty files and invalidated base files loaded from
+    /// `delta.sqlite`.
+    #[serde(default)]
+    pub resolved_edges: Vec<DeltaResolvedEdgeRecord>,
+    /// True when `delta.sqlite` holds persisted pre-resolved edges for the
+    /// current delta state, allowing query-time merging to skip cross-file
+    /// resolution.
+    #[serde(default)]
+    pub has_pre_resolved_edges: bool,
 }
 
 impl WorktreeOverlay {
@@ -242,6 +256,9 @@ impl WorktreeOverlay {
             modified_files: HashMap::new(),
             added_extractions: HashMap::new(),
             delta_edges: Vec::new(),
+            invalidated_base_files: HashSet::new(),
+            resolved_edges: Vec::new(),
+            has_pre_resolved_edges: false,
         }
     }
 
@@ -300,6 +317,22 @@ impl WorktreeOverlay {
     /// Add an edge into the delta overlay.
     pub fn add_edge(&mut self, edge: OverlayEdge) {
         self.delta_edges.push(edge);
+    }
+
+    /// Query whether an unmodified base file's edges are invalidated by the delta.
+    pub fn is_base_file_invalidated(&self, path: &str) -> bool {
+        self.invalidated_base_files.contains(path)
+    }
+
+    /// Record pre-resolved replacement edges and invalidated base files from `delta.sqlite`.
+    pub fn set_pre_resolved_edges(
+        &mut self,
+        invalidated: impl IntoIterator<Item = String>,
+        edges: Vec<DeltaResolvedEdgeRecord>,
+    ) {
+        self.invalidated_base_files = invalidated.into_iter().collect();
+        self.resolved_edges = edges;
+        self.has_pre_resolved_edges = true;
     }
 
     /// Query whether a file is deleted in this worktree overlay.

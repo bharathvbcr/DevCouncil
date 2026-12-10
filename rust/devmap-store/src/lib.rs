@@ -14,8 +14,8 @@ pub mod seed;
 pub use payload_codec::{compress_json_frame, inflate_json_frame};
 
 pub use delta::{
-    DeltaBusy, DeltaDamaged, DeltaEdgeRecord, DeltaFileRecord, DeltaSnapshot, DeltaStore,
-    DeltaSymbolRecord, DEFAULT_READ_WAIT,
+    DeltaBusy, DeltaDamaged, DeltaEdgeRecord, DeltaFileRecord, DeltaResolvedEdgeRecord,
+    DeltaSnapshot, DeltaStore, DeltaSymbolRecord, DEFAULT_READ_WAIT,
 };
 
 pub use coverage::{

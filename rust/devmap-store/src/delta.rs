@@ -57,12 +57,32 @@ CREATE TABLE IF NOT EXISTS delta_meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS delta_invalidated_base_files (
+    path TEXT PRIMARY KEY
+);
+
+CREATE TABLE IF NOT EXISTS delta_resolved_edges (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_file   TEXT NOT NULL,
+    target_file   TEXT NOT NULL,
+    source_symbol TEXT NOT NULL,
+    target_symbol TEXT NOT NULL,
+    edge_kind     TEXT NOT NULL,
+    confidence    REAL NOT NULL,
+    resolution    TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_delta_resolved_edges_source_file ON delta_resolved_edges(source_file);
+CREATE INDEX IF NOT EXISTS idx_delta_resolved_edges_target_file ON delta_resolved_edges(target_file);
 "#;
 
 /// The core tables [`DELTA_SCHEMA_DDL`] creates; a read-only open counts them
-/// so pre-existing `delta.sqlite` files without `delta_meta` still open.
+/// so pre-existing `delta.sqlite` files without `delta_meta` or the
+/// pre-resolved edge tables still open.
 const DELTA_TABLE_COUNT: i64 = 3;
 const EXTRACTION_SCHEMA_VERSION_KEY: &str = "extraction_schema_version";
+const RESOLVED_EDGES_READY_KEY: &str = "resolved_edges_ready";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeltaFileRecord {
@@ -94,12 +114,82 @@ pub struct DeltaEdgeRecord {
     pub confidence: u8,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeltaResolvedEdgeRecord {
+    pub source_file: String,
+    pub target_file: String,
+    pub source_symbol: String,
+    pub target_symbol: String,
+    pub edge_kind: String,
+    pub confidence: f32,
+    pub resolution: Option<String>,
+}
+
+impl From<crate::StoredEdge> for DeltaResolvedEdgeRecord {
+    fn from(edge: crate::StoredEdge) -> Self {
+        Self {
+            source_file: edge.source_file,
+            target_file: edge.target_file,
+            source_symbol: edge.source_symbol,
+            target_symbol: edge.target_symbol,
+            edge_kind: edge.edge_kind,
+            confidence: edge.confidence,
+            resolution: edge.resolution,
+        }
+    }
+}
+
+impl From<&crate::StoredEdge> for DeltaResolvedEdgeRecord {
+    fn from(edge: &crate::StoredEdge) -> Self {
+        Self {
+            source_file: edge.source_file.clone(),
+            target_file: edge.target_file.clone(),
+            source_symbol: edge.source_symbol.clone(),
+            target_symbol: edge.target_symbol.clone(),
+            edge_kind: edge.edge_kind.clone(),
+            confidence: edge.confidence,
+            resolution: edge.resolution.clone(),
+        }
+    }
+}
+
+impl From<DeltaResolvedEdgeRecord> for crate::StoredEdge {
+    fn from(edge: DeltaResolvedEdgeRecord) -> Self {
+        Self {
+            source_file: edge.source_file,
+            target_file: edge.target_file,
+            source_symbol: edge.source_symbol,
+            target_symbol: edge.target_symbol,
+            edge_kind: edge.edge_kind,
+            confidence: edge.confidence,
+            resolution: edge.resolution,
+        }
+    }
+}
+
+impl From<&DeltaResolvedEdgeRecord> for crate::StoredEdge {
+    fn from(edge: &DeltaResolvedEdgeRecord) -> Self {
+        Self {
+            source_file: edge.source_file.clone(),
+            target_file: edge.target_file.clone(),
+            source_symbol: edge.source_symbol.clone(),
+            target_symbol: edge.target_symbol.clone(),
+            edge_kind: edge.edge_kind.clone(),
+            confidence: edge.confidence,
+            resolution: edge.resolution.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DeltaSnapshot {
     pub files: Vec<DeltaFileRecord>,
     pub symbols: Vec<DeltaSymbolRecord>,
     pub edges: Vec<DeltaEdgeRecord>,
     pub extraction_schema_version: Option<String>,
+    pub invalidated_base_files: Vec<String>,
+    pub resolved_edges: Vec<DeltaResolvedEdgeRecord>,
+    pub resolved_edges_ready: bool,
 }
 
 /// A read or write of the stacked delta store failed with `SQLITE_CORRUPT`.
@@ -558,6 +648,10 @@ impl DeltaStore {
                 devmap_extract::cache::EXTRACTION_SCHEMA_VERSION
             ],
         )?;
+        tx.execute(
+            "DELETE FROM delta_meta WHERE key = ?1",
+            params![RESOLVED_EDGES_READY_KEY],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -594,6 +688,14 @@ impl DeltaStore {
              VALUES (?1, ?2, 1, NULL, ?3)",
             params![rel_path, tombstone_marker, updated_at_ms as i64],
         )?;
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS delta_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM delta_meta WHERE key = ?1",
+            params![RESOLVED_EDGES_READY_KEY],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -603,11 +705,104 @@ impl DeltaStore {
     }
 
     fn remove_clean_file_untagged(&self, rel_path: &str) -> Result<()> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("delta store mutex poisoned"))?;
-        conn.execute("DELETE FROM delta_files WHERE path = ?1", params![rel_path])?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM delta_files WHERE path = ?1", params![rel_path])?;
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS delta_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM delta_meta WHERE key = ?1",
+            params![RESOLVED_EDGES_READY_KEY],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically replace the persisted set of invalidated unmodified base files
+    /// and pre-resolved replacement edges for dirty + affected base files.
+    pub fn replace_resolved_edges(
+        &self,
+        invalidated_base_files: &[String],
+        resolved_edges: &[DeltaResolvedEdgeRecord],
+    ) -> Result<()> {
+        tag_damage(
+            &self.path,
+            self.replace_resolved_edges_untagged(invalidated_base_files, resolved_edges),
+        )
+    }
+
+    fn replace_resolved_edges_untagged(
+        &self,
+        invalidated_base_files: &[String],
+        resolved_edges: &[DeltaResolvedEdgeRecord],
+    ) -> Result<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("delta store mutex poisoned"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS delta_meta (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS delta_invalidated_base_files (
+                path TEXT PRIMARY KEY
+            );
+            CREATE TABLE IF NOT EXISTS delta_resolved_edges (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_file   TEXT NOT NULL,
+                target_file   TEXT NOT NULL,
+                source_symbol TEXT NOT NULL,
+                target_symbol TEXT NOT NULL,
+                edge_kind     TEXT NOT NULL,
+                confidence    REAL NOT NULL,
+                resolution    TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_delta_resolved_edges_source_file
+                ON delta_resolved_edges(source_file);
+            CREATE INDEX IF NOT EXISTS idx_delta_resolved_edges_target_file
+                ON delta_resolved_edges(target_file);",
+        )?;
+        tx.execute("DELETE FROM delta_invalidated_base_files", [])?;
+        tx.execute("DELETE FROM delta_resolved_edges", [])?;
+        {
+            let mut stmt = tx
+                .prepare("INSERT OR IGNORE INTO delta_invalidated_base_files (path) VALUES (?1)")?;
+            for path in invalidated_base_files {
+                if !path.is_empty() {
+                    stmt.execute(params![path])?;
+                }
+            }
+        }
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO delta_resolved_edges
+                    (source_file, target_file, source_symbol, target_symbol, edge_kind, confidence, resolution)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for edge in resolved_edges {
+                stmt.execute(params![
+                    edge.source_file,
+                    edge.target_file,
+                    edge.source_symbol,
+                    edge.target_symbol,
+                    edge.edge_kind,
+                    f64::from(edge.confidence),
+                    edge.resolution,
+                ])?;
+            }
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO delta_meta (key, value) VALUES (?1, '1')",
+            params![RESOLVED_EDGES_READY_KEY],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -694,31 +889,75 @@ impl DeltaStore {
 
         let extraction_schema_version = read_extraction_schema_version(&conn)?;
 
+        let invalidated_base_files = if table_exists(&conn, "delta_invalidated_base_files")? {
+            let mut stmt =
+                conn.prepare("SELECT path FROM delta_invalidated_base_files ORDER BY path")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
+
+        let resolved_edges = if table_exists(&conn, "delta_resolved_edges")? {
+            let mut stmt = conn.prepare(
+                "SELECT source_file, target_file, source_symbol, target_symbol, edge_kind, confidence, resolution
+                 FROM delta_resolved_edges ORDER BY id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(DeltaResolvedEdgeRecord {
+                    source_file: row.get(0)?,
+                    target_file: row.get(1)?,
+                    source_symbol: row.get(2)?,
+                    target_symbol: row.get(3)?,
+                    edge_kind: row.get(4)?,
+                    confidence: row.get::<_, f64>(5)? as f32,
+                    resolution: row.get(6)?,
+                })
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
+
+        let resolved_edges_ready =
+            read_delta_meta(&conn, RESOLVED_EDGES_READY_KEY)?.as_deref() == Some("1");
+
         Ok(DeltaSnapshot {
             files,
             symbols,
             edges,
             extraction_schema_version,
+            invalidated_base_files,
+            resolved_edges,
+            resolved_edges_ready,
         })
     }
 }
 
-fn read_extraction_schema_version(conn: &Connection) -> Result<Option<String>> {
-    let has_meta: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'delta_meta'",
-        [],
+fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![table],
         |row| row.get(0),
     )?;
-    if has_meta == 0 {
+    Ok(count > 0)
+}
+
+fn read_delta_meta(conn: &Connection, key: &str) -> Result<Option<String>> {
+    if !table_exists(conn, "delta_meta")? {
         return Ok(None);
     }
     conn.query_row(
         "SELECT value FROM delta_meta WHERE key = ?1",
-        params![EXTRACTION_SCHEMA_VERSION_KEY],
+        params![key],
         |row| row.get::<_, String>(0),
     )
     .optional()
     .map_err(Into::into)
+}
+
+fn read_extraction_schema_version(conn: &Connection) -> Result<Option<String>> {
+    read_delta_meta(conn, EXTRACTION_SCHEMA_VERSION_KEY)
 }
 
 #[cfg(test)]
@@ -1286,6 +1525,116 @@ mod tests {
         assert_eq!(ver, None);
         assert_eq!(snap_ver, None);
         assert_eq!(file_count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_resolved_edges_roundtrips_and_clears_on_empty() {
+        let dir = temp_dir("resolved-roundtrip");
+        let path = dir.join("delta.sqlite");
+        let writer = DeltaStore::open(&path).unwrap();
+        let edge = DeltaResolvedEdgeRecord {
+            source_file: "src/consumer.ts".to_string(),
+            target_file: "src/b.ts".to_string(),
+            source_symbol: "src/consumer.ts::main".to_string(),
+            target_symbol: "src/b.ts::compute".to_string(),
+            edge_kind: "Calls".to_string(),
+            confidence: 0.9,
+            resolution: Some("ImportScoped".to_string()),
+        };
+        writer
+            .replace_resolved_edges(
+                &["src/consumer.ts".to_string()],
+                std::slice::from_ref(&edge),
+            )
+            .unwrap();
+        drop(writer);
+
+        let reader = DeltaStore::open_read_only(&path).unwrap().expect("exists");
+        let snap = reader.load_snapshot().unwrap();
+        assert!(snap.resolved_edges_ready);
+        assert_eq!(snap.invalidated_base_files, vec!["src/consumer.ts"]);
+        assert_eq!(snap.resolved_edges, vec![edge]);
+        drop(reader);
+
+        // Clearing removes invalidated base files and resolved edges while
+        // keeping `resolved_edges_ready` true.
+        let writer = DeltaStore::open(&path).unwrap();
+        writer.replace_resolved_edges(&[], &[]).unwrap();
+        drop(writer);
+
+        let reader = DeltaStore::open_read_only(&path).unwrap().expect("exists");
+        let snap = reader.load_snapshot().unwrap();
+        assert!(snap.resolved_edges_ready);
+        assert!(snap.invalidated_base_files.is_empty());
+        assert!(snap.resolved_edges.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_delta_without_resolved_edge_tables_opens_read_only_and_upgrades_on_write() {
+        let dir = temp_dir("legacy-resolved-upgrade");
+        let path = dir.join("delta.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE delta_files (path TEXT PRIMARY KEY, content_hash TEXT NOT NULL, \
+                 tombstoned INTEGER NOT NULL CHECK (tombstoned IN (0, 1)), extraction_json TEXT, \
+                 updated_at_ms INTEGER NOT NULL);
+                 CREATE TABLE delta_symbols (path TEXT NOT NULL, qualified_name TEXT NOT NULL, \
+                 name TEXT NOT NULL, kind TEXT NOT NULL, span_start INTEGER NOT NULL, \
+                 span_end INTEGER NOT NULL, is_exported INTEGER NOT NULL CHECK (is_exported IN (0, 1)), \
+                 content_hash INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (path, qualified_name));
+                 CREATE TABLE delta_edges (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL, \
+                 source_symbol TEXT NOT NULL, target_symbol TEXT NOT NULL, edge_kind TEXT NOT NULL, \
+                 confidence INTEGER NOT NULL CHECK (confidence BETWEEN 0 AND 100));
+                 INSERT INTO delta_files (path, content_hash, tombstoned, extraction_json, updated_at_ms) \
+                 VALUES ('src/barrel.ts', 'h1', 1, NULL, 1);",
+            )
+            .unwrap();
+        }
+
+        // Read-only open succeeds and reports `resolved_edges_ready == false` so
+        // callers fall back to query-time resolution cleanly.
+        let reader = DeltaStore::open_read_only(&path).unwrap().expect("exists");
+        let snap = reader.load_snapshot().unwrap();
+        assert!(!snap.resolved_edges_ready);
+        assert!(snap.invalidated_base_files.is_empty());
+        assert!(snap.resolved_edges.is_empty());
+        assert_eq!(snap.files.len(), 1);
+        drop(reader);
+
+        // Writable open upgrades schema safely and persists resolved edges.
+        let writer = DeltaStore::open(&path).unwrap();
+        writer
+            .replace_resolved_edges(&["src/consumer.ts".to_string()], &[])
+            .unwrap();
+        let upgraded = writer.load_snapshot().unwrap();
+        assert!(upgraded.resolved_edges_ready);
+        assert_eq!(upgraded.invalidated_base_files, vec!["src/consumer.ts"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_file_mutation_clears_resolved_edges_ready_flag() {
+        let dir = temp_dir("raw-mutation-clears-ready");
+        let path = dir.join("delta.sqlite");
+        let writer = DeltaStore::open(&path).unwrap();
+        writer
+            .replace_resolved_edges(&["src/consumer.ts".to_string()], &[])
+            .unwrap();
+        assert!(writer.load_snapshot().unwrap().resolved_edges_ready);
+
+        writer
+            .tombstone_file("src/a.ts", "CAS_TOMBSTONE", 2)
+            .unwrap();
+        assert!(!writer.load_snapshot().unwrap().resolved_edges_ready);
+
+        writer.replace_resolved_edges(&[], &[]).unwrap();
+        assert!(writer.load_snapshot().unwrap().resolved_edges_ready);
+
+        writer.remove_clean_file("src/a.ts").unwrap();
+        assert!(!writer.load_snapshot().unwrap().resolved_edges_ready);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

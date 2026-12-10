@@ -27,7 +27,7 @@
 //! under the writer lock and answers `None`; provision refuses a lane that has
 //! a store.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
-use devmap_extract::model::{Extraction, WiringKind};
+use devmap_extract::model::{EdgeKind, Extraction, WiringKind};
 use devmap_extract::paths::{
     code_graph_path, compact_code_graph_path, csr_path_for_store, find_legacy_base_store_ref,
     main_checkout_of, registered_common_git_dir, repo_map_path, repo_root_from_store,
@@ -45,7 +45,9 @@ use devmap_extract::safe_fs::{Access, Creation, PinnedDir};
 use devmap_resolve::model::{
     LangFamily, Resolution, ResolutionKind, UnresolvedClass, UnresolvedKind,
 };
-use devmap_store::delta::{DeltaEdgeRecord, DeltaStore, DEFAULT_READ_WAIT};
+use devmap_store::delta::{
+    DeltaEdgeRecord, DeltaResolvedEdgeRecord, DeltaStore, DEFAULT_READ_WAIT,
+};
 use devmap_store::schema::CURRENT_SCHEMA_VERSION;
 use devmap_store::seed::{
     clone_or_copy_file, copy_donor_csr_checked, csr_generation_of_open_file, discard_staged,
@@ -1926,10 +1928,12 @@ impl StackedStore {
         &self.overlay
     }
 
-    /// Whether the delta holds any edit or deletion. With none, every engine
-    /// surface is the base's own answer.
+    /// Whether the delta holds any edit, deletion, or invalidated base file.
+    /// With none, every engine surface is the base's own answer.
     pub fn has_delta_changes(&self) -> bool {
-        !self.overlay.modified_files.is_empty() || !self.overlay.tombstoned_files.is_empty()
+        !self.overlay.modified_files.is_empty()
+            || !self.overlay.tombstoned_files.is_empty()
+            || !self.overlay.invalidated_base_files.is_empty()
     }
 
     /// The freshness stamp of an answer merged over the delta. It is never
@@ -2107,6 +2111,16 @@ impl StackedStore {
         source_bytes: &[u8],
         extraction: &Extraction,
     ) -> Result<()> {
+        self.record_extracted_file_no_resolve_locked(rel_path, source_bytes, extraction)?;
+        self.refresh_pre_resolved_edges_locked()
+    }
+
+    fn record_extracted_file_no_resolve_locked(
+        &mut self,
+        rel_path: &str,
+        source_bytes: &[u8],
+        extraction: &Extraction,
+    ) -> Result<()> {
         let normalized = normalize_rel_path(rel_path)?;
         let cas_hash = blake3_hash(source_bytes);
         let edges = extract_delta_edges(&normalized, extraction);
@@ -2116,8 +2130,7 @@ impl StackedStore {
             extraction,
             &edges,
             now_unix_ms(),
-        )?;
-        self.reload_overlay()
+        )
     }
 
     /// Mark `rel_path` as deleted in the worktree's private `delta.sqlite` and
@@ -2129,10 +2142,14 @@ impl StackedStore {
 
     /// [`Self::record_deleted_file`] for a caller that holds the delta writer lock.
     fn record_deleted_file_locked(&mut self, rel_path: &str) -> Result<()> {
+        self.record_deleted_file_no_resolve_locked(rel_path)?;
+        self.refresh_pre_resolved_edges_locked()
+    }
+
+    fn record_deleted_file_no_resolve_locked(&mut self, rel_path: &str) -> Result<()> {
         let normalized = normalize_rel_path(rel_path)?;
         self.writable_delta()?
-            .tombstone_file(&normalized, CAS_TOMBSTONE, now_unix_ms())?;
-        self.reload_overlay()
+            .tombstone_file(&normalized, CAS_TOMBSTONE, now_unix_ms())
     }
 
     /// Clear `rel_path` from `delta.sqlite` when it matches the base snapshot again.
@@ -2143,11 +2160,107 @@ impl StackedStore {
 
     /// [`Self::clear_reverted_file`] for a caller that holds the delta writer lock.
     fn clear_reverted_file_locked(&mut self, rel_path: &str) -> Result<()> {
+        if self.clear_reverted_file_no_resolve_locked(rel_path)? {
+            self.refresh_pre_resolved_edges_locked()?;
+        }
+        Ok(())
+    }
+
+    fn clear_reverted_file_no_resolve_locked(&mut self, rel_path: &str) -> Result<bool> {
         let normalized = normalize_rel_path(rel_path)?;
         if self.delta.is_none() && !stack_delta_path(&self.worktree_root).exists() {
-            return Ok(());
+            return Ok(false);
         }
         self.writable_delta()?.remove_clean_file(&normalized)?;
+        Ok(true)
+    }
+
+    /// Recompute affected unmodified base files, run cross-file resolution with
+    /// re-export chain tracking for dirty files and affected base files, and
+    /// persist the invalidated base file paths and pre-resolved edges atomically
+    /// in `delta.sqlite`. Caller must hold the delta writer lock.
+    fn refresh_pre_resolved_edges_locked(&mut self) -> Result<()> {
+        self.reload_overlay()?;
+        if self.overlay.modified_files.is_empty() && self.overlay.tombstoned_files.is_empty() {
+            if self.delta.is_some() || stack_delta_path(&self.worktree_root).exists() {
+                self.writable_delta()?.replace_resolved_edges(&[], &[])?;
+                self.reload_overlay()?;
+            }
+            return Ok(());
+        }
+
+        let affected_base_files = compute_affected_base_files(&self.overlay, &self.base)?;
+        let base_scope_paths: Vec<String> = self
+            .base
+            .latest_scope_inputs()?
+            .map(|(_, _, base_files)| base_files.into_iter().map(|(bp, _)| bp).collect())
+            .unwrap_or_default();
+        let mut lookups = BTreeMap::new();
+        let mut extraction_cache: HashMap<String, Option<Extraction>> = HashMap::new();
+        let cancel = crate::cancel::Cancel::new();
+        let mut resolved_edges: Vec<DeltaResolvedEdgeRecord> = Vec::new();
+        let mut seen: HashSet<(String, String, String, String, String)> = HashSet::new();
+
+        let mut dirty_paths: Vec<String> = self.overlay.added_extractions.keys().cloned().collect();
+        dirty_paths.sort();
+        for rel_path in &dirty_paths {
+            let Some(ext) = self.overlay.added_extractions.get(rel_path) else {
+                continue;
+            };
+            for edge in resolve_delta_stored_edges_with_cache(
+                rel_path,
+                ext,
+                &self.overlay,
+                &self.base,
+                &base_scope_paths,
+                &mut lookups,
+                &mut extraction_cache,
+                &cancel,
+            )? {
+                let key = (
+                    edge.source_file.clone(),
+                    edge.target_file.clone(),
+                    edge.source_symbol.clone(),
+                    edge.target_symbol.clone(),
+                    edge.edge_kind.clone(),
+                );
+                if seen.insert(key) {
+                    resolved_edges.push(DeltaResolvedEdgeRecord::from(edge));
+                }
+            }
+        }
+
+        for base_path in &affected_base_files {
+            let Some(ext) =
+                load_live_extraction(base_path, &self.overlay, &self.base, &mut extraction_cache)?
+            else {
+                continue;
+            };
+            for edge in resolve_delta_stored_edges_with_cache(
+                base_path,
+                &ext,
+                &self.overlay,
+                &self.base,
+                &base_scope_paths,
+                &mut lookups,
+                &mut extraction_cache,
+                &cancel,
+            )? {
+                let key = (
+                    edge.source_file.clone(),
+                    edge.target_file.clone(),
+                    edge.source_symbol.clone(),
+                    edge.target_symbol.clone(),
+                    edge.edge_kind.clone(),
+                );
+                if seen.insert(key) {
+                    resolved_edges.push(DeltaResolvedEdgeRecord::from(edge));
+                }
+            }
+        }
+
+        self.writable_delta()?
+            .replace_resolved_edges(&affected_base_files, &resolved_edges)?;
         self.reload_overlay()
     }
 
@@ -2163,12 +2276,14 @@ impl StackedStore {
     #[cfg(feature = "parse")]
     fn sync_file_from_disk_locked(&mut self, rel_path: &str) -> Result<()> {
         let policy = devmap_extract::PathPolicy::for_root(&self.worktree_root);
-        self.sync_file_from_disk_locked_with_policy(rel_path, &policy)
+        self.sync_file_from_disk_no_resolve_locked(rel_path, &policy)?;
+        self.refresh_pre_resolved_edges_locked()
     }
 
-    /// [`Self::sync_file_from_disk_locked`] reusing a prebuilt [`PathPolicy`].
+    /// [`Self::sync_file_from_disk_locked`] reusing a prebuilt [`PathPolicy`]
+    /// without running pre-resolution (for batched callers like `sync_worktree`).
     #[cfg(feature = "parse")]
-    fn sync_file_from_disk_locked_with_policy(
+    fn sync_file_from_disk_no_resolve_locked(
         &mut self,
         rel_path: &str,
         policy: &devmap_extract::PathPolicy,
@@ -2180,9 +2295,10 @@ impl StackedStore {
         let full = self.worktree_root.join(&normalized);
         if !classify_worktree_file(&self.worktree_root, &full)? {
             return if self.base.latest_path_is_indexed(&normalized)? {
-                self.record_deleted_file_locked(&normalized)
+                self.record_deleted_file_no_resolve_locked(&normalized)
             } else {
-                self.clear_reverted_file_locked(&normalized)
+                let _ = self.clear_reverted_file_no_resolve_locked(&normalized)?;
+                Ok(())
             };
         }
         if !policy.evaluate(&normalized).is_indexable() {
@@ -2196,11 +2312,12 @@ impl StackedStore {
             let lang = devmap_extract::languages::detect_language(Path::new(&normalized));
             let key = devmap_extract::cache::CacheKey::for_source(lang, source_str);
             if key.content_hash == base_file.content_hash {
-                return self.clear_reverted_file_locked(&normalized);
+                let _ = self.clear_reverted_file_no_resolve_locked(&normalized)?;
+                return Ok(());
             }
         }
         let extraction = devmap_extract::extract_file(&normalized, source_str);
-        self.record_extracted_file_locked(&normalized, &bytes, &extraction)
+        self.record_extracted_file_no_resolve_locked(&normalized, &bytes, &extraction)
     }
 
     /// Synchronize uncommitted/diverged git paths in `worktree_root` into `delta.sqlite`
@@ -2209,9 +2326,9 @@ impl StackedStore {
     #[cfg(feature = "parse")]
     pub fn sync_worktree(&mut self) -> Result<StackedSyncReport> {
         // The delta writer lock covers the whole sync: the snapshot of what the
-        // delta holds, every row written, and the auto-rebase below (which
-        // takes the store lock under it: delta, then store). Not taken by any
-        // read path.
+        // delta holds, every row written, pre-resolved affected base edges, and
+        // the auto-rebase below (which takes the store lock under it: delta,
+        // then store). Not taken by any read path.
         let _delta_lock = lock_delta_writer_at(&self.worktree_root, Store::WRITER_LOCK_WAIT)?;
         let changed_paths = git_changed_paths_against_head(&self.worktree_root, &self.base)?;
         let policy = devmap_extract::PathPolicy::for_root(&self.worktree_root);
@@ -2238,13 +2355,13 @@ impl StackedStore {
                 if !policy.evaluate(rel_path).is_indexable() {
                     continue;
                 }
-                self.sync_file_from_disk_locked_with_policy(rel_path, &policy)?;
+                self.sync_file_from_disk_no_resolve_locked(rel_path, &policy)?;
                 synced_files += 1;
             } else if self.base.latest_path_is_indexed(rel_path)? {
-                self.record_deleted_file_locked(rel_path)?;
+                self.record_deleted_file_no_resolve_locked(rel_path)?;
                 deleted_files += 1;
             } else if existing_delta.contains(rel_path) {
-                self.clear_reverted_file_locked(rel_path)?;
+                let _ = self.clear_reverted_file_no_resolve_locked(rel_path)?;
                 cleaned_files += 1;
             }
         }
@@ -2253,9 +2370,21 @@ impl StackedStore {
         // or removed after it was synced; it equals the base again.
         for prev in existing_delta {
             if !changed_paths.contains(&prev) {
-                self.clear_reverted_file_locked(&prev)?;
+                let _ = self.clear_reverted_file_no_resolve_locked(&prev)?;
                 cleaned_files += 1;
             }
+        }
+
+        // Skip pre-resolution when dirty files already exceed the rebase cap,
+        // since the auto-rebase immediately below retires `delta.sqlite`.
+        let dirty_exceeds_rebase = match &self.delta {
+            Some(delta) => delta.dirty_file_count()? > self.lease.rebases_after_dirty_files,
+            None => false,
+        };
+        if dirty_exceeds_rebase {
+            self.reload_overlay()?;
+        } else {
+            self.refresh_pre_resolved_edges_locked()?;
         }
 
         let rebased_to_standalone = if self.needs_rebase()? {
@@ -3939,10 +4068,449 @@ fn resolve_stacked_jvm_qualified_member(
     }
 }
 
-/// The edges one dirty file contributes to the merged index.
+const MAX_REEXPORT_HOPS: usize = 8;
+const UNRESOLVED_SITES_PER_NAME_LIMIT: usize = 512;
+
+#[cfg(test)]
+static RESOLVE_DELTA_STORED_EDGES_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Normalize a relative module specifier (`./...`, `../...`) against the
+/// directory of `caller_path`, returning a repository-relative path stem
+/// without a leading `./` or `..` segments.
+fn normalize_relative_specifier(caller_path: &str, specifier: &str) -> Option<String> {
+    let spec = specifier.trim();
+    if !(spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == "..") {
+        return None;
+    }
+    let mut parts: Vec<&str> = match caller_path.rsplit_once('/') {
+        Some((dir, _)) if !dir.is_empty() => dir.split('/').collect(),
+        _ => Vec::new(),
+    };
+    for seg in spec.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn candidate_matches_relative_stem(norm_rel: &str, candidate_path: &str) -> bool {
+    if candidate_path == norm_rel {
+        return true;
+    }
+    let cand_no_ext = candidate_path
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(candidate_path);
+    cand_no_ext == norm_rel
+        || cand_no_ext == format!("{norm_rel}/index")
+        || cand_no_ext == format!("{norm_rel}/mod")
+        || cand_no_ext == format!("{norm_rel}/__init__")
+}
+
+/// Resolve an import/export `specifier` written in `caller_path` to a single
+/// live file path in the merged worktree (delta + unmasked base).
+fn resolve_specifier_to_file(
+    caller_path: &str,
+    specifier: &str,
+    overlay: &WorktreeOverlay,
+    base_scope_paths: &[String],
+) -> Option<String> {
+    let spec = specifier.trim();
+    if spec.is_empty() {
+        return None;
+    }
+    let rel_norm = normalize_relative_specifier(caller_path, spec);
+    let mut matched: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(norm) = rel_norm.as_deref() {
+        for other_path in overlay.added_extractions.keys() {
+            if other_path != caller_path && candidate_matches_relative_stem(norm, other_path) {
+                matched.insert(other_path.clone());
+            }
+        }
+        for bp in base_scope_paths {
+            let p = Path::new(bp);
+            if bp != caller_path
+                && !overlay.is_file_tombstoned(p)
+                && !overlay.modified_files.contains_key(p)
+                && candidate_matches_relative_stem(norm, bp)
+            {
+                matched.insert(bp.clone());
+            }
+        }
+        if matched.len() == 1 {
+            return matched.into_iter().next();
+        }
+        if matched.len() > 1 {
+            return None;
+        }
+    }
+
+    for other_path in overlay.added_extractions.keys() {
+        if other_path != caller_path && specifier_matches_path(spec, other_path) {
+            matched.insert(other_path.clone());
+        }
+    }
+    for bp in base_scope_paths {
+        let p = Path::new(bp);
+        if bp != caller_path
+            && !overlay.is_file_tombstoned(p)
+            && !overlay.modified_files.contains_key(p)
+            && specifier_matches_path(spec, bp)
+        {
+            matched.insert(bp.clone());
+        }
+    }
+    if matched.len() == 1 {
+        matched.into_iter().next()
+    } else {
+        None
+    }
+}
+
+/// Load the live `Extraction` for `path` (delta first, otherwise base, cached).
+fn load_live_extraction(
+    path: &str,
+    overlay: &WorktreeOverlay,
+    base: &Store,
+    extraction_cache: &mut HashMap<String, Option<Extraction>>,
+) -> Result<Option<Extraction>> {
+    if overlay.is_file_tombstoned(Path::new(path)) {
+        return Ok(None);
+    }
+    if let Some(ext) = overlay.added_extractions.get(path) {
+        return Ok(Some(ext.clone()));
+    }
+    if let Some(cached) = extraction_cache.get(path) {
+        return Ok(cached.clone());
+    }
+    let loaded = base.latest_extraction_for_path(path)?;
+    extraction_cache.insert(path.to_string(), loaded.clone());
+    Ok(loaded)
+}
+
+/// Follow re-export chains from `(start_file, start_name)` through barrels
+/// (named re-exports, local import+export re-exports, Python module imports,
+/// and unambiguous wildcard `export * from` hops) to the declaring
+/// `(terminal_file, terminal_name)`.
+#[allow(clippy::too_many_arguments)]
+fn follow_reexport_chain(
+    start_file: &str,
+    start_name: &str,
+    overlay: &WorktreeOverlay,
+    base: &Store,
+    base_scope_paths: &[String],
+    extraction_cache: &mut HashMap<String, Option<Extraction>>,
+    visited: &mut HashSet<(String, String)>,
+    depth: usize,
+) -> Result<Option<(String, String)>> {
+    if depth > MAX_REEXPORT_HOPS
+        || start_name.is_empty()
+        || !visited.insert((start_file.to_string(), start_name.to_string()))
+    {
+        return Ok(None);
+    }
+    let Some(ext) = load_live_extraction(start_file, overlay, base, extraction_cache)? else {
+        return Ok(None);
+    };
+
+    // 1. Direct declaration in `start_file`.
+    if start_name == "default" {
+        for export in &ext.exports {
+            if export.module_specifier.is_none() && export.exported_name == "default" {
+                if let Some(local) = export.local_name.as_deref().filter(|s| !s.is_empty()) {
+                    if ext
+                        .symbols
+                        .iter()
+                        .any(|s| s.name == local || bare_tail(&s.qualified_name) == Some(local))
+                    {
+                        return Ok(Some((start_file.to_string(), local.to_string())));
+                    }
+                }
+            }
+        }
+    } else if ext
+        .symbols
+        .iter()
+        .any(|s| s.name == start_name || bare_tail(&s.qualified_name) == Some(start_name))
+    {
+        return Ok(Some((start_file.to_string(), start_name.to_string())));
+    }
+
+    // 2. Explicit named re-export: `export { orig as name } from './m'` or `export { name } from './m'`.
+    for export in &ext.exports {
+        if let Some(re_spec) = export.module_specifier.as_deref() {
+            if export.exported_name == start_name {
+                let next_name = export
+                    .local_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&export.exported_name);
+                if let Some(next_file) =
+                    resolve_specifier_to_file(start_file, re_spec, overlay, base_scope_paths)
+                {
+                    if let Some(term) = follow_reexport_chain(
+                        &next_file,
+                        next_name,
+                        overlay,
+                        base,
+                        base_scope_paths,
+                        extraction_cache,
+                        visited,
+                        depth + 1,
+                    )? {
+                        return Ok(Some(term));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Local alias or import+re-export: `import { orig as local } from './m'; export { local as name };`.
+    for export in &ext.exports {
+        if export.module_specifier.is_none() && export.exported_name == start_name {
+            let local = export
+                .local_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&export.exported_name);
+            if local != start_name
+                && ext
+                    .symbols
+                    .iter()
+                    .any(|s| s.name == local || bare_tail(&s.qualified_name) == Some(local))
+            {
+                return Ok(Some((start_file.to_string(), local.to_string())));
+            }
+            for imp in &ext.imports {
+                let imported = if imp.imported_names.is_empty() {
+                    (imp.alias.as_deref() == Some(local)).then(|| "default".to_string())
+                } else {
+                    imp.binding_pairs()
+                        .into_iter()
+                        .find(|(bound, _)| bound == local)
+                        .map(|(_, orig)| orig)
+                };
+                let Some(imported) = imported.filter(|n| !n.is_empty() && n != "*") else {
+                    continue;
+                };
+                if let Some(next_file) = resolve_specifier_to_file(
+                    start_file,
+                    &imp.module_specifier,
+                    overlay,
+                    base_scope_paths,
+                ) {
+                    if let Some(term) = follow_reexport_chain(
+                        &next_file,
+                        &imported,
+                        overlay,
+                        base,
+                        base_scope_paths,
+                        extraction_cache,
+                        visited,
+                        depth + 1,
+                    )? {
+                        return Ok(Some(term));
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Python module-level import re-export (`from impl import normalise` in `barrel.py`).
+    if ext.language == "python" {
+        for imp in &ext.imports {
+            if imp.imported_names.is_empty() {
+                continue;
+            }
+            if let Some((_, orig)) = imp
+                .binding_pairs()
+                .into_iter()
+                .find(|(bound, orig)| bound == start_name && !orig.is_empty() && orig != "*")
+            {
+                if let Some(next_file) = resolve_specifier_to_file(
+                    start_file,
+                    &imp.module_specifier,
+                    overlay,
+                    base_scope_paths,
+                ) {
+                    if let Some(term) = follow_reexport_chain(
+                        &next_file,
+                        &orig,
+                        overlay,
+                        base,
+                        base_scope_paths,
+                        extraction_cache,
+                        visited,
+                        depth + 1,
+                    )? {
+                        return Ok(Some(term));
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Wildcard re-export: `export * from './m'` (never forwards `default`).
+    if start_name != "default" {
+        let mut terminals: BTreeSet<(String, String)> = BTreeSet::new();
+        for export in &ext.exports {
+            if export.exported_name == "*" {
+                if let Some(re_spec) = export.module_specifier.as_deref() {
+                    if let Some(next_file) =
+                        resolve_specifier_to_file(start_file, re_spec, overlay, base_scope_paths)
+                    {
+                        let mut branch_visited = visited.clone();
+                        if let Some(term) = follow_reexport_chain(
+                            &next_file,
+                            start_name,
+                            overlay,
+                            base,
+                            base_scope_paths,
+                            extraction_cache,
+                            &mut branch_visited,
+                            depth + 1,
+                        )? {
+                            terminals.insert(term);
+                        }
+                    }
+                }
+            }
+        }
+        if terminals.len() == 1 {
+            return Ok(terminals.into_iter().next());
+        }
+    }
+
+    Ok(None)
+}
+
+/// Compute the unmodified base file paths whose edges may change because of the
+/// worktree delta:
+/// 1. Base reverse importers of dirty/tombstoned files (transitively through
+///    re-exporting barrels up to `MAX_REEXPORT_HOPS`).
+/// 2. Base files with unresolved call sites naming any newly added symbol in
+///    the dirty files (`Store::unresolved_sites_naming`).
+fn compute_affected_base_files(overlay: &WorktreeOverlay, base: &Store) -> Result<Vec<String>> {
+    let mut dirty_set: HashSet<String> = HashSet::new();
+    for p in overlay.modified_files.keys() {
+        if let Some(s) = p.to_str() {
+            dirty_set.insert(s.to_string());
+        }
+    }
+    for p in &overlay.tombstoned_files {
+        if let Some(s) = p.to_str() {
+            dirty_set.insert(s.to_string());
+        }
+    }
+    if dirty_set.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut affected: BTreeSet<String> = BTreeSet::new();
+    let Some((generation, base_index)) = base.generation_edges_with_id()? else {
+        return Ok(Vec::new());
+    };
+
+    // 1. Reverse `Imports` adjacency over the base generation.
+    let mut reverse_imports: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (target_file, edge_ids) in base_index.files(true) {
+        for &eid in edge_ids {
+            if base_index.kind(eid) == EdgeKind::Imports {
+                let src_file = base_index.source_file(eid);
+                if src_file != target_file {
+                    reverse_imports
+                        .entry(target_file)
+                        .or_default()
+                        .push(src_file);
+                }
+            }
+        }
+    }
+
+    let mut visited: HashSet<String> = dirty_set.clone();
+    let mut queue: VecDeque<(String, usize)> =
+        dirty_set.iter().cloned().map(|p| (p, 0usize)).collect();
+    while let Some((cur, depth)) = queue.pop_front() {
+        if depth >= MAX_REEXPORT_HOPS {
+            continue;
+        }
+        let Some(importers) = reverse_imports.get(cur.as_str()) else {
+            continue;
+        };
+        for &importer in importers {
+            if dirty_set.contains(importer) {
+                continue;
+            }
+            affected.insert(importer.to_string());
+            if visited.insert(importer.to_string()) {
+                // Propagate further only if this importer can re-export symbols
+                // to downstream consumers (nested barrels).
+                if let Some(ext) = base.latest_extraction_for_path(importer)? {
+                    let can_reexport = ext.language == "python"
+                        || ext
+                            .exports
+                            .iter()
+                            .any(|e| e.module_specifier.is_some() || e.local_name.is_some());
+                    if can_reexport {
+                        queue.push_back((importer.to_string(), depth + 1));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Unresolved base call sites naming newly added worktree symbols.
+    let mut added_names: BTreeSet<String> = BTreeSet::new();
+    for (rel_path, ext) in &overlay.added_extractions {
+        let base_symbols: HashSet<String> = base
+            .latest_extraction_for_path(rel_path)?
+            .map(|b| b.symbols.into_iter().map(|s| s.qualified_name).collect())
+            .unwrap_or_default();
+        for sym in &ext.symbols {
+            if !base_symbols.contains(&sym.qualified_name) {
+                if !sym.name.is_empty() {
+                    added_names.insert(sym.name.clone());
+                }
+                if let Some(tail) = bare_tail(&sym.qualified_name) {
+                    added_names.insert(tail.to_string());
+                }
+            }
+        }
+    }
+    if !added_names.is_empty() {
+        let names_vec: Vec<String> = added_names.into_iter().collect();
+        if let Some(sites_by_name) =
+            base.unresolved_sites_naming(generation, &names_vec, UNRESOLVED_SITES_PER_NAME_LIMIT)?
+        {
+            for (_name, (rows, _capped)) in sites_by_name {
+                for row in rows {
+                    if !dirty_set.contains(&row.source_file) {
+                        affected.insert(row.source_file);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(affected.into_iter().collect())
+}
+
+/// The edges one dirty or affected base file contributes to the merged index.
 ///
 /// `base_scope_paths` is every path the base indexes, read once per merge by the
 /// caller. `lookups` memoises [`base_symbols_for_callee`] across the merge.
+#[cfg(test)]
 fn resolve_delta_stored_edges(
     rel_path: &str,
     ext: &Extraction,
@@ -3952,6 +4520,32 @@ fn resolve_delta_stored_edges(
     lookups: &mut BTreeMap<String, (Vec<StoredSymbol>, bool)>,
     cancel: &crate::cancel::Cancel,
 ) -> Result<Vec<StoredEdge>> {
+    let mut extraction_cache = HashMap::new();
+    resolve_delta_stored_edges_with_cache(
+        rel_path,
+        ext,
+        overlay,
+        base,
+        base_scope_paths,
+        lookups,
+        &mut extraction_cache,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_delta_stored_edges_with_cache(
+    rel_path: &str,
+    ext: &Extraction,
+    overlay: &WorktreeOverlay,
+    base: &Store,
+    base_scope_paths: &[String],
+    lookups: &mut BTreeMap<String, (Vec<StoredSymbol>, bool)>,
+    extraction_cache: &mut HashMap<String, Option<Extraction>>,
+    cancel: &crate::cancel::Cancel,
+) -> Result<Vec<StoredEdge>> {
+    #[cfg(test)]
+    RESOLVE_DELTA_STORED_EDGES_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     cancel.check()?;
     let mut out = Vec::new();
     let caller_family = LangFamily::from_lang(devmap_extract::languages::detect_language(
@@ -4174,6 +4768,83 @@ fn resolve_delta_stored_edges(
                 }
             };
 
+            // 1.5. Explicit import + re-export chain tracking (e.g. barrel edits
+            //      `export { compute } from './b'`).
+            if !explicit_specs.is_empty() && recv.is_none() {
+                let mut reexport_matches: BTreeSet<(String, String)> = BTreeSet::new();
+                let mut matched_in_repo_target = false;
+                for spec in &explicit_specs {
+                    if let Some(target_file) =
+                        resolve_specifier_to_file(rel_path, spec, overlay, base_scope_paths)
+                    {
+                        matched_in_repo_target = true;
+                        let mut visited = HashSet::new();
+                        if let Some((term_file, term_name)) = follow_reexport_chain(
+                            &target_file,
+                            callee,
+                            overlay,
+                            base,
+                            base_scope_paths,
+                            extraction_cache,
+                            &mut visited,
+                            0,
+                        )? {
+                            if term_file != rel_path {
+                                let fam = LangFamily::from_lang(
+                                    devmap_extract::languages::detect_language(Path::new(
+                                        &term_file,
+                                    )),
+                                );
+                                if caller_family.admits(fam) {
+                                    if let Some(term_ext) = load_live_extraction(
+                                        &term_file,
+                                        overlay,
+                                        base,
+                                        extraction_cache,
+                                    )? {
+                                        for s in &term_ext.symbols {
+                                            if s.name == term_name
+                                                || bare_tail(&s.qualified_name)
+                                                    == Some(term_name.as_str())
+                                            {
+                                                reexport_matches.insert((
+                                                    term_file.clone(),
+                                                    s.qualified_name.clone(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if reexport_matches.len() == 1 {
+                    if let Some((target_file, target_symbol)) = reexport_matches.into_iter().next()
+                    {
+                        out.push(StoredEdge {
+                            source_file: rel_path.to_string(),
+                            target_file,
+                            source_symbol,
+                            target_symbol,
+                            edge_kind: "Calls".to_string(),
+                            confidence: ResolutionKind::ImportScoped.confidence().persist_real()
+                                as f32,
+                            resolution: Some(ResolutionKind::ImportScoped.label().to_string()),
+                        });
+                        continue;
+                    }
+                } else if matched_in_repo_target
+                    && raw_recv.is_none()
+                    && aliases.symbol_aliases.contains_key(raw_callee)
+                {
+                    // The caller explicitly imported `raw_callee` from an in-repo
+                    // file that neither declares nor re-exports it: do not invent
+                    // a same-directory or UniqueGlobal edge to a namesake.
+                    continue;
+                }
+            }
+
             // 2. Cross-file resolution across other delta extractions + non-masked base symbols.
             let mut candidates: BTreeSet<(String, String)> = BTreeSet::new();
             for (other_path, other_ext) in &overlay.added_extractions {
@@ -4298,36 +4969,19 @@ fn resolve_delta_stored_edges(
             }
         }
         for cand_spec in candidate_specs {
-            let mut matched_files: BTreeSet<String> = BTreeSet::new();
-            for other_path in overlay.added_extractions.keys() {
-                if other_path != rel_path && specifier_matches_path(&cand_spec, other_path) {
-                    matched_files.insert(other_path.clone());
-                }
-            }
-            if matched_files.is_empty() {
-                for bp in base_scope_paths {
-                    let p = Path::new(bp);
-                    if bp != rel_path
-                        && !overlay.is_file_tombstoned(p)
-                        && specifier_matches_path(&cand_spec, bp)
-                    {
-                        matched_files.insert(bp.clone());
-                    }
-                }
-            }
-            if matched_files.len() == 1 {
-                if let Some(target_file) = matched_files.into_iter().next() {
-                    out.push(StoredEdge {
-                        source_file: rel_path.to_string(),
-                        target_file: target_file.clone(),
-                        source_symbol: rel_path.to_string(),
-                        target_symbol: target_file,
-                        edge_kind: "Imports".to_string(),
-                        confidence: 1.0,
-                        resolution: Some("ImportScoped".to_string()),
-                    });
-                    break;
-                }
+            if let Some(target_file) =
+                resolve_specifier_to_file(rel_path, &cand_spec, overlay, base_scope_paths)
+            {
+                out.push(StoredEdge {
+                    source_file: rel_path.to_string(),
+                    target_file: target_file.clone(),
+                    source_symbol: rel_path.to_string(),
+                    target_symbol: target_file,
+                    edge_kind: "Imports".to_string(),
+                    confidence: 1.0,
+                    resolution: Some("ImportScoped".to_string()),
+                });
+                break;
             }
         }
     }
@@ -4410,6 +5064,7 @@ fn merge_generation_edges(
         let dst_p = Path::new(dst_file);
         if overlay.is_file_tombstoned(src_p)
             || overlay.modified_files.contains_key(src_p)
+            || overlay.is_base_file_invalidated(src_file)
             || overlay.is_file_tombstoned(dst_p)
             || overlay.is_symbol_tombstoned(base_index.source_symbol(id))
             || overlay.is_symbol_tombstoned(base_index.target_symbol(id))
@@ -4474,29 +5129,41 @@ fn merge_generation_edges(
         merged.push(edge);
     }
 
-    let base_scope_paths: Vec<String> = base
-        .latest_scope_inputs()?
-        .map(|(_, _, base_files)| base_files.into_iter().map(|(bp, _)| bp).collect())
-        .unwrap_or_default();
-    let mut lookups = BTreeMap::new();
-    let mut dirty_paths: Vec<&String> = overlay.added_extractions.keys().collect();
-    dirty_paths.sort();
-    for rel_path in dirty_paths {
-        cancel.check()?;
-        let Some(ext) = overlay.added_extractions.get(rel_path) else {
-            continue;
-        };
-        for edge in resolve_delta_stored_edges(
-            rel_path,
-            ext,
-            overlay,
-            base,
-            &base_scope_paths,
-            &mut lookups,
-            cancel,
-        )? {
+    if overlay.has_pre_resolved_edges {
+        for rec in &overlay.resolved_edges {
+            cancel.check()?;
+            let edge = StoredEdge::from(rec);
             if seen.insert(key_of(&edge)) {
                 merged.push(edge);
+            }
+        }
+    } else {
+        let base_scope_paths: Vec<String> = base
+            .latest_scope_inputs()?
+            .map(|(_, _, base_files)| base_files.into_iter().map(|(bp, _)| bp).collect())
+            .unwrap_or_default();
+        let mut lookups = BTreeMap::new();
+        let mut extraction_cache = HashMap::new();
+        let mut dirty_paths: Vec<&String> = overlay.added_extractions.keys().collect();
+        dirty_paths.sort();
+        for rel_path in dirty_paths {
+            cancel.check()?;
+            let Some(ext) = overlay.added_extractions.get(rel_path) else {
+                continue;
+            };
+            for edge in resolve_delta_stored_edges_with_cache(
+                rel_path,
+                ext,
+                overlay,
+                base,
+                &base_scope_paths,
+                &mut lookups,
+                &mut extraction_cache,
+                cancel,
+            )? {
+                if seen.insert(key_of(&edge)) {
+                    merged.push(edge);
+                }
             }
         }
     }
@@ -4556,6 +5223,10 @@ fn build_overlay_from_delta(
             kind: edge.edge_kind,
             confidence: edge.confidence,
         });
+    }
+
+    if snap.resolved_edges_ready {
+        overlay.set_pre_resolved_edges(snap.invalidated_base_files, snap.resolved_edges);
     }
 
     Ok((overlay, extraction_schema_version))
@@ -10857,6 +11528,289 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "ENOTDIR-removed base file must be tombstoned"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn barrel_edit_pre_resolves_consumer_into_delta_and_restores_on_revert() {
+        let (root, _anchor, lane) = lane_over(
+            "barrel-pre-resolve",
+            &[
+                ("src/a.ts", "export function compute(): number { return 1; }\n"),
+                ("src/b.ts", "export function compute(): number { return 2; }\n"),
+                ("src/barrel.ts", "export { compute } from './a';\n"),
+                (
+                    "src/consumer.ts",
+                    "import { compute } from './barrel';\nexport function main(): number { return compute(); }\n",
+                ),
+            ],
+        );
+
+        // Edit the barrel in the stacked worktree to point to `./b` and sync.
+        fs::write(
+            lane.join("src/barrel.ts"),
+            "export { compute } from './b';\n",
+        )
+        .unwrap();
+        let mut writer = StackedStore::open(&lane).unwrap();
+        writer.sync_worktree().unwrap();
+        drop(writer);
+
+        // 1. Inspect `delta.sqlite` directly: `src/consumer.ts` must be recorded
+        //    as an invalidated base file and its updated Calls edge stored.
+        let delta = DeltaStore::open_read_only(stack_delta_path(&lane))
+            .unwrap()
+            .expect("delta.sqlite created by sync_worktree");
+        let snap = delta.load_snapshot().unwrap();
+        assert!(
+            snap.resolved_edges_ready,
+            "pre-resolved edges must be marked ready"
+        );
+        assert!(
+            snap.invalidated_base_files
+                .iter()
+                .any(|p| p == "src/consumer.ts"),
+            "src/consumer.ts must be recorded as an invalidated base file: {:?}",
+            snap.invalidated_base_files
+        );
+        assert!(
+            snap.resolved_edges.iter().any(|e| {
+                e.source_file == "src/consumer.ts"
+                    && e.target_file == "src/b.ts"
+                    && e.target_symbol == "src/b.ts::compute"
+                    && e.edge_kind == "Calls"
+            }),
+            "delta.sqlite must persist updated edge to src/b.ts::compute: {:?}",
+            snap.resolved_edges
+        );
+        drop(delta);
+
+        // 2. Fresh read-only stacked queries must return the updated edges
+        //    WITHOUT calling `resolve_delta_stored_edges`.
+        let reader = StackedStore::open(&lane).unwrap();
+        let calls_before =
+            RESOLVE_DELTA_STORED_EDGES_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+        let engine = crate::StoreQueryEngine::new(reader.base_store()).with_stacked(Some(&reader));
+
+        let deps = engine
+            .dependencies(crate::Request {
+                query: "src/consumer.ts".to_string(),
+                token_budget: 4000,
+                min_confidence: 0.0,
+                max_depth: 1,
+            })
+            .unwrap();
+        assert!(
+            deps.items.iter().any(|e| {
+                e.source_file == "src/consumer.ts"
+                    && e.target_symbol == "src/b.ts::compute"
+                    && e.edge_kind == EdgeKind::Calls
+            }),
+            "deps src/consumer.ts must include src/b.ts::compute: {:?}",
+            deps.items
+        );
+        assert!(
+            !deps
+                .items
+                .iter()
+                .any(|e| e.target_symbol == "src/a.ts::compute"),
+            "deps src/consumer.ts must NOT keep stale edge to src/a.ts::compute: {:?}",
+            deps.items
+        );
+
+        let impact_b = engine.impact(impact_request("src/b.ts::compute")).unwrap();
+        assert!(
+            impact_b
+                .items
+                .iter()
+                .any(|e| e.source_symbol == "src/consumer.ts::main"),
+            "impact src/b.ts::compute must include src/consumer.ts::main: {:?}",
+            impact_b.items
+        );
+
+        let impact_a = engine.impact(impact_request("src/a.ts::compute")).unwrap();
+        assert!(
+            !impact_a
+                .items
+                .iter()
+                .any(|e| e.source_symbol == "src/consumer.ts::main"),
+            "impact src/a.ts::compute must NOT include src/consumer.ts::main: {:?}",
+            impact_a.items
+        );
+
+        let calls_after =
+            RESOLVE_DELTA_STORED_EDGES_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            calls_after, calls_before,
+            "read-only stacked queries on a synchronized worktree must not call resolve_delta_stored_edges"
+        );
+        drop(engine);
+        drop(reader);
+
+        // 3. Revert `src/barrel.ts` and re-run `sync_worktree`: invalidated base
+        //    file records must be cleared and the base edge to `src/a.ts::compute`
+        //    restored.
+        fs::write(
+            lane.join("src/barrel.ts"),
+            "export { compute } from './a';\n",
+        )
+        .unwrap();
+        let mut writer = StackedStore::open(&lane).unwrap();
+        writer.sync_worktree().unwrap();
+        drop(writer);
+
+        let delta = DeltaStore::open_read_only(stack_delta_path(&lane))
+            .unwrap()
+            .expect("delta.sqlite still exists");
+        let snap = delta.load_snapshot().unwrap();
+        assert!(
+            snap.invalidated_base_files.is_empty(),
+            "reverting src/barrel.ts must clear invalidated base files: {:?}",
+            snap.invalidated_base_files
+        );
+        assert!(
+            snap.resolved_edges.is_empty(),
+            "reverting src/barrel.ts must clear pre-resolved edges: {:?}",
+            snap.resolved_edges
+        );
+        drop(delta);
+
+        let reader = StackedStore::open(&lane).unwrap();
+        let engine = crate::StoreQueryEngine::new(reader.base_store()).with_stacked(Some(&reader));
+        let deps_reverted = engine
+            .dependencies(crate::Request {
+                query: "src/consumer.ts".to_string(),
+                token_budget: 4000,
+                min_confidence: 0.0,
+                max_depth: 1,
+            })
+            .unwrap();
+        assert!(
+            deps_reverted.items.iter().any(|e| {
+                e.source_file == "src/consumer.ts"
+                    && e.target_symbol == "src/a.ts::compute"
+                    && e.edge_kind == EdgeKind::Calls
+            }),
+            "reverting src/barrel.ts must restore base edge to src/a.ts::compute: {:?}",
+            deps_reverted.items
+        );
+        assert!(
+            !deps_reverted
+                .items
+                .iter()
+                .any(|e| e.target_symbol == "src/b.ts::compute"),
+            "reverting src/barrel.ts must drop edge to src/b.ts::compute: {:?}",
+            deps_reverted.items
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn added_symbol_pre_resolves_base_caller_via_unresolved_ledger() {
+        let (root, _anchor, lane) = lane_over(
+            "added-symbol-pre-resolve",
+            &[
+                (
+                    "src/a.ts",
+                    "export function existingFn(): number { return 1; }\n",
+                ),
+                (
+                    "src/caller_of_added.ts",
+                    "export function runCaller(): number { return addedFn(); }\n",
+                ),
+                (
+                    "src/imported_caller.ts",
+                    "import { addedFn } from './a';\nexport function runImported(): number { return addedFn(); }\n",
+                ),
+            ],
+        );
+
+        // Add `addedFn` to `src/a.ts` in the worktree and sync.
+        fs::write(
+            lane.join("src/a.ts"),
+            "export function existingFn(): number { return 1; }\nexport function addedFn(): number { return 2; }\n",
+        )
+        .unwrap();
+        let mut writer = StackedStore::open(&lane).unwrap();
+        writer.sync_worktree().unwrap();
+        drop(writer);
+
+        // `delta.sqlite` must invalidate both base callers (one found via the
+        // unresolved ledger, one via reverse importers + ledger).
+        let delta = DeltaStore::open_read_only(stack_delta_path(&lane))
+            .unwrap()
+            .expect("delta.sqlite exists");
+        let snap = delta.load_snapshot().unwrap();
+        assert!(snap.resolved_edges_ready);
+        assert!(
+            snap.invalidated_base_files
+                .iter()
+                .any(|p| p == "src/caller_of_added.ts"),
+            "src/caller_of_added.ts must be discovered via unresolved_sites_naming: {:?}",
+            snap.invalidated_base_files
+        );
+        assert!(
+            snap.invalidated_base_files
+                .iter()
+                .any(|p| p == "src/imported_caller.ts"),
+            "src/imported_caller.ts must be invalidated: {:?}",
+            snap.invalidated_base_files
+        );
+        drop(delta);
+
+        // Fresh read-only queries must return the new edges without calling
+        // `resolve_delta_stored_edges`.
+        let reader = StackedStore::open(&lane).unwrap();
+        let calls_before =
+            RESOLVE_DELTA_STORED_EDGES_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+        let engine = crate::StoreQueryEngine::new(reader.base_store()).with_stacked(Some(&reader));
+
+        let deps = engine
+            .dependencies(crate::Request {
+                query: "src/caller_of_added.ts".to_string(),
+                token_budget: 4000,
+                min_confidence: 0.0,
+                max_depth: 1,
+            })
+            .unwrap();
+        assert!(
+            deps.items.iter().any(|e| {
+                e.source_symbol == "src/caller_of_added.ts::runCaller"
+                    && e.target_symbol == "src/a.ts::addedFn"
+                    && e.edge_kind == EdgeKind::Calls
+            }),
+            "deps src/caller_of_added.ts must include src/a.ts::addedFn: {:?}",
+            deps.items
+        );
+
+        let impact = engine.impact(impact_request("src/a.ts::addedFn")).unwrap();
+        assert!(
+            impact
+                .items
+                .iter()
+                .any(|e| e.source_symbol == "src/caller_of_added.ts::runCaller"),
+            "impact src/a.ts::addedFn must include src/caller_of_added.ts::runCaller: {:?}",
+            impact.items
+        );
+        assert!(
+            impact
+                .items
+                .iter()
+                .any(|e| e.source_symbol == "src/imported_caller.ts::runImported"),
+            "impact src/a.ts::addedFn must include src/imported_caller.ts::runImported: {:?}",
+            impact.items
+        );
+
+        let calls_after =
+            RESOLVE_DELTA_STORED_EDGES_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            calls_after, calls_before,
+            "read-only stacked queries on a synchronized worktree must not call resolve_delta_stored_edges"
         );
 
         let _ = remove_readonly_tree(&root);
