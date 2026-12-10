@@ -345,6 +345,11 @@ pub(super) enum TableId {
     CSharpProjects = 136,
     RubyMixinIncluders = 137,
     ComposerManifests = 138,
+    PhpKnownNamespaces = 139,
+    PhpFqnSymbols = 140,
+    PhpFqnTypes = 141,
+    PhpFqnFunctions = 142,
+    PhpTypeMembers = 143,
 }
 
 #[inline]

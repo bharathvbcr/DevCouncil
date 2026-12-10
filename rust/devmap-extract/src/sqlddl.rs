@@ -486,6 +486,7 @@ fn synthesized(extraction: &Extraction, statement: &Statement) -> ExtractedSymbo
         body_signature: None,
         declaration_hash: None,
         return_type: None,
+        php_namespace: None,
     }
 }
 

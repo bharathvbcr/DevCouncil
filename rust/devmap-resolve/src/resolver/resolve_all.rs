@@ -74,7 +74,14 @@ use super::*;
 /// first) ahead of the static PHP roots, and PHP `$this->prop->m()` /
 /// `$param->m()` receivers type through `$`-sigil property and parameter
 /// fields. (Its branch did not bump; the merge takes 15.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "15";
+/// 16: corpus-wide `PhpNamespaceIndex` (tracked tables `Php*`): PHP `use`
+/// imports resolve to the one file declaring the FQN before Composer and the
+/// static roots (abstaining on duplicate FQNs), and PHP type references,
+/// typed-receiver methods (interfaces and traits stay with
+/// `protocol_dispatch`), static calls, constructors and namespaced function
+/// calls bind through `use` aliases and the enclosing namespace. (Its branch
+/// did not bump; the merge takes 16.)
+pub const RESOLUTION_REUSE_EPOCH: &str = "16";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -654,6 +661,7 @@ impl Resolver {
                     let mut go_class: Option<UnresolvedClass> = None;
                     let mut cpp_class: Option<UnresolvedClass> = None;
                     let mut csharp_class: Option<UnresolvedClass> = None;
+                    let mut php_class: Option<UnresolvedClass> = None;
                     // A Rust receiver typed to an indexed struct or enum that
                     // declares, derefs to, inherits and is blanket-supplied no
                     // member of this name (set by the typed-receiver rung).
@@ -837,13 +845,33 @@ impl Resolver {
                                     )
                                 })
                                 .and_then(Result::ok);
-                            let class_is_known = python_class.is_some();
+                            let mut class_is_known = python_class.is_some();
                             if let Some(Some(found)) = python_class {
                                 resolution = Some(Arc::new(Resolution::ReceiverType {
                                     target_symbol: found.symbol,
                                     target_file: found.file,
                                     receiver_type: found.declaring_type,
                                 }));
+                            }
+                            if family == LangFamily::Php && resolution.is_none() {
+                                match self.resolve_php_method_on_type(
+                                    ext,
+                                    call.span.start_byte,
+                                    &class_type,
+                                    &call.callee_name,
+                                ) {
+                                    php_namespace::PhpVerdict::Bind(found) => {
+                                        resolution = Some(Arc::new(found));
+                                        class_is_known = true;
+                                    }
+                                    php_namespace::PhpVerdict::Ambiguous { reason } => {
+                                        resolution =
+                                            Some(Arc::new(Resolution::Unresolved { reason }));
+                                        php_class = Some(UnresolvedClass::Unresolved);
+                                        class_is_known = true;
+                                    }
+                                    php_namespace::PhpVerdict::PassThrough => {}
+                                }
                             }
                             let key = (family, class_type.clone(), call.callee_name.clone());
                             let own = self
@@ -1846,6 +1874,26 @@ impl Resolver {
                         }
                     }
 
+                    // 2c''''. PHP namespace / `use` alias / same-namespace call lookup
+                    // (`php_namespace.rs`, strictly `LangFamily::Php`).
+                    if resolution.is_none() && family == LangFamily::Php {
+                        let verdict = if let Some(recv) = call.receiver_expr.as_deref() {
+                            self.resolve_php_qualified_call(ext, call, recv)
+                        } else {
+                            self.resolve_php_bare_call(ext, call)
+                        };
+                        match verdict {
+                            php_namespace::PhpVerdict::Bind(found) => {
+                                resolution = Some(Arc::new(found));
+                            }
+                            php_namespace::PhpVerdict::Ambiguous { reason } => {
+                                resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                php_class = Some(UnresolvedClass::Unresolved);
+                            }
+                            php_namespace::PhpVerdict::PassThrough => {}
+                        }
+                    }
+
                     // 2d0. Rust: `Type::assoc_fn()` / `Self::assoc_fn()`, asked
                     // before 2d. Scope names the declaration (`R-use-scope`),
                     // and the method is picked by `R-inherent` (inherent >
@@ -2606,7 +2654,11 @@ impl Resolver {
                         } else if typed_member_absent {
                             UnresolvedClass::UnresolvedMember
                         } else {
-                            cpp_class.or(csharp_class).or(go_class).unwrap_or_else(|| {
+                            cpp_class
+                                .or(csharp_class)
+                                .or(php_class)
+                                .or(go_class)
+                                .unwrap_or_else(|| {
                                 match self.classify_unresolved(
                                     &ext.file_path,
                                     family,
@@ -2979,6 +3031,22 @@ impl Resolver {
                             }
                             csharp_using::CSharpTypeRefVerdict::Bind(_)
                             | csharp_using::CSharpTypeRefVerdict::PassThrough => (None, None),
+                        }
+                    } else if family == LangFamily::Php
+                        && matches!(
+                            reference.kind,
+                            ReferenceKind::Type
+                                | ReferenceKind::Heritage
+                                | ReferenceKind::HeritageInterface
+                                | ReferenceKind::Constructor
+                        )
+                    {
+                        match self.resolve_php_type_reference(ext, reference) {
+                            php_namespace::PhpVerdict::Ambiguous { reason } => {
+                                (Some(UnresolvedClass::Unresolved), Some(reason))
+                            }
+                            php_namespace::PhpVerdict::Bind(_)
+                            | php_namespace::PhpVerdict::PassThrough => (None, None),
                         }
                     } else {
                         (None, None)

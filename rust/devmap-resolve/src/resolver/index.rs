@@ -121,6 +121,7 @@ impl Resolver {
         self.rust_blanket_methods.clear();
         self.cpp_index.clear();
         self.csharp_index.clear();
+        self.php_index.clear();
         self.rust_crate_of_file.replace(
             extractions
                 .iter()
@@ -893,6 +894,7 @@ impl Resolver {
         self.rust_declared_libs.replace(declared_libs);
         self.index_cpp_extractions(extractions);
         self.index_csharp_extractions(extractions);
+        self.index_php_extractions(extractions);
         // Python packages this corpus indexes, by the name an absolute import
         // would spell: every directory holding an indexed `__init__.py`.
         let python_packages: BTreeSet<String> = self

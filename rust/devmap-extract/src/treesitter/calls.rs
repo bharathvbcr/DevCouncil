@@ -868,6 +868,7 @@ pub(super) fn rust_expand_local_macros(
                             body_signature: None,
                             declaration_hash: None,
                             return_type: None,
+                            php_namespace: None,
                         });
                     }
                     let mut found = Vec::new();

@@ -1149,8 +1149,11 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // on its branch).
     // v117 repairs PHP require/use/parameter extraction alongside Composer
     // manifest discovery (unbumped on its branch).
+    // v118 adds PHP namespace facts (`php_uses`, `php_namespace_scopes`,
+    // `ExtractedSymbol::php_namespace`) for the namespace index (unbumped on
+    // its branch).
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "117",
+        EXTRACTION_SCHEMA_VERSION, "118",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

@@ -251,6 +251,7 @@ fn file_symbol(path: &str, exported: bool) -> ExtractedSymbol {
         body_signature: None,
         declaration_hash: None,
         return_type: None,
+        php_namespace: None,
     }
 }
 

@@ -933,6 +933,7 @@ pub(super) fn extract_treesitter_before_deadline(
                     body_signature: None,
                     declaration_hash: None,
                     return_type: None,
+                    php_namespace: None,
                 });
 
                 // File-level wiring first, so a file-scoped exemption always
@@ -1020,6 +1021,11 @@ pub(super) fn extract_treesitter_before_deadline(
                             false,
                         )
                     };
+                let php_using_extraction = if effective_lang == "php" {
+                    crate::langimports::php::collect_php_uses_and_namespaces(root, source)
+                } else {
+                    crate::langimports::php::PhpUsingExtraction::default()
+                };
                 if effective_lang == "objc" {
                     recover_objcpp_cpp_fragments(
                         root,
@@ -1514,7 +1520,34 @@ pub(super) fn extract_treesitter_before_deadline(
                     csharp_using_extracted,
                     py_facts: py_facts.py_facts,
                     csharp_project_root: None,
+                    php_uses: php_using_extraction.usings,
+                    php_namespace_scopes: php_using_extraction.namespace_scopes,
                 };
+                if !php_using_extraction.diagnostics.is_empty() {
+                    extraction
+                        .diagnostics
+                        .extend(php_using_extraction.diagnostics);
+                }
+                if lang == "php" && !extraction.php_namespace_scopes.is_empty() {
+                    let scopes = extraction.php_namespace_scopes.clone();
+                    for sym in &mut extraction.symbols {
+                        if sym.kind == SymbolKind::File {
+                            continue;
+                        }
+                        if let Some(scope) = scopes
+                            .iter()
+                            .filter(|s| {
+                                s.span.start_byte <= sym.span.start_byte
+                                    && sym.span.start_byte <= s.span.end_byte
+                            })
+                            .min_by_key(|s| s.span.end_byte - s.span.start_byte)
+                        {
+                            if !scope.path.is_empty() {
+                                sym.php_namespace = Some(scope.path.clone());
+                            }
+                        }
+                    }
+                }
                 if lang == "java" {
                     extraction.java_facts =
                         Some(collect_java_facts(root, source, &extraction.symbols));

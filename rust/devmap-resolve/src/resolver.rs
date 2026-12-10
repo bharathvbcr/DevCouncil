@@ -1015,6 +1015,9 @@ pub struct Resolver {
     /// Corpus-wide C# namespace, type, and member index for `using` / `using static`
     /// / `using Alias = ...` / enclosing-namespace lookup (`csharp_using.rs`).
     csharp_index: csharp_using::CSharpIndex,
+    /// Corpus-wide PHP namespace, type, function, and member index
+    /// (`php_namespace.rs`).
+    php_index: php_namespace::PhpNamespaceIndex,
     /// Deterministic fingerprints for every populated index bucket, built at
     /// the end of [`Self::index_extractions`] and updated on post-index hooks.
     bucket_fingerprints: deps::BucketMap,
@@ -1248,6 +1251,7 @@ impl Resolver {
             unique_basename: TrackedMap::new(TableId::UniqueBasename),
             cpp_index: cpp_using::CppIndex::default(),
             csharp_index: csharp_using::CSharpIndex::default(),
+            php_index: php_namespace::PhpNamespaceIndex::default(),
             bucket_fingerprints: deps::BucketMap::default(),
             fingerprints_built: false,
         }
@@ -1397,6 +1401,7 @@ impl Resolver {
         self.unique_basename.write_fingerprints(&mut out);
         self.cpp_index.write_fingerprints(&mut out);
         self.csharp_index.write_fingerprints(&mut out);
+        self.php_index.write_fingerprints(&mut out);
         self.bucket_fingerprints = out;
         self.fingerprints_built = true;
     }
@@ -1553,6 +1558,7 @@ mod candidates;
 
 mod cpp_using;
 mod csharp_using;
+mod php_namespace;
 
 mod rust_modules;
 mod rust_type_route;

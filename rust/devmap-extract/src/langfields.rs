@@ -190,6 +190,25 @@ pub(crate) fn extract_field_type(
             });
         }
     }
+    // PHP 8 constructor property promotion (`public function __construct(private Client $client)`):
+    // the parameter is a property of the enclosing class (`owning_type_name`
+    // walks out past `method_declaration`, so `enclosing` is the class) AND a
+    // local parameter of `__construct`, so emit the callable-scoped binding too.
+    if lang == "php" && php_is_promoted_parameter(node) {
+        if let Some(callable) =
+            crate::langcalls::scope::enclosing_emitted_symbol(node, source, lang, file_symbol_name)
+                .filter(|callable| *callable != enclosing)
+        {
+            references.push(ExtractedReference {
+                name: type_name.clone(),
+                kind: ReferenceKind::Type,
+                span: span.clone(),
+                enclosing_symbol: Some(callable),
+                assigned_to: Some(field.name.clone()),
+                receiver_expr: None,
+            });
+        }
+    }
     references.push(ExtractedReference {
         name: type_name,
         kind: ReferenceKind::Type,
@@ -1058,14 +1077,14 @@ fn bare_leaf(node: Node, source: &str) -> Option<String> {
 }
 
 /// Whether `node` is a PHP 8 promoted constructor parameter with a visibility
-/// modifier (`public`/`protected`/`private`), which declares a property on the
+/// modifier (`public`/`protected`/`private`) or PHP 8.1 `readonly`, which declares a property on the
 /// enclosing class rather than only a parameter on `__construct`.
 fn php_is_promoted_parameter(node: Node) -> bool {
     node.kind() == "property_promotion_parameter"
         || (node.kind() == "simple_parameter"
             && node
                 .named_children(&mut node.walk())
-                .any(|child| child.kind() == "visibility_modifier"))
+                .any(|child| matches!(child.kind(), "visibility_modifier" | "readonly_modifier")))
 }
 
 /// The type a field is declared inside, or `None` at file level.

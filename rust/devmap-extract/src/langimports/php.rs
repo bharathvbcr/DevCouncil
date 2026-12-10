@@ -1,4 +1,4 @@
-//! PHP `use`, `require` and `include`.
+//! PHP `use`, `require`, `include`, and `namespace` scope extraction.
 //!
 //! Two syntaxes with different standing, both emitted and both documented as
 //! what they are:
@@ -12,11 +12,20 @@
 //!   the failure mode is bounded in the safe direction: a specifier that maps
 //!   to no indexed file produces no edge at all, so a project that does not
 //!   follow PSR-4 loses nothing it had, and one that does gains a real edge.
+//!   The resolver asks the corpus-wide `PhpNamespaceIndex` first and falls
+//!   back to `composer.json` PSR-4/PSR-0 mappings and then static PHP roots.
+//!
+//! `collect_php_uses_and_namespaces` additionally records every `use` /
+//! `use function` / `use const` directive as a scoped [`PhpUseFact`] and every
+//! `namespace` declaration as a [`PhpNamespaceScope`], which feed that index.
 
 use tree_sitter::Node;
 
 use super::{aliased_import, file_import, unquote};
-use crate::model::ExtractedImport;
+use crate::model::{
+    ExtractedImport, PhpNamespaceScope, PhpUseFact, PhpUseKind, TextRange,
+    MAX_PHP_NAMESPACE_SCOPES_PER_FILE, MAX_PHP_USES_PER_FILE,
+};
 use crate::treesitter::{get_node_text, node_span};
 
 pub(crate) fn extract_use_and_require(
@@ -61,15 +70,15 @@ fn extract_require_specifier(node: Node, source: &str) -> Option<String> {
     if let Some(literal) = static_php_string(expr, source) {
         return (!literal.is_empty()).then_some(literal);
     }
-    let suffix = dir_concat_suffix(expr, source)?;
+    let (prefix, suffix) = dir_concat_suffix(expr, source)?;
     let trimmed = suffix.trim_start_matches(['/', '\\']);
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.starts_with("./") || trimmed.starts_with("../") {
+    if prefix == "./" && (trimmed.starts_with("./") || trimmed.starts_with("../")) {
         Some(trimmed.to_string())
     } else {
-        Some(format!("./{trimmed}"))
+        Some(format!("{prefix}{trimmed}"))
     }
 }
 
@@ -110,9 +119,10 @@ fn static_php_string(node: Node, source: &str) -> Option<String> {
     }
 }
 
-/// If `node` is a `.` concatenation rooted at `__DIR__` or `dirname(__FILE__)`
-/// followed solely by static string literals, return the concatenated suffix.
-fn dir_concat_suffix(node: Node, source: &str) -> Option<String> {
+/// If `node` is a `.` concatenation rooted at `__DIR__`, `dirname(__FILE__)`
+/// or `dirname(__DIR__)` followed solely by static string literals, return the
+/// root's relative prefix (`"./"` or `"../"`) and the concatenated suffix.
+fn dir_concat_suffix(node: Node, source: &str) -> Option<(&'static str, String)> {
     let mut parts: Vec<String> = Vec::new();
     let mut current = unwrap_parens(node);
     let mut depth = 0u8;
@@ -127,9 +137,9 @@ fn dir_concat_suffix(node: Node, source: &str) -> Option<String> {
         let right = current.child_by_field_name("right")?;
         parts.push(static_php_string(right, source)?);
         let left = unwrap_parens(left);
-        if is_current_dir_expr(left, source) {
+        if let Some(prefix) = dir_expr_prefix(left, source) {
             parts.reverse();
-            return Some(parts.concat());
+            return Some((prefix, parts.concat()));
         }
         current = left;
         depth += 1;
@@ -137,39 +147,38 @@ fn dir_concat_suffix(node: Node, source: &str) -> Option<String> {
     None
 }
 
-/// Whether `node` evaluates to the importing file's directory:
-/// `__DIR__` or `dirname(__FILE__)`.
-fn is_current_dir_expr(node: Node, source: &str) -> bool {
+/// The relative prefix `node` evaluates to: `"./"` for the importing file's
+/// directory (`__DIR__`, `dirname(__FILE__)`), `"../"` for its parent
+/// (`dirname(__DIR__)`), `None` for anything else.
+fn dir_expr_prefix(node: Node, source: &str) -> Option<&'static str> {
     let node = unwrap_parens(node);
     let text = get_node_text(node, source);
     if text.trim() == "__DIR__" {
-        return true;
+        return Some("./");
     }
     if node.kind() == "function_call_expression" {
-        let Some(function) = node.child_by_field_name("function") else {
-            return false;
-        };
+        let function = node.child_by_field_name("function")?;
         let fn_name = get_node_text(function, source);
         let fn_bare = fn_name.trim().trim_start_matches('\\');
         if !fn_bare.eq_ignore_ascii_case("dirname") {
-            return false;
+            return None;
         }
-        let Some(args) = node.child_by_field_name("arguments") else {
-            return false;
-        };
+        let args = node.child_by_field_name("arguments")?;
         let mut cursor = args.walk();
         let mut arg_nodes = args.named_children(&mut cursor);
-        let Some(first_arg) = arg_nodes.next() else {
-            return false;
-        };
+        let first_arg = arg_nodes.next()?;
         // `dirname(__FILE__, 2)` climbs parent directories; only the single-arg
-        // form names the importing file's own directory.
+        // form is recognised.
         if arg_nodes.next().is_some() {
-            return false;
+            return None;
         }
-        return get_node_text(first_arg, source).trim() == "__FILE__";
+        return match get_node_text(first_arg, source).trim() {
+            "__FILE__" => Some("./"),
+            "__DIR__" => Some("../"),
+            _ => None,
+        };
     }
-    false
+    None
 }
 
 /// `use A\B\C;`, `use A\B\{C, D as AliasD};` and `use function A\B\c;` all reach here.
@@ -318,4 +327,309 @@ fn push_qualified_names(
         emitted = true;
     }
     emitted
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PhpUsingExtraction {
+    pub(crate) usings: Vec<PhpUseFact>,
+    pub(crate) namespace_scopes: Vec<PhpNamespaceScope>,
+    pub(crate) capped: bool,
+    pub(crate) diagnostics: Vec<String>,
+}
+
+/// Normalize a PHP namespace or FQN: strip whitespace and leading/trailing `\`.
+pub(crate) fn normalize_php_fqn(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_sep = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if ch == '\\' {
+            if !out.is_empty() && !prev_sep {
+                out.push('\\');
+                prev_sep = true;
+            }
+        } else {
+            out.push(ch);
+            prev_sep = false;
+        }
+    }
+    if out.ends_with('\\') {
+        out.pop();
+    }
+    out
+}
+
+fn clause_use_kind(node: Node, source: &str, default_kind: PhpUseKind) -> PhpUseKind {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.is_named() {
+            continue;
+        }
+        let text = get_node_text(child, source).trim().to_ascii_lowercase();
+        match text.as_str() {
+            "function" => return PhpUseKind::Function,
+            "const" => return PhpUseKind::Const,
+            _ => {}
+        }
+    }
+    default_kind
+}
+
+fn extract_clause_target_and_alias(clause: Node, source: &str) -> Option<(String, Option<String>)> {
+    let mut target: Option<String> = None;
+    let mut alias: Option<String> = None;
+
+    if let Some(alias_node) = clause.child_by_field_name("alias") {
+        let text = get_node_text(alias_node, source).trim().to_string();
+        if !text.is_empty() {
+            alias = Some(text);
+        }
+    }
+
+    let mut cursor = clause.walk();
+    for child in clause.named_children(&mut cursor) {
+        match child.kind() {
+            "namespace_aliasing_clause" => {
+                let mut ac = child.walk();
+                let name_node = child.named_children(&mut ac).find(|n| n.kind() == "name");
+                if let Some(name_node) = name_node {
+                    let text = get_node_text(name_node, source).trim().to_string();
+                    if !text.is_empty() {
+                        alias = Some(text);
+                    }
+                }
+            }
+            "qualified_name" | "namespace_name" | "name" => {
+                if target.is_none() {
+                    let norm = normalize_php_fqn(&get_node_text(child, source));
+                    if !norm.is_empty() {
+                        target = Some(norm);
+                    }
+                } else if alias.is_none() {
+                    // Fallback if a grammar puts the alias `name` directly as
+                    // a second name child without `namespace_aliasing_clause`.
+                    let text = get_node_text(child, source).trim().to_string();
+                    if !text.is_empty() {
+                        alias = Some(text);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    target.map(|t| (t, alias))
+}
+
+/// Every `(kind, target FQN, explicit alias)` one `use` declaration names,
+/// grouped clauses joined to their prefix.
+fn parse_namespace_use_declaration(
+    node: Node,
+    source: &str,
+) -> Vec<(PhpUseKind, String, Option<String>)> {
+    let decl_kind = clause_use_kind(node, source, PhpUseKind::Class);
+    let mut out = Vec::new();
+
+    // Check for grouped `use Prefix\{A, B as AliasB};`.
+    let mut group_node: Option<Node> = None;
+    let mut group_prefix: Option<String> = None;
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        match child.kind() {
+            "namespace_use_group" => {
+                group_node = Some(child);
+            }
+            "namespace_name" | "qualified_name" | "name" => {
+                let norm = normalize_php_fqn(&get_node_text(child, source));
+                if !norm.is_empty() {
+                    group_prefix = Some(norm);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(group) = group_node {
+        let mut gcursor = group.walk();
+        for clause in group.named_children(&mut gcursor) {
+            if !matches!(
+                clause.kind(),
+                "namespace_use_clause" | "namespace_use_group_clause"
+            ) {
+                continue;
+            }
+            let kind = clause_use_kind(clause, source, decl_kind);
+            if let Some((suffix, alias)) = extract_clause_target_and_alias(clause, source) {
+                let full = match &group_prefix {
+                    Some(prefix) if !prefix.is_empty() => format!("{prefix}\\{suffix}"),
+                    _ => suffix,
+                };
+                out.push((kind, normalize_php_fqn(&full), alias));
+            }
+        }
+        return out;
+    }
+
+    // Standard `use A\B\C;`, `use A\B\C as Alias;`, `use A\B\C, A\B\D;`.
+    let mut ccursor = node.walk();
+    for clause in node.named_children(&mut ccursor) {
+        if clause.kind() != "namespace_use_clause" {
+            continue;
+        }
+        let kind = clause_use_kind(clause, source, decl_kind);
+        if let Some((target, alias)) = extract_clause_target_and_alias(clause, source) {
+            out.push((kind, target, alias));
+        }
+    }
+
+    if out.is_empty() {
+        // Grammar fallback: flattened declaration with name directly under node.
+        if let Some(prefix) = group_prefix {
+            out.push((decl_kind, prefix, None));
+        }
+    }
+
+    out
+}
+
+/// Collect all PHP `namespace_definition` scopes (both statement and bracketed
+/// forms) and `namespace_use_declaration` facts from a parsed PHP syntax tree.
+pub(crate) fn collect_php_uses_and_namespaces(root: Node, source: &str) -> PhpUsingExtraction {
+    let mut out = PhpUsingExtraction::default();
+
+    struct RawScope {
+        start_byte: usize,
+        end_byte: usize,
+        is_bracketed: bool,
+        path: String,
+    }
+
+    let mut raw_scopes: Vec<RawScope> = Vec::new();
+    let mut raw_use_nodes: Vec<Node> = Vec::new();
+
+    let mut stack = vec![root];
+    let mut cursor = root.walk();
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "namespace_definition" => {
+                let name_node = node.child_by_field_name("name").or_else(|| {
+                    let mut nc = node.walk();
+                    let found = node
+                        .named_children(&mut nc)
+                        .find(|c| matches!(c.kind(), "namespace_name" | "name"));
+                    found
+                });
+                let path = name_node
+                    .map(|n| normalize_php_fqn(&get_node_text(n, source)))
+                    .unwrap_or_default();
+                let body_node = node.child_by_field_name("body").or_else(|| {
+                    let mut bc = node.walk();
+                    let found = node
+                        .named_children(&mut bc)
+                        .find(|c| c.kind() == "compound_statement");
+                    found
+                });
+                if let Some(body) = body_node {
+                    raw_scopes.push(RawScope {
+                        start_byte: body.start_byte(),
+                        end_byte: body.end_byte(),
+                        is_bracketed: true,
+                        path,
+                    });
+                } else {
+                    raw_scopes.push(RawScope {
+                        start_byte: node.start_byte(),
+                        end_byte: root.end_byte(),
+                        is_bracketed: false,
+                        path,
+                    });
+                }
+            }
+            "namespace_use_declaration" => {
+                raw_use_nodes.push(node);
+            }
+            _ => {}
+        }
+
+        let mut children: Vec<Node> = node.named_children(&mut cursor).collect();
+        children.reverse();
+        stack.extend(children);
+    }
+
+    raw_scopes.sort_by_key(|s| (s.start_byte, s.end_byte));
+    // Statement-form namespaces (`namespace A; ... namespace B; ...`) extend
+    // until the next namespace_definition starts (or EOF).
+    for i in 0..raw_scopes.len() {
+        if !raw_scopes[i].is_bracketed {
+            if let Some(next) = raw_scopes.get(i + 1) {
+                if next.start_byte > raw_scopes[i].start_byte
+                    && next.start_byte < raw_scopes[i].end_byte
+                {
+                    raw_scopes[i].end_byte = next.start_byte;
+                }
+            }
+        }
+    }
+
+    for scope in raw_scopes {
+        if out.namespace_scopes.len() < MAX_PHP_NAMESPACE_SCOPES_PER_FILE {
+            out.namespace_scopes.push(PhpNamespaceScope {
+                span: TextRange {
+                    start_byte: scope.start_byte,
+                    end_byte: scope.end_byte,
+                },
+                path: scope.path,
+            });
+        } else if !out.capped {
+            out.capped = true;
+            out.diagnostics.push(format!(
+                "PHP namespace scope cap ({MAX_PHP_NAMESPACE_SCOPES_PER_FILE}) reached"
+            ));
+        }
+    }
+
+    let file_span = TextRange {
+        start_byte: 0,
+        end_byte: root.end_byte(),
+    };
+
+    for use_node in raw_use_nodes {
+        let byte = use_node.start_byte();
+        let scope_span = out
+            .namespace_scopes
+            .iter()
+            .filter(|s| s.span.start_byte <= byte && byte <= s.span.end_byte)
+            .min_by_key(|s| s.span.end_byte - s.span.start_byte)
+            .map(|s| s.span.clone())
+            .unwrap_or_else(|| file_span.clone());
+
+        for (kind, target, explicit_alias) in parse_namespace_use_declaration(use_node, source) {
+            if target.is_empty() {
+                continue;
+            }
+            let alias = explicit_alias
+                .unwrap_or_else(|| target.rsplit('\\').next().unwrap_or(&target).to_string());
+            if out.usings.len() < MAX_PHP_USES_PER_FILE {
+                out.usings.push(PhpUseFact {
+                    kind,
+                    scope_span: scope_span.clone(),
+                    target,
+                    alias,
+                });
+            } else if !out.capped {
+                out.capped = true;
+                out.diagnostics.push(format!(
+                    "PHP use directive cap ({MAX_PHP_USES_PER_FILE}) reached"
+                ));
+            }
+        }
+    }
+
+    out.usings.sort();
+    out.usings.dedup();
+    out.namespace_scopes.sort();
+    out.namespace_scopes.dedup();
+    out
 }

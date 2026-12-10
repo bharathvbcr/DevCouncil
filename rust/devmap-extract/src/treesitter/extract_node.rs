@@ -66,6 +66,7 @@ pub(super) fn extract_node(
                             body_signature: None,
                             declaration_hash: None,
                             return_type: None,
+                            php_namespace: None,
                         });
                     }
                 }
@@ -140,6 +141,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -157,6 +159,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -358,6 +361,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -416,6 +420,7 @@ pub(super) fn extract_node(
                                 body_signature: None,
                                 declaration_hash: None,
                                 return_type: None,
+                                php_namespace: None,
                             });
                         }
                     }
@@ -483,6 +488,7 @@ pub(super) fn extract_node(
                             body_signature: None,
                             declaration_hash: None,
                             return_type: None,
+                            php_namespace: None,
                         });
                     }
                 }
@@ -502,6 +508,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -520,6 +527,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -546,6 +554,7 @@ pub(super) fn extract_node(
                                     body_signature: None,
                                     declaration_hash: None,
                                     return_type: None,
+                                    php_namespace: None,
                                 });
                             }
                         }
@@ -567,6 +576,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -585,6 +595,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -716,6 +727,7 @@ pub(super) fn extract_node(
                                 body_signature: None,
                                 declaration_hash: None,
                                 return_type: None,
+                                php_namespace: None,
                             });
                             Some(name)
                         }
@@ -1035,6 +1047,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -1154,6 +1167,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -1176,6 +1190,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -1204,6 +1219,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -1477,6 +1493,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -1510,6 +1527,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                     if let Some(interface) = interface {
                         let mut cursor = interface.walk();
@@ -1541,6 +1559,7 @@ pub(super) fn extract_node(
                                 body_signature: None,
                                 declaration_hash: None,
                                 return_type: None,
+                                php_namespace: None,
                             });
                         }
                     }
@@ -1585,6 +1604,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -1731,6 +1751,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -1832,6 +1853,7 @@ pub(super) fn extract_node(
                     body_signature: None,
                     declaration_hash: None,
                     return_type: None,
+                    php_namespace: None,
                 });
                 if c_family {
                     for extra in c_family_extra_declarations(node, source) {
@@ -1855,6 +1877,7 @@ pub(super) fn extract_node(
                             body_signature: None,
                             declaration_hash: None,
                             return_type: None,
+                            php_namespace: None,
                         });
                     }
                 }

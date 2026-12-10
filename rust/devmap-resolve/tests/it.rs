@@ -140,6 +140,8 @@ mod overload_self_edges;
 #[cfg(feature = "parse")]
 mod parallel_determinism;
 #[cfg(feature = "parse")]
+mod php_namespace_routing;
+#[cfg(feature = "parse")]
 mod primary_languages;
 #[cfg(feature = "parse")]
 mod private_nested_namesakes_across_files;

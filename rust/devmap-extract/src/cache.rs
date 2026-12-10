@@ -1021,7 +1021,17 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// row carries the leading-slash require specifiers, prefix-less grouped
 /// `use` names and no PHP parameter types. (Its branch did not bump; the merge
 /// takes 117.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "117";
+///
+/// v118 adds the PHP namespace facts the resolver's `PhpNamespaceIndex` reads:
+/// `Extraction::php_uses` (every `use` / `use function` / `use const` directive
+/// with its alias and lexical scope), `Extraction::php_namespace_scopes`
+/// (statement and bracketed `namespace` spans) and `ExtractedSymbol::php_namespace`
+/// (the declaring namespace), plus `dirname(__DIR__) . '/x.php'` requires as
+/// `../`-relative specifiers and a callable-scoped Type ref for a promoted
+/// constructor parameter beside its class-scoped field ref. A v117 row carries
+/// none of the namespace facts, so the index would treat every PHP class as
+/// global. (Its branch did not bump; the merge takes 118.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "118";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

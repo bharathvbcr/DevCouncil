@@ -318,6 +318,7 @@ pub fn scan_lean(_file_path: &str, source: &str) -> FallbackScan {
                     body_signature: None,
                     declaration_hash: None,
                     return_type: None,
+                    php_namespace: None,
                 });
             } else {
                 truncated += 1;

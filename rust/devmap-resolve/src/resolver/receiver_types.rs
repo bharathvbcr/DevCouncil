@@ -1667,6 +1667,11 @@ impl Resolver {
         {
             return None;
         }
+        if s.contains('\\') {
+            let stripped = s.strip_prefix('\\').unwrap_or(s);
+            let valid = !stripped.is_empty() && stripped.split('\\').all(Self::is_plain_ident);
+            return valid.then(|| s.to_string());
+        }
         let bare = s.rsplit("::").next()?.rsplit('.').next()?.trim();
         Self::is_plain_ident(bare).then(|| bare.to_string())
     }
@@ -2511,6 +2516,13 @@ impl Resolver {
     fn field_type_on_exact(&self, file: &str, owner: &str, field: &str) -> Option<String> {
         let family = self.family_of_file(file);
         let owner = Self::admissible_nominal_type_for(family, owner)?;
+        // A namespace-qualified PHP owner (`Acme\Core\Engine`, admitted whole
+        // by `admissible_nominal_type_for`) keys its field slots by the bare
+        // class name, like every other declaration in its file.
+        let owner = match owner.rsplit_once('\\') {
+            Some((_, last)) => last.to_string(),
+            None => owner,
+        };
         let keys = [
             format!("{file}:{file}::{owner}:{field}@type"),
             format!("{file}:{owner}:{field}@type"),

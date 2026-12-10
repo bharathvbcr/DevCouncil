@@ -947,6 +947,10 @@ pub struct ExtractedSymbol {
     /// list of more than one type: `(T, error)` names no single value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_type: Option<String>,
+    /// Declared PHP namespace path enclosing this symbol (e.g. `"Acme\\Core"`),
+    /// or `None` for non-PHP symbols and global-namespace PHP symbols.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub php_namespace: Option<String>,
 }
 
 /// Later `#[cfg]` copy of `base`, spelled `base@<start_byte>`.
@@ -2545,6 +2549,19 @@ pub struct Extraction {
     /// `.csproj` has been associated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub csharp_project_root: Option<String>,
+    /// PHP `use`, `use function`, and `use const` directives (including grouped
+    /// clauses and `as` aliases) extracted for this file.
+    ///
+    /// Sorted and capped at [`MAX_PHP_USES_PER_FILE`]; empty for non-PHP files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub php_uses: Vec<PhpUseFact>,
+    /// PHP `namespace` (`namespace_definition`, both statement and bracketed
+    /// forms) lexical spans and backslash-separated paths in this file.
+    ///
+    /// Sorted and capped at [`MAX_PHP_NAMESPACE_SCOPES_PER_FILE`]; empty for
+    /// non-PHP files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub php_namespace_scopes: Vec<PhpNamespaceScope>,
 }
 
 /// Cap on each side-table vector in [`JavaFacts`], matching the per-file
@@ -2735,6 +2752,50 @@ pub struct CSharpNamespaceScope {
     /// Byte span covered by this namespace declaration.
     pub span: TextRange,
     /// Full dotted namespace path from outermost to this block (e.g. `"A.B"`).
+    pub path: String,
+}
+
+/// Maximum number of PHP `use` clauses retained per file.
+pub const MAX_PHP_USES_PER_FILE: usize = 4_096;
+
+/// Maximum number of PHP `namespace_definition` scopes retained per file.
+pub const MAX_PHP_NAMESPACE_SCOPES_PER_FILE: usize = 4_096;
+
+/// What kind of PHP `use` clause a [`PhpUseFact`] records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhpUseKind {
+    /// `use Vendor\Domain\Order;` or `use Vendor\Domain\Order as DomainOrder;`
+    Class,
+    /// `use function Vendor\Domain\helper;`
+    Function,
+    /// `use const Vendor\Domain\VERSION;`
+    Const,
+}
+
+/// One PHP `use` clause extracted from a PHP file.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PhpUseFact {
+    pub kind: PhpUseKind,
+    /// Enclosing lexical scope span (bracketed `namespace_definition` body,
+    /// statement-form namespace span, or file root) where this `use` applies.
+    pub scope_span: TextRange,
+    /// Normalized backslash-separated target FQN without leading `\`
+    /// (e.g. `"Billing\\Client"`).
+    pub target: String,
+    /// Local binding name introduced in scope: explicit `as Alias` or the
+    /// trailing segment of `target`.
+    pub alias: String,
+}
+
+/// One PHP `namespace_definition` (statement or bracketed form) lexical span
+/// and backslash-separated path.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PhpNamespaceScope {
+    /// Byte span covered by this namespace declaration.
+    pub span: TextRange,
+    /// Normalized backslash-separated namespace path (e.g. `"Acme\\Core"`),
+    /// or `""` for a global bracketed `namespace { ... }`.
     pub path: String,
 }
 
@@ -3123,6 +3184,14 @@ impl Extraction {
     /// The innermost C# `namespace` scope containing `byte`, if any.
     pub fn csharp_namespace_at(&self, byte: usize) -> Option<&CSharpNamespaceScope> {
         self.csharp_namespace_scopes
+            .iter()
+            .filter(|scope| scope.span.start_byte <= byte && byte <= scope.span.end_byte)
+            .min_by_key(|scope| scope.span.end_byte - scope.span.start_byte)
+    }
+
+    /// The innermost PHP `namespace` scope containing `byte`, if any.
+    pub fn php_namespace_at(&self, byte: usize) -> Option<&PhpNamespaceScope> {
+        self.php_namespace_scopes
             .iter()
             .filter(|scope| scope.span.start_byte <= byte && byte <= scope.span.end_byte)
             .min_by_key(|scope| scope.span.end_byte - scope.span.start_byte)
@@ -3777,6 +3846,7 @@ mod go_interface_exemption_tests {
             body_signature: None,
             declaration_hash: None,
             return_type: None,
+            php_namespace: None,
         }
     }
 

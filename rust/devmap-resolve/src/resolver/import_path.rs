@@ -369,6 +369,34 @@ impl Resolver {
             let spec = crate::importpath::strip_dart_package_prefix(clean_spec)
                 .filter(|_| lang == "dart")
                 .unwrap_or(clean_spec);
+            // PHP `use` imports query `PhpNamespaceIndex` first so non-PSR-4
+            // layouts (WordPress, Magento, custom autoloaders) resolve directly
+            // to the declaring file and duplicate FQNs abstain cleanly (unless
+            // a governing Composer mapping names one of them). Only
+            // when the namespace index has no match do we fall back to Composer
+            // PSR-4/PSR-0 manifest rules (`php_composer_candidates`) and static
+            // PHP roots.
+            let php_is_use_spec = lang == "php"
+                && !crate::importpath::is_relative_specifier(spec)
+                && !spec.ends_with(".php")
+                && !spec.contains('/');
+            if php_is_use_spec {
+                match self.resolve_php_use_file(spec) {
+                    php_namespace::PhpUseFileLookup::Unique(file) => return Some(file),
+                    // Duplicate FQN declarations: never picked by input
+                    // order. Composer's autoload rules are what PHP itself
+                    // loads, so the first governing PSR-4/PSR-0 candidate
+                    // that is one of the declaring files decides; with no
+                    // such candidate the import abstains.
+                    php_namespace::PhpUseFileLookup::Ambiguous(declaring) => {
+                        return self
+                            .php_composer_candidates(current_file, spec)
+                            .into_iter()
+                            .find(|candidate| declaring.contains(candidate));
+                    }
+                    php_namespace::PhpUseFileLookup::NotFound => {}
+                }
+            }
             let mut candidates = crate::importpath::candidates(rule, &dir, spec);
             // A Gradle module's own source roots: `core/src/main/java/com/..`.
             // The list is the settings script's `include` statements, so a
