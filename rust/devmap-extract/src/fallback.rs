@@ -358,6 +358,7 @@ pub fn scan_declarations_in(language: &str, file_path: &str, source: &str) -> Fa
                 body_signature: None,
                 declaration_hash: None,
                 return_type: None,
+                php_namespace: None,
             });
             // First matching pattern wins for a given line; the tables are
             // ordered from most to least specific.

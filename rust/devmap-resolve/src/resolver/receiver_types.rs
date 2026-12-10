@@ -926,6 +926,26 @@ impl Resolver {
         if receiver.contains("::") {
             return None;
         }
+        // PHP one-hop property access: `$this->client`, `$this?->client`,
+        // `$order->client`. Restricted to `$`-prefixed roots so C/C++ `->`
+        // expressions are unaffected.
+        if let Some((root, field)) = receiver
+            .split_once("?->")
+            .or_else(|| receiver.split_once("->"))
+        {
+            if let Some(root_ident) = root.strip_prefix('$') {
+                if !root_ident.is_empty()
+                    && !field.is_empty()
+                    && !field.contains("->")
+                    && !field.contains('.')
+                    && Self::is_plain_ident(root_ident)
+                    && Self::is_plain_ident(field)
+                {
+                    return Some((root, field));
+                }
+            }
+            return None;
+        }
         let (root, field) = receiver.split_once('.')?;
         if root.is_empty()
             || field.is_empty()
@@ -1030,6 +1050,11 @@ impl Resolver {
             || s.starts_with("impl ")
         {
             return None;
+        }
+        if s.contains('\\') {
+            let stripped = s.strip_prefix('\\').unwrap_or(s);
+            let valid = !stripped.is_empty() && stripped.split('\\').all(Self::is_plain_ident);
+            return valid.then(|| s.to_string());
         }
         let bare = s.rsplit("::").next()?.rsplit('.').next()?.trim();
         Self::is_plain_ident(bare).then(|| bare.to_string())
@@ -1456,35 +1481,50 @@ impl Resolver {
 
     /// Type of `field` on `owner`, from the field Type ref indexed at build.
     pub(super) fn field_type_on(&self, file: &str, owner: &str, field: &str) -> Option<String> {
-        let owner = Self::admissible_nominal_type(owner)?;
-        let keys = [
-            format!("{file}:{file}::{owner}:{field}@type"),
-            format!("{file}:{owner}:{field}@type"),
-        ];
-        for key in &keys {
-            if let Some(typed) = self
-                .declared_types
-                .get(key)
-                .and_then(|t| Self::admissible_nominal_type(t))
-            {
-                return Some(typed);
+        let owner_nominal = Self::admissible_nominal_type(owner)?;
+        let owner = owner_nominal.rsplit('\\').next().unwrap_or(&owner_nominal);
+        let php_field;
+        let field_variants: &[&str] =
+            if self.family_of_file(file) == Some(LangFamily::Php) && !field.starts_with('$') {
+                php_field = format!("${field}");
+                &[field, php_field.as_str()]
+            } else {
+                &[field]
+            };
+        for &f in field_variants {
+            let keys = [
+                format!("{file}:{file}::{owner}:{f}@type"),
+                format!("{file}:{owner}:{f}@type"),
+            ];
+            for key in &keys {
+                if let Some(typed) = self
+                    .declared_types
+                    .get(key)
+                    .and_then(|t| Self::admissible_nominal_type(t))
+                {
+                    return Some(typed);
+                }
             }
         }
         // Unique Class/Struct hit for the field when the Type ref only
         // populated the scoped receiver map. Keyed by the owning class like
         // the declared slots above: the owner-less `file:field` key is one
         // slot per file, so another class's same-named field would answer.
-        [
-            format!("{file}:{file}::{owner}:{field}"),
-            format!("{file}:{owner}:{field}"),
-        ]
-        .iter()
-        .find_map(|key| self.scoped_receiver_types.get(key))
-        .and_then(|t| Self::admissible_nominal_type(t))
-        // No annotation and no field Type ref: the initializer is the file's
-        // only statement of the type, the same fallback the implicit-`self`
-        // rung takes. A declaration always outranks it.
-        .or_else(|| self.field_initializer_type(file, &owner, field))
+        field_variants
+            .iter()
+            .find_map(|f| {
+                [
+                    format!("{file}:{file}::{owner}:{f}"),
+                    format!("{file}:{owner}:{f}"),
+                ]
+                .iter()
+                .find_map(|key| self.scoped_receiver_types.get(key))
+            })
+            .and_then(|t| Self::admissible_nominal_type(t))
+            // No annotation and no field Type ref: the initializer is the file's
+            // only statement of the type, the same fallback the implicit-`self`
+            // rung takes. A declaration always outranks it.
+            .or_else(|| self.field_initializer_type(file, owner, field))
     }
 
     /// Whether `owner` declares `field` as a typed or initialized member.

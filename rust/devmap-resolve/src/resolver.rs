@@ -881,6 +881,11 @@ pub struct Resolver {
     /// Corpus-wide C# namespace, type, and member index for `using` / `using static`
     /// / `using Alias = ...` / enclosing-namespace lookup (`csharp_using.rs`).
     csharp_index: csharp_using::CSharpIndex,
+    /// Corpus-wide PHP namespace, type, function, and member index
+    /// (`php_namespace.rs`).
+    php_index: php_namespace::PhpNamespaceIndex,
+    /// Parsed `composer.json` PSR-4 autoload roots, deepest directory first.
+    composer_psr4: Vec<devmap_extract::gomod::ComposerPsr4>,
 }
 
 impl Default for Resolver {
@@ -1092,6 +1097,8 @@ impl Resolver {
             unique_basename: BTreeMap::new(),
             cpp_index: cpp_using::CppIndex::default(),
             csharp_index: csharp_using::CSharpIndex::default(),
+            php_index: php_namespace::PhpNamespaceIndex::default(),
+            composer_psr4: Vec::new(),
         }
     }
 }
@@ -1143,6 +1150,7 @@ mod candidates;
 
 mod cpp_using;
 mod csharp_using;
+mod php_namespace;
 
 mod rust_modules;
 

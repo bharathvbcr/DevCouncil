@@ -41,6 +41,13 @@ impl Resolver {
         });
         self.ts_projects = projects;
         self.ts_workspaces = manifests.ts_workspaces.clone();
+        let mut composer_psr4 = manifests.composer_psr4.clone();
+        composer_psr4.sort_by(|left, right| {
+            Self::dir_depth(&right.dir)
+                .cmp(&Self::dir_depth(&left.dir))
+                .then_with(|| left.dir.cmp(&right.dir))
+        });
+        self.composer_psr4 = composer_psr4;
         self.ts_projects_fresh = true;
     }
 

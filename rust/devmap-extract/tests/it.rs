@@ -147,6 +147,8 @@ mod one_ignore_owner;
 mod parse_repair_regressions;
 mod path_policy_and_excludes;
 #[cfg(feature = "parse")]
+mod php_namespace_extract;
+#[cfg(feature = "parse")]
 mod powershell_stays_pattern_recovered;
 #[cfg(feature = "parse")]
 mod python_attack3_fixes;
