@@ -6081,3 +6081,113 @@ mod cache_open_stat_and_poison_tests {
         assert!(!after_mid.is_poisoned());
     }
 }
+
+#[cfg(test)]
+mod negotiation_transcript {
+    use super::{handle_method_cancellable, rpc_error_frame_from, StoreSlot};
+    use serde::Deserialize;
+    use serde_json::{json, Value};
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    #[derive(Deserialize)]
+    struct Transcript {
+        cases: Vec<Case>,
+    }
+
+    #[derive(Deserialize)]
+    struct Case {
+        name: String,
+        request: Value,
+        error_code: Option<i64>,
+        #[serde(default)]
+        expect: BTreeMap<String, Value>,
+    }
+
+    fn json_at<'a>(doc: &'a Value, path: &str) -> Option<&'a Value> {
+        let mut cur = doc;
+        for part in path.split('.') {
+            match cur {
+                Value::Object(map) => cur = map.get(part)?,
+                Value::Array(arr) => cur = arr.get(part.parse::<usize>().ok()?)?,
+                _ => return None,
+            }
+        }
+        Some(cur)
+    }
+
+    /// Replays `protocols/mcp/negotiation.v1.json` in-process against
+    /// `handle_method_cancellable`, mirroring Go's `TestNegotiationTranscript`.
+    #[tokio::test]
+    async fn replays_shared_negotiation_contract_v1() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocols/mcp/negotiation.v1.json");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let transcript: Transcript = serde_json::from_str(&raw).expect("valid negotiation.v1.json");
+        assert!(
+            !transcript.cases.is_empty(),
+            "negotiation transcript must not be empty"
+        );
+
+        for case in &transcript.cases {
+            let store = Arc::new(StoreSlot::new("unused-by-negotiation"));
+            let id = case.request.get("id").cloned();
+            let method = case.request["method"]
+                .as_str()
+                .expect("case request must have a string method");
+            let params = case.request.get("params").cloned();
+
+            let resp = match handle_method_cancellable(
+                &store,
+                method,
+                params,
+                devmap_query::Cancel::default(),
+            )
+            .await
+            {
+                Ok(result) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "result": result
+                }),
+                Err(error) => rpc_error_frame_from(id, &error),
+            };
+
+            if let Some(code) = case.error_code {
+                let got = json_at(&resp, "error.code");
+                assert_eq!(
+                    got,
+                    Some(&json!(code)),
+                    "case {:?}: error.code = {:?}, want {}; response {}",
+                    case.name,
+                    got,
+                    code,
+                    resp
+                );
+            } else {
+                assert!(
+                    resp.get("error").is_none(),
+                    "case {:?}: unexpected error: {}",
+                    case.name,
+                    resp
+                );
+            }
+
+            for (dotted, want) in &case.expect {
+                let got = json_at(&resp, dotted);
+                assert_eq!(
+                    got,
+                    Some(want),
+                    "case {:?}: {} = {:?}, want {}; response {}",
+                    case.name,
+                    dotted,
+                    got,
+                    want,
+                    resp
+                );
+            }
+        }
+    }
+}
