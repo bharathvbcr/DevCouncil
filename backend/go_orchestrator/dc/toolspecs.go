@@ -87,6 +87,12 @@ var canonicalSharedTools = []SharedToolSpec{
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"task_id":{"type":"string"},"operation":{"type":"string","enum":["create","modify","delete"]},` + repoPathSchemaProps + `},"required":["path"],"additionalProperties":false}`),
 		Behaviour:   sharedRO,
 	},
+	{
+		Name:        "devcouncil_policy_check_command",
+		Description: "Ask whether a shell command would be allowed under the current gate posture, including Windows cmd /C grammar and redirect write evaluation. Pass task_id to judge it against that task's planned scope; without one, hard safety, secret-path, and Windows cmd /C rules are still enforced.",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"},"task_id":{"type":"string"},` + repoPathSchemaProps + `},"required":["command"],"additionalProperties":false}`),
+		Behaviour:   sharedRO,
+	},
 }
 
 func cloneSharedToolSpec(spec SharedToolSpec) SharedToolSpec {
@@ -94,7 +100,7 @@ func cloneSharedToolSpec(spec SharedToolSpec) SharedToolSpec {
 	return spec
 }
 
-// SharedToolSpecs returns a copy of the 8 canonical shared devcouncil_* tool
+// SharedToolSpecs returns a copy of the 9 canonical shared devcouncil_* tool
 // specifications in declaration order.
 func SharedToolSpecs() []SharedToolSpec {
 	out := make([]SharedToolSpec, len(canonicalSharedTools))
@@ -104,7 +110,7 @@ func SharedToolSpecs() []SharedToolSpec {
 	return out
 }
 
-// SharedToolNames returns the 8 canonical shared devcouncil_* tool names in
+// SharedToolNames returns the 9 canonical shared devcouncil_* tool names in
 // declaration order.
 func SharedToolNames() []string {
 	names := make([]string, len(canonicalSharedTools))
@@ -114,7 +120,7 @@ func SharedToolNames() []string {
 	return names
 }
 
-// SharedToolSpecByName looks up one of the 8 canonical shared devcouncil_*
+// SharedToolSpecByName looks up one of the 9 canonical shared devcouncil_*
 // tool specifications by exact name.
 func SharedToolSpecByName(name string) (SharedToolSpec, bool) {
 	for _, spec := range canonicalSharedTools {

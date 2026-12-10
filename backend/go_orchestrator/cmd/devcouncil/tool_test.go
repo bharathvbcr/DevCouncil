@@ -83,7 +83,7 @@ func cliTool(t *testing.T, root, name string, args map[string]any) (string, stri
 func mcpTool(t *testing.T, root, name string, args map[string]any) (string, bool) {
 	t.Helper()
 	var g *gate.Gate
-	if name == "devcouncil_policy_check_write" {
+	if name == "devcouncil_policy_check_write" || name == "devcouncil_policy_check_command" {
 		built, err := openGate(root)
 		if err != nil {
 			t.Fatalf("openGate: %v", err)
@@ -151,14 +151,15 @@ func mcpTool(t *testing.T, root, name string, args map[string]any) (string, bool
 func TestToolCallAnswersEveryServedToolAsMCPDoes(t *testing.T) {
 	root := toolRepo(t)
 	calls := map[string]map[string]any{
-		"devcouncil_get_diff":           {"paths": []any{"a.go"}},
-		"devcouncil_checkout_task":      {"task_id": "NOPE", "client_id": "parity"},
-		"devcouncil_renew_lease":        {"task_id": "T-1", "lease_token": "not-a-token"},
-		"devcouncil_release_task":       {"task_id": "T-1", "lease_token": "not-a-token"},
-		"devcouncil_next_task":          {},
-		"devcouncil_verify_task":        {"task_id": "T-1", "lease_token": "not-a-token"},
-		"devcouncil_get_gaps":           {"task_id": "T-1"},
-		"devcouncil_policy_check_write": {"path": "a.go", "task_id": "T-1", "operation": "modify"},
+		"devcouncil_get_diff":             {"paths": []any{"a.go"}},
+		"devcouncil_checkout_task":        {"task_id": "NOPE", "client_id": "parity"},
+		"devcouncil_renew_lease":          {"task_id": "T-1", "lease_token": "not-a-token"},
+		"devcouncil_release_task":         {"task_id": "T-1", "lease_token": "not-a-token"},
+		"devcouncil_next_task":            {},
+		"devcouncil_verify_task":          {"task_id": "T-1", "lease_token": "not-a-token"},
+		"devcouncil_get_gaps":             {"task_id": "T-1"},
+		"devcouncil_policy_check_write":   {"path": "a.go", "task_id": "T-1", "operation": "modify"},
+		"devcouncil_policy_check_command": {"command": "echo ok", "task_id": "T-1"},
 	}
 	for _, name := range devcouncil.ServedToolNames() {
 		args, ok := calls[name]

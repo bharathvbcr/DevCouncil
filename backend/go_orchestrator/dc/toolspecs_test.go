@@ -16,6 +16,7 @@ func TestSharedToolSpecsAndNames(t *testing.T) {
 		"devcouncil_verify_task",
 		"devcouncil_get_gaps",
 		"devcouncil_policy_check_write",
+		"devcouncil_policy_check_command",
 	}
 
 	names := SharedToolNames()
