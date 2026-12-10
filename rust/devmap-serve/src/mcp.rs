@@ -115,6 +115,9 @@ enum SlotMode {
 pub struct StoreSlot {
     mode: SlotMode,
     opened: Arc<Mutex<StoreLru>>,
+    /// Background lane manager maintaining warm `Arc<LaneSnapshot>` instances
+    /// and OS file watchers for active leased stacked worktrees.
+    lanes: Arc<crate::lane_manager::LaneManager>,
     /// Maps `store_path` spellings to the resolved cache key so steady-state
     /// `cache_open` hits skip `resolve_file_alias` and pay one `metadata` stat.
     aliases: Mutex<HashMap<PathBuf, PathBuf>>,
@@ -167,6 +170,18 @@ untracked registry lists, or call through an unpinned server.",
         ))
     }
 
+    /// Access the background lane manager for diagnostics or tests.
+    pub fn lane_manager(&self) -> &Arc<crate::lane_manager::LaneManager> {
+        &self.lanes
+    }
+
+    /// Replace the background lane manager (for tests configuring custom clocks
+    /// or watcher failure/budget bounds).
+    pub fn with_lane_manager(mut self, lanes: Arc<crate::lane_manager::LaneManager>) -> Self {
+        self.lanes = lanes;
+        self
+    }
+
     /// Pin this slot to one store path. Used by tests and by callers that have
     /// already decided where the index lives.
     pub fn new(db_path: impl Into<PathBuf>) -> Self {
@@ -175,6 +190,7 @@ untracked registry lists, or call through an unpinned server.",
                 db_path: db_path.into(),
             },
             opened: Arc::new(Mutex::new(StoreLru::new())),
+            lanes: Arc::new(crate::lane_manager::LaneManager::new()),
             aliases: Mutex::new(HashMap::new()),
             sweeper: OnceLock::new(),
             damaged: Mutex::new(DamageMemory::default()),
@@ -213,6 +229,7 @@ untracked registry lists, or call through an unpinned server.",
                 roots_error: Mutex::new(None),
             },
             opened: Arc::new(Mutex::new(StoreLru::new())),
+            lanes: Arc::new(crate::lane_manager::LaneManager::new()),
             aliases: Mutex::new(HashMap::new()),
             sweeper: OnceLock::new(),
             damaged: Mutex::new(DamageMemory::default()),
@@ -242,6 +259,7 @@ untracked registry lists, or call through an unpinned server.",
                 db_path: db_path.clone(),
             },
             opened: Arc::new(Mutex::new(cache)),
+            lanes: Arc::new(crate::lane_manager::LaneManager::new()),
             aliases: Mutex::new(aliases),
             sweeper: OnceLock::new(),
             damaged: Mutex::new(DamageMemory::default()),
@@ -719,9 +737,18 @@ with an absolute repository path."
         );
         drop(cache);
         self.remember_alias(store_path, &key);
-        self.sweeper
-            .get_or_init(|| IdleSweeper::start(Arc::downgrade(&self.opened), STORE_IDLE_SWEEP));
+        self.ensure_sweeper();
         Ok(store)
+    }
+
+    fn ensure_sweeper(&self) {
+        self.sweeper.get_or_init(|| {
+            IdleSweeper::start_with_lanes(
+                Arc::downgrade(&self.opened),
+                Arc::downgrade(&self.lanes),
+                STORE_IDLE_SWEEP,
+            )
+        });
     }
 
     /// The store at exactly `store_path`, opened again if need be, with no
@@ -3597,8 +3624,10 @@ async fn call_tool(
     // Dropping a blocking task's handle only detaches it; the flag is the only
     // thing that actually stops the traversal.
     let attr_root = attribution.root.clone();
+    store.ensure_sweeper();
     let mut outcome = run_dispatch(
         engine,
+        Arc::clone(&store.lanes),
         attr_root.clone(),
         request,
         &cancel,
@@ -3841,6 +3870,7 @@ async fn recover_from_damage(
     };
     let again = run_dispatch(
         engine,
+        Arc::clone(&slot.lanes),
         attr_root,
         IpcRequest {
             version: PROTOCOL_VERSION,
@@ -3907,6 +3937,7 @@ async fn recover_from_poison(
     };
     run_dispatch(
         engine,
+        Arc::clone(&slot.lanes),
         attr_root,
         IpcRequest {
             version: PROTOCOL_VERSION,
@@ -3986,6 +4017,7 @@ async fn recover_from_full_text_damage(
     };
     let again = run_dispatch(
         Arc::clone(&candidate.store),
+        Arc::clone(&slot.lanes),
         attr_root,
         IpcRequest {
             version: PROTOCOL_VERSION,
@@ -4033,6 +4065,7 @@ type DispatchOutcome =
 /// dropping a blocking task's handle only detaches it.
 async fn run_dispatch(
     engine: Arc<Store>,
+    lanes: Arc<crate::lane_manager::LaneManager>,
     attr_root: PathBuf,
     request: IpcRequest,
     cancel: &devmap_query::Cancel,
@@ -4041,37 +4074,50 @@ async fn run_dispatch(
     let worker_cancel = cancel.clone();
     let unapplied = crate::protocol::UnappliedEdits::default();
     let handle = tokio::task::spawn_blocking(move || {
-        dispatch_with_stacked_overlay(&engine, &attr_root, request, &worker_cancel, &unapplied)
+        dispatch_with_stacked_overlay(
+            &engine,
+            &lanes,
+            &attr_root,
+            request,
+            &worker_cancel,
+            &unapplied,
+        )
     });
     tokio::time::timeout(budget, handle).await
 }
 
 fn dispatch_with_stacked_overlay(
     engine: &Store,
+    lanes: &Arc<crate::lane_manager::LaneManager>,
     attr_root: &Path,
     request: IpcRequest,
     cancel: &devmap_query::Cancel,
     unapplied: &crate::protocol::UnappliedEdits,
 ) -> anyhow::Result<Value> {
-    // The lane opens its own base and delta, never the cached `engine`, and the
-    // open reads both files: damage met there (a corrupt delta fails the open)
-    // is attributed like damage met later, so the open is inside the naming.
     // Answered from the call's own repository, before any lane: a lane's base
     // store belongs to another worktree, and the registry is this one's.
     if crate::workspace_tools::is_workspace_command(&request.command) {
         return crate::workspace_tools::answer(attr_root, &request.command, cancel);
     }
-    let stacked = match crate::repo_scope::open_lane_for_call(attr_root) {
-        Ok(Some(stacked)) => stacked,
+    let is_status = matches!(request.command, IpcCommand::Status);
+    let access = match lanes.acquire_snapshot(attr_root, is_status, cancel) {
+        Ok(Some(access)) => access,
         Ok(None) => return dispatch(engine, request, cancel, unapplied),
         Err(error) => return Err(name_lane_damage(attr_root, error)),
     };
-    lane_answer(&stacked, request, cancel, unapplied)
-        .map_err(|error| name_lane_damage(attr_root, error))
+    lane_answer(
+        &access.snapshot.stacked,
+        &access.unsynced,
+        request,
+        cancel,
+        unapplied,
+    )
+    .map_err(|error| name_lane_damage(attr_root, error))
 }
 
 fn lane_answer(
     stacked: &devmap_query::stacked::StackedStore,
+    unsynced: &Result<std::collections::BTreeSet<String>, String>,
     request: IpcRequest,
     cancel: &devmap_query::Cancel,
     unapplied: &crate::protocol::UnappliedEdits,
@@ -4105,8 +4151,15 @@ fn lane_answer(
         return Ok(value);
     }
 
-    // One owner for what a lane answer may be missing, shared with the CLI.
-    stacked.attach_incompleteness(&mut value)?;
+    // One owner for what a lane answer may be missing, shared with the CLI,
+    // using the background freshness tracker's cached verdict.
+    stacked.attach_incompleteness_with_unsynced(
+        &mut value,
+        match unsynced {
+            Ok(paths) => Ok(paths),
+            Err(err) => Err(err.as_str()),
+        },
+    )?;
     Ok(value)
 }
 

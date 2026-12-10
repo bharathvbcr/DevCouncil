@@ -339,16 +339,39 @@ impl IdleSweeper {
     /// `None` when the thread could not be started; the cache is then swept
     /// only when a store is opened, which still bounds a busy server.
     pub fn start(cache: Weak<Mutex<StoreLru>>, every: Duration) -> Option<Self> {
+        Self::start_with_lanes(cache, Weak::new(), every)
+    }
+
+    /// Like [`Self::start`], also sweeping idle stacked worktree lanes from
+    /// `lanes` so background watchers and snapshots shut down within
+    /// [`STORE_IDLE_TTL`].
+    pub fn start_with_lanes(
+        cache: Weak<Mutex<StoreLru>>,
+        lanes: Weak<crate::lane_manager::LaneManager>,
+        every: Duration,
+    ) -> Option<Self> {
         let (stop, stopped) = mpsc::channel::<()>();
         std::thread::Builder::new()
             .name("devmap-store-idle-sweep".into())
             .spawn(move || {
                 while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(every) {
-                    let Some(cache) = cache.upgrade() else {
-                        return;
+                    let cache_alive = if let Some(cache) = cache.upgrade() {
+                        let idle = crate::lock_recover(&cache).evict_idle();
+                        drop(idle);
+                        true
+                    } else {
+                        false
                     };
-                    let idle = crate::lock_recover(&cache).evict_idle();
-                    drop(idle);
+                    let lanes_alive = if let Some(lanes) = lanes.upgrade() {
+                        let idle = lanes.evict_idle();
+                        drop(idle);
+                        true
+                    } else {
+                        false
+                    };
+                    if !cache_alive && !lanes_alive {
+                        return;
+                    }
                 }
             })
             .ok()?;

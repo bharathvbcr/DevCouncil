@@ -1749,9 +1749,9 @@ pub struct StackedStore {
     /// The lane's own `base.sqlite`, held open: the connection, a materialize
     /// and any re-check all go through this descriptor, never a name. `None`
     /// only after [`Self::release_stack_handles`], once the lane is a store.
-    base_file: Option<File>,
-    csr_file: Option<File>,
-    base: Store,
+    base_file: Option<Arc<File>>,
+    csr_file: Option<Arc<File>>,
+    base: Arc<Store>,
     /// `None` until `delta.sqlite` exists. A read path (hook, MCP, status) never
     /// creates or migrates it: a missing delta reads as an empty one.
     delta: Option<DeltaStore>,
@@ -1838,9 +1838,9 @@ impl StackedStore {
         Ok(Self {
             worktree_root: wt_canon,
             lease,
-            base_file: Some(base_file),
-            csr_file,
-            base,
+            base_file: Some(Arc::new(base_file)),
+            csr_file: csr_file.map(Arc::new),
+            base: Arc::new(base),
             delta,
             delta_writable: false,
             delta_extraction_schema_version,
@@ -1899,6 +1899,71 @@ impl StackedStore {
 
     pub fn base_store(&self) -> &Store {
         &self.base
+    }
+
+    /// Pre-build and cache the merged edge index for this lane snapshot when
+    /// the delta has changes. No-op when the delta is empty (the base edge
+    /// index is used directly).
+    pub fn warm_merged_edges(&self, cancel: &crate::cancel::Cancel) -> Result<()> {
+        let _ = self.generation_edges_with_id(cancel)?;
+        Ok(())
+    }
+
+    /// Build a fresh read-only [`StackedStore`] snapshot by reloading
+    /// `delta.sqlite` and pre-building `merged_edges` on top of this lane's
+    /// retained immutable base [`Store`] (and its cached `Arc<GenerationEdges>`).
+    ///
+    /// Concurrent readers of the previous snapshot keep reading safely while
+    /// the new snapshot is constructed.
+    pub fn reload_delta_with_retained_base(
+        &self,
+        wait: Duration,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<Self> {
+        let deadline = Instant::now() + wait;
+        let wt_root_str = self.worktree_root.to_string_lossy().into_owned();
+        let delta = DeltaStore::open_read_only_within(
+            stack_delta_path(&self.worktree_root),
+            deadline.saturating_duration_since(Instant::now()),
+        )?;
+        if let Some(delta) = &delta {
+            delta.limit_wait(deadline.saturating_duration_since(Instant::now()))?;
+        }
+        let (overlay, delta_extraction_schema_version) = build_overlay_from_delta(
+            &wt_root_str,
+            self.lease.generation_id,
+            &self.base,
+            delta.as_ref(),
+        )?;
+        let merged_edges =
+            if !overlay.modified_files.is_empty() || !overlay.tombstoned_files.is_empty() {
+                if let Some((generation, base_index)) = self.base.generation_edges_with_id()? {
+                    let built = Arc::new(merge_generation_edges(
+                        &base_index,
+                        &overlay,
+                        &self.base,
+                        generation,
+                        cancel,
+                    )?);
+                    Some((generation, built))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        Ok(Self {
+            worktree_root: self.worktree_root.clone(),
+            lease: self.lease.clone(),
+            base_file: self.base_file.clone(),
+            csr_file: self.csr_file.clone(),
+            base: Arc::clone(&self.base),
+            delta,
+            delta_writable: false,
+            delta_extraction_schema_version,
+            overlay,
+            merged_edges: Mutex::new(merged_edges),
+        })
     }
 
     pub fn delta_store(&self) -> Option<&DeltaStore> {
@@ -2022,6 +2087,21 @@ impl StackedStore {
     /// for the MCP server and the CLI alike: the delta's size, a delta that does
     /// not exist yet, and the edited files it has not ingested.
     pub fn incompleteness_reason(&self) -> Result<Option<String>> {
+        let unsynced = self.unsynced_paths();
+        let err_text = unsynced.as_ref().err().map(ToString::to_string);
+        self.incompleteness_reason_with_unsynced(match &unsynced {
+            Ok(paths) => Ok(paths),
+            Err(_) => Err(err_text.as_deref().unwrap_or("unknown error")),
+        })
+    }
+
+    /// [`Self::incompleteness_reason`] using a caller-supplied unsynced-paths
+    /// verdict (e.g. from a background freshness tracker) instead of spawning
+    /// `git status` and `git diff` synchronously.
+    pub fn incompleteness_reason_with_unsynced(
+        &self,
+        unsynced: Result<&BTreeSet<String>, &str>,
+    ) -> Result<Option<String>> {
         let st = self.status()?;
         let mut reasons = Vec::new();
         if st.dirty_files > 0 || st.tombstoned_files > 0 {
@@ -2036,7 +2116,7 @@ impl StackedStore {
                     .to_string(),
             );
         }
-        match self.unsynced_paths() {
+        match unsynced {
             Ok(paths) if !paths.is_empty() => {
                 let shown: Vec<&str> = paths.iter().take(5).map(String::as_str).collect();
                 reasons.push(format!(
@@ -2060,7 +2140,25 @@ impl StackedStore {
     /// (`literals`, `doc_drift`, `savings` do not go through the engine's
     /// freshness exit). A value that is not an object is left alone.
     pub fn attach_incompleteness(&self, value: &mut serde_json::Value) -> Result<()> {
-        let reason = self.incompleteness_reason()?;
+        let unsynced = self.unsynced_paths();
+        let err_text = unsynced.as_ref().err().map(ToString::to_string);
+        self.attach_incompleteness_with_unsynced(
+            value,
+            match &unsynced {
+                Ok(paths) => Ok(paths),
+                Err(_) => Err(err_text.as_deref().unwrap_or("unknown error")),
+            },
+        )
+    }
+
+    /// [`Self::attach_incompleteness`] using a caller-supplied unsynced-paths
+    /// verdict instead of spawning synchronous git subprocesses.
+    pub fn attach_incompleteness_with_unsynced(
+        &self,
+        value: &mut serde_json::Value,
+        unsynced: Result<&BTreeSet<String>, &str>,
+    ) -> Result<()> {
+        let reason = self.incompleteness_reason_with_unsynced(unsynced)?;
         let Some(object) = value.as_object_mut() else {
             return Ok(());
         };
@@ -2315,6 +2413,11 @@ impl StackedStore {
         Ok(pending)
     }
 
+    /// Whether the delta row for `rel_path` matches the file on disk right now.
+    pub fn delta_covers_path(&self, rel_path: &str) -> bool {
+        self.delta_covers(rel_path)
+    }
+
     /// Whether the delta row for `rel_path` is the file as it is now: a
     /// tombstone for a path that is gone, or the hash of the bytes on disk.
     /// Identity by content, not by path: a second edit of a synced path differs.
@@ -2407,8 +2510,10 @@ impl StackedStore {
             .merged_edges
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        self.base = Store::open_in_memory()
-            .context("cannot release the lane's base connection after materializing")?;
+        self.base = Arc::new(
+            Store::open_in_memory()
+                .context("cannot release the lane's base connection after materializing")?,
+        );
         Ok(())
     }
 
@@ -2432,12 +2537,12 @@ impl StackedStore {
         }
         // Checked after the store, so a second materialize of one value is
         // refused for the store it placed, the reason that matters.
-        let base_file = self.base_file.as_ref().context(
+        let base_file = self.base_file.as_deref().context(
             "this lane's base was released by an earlier materialize; reopen the worktree",
         )?;
         let lease_path = stack_lease_path(&self.worktree_root);
         check_identity(base_file, &self.lease.base, "base snapshot", &lease_path)?;
-        if let (Some(file), Some(record)) = (&self.csr_file, &self.lease.csr) {
+        if let (Some(file), Some(record)) = (self.csr_file.as_deref(), &self.lease.csr) {
             check_identity(file, record, "CSR sidecar", &lease_path)?;
             verify_csr_content(file, record)?;
             // Readers take a CSR on its generation alone, and the placed store
