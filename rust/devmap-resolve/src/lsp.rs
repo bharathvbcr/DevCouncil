@@ -3573,9 +3573,9 @@ mod rust_enrichment {
             source_symbol: "src/lib.rs::f".into(),
             callee_name: "call".into(),
             kind: UnresolvedKind::Call,
-            resolution: Resolution::Unresolved {
+            resolution: std::sync::Arc::new(Resolution::Unresolved {
                 reason: String::new(),
-            },
+            }),
             class,
             receiver: None,
             site: None,

@@ -3177,7 +3177,7 @@ fn fold_unresolved_digests(
         std::collections::HashMap::new();
     let mut scratch = String::new();
     for (index, unresolved) in resolution.unresolved.iter().enumerate() {
-        let reason = match &unresolved.resolution {
+        let reason = match &*unresolved.resolution {
             devmap_resolve::model::Resolution::Unresolved { reason } => {
                 UnresolvedReasonDigest::Unresolved(reason.as_str())
             }
