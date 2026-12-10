@@ -270,9 +270,10 @@ fn java_records_the_call_shapes_its_grammar_produces() {
     );
 
     // An explicit type argument must not leak into the callee, and a dotted
-    // qualifier contributes only its last segment.
+    // field-access / package qualifier preserves its full chain (bounded by
+    // MAX_RECEIVER_BYTES).
     assert!(
-        found.contains(&("emptyList", Some("Collections"))),
+        found.contains(&("emptyList", Some("java.util.Collections"))),
         "`java.util.Collections.<String>emptyList()`: {found:?}"
     );
 
@@ -381,8 +382,8 @@ fn csharp_records_the_call_shapes_its_grammar_produces() {
         "{found:?}"
     );
     assert!(
-        found.contains(&("WriteLine", Some("Console"))),
-        "a dotted qualifier contributes its last segment: {found:?}"
+        found.contains(&("WriteLine", Some("System.Console"))),
+        "a dotted member-access receiver preserves its full chain: {found:?}"
     );
     assert!(
         found.contains(&("Generic", None)),
@@ -869,4 +870,69 @@ fn a_constructed_value_binds_its_local_name_so_the_receiver_can_be_typed() {
             "{path}: `{binding} = {constructed}(…)` did not bind {binding}"
         );
     }
+}
+
+#[test]
+fn java_and_csharp_preserve_dotted_field_chains_bounded_by_max_receiver_bytes() {
+    let java_src = r#"
+class Runner {
+    void go(Context ctx) {
+        ctx.engine.tick();
+        this.ctx.engine.tick();
+        aaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbb.cccccccccccccccccccccccc.dddddddddddddddddddddddd.tick();
+    }
+}
+"#;
+    let java_ext = extract_file("Runner.java", java_src);
+    let java_targets = targets(&java_ext);
+    assert!(
+        java_targets.contains(&("tick", Some("ctx.engine"))),
+        "Java `ctx.engine.tick()` must preserve `ctx.engine`: {java_targets:?}"
+    );
+    assert!(
+        java_targets.contains(&("tick", Some("this.ctx.engine"))),
+        "Java `this.ctx.engine.tick()` must preserve `this.ctx.engine`: {java_targets:?}"
+    );
+    assert!(
+        java_ext
+            .calls
+            .iter()
+            .filter(|c| c.callee_name == "tick")
+            .any(|c| c
+                .receiver_expr
+                .as_deref()
+                .is_some_and(|r| r.ends_with('…') && r.len() <= 96 + '…'.len_utf8())),
+        "Java over-long field chain must be clamped to MAX_RECEIVER_BYTES: {java_targets:?}"
+    );
+
+    let csharp_src = r#"
+class Runner {
+    void Go(Context ctx) {
+        ctx.engine.Tick();
+        this.ctx.engine.Tick();
+        aaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbb.cccccccccccccccccccccccc.dddddddddddddddddddddddd.Tick();
+    }
+}
+"#;
+    let csharp_ext = extract_file("Runner.cs", csharp_src);
+    let csharp_targets = targets(&csharp_ext);
+    assert!(
+        csharp_targets.contains(&("Tick", Some("ctx.engine"))),
+        "C# `ctx.engine.Tick()` must preserve `ctx.engine`: {csharp_targets:?}"
+    );
+    assert!(
+        csharp_targets.contains(&("Tick", Some("this.ctx.engine"))),
+        "C# `this.ctx.engine.Tick()` must preserve `this.ctx.engine`: {csharp_targets:?}"
+    );
+    assert!(
+        csharp_ext
+            .calls
+            .iter()
+            .filter(|c| c.callee_name == "Tick")
+            .any(|c| c
+                .receiver_expr
+                .as_deref()
+                .is_some_and(|r| r.ends_with('…') && r.len() <= 96 + '…'.len_utf8())),
+        "C# over-long member chain must be clamped to MAX_RECEIVER_BYTES: {csharp_targets:?}"
+    );
 }

@@ -187,9 +187,17 @@ impl Resolver {
         if let Some(chained) = self.swift_chained_receiver(file, scope, name, binding) {
             return Some(chained);
         }
-        if name.contains('.') && !name.contains("::") {
+        if (name.contains('.')
+            || (self.family_of_file(file) == Some(LangFamily::Php) && name.contains("->")))
+            && !name.contains("::")
+        {
             if let Some(chained) = self.resolve_chained_receiver_type(file, scope, name, binding) {
                 return Some(chained);
+            }
+            if let Some(qualified) =
+                self.qualified_type_receiver_fallback(file, scope, name, binding)
+            {
+                return Some(qualified);
             }
         }
         if let Some((root, field)) = Self::one_hop_field(name) {
@@ -826,6 +834,41 @@ impl Resolver {
         (!hits.is_empty() && every_hit_returns_it).then_some(type_name)
     }
 
+    /// Fallback for dotted Java and C# receivers that represent package or
+    /// namespace qualifiers rather than field chains (e.g.
+    /// `java.util.Collections.emptyList()`, `System.Console.WriteLine()`).
+    ///
+    /// Runs only when `resolve_chained_receiver_type` returned `None`. Guarded
+    /// so a local binding, `this`/`self`, or any typed root value is never
+    /// hijacked as a package/namespace prefix.
+    fn qualified_type_receiver_fallback(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        name: &str,
+        binding: Option<&devmap_extract::model::LocalBinding>,
+    ) -> Option<String> {
+        let family = self.family_of_file(file)?;
+        if !matches!(family, LangFamily::Java | LangFamily::CSharp) {
+            return None;
+        }
+        if !name.split('.').all(Self::is_plain_ident) {
+            return None;
+        }
+        let root = Self::path_root(name);
+        if Self::receiver_is_self(root)
+            || binding.is_some_and(|b| b.name == root)
+            || scope.is_some_and(|s| self.scope_declares_local(file, s, root))
+        {
+            return None;
+        }
+        if self.receiver_type_for(file, scope, root, None).is_some() {
+            return None;
+        }
+        let (_, tail) = name.rsplit_once('.')?;
+        self.declares_type(family, tail).then(|| tail.to_string())
+    }
+
     /// Evaluates the nominal receiver type of a dotted member access or method
     /// chain: `root.step1.step2` or `Builder.new.with_x`.
     pub(super) fn resolve_chained_receiver_type(
@@ -835,21 +878,38 @@ impl Resolver {
         chain: &str,
         binding: Option<&devmap_extract::model::LocalBinding>,
     ) -> Option<String> {
-        let (prefix, member) = chain.rsplit_once('.')?;
+        let family = self.family_of_file(file)?;
+        let (prefix, member) = if family == LangFamily::Php && chain.contains("->") {
+            chain.rsplit_once("->")?
+        } else {
+            chain.rsplit_once('.')?
+        };
         if !Self::is_plain_ident(member) {
             return None;
         }
-        let root = Self::path_root(prefix);
+        let root = if family == LangFamily::Php {
+            prefix.split("->").next().unwrap_or(prefix)
+        } else {
+            Self::path_root(prefix)
+        };
         let base_type =
             self.receiver_type_for(file, scope, prefix, binding.filter(|b| b.name == root))?;
 
         // 1. Check if member is a declared field on base_type
-        if let Some(field_type) = self.field_type_through(file, scope, &base_type, member) {
+        if let Some(field_type) = self
+            .field_type_through(file, scope, &base_type, member)
+            .or_else(|| {
+                (family == LangFamily::Php)
+                    .then(|| {
+                        self.field_type_through(file, scope, &base_type, &format!("${member}"))
+                    })
+                    .flatten()
+            })
+        {
             return Some(field_type);
         }
 
         // 2. Check if member is a method on base_type
-        let family = self.family_of_file(file)?;
         self.method_return_nominal_type(family, file, scope, &base_type, member)
     }
 
@@ -1239,12 +1299,24 @@ impl Resolver {
         owner: &str,
         field: &str,
     ) -> Option<String> {
-        if self.family_of_file(file) == Some(LangFamily::Rust) {
+        let family = self.family_of_file(file);
+        if matches!(
+            family,
+            Some(
+                LangFamily::Rust
+                    | LangFamily::Java
+                    | LangFamily::CSharp
+                    | LangFamily::CStyle
+                    | LangFamily::Php
+                    | LangFamily::Ruby
+            )
+        ) {
+            let family = family?;
             return self
                 .field_type_on(file, owner, field)
-                .or_else(|| self.rust_field_type_elsewhere(file, owner, field));
+                .or_else(|| self.field_type_elsewhere(family, file, owner, field));
         }
-        if self.family_of_file(file) != Some(LangFamily::Python) {
+        if family != Some(LangFamily::Python) {
             return self.field_type_on(file, owner, field);
         }
         let owner = Self::admissible_nominal_type(owner)?;
@@ -1282,10 +1354,50 @@ impl Resolver {
     /// the corpus; the field's written type, a name in the owner's file, is
     /// handed on only when it names one type from the reader's side as well —
     /// the rule [`Self::field_type_through`] applies to Python.
-    fn rust_field_type_elsewhere(&self, file: &str, owner: &str, field: &str) -> Option<String> {
-        let (owner_file, owner) = self.rust_struct_elsewhere(file, owner)?;
+    fn is_cross_file_type_kind(family: LangFamily, kind: SymbolKind) -> bool {
+        if family == LangFamily::Rust {
+            return matches!(kind, SymbolKind::Struct | SymbolKind::Class);
+        }
+        matches!(
+            kind,
+            SymbolKind::Struct | SymbolKind::Class | SymbolKind::Interface | SymbolKind::Enum
+        ) || (family == LangFamily::Ruby && kind == SymbolKind::Module)
+    }
+
+    fn unique_indexed_cross_file_type(&self, family: LangFamily, name: &str) -> bool {
+        if family == LangFamily::Rust {
+            return self.unique_indexed_type(LangFamily::Rust, name);
+        }
+        self.symbol_index.get(name).is_some_and(|candidates| {
+            candidates
+                .iter()
+                .filter(|(_, kind, candidate_family, _)| {
+                    family.admits(*candidate_family) && Self::is_cross_file_type_kind(family, *kind)
+                })
+                .count()
+                == 1
+        })
+    }
+
+    /// A field of a type declared in *another* file (Rust, Java, C#, C++, PHP,
+    /// Ruby): e.g. `self.inner.rt` or `ctx.engine.tick()` where the owner type
+    /// lives in another file.
+    ///
+    /// The field slots are keyed by the declaring file, so the reading file's
+    /// own lookup cannot see them. The owner file is located through
+    /// `import_bindings`, else the unique same-family type declaration in
+    /// `symbol_index`; the field's written type is handed on only when it names
+    /// one type in that family or passes `names_one_type_in_both`.
+    fn field_type_elsewhere(
+        &self,
+        family: LangFamily,
+        file: &str,
+        owner: &str,
+        field: &str,
+    ) -> Option<String> {
+        let (owner_file, owner) = self.type_elsewhere(family, file, owner)?;
         let nominal = self.field_type_on(&owner_file, &owner, field)?;
-        (self.unique_indexed_type(LangFamily::Rust, &nominal)
+        (self.unique_indexed_cross_file_type(family, &nominal)
             || self.names_one_type_in_both(file, &owner_file, &nominal))
         .then_some(nominal)
     }
@@ -1293,33 +1405,41 @@ impl Resolver {
     /// The file declaring the Rust struct `owner` when it is not `file`: the
     /// file this one imports it from, else the one Rust struct of that name.
     fn rust_struct_elsewhere(&self, file: &str, owner: &str) -> Option<(String, String)> {
+        self.type_elsewhere(LangFamily::Rust, file, owner)
+    }
+
+    /// The file declaring `owner` in `family` when it is not `file`: the file
+    /// this one imports it from, else the unique same-family type of that name.
+    fn type_elsewhere(
+        &self,
+        family: LangFamily,
+        file: &str,
+        owner: &str,
+    ) -> Option<(String, String)> {
         let owner = Self::admissible_nominal_type(owner)?;
         let imported = self
             .import_bindings
             .get(file)
             .and_then(|bindings| bindings.get(&owner))
             .map(|(target_file, _)| target_file.clone());
-        let owner_file = imported.or_else(|| {
-            // A file that imports the name from outside the index, or from a
-            // local module the index does not hold, has said which `owner` it
-            // means, and the in-repo struct of that name is not it. A glob
-            // import from either counts too: a name a Rust file neither declares
-            // nor imports by name is in scope only through a glob, and that one
-            // may be where it comes from.
-            if self.names_a_non_local_import(file, &owner) {
-                return None;
-            }
-            let mut structs =
-                self.symbol_index
-                    .get(&owner)?
-                    .iter()
-                    .filter(|(_, kind, family, _)| {
-                        LangFamily::Rust.admits(*family)
-                            && matches!(kind, SymbolKind::Struct | SymbolKind::Class)
-                    });
-            let (path, ..) = structs.next()?;
-            structs.next().is_none().then(|| path.clone())
-        })?;
+        let owner_file =
+            imported.or_else(|| {
+                // A file that imports the name from outside the index, or from a
+                // local module the index does not hold, has said which `owner` it
+                // means, and the in-repo type of that name is not it. A glob
+                // import from either counts too.
+                if self.names_a_non_local_import(file, &owner) {
+                    return None;
+                }
+                let mut types = self.symbol_index.get(&owner)?.iter().filter(
+                    |(_, kind, candidate_family, _)| {
+                        family.admits(*candidate_family)
+                            && Self::is_cross_file_type_kind(family, *kind)
+                    },
+                );
+                let (path, ..) = types.next()?;
+                types.next().is_none().then(|| path.clone())
+            })?;
         (owner_file != file).then_some((owner_file, owner))
     }
 

@@ -957,7 +957,12 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// them are removed. The grammar identity in the cache key already moves
 /// with the crate; the number moves too because the repair pass a v108 row
 /// went through no longer exists.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "109";
+///
+/// v110 preserves dotted field-access receiver chains in Java (`java_receiver`)
+/// and C# (`member_receiver`), bounded by `MAX_RECEIVER_BYTES`, so nested
+/// field chains such as `ctx.engine.tick()` keep `ctx.engine` instead of
+/// truncating to `engine`.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "110";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

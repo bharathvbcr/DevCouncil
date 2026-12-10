@@ -44,7 +44,11 @@ use super::*;
 /// held through `Arc`/`Rc`/`Box` no longer binds the operand's method for a
 /// call the wrapper answers itself (`Arc::clone`), and a local bound by a
 /// clone has the type of what it cloned.
-pub const RESOLUTION_REUSE_EPOCH: &str = "9";
+/// 10: enables virtual dispatch via `overriding_methods` +
+/// `dispatch_through_interface` for Java, C#, C++, PHP, and Ruby; generalizes
+/// cross-file `field_type_through` for those five families; and adds a
+/// trailing-type fallback for dotted Java/C# package/namespace receivers.
+pub const RESOLUTION_REUSE_EPOCH: &str = "10";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -871,11 +875,18 @@ impl Resolver {
                                                 targets,
                                             )
                                         }),
-                                    // A Kotlin receiver typed by an interface, an
-                                    // abstract or an open class may run any indexed
-                                    // subtype's override: the declaration is a symbol
-                                    // and each override is a possible runtime target.
-                                    LangFamily::Kotlin => {
+                                    // A receiver typed by an interface or base class
+                                    // in Kotlin, Java, C#, C++, PHP, or Ruby may run
+                                    // any indexed subtype's override: the declaration
+                                    // is a symbol and each override is a possible
+                                    // runtime target (bounded by DISPATCH_FANOUT_CAP
+                                    // and filtered against test-only subtypes).
+                                    LangFamily::Kotlin
+                                    | LangFamily::Java
+                                    | LangFamily::CSharp
+                                    | LangFamily::CStyle
+                                    | LangFamily::Php
+                                    | LangFamily::Ruby => {
                                         let overriders = self.overriding_methods(
                                             family,
                                             &class_type,

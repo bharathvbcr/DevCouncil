@@ -120,15 +120,14 @@ fn invocation_target<'tree>(
     }
 }
 
-/// A member-access receiver, reduced the way Java reduces `field_access`: a
-/// dotted qualifier contributes its last segment, so `System.Console.WriteLine`
-/// is reached through `Console` rather than through the whole path.
+/// A member-access receiver, preserving dotted field chains (bounded by
+/// `MAX_RECEIVER_BYTES` via `receiver_from`) so `ctx.engine.Tick()` keeps
+/// `ctx.engine` for chained field-type resolution, while namespace-qualified
+/// static calls such as `System.Console.WriteLine()` fall back to their
+/// trailing type segment in the resolver.
 fn member_receiver(expression: Node, source: &str) -> Option<String> {
     match expression.kind() {
-        "member_access_expression" => expression
-            .child_by_field_name("name")
-            .and_then(|name| receiver_from(name, source))
-            .or_else(|| receiver_from(expression, source)),
+        "member_access_expression" => receiver_from(expression, source),
         _ => receiver_of(expression, source, "this"),
     }
 }
