@@ -13,12 +13,12 @@
 
 use std::fmt;
 use std::path::Path;
-use std::process::Command;
 use std::sync::atomic::{compiler_fence, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
+use devmap_extract::subprocess::{run_bounded, session_command, Bounds, Failure};
 use serde::{Deserialize, Serialize};
 
 /// Environment variable carrying the GitPulse Relay base URL.
@@ -33,6 +33,15 @@ pub const CACHE_SCOPE_ENV: &str = "DEVMAP_CACHE_SCOPE";
 pub const CACHE_SPACE_ID_ENV: &str = "DEVMAP_CACHE_SPACE_ID";
 /// Optional environment variable forwarding `X-Waylode-Crypto-Preview: ack`.
 pub const CRYPTO_PREVIEW_ENV: &str = "WAYLODE_CRYPTO_PREVIEW";
+
+/// Bounds on one `devmap cache pull|push` child: a whole encrypted bundle
+/// transfer gets ten minutes before it is killed, and only the head of its
+/// output is kept (stderr feeds the scrubbed error message; stdout is unused).
+pub const CACHE_SYNC_CHILD_BOUNDS: Bounds = Bounds {
+    deadline: Duration::from_secs(600),
+    stdout_cap: 64 * 1024,
+    stderr_cap: 64 * 1024,
+};
 
 /// Default debounce window after a drain commits a new generation before
 /// pushing an updated encrypted cache bundle to the relay.
@@ -476,7 +485,7 @@ impl CliCacheSyncRunner {
     fn invoke(&self, subcommand: &str, root: &Path, creds: &CacheSyncCredentials) -> Result<()> {
         let exe = std::env::current_exe()
             .map_err(|err| anyhow!("cannot locate devmap executable for cache sync: {err}"))?;
-        let mut cmd = Command::new(&exe);
+        let mut cmd = session_command(&exe);
         cmd.current_dir(root);
         cmd.arg("--root")
             .arg(root)
@@ -499,10 +508,19 @@ impl CliCacheSyncRunner {
         if creds.crypto_preview {
             cmd.env(CRYPTO_PREVIEW_ENV, "1");
         }
-        let output = cmd.output().map_err(|err| {
+        // Through the kernel's bounded runner: a relay that stalls must not
+        // wedge the daemon's sync task, and a chatty child must not grow the
+        // daemon's memory without limit.
+        let output = run_bounded(&mut cmd, CACHE_SYNC_CHILD_BOUNDS).map_err(|failure| {
+            let reason = match failure {
+                Failure::Deadline { deadline, .. } => {
+                    format!("exceeded {deadline:?} and was killed")
+                }
+                other => other.to_string(),
+            };
             anyhow!(
-                "devmap cache {subcommand} spawn failed: {}",
-                scrub_secrets(&err.to_string(), creds)
+                "devmap cache {subcommand} failed to run: {}",
+                scrub_secrets(&reason, creds)
             )
         })?;
         if !output.status.success() {
