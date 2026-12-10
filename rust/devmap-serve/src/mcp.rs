@@ -2197,31 +2197,31 @@ fn describe_output(cmd: &str) -> Value {
             json!({
                 "node_count": {"type": "integer",
                     "description": "Zero means the index is not built. That is a different fact \
-        from 'the symbol does not exist', and every other tool's empty answer should be read through it."},
+            from 'the symbol does not exist', and every other tool's empty answer should be read through it."},
                 "edge_count": {"type": "integer"},
                 "quarantined_count": {"type": "integer",
                     "description": "Files the indexer could not take. Their symbols are absent \
-        from every answer without being reported as missing."},
+            from every answer without being reported as missing."},
                 "coverage_gaps": {"type": "object",
                     "description": "The paths behind `degraded_reason`'s three numbers — \
-        `discovery_refused`, `parse_failed` and `pattern_recovered` — plus `call_blind`, \
-        `import_blind` and `not_parsed`, which are not failures and do not degrade the index; \
-        `over_limit` (source files skipped for exceeding the size limit, with `bytes` and \
-        `limit`) and `partial_parse` (files whose tree holds ERROR/MISSING nodes, with the byte \
-        ranges lost), which degrade it only where the file could hold calls: \
-        each a capped listing with its own `total`, `shown` and `truncated`. A file named here \
-        is absent from the graph or contributes no call edges, so an empty answer about it \
-        means 'not examined'."},
+            `discovery_refused`, `parse_failed` and `pattern_recovered` — plus `call_blind`, \
+            `import_blind` and `not_parsed`, which are not failures and do not degrade the index; \
+            `over_limit` (source files skipped for exceeding the size limit, with `bytes` and \
+            `limit`) and `partial_parse` (files whose tree holds ERROR/MISSING nodes, with the byte \
+            ranges lost), which degrade it only where the file could hold calls: \
+            each a capped listing with its own `total`, `shown` and `truncated`. A file named here \
+            is absent from the graph or contributes no call edges, so an empty answer about it \
+            means 'not examined'."},
                 "resolution_rate": {"type": ["object", "null"],
                     "description": "The same per-language attribution rate `devmap build` \
-        prints, persisted on the generation. Includes `by_language`. Null when no generation \
-        exists or the summary predates the field — unexplained is not zero."},
+            prints, persisted on the generation. Includes `by_language`. Null when no generation \
+            exists or the summary predates the field — unexplained is not zero."},
                 "candidate_roots": {"type": "array",
                     "description": "MCP roots that currently hold a DevMap store. Present so a \
-        shared process can name every repository it could have answered from."},
+            shared process can name every repository it could have answered from."},
                 "ambiguous": {"type": "boolean",
                     "description": "True when more than one repository has a store and this call \
-        did not name repo_path. False when repo_path was provided — that path is authoritative."}
+            did not name repo_path. False when repo_path was provided — that path is authoritative."}
             }),
             &[
                 "generation_id",
@@ -6283,7 +6283,9 @@ mod cache_open_stat_and_poison_tests {
             languages: vec![],
             kinds: vec![],
         }));
-        assert!(!super::is_heavy_command(&IpcCommand::Status { summary: false }));
+        assert!(!super::is_heavy_command(&IpcCommand::Status {
+            summary: false
+        }));
 
         let rt = super::heavy_blocking_runtime().expect("heavy blocking runtime");
         let mut thread_ids = Vec::new();

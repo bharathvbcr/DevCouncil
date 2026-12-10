@@ -156,17 +156,15 @@ pub fn status_source_freshness(
         Some(false) => SourceFreshness {
             fresh: Some(false),
             generation_id,
-            reason: reason.or_else(|| {
-                Some("working tree differs from indexed generation".to_string())
-            }),
+            reason: reason
+                .or_else(|| Some("working tree differs from indexed generation".to_string())),
             verified_age_ms: Some(0),
         },
         None => SourceFreshness {
             fresh: None,
             generation_id,
-            reason: reason.or_else(|| {
-                Some("whole-tree source freshness was not verified".to_string())
-            }),
+            reason: reason
+                .or_else(|| Some("whole-tree source freshness was not verified".to_string())),
             verified_age_ms: None,
         },
     }
@@ -345,10 +343,7 @@ pub fn dead_symbol_item_schema() -> Value {
 /// `dead_clusters_truncated`, `dead_clusters_incomplete`, `excluded`) to an
 /// envelope schema.
 pub fn with_dead_symbol_envelope_fields(mut schema: Value) -> Value {
-    if let Some(properties) = schema
-        .get_mut("properties")
-        .and_then(Value::as_object_mut)
-    {
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
         properties.insert(
             "dead_clusters".into(),
             json!({
@@ -574,18 +569,14 @@ conforming one"
     if let Some(min) = object.get("minimum").and_then(Value::as_f64) {
         if let Some(actual) = value.as_f64() {
             if actual < min {
-                return Some(format!(
-                    "{tool}: {path} is {actual}, below minimum {min}"
-                ));
+                return Some(format!("{tool}: {path} is {actual}, below minimum {min}"));
             }
         }
     }
     if let Some(max) = object.get("maximum").and_then(Value::as_f64) {
         if let Some(actual) = value.as_f64() {
             if actual > max {
-                return Some(format!(
-                    "{tool}: {path} is {actual}, above maximum {max}"
-                ));
+                return Some(format!("{tool}: {path} is {actual}, above maximum {max}"));
             }
         }
     }
@@ -597,7 +588,9 @@ conforming one"
             .unwrap_or_default()
         {
             let Some(required) = required.as_str() else {
-                return Some(format!("{tool}: a non-string entry in `required` at {path}"));
+                return Some(format!(
+                    "{tool}: a non-string entry in `required` at {path}"
+                ));
             };
             if !members.contains_key(required) {
                 let loc = if path == "the result" {
@@ -721,7 +714,10 @@ mod tests {
         ));
         let props = schema["properties"].as_object().unwrap();
         for field in CANONICAL_DEAD_SYMBOL_ENVELOPE_FIELDS {
-            assert!(props.contains_key(*field), "missing dead symbol field {field}");
+            assert!(
+                props.contains_key(*field),
+                "missing dead symbol field {field}"
+            );
         }
         assert!(props["items"]["items"]["properties"]["evidence"].is_object());
     }
@@ -731,7 +727,10 @@ mod tests {
         let schema = preview_output_schema(true);
         let props = schema["properties"].as_object().unwrap();
         for field in CANONICAL_PREVIEW_DELTA_FIELDS {
-            assert!(props.contains_key(*field), "missing preview delta field {field}");
+            assert!(
+                props.contains_key(*field),
+                "missing preview delta field {field}"
+            );
         }
         assert!(props.contains_key("repository"));
     }

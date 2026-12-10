@@ -591,7 +591,9 @@ fn extend_host_contract(
 /// path does in [`store_status_fields_with_summary`]: drop budget-refused rows
 /// from `coverage_gaps.parse_failed` and recount it, so a status routed through
 /// the daemon names each file once, as a local one does.
-fn dedup_budget_refused_from_parse_failed(payload: &mut serde_json::Map<String, serde_json::Value>) {
+fn dedup_budget_refused_from_parse_failed(
+    payload: &mut serde_json::Map<String, serde_json::Value>,
+) {
     let refused_total = payload
         .get("budget_refused")
         .and_then(|value| value.get("total"))
