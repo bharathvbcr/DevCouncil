@@ -80,6 +80,7 @@ fn hash_binary(
 /// differ on one point: `paths` may leave a memo behind and `doctor` may not.
 /// Stating that at the call site keeps the policy where the contract is.
 pub(crate) fn inventory_devmap_binaries(
+    root: &Path,
     digests: &mut crate::digest_cache::BinaryDigests,
 ) -> anyhow::Result<Vec<serde_json::Value>> {
     let mut rows = Vec::new();
@@ -136,7 +137,7 @@ pub(crate) fn inventory_devmap_binaries(
             }
         }
     }
-    for site in host_mcp_config_paths() {
+    for site in host_mcp_config_paths(root) {
         if let Some(command) = read_devmap_command_from_site(&site) {
             let resolved = resolve_devmap_command(&command);
             let key = resolved.display().to_string();
@@ -186,6 +187,7 @@ enum McpHost {
     Antigravity,
     Codex,
     OpenCode,
+    Warp,
 }
 
 impl McpHost {
@@ -196,6 +198,7 @@ impl McpHost {
             Self::Antigravity => "antigravity",
             Self::Codex => "codex",
             Self::OpenCode => "opencode",
+            Self::Warp => "warp",
         }
     }
 
@@ -206,6 +209,7 @@ impl McpHost {
             Self::Antigravity => "antigravity",
             Self::Codex => "codex",
             Self::OpenCode => "opencode",
+            Self::Warp => "warp",
         }
     }
 }
@@ -219,6 +223,8 @@ enum McpConfigFormat {
     TomlMcpServers,
     /// OpenCode JSON `{"mcp": { "<name>": { "command": ["...", ...] } }}`.
     JsonOpenCodeMcp,
+    /// Bare root JSON server map `{ "<name>": { "command": "...", "args": [...] } }` (Warp).
+    JsonBareMap,
 }
 
 /// One MCP config document a diagnostic inspects.
@@ -255,10 +261,9 @@ const PLUGIN_BUNDLE_SOURCES: &[&str] = &[
     ".devmap/devmap-plugin/.mcp.json",
 ];
 
-fn host_mcp_config_paths() -> Vec<McpConfigSite> {
+fn host_mcp_config_paths(root: &Path) -> Vec<McpConfigSite> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    host_mcp_config_sites(home.as_deref(), &cwd)
+    host_mcp_config_sites(home.as_deref(), root)
 }
 
 /// `path` spelled `~/...` when it lives under `home`, else as is.
@@ -462,6 +467,14 @@ fn host_mcp_config_sites(home: Option<&Path>, cwd: &Path) -> Vec<McpConfigSite> 
         McpConfigFormat::JsonOpenCodeMcp,
         Some(McpHost::OpenCode),
     ));
+    out.push(site(
+        ".devcouncil/integrations/warp-mcp.json".to_string(),
+        cwd.join(".devcouncil")
+            .join("integrations")
+            .join("warp-mcp.json"),
+        McpConfigFormat::JsonBareMap,
+        Some(McpHost::Warp),
+    ));
     for rel in PLUGIN_BUNDLE_SOURCES {
         let path = cwd.join(rel);
         if path.is_file() {
@@ -645,10 +658,44 @@ fn host_devmap_entries(home: Option<&Path>, cwd: &Path) -> HostEntries {
                     });
                 }
             }
+            McpConfigFormat::JsonBareMap => {
+                let Some(value) = found.read_json(&site.path) else {
+                    continue;
+                };
+                let Some(entry) = value.pointer("/devmap") else {
+                    continue;
+                };
+                let mut words: Vec<String> = entry
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .into_iter()
+                    .collect();
+                words.extend(
+                    entry
+                        .get("args")
+                        .and_then(serde_json::Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_string),
+                );
+                found.entries.push(HostEntry {
+                    at: site.path.display().to_string(),
+                    rewrite,
+                    hook: false,
+                    words,
+                });
+            }
         }
     }
-    let mut hook_files: Vec<(PathBuf, &'static str)> =
-        vec![(cwd.join(".cursor").join("hooks.json"), "cursor")];
+    let mut hook_files: Vec<(PathBuf, &'static str)> = vec![
+        (cwd.join(".cursor").join("hooks.json"), "cursor"),
+        (
+            cwd.join(".codex-plugin").join("hooks").join("hooks.json"),
+            "codex",
+        ),
+    ];
     for name in ["settings.json", "settings.local.json"] {
         hook_files.push((cwd.join(".claude").join(name), "claude"));
     }
@@ -677,7 +724,148 @@ fn host_devmap_entries(home: Option<&Path>, cwd: &Path) -> HostEntries {
             });
         }
     }
+    for state_name in [".devcouncil", ".devmap"] {
+        let plugin_path = cwd
+            .join(state_name)
+            .join("integrations")
+            .join("opencode_devmap_plugin.mjs");
+        let Some(text) = found.read(&plugin_path) else {
+            continue;
+        };
+        match extract_opencode_spawn_executables(&text) {
+            Ok(executables) => {
+                for exe in executables {
+                    found.entries.push(HostEntry {
+                        at: plugin_path.display().to_string(),
+                        rewrite: "opencode",
+                        hook: false,
+                        words: vec![exe],
+                    });
+                }
+            }
+            Err(reason) => found.unchecked.push(format!(
+                "could not check {}: {reason}",
+                plugin_path.display()
+            )),
+        }
+    }
     found
+}
+
+/// Extract the first-argument string literal from every `spawnSync(...)` call
+/// in an OpenCode plugin module, skipping JS comments and other string
+/// literals. Returns `Err` when a `spawnSync(` call cannot be statically
+/// parsed or when the module contains no `spawnSync(` call at all, so the
+/// caller records the file as unchecked rather than clean.
+fn extract_opencode_spawn_executables(source: &str) -> Result<Vec<String>, &'static str> {
+    fn is_ident_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+    }
+
+    fn skip_quoted(bytes: &[u8], start: usize) -> Option<usize> {
+        let quote = bytes[start];
+        let mut i = start + 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b if b == quote => return Some(i + 1),
+                _ => i += 1,
+            }
+        }
+        None
+    }
+
+    fn parse_js_string(source: &str, start: usize) -> Option<(String, usize)> {
+        let bytes = source.as_bytes();
+        let quote = *bytes.get(start)?;
+        if quote != b'"' && quote != b'\'' {
+            return None;
+        }
+        let end = skip_quoted(bytes, start)?;
+        if quote == b'"' {
+            if let Ok(parsed) = serde_json::from_str::<String>(&source[start..end]) {
+                return Some((parsed, end));
+            }
+        }
+        let inner = &source[start + 1..end - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next()? {
+                    '\\' => out.push('\\'),
+                    '\'' => out.push('\''),
+                    '"' => out.push('"'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => out.push(other),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        Some((out, end))
+    }
+
+    const NEEDLE: &[u8] = b"spawnSync";
+    let bytes = source.as_bytes();
+    let mut executables = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"//") {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"/*") {
+            i += 2;
+            let Some(rel_end) = source[i..].find("*/") else {
+                return Err("unterminated block comment");
+            };
+            i += rel_end + 2;
+            continue;
+        }
+        if matches!(bytes[i], b'"' | b'\'' | b'`') {
+            let Some(next) = skip_quoted(bytes, i) else {
+                return Err("unterminated string literal");
+            };
+            i = next;
+            continue;
+        }
+        if bytes[i..].starts_with(NEEDLE)
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+            && bytes
+                .get(i + NEEDLE.len())
+                .is_none_or(|b| !is_ident_byte(*b))
+        {
+            let mut j = i + NEEDLE.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'(') {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let Some((exe, next)) = parse_js_string(source, j) else {
+                    return Err("could not parse spawnSync executable path");
+                };
+                executables.push(exe);
+                i = next;
+                continue;
+            }
+            i += NEEDLE.len();
+            continue;
+        }
+        i += 1;
+    }
+    if executables.is_empty() {
+        return Err("no spawnSync executable path found");
+    }
+    Ok(executables)
 }
 
 fn collect_hook_commands(value: &serde_json::Value, out: &mut Vec<String>) {
@@ -944,6 +1132,13 @@ fn read_devmap_command_from_site(site: &McpConfigSite) -> Option<String> {
                 .or_else(|| command.as_array()?.first()?.as_str())
                 .map(str::to_string)
         }
+        McpConfigFormat::JsonBareMap => {
+            let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+            value
+                .pointer("/devmap/command")?
+                .as_str()
+                .map(str::to_string)
+        }
     }
 }
 
@@ -1165,6 +1360,42 @@ fn entry_disabled_json(entry: &serde_json::Value, is_opencode: bool) -> bool {
         || (is_opencode && entry.get("enabled").and_then(serde_json::Value::as_bool) == Some(false))
 }
 
+fn detect_json_server_map_providers(
+    servers: &serde_json::Map<String, serde_json::Value>,
+    site: &McpConfigSite,
+    found: &mut Vec<DetectedProvider>,
+) {
+    for (name, entry) in servers {
+        if entry_disabled_json(entry, false) {
+            continue;
+        }
+        let command = entry.get("command").and_then(serde_json::Value::as_str);
+        let args: Vec<&str> = entry
+            .get("args")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        if name == claude::MCP_SERVER_NAME && (args.contains(&"mcp") || command.is_some()) {
+            found.push(DetectedProvider {
+                server_name: name.clone(),
+                pinned: integrate::entry_is_pinned(entry),
+                embedded: false,
+            });
+        } else if command.is_some_and(|cmd| command_is_embedded_devmap_host(cmd, &args))
+            && !site.profile_disables_embedded_devmap
+            && !env_disables_embedded_devmap_json(entry)
+        {
+            found.push(DetectedProvider {
+                server_name: name.clone(),
+                pinned: false,
+                embedded: true,
+            });
+        }
+    }
+}
+
 fn detect_devmap_providers(site: &McpConfigSite) -> Vec<DetectedProvider> {
     let Ok(text) = integrate::read_host_config(&site.path) else {
         return Vec::new();
@@ -1181,35 +1412,16 @@ fn detect_devmap_providers(site: &McpConfigSite) -> Vec<DetectedProvider> {
             else {
                 return Vec::new();
             };
-            for (name, entry) in servers {
-                if entry_disabled_json(entry, false) {
-                    continue;
-                }
-                let command = entry.get("command").and_then(serde_json::Value::as_str);
-                let args: Vec<&str> = entry
-                    .get("args")
-                    .and_then(serde_json::Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(serde_json::Value::as_str)
-                    .collect();
-                if name == claude::MCP_SERVER_NAME && (args.contains(&"mcp") || command.is_some()) {
-                    found.push(DetectedProvider {
-                        server_name: name.clone(),
-                        pinned: integrate::entry_is_pinned(entry),
-                        embedded: false,
-                    });
-                } else if command.is_some_and(|cmd| command_is_embedded_devmap_host(cmd, &args))
-                    && !site.profile_disables_embedded_devmap
-                    && !env_disables_embedded_devmap_json(entry)
-                {
-                    found.push(DetectedProvider {
-                        server_name: name.clone(),
-                        pinned: false,
-                        embedded: true,
-                    });
-                }
-            }
+            detect_json_server_map_providers(servers, site, &mut found);
+        }
+        McpConfigFormat::JsonBareMap => {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                return Vec::new();
+            };
+            let Some(servers) = value.as_object() else {
+                return Vec::new();
+            };
+            detect_json_server_map_providers(servers, site, &mut found);
         }
         McpConfigFormat::TomlMcpServers => {
             let Ok(table) = text.parse::<toml::Table>() else {
@@ -1312,10 +1524,9 @@ fn detect_devmap_providers(site: &McpConfigSite) -> Vec<DetectedProvider> {
 /// `not_loaded` holds documents that name the server but that no host loads as
 /// they stand (a plugin bundle source, a disabled plugin, a project server
 /// rejected by `disabledMcpjsonServers`).
-pub(crate) fn mcp_registration_inventory() -> serde_json::Value {
+pub(crate) fn mcp_registration_inventory(root: &Path) -> serde_json::Value {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    mcp_registration_inventory_for(home.as_deref(), &cwd)
+    mcp_registration_inventory_for(home.as_deref(), root)
 }
 
 fn mcp_registration_inventory_for(home: Option<&Path>, cwd: &Path) -> serde_json::Value {
@@ -1367,8 +1578,8 @@ fn mcp_registration_inventory_of(
     serde_json::json!({ "global": global, "pinned": pinned, "not_loaded": not_loaded })
 }
 
-pub(crate) fn duplicate_mcp_registration_warning() -> Option<String> {
-    duplicate_registration_message(&mcp_registration_inventory())
+pub(crate) fn duplicate_mcp_registration_warning(root: &Path) -> Option<String> {
+    duplicate_registration_message(&mcp_registration_inventory(root))
 }
 
 /// A duplicate is one host/profile loading `devmap_*` tools more than once — a
@@ -2615,5 +2826,42 @@ mod tests {
             "settings.json env WAYLODE_MCP_NO_DEVMAP=1 should suppress embedded duplicate: {inv_after}"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extract_opencode_spawn_executables_parses_generated_and_flags_unparseable() {
+        let generated = r#"// Written by `devmap integrate opencode`.
+import { spawnSync } from "node:child_process";
+
+export const DevMapOpenCodeHook = async () => ({
+  "tool.execute.after": async () => {
+    spawnSync("/usr/local/bin/devmap", ["--root", projectRoot, "hook", "post-tool-use"], {});
+  },
+});
+"#;
+        assert_eq!(
+            extract_opencode_spawn_executables(generated),
+            Ok(vec!["/usr/local/bin/devmap".to_string()])
+        );
+
+        let single_quoted = r#"
+// spawnSync("ignored-in-comment")
+/* spawnSync("also-ignored") */
+const label = "spawnSync(\"ignored-in-string\")";
+spawnSync( './devmap' , ["hook", "post-tool-use"]);
+"#;
+        assert_eq!(
+            extract_opencode_spawn_executables(single_quoted),
+            Ok(vec!["./devmap".to_string()])
+        );
+
+        assert!(
+            extract_opencode_spawn_executables("spawnSync(devmapBin, ['hook']);").is_err(),
+            "dynamic executable must fail closed into unchecked"
+        );
+        assert!(
+            extract_opencode_spawn_executables("export const x = 1;").is_err(),
+            "plugin without spawnSync must fail closed into unchecked"
+        );
     }
 }

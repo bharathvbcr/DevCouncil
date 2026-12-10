@@ -46,7 +46,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let sqlite_store_exists = db_path.is_file();
     let stacked_exists = cli.db.is_none() && stack_lease.is_file();
     let mut digests = crate::digest_cache::BinaryDigests::open(Some(&state_dir));
-    let binaries = inventory_devmap_binaries(&mut digests)?;
+    let binaries = inventory_devmap_binaries(&root, &mut digests)?;
     let skew = binaries_skew_warning(&binaries);
     let mut payload = serde_json::json!({
         "root": root,
@@ -64,7 +64,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         "binaries": binaries,
         "binary_skew_warning": skew,
         "missing_binary_warning": missing_binary_warning(&binaries),
-        "duplicate_mcp_registration_warning": duplicate_mcp_registration_warning(),
+        "duplicate_mcp_registration_warning": duplicate_mcp_registration_warning(&root),
         "stray_state_warning": stray_state_warning(),
         "plugin_warning": plugin_warning(),
         "plugin_cleanup_note": plugin_cleanup_note(),

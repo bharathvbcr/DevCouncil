@@ -510,3 +510,330 @@ fn doctor_reports_a_linked_hooks_directory_through_symlink() {
     let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(&repo);
 }
+
+fn run_json_with_root(home: &Path, cwd: &Path, root: &Path, subcmd: &str) -> Value {
+    let out = Command::new(devmap_bin())
+        .args(["--json", "--root"])
+        .arg(root)
+        .arg(subcmd)
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("DEVMAP_HOME")
+        .output()
+        .expect("devmap runs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    serde_json::from_str(stdout.lines().next().unwrap()).expect("valid json")
+}
+
+/// Running `devmap --root <repoA> doctor` or `paths` from `<repoB>` must scan
+/// only `<repoA>`'s project MCP configs and ignore `<repoB>`.
+#[test]
+fn root_flag_isolates_project_mcp_and_binary_inventories_from_cwd() {
+    let home = scratch("root-iso-home");
+    let repo_a = scratch("root-iso-a");
+    let repo_b = scratch("root-iso-b");
+
+    let bin_a = if cfg!(windows) {
+        "C:/repo-a-only/devmap"
+    } else {
+        "/repo-a-only/devmap"
+    };
+    let bin_b = if cfg!(windows) {
+        "C:/repo-b-only/devmap"
+    } else {
+        "/repo-b-only/devmap"
+    };
+
+    fs::create_dir_all(repo_a.join(".cursor")).unwrap();
+    fs::write(
+        repo_a.join(".cursor/mcp.json"),
+        serde_json::json!({"mcpServers": {"devmap": {
+            "command": bin_a,
+            "args": ["mcp"]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+
+    fs::create_dir_all(repo_b.join(".cursor")).unwrap();
+    fs::write(
+        repo_b.join(".cursor/mcp.json"),
+        serde_json::json!({"mcpServers": {"devmap": {
+            "command": bin_b,
+            "args": ["mcp"]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    // Plant a duplicate registration in repoB (project .mcp.json + embedded waylode)
+    // to verify duplicate_mcp_registration_warning also ignores repoB.
+    fs::write(
+        repo_b.join(".mcp.json"),
+        serde_json::json!({"mcpServers": {
+            "devmap": {"command": bin_b, "args": ["mcp"]},
+            "waylode": {"command": "waylode-mcp", "args": []}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    let doctor = run_json_with_root(&home, &repo_b, &repo_a, "doctor");
+    let doctor_bins = doctor["binaries"].to_string();
+    assert!(
+        doctor_bins.contains(bin_a),
+        "doctor --root repoA must include repoA binary: {doctor}"
+    );
+    assert!(
+        !doctor_bins.contains(bin_b),
+        "doctor --root repoA must exclude repoB binary: {doctor}"
+    );
+    let doctor_regs = doctor["mcp_registrations"].to_string();
+    assert!(
+        names_path(&doctor_regs, &repo_a.join(".cursor/mcp.json")),
+        "doctor --root repoA must include repoA mcp registration: {doctor}"
+    );
+    assert!(
+        !names_path(&doctor_regs, &repo_b),
+        "doctor --root repoA must exclude repoB mcp registrations: {doctor}"
+    );
+    assert!(
+        doctor["duplicate_mcp_registration_warning"].is_null(),
+        "repoB duplicate must not bleed into doctor --root repoA: {doctor}"
+    );
+    // Doctor remains read-only: no store or digest cache created in repoA.
+    assert!(
+        !repo_a.join(".devcouncil").exists(),
+        "doctor must not create .devcouncil state in repoA"
+    );
+
+    let paths = run_json_with_root(&home, &repo_b, &repo_a, "paths");
+    let paths_bins = paths["binaries"].to_string();
+    assert!(
+        paths_bins.contains(bin_a),
+        "paths --root repoA must include repoA binary: {paths}"
+    );
+    assert!(
+        !paths_bins.contains(bin_b),
+        "paths --root repoA must exclude repoB binary: {paths}"
+    );
+    assert!(
+        paths["duplicate_mcp_registration_warning"].is_null(),
+        "repoB duplicate must not bleed into paths --root repoA: {paths}"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&repo_a);
+    let _ = fs::remove_dir_all(&repo_b);
+}
+
+/// Warp's bare-map `.devcouncil/integrations/warp-mcp.json` must appear in
+/// `binaries`, `mcp_registrations`, and `host_command_defect_warning`.
+#[test]
+fn doctor_inspects_warp_mcp_config() {
+    let home = scratch("warp-home");
+    let repo = scratch("warp-repo");
+    let other = scratch("warp-other");
+    let warp_path = repo.join(".devcouncil/integrations/warp-mcp.json");
+    fs::create_dir_all(warp_path.parent().unwrap()).unwrap();
+    fs::write(
+        &warp_path,
+        serde_json::json!({
+            "devmap": {
+                "command": "./devmap",
+                "args": ["mcp"]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let report = run_json_with_root(&home, &other, &repo, "doctor");
+    let bins = report["binaries"].as_array().expect("binaries array");
+    assert!(
+        bins.iter().any(|row| {
+            row["source"]
+                .as_str()
+                .is_some_and(|s| s.contains(".devcouncil/integrations/warp-mcp.json"))
+        }),
+        "warp-mcp.json must appear in binaries: {report}"
+    );
+    let globals = report["mcp_registrations"]["global"]
+        .as_array()
+        .expect("global registrations");
+    assert!(
+        globals.iter().any(|row| {
+            row["host"] == "warp" && row["label"] == ".devcouncil/integrations/warp-mcp.json"
+        }),
+        "warp-mcp.json must appear in mcp_registrations.global with host=warp: {report}"
+    );
+    let defect = report["host_command_defect_warning"].as_str().unwrap_or("");
+    assert!(
+        names_path(defect, &warp_path) && defect.contains("devmap integrate warp"),
+        "defective command in warp-mcp.json must trigger host_command_defect_warning: {report}"
+    );
+
+    // Invalid JSON in warp-mcp.json must be reported as unchecked, never clean.
+    fs::write(&warp_path, "{ not valid json").unwrap();
+    let bad_report = run_json_with_root(&home, &other, &repo, "doctor");
+    let bad_defect = bad_report["host_command_defect_warning"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        names_path(bad_defect, &warp_path) && bad_defect.contains("could not check"),
+        "unparseable warp-mcp.json must be recorded in unchecked: {bad_report}"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&repo);
+    let _ = fs::remove_dir_all(&other);
+}
+
+/// Defective `devmap` commands and invalid JSON in `.codex-plugin/hooks/hooks.json`
+/// must trigger `host_command_defect_warning`, while a clean absolute path passes.
+#[test]
+fn doctor_inspects_codex_plugin_hooks() {
+    let home = scratch("codex-hooks-home");
+    let repo = scratch("codex-hooks-repo");
+    let other = scratch("codex-hooks-other");
+    let hooks_path = repo.join(".codex-plugin/hooks/hooks.json");
+    fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
+
+    // Clean absolute path -> no defect warning.
+    fs::write(
+        &hooks_path,
+        serde_json::json!({
+            "hooks": {
+                "SessionStart": [{
+                    "hooks": [{"type": "command", "command": format!("{ABS_DEVMAP} hook session-start")}]
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let clean = run_json_with_root(&home, &other, &repo, "doctor");
+    assert!(
+        clean["host_command_defect_warning"].is_null(),
+        "valid absolute path in codex hooks.json must be clean: {clean}"
+    );
+
+    // Defective relative command -> triggers warning.
+    fs::write(
+        &hooks_path,
+        serde_json::json!({
+            "hooks": {
+                "SessionStart": [{
+                    "hooks": [{"type": "command", "command": "./devmap hook session-start"}]
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let defective = run_json_with_root(&home, &other, &repo, "doctor");
+    let warning = defective["host_command_defect_warning"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        names_path(warning, &hooks_path) && warning.contains("./devmap"),
+        "defective codex hook command must be flagged: {defective}"
+    );
+
+    // Invalid JSON -> recorded as unchecked, not clean.
+    fs::write(&hooks_path, "{ not json").unwrap();
+    let invalid = run_json_with_root(&home, &other, &repo, "doctor");
+    let unchecked = invalid["host_command_defect_warning"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        names_path(unchecked, &hooks_path) && unchecked.contains("could not check"),
+        "unparseable codex hooks.json must be unchecked: {invalid}"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&repo);
+    let _ = fs::remove_dir_all(&other);
+}
+
+/// Defective `devmap` paths and unparseable content in OpenCode's
+/// `opencode_devmap_plugin.mjs` (both `.devcouncil` and legacy `.devmap`)
+/// must trigger `host_command_defect_warning`.
+#[test]
+fn doctor_inspects_opencode_plugin_spawn_sync() {
+    let home = scratch("opencode-plugin-home");
+    let repo = scratch("opencode-plugin-repo");
+    let other = scratch("opencode-plugin-other");
+
+    for state_dir in [".devcouncil", ".devmap"] {
+        let plugin_path = repo
+            .join(state_dir)
+            .join("integrations")
+            .join("opencode_devmap_plugin.mjs");
+        fs::create_dir_all(plugin_path.parent().unwrap()).unwrap();
+
+        // Clean absolute path -> no defect warning.
+        fs::write(
+            &plugin_path,
+            format!(
+                "import {{ spawnSync }} from \"node:child_process\";\n\
+                 export const DevMapOpenCodeHook = async () => ({{\n\
+                   \"tool.execute.after\": async () => {{\n\
+                     spawnSync({exe}, [\"hook\", \"post-tool-use\"], {{}});\n\
+                   }},\n\
+                 }});\n",
+                exe = serde_json::to_string(ABS_DEVMAP).unwrap()
+            ),
+        )
+        .unwrap();
+        let clean = run_json_with_root(&home, &other, &repo, "doctor");
+        assert!(
+            clean["host_command_defect_warning"].is_null(),
+            "{state_dir}: clean opencode plugin must not warn: {clean}"
+        );
+
+        // Defective relative path -> triggers warning.
+        fs::write(
+            &plugin_path,
+            "import { spawnSync } from \"node:child_process\";\n\
+             spawnSync(\"./devmap\", [\"hook\", \"post-tool-use\"], {});\n",
+        )
+        .unwrap();
+        let defective = run_json_with_root(&home, &other, &repo, "doctor");
+        let warning = defective["host_command_defect_warning"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            names_path(warning, &plugin_path) && warning.contains("./devmap"),
+            "{state_dir}: defective opencode plugin must be flagged: {defective}"
+        );
+
+        // Unparseable / dynamic spawnSync -> recorded as unchecked, never clean.
+        fs::write(
+            &plugin_path,
+            "import { spawnSync } from \"node:child_process\";\n\
+             spawnSync(process.env.DEVMAP_BIN, [\"hook\", \"post-tool-use\"], {});\n",
+        )
+        .unwrap();
+        let unparseable = run_json_with_root(&home, &other, &repo, "doctor");
+        let unchecked = unparseable["host_command_defect_warning"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            names_path(unchecked, &plugin_path) && unchecked.contains("could not check"),
+            "{state_dir}: unparseable opencode plugin must be unchecked: {unparseable}"
+        );
+
+        let _ = fs::remove_file(&plugin_path);
+    }
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&repo);
+    let _ = fs::remove_dir_all(&other);
+}
