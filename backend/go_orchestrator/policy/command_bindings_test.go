@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
@@ -179,5 +180,54 @@ func TestComputedOperandSpecialsAndANSIC(t *testing.T) {
 		if got := computedOperand(words[1]); got != want {
 			t.Errorf("computedOperand(%q) = %v, want %v", word, got, want)
 		}
+	}
+}
+
+// TestExpandBindingsOversizedExpansionReportsTruncation verifies that a binding
+// expansion exceeding maxCommandBytes sets truncated=true instead of silently
+// reverting to the unexpanded command, causing EvaluateCommand to refuse with
+// RuleCommandOperandUnverifiable while still evaluating any shorter readings.
+func TestExpandBindingsOversizedExpansionReportsTruncation(t *testing.T) {
+	big := strings.Repeat("a", 65000)
+
+	// Single oversized reading: expansion exceeds maxCommandBytes (128 KiB).
+	cmd := `for f in .env; do for x in ` + big + `; do echo "$x$x"; grep . "$f"; done; done`
+	readings, truncated := expandBindings(cmd)
+	if !truncated {
+		t.Fatalf("expandBindings(oversized) returned truncated=false (len=%d), want true", len(readings))
+	}
+	if len(readings) != 0 {
+		t.Fatalf("expandBindings(oversized) returned %d readings, want 0", len(readings))
+	}
+
+	gate := CommandGate{
+		GlobalAllowedCommands: []string{"for *", "echo *", "grep *"},
+		HardRules:             true,
+	}
+	task := &dc.Task{
+		ID:              "TASK-001",
+		AllowedCommands: []string{"for *", "echo *", "grep *"},
+	}
+	d := gate.EvaluateCommand(cmd, task)
+	if d.Action != Deny || d.Rule != RuleCommandOperandUnverifiable {
+		t.Fatalf("EvaluateCommand(oversized) = %v/%s (%s), want deny/%s",
+			d.Action, d.Rule, d.Reason, RuleCommandOperandUnverifiable)
+	}
+
+	// Mixed short + oversized readings: the shorter reading still gets evaluated
+	// alongside the truncation refusal via mostImportant, so a hard secret-read
+	// refusal from the shorter reading outranks the truncation refusal.
+	mixed := `for f in .env; do for x in ok ` + big + `; do echo "$x$x"; grep . "$f"; done; done`
+	mixedReadings, mixedTruncated := expandBindings(mixed)
+	if !mixedTruncated {
+		t.Fatalf("expandBindings(mixed) returned truncated=false, want true")
+	}
+	if len(mixedReadings) != 1 || !strings.Contains(mixedReadings[0], `grep . ".env"`) {
+		t.Fatalf("expandBindings(mixed) readings = %d, want 1 shorter reading with .env bound", len(mixedReadings))
+	}
+	dm := gate.EvaluateCommand(mixed, task)
+	if dm.Action != Deny || dm.Rule == RuleCommandOperandUnverifiable {
+		t.Fatalf("EvaluateCommand(mixed) = %v/%s (%s), want hard non-truncation denial for .env read",
+			dm.Action, dm.Rule, dm.Reason)
 	}
 }
