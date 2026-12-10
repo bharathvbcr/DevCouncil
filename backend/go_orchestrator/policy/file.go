@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"unicode"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
@@ -212,14 +213,14 @@ func (g FileGate) EvaluateFileChange(path string, task *dc.Task, op dc.Operation
 
 	// The directory walk behind onDiskSpelling is the dearest thing this ladder
 	// does, and two rungs want its answer: ask once.
-	var diskName string
+	var diskName, diskIncomplete string
 	var diskDiffers, diskDone bool
-	diskOnce := func() (string, bool) {
+	diskOnce := func() (string, bool, string) {
 		if !diskDone {
-			diskName, diskDiffers = onDiskSpelling(g.Root, normalized)
+			diskName, diskDiffers, diskIncomplete = onDiskSpelling(g.Root, normalized)
 			diskDone = true
 		}
-		return diskName, diskDiffers
+		return diskName, diskDiffers, diskIncomplete
 	}
 
 	if d, done := g.preTaskDecision(mt, path, normalized, outside, internal, diskOnce, taskID); done {
@@ -304,7 +305,7 @@ func (g FileGate) EvaluateFileChange(path string, task *dc.Task, op dc.Operation
 // so the set of paths no plan can authorise is one list rather than a copy that
 // can drift from the gate.
 func (g FileGate) preTaskDecision(mt matching, path, normalized string, outside, internal bool,
-	diskOnce func() (string, bool), taskID string) (Decision, bool) {
+	diskOnce func() (string, bool, string), taskID string) (Decision, bool) {
 	if g.HardRules {
 		// Checked on the raw input and again on the normalized result: a ".."
 		// segment can promote an interior component to the final one, so
@@ -333,7 +334,10 @@ func (g FileGate) preTaskDecision(mt matching, path, normalized string, outside,
 		// The same two rungs against the name the filesystem stores, for a path
 		// that exists: a spelling the text rules do not fold to the pattern can
 		// still be the file the pattern protects. See onDiskSpelling.
-		if disk, differs := diskOnce(); differs {
+		if disk, differs, incomplete := diskOnce(); incomplete != "" {
+			return deny(RuleRestrictedPath, "Path's on-disk spelling could not be verified ("+incomplete+"); "+
+				"an unchecked file is not treated as clean.", normalized, taskID), true
+		} else if differs {
 			if mt.anyFold(SecretPathPatterns, disk) {
 				return deny(RuleSecretPath, "Path is another name for `"+disk+"`, a secret or credential path, which is never writable.", normalized, taskID), true
 			}
@@ -539,7 +543,7 @@ func hardDecision(root, path string) (d Decision, outside bool) {
 	defer failClosed(&d, RulePathEngineUnavailable, "", "", true)
 	g := FileGate{Root: root, HardRules: true}
 	var normalized string
-	diskOnce := func() (string, bool) { return "", false }
+	diskOnce := func() (string, bool, string) { return "", false, "" }
 	if root == "" {
 		g.Root = textOnlyRoot
 		cleaned, settled := settlePath(normalizeSlashes(path))
@@ -547,7 +551,7 @@ func hardDecision(root, path string) (d Decision, outside bool) {
 		normalized = cleaned
 	} else {
 		normalized, outside = NormalizeRepoPath(root, path)
-		diskOnce = func() (string, bool) { return onDiskSpelling(root, normalized) }
+		diskOnce = func() (string, bool, string) { return onDiskSpelling(root, normalized) }
 	}
 	if outside {
 		return Decision{}, true
@@ -641,10 +645,24 @@ func (g FileGate) EvaluateRead(path string, task *dc.Task) (d Decision) {
 			"Secret and credential paths are not readable. Their contents would enter the model's "+
 				"context, which no later redaction can undo.", normalized, taskID)
 	}
-	if disk, differs := onDiskSpelling(g.Root, normalized); differs && mt.anyFold(SecretPathPatterns, disk) {
+	if disk, differs, incomplete := onDiskSpelling(g.Root, normalized); incomplete != "" {
+		return deny(RuleSecretRead,
+			"Path's on-disk spelling could not be verified ("+incomplete+"); "+
+				"an unchecked file is not treated as clean.", normalized, taskID)
+	} else if differs && mt.anyFold(SecretPathPatterns, disk) {
 		return deny(RuleSecretRead,
 			"Path is another name for `"+disk+"`, a secret or credential path. Their contents would enter "+
 				"the model's context, which no later redaction can undo.", normalized, taskID)
+	}
+	switch kind, other := protectedHardLink(mt, g.Root, normalized, true); kind {
+	case hardLinkSecret:
+		return deny(RuleSecretRead,
+			"Path is a hard link to `"+other+"`, a secret or credential path. Their contents would enter "+
+				"the model's context, which no later redaction can undo.", normalized, taskID)
+	case hardLinkUnknown:
+		return deny(RuleSecretRead,
+			"Path has other hard links and the repository could not be searched for their names ("+other+"); "+
+				"an unchecked file is not treated as clean.", normalized, taskID)
 	}
 	return allow("Read is allowed.", normalized, taskID)
 }
@@ -684,7 +702,11 @@ func ClassifyRead(root, path string) ReadClass {
 	if fnmatch.MatchAnyFold(SecretPathPatterns, normalized) {
 		return ReadSecretPath
 	}
-	if disk, differs := onDiskSpelling(root, normalized); differs && fnmatch.MatchAnyFold(SecretPathPatterns, disk) {
+	if disk, differs, incomplete := onDiskSpelling(root, normalized); incomplete != "" || (differs && fnmatch.MatchAnyFold(SecretPathPatterns, disk)) {
+		return ReadSecretPath
+	}
+	mt := matching{m: GoMatcher}
+	if kind, _ := protectedHardLink(mt, root, normalized, true); kind == hardLinkSecret || kind == hardLinkUnknown {
 		return ReadSecretPath
 	}
 	return ReadAllowed
@@ -1204,6 +1226,13 @@ func settlePath(raw string) (string, bool) {
 // second write, once the target existed, was refused — so the escaping write was
 // always the first one. Git carries dangling symlinks in a tree, so a clone can
 // deliver this.
+// isMissingPathErr reports whether err means a path component does not exist
+// (ENOENT) or traverses through a non-directory (ENOTDIR), as opposed to a
+// permission error (EACCES) or other failure that prevents verification.
+func isMissingPathErr(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
+
 func resolveExisting(p string) (string, bool) {
 	abs, err := filepath.Abs(p)
 	if err != nil {
@@ -1224,7 +1253,8 @@ func resolveExisting(p string) (string, bool) {
 		}
 		// Dangling link: follow it by hand and keep resolving from its target,
 		// carrying whatever tail has already been peeled.
-		if fi, lerr := os.Lstat(cur); lerr == nil && fi.Mode()&fs.ModeSymlink != 0 {
+		fi, lerr := os.Lstat(cur)
+		if lerr == nil && fi.Mode()&fs.ModeSymlink != 0 {
 			target, rerr := os.Readlink(cur)
 			if rerr != nil {
 				return "", false
@@ -1234,6 +1264,12 @@ func resolveExisting(p string) (string, bool) {
 			}
 			cur = filepath.Clean(target)
 			continue
+		}
+		// Only peel a component that is confirmed missing (ENOENT/ENOTDIR).
+		// Permission errors (EACCES) or existing non-symlink components whose
+		// EvalSymlinks failed cannot be verified and must fail closed.
+		if lerr == nil || !isMissingPathErr(lerr) {
+			return "", false
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
