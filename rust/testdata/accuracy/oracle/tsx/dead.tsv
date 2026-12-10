@@ -1,0 +1,3 @@
+live	src/App.tsx::helper
+truly_dead	src/App.tsx::deadComponentHelper
+exempt	src/App.tsx::App

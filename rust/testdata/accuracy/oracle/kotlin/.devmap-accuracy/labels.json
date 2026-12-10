@@ -1,0 +1,47 @@
+{
+  "edges": [
+    {
+      "language": "kotlin",
+      "caller": "src/App.kt::App.run",
+      "callee": "src/App.kt::App.helper",
+      "correct": true
+    }
+  ],
+  "recall": [
+    {
+      "language": "kotlin",
+      "construct": "same-file",
+      "caller": "src/App.kt::App.run",
+      "name": "helper",
+      "truth": "src/App.kt::App.helper",
+      "form": "call"
+    }
+  ],
+  "oracle": [
+    {
+      "language": "kotlin",
+      "judges": [
+        "calls"
+      ],
+      "covered_callers": [
+        "src/App.kt::App.run"
+      ],
+      "uses": [
+        {
+          "caller": "src/App.kt::App.run",
+          "callee": "src/App.kt::App.helper",
+          "impls": []
+        }
+      ]
+    }
+  ],
+  "dead": [
+    {
+      "language": "kotlin",
+      "id": "src/App.kt::App.deadHelper",
+      "truly_dead": true,
+      "symbol_hash": "h:b47a6712cf8d",
+      "category": "rg_declaration_only"
+    }
+  ]
+}

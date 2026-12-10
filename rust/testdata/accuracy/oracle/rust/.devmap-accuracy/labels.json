@@ -1,0 +1,106 @@
+{
+  "edges": [
+    {
+      "language": "rust",
+      "caller": "src/main.rs::Worker.run",
+      "callee": "src/main.rs::Worker.step",
+      "correct": true
+    },
+    {
+      "language": "rust",
+      "caller": "src/util.rs::compute",
+      "callee": "src/util.rs::double",
+      "correct": true
+    },
+    {
+      "language": "rust",
+      "caller": "src/main.rs::main",
+      "callee": "src/main.rs::Worker.run",
+      "correct": true
+    },
+    {
+      "language": "rust",
+      "caller": "src/main.rs::main",
+      "callee": "src/util.rs::compute",
+      "correct": true
+    }
+  ],
+  "recall": [
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "src/main.rs::Worker.run",
+      "name": "step",
+      "truth": "src/main.rs::Worker.step",
+      "form": "call"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "src/util.rs::compute",
+      "name": "double",
+      "truth": "src/util.rs::double",
+      "form": "call"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "src/main.rs::main",
+      "name": "run",
+      "truth": "src/main.rs::Worker.run",
+      "form": "call"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "src/main.rs::main",
+      "name": "compute",
+      "truth": "src/util.rs::compute",
+      "form": "call"
+    }
+  ],
+  "oracle": [
+    {
+      "language": "rust",
+      "judges": [
+        "calls"
+      ],
+      "covered_callers": [
+        "src/main.rs::Worker.run",
+        "src/util.rs::compute",
+        "src/main.rs::main"
+      ],
+      "uses": [
+        {
+          "caller": "src/main.rs::Worker.run",
+          "callee": "src/main.rs::Worker.step",
+          "impls": []
+        },
+        {
+          "caller": "src/util.rs::compute",
+          "callee": "src/util.rs::double",
+          "impls": []
+        },
+        {
+          "caller": "src/main.rs::main",
+          "callee": "src/main.rs::Worker.run",
+          "impls": []
+        },
+        {
+          "caller": "src/main.rs::main",
+          "callee": "src/util.rs::compute",
+          "impls": []
+        }
+      ]
+    }
+  ],
+  "dead": [
+    {
+      "language": "rust",
+      "id": "src/main.rs::dead_internal",
+      "truly_dead": true,
+      "symbol_hash": "h:88e54599405f",
+      "category": "rg_declaration_only"
+    }
+  ]
+}

@@ -1,0 +1,3 @@
+live	src/Program.cs::Program.Helper
+truly_dead	src/Program.cs::Program.DeadHelper
+exempt	src/Program.cs::Program.Main

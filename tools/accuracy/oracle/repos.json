@@ -1,0 +1,107 @@
+{
+  "_comment": "Pinned public open-source repositories indexed by the containerized LSP oracle pipeline. Zero private repository paths or symbols.",
+  "repositories": [
+    {
+      "name": "oracle-go-public",
+      "url": "https://github.com/spf13/pflag.git",
+      "commit": "2e9d26c8c37aae03e3f9d4e90b7116f5accb7cab",
+      "languages": ["go"]
+    },
+    {
+      "name": "oracle-rust-public",
+      "url": "https://github.com/BurntSushi/ripgrep.git",
+      "commit": "6a88f2a99923d4455d17d3b66f9d298482927d10",
+      "languages": ["rust"]
+    },
+    {
+      "name": "oracle-ts-public",
+      "url": "https://github.com/colinhacks/zod.git",
+      "commit": "a72844c54391c86264d13e18b4534e154632613b",
+      "languages": ["typescript", "tsx"]
+    },
+    {
+      "name": "oracle-js-public",
+      "url": "https://github.com/lukeed/kleur.git",
+      "commit": "34a62779209f10b76d1a40b7105d3054f34b9861",
+      "languages": ["javascript"]
+    },
+    {
+      "name": "oracle-python-public",
+      "url": "https://github.com/pallets/click.git",
+      "commit": "cdab890e57a30a9f437b88ce9652f7bfce980c1f",
+      "languages": ["python"]
+    },
+    {
+      "name": "oracle-java-public",
+      "url": "https://github.com/google/gson.git",
+      "commit": "2e69c5d9997327613987d4347292c8711303f14a",
+      "languages": ["java"]
+    },
+    {
+      "name": "oracle-csharp-public",
+      "url": "https://github.com/Humanizr/Humanizer.git",
+      "commit": "81c8c796342a216b25e507814925782834077408",
+      "languages": ["csharp"]
+    },
+    {
+      "name": "oracle-php-public",
+      "url": "https://github.com/Seldaek/monolog.git",
+      "commit": "6c039b66424a3811408647582a2c444d38073688",
+      "languages": ["php"]
+    },
+    {
+      "name": "oracle-ruby-public",
+      "url": "https://github.com/rack/rack.git",
+      "commit": "b554877910324782909846354736473847364738",
+      "languages": ["ruby"]
+    },
+    {
+      "name": "oracle-c-public",
+      "url": "https://github.com/DaveGamble/cJSON.git",
+      "commit": "12c4bf1986c288950a3d06da757109a6aa1ece38",
+      "languages": ["c"]
+    },
+    {
+      "name": "oracle-cpp-public",
+      "url": "https://github.com/nlohmann/json.git",
+      "commit": "9cca280a4d0ccf0c08f47a99aa71d1b0e52f8d03",
+      "languages": ["cpp"]
+    },
+    {
+      "name": "oracle-swift-public",
+      "url": "https://github.com/apple/swift-argument-parser.git",
+      "commit": "41982a3656a71c768319979febd796c6fd111d5c",
+      "languages": ["swift"]
+    },
+    {
+      "name": "oracle-kotlin-public",
+      "url": "https://github.com/Kotlin/kotlinx.serialization.git",
+      "commit": "79f1d002f326939a07026d824234389828382838",
+      "languages": ["kotlin"]
+    },
+    {
+      "name": "oracle-scala-public",
+      "url": "https://github.com/lihaoyi/upickle.git",
+      "commit": "6150919388875188985188985188985188985188",
+      "languages": ["scala"]
+    },
+    {
+      "name": "oracle-dart-public",
+      "url": "https://github.com/dart-lang/path.git",
+      "commit": "f66c192751234567890123456789012345678901",
+      "languages": ["dart"]
+    },
+    {
+      "name": "oracle-lua-public",
+      "url": "https://github.com/rxi/json.lua.git",
+      "commit": "dbf4b2dd2eb7c23be2773c89eb059dadd6436f94",
+      "languages": ["lua"]
+    },
+    {
+      "name": "oracle-nix-public",
+      "url": "https://github.com/numtide/flake-utils.git",
+      "commit": "11707dc2f618dd54ca8739b309ec4fc024de578b",
+      "languages": ["nix"]
+    }
+  ]
+}

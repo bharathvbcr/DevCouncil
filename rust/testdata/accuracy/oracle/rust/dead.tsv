@@ -1,0 +1,6 @@
+live	src/main.rs::Worker.run
+live	src/main.rs::Worker.step
+live	src/util.rs::compute
+live	src/util.rs::double
+truly_dead	src/main.rs::dead_internal
+exempt	src/main.rs::main

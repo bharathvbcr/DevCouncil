@@ -1,0 +1,47 @@
+{
+  "edges": [
+    {
+      "language": "scala",
+      "caller": "src/App.scala::App.main",
+      "callee": "src/App.scala::App.helper",
+      "correct": true
+    }
+  ],
+  "recall": [
+    {
+      "language": "scala",
+      "construct": "same-file",
+      "caller": "src/App.scala::App.main",
+      "name": "helper",
+      "truth": "src/App.scala::App.helper",
+      "form": "call"
+    }
+  ],
+  "oracle": [
+    {
+      "language": "scala",
+      "judges": [
+        "calls"
+      ],
+      "covered_callers": [
+        "src/App.scala::App.main"
+      ],
+      "uses": [
+        {
+          "caller": "src/App.scala::App.main",
+          "callee": "src/App.scala::App.helper",
+          "impls": []
+        }
+      ]
+    }
+  ],
+  "dead": [
+    {
+      "language": "scala",
+      "id": "src/App.scala::App.deadHelper",
+      "truly_dead": true,
+      "symbol_hash": "h:f182de3d7964",
+      "category": "rg_declaration_only"
+    }
+  ]
+}

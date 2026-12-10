@@ -374,6 +374,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "devmap-accuracy-smoke"
+version = "0.2.5"
+dependencies = [
+ "devmap-analyze",
+ "devmap-extract",
+ "devmap-resolve",
+]
+
+[[package]]
 name = "devmap-analyze"
 version = "0.2.5"
 dependencies = [
@@ -463,6 +472,19 @@ dependencies = [
  "tree-sitter-svelte-ng",
  "tree-sitter-swift",
  "tree-sitter-typescript",
+]
+
+[[package]]
+name = "devmap-lsplabel"
+version = "0.2.5"
+dependencies = [
+ "devmap-analyze",
+ "devmap-extract",
+ "devmap-resolve",
+ "devmap-rustlabel",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

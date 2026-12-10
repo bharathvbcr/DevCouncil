@@ -1,0 +1,3 @@
+live	src/main.c::helper
+truly_dead	src/main.c::dead_helper
+exempt	src/main.c::main

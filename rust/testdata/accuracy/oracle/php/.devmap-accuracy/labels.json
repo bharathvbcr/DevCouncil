@@ -1,0 +1,47 @@
+{
+  "edges": [
+    {
+      "language": "php",
+      "caller": "src/App.php::App.run",
+      "callee": "src/App.php::App.helper",
+      "correct": true
+    }
+  ],
+  "recall": [
+    {
+      "language": "php",
+      "construct": "receiver-type",
+      "caller": "src/App.php::App.run",
+      "name": "helper",
+      "truth": "src/App.php::App.helper",
+      "form": "call"
+    }
+  ],
+  "oracle": [
+    {
+      "language": "php",
+      "judges": [
+        "calls"
+      ],
+      "covered_callers": [
+        "src/App.php::App.run"
+      ],
+      "uses": [
+        {
+          "caller": "src/App.php::App.run",
+          "callee": "src/App.php::App.helper",
+          "impls": []
+        }
+      ]
+    }
+  ],
+  "dead": [
+    {
+      "language": "php",
+      "id": "src/App.php::App.deadHelper",
+      "truly_dead": true,
+      "symbol_hash": "h:ec66c0163196",
+      "category": "rg_declaration_only"
+    }
+  ]
+}

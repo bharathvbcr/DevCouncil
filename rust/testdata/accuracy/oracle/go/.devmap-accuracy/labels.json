@@ -1,0 +1,47 @@
+{
+  "edges": [
+    {
+      "language": "go",
+      "caller": "main.go::main",
+      "callee": "main.go::helper",
+      "correct": true
+    }
+  ],
+  "recall": [
+    {
+      "language": "go",
+      "construct": "same-file",
+      "caller": "main.go::main",
+      "name": "helper",
+      "truth": "main.go::helper",
+      "form": "call"
+    }
+  ],
+  "oracle": [
+    {
+      "language": "go",
+      "judges": [
+        "calls"
+      ],
+      "covered_callers": [
+        "main.go::main"
+      ],
+      "uses": [
+        {
+          "caller": "main.go::main",
+          "callee": "main.go::helper",
+          "impls": []
+        }
+      ]
+    }
+  ],
+  "dead": [
+    {
+      "language": "go",
+      "id": "main.go::deadHelper",
+      "truly_dead": true,
+      "symbol_hash": "h:7627a1b1f8e0",
+      "category": "rg_declaration_only"
+    }
+  ]
+}

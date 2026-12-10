@@ -1,0 +1,38 @@
+[package]
+name = "devmap-lsplabel"
+version.workspace = true
+edition = "2021"
+rust-version.workspace = true
+license.workspace = true
+description = "Multi-language LSP ground-truth oracle: produces call-edge and liveness labels for DevMap accuracy verification"
+publish = false
+autotests = false
+
+[lib]
+name = "lsplabel"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lsplabel"
+path = "src/main.rs"
+
+[[test]]
+name = "it"
+path = "tests/it.rs"
+
+[dependencies]
+devmap-analyze = { path = "../../devmap-analyze" }
+devmap-extract = { path = "../../devmap-extract" }
+devmap-resolve = { path = "../../devmap-resolve" }
+devmap-rustlabel = { path = "../rustlabel" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true
+
+# A measuring instrument, not a product binary: cargo-dist must not ship it,
+# and nothing in the released `devmap` links it.
+[package.metadata.dist]
+dist = false

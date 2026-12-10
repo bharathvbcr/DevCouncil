@@ -1,0 +1,39 @@
+{
+  "edges": [
+    {
+      "language": "lua",
+      "caller": "src/util.lua::M.run",
+      "callee": "src/util.lua::helper",
+      "correct": true
+    }
+  ],
+  "recall": [
+    {
+      "language": "lua",
+      "construct": "same-file",
+      "caller": "src/util.lua::M.run",
+      "name": "helper",
+      "truth": "src/util.lua::helper",
+      "form": "call"
+    }
+  ],
+  "oracle": [
+    {
+      "language": "lua",
+      "judges": [
+        "calls"
+      ],
+      "covered_callers": [
+        "src/util.lua::M.run"
+      ],
+      "uses": [
+        {
+          "caller": "src/util.lua::M.run",
+          "callee": "src/util.lua::helper",
+          "impls": []
+        }
+      ]
+    }
+  ],
+  "dead": []
+}

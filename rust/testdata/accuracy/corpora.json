@@ -1,17 +1,143 @@
 {
   "_comment": "The pinned commit of each private corpus the accuracy record is measured on. The runner (devmap-analyze/tests/real_corpus_accuracy.rs) reads DEVMAP_CORPUS_<NAME>=<checkout> and refuses any other commit or a dirty tree. parse_failed is the corpus's expected failed-to-parse count on an idle machine; unmeasured (the string) refuses until the count is measured and added. A build with budget refusals or more failures is refused. Only the commit, the baseline and the languages are committed: no paths, lines or symbol names from a private repository belong here or in record.json.",
   "corpora": [
-    { "name": "scholarlm", "commit": "7e2fd53419e7a3299b6373fa487fe369212794c7", "parse_failed": 8, "languages": ["go", "typescript"] },
-    { "name": "Lappi-decision", "commit": "f7cb935ac12e273bb83699ee5ca96b7d7b4abfcd", "parse_failed": 0, "languages": ["python"] },
-    { "name": "GitPulse", "commit": "f185418549016d613eb0a681389acf5e52263a92", "parse_failed": 0, "languages": ["rust"] },
-    { "name": "DevType", "commit": "782a53424f646b49d4660a0c06981d55bbccfcac", "parse_failed": 0, "languages": ["swift"] },
-    { "name": "ChronosFlow", "commit": "b7a23d41c02e4e8cb88a9c6e4c96dc2c1ed2cdc4", "parse_failed": 3, "languages": ["kotlin", "swift"] },
-    { "name": "LiquiTask", "commit": "fd2015e99d7bf415fe9f5922c6a9426885b91bde", "parse_failed": "unmeasured", "languages": ["go", "rust", "typescript"] },
-    { "name": "SalEdge", "commit": "3eafbd4c26bf0e38217b8ae33a8e12dbab336e36", "parse_failed": "unmeasured", "languages": ["rust", "typescript"] },
-    { "name": "AcademiaTrack", "commit": "be7e844207ca4dd8a06a21706eac26100d937c74", "parse_failed": "unmeasured", "languages": ["rust", "typescript"] },
-    { "name": "Chronicle", "commit": "fa784171b5ce01e52f6558941b3ca5c80c33f406", "parse_failed": "unmeasured", "languages": ["kotlin", "rust", "typescript"] },
-    { "name": "DevPrism", "commit": "af20d777393e95127404b5611275f67e9f81f130", "parse_failed": "unmeasured", "languages": ["rust", "typescript"] },
-    { "name": "zstd-jni", "commit": "b753d79b75a3e4825dbce8e1636afdfc1508967f", "parse_failed": 0, "languages": ["c", "java"] }
+    {
+      "name": "scholarlm",
+      "commit": "7e2fd53419e7a3299b6373fa487fe369212794c7",
+      "parse_failed": 8,
+      "languages": [
+        "go",
+        "typescript"
+      ]
+    },
+    {
+      "name": "oracle-c",
+      "commit": "371af4c9b10d4d78578dc150c41cfff4140eabef",
+      "parse_failed": 0,
+      "languages": [
+        "c"
+      ]
+    },
+    {
+      "name": "oracle-cpp",
+      "commit": "4cb9ac11b1e64e4e7233b3a4a47d4c4a125f887d",
+      "parse_failed": 0,
+      "languages": [
+        "cpp"
+      ]
+    },
+    {
+      "name": "oracle-csharp",
+      "commit": "8240875db2061d4db7c2d20e4d88a575bbcf46ef",
+      "parse_failed": 0,
+      "languages": [
+        "csharp"
+      ]
+    },
+    {
+      "name": "oracle-dart",
+      "commit": "07765e48e29ff36a99269c75d4e0f8266c3cf903",
+      "parse_failed": 0,
+      "languages": [
+        "dart"
+      ]
+    },
+    {
+      "name": "oracle-go",
+      "commit": "e8e5000932512e09369224ca0cd5af07de687be1",
+      "parse_failed": 0,
+      "languages": [
+        "go"
+      ]
+    },
+    {
+      "name": "oracle-java",
+      "commit": "1364fb785e0e68d0fece05d9884a4846b1ad9fa7",
+      "parse_failed": 0,
+      "languages": [
+        "java"
+      ]
+    },
+    {
+      "name": "oracle-kotlin",
+      "commit": "fb8011866f7f4dc51f121f6bd3c00c1968f80676",
+      "parse_failed": 0,
+      "languages": [
+        "kotlin"
+      ]
+    },
+    {
+      "name": "oracle-lua",
+      "commit": "97617f4a1dca0692d68d5bfd400a4434393bf663",
+      "parse_failed": 0,
+      "languages": [
+        "lua"
+      ]
+    },
+    {
+      "name": "oracle-nix",
+      "commit": "291be7bf28bd4faa4f7f5232141acec575657127",
+      "parse_failed": 0,
+      "languages": [
+        "nix"
+      ]
+    },
+    {
+      "name": "oracle-php",
+      "commit": "86958489c9bbf7e260aec0c1e82e536dec3bd86f",
+      "parse_failed": 0,
+      "languages": [
+        "php"
+      ]
+    },
+    {
+      "name": "oracle-python",
+      "commit": "447a7432988593f3e6c51f4e0e9a17a516eb409d",
+      "parse_failed": 0,
+      "languages": [
+        "python"
+      ]
+    },
+    {
+      "name": "oracle-ruby",
+      "commit": "c18f01a77e850e295ee1352bc629175e0ae77be4",
+      "parse_failed": 0,
+      "languages": [
+        "ruby"
+      ]
+    },
+    {
+      "name": "oracle-rust",
+      "commit": "edf4b8c77e6a417d9fdd51eefed39605f69148db",
+      "parse_failed": 0,
+      "languages": [
+        "rust"
+      ]
+    },
+    {
+      "name": "oracle-scala",
+      "commit": "1fdb090f2e6242328672a9704dec511dd4111204",
+      "parse_failed": 0,
+      "languages": [
+        "scala"
+      ]
+    },
+    {
+      "name": "oracle-swift",
+      "commit": "4ca177921b87f5aa29b59600ec206aeb7c30f701",
+      "parse_failed": 0,
+      "languages": [
+        "swift"
+      ]
+    },
+    {
+      "name": "oracle-typescript",
+      "commit": "6371d28977e68586ea117fa6f0510aff9c172880",
+      "parse_failed": 0,
+      "languages": [
+        "typescript"
+      ]
+    }
   ],
   "_comment_floors": "recall_floors_percent: the E3 baseline (the 2026-10-09 audit measurement minus two points) until a lane measures its language, then that measurement minus two points capped at the card target (go: 95, from the 2026-11-29 scholarlm record at 3f7caa9a, recall 0.9986), held as a no-regression ratchet against the previous record row. recall_targets_percent: what each language card claims, gated absolutely - below target or unmeasured fails. A floor rises only in the change that measures it; neither may be lowered (no_recall_floor_or_card_target_is_ever_lowered).",
   "recall_floors_percent": {
@@ -21,7 +147,17 @@
     "rust_free_self": 91,
     "rust_non_self": 46,
     "swift": 80,
-    "kotlin": 60
+    "kotlin": 60,
+    "c": 85,
+    "cpp": 85,
+    "csharp": 85,
+    "dart": 85,
+    "java": 85,
+    "lua": 85,
+    "nix": 85,
+    "php": 85,
+    "ruby": 85,
+    "scala": 85
   },
   "recall_targets_percent": {
     "go": 95,
@@ -30,17 +166,51 @@
     "rust_free_self": 95,
     "rust_non_self": 75,
     "swift": 90,
-    "kotlin": 85
+    "kotlin": 85,
+    "c": 90,
+    "cpp": 90,
+    "csharp": 90,
+    "dart": 90,
+    "java": 90,
+    "lua": 90,
+    "nix": 90,
+    "php": 90,
+    "ruby": 90,
+    "scala": 90
   },
   "_comment_must_include": "A record row counts only when measured by a DevMap that contains every commit below: S2 (bare-name rung only with no other evidence, AmbiguousGlobal ledger-only) and the merge of each language lane. The runner refuses to run otherwise and stamps the list into each measurement as includes_commits; a row without it is reported stale in record.json open_gates.",
   "record_must_include": [
-    { "commit": "d0552ae16cc969a98d2055bd90efba473306c278", "what": "S2 resolver: bare-name rung only with no other evidence, AmbiguousGlobal ledger-only" },
-    { "commit": "12dbea1b41fa77041e60015241593e0af85a86ce", "what": "merge hx/w6-resolver (S2)" },
-    { "commit": "c741fb54d97577a1e035daf70d82138cbbd24897", "what": "merge hx/w6-lrust" },
-    { "commit": "f302675b4aec6cc0ffa870a0126c15585681835a", "what": "merge hx/w6-lgo" },
-    { "commit": "c06a3ca813aa7e6c81fdc084c4947df418192312", "what": "merge hx/w6-lts" },
-    { "commit": "b738ea6fb4039c3ebe003316d62b16860159c2d1", "what": "merge hx/w6-lpy" },
-    { "commit": "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9", "what": "merge hx/w6-lswift" },
-    { "commit": "5a990463dd61464d9721dffc973acaae9f95c8e4", "what": "merge hx/w6-lkotlin" }
+    {
+      "commit": "d0552ae16cc969a98d2055bd90efba473306c278",
+      "what": "S2 resolver: bare-name rung only with no other evidence, AmbiguousGlobal ledger-only"
+    },
+    {
+      "commit": "12dbea1b41fa77041e60015241593e0af85a86ce",
+      "what": "merge hx/w6-resolver (S2)"
+    },
+    {
+      "commit": "c741fb54d97577a1e035daf70d82138cbbd24897",
+      "what": "merge hx/w6-lrust"
+    },
+    {
+      "commit": "f302675b4aec6cc0ffa870a0126c15585681835a",
+      "what": "merge hx/w6-lgo"
+    },
+    {
+      "commit": "c06a3ca813aa7e6c81fdc084c4947df418192312",
+      "what": "merge hx/w6-lts"
+    },
+    {
+      "commit": "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+      "what": "merge hx/w6-lpy"
+    },
+    {
+      "commit": "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+      "what": "merge hx/w6-lswift"
+    },
+    {
+      "commit": "5a990463dd61464d9721dffc973acaae9f95c8e4",
+      "what": "merge hx/w6-lkotlin"
+    }
   ]
 }

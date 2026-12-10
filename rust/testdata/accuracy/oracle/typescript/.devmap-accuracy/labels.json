@@ -1,0 +1,47 @@
+{
+  "edges": [
+    {
+      "language": "typescript",
+      "caller": "src/app.ts::run",
+      "callee": "src/math.ts::add",
+      "correct": true
+    }
+  ],
+  "recall": [
+    {
+      "language": "typescript",
+      "construct": "import-scoped",
+      "caller": "src/app.ts::run",
+      "name": "add",
+      "truth": "src/math.ts::add",
+      "form": "call"
+    }
+  ],
+  "oracle": [
+    {
+      "language": "typescript",
+      "judges": [
+        "calls"
+      ],
+      "covered_callers": [
+        "src/app.ts::run"
+      ],
+      "uses": [
+        {
+          "caller": "src/app.ts::run",
+          "callee": "src/math.ts::add",
+          "impls": []
+        }
+      ]
+    }
+  ],
+  "dead": [
+    {
+      "language": "typescript",
+      "id": "src/math.ts::deadLocal",
+      "truly_dead": true,
+      "symbol_hash": "h:983f569953b5",
+      "category": "rg_declaration_only"
+    }
+  ]
+}

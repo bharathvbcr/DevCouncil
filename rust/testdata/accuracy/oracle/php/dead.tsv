@@ -1,0 +1,3 @@
+live	src/App.php::App.helper
+truly_dead	src/App.php::App.deadHelper
+exempt	src/App.php::App.run

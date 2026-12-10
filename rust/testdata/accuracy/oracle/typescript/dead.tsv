@@ -1,0 +1,3 @@
+live	src/math.ts::add
+truly_dead	src/math.ts::deadLocal
+exempt	src/app.ts::run

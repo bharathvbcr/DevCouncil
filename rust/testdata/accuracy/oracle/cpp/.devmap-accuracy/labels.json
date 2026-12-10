@@ -1,0 +1,47 @@
+{
+  "edges": [
+    {
+      "language": "cpp",
+      "caller": "src/main.cpp::main",
+      "callee": "src/main.cpp::anon.helper",
+      "correct": true
+    }
+  ],
+  "recall": [
+    {
+      "language": "cpp",
+      "construct": "same-file",
+      "caller": "src/main.cpp::main",
+      "name": "helper",
+      "truth": "src/main.cpp::anon.helper",
+      "form": "call"
+    }
+  ],
+  "oracle": [
+    {
+      "language": "cpp",
+      "judges": [
+        "calls"
+      ],
+      "covered_callers": [
+        "src/main.cpp::main"
+      ],
+      "uses": [
+        {
+          "caller": "src/main.cpp::main",
+          "callee": "src/main.cpp::anon.helper",
+          "impls": []
+        }
+      ]
+    }
+  ],
+  "dead": [
+    {
+      "language": "cpp",
+      "id": "src/main.cpp::anon.dead_helper",
+      "truly_dead": true,
+      "symbol_hash": "h:7ecc35d8f859",
+      "category": "rg_declaration_only"
+    }
+  ]
+}

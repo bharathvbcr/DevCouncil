@@ -1,0 +1,47 @@
+{
+  "edges": [
+    {
+      "language": "swift",
+      "caller": "Sources/App.swift::App.run",
+      "callee": "Sources/App.swift::App.helper",
+      "correct": true
+    }
+  ],
+  "recall": [
+    {
+      "language": "swift",
+      "construct": "same-file",
+      "caller": "Sources/App.swift::App.run",
+      "name": "helper",
+      "truth": "Sources/App.swift::App.helper",
+      "form": "call"
+    }
+  ],
+  "oracle": [
+    {
+      "language": "swift",
+      "judges": [
+        "calls"
+      ],
+      "covered_callers": [
+        "Sources/App.swift::App.run"
+      ],
+      "uses": [
+        {
+          "caller": "Sources/App.swift::App.run",
+          "callee": "Sources/App.swift::App.helper",
+          "impls": []
+        }
+      ]
+    }
+  ],
+  "dead": [
+    {
+      "language": "swift",
+      "id": "Sources/App.swift::App.deadHelper",
+      "truly_dead": true,
+      "symbol_hash": "h:0a6e32b0804c",
+      "category": "rg_declaration_only"
+    }
+  ]
+}

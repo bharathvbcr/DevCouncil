@@ -1,0 +1,3 @@
+live	lib/app.rb::App.helper
+truly_dead	lib/app.rb::App.dead_helper
+exempt	lib/app.rb::App.run

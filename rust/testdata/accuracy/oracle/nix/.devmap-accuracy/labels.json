@@ -1,0 +1,39 @@
+{
+  "edges": [
+    {
+      "language": "nix",
+      "caller": "lib/util.nix",
+      "callee": "lib/util.nix::helper",
+      "correct": true
+    }
+  ],
+  "recall": [
+    {
+      "language": "nix",
+      "construct": "same-file",
+      "caller": "lib/util.nix",
+      "name": "helper",
+      "truth": "lib/util.nix::helper",
+      "form": "call"
+    }
+  ],
+  "oracle": [
+    {
+      "language": "nix",
+      "judges": [
+        "calls"
+      ],
+      "covered_callers": [
+        "lib/util.nix"
+      ],
+      "uses": [
+        {
+          "caller": "lib/util.nix",
+          "callee": "lib/util.nix::helper",
+          "impls": []
+        }
+      ]
+    }
+  ],
+  "dead": []
+}

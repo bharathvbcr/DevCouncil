@@ -1,0 +1,3 @@
+live	src/App.java::App.helper
+truly_dead	src/App.java::App.deadHelper
+exempt	src/App.java::App.main

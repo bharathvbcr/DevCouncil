@@ -1,0 +1,3 @@
+live	src/main.cpp::anon.helper
+truly_dead	src/main.cpp::anon.dead_helper
+exempt	src/main.cpp::main

@@ -1,0 +1,47 @@
+{
+  "edges": [
+    {
+      "language": "ruby",
+      "caller": "lib/app.rb::App.run",
+      "callee": "lib/app.rb::App.helper",
+      "correct": true
+    }
+  ],
+  "recall": [
+    {
+      "language": "ruby",
+      "construct": "same-file",
+      "caller": "lib/app.rb::App.run",
+      "name": "helper",
+      "truth": "lib/app.rb::App.helper",
+      "form": "call"
+    }
+  ],
+  "oracle": [
+    {
+      "language": "ruby",
+      "judges": [
+        "calls"
+      ],
+      "covered_callers": [
+        "lib/app.rb::App.run"
+      ],
+      "uses": [
+        {
+          "caller": "lib/app.rb::App.run",
+          "callee": "lib/app.rb::App.helper",
+          "impls": []
+        }
+      ]
+    }
+  ],
+  "dead": [
+    {
+      "language": "ruby",
+      "id": "lib/app.rb::App.dead_helper",
+      "truly_dead": true,
+      "symbol_hash": "h:51dd76cc4512",
+      "category": "rg_declaration_only"
+    }
+  ]
+}

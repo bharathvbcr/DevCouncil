@@ -1,0 +1,47 @@
+{
+  "edges": [
+    {
+      "language": "java",
+      "caller": "src/App.java::App.main",
+      "callee": "src/App.java::App.helper",
+      "correct": true
+    }
+  ],
+  "recall": [
+    {
+      "language": "java",
+      "construct": "same-file",
+      "caller": "src/App.java::App.main",
+      "name": "helper",
+      "truth": "src/App.java::App.helper",
+      "form": "call"
+    }
+  ],
+  "oracle": [
+    {
+      "language": "java",
+      "judges": [
+        "calls"
+      ],
+      "covered_callers": [
+        "src/App.java::App.main"
+      ],
+      "uses": [
+        {
+          "caller": "src/App.java::App.main",
+          "callee": "src/App.java::App.helper",
+          "impls": []
+        }
+      ]
+    }
+  ],
+  "dead": [
+    {
+      "language": "java",
+      "id": "src/App.java::App.deadHelper",
+      "truly_dead": true,
+      "symbol_hash": "h:7b56ef2b4996",
+      "category": "rg_declaration_only"
+    }
+  ]
+}

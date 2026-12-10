@@ -19,9 +19,11 @@ members = [
     "devmap-query",
     "devmap-serve",
     "devmap-cli",
+    "devmap-accuracy-smoke",
     "tools/soak",
     "tools/rustlabel",
     "tools/tslabel",
+    "tools/lsplabel",
 ]
 
 # The kernel is built rarely and run on every agent turn. Its hot loops —

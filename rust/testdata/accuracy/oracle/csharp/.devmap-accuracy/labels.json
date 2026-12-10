@@ -1,0 +1,47 @@
+{
+  "edges": [
+    {
+      "language": "csharp",
+      "caller": "src/Program.cs::Program.Main",
+      "callee": "src/Program.cs::Program.Helper",
+      "correct": true
+    }
+  ],
+  "recall": [
+    {
+      "language": "csharp",
+      "construct": "same-file",
+      "caller": "src/Program.cs::Program.Main",
+      "name": "Helper",
+      "truth": "src/Program.cs::Program.Helper",
+      "form": "call"
+    }
+  ],
+  "oracle": [
+    {
+      "language": "csharp",
+      "judges": [
+        "calls"
+      ],
+      "covered_callers": [
+        "src/Program.cs::Program.Main"
+      ],
+      "uses": [
+        {
+          "caller": "src/Program.cs::Program.Main",
+          "callee": "src/Program.cs::Program.Helper",
+          "impls": []
+        }
+      ]
+    }
+  ],
+  "dead": [
+    {
+      "language": "csharp",
+      "id": "src/Program.cs::Program.DeadHelper",
+      "truly_dead": true,
+      "symbol_hash": "h:14fb41698e43",
+      "category": "rg_declaration_only"
+    }
+  ]
+}

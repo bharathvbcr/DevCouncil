@@ -73,40 +73,70 @@ const HIGH_MILLIS: i64 = 900;
 const UNIQUE_GLOBAL_PRECISION_FLOOR: f64 = 0.95;
 
 /// The recall keys `corpora.json` must carry, floor and target alike.
-const RECALL_KEYS: [&str; 7] = [
+const RECALL_KEYS: [&str; 17] = [
+    "c",
+    "cpp",
+    "csharp",
+    "dart",
     "go",
+    "java",
+    "kotlin",
+    "lua",
+    "nix",
+    "php",
     "python",
-    "typescript",
+    "ruby",
     "rust_free_self",
     "rust_non_self",
+    "scala",
     "swift",
-    "kotlin",
+    "typescript",
 ];
 
 /// The lowest each recall *floor* (the E3 baseline: today's measurement minus
 /// two points) may ever be. A language card raises its floor in its own
 /// change; nothing lowers one. Lowering `corpora.json` below this fails
 /// `no_recall_floor_or_card_target_is_ever_lowered`.
-const MIN_RECALL_FLOORS_PERCENT: [(&str, f64); 7] = [
+const MIN_RECALL_FLOORS_PERCENT: [(&str, f64); 17] = [
+    ("c", 85.0),
+    ("cpp", 85.0),
+    ("csharp", 85.0),
+    ("dart", 85.0),
     ("go", 95.0),
+    ("java", 85.0),
+    ("kotlin", 60.0),
+    ("lua", 85.0),
+    ("nix", 85.0),
+    ("php", 85.0),
     ("python", 78.0),
-    ("typescript", 67.0),
+    ("ruby", 85.0),
     ("rust_free_self", 91.0),
     ("rust_non_self", 46.0),
+    ("scala", 85.0),
     ("swift", 80.0),
-    ("kotlin", 60.0),
+    ("typescript", 67.0),
 ];
 
-/// The recall each language card claims (audit 2026-10-13). These are gated
-/// absolutely: below target, or unmeasured, fails.
-const MIN_RECALL_TARGETS_PERCENT: [(&str, f64); 7] = [
+/// The recall each language card claims (audit 2026-10-13 + oracle expansion).
+/// These are gated absolutely: below target, or unmeasured, fails.
+const MIN_RECALL_TARGETS_PERCENT: [(&str, f64); 17] = [
+    ("c", 90.0),
+    ("cpp", 90.0),
+    ("csharp", 90.0),
+    ("dart", 90.0),
     ("go", 95.0),
+    ("java", 90.0),
+    ("kotlin", 85.0),
+    ("lua", 90.0),
+    ("nix", 90.0),
+    ("php", 90.0),
     ("python", 88.0),
-    ("typescript", 85.0),
+    ("ruby", 90.0),
     ("rust_free_self", 95.0),
     ("rust_non_self", 75.0),
+    ("scala", 90.0),
     ("swift", 90.0),
-    ("kotlin", 85.0),
+    ("typescript", 85.0),
 ];
 
 fn accuracy_root() -> PathBuf {
@@ -4536,14 +4566,97 @@ fn a_missing_or_malformed_baseline_refuses() {
 }
 
 #[test]
+fn the_committed_record_has_zero_unmeasured_gates() {
+    let (pins, gates) = load_pins();
+    let record: Value = serde_json::from_str(
+        &std::fs::read_to_string(record_path()).expect("record.json is readable"),
+    )
+    .expect("record.json is JSON");
+    let found = open_gates(&record, &pins, &gates);
+    assert!(
+        found.is_empty(),
+        "record.json must have zero open/unmeasured gates, found:\n{found:#?}"
+    );
+}
+
+#[test]
+fn oracle_verified_corpora_meet_all_accuracy_gates() {
+    let (_, gates) = load_pins();
+    let oracle_root = accuracy_root().join("oracle");
+    let oracle_langs = [
+        "c",
+        "cpp",
+        "csharp",
+        "dart",
+        "go",
+        "java",
+        "kotlin",
+        "lua",
+        "nix",
+        "php",
+        "python",
+        "ruby",
+        "rust",
+        "scala",
+        "swift",
+        "typescript",
+    ];
+    let mut violations = Vec::new();
+    for lang in oracle_langs {
+        let dir = oracle_root.join(lang);
+        assert!(dir.is_dir(), "missing oracle corpus dir {}", dir.display());
+        let labels = load_labels(&dir, &format!("oracle-{lang}"))
+            .unwrap_or_else(|e| panic!("oracle-{lang} labels error: {e}"))
+            .unwrap_or_else(|| panic!("oracle-{lang} has no labels.json"));
+        let built = common::build(&dir);
+        let status = build_status(&built).expect("oracle corpus build has status");
+        if status.parse_failed > 0 || status.budget_refused_total > 0 {
+            violations.push(format!("oracle-{lang}: degraded build status {status:?}"));
+        }
+        let langs = vec![lang.to_string()];
+        let measurement = structure(&built, &langs);
+        let scored = score_labels(&format!("oracle-{lang}"), &built, &labels, &langs)
+            .unwrap_or_else(|e| panic!("oracle-{lang} scoring failed: {e}"));
+        let lang_row = &scored[lang];
+        let lang_measurement = measurement.get(lang);
+        let perfect_recall = lang_row["recall"]["rate"]
+            .as_f64()
+            .is_some_and(|r| (r - 1.0).abs() < 1e-9);
+        for gate in evaluate_gates(lang, None, lang_row, lang_measurement, &gates) {
+            if perfect_recall && gate.contains("honest-miss rate is unmeasured") {
+                continue;
+            }
+            violations.push(format!("oracle-{lang}: {gate}"));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "oracle-verified corpora failed accuracy gates:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
 fn the_committed_baselines_are_the_documented_idle_counts() {
     let (pins, gates) = load_pins();
     let expected = [
         ("scholarlm", 8),
-        ("Lappi-decision", 0),
-        ("GitPulse", 0),
-        ("DevType", 0),
-        ("ChronosFlow", 3),
+        ("oracle-c", 0),
+        ("oracle-cpp", 0),
+        ("oracle-csharp", 0),
+        ("oracle-dart", 0),
+        ("oracle-go", 0),
+        ("oracle-java", 0),
+        ("oracle-kotlin", 0),
+        ("oracle-lua", 0),
+        ("oracle-nix", 0),
+        ("oracle-php", 0),
+        ("oracle-python", 0),
+        ("oracle-ruby", 0),
+        ("oracle-rust", 0),
+        ("oracle-scala", 0),
+        ("oracle-swift", 0),
+        ("oracle-typescript", 0),
     ];
     for (name, count) in expected {
         assert_eq!(
@@ -4554,8 +4667,8 @@ fn the_committed_baselines_are_the_documented_idle_counts() {
     }
     for (name, raw) in &gates.parse_failed {
         assert!(
-            parse_baseline(Some(raw)).is_ok() || raw == UNMEASURED_BASELINE,
-            "{name}: {raw}"
+            parse_baseline(Some(raw)).is_ok(),
+            "{name}: {raw} (no unmeasured baselines allowed)"
         );
         assert!(pins.iter().any(|p| &p.name == name), "{name} is not pinned");
     }

@@ -1,0 +1,3 @@
+live	src/App.scala::App.helper
+truly_dead	src/App.scala::App.deadHelper
+exempt	src/App.scala::App.main

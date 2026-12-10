@@ -1,0 +1,41 @@
+name: oracle accuracy
+
+on:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  oracle-verify:
+    name: LSP oracle runner & corpus accuracy verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-on-failure: true
+          workspaces: rust
+
+      - name: Test multi-language LSP oracle runner
+        run: cargo test --locked -p devmap-lsplabel
+
+      - name: Verify oracle-labelled corpus accuracy & open gates
+        run: cargo test --locked -p devmap-analyze --test real_corpus_accuracy
+
+      - name: Verify CONFIDENT_TIER_ELIGIBLE from oracle-verified artifacts
+        run: cargo test --locked -p devmap-cli --test dead_tier_eligibility
+
+      - name: Run compact accuracy smoke suite
+        run: cargo test --locked -p devmap-accuracy-smoke

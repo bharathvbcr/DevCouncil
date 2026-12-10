@@ -1,0 +1,39 @@
+{
+  "edges": [
+    {
+      "language": "dart",
+      "caller": "lib/util.dart::runUtil",
+      "callee": "lib/util.dart::_helper",
+      "correct": true
+    }
+  ],
+  "recall": [
+    {
+      "language": "dart",
+      "construct": "same-file",
+      "caller": "lib/util.dart::runUtil",
+      "name": "_helper",
+      "truth": "lib/util.dart::_helper",
+      "form": "call"
+    }
+  ],
+  "oracle": [
+    {
+      "language": "dart",
+      "judges": [
+        "calls"
+      ],
+      "covered_callers": [
+        "lib/util.dart::runUtil"
+      ],
+      "uses": [
+        {
+          "caller": "lib/util.dart::runUtil",
+          "callee": "lib/util.dart::_helper",
+          "impls": []
+        }
+      ]
+    }
+  ],
+  "dead": []
+}

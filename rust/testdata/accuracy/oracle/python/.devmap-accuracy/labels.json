@@ -1,0 +1,47 @@
+{
+  "edges": [
+    {
+      "language": "python",
+      "caller": "pkg/app.py::main",
+      "callee": "pkg/app.py::_helper",
+      "correct": true
+    }
+  ],
+  "recall": [
+    {
+      "language": "python",
+      "construct": "same-file",
+      "caller": "pkg/app.py::main",
+      "name": "_helper",
+      "truth": "pkg/app.py::_helper",
+      "form": "call"
+    }
+  ],
+  "oracle": [
+    {
+      "language": "python",
+      "judges": [
+        "calls"
+      ],
+      "covered_callers": [
+        "pkg/app.py::main"
+      ],
+      "uses": [
+        {
+          "caller": "pkg/app.py::main",
+          "callee": "pkg/app.py::_helper",
+          "impls": []
+        }
+      ]
+    }
+  ],
+  "dead": [
+    {
+      "language": "python",
+      "id": "pkg/app.py::main",
+      "truly_dead": true,
+      "symbol_hash": "h:c83ca54c2613",
+      "category": "rg_declaration_only"
+    }
+  ]
+}

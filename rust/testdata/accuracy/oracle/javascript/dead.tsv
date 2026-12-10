@@ -1,0 +1,3 @@
+live	src/math.js::add
+truly_dead	src/math.js::deadLocal
+exempt	src/app.js::run

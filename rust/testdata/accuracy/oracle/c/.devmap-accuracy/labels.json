@@ -1,0 +1,47 @@
+{
+  "edges": [
+    {
+      "language": "c",
+      "caller": "src/main.c::main",
+      "callee": "src/main.c::helper",
+      "correct": true
+    }
+  ],
+  "recall": [
+    {
+      "language": "c",
+      "construct": "same-file",
+      "caller": "src/main.c::main",
+      "name": "helper",
+      "truth": "src/main.c::helper",
+      "form": "call"
+    }
+  ],
+  "oracle": [
+    {
+      "language": "c",
+      "judges": [
+        "calls"
+      ],
+      "covered_callers": [
+        "src/main.c::main"
+      ],
+      "uses": [
+        {
+          "caller": "src/main.c::main",
+          "callee": "src/main.c::helper",
+          "impls": []
+        }
+      ]
+    }
+  ],
+  "dead": [
+    {
+      "language": "c",
+      "id": "src/main.c::dead_helper",
+      "truly_dead": true,
+      "symbol_hash": "h:db6db832fd81",
+      "category": "rg_declaration_only"
+    }
+  ]
+}

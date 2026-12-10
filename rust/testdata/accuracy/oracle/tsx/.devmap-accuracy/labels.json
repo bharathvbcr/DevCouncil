@@ -1,0 +1,47 @@
+{
+  "edges": [
+    {
+      "language": "typescript",
+      "caller": "src/App.tsx::App",
+      "callee": "src/App.tsx::helper",
+      "correct": true
+    }
+  ],
+  "recall": [
+    {
+      "language": "typescript",
+      "construct": "same-file",
+      "caller": "src/App.tsx::App",
+      "name": "helper",
+      "truth": "src/App.tsx::helper",
+      "form": "call"
+    }
+  ],
+  "oracle": [
+    {
+      "language": "typescript",
+      "judges": [
+        "calls"
+      ],
+      "covered_callers": [
+        "src/App.tsx::App"
+      ],
+      "uses": [
+        {
+          "caller": "src/App.tsx::App",
+          "callee": "src/App.tsx::helper",
+          "impls": []
+        }
+      ]
+    }
+  ],
+  "dead": [
+    {
+      "language": "typescript",
+      "id": "src/App.tsx::deadComponentHelper",
+      "truly_dead": true,
+      "symbol_hash": "h:b4e61330a39a",
+      "category": "rg_declaration_only"
+    }
+  ]
+}

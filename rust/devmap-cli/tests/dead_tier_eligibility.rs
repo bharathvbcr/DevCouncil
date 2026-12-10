@@ -392,6 +392,18 @@ fn the_confident_tier_is_listed_exactly_for_the_languages_their_fixtures_prove()
         .map(|entry| entry.path())
         .filter(|path| path.join("dead.tsv").is_file())
         .collect();
+    let oracle_root = accuracy_root().join("oracle");
+    if oracle_root.is_dir() {
+        for entry in std::fs::read_dir(&oracle_root)
+            .expect("testdata/accuracy/oracle is readable")
+            .filter_map(Result::ok)
+        {
+            let path = entry.path();
+            if path.join("dead.tsv").is_file() {
+                fixtures.push(path);
+            }
+        }
+    }
     fixtures.sort();
     assert!(
         fixtures.len() >= 6,

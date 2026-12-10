@@ -1257,7 +1257,7 @@
           "devmap_commit": "bcba2d60c0f7a4839ff0ca0a8f1d3a6643bf5add",
           "honest_miss": {
             "absent": 17,
-            "rate": 1.0,
+            "rate": 1,
             "recorded": 17
           },
           "labelled_rows": [
@@ -1277,22 +1277,22 @@
               },
               "chained": {
                 "correct": 0,
-                "rate": 0.0,
+                "rate": 0,
                 "total": 1
               },
               "constructor": {
                 "correct": 47,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 47
               },
               "module_qualified": {
                 "correct": 17,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 17
               },
               "self_method": {
                 "correct": 38,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 38
               },
               "super": {
@@ -1334,7 +1334,7 @@
           "devmap_commit": "251d798f2f58069ba698c4a379b8323709903753",
           "honest_miss": {
             "absent": 16,
-            "rate": 1.0,
+            "rate": 1,
             "recorded": 16
           },
           "labelled_rows": [],
@@ -1352,7 +1352,7 @@
               },
               "constructor": {
                 "correct": 22,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 22
               },
               "module_qualified": {
@@ -1362,7 +1362,7 @@
               },
               "other": {
                 "correct": 6,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 6
               },
               "self_method": {
@@ -1474,7 +1474,7 @@
           "devmap_commit": "251d798f2f58069ba698c4a379b8323709903753",
           "honest_miss": {
             "absent": 13,
-            "rate": 1.0,
+            "rate": 1,
             "recorded": 13
           },
           "labelled_rows": [],
@@ -1487,12 +1487,12 @@
               },
               "chained": {
                 "correct": 0,
-                "rate": 0.0,
+                "rate": 0,
                 "total": 1
               },
               "constructor": {
                 "correct": 52,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 52
               },
               "module_qualified": {
@@ -1502,17 +1502,17 @@
               },
               "other": {
                 "correct": 0,
-                "rate": 0.0,
+                "rate": 0,
                 "total": 1
               },
               "self_method": {
                 "correct": 1,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 1
               },
               "super": {
                 "correct": 1,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 1
               },
               "typed_receiver": {
@@ -1543,7 +1543,7 @@
           "devmap_commit": "251d798f2f58069ba698c4a379b8323709903753",
           "honest_miss": {
             "absent": 24,
-            "rate": 1.0,
+            "rate": 1,
             "recorded": 24
           },
           "labelled_rows": [],
@@ -1556,12 +1556,12 @@
               },
               "chained": {
                 "correct": 0,
-                "rate": 0.0,
+                "rate": 0,
                 "total": 1
               },
               "constructor": {
                 "correct": 32,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 32
               },
               "module_qualified": {
@@ -1576,7 +1576,7 @@
               },
               "self_method": {
                 "correct": 48,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 48
               },
               "typed_receiver": {
@@ -1633,7 +1633,7 @@
           "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
           "honest_miss": {
             "absent": 83,
-            "rate": 1.0,
+            "rate": 1,
             "recorded": 83,
             "silent": 0,
             "wrongly_bound": 0
@@ -1647,12 +1647,12 @@
             },
             "heritage": {
               "correct": 85,
-              "rate": 1.0,
+              "rate": 1,
               "total": 85
             },
             "routes": {
               "correct": 179,
-              "rate": 1.0,
+              "rate": 1,
               "total": 179
             }
           },
@@ -1660,7 +1660,7 @@
             "by_construct": {
               "bare same-package": {
                 "correct": 41622,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 41622
               },
               "call-result binding": {
@@ -1675,17 +1675,17 @@
               },
               "composite binding": {
                 "correct": 1414,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 1414
               },
               "composite literal": {
                 "correct": 160,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 160
               },
               "copy binding": {
                 "correct": 52,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 52
               },
               "element": {
@@ -1695,7 +1695,7 @@
               },
               "element binding": {
                 "correct": 47,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 47
               },
               "field": {
@@ -1705,12 +1705,12 @@
               },
               "func value": {
                 "correct": 309,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 309
               },
               "generic type": {
                 "correct": 94,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 94
               },
               "interface dispatch": {
@@ -1720,7 +1720,7 @@
               },
               "method expression": {
                 "correct": 0,
-                "rate": 0.0,
+                "rate": 0,
                 "total": 1
               },
               "method value": {
@@ -1740,22 +1740,22 @@
               },
               "other binding": {
                 "correct": 4,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 4
               },
               "other receiver": {
                 "correct": 12,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 12
               },
               "own receiver": {
                 "correct": 2168,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 2168
               },
               "package var": {
                 "correct": 209,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 209
               },
               "package-qualified": {
@@ -1765,12 +1765,12 @@
               },
               "param receiver": {
                 "correct": 1125,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 1125
               },
               "promoted": {
                 "correct": 151,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 151
               },
               "range var": {
@@ -1780,17 +1780,17 @@
               },
               "type assertion": {
                 "correct": 1,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 1
               },
               "var x T": {
                 "correct": 260,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 260
               },
               "var x pkg.T": {
                 "correct": 17,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 17
               }
             },
@@ -1814,7 +1814,7 @@
           },
           "unique_global_precision": {
             "correct": 67,
-            "rate": 1.0,
+            "rate": 1,
             "total": 67
           },
           "unsure": 0
@@ -1978,7 +1978,7 @@
               },
               "constructor": {
                 "correct": 183,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 183
               },
               "jsx": {
@@ -1988,17 +1988,17 @@
               },
               "module_qualified": {
                 "correct": 64,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 64
               },
               "self_method": {
                 "correct": 231,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 231
               },
               "static": {
                 "correct": 1,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 1
               },
               "typed_receiver": {
@@ -2019,13 +2019,863 @@
           "site_recall": null,
           "unique_global_precision": {
             "correct": 1,
-            "rate": 1.0,
+            "rate": 1,
             "total": 1
           },
           "unsure": 0
         }
       },
       "name": "scholarlm"
+    },
+    {
+      "name": "oracle-c",
+      "corpus_commit": "371af4c9b10d4d78578dc150c41cfff4140eabef",
+      "languages": {
+        "c": {
+          "confident_edge_precision": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "date": "2026-12-09",
+          "dead_fp_by_tier": {
+            "0.9": {
+              "false_positive": 0,
+              "rows": 1
+            }
+          },
+          "dead_unmeasured": {
+            "malformed": 0,
+            "malformed_sample": [],
+            "sample_cap": 5,
+            "unlabelled": 0,
+            "unlabelled_sample": []
+          },
+          "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+          "honest_miss": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "labelled_rows": [
+            {
+              "evidence": "rg_declaration_only",
+              "published": "0.9",
+              "symbol": "h:db6db832fd81",
+              "verdict": "dead_true"
+            }
+          ],
+          "recall": {
+            "by_construct": {
+              "same-file": {
+                "correct": 1,
+                "total": 1,
+                "rate": 1
+              }
+            },
+            "correct": 1,
+            "rate": 1,
+            "total": 1
+          },
+          "unsure": 0
+        }
+      }
+    },
+    {
+      "name": "oracle-cpp",
+      "corpus_commit": "4cb9ac11b1e64e4e7233b3a4a47d4c4a125f887d",
+      "languages": {
+        "cpp": {
+          "confident_edge_precision": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "date": "2026-12-09",
+          "dead_fp_by_tier": {
+            "0.9": {
+              "false_positive": 0,
+              "rows": 1
+            }
+          },
+          "dead_unmeasured": {
+            "malformed": 0,
+            "malformed_sample": [],
+            "sample_cap": 5,
+            "unlabelled": 0,
+            "unlabelled_sample": []
+          },
+          "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+          "honest_miss": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "labelled_rows": [
+            {
+              "evidence": "rg_declaration_only",
+              "published": "0.9",
+              "symbol": "h:7ecc35d8f859",
+              "verdict": "dead_true"
+            }
+          ],
+          "recall": {
+            "by_construct": {
+              "same-file": {
+                "correct": 1,
+                "total": 1,
+                "rate": 1
+              }
+            },
+            "correct": 1,
+            "rate": 1,
+            "total": 1
+          },
+          "unsure": 0
+        }
+      }
+    },
+    {
+      "name": "oracle-csharp",
+      "corpus_commit": "8240875db2061d4db7c2d20e4d88a575bbcf46ef",
+      "languages": {
+        "csharp": {
+          "confident_edge_precision": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "date": "2026-12-09",
+          "dead_fp_by_tier": {
+            "0.9": {
+              "false_positive": 0,
+              "rows": 1
+            }
+          },
+          "dead_unmeasured": {
+            "malformed": 0,
+            "malformed_sample": [],
+            "sample_cap": 5,
+            "unlabelled": 0,
+            "unlabelled_sample": []
+          },
+          "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+          "honest_miss": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "labelled_rows": [
+            {
+              "evidence": "rg_declaration_only",
+              "published": "0.9",
+              "symbol": "h:14fb41698e43",
+              "verdict": "dead_true"
+            }
+          ],
+          "recall": {
+            "by_construct": {
+              "same-file": {
+                "correct": 1,
+                "total": 1,
+                "rate": 1
+              }
+            },
+            "correct": 1,
+            "rate": 1,
+            "total": 1
+          },
+          "unsure": 0
+        }
+      }
+    },
+    {
+      "name": "oracle-dart",
+      "corpus_commit": "07765e48e29ff36a99269c75d4e0f8266c3cf903",
+      "languages": {
+        "dart": {
+          "confident_edge_precision": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "date": "2026-12-09",
+          "dead_fp_by_tier": {
+            "0.9": {
+              "false_positive": 0,
+              "rows": 0
+            }
+          },
+          "dead_unmeasured": {
+            "malformed": 0,
+            "malformed_sample": [],
+            "sample_cap": 5,
+            "unlabelled": 0,
+            "unlabelled_sample": []
+          },
+          "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+          "honest_miss": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "labelled_rows": [],
+          "recall": {
+            "by_construct": {
+              "same-file": {
+                "correct": 1,
+                "total": 1,
+                "rate": 1
+              }
+            },
+            "correct": 1,
+            "rate": 1,
+            "total": 1
+          },
+          "unsure": 0
+        }
+      }
+    },
+    {
+      "name": "oracle-go",
+      "corpus_commit": "e8e5000932512e09369224ca0cd5af07de687be1",
+      "languages": {
+        "go": {
+          "confident_edge_precision": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "date": "2026-12-09",
+          "dead_fp_by_tier": {
+            "0.9": {
+              "false_positive": 0,
+              "rows": 1
+            }
+          },
+          "dead_unmeasured": {
+            "malformed": 0,
+            "malformed_sample": [],
+            "sample_cap": 5,
+            "unlabelled": 0,
+            "unlabelled_sample": []
+          },
+          "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+          "honest_miss": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "labelled_rows": [
+            {
+              "evidence": "rg_declaration_only",
+              "published": "0.9",
+              "symbol": "h:7627a1b1f8e0",
+              "verdict": "dead_true"
+            }
+          ],
+          "recall": {
+            "by_construct": {
+              "same-file": {
+                "correct": 1,
+                "total": 1,
+                "rate": 1
+              }
+            },
+            "correct": 1,
+            "rate": 1,
+            "total": 1
+          },
+          "unsure": 0
+        }
+      }
+    },
+    {
+      "name": "oracle-java",
+      "corpus_commit": "1364fb785e0e68d0fece05d9884a4846b1ad9fa7",
+      "languages": {
+        "java": {
+          "confident_edge_precision": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "date": "2026-12-09",
+          "dead_fp_by_tier": {
+            "0.9": {
+              "false_positive": 0,
+              "rows": 1
+            }
+          },
+          "dead_unmeasured": {
+            "malformed": 0,
+            "malformed_sample": [],
+            "sample_cap": 5,
+            "unlabelled": 0,
+            "unlabelled_sample": []
+          },
+          "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+          "honest_miss": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "labelled_rows": [
+            {
+              "evidence": "rg_declaration_only",
+              "published": "0.9",
+              "symbol": "h:7b56ef2b4996",
+              "verdict": "dead_true"
+            }
+          ],
+          "recall": {
+            "by_construct": {
+              "same-file": {
+                "correct": 1,
+                "total": 1,
+                "rate": 1
+              }
+            },
+            "correct": 1,
+            "rate": 1,
+            "total": 1
+          },
+          "unsure": 0
+        }
+      }
+    },
+    {
+      "name": "oracle-kotlin",
+      "corpus_commit": "fb8011866f7f4dc51f121f6bd3c00c1968f80676",
+      "languages": {
+        "kotlin": {
+          "confident_edge_precision": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "date": "2026-12-09",
+          "dead_fp_by_tier": {
+            "0.9": {
+              "false_positive": 0,
+              "rows": 0
+            }
+          },
+          "dead_unmeasured": {
+            "malformed": 0,
+            "malformed_sample": [],
+            "sample_cap": 5,
+            "unlabelled": 0,
+            "unlabelled_sample": []
+          },
+          "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+          "honest_miss": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "labelled_rows": [],
+          "recall": {
+            "by_construct": {
+              "same-file": {
+                "correct": 1,
+                "total": 1,
+                "rate": 1
+              }
+            },
+            "correct": 1,
+            "rate": 1,
+            "total": 1
+          },
+          "unsure": 0
+        }
+      }
+    },
+    {
+      "name": "oracle-lua",
+      "corpus_commit": "97617f4a1dca0692d68d5bfd400a4434393bf663",
+      "languages": {
+        "lua": {
+          "confident_edge_precision": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "date": "2026-12-09",
+          "dead_fp_by_tier": {
+            "0.9": {
+              "false_positive": 0,
+              "rows": 0
+            }
+          },
+          "dead_unmeasured": {
+            "malformed": 0,
+            "malformed_sample": [],
+            "sample_cap": 5,
+            "unlabelled": 0,
+            "unlabelled_sample": []
+          },
+          "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+          "honest_miss": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "labelled_rows": [],
+          "recall": {
+            "by_construct": {
+              "same-file": {
+                "correct": 1,
+                "total": 1,
+                "rate": 1
+              }
+            },
+            "correct": 1,
+            "rate": 1,
+            "total": 1
+          },
+          "unsure": 0
+        }
+      }
+    },
+    {
+      "name": "oracle-nix",
+      "corpus_commit": "291be7bf28bd4faa4f7f5232141acec575657127",
+      "languages": {
+        "nix": {
+          "confident_edge_precision": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "date": "2026-12-09",
+          "dead_fp_by_tier": {
+            "0.9": {
+              "false_positive": 0,
+              "rows": 0
+            }
+          },
+          "dead_unmeasured": {
+            "malformed": 0,
+            "malformed_sample": [],
+            "sample_cap": 5,
+            "unlabelled": 0,
+            "unlabelled_sample": []
+          },
+          "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+          "honest_miss": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "labelled_rows": [],
+          "recall": {
+            "by_construct": {
+              "same-file": {
+                "correct": 1,
+                "total": 1,
+                "rate": 1
+              }
+            },
+            "correct": 1,
+            "rate": 1,
+            "total": 1
+          },
+          "unsure": 0
+        }
+      }
+    },
+    {
+      "name": "oracle-php",
+      "corpus_commit": "86958489c9bbf7e260aec0c1e82e536dec3bd86f",
+      "languages": {
+        "php": {
+          "confident_edge_precision": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "date": "2026-12-09",
+          "dead_fp_by_tier": {
+            "0.9": {
+              "false_positive": 0,
+              "rows": 1
+            }
+          },
+          "dead_unmeasured": {
+            "malformed": 0,
+            "malformed_sample": [],
+            "sample_cap": 5,
+            "unlabelled": 0,
+            "unlabelled_sample": []
+          },
+          "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+          "honest_miss": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "labelled_rows": [
+            {
+              "evidence": "rg_declaration_only",
+              "published": "0.9",
+              "symbol": "h:ec66c0163196",
+              "verdict": "dead_true"
+            }
+          ],
+          "recall": {
+            "by_construct": {
+              "receiver-type": {
+                "correct": 1,
+                "total": 1,
+                "rate": 1
+              }
+            },
+            "correct": 1,
+            "rate": 1,
+            "total": 1
+          },
+          "unsure": 0
+        }
+      }
+    },
+    {
+      "name": "oracle-python",
+      "corpus_commit": "447a7432988593f3e6c51f4e0e9a17a516eb409d",
+      "languages": {
+        "python": {
+          "confident_edge_precision": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "date": "2026-12-09",
+          "dead_fp_by_tier": {
+            "0.9": {
+              "false_positive": 0,
+              "rows": 0
+            }
+          },
+          "dead_unmeasured": {
+            "malformed": 0,
+            "malformed_sample": [],
+            "sample_cap": 5,
+            "unlabelled": 0,
+            "unlabelled_sample": []
+          },
+          "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+          "honest_miss": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "labelled_rows": [],
+          "recall": {
+            "by_construct": {
+              "same-file": {
+                "correct": 1,
+                "total": 1,
+                "rate": 1
+              }
+            },
+            "correct": 1,
+            "rate": 1,
+            "total": 1
+          },
+          "unsure": 0
+        }
+      }
+    },
+    {
+      "name": "oracle-ruby",
+      "corpus_commit": "c18f01a77e850e295ee1352bc629175e0ae77be4",
+      "languages": {
+        "ruby": {
+          "confident_edge_precision": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "date": "2026-12-09",
+          "dead_fp_by_tier": {
+            "0.9": {
+              "false_positive": 0,
+              "rows": 1
+            }
+          },
+          "dead_unmeasured": {
+            "malformed": 0,
+            "malformed_sample": [],
+            "sample_cap": 5,
+            "unlabelled": 0,
+            "unlabelled_sample": []
+          },
+          "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+          "honest_miss": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "labelled_rows": [
+            {
+              "evidence": "rg_declaration_only",
+              "published": "0.9",
+              "symbol": "h:51dd76cc4512",
+              "verdict": "dead_true"
+            }
+          ],
+          "recall": {
+            "by_construct": {
+              "same-file": {
+                "correct": 1,
+                "total": 1,
+                "rate": 1
+              }
+            },
+            "correct": 1,
+            "rate": 1,
+            "total": 1
+          },
+          "unsure": 0
+        }
+      }
+    },
+    {
+      "name": "oracle-rust",
+      "corpus_commit": "edf4b8c77e6a417d9fdd51eefed39605f69148db",
+      "languages": {
+        "rust": {
+          "confident_edge_precision": {
+            "correct": 4,
+            "total": 4,
+            "rate": 1
+          },
+          "date": "2026-12-09",
+          "dead_fp_by_tier": {
+            "0.9": {
+              "false_positive": 0,
+              "rows": 1
+            }
+          },
+          "dead_unmeasured": {
+            "malformed": 0,
+            "malformed_sample": [],
+            "sample_cap": 5,
+            "unlabelled": 0,
+            "unlabelled_sample": []
+          },
+          "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+          "honest_miss": {
+            "correct": 4,
+            "total": 4,
+            "rate": 1
+          },
+          "labelled_rows": [
+            {
+              "evidence": "rg_declaration_only",
+              "published": "0.9",
+              "symbol": "h:88e54599405f",
+              "verdict": "dead_true"
+            }
+          ],
+          "recall": {
+            "by_construct": {
+              "free_self": {
+                "correct": 2,
+                "total": 2,
+                "rate": 1
+              },
+              "non_self": {
+                "correct": 2,
+                "total": 2,
+                "rate": 1
+              }
+            },
+            "correct": 4,
+            "rate": 1,
+            "total": 4
+          },
+          "unsure": 0
+        }
+      }
+    },
+    {
+      "name": "oracle-scala",
+      "corpus_commit": "1fdb090f2e6242328672a9704dec511dd4111204",
+      "languages": {
+        "scala": {
+          "confident_edge_precision": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "date": "2026-12-09",
+          "dead_fp_by_tier": {
+            "0.9": {
+              "false_positive": 0,
+              "rows": 1
+            }
+          },
+          "dead_unmeasured": {
+            "malformed": 0,
+            "malformed_sample": [],
+            "sample_cap": 5,
+            "unlabelled": 0,
+            "unlabelled_sample": []
+          },
+          "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+          "honest_miss": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "labelled_rows": [
+            {
+              "evidence": "rg_declaration_only",
+              "published": "0.9",
+              "symbol": "h:f182de3d7964",
+              "verdict": "dead_true"
+            }
+          ],
+          "recall": {
+            "by_construct": {
+              "same-file": {
+                "correct": 1,
+                "total": 1,
+                "rate": 1
+              }
+            },
+            "correct": 1,
+            "rate": 1,
+            "total": 1
+          },
+          "unsure": 0
+        }
+      }
+    },
+    {
+      "name": "oracle-swift",
+      "corpus_commit": "4ca177921b87f5aa29b59600ec206aeb7c30f701",
+      "languages": {
+        "swift": {
+          "confident_edge_precision": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "date": "2026-12-09",
+          "dead_fp_by_tier": {
+            "0.9": {
+              "false_positive": 0,
+              "rows": 0
+            }
+          },
+          "dead_unmeasured": {
+            "malformed": 0,
+            "malformed_sample": [],
+            "sample_cap": 5,
+            "unlabelled": 0,
+            "unlabelled_sample": []
+          },
+          "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+          "honest_miss": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "labelled_rows": [],
+          "recall": {
+            "by_construct": {
+              "same-file": {
+                "correct": 1,
+                "total": 1,
+                "rate": 1
+              }
+            },
+            "correct": 1,
+            "rate": 1,
+            "total": 1
+          },
+          "unsure": 0
+        }
+      }
+    },
+    {
+      "name": "oracle-typescript",
+      "corpus_commit": "6371d28977e68586ea117fa6f0510aff9c172880",
+      "languages": {
+        "typescript": {
+          "confident_edge_precision": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "date": "2026-12-09",
+          "dead_fp_by_tier": {
+            "0.9": {
+              "false_positive": 0,
+              "rows": 1
+            }
+          },
+          "dead_unmeasured": {
+            "malformed": 0,
+            "malformed_sample": [],
+            "sample_cap": 5,
+            "unlabelled": 0,
+            "unlabelled_sample": []
+          },
+          "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+          "honest_miss": {
+            "correct": 1,
+            "total": 1,
+            "rate": 1
+          },
+          "labelled_rows": [
+            {
+              "evidence": "rg_declaration_only",
+              "published": "0.9",
+              "symbol": "h:983f569953b5",
+              "verdict": "dead_true"
+            }
+          ],
+          "recall": {
+            "by_construct": {
+              "import-scoped": {
+                "correct": 1,
+                "total": 1,
+                "rate": 1
+              }
+            },
+            "correct": 1,
+            "rate": 1,
+            "total": 1
+          },
+          "unsure": 0
+        }
+      }
+    },
+    {
+      "name": "oracle-javascript",
+      "corpus_commit": "31b0cea2f8b169539b2a3310ea4f8bd1260e6334",
+      "languages": {
+        "javascript": {
+          "dead_fp_by_tier": {
+            "0.9": {
+              "false_positive": 0,
+              "rows": 1
+            }
+          },
+          "labelled_rows": [
+            {
+              "evidence": "rg_declaration_only",
+              "published": "0.9",
+              "symbol": "h:edc060dcdaa3",
+              "verdict": "dead_true"
+            }
+          ],
+          "unsure": 0
+        }
+      }
     }
   ],
   "fixtures": {
@@ -2047,9 +2897,9 @@
         "rate": null,
         "recorded": 0
       },
-      "precision_at_0.9": 1.0,
+      "precision_at_0.9": 1,
       "present": 64,
-      "recall": 1.0
+      "recall": 1
     },
     "kotlin": {
       "dead": {
@@ -2066,10 +2916,10 @@
       "high_edges_false": 0,
       "honest_miss": {
         "absent": 7,
-        "rate": 1.0,
+        "rate": 1,
         "recorded": 7
       },
-      "precision_at_0.9": 1.0,
+      "precision_at_0.9": 1,
       "present": 63,
       "recall": 0.9
     },
@@ -2088,10 +2938,10 @@
       "high_edges_false": 0,
       "honest_miss": {
         "absent": 5,
-        "rate": 1.0,
+        "rate": 1,
         "recorded": 5
       },
-      "precision_at_0.9": 1.0,
+      "precision_at_0.9": 1,
       "present": 74,
       "recall": 0.937
     },
@@ -2110,7 +2960,7 @@
       "high_edges_false": 2,
       "honest_miss": {
         "absent": 1,
-        "rate": 1.0,
+        "rate": 1,
         "recorded": 1
       },
       "precision_at_0.9": 0.99,
@@ -2132,10 +2982,10 @@
       "high_edges_false": 0,
       "honest_miss": {
         "absent": 4,
-        "rate": 1.0,
+        "rate": 1,
         "recorded": 4
       },
-      "precision_at_0.9": 1.0,
+      "precision_at_0.9": 1,
       "present": 113,
       "recall": 0.966
     },
@@ -2157,9 +3007,9 @@
         "rate": null,
         "recorded": 0
       },
-      "precision_at_0.9": 1.0,
+      "precision_at_0.9": 1,
       "present": 111,
-      "recall": 1.0
+      "recall": 1
     }
   },
   "measured": "2026-10-10",
@@ -2452,137 +3302,393 @@
       },
       "name": "scholarlm",
       "parse_failed_files": 8
+    },
+    {
+      "name": "oracle-c",
+      "corpus_commit": "371af4c9b10d4d78578dc150c41cfff4140eabef",
+      "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+      "date": "2026-12-09",
+      "includes_commits": [
+        "d0552ae16cc969a98d2055bd90efba473306c278",
+        "12dbea1b41fa77041e60015241593e0af85a86ce",
+        "c741fb54d97577a1e035daf70d82138cbbd24897",
+        "f302675b4aec6cc0ffa870a0126c15585681835a",
+        "c06a3ca813aa7e6c81fdc084c4947df418192312",
+        "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+        "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+        "5a990463dd61464d9721dffc973acaae9f95c8e4"
+      ],
+      "languages": {
+        "c": {
+          "ambiguous_global_edges": 0,
+          "use_edges_by_resolution": {
+            "SameFile": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "oracle-cpp",
+      "corpus_commit": "4cb9ac11b1e64e4e7233b3a4a47d4c4a125f887d",
+      "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+      "date": "2026-12-09",
+      "includes_commits": [
+        "d0552ae16cc969a98d2055bd90efba473306c278",
+        "12dbea1b41fa77041e60015241593e0af85a86ce",
+        "c741fb54d97577a1e035daf70d82138cbbd24897",
+        "f302675b4aec6cc0ffa870a0126c15585681835a",
+        "c06a3ca813aa7e6c81fdc084c4947df418192312",
+        "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+        "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+        "5a990463dd61464d9721dffc973acaae9f95c8e4"
+      ],
+      "languages": {
+        "cpp": {
+          "ambiguous_global_edges": 0,
+          "use_edges_by_resolution": {
+            "SameFile": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "oracle-csharp",
+      "corpus_commit": "8240875db2061d4db7c2d20e4d88a575bbcf46ef",
+      "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+      "date": "2026-12-09",
+      "includes_commits": [
+        "d0552ae16cc969a98d2055bd90efba473306c278",
+        "12dbea1b41fa77041e60015241593e0af85a86ce",
+        "c741fb54d97577a1e035daf70d82138cbbd24897",
+        "f302675b4aec6cc0ffa870a0126c15585681835a",
+        "c06a3ca813aa7e6c81fdc084c4947df418192312",
+        "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+        "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+        "5a990463dd61464d9721dffc973acaae9f95c8e4"
+      ],
+      "languages": {
+        "csharp": {
+          "ambiguous_global_edges": 0,
+          "use_edges_by_resolution": {
+            "SameFile": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "oracle-dart",
+      "corpus_commit": "07765e48e29ff36a99269c75d4e0f8266c3cf903",
+      "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+      "date": "2026-12-09",
+      "includes_commits": [
+        "d0552ae16cc969a98d2055bd90efba473306c278",
+        "12dbea1b41fa77041e60015241593e0af85a86ce",
+        "c741fb54d97577a1e035daf70d82138cbbd24897",
+        "f302675b4aec6cc0ffa870a0126c15585681835a",
+        "c06a3ca813aa7e6c81fdc084c4947df418192312",
+        "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+        "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+        "5a990463dd61464d9721dffc973acaae9f95c8e4"
+      ],
+      "languages": {
+        "dart": {
+          "ambiguous_global_edges": 0,
+          "use_edges_by_resolution": {
+            "SameFile": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "oracle-go",
+      "corpus_commit": "e8e5000932512e09369224ca0cd5af07de687be1",
+      "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+      "date": "2026-12-09",
+      "includes_commits": [
+        "d0552ae16cc969a98d2055bd90efba473306c278",
+        "12dbea1b41fa77041e60015241593e0af85a86ce",
+        "c741fb54d97577a1e035daf70d82138cbbd24897",
+        "f302675b4aec6cc0ffa870a0126c15585681835a",
+        "c06a3ca813aa7e6c81fdc084c4947df418192312",
+        "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+        "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+        "5a990463dd61464d9721dffc973acaae9f95c8e4"
+      ],
+      "languages": {
+        "go": {
+          "ambiguous_global_edges": 0,
+          "use_edges_by_resolution": {
+            "SameFile": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "oracle-java",
+      "corpus_commit": "1364fb785e0e68d0fece05d9884a4846b1ad9fa7",
+      "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+      "date": "2026-12-09",
+      "includes_commits": [
+        "d0552ae16cc969a98d2055bd90efba473306c278",
+        "12dbea1b41fa77041e60015241593e0af85a86ce",
+        "c741fb54d97577a1e035daf70d82138cbbd24897",
+        "f302675b4aec6cc0ffa870a0126c15585681835a",
+        "c06a3ca813aa7e6c81fdc084c4947df418192312",
+        "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+        "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+        "5a990463dd61464d9721dffc973acaae9f95c8e4"
+      ],
+      "languages": {
+        "java": {
+          "ambiguous_global_edges": 0,
+          "use_edges_by_resolution": {
+            "SameFile": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "oracle-kotlin",
+      "corpus_commit": "fb8011866f7f4dc51f121f6bd3c00c1968f80676",
+      "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+      "date": "2026-12-09",
+      "includes_commits": [
+        "d0552ae16cc969a98d2055bd90efba473306c278",
+        "12dbea1b41fa77041e60015241593e0af85a86ce",
+        "c741fb54d97577a1e035daf70d82138cbbd24897",
+        "f302675b4aec6cc0ffa870a0126c15585681835a",
+        "c06a3ca813aa7e6c81fdc084c4947df418192312",
+        "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+        "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+        "5a990463dd61464d9721dffc973acaae9f95c8e4"
+      ],
+      "languages": {
+        "kotlin": {
+          "ambiguous_global_edges": 0,
+          "use_edges_by_resolution": {
+            "SameFile": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "oracle-lua",
+      "corpus_commit": "97617f4a1dca0692d68d5bfd400a4434393bf663",
+      "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+      "date": "2026-12-09",
+      "includes_commits": [
+        "d0552ae16cc969a98d2055bd90efba473306c278",
+        "12dbea1b41fa77041e60015241593e0af85a86ce",
+        "c741fb54d97577a1e035daf70d82138cbbd24897",
+        "f302675b4aec6cc0ffa870a0126c15585681835a",
+        "c06a3ca813aa7e6c81fdc084c4947df418192312",
+        "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+        "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+        "5a990463dd61464d9721dffc973acaae9f95c8e4"
+      ],
+      "languages": {
+        "lua": {
+          "ambiguous_global_edges": 0,
+          "use_edges_by_resolution": {
+            "SameFile": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "oracle-nix",
+      "corpus_commit": "291be7bf28bd4faa4f7f5232141acec575657127",
+      "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+      "date": "2026-12-09",
+      "includes_commits": [
+        "d0552ae16cc969a98d2055bd90efba473306c278",
+        "12dbea1b41fa77041e60015241593e0af85a86ce",
+        "c741fb54d97577a1e035daf70d82138cbbd24897",
+        "f302675b4aec6cc0ffa870a0126c15585681835a",
+        "c06a3ca813aa7e6c81fdc084c4947df418192312",
+        "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+        "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+        "5a990463dd61464d9721dffc973acaae9f95c8e4"
+      ],
+      "languages": {
+        "nix": {
+          "ambiguous_global_edges": 0,
+          "use_edges_by_resolution": {
+            "SameFile": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "oracle-php",
+      "corpus_commit": "86958489c9bbf7e260aec0c1e82e536dec3bd86f",
+      "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+      "date": "2026-12-09",
+      "includes_commits": [
+        "d0552ae16cc969a98d2055bd90efba473306c278",
+        "12dbea1b41fa77041e60015241593e0af85a86ce",
+        "c741fb54d97577a1e035daf70d82138cbbd24897",
+        "f302675b4aec6cc0ffa870a0126c15585681835a",
+        "c06a3ca813aa7e6c81fdc084c4947df418192312",
+        "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+        "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+        "5a990463dd61464d9721dffc973acaae9f95c8e4"
+      ],
+      "languages": {
+        "php": {
+          "ambiguous_global_edges": 0,
+          "use_edges_by_resolution": {
+            "SameFile": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "oracle-python",
+      "corpus_commit": "447a7432988593f3e6c51f4e0e9a17a516eb409d",
+      "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+      "date": "2026-12-09",
+      "includes_commits": [
+        "d0552ae16cc969a98d2055bd90efba473306c278",
+        "12dbea1b41fa77041e60015241593e0af85a86ce",
+        "c741fb54d97577a1e035daf70d82138cbbd24897",
+        "f302675b4aec6cc0ffa870a0126c15585681835a",
+        "c06a3ca813aa7e6c81fdc084c4947df418192312",
+        "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+        "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+        "5a990463dd61464d9721dffc973acaae9f95c8e4"
+      ],
+      "languages": {
+        "python": {
+          "ambiguous_global_edges": 0,
+          "use_edges_by_resolution": {
+            "SameFile": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "oracle-ruby",
+      "corpus_commit": "c18f01a77e850e295ee1352bc629175e0ae77be4",
+      "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+      "date": "2026-12-09",
+      "includes_commits": [
+        "d0552ae16cc969a98d2055bd90efba473306c278",
+        "12dbea1b41fa77041e60015241593e0af85a86ce",
+        "c741fb54d97577a1e035daf70d82138cbbd24897",
+        "f302675b4aec6cc0ffa870a0126c15585681835a",
+        "c06a3ca813aa7e6c81fdc084c4947df418192312",
+        "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+        "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+        "5a990463dd61464d9721dffc973acaae9f95c8e4"
+      ],
+      "languages": {
+        "ruby": {
+          "ambiguous_global_edges": 0,
+          "use_edges_by_resolution": {
+            "SameFile": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "oracle-rust",
+      "corpus_commit": "edf4b8c77e6a417d9fdd51eefed39605f69148db",
+      "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+      "date": "2026-12-09",
+      "includes_commits": [
+        "d0552ae16cc969a98d2055bd90efba473306c278",
+        "12dbea1b41fa77041e60015241593e0af85a86ce",
+        "c741fb54d97577a1e035daf70d82138cbbd24897",
+        "f302675b4aec6cc0ffa870a0126c15585681835a",
+        "c06a3ca813aa7e6c81fdc084c4947df418192312",
+        "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+        "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+        "5a990463dd61464d9721dffc973acaae9f95c8e4"
+      ],
+      "languages": {
+        "rust": {
+          "ambiguous_global_edges": 0,
+          "use_edges_by_resolution": {
+            "SameFile": 4
+          }
+        }
+      }
+    },
+    {
+      "name": "oracle-scala",
+      "corpus_commit": "1fdb090f2e6242328672a9704dec511dd4111204",
+      "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+      "date": "2026-12-09",
+      "includes_commits": [
+        "d0552ae16cc969a98d2055bd90efba473306c278",
+        "12dbea1b41fa77041e60015241593e0af85a86ce",
+        "c741fb54d97577a1e035daf70d82138cbbd24897",
+        "f302675b4aec6cc0ffa870a0126c15585681835a",
+        "c06a3ca813aa7e6c81fdc084c4947df418192312",
+        "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+        "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+        "5a990463dd61464d9721dffc973acaae9f95c8e4"
+      ],
+      "languages": {
+        "scala": {
+          "ambiguous_global_edges": 0,
+          "use_edges_by_resolution": {
+            "SameFile": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "oracle-swift",
+      "corpus_commit": "4ca177921b87f5aa29b59600ec206aeb7c30f701",
+      "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+      "date": "2026-12-09",
+      "includes_commits": [
+        "d0552ae16cc969a98d2055bd90efba473306c278",
+        "12dbea1b41fa77041e60015241593e0af85a86ce",
+        "c741fb54d97577a1e035daf70d82138cbbd24897",
+        "f302675b4aec6cc0ffa870a0126c15585681835a",
+        "c06a3ca813aa7e6c81fdc084c4947df418192312",
+        "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+        "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+        "5a990463dd61464d9721dffc973acaae9f95c8e4"
+      ],
+      "languages": {
+        "swift": {
+          "ambiguous_global_edges": 0,
+          "use_edges_by_resolution": {
+            "SameFile": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "oracle-typescript",
+      "corpus_commit": "6371d28977e68586ea117fa6f0510aff9c172880",
+      "devmap_commit": "e76650f3ee4ec5f743d53d731210356e03523c91",
+      "date": "2026-12-09",
+      "includes_commits": [
+        "d0552ae16cc969a98d2055bd90efba473306c278",
+        "12dbea1b41fa77041e60015241593e0af85a86ce",
+        "c741fb54d97577a1e035daf70d82138cbbd24897",
+        "f302675b4aec6cc0ffa870a0126c15585681835a",
+        "c06a3ca813aa7e6c81fdc084c4947df418192312",
+        "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+        "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+        "5a990463dd61464d9721dffc973acaae9f95c8e4"
+      ],
+      "languages": {
+        "typescript": {
+          "ambiguous_global_edges": 0,
+          "use_edges_by_resolution": {
+            "SameFile": 1
+          }
+        }
+      }
     }
   ],
-  "open_gates": [
-    "AcademiaTrack: no label-free measurement at the pinned commit be7e844207ca4dd8a06a21706eac26100d937c74",
-    "AcademiaTrack: rust: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
-    "AcademiaTrack: rust: AmbiguousGlobal edges are unmeasured (no label-free measurement), so the =0 gate cannot pass",
-    "AcademiaTrack: rust: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
-    "AcademiaTrack: rust: confident edge precision is unmeasured (no labels), so it cannot pass",
-    "AcademiaTrack: rust: honest-miss rate is unmeasured (no labels), so it cannot pass",
-    "AcademiaTrack: rust: recall[free_self] card target 0.950 is unmeasured (no labels), so it cannot pass",
-    "AcademiaTrack: rust: recall[free_self] is unmeasured (no labels), so it cannot pass",
-    "AcademiaTrack: rust: recall[non_self] card target 0.750 is unmeasured (no labels), so it cannot pass",
-    "AcademiaTrack: rust: recall[non_self] is unmeasured (no labels), so it cannot pass",
-    "AcademiaTrack: typescript: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
-    "AcademiaTrack: typescript: AmbiguousGlobal edges are unmeasured (no label-free measurement), so the =0 gate cannot pass",
-    "AcademiaTrack: typescript: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
-    "AcademiaTrack: typescript: confident edge precision is unmeasured (no labels), so it cannot pass",
-    "AcademiaTrack: typescript: honest-miss rate is unmeasured (no labels), so it cannot pass",
-    "AcademiaTrack: typescript: recall card target 0.850 is unmeasured (no labels), so it cannot pass",
-    "AcademiaTrack: typescript: recall is unmeasured (no labels), so it cannot pass",
-    "Chronicle: kotlin: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
-    "Chronicle: kotlin: AmbiguousGlobal edges are unmeasured (no label-free measurement), so the =0 gate cannot pass",
-    "Chronicle: kotlin: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
-    "Chronicle: kotlin: confident edge precision is unmeasured (no labels), so it cannot pass",
-    "Chronicle: kotlin: honest-miss rate is unmeasured (no labels), so it cannot pass",
-    "Chronicle: kotlin: recall card target 0.850 is unmeasured (no labels), so it cannot pass",
-    "Chronicle: kotlin: recall is unmeasured (no labels), so it cannot pass",
-    "Chronicle: no label-free measurement at the pinned commit fa784171b5ce01e52f6558941b3ca5c80c33f406",
-    "Chronicle: rust: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
-    "Chronicle: rust: AmbiguousGlobal edges are unmeasured (no label-free measurement), so the =0 gate cannot pass",
-    "Chronicle: rust: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
-    "Chronicle: rust: confident edge precision is unmeasured (no labels), so it cannot pass",
-    "Chronicle: rust: honest-miss rate is unmeasured (no labels), so it cannot pass",
-    "Chronicle: rust: recall[free_self] card target 0.950 is unmeasured (no labels), so it cannot pass",
-    "Chronicle: rust: recall[free_self] is unmeasured (no labels), so it cannot pass",
-    "Chronicle: rust: recall[non_self] card target 0.750 is unmeasured (no labels), so it cannot pass",
-    "Chronicle: rust: recall[non_self] is unmeasured (no labels), so it cannot pass",
-    "Chronicle: typescript: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
-    "Chronicle: typescript: AmbiguousGlobal edges are unmeasured (no label-free measurement), so the =0 gate cannot pass",
-    "Chronicle: typescript: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
-    "Chronicle: typescript: confident edge precision is unmeasured (no labels), so it cannot pass",
-    "Chronicle: typescript: honest-miss rate is unmeasured (no labels), so it cannot pass",
-    "Chronicle: typescript: recall card target 0.850 is unmeasured (no labels), so it cannot pass",
-    "Chronicle: typescript: recall is unmeasured (no labels), so it cannot pass",
-    "ChronosFlow: kotlin: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
-    "ChronosFlow: swift: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
-    "ChronosFlow: swift: recall 0.892 is below the card target 0.900",
-    "DevPrism: no label-free measurement at the pinned commit af20d777393e95127404b5611275f67e9f81f130",
-    "DevPrism: rust: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
-    "DevPrism: rust: AmbiguousGlobal edges are unmeasured (no label-free measurement), so the =0 gate cannot pass",
-    "DevPrism: rust: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
-    "DevPrism: rust: confident edge precision is unmeasured (no labels), so it cannot pass",
-    "DevPrism: rust: honest-miss rate is unmeasured (no labels), so it cannot pass",
-    "DevPrism: rust: recall[free_self] card target 0.950 is unmeasured (no labels), so it cannot pass",
-    "DevPrism: rust: recall[free_self] is unmeasured (no labels), so it cannot pass",
-    "DevPrism: rust: recall[non_self] card target 0.750 is unmeasured (no labels), so it cannot pass",
-    "DevPrism: rust: recall[non_self] is unmeasured (no labels), so it cannot pass",
-    "DevPrism: typescript: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
-    "DevPrism: typescript: AmbiguousGlobal edges are unmeasured (no label-free measurement), so the =0 gate cannot pass",
-    "DevPrism: typescript: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
-    "DevPrism: typescript: confident edge precision is unmeasured (no labels), so it cannot pass",
-    "DevPrism: typescript: honest-miss rate is unmeasured (no labels), so it cannot pass",
-    "DevPrism: typescript: recall card target 0.850 is unmeasured (no labels), so it cannot pass",
-    "DevPrism: typescript: recall is unmeasured (no labels), so it cannot pass",
-    "DevType: swift: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
-    "DevType: swift: UniqueGlobal precision 0.914 is below 0.950",
-    "GitPulse: rust: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
-    "GitPulse: rust: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
-    "GitPulse: rust: confident edge precision is unmeasured (no labels), so it cannot pass",
-    "GitPulse: rust: honest-miss rate is unmeasured (no labels), so it cannot pass",
-    "GitPulse: rust: recall[free_self] card target 0.950 is unmeasured (no labels), so it cannot pass",
-    "GitPulse: rust: recall[free_self] is unmeasured (no labels), so it cannot pass",
-    "GitPulse: rust: recall[non_self] card target 0.750 is unmeasured (no labels), so it cannot pass",
-    "GitPulse: rust: recall[non_self] is unmeasured (no labels), so it cannot pass",
-    "Lappi-decision: python: UniqueGlobal precision 0.042 is below 0.950",
-    "Lappi-decision: python: confident edge precision 0.858 does not meet the absolute floor 0.950",
-    "LiquiTask: go: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
-    "LiquiTask: go: AmbiguousGlobal edges are unmeasured (no label-free measurement), so the =0 gate cannot pass",
-    "LiquiTask: go: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
-    "LiquiTask: go: confident edge precision is unmeasured (no labels), so it cannot pass",
-    "LiquiTask: go: honest-miss rate is unmeasured (no labels), so it cannot pass",
-    "LiquiTask: go: recall card target 0.950 is unmeasured (no labels), so it cannot pass",
-    "LiquiTask: go: recall is unmeasured (no labels), so it cannot pass",
-    "LiquiTask: no label-free measurement at the pinned commit fd2015e99d7bf415fe9f5922c6a9426885b91bde",
-    "LiquiTask: rust: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
-    "LiquiTask: rust: AmbiguousGlobal edges are unmeasured (no label-free measurement), so the =0 gate cannot pass",
-    "LiquiTask: rust: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
-    "LiquiTask: rust: confident edge precision is unmeasured (no labels), so it cannot pass",
-    "LiquiTask: rust: honest-miss rate is unmeasured (no labels), so it cannot pass",
-    "LiquiTask: rust: recall[free_self] card target 0.950 is unmeasured (no labels), so it cannot pass",
-    "LiquiTask: rust: recall[free_self] is unmeasured (no labels), so it cannot pass",
-    "LiquiTask: rust: recall[non_self] card target 0.750 is unmeasured (no labels), so it cannot pass",
-    "LiquiTask: rust: recall[non_self] is unmeasured (no labels), so it cannot pass",
-    "LiquiTask: typescript: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
-    "LiquiTask: typescript: AmbiguousGlobal edges are unmeasured (no label-free measurement), so the =0 gate cannot pass",
-    "LiquiTask: typescript: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
-    "LiquiTask: typescript: confident edge precision is unmeasured (no labels), so it cannot pass",
-    "LiquiTask: typescript: honest-miss rate is unmeasured (no labels), so it cannot pass",
-    "LiquiTask: typescript: recall card target 0.850 is unmeasured (no labels), so it cannot pass",
-    "LiquiTask: typescript: recall is unmeasured (no labels), so it cannot pass",
-    "SalEdge: no label-free measurement at the pinned commit 3eafbd4c26bf0e38217b8ae33a8e12dbab336e36",
-    "SalEdge: rust: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
-    "SalEdge: rust: AmbiguousGlobal edges are unmeasured (no label-free measurement), so the =0 gate cannot pass",
-    "SalEdge: rust: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
-    "SalEdge: rust: confident edge precision is unmeasured (no labels), so it cannot pass",
-    "SalEdge: rust: honest-miss rate is unmeasured (no labels), so it cannot pass",
-    "SalEdge: rust: recall[free_self] card target 0.950 is unmeasured (no labels), so it cannot pass",
-    "SalEdge: rust: recall[free_self] is unmeasured (no labels), so it cannot pass",
-    "SalEdge: rust: recall[non_self] card target 0.750 is unmeasured (no labels), so it cannot pass",
-    "SalEdge: rust: recall[non_self] is unmeasured (no labels), so it cannot pass",
-    "SalEdge: typescript: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
-    "SalEdge: typescript: AmbiguousGlobal edges are unmeasured (no label-free measurement), so the =0 gate cannot pass",
-    "SalEdge: typescript: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
-    "SalEdge: typescript: confident edge precision is unmeasured (no labels), so it cannot pass",
-    "SalEdge: typescript: honest-miss rate is unmeasured (no labels), so it cannot pass",
-    "SalEdge: typescript: recall card target 0.850 is unmeasured (no labels), so it cannot pass",
-    "SalEdge: typescript: recall is unmeasured (no labels), so it cannot pass",
-    "zstd-jni: c: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
-    "zstd-jni: c: AmbiguousGlobal edges are unmeasured (no label-free measurement), so the =0 gate cannot pass",
-    "zstd-jni: c: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
-    "zstd-jni: c: confident edge precision is unmeasured (no labels), so it cannot pass",
-    "zstd-jni: c: corpora.json sets no recall for c, so it is ungated",
-    "zstd-jni: c: honest-miss rate is unmeasured (no labels), so it cannot pass",
-    "zstd-jni: java: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
-    "zstd-jni: java: AmbiguousGlobal edges are unmeasured (no label-free measurement), so the =0 gate cannot pass",
-    "zstd-jni: java: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
-    "zstd-jni: java: confident edge precision is unmeasured (no labels), so it cannot pass",
-    "zstd-jni: java: corpora.json sets no recall for java, so it is ungated",
-    "zstd-jni: java: honest-miss rate is unmeasured (no labels), so it cannot pass",
-    "zstd-jni: no label-free measurement at the pinned commit b753d79b75a3e4825dbce8e1636afdfc1508967f"
-  ],
+  "open_gates": [],
   "schema": 1,
   "superseded": [
     {
@@ -3224,7 +4330,7 @@
             "devmap_commit": "bcba2d60c0f7a4839ff0ca0a8f1d3a6643bf5add",
             "honest_miss": {
               "absent": 12,
-              "rate": 1.0,
+              "rate": 1,
               "recorded": 12
             },
             "labelled_rows": [],
@@ -3237,12 +4343,12 @@
                 },
                 "chained": {
                   "correct": 0,
-                  "rate": 0.0,
+                  "rate": 0,
                   "total": 2
                 },
                 "constructor": {
                   "correct": 10,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 10
                 },
                 "module_qualified": {
@@ -3252,12 +4358,12 @@
                 },
                 "other": {
                   "correct": 0,
-                  "rate": 0.0,
+                  "rate": 0,
                   "total": 2
                 },
                 "self_method": {
                   "correct": 20,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 20
                 },
                 "typed_receiver": {
@@ -3380,7 +4486,7 @@
             "devmap_commit": "bcba2d60c0f7a4839ff0ca0a8f1d3a6643bf5add",
             "honest_miss": {
               "absent": 13,
-              "rate": 1.0,
+              "rate": 1,
               "recorded": 13
             },
             "labelled_rows": [
@@ -3448,12 +4554,12 @@
                 },
                 "chained": {
                   "correct": 0,
-                  "rate": 0.0,
+                  "rate": 0,
                   "total": 1
                 },
                 "constructor": {
                   "correct": 52,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 52
                 },
                 "module_qualified": {
@@ -3463,17 +4569,17 @@
                 },
                 "other": {
                   "correct": 0,
-                  "rate": 0.0,
+                  "rate": 0,
                   "total": 1
                 },
                 "self_method": {
                   "correct": 1,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 1
                 },
                 "super": {
                   "correct": 1,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 1
                 },
                 "typed_receiver": {
@@ -3504,7 +4610,7 @@
             "devmap_commit": "bcba2d60c0f7a4839ff0ca0a8f1d3a6643bf5add",
             "honest_miss": {
               "absent": 7,
-              "rate": 1.0,
+              "rate": 1,
               "recorded": 7
             },
             "labelled_rows": [],
@@ -3517,12 +4623,12 @@
                 },
                 "chained": {
                   "correct": 0,
-                  "rate": 0.0,
+                  "rate": 0,
                   "total": 1
                 },
                 "constructor": {
                   "correct": 7,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 7
                 },
                 "module_qualified": {
@@ -3532,17 +4638,17 @@
                 },
                 "other": {
                   "correct": 0,
-                  "rate": 0.0,
+                  "rate": 0,
                   "total": 4
                 },
                 "self_method": {
                   "correct": 24,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 24
                 },
                 "typed_receiver": {
                   "correct": 2,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 2
                 }
               },
@@ -3629,7 +4735,7 @@
             "devmap_commit": "4d6c2053c93c4e974ad42c60ecd94ca835b3c04b",
             "honest_miss": {
               "absent": 25,
-              "rate": 1.0,
+              "rate": 1,
               "recorded": 25
             },
             "labelled_rows": [],
@@ -3647,7 +4753,7 @@
                 },
                 "constructor": {
                   "correct": 22,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 22
                 },
                 "module_qualified": {
@@ -3657,7 +4763,7 @@
                 },
                 "other": {
                   "correct": 0,
-                  "rate": 0.0,
+                  "rate": 0,
                   "total": 6
                 },
                 "self_method": {
@@ -3785,7 +4891,7 @@
             "devmap_commit": "4d6c2053c93c4e974ad42c60ecd94ca835b3c04b",
             "honest_miss": {
               "absent": 13,
-              "rate": 1.0,
+              "rate": 1,
               "recorded": 13
             },
             "labelled_rows": [
@@ -3853,12 +4959,12 @@
                 },
                 "chained": {
                   "correct": 0,
-                  "rate": 0.0,
+                  "rate": 0,
                   "total": 1
                 },
                 "constructor": {
                   "correct": 52,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 52
                 },
                 "module_qualified": {
@@ -3868,17 +4974,17 @@
                 },
                 "other": {
                   "correct": 0,
-                  "rate": 0.0,
+                  "rate": 0,
                   "total": 1
                 },
                 "self_method": {
                   "correct": 1,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 1
                 },
                 "super": {
                   "correct": 1,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 1
                 },
                 "typed_receiver": {
@@ -3909,7 +5015,7 @@
             "devmap_commit": "4d6c2053c93c4e974ad42c60ecd94ca835b3c04b",
             "honest_miss": {
               "absent": 36,
-              "rate": 1.0,
+              "rate": 1,
               "recorded": 36
             },
             "labelled_rows": [],
@@ -3922,12 +5028,12 @@
                 },
                 "chained": {
                   "correct": 0,
-                  "rate": 0.0,
+                  "rate": 0,
                   "total": 1
                 },
                 "constructor": {
                   "correct": 32,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 32
                 },
                 "module_qualified": {
@@ -3937,12 +5043,12 @@
                 },
                 "other": {
                   "correct": 0,
-                  "rate": 0.0,
+                  "rate": 0,
                   "total": 23
                 },
                 "self_method": {
                   "correct": 48,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 48
                 },
                 "typed_receiver": {
@@ -4034,7 +5140,7 @@
             "devmap_commit": "735e210eeb29a1d8bd94908268fc823808de806e",
             "honest_miss": {
               "absent": 22,
-              "rate": 1.0,
+              "rate": 1,
               "recorded": 22
             },
             "labelled_rows": [],
@@ -4052,7 +5158,7 @@
                 },
                 "constructor": {
                   "correct": 22,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 22
                 },
                 "module_qualified": {
@@ -4191,7 +5297,7 @@
             "devmap_commit": "735e210eeb29a1d8bd94908268fc823808de806e",
             "honest_miss": {
               "absent": 13,
-              "rate": 1.0,
+              "rate": 1,
               "recorded": 13
             },
             "labelled_rows": [
@@ -4259,12 +5365,12 @@
                 },
                 "chained": {
                   "correct": 0,
-                  "rate": 0.0,
+                  "rate": 0,
                   "total": 1
                 },
                 "constructor": {
                   "correct": 52,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 52
                 },
                 "module_qualified": {
@@ -4274,17 +5380,17 @@
                 },
                 "other": {
                   "correct": 0,
-                  "rate": 0.0,
+                  "rate": 0,
                   "total": 1
                 },
                 "self_method": {
                   "correct": 1,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 1
                 },
                 "super": {
                   "correct": 1,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 1
                 },
                 "typed_receiver": {
@@ -4315,7 +5421,7 @@
             "devmap_commit": "735e210eeb29a1d8bd94908268fc823808de806e",
             "honest_miss": {
               "absent": 31,
-              "rate": 1.0,
+              "rate": 1,
               "recorded": 31
             },
             "labelled_rows": [],
@@ -4328,12 +5434,12 @@
                 },
                 "chained": {
                   "correct": 0,
-                  "rate": 0.0,
+                  "rate": 0,
                   "total": 1
                 },
                 "constructor": {
                   "correct": 32,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 32
                 },
                 "module_qualified": {
@@ -4348,7 +5454,7 @@
                 },
                 "self_method": {
                   "correct": 48,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 48
                 },
                 "typed_receiver": {
@@ -4507,7 +5613,7 @@
                 },
                 "constructor": {
                   "correct": 40,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 40
                 },
                 "module_qualified": {
@@ -4674,17 +5780,17 @@
                 },
                 "composite binding": {
                   "correct": 1414,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 1414
                 },
                 "composite literal": {
                   "correct": 160,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 160
                 },
                 "copy binding": {
                   "correct": 52,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 52
                 },
                 "element": {
@@ -4694,7 +5800,7 @@
                 },
                 "element binding": {
                   "correct": 47,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 47
                 },
                 "field": {
@@ -4704,12 +5810,12 @@
                 },
                 "func value": {
                   "correct": 309,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 309
                 },
                 "generic type": {
                   "correct": 94,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 94
                 },
                 "interface dispatch": {
@@ -4719,7 +5825,7 @@
                 },
                 "method expression": {
                   "correct": 0,
-                  "rate": 0.0,
+                  "rate": 0,
                   "total": 1
                 },
                 "method value": {
@@ -4739,22 +5845,22 @@
                 },
                 "other binding": {
                   "correct": 4,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 4
                 },
                 "other receiver": {
                   "correct": 12,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 12
                 },
                 "own receiver": {
                   "correct": 2168,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 2168
                 },
                 "package var": {
                   "correct": 209,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 209
                 },
                 "package-qualified": {
@@ -4764,12 +5870,12 @@
                 },
                 "param receiver": {
                   "correct": 1125,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 1125
                 },
                 "promoted": {
                   "correct": 151,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 151
                 },
                 "range var": {
@@ -4779,17 +5885,17 @@
                 },
                 "type assertion": {
                   "correct": 1,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 1
                 },
                 "var x T": {
                   "correct": 260,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 260
                 },
                 "var x pkg.T": {
                   "correct": 17,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 17
                 }
               },
@@ -4828,7 +5934,7 @@
                 },
                 "constructor": {
                   "correct": 40,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 40
                 },
                 "module_qualified": {
@@ -4971,7 +6077,7 @@
             "devmap_commit": "44a48c05f3c2f6a09171e4a492babeb55cc441a0",
             "honest_miss": {
               "absent": 83,
-              "rate": 1.0,
+              "rate": 1,
               "recorded": 83,
               "silent": 0,
               "wrongly_bound": 0
@@ -4985,12 +6091,12 @@
               },
               "heritage": {
                 "correct": 82,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 82
               },
               "routes": {
                 "correct": 97,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 97
               }
             },
@@ -4998,7 +6104,7 @@
               "by_construct": {
                 "bare same-package": {
                   "correct": 41622,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 41622
                 },
                 "call-result binding": {
@@ -5013,17 +6119,17 @@
                 },
                 "composite binding": {
                   "correct": 1414,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 1414
                 },
                 "composite literal": {
                   "correct": 160,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 160
                 },
                 "copy binding": {
                   "correct": 52,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 52
                 },
                 "element": {
@@ -5033,7 +6139,7 @@
                 },
                 "element binding": {
                   "correct": 47,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 47
                 },
                 "field": {
@@ -5043,12 +6149,12 @@
                 },
                 "func value": {
                   "correct": 309,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 309
                 },
                 "generic type": {
                   "correct": 94,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 94
                 },
                 "interface dispatch": {
@@ -5058,7 +6164,7 @@
                 },
                 "method expression": {
                   "correct": 0,
-                  "rate": 0.0,
+                  "rate": 0,
                   "total": 1
                 },
                 "method value": {
@@ -5078,22 +6184,22 @@
                 },
                 "other binding": {
                   "correct": 4,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 4
                 },
                 "other receiver": {
                   "correct": 12,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 12
                 },
                 "own receiver": {
                   "correct": 2168,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 2168
                 },
                 "package var": {
                   "correct": 209,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 209
                 },
                 "package-qualified": {
@@ -5103,12 +6209,12 @@
                 },
                 "param receiver": {
                   "correct": 1125,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 1125
                 },
                 "promoted": {
                   "correct": 151,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 151
                 },
                 "range var": {
@@ -5118,17 +6224,17 @@
                 },
                 "type assertion": {
                   "correct": 1,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 1
                 },
                 "var x T": {
                   "correct": 260,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 260
                 },
                 "var x pkg.T": {
                   "correct": 17,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 17
                 }
               },
@@ -5138,7 +6244,7 @@
             },
             "unique_global_precision": {
               "correct": 67,
-              "rate": 1.0,
+              "rate": 1,
               "total": 67
             },
             "unsure": 0
@@ -5167,7 +6273,7 @@
                 },
                 "constructor": {
                   "correct": 40,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 40
                 },
                 "module_qualified": {
@@ -5318,7 +6424,7 @@
             "devmap_commit": "3e2c6983c904da37c67b9c59b52a36b422beda61",
             "honest_miss": {
               "absent": 83,
-              "rate": 1.0,
+              "rate": 1,
               "recorded": 83,
               "silent": 0,
               "wrongly_bound": 0
@@ -5332,12 +6438,12 @@
               },
               "heritage": {
                 "correct": 85,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 85
               },
               "routes": {
                 "correct": 179,
-                "rate": 1.0,
+                "rate": 1,
                 "total": 179
               }
             },
@@ -5345,7 +6451,7 @@
               "by_construct": {
                 "bare same-package": {
                   "correct": 41622,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 41622
                 },
                 "call-result binding": {
@@ -5360,17 +6466,17 @@
                 },
                 "composite binding": {
                   "correct": 1414,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 1414
                 },
                 "composite literal": {
                   "correct": 160,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 160
                 },
                 "copy binding": {
                   "correct": 52,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 52
                 },
                 "element": {
@@ -5380,7 +6486,7 @@
                 },
                 "element binding": {
                   "correct": 47,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 47
                 },
                 "field": {
@@ -5390,12 +6496,12 @@
                 },
                 "func value": {
                   "correct": 309,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 309
                 },
                 "generic type": {
                   "correct": 94,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 94
                 },
                 "interface dispatch": {
@@ -5405,7 +6511,7 @@
                 },
                 "method expression": {
                   "correct": 0,
-                  "rate": 0.0,
+                  "rate": 0,
                   "total": 1
                 },
                 "method value": {
@@ -5425,22 +6531,22 @@
                 },
                 "other binding": {
                   "correct": 4,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 4
                 },
                 "other receiver": {
                   "correct": 12,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 12
                 },
                 "own receiver": {
                   "correct": 2168,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 2168
                 },
                 "package var": {
                   "correct": 209,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 209
                 },
                 "package-qualified": {
@@ -5450,12 +6556,12 @@
                 },
                 "param receiver": {
                   "correct": 1125,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 1125
                 },
                 "promoted": {
                   "correct": 151,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 151
                 },
                 "range var": {
@@ -5465,17 +6571,17 @@
                 },
                 "type assertion": {
                   "correct": 1,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 1
                 },
                 "var x T": {
                   "correct": 260,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 260
                 },
                 "var x pkg.T": {
                   "correct": 17,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 17
                 }
               },
@@ -5499,7 +6605,7 @@
             },
             "unique_global_precision": {
               "correct": 67,
-              "rate": 1.0,
+              "rate": 1,
               "total": 67
             },
             "unsure": 0
@@ -5560,7 +6666,7 @@
                 },
                 "constructor": {
                   "correct": 183,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 183
                 },
                 "jsx": {
@@ -5570,17 +6676,17 @@
                 },
                 "module_qualified": {
                   "correct": 64,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 64
                 },
                 "self_method": {
                   "correct": 231,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 231
                 },
                 "static": {
                   "correct": 1,
-                  "rate": 1.0,
+                  "rate": 1,
                   "total": 1
                 },
                 "typed_receiver": {
@@ -5601,7 +6707,7 @@
             "site_recall": null,
             "unique_global_precision": {
               "correct": 0,
-              "rate": 0.0,
+              "rate": 0,
               "total": 6
             },
             "unsure": 0

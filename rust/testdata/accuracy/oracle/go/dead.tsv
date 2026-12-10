@@ -1,0 +1,3 @@
+live	main.go::helper
+truly_dead	main.go::deadHelper
+exempt	main.go::main
