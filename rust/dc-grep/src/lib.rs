@@ -65,11 +65,17 @@ use unicode_normalization::UnicodeNormalization;
 mod git;
 mod index;
 mod lexical;
-pub use index::{IndexRequest, IndexResponse, LeftOut, SearchIndex, build_index};
+pub use index::{CACHE_SCHEMA, IndexRequest, IndexResponse, LeftOut, SearchIndex, build_index};
 pub use lexical::{
     RankedHit, RankedRequest, RankedResponse, ranked_engines, ranked_search, ranked_vocabularies,
     wordpiece_ids,
 };
+
+/// On-disk lexical inverted index schema version (`lexical::store::SCHEMA`).
+pub const LEXICAL_STORE_SCHEMA: u32 = lexical::store::SCHEMA;
+
+/// Producer-encoded lexical payload schema version (`lexical::ingest::ENCODED_SCHEMA`).
+pub const LEXICAL_ENCODED_SCHEMA: u32 = lexical::ingest::ENCODED_SCHEMA;
 
 /// The wire schema this crate speaks. The Go client refuses a binary that
 /// answers with a different one rather than decoding through the wrong shape.

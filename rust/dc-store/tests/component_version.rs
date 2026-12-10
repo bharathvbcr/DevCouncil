@@ -18,8 +18,9 @@ use std::process::Command;
 #[test]
 fn version_flag_reports_this_build() {
     let want = format!(
-        "{{\"ok\":true,\"id\":\"dcstore\",\"component\":\"dc-store\",\"version\":\"{}\",\"workbench_schema\":{}}}",
+        "{{\"ok\":true,\"id\":\"dcstore\",\"component\":\"dc-store\",\"version\":\"{}\",\"schema_version\":{},\"workbench_schema\":{}}}",
         env!("CARGO_PKG_VERSION"),
+        dc_store::SCHEMA_VERSION,
         dc_store::workbench::WORKBENCH_SCHEMA
     );
     for flag in ["--version", "-V", "-v", "version"] {

@@ -34,7 +34,7 @@ use crate::{DEFAULT_MAX_FILE_BYTES, build_walker, open_for_search, resolve_roots
 // Bumped to 4 with `lexical::store::SCHEMA`, which gained the coverage fields
 // `rank` reports. The pointer is checked first, so a cache written by the
 // previous build is refused here with the remedy, not by `Reader::open`.
-const CACHE_SCHEMA: u32 = 4;
+pub const CACHE_SCHEMA: u32 = 4;
 
 // The slot's number must never fall behind the ranked index's.
 //
