@@ -603,12 +603,12 @@ fn blast_change_inner<G: CodeGraph>(
     // with an empty `files` list, reporting that a change which demonstrably
     // touched a file had touched none. The roll-up is below every branch now,
     // so there is no second path for it to be forgotten on.
-    let (reached, walk_incomplete) = if seed_names.is_empty() {
-        (Vec::new(), false)
+    let (reached, impact_completeness) = if seed_names.is_empty() {
+        (Vec::new(), crate::WalkCompleteness::complete())
     } else {
         graph.impacted(&seed_names, depth)
     };
-    if walk_incomplete {
+    if impact_completeness.capped {
         unavailable.push(Unavailable::ImpactIncomplete {
             depth,
             reached: reached.len(),
@@ -619,13 +619,33 @@ fn blast_change_inner<G: CodeGraph>(
     let files = roll_up_files(&impacted, &ordered, &changed_paths);
     let mut modules = roll_up_modules(&files);
 
-    let (tests, tests_incomplete) = if seed_names.is_empty() {
-        (Vec::new(), false)
+    let (tests, tests_completeness) = if seed_names.is_empty() {
+        (Vec::new(), crate::WalkCompleteness::complete())
     } else {
         graph.affected_tests(&seed_names, depth)
     };
-    if tests_incomplete {
+    if tests_completeness.capped {
         unavailable.push(Unavailable::AffectedTestsIncomplete { found: tests.len() });
+    }
+
+    let mut combined_gaps = impact_completeness.clone();
+    combined_gaps.merge(tests_completeness.clone());
+    if !combined_gaps.resolution_unavailable.is_empty() {
+        unavailable.push(Unavailable::GraphResolutionUnavailable {
+            reason: combined_gaps.resolution_unavailable.join("; "),
+        });
+    }
+    let mut coverage_reasons = combined_gaps.graph_gaps;
+    if !combined_gaps.unmatched_targets.is_empty() {
+        let count = combined_gaps.unmatched_targets.len();
+        coverage_reasons.push(format!(
+            "{count} walk target(s) matched no indexed symbol"
+        ));
+    }
+    if !coverage_reasons.is_empty() {
+        unavailable.push(Unavailable::GraphCoverageGap {
+            reason: coverage_reasons.join("; "),
+        });
     }
 
     annotate_test_signals(
@@ -633,7 +653,7 @@ fn blast_change_inner<G: CodeGraph>(
         &ordered,
         &tests,
         &change.files,
-        tests_incomplete,
+        !tests_completeness.is_complete(),
     );
 
     // An analysis that ran out of budget does not start another read; the

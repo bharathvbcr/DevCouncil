@@ -250,14 +250,22 @@ impl CodeGraph for SharedGraph {
             basis,
         )
     }
-    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, bool) {
-        (Vec::new(), false)
+    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, dc_regress::WalkCompleteness) {
+        (Vec::new(), dc_regress::WalkCompleteness::complete())
     }
-    fn impacted(&self, _seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, bool) {
-        (Vec::new(), false)
+    fn impacted(
+        &self,
+        _seeds: &[String],
+        _depth: u32,
+    ) -> (Vec<ConeEntry>, dc_regress::WalkCompleteness) {
+        (Vec::new(), dc_regress::WalkCompleteness::complete())
     }
-    fn affected_tests(&self, _seeds: &[String], _depth: u32) -> (Vec<AffectedTestFile>, bool) {
-        (Vec::new(), false)
+    fn affected_tests(
+        &self,
+        _seeds: &[String],
+        _depth: u32,
+    ) -> (Vec<AffectedTestFile>, dc_regress::WalkCompleteness) {
+        (Vec::new(), dc_regress::WalkCompleteness::complete())
     }
     fn resolve_symptom(&self, _symptom: &str) -> Vec<String> {
         Vec::new()
@@ -399,14 +407,22 @@ impl CodeGraph for EmptyGraph {
     fn symbols_in(&self, _file: &str) -> (Vec<GraphSymbol>, BlobIdentity) {
         (Vec::new(), BlobIdentity::Unknown)
     }
-    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, bool) {
-        (Vec::new(), false)
+    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, dc_regress::WalkCompleteness) {
+        (Vec::new(), dc_regress::WalkCompleteness::complete())
     }
-    fn impacted(&self, _seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, bool) {
-        (Vec::new(), false)
+    fn impacted(
+        &self,
+        _seeds: &[String],
+        _depth: u32,
+    ) -> (Vec<ConeEntry>, dc_regress::WalkCompleteness) {
+        (Vec::new(), dc_regress::WalkCompleteness::complete())
     }
-    fn affected_tests(&self, _seeds: &[String], _depth: u32) -> (Vec<AffectedTestFile>, bool) {
-        (Vec::new(), false)
+    fn affected_tests(
+        &self,
+        _seeds: &[String],
+        _depth: u32,
+    ) -> (Vec<AffectedTestFile>, dc_regress::WalkCompleteness) {
+        (Vec::new(), dc_regress::WalkCompleteness::complete())
     }
     fn resolve_symptom(&self, _symptom: &str) -> Vec<String> {
         Vec::new()

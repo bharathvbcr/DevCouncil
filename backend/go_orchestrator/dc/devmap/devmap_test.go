@@ -641,3 +641,55 @@ func TestTheNoStorePayloadIsUnavailableNotEmpty(t *testing.T) {
 		t.Fatalf("the payload decoded to %+v; a null generation must read as none", status)
 	}
 }
+
+func TestNeighborsSurfacesPerDirectionWalkIncompleteAndNote(t *testing.T) {
+	c := fake(t, map[string]string{
+		"status": healthyStatus,
+		"neighbors": `{"neighbors":[{` +
+			`"target":"pkg/a.go::Foo",` +
+			`"callers":{"items":[],"hidden":0,"note":"no direct callers","walk_incomplete":"call-blind start file"},` +
+			`"callees":{"items":[],"hidden":0,"note":"leaf function","walk_incomplete":"stopped at depth 2"}` +
+			`}]}`,
+	})
+	res, err := c.Neighbors(context.Background(), 2, "pkg/a.go::Foo")
+	if err != nil {
+		t.Fatalf("Neighbors failed: %v", err)
+	}
+	if res.Clean() {
+		t.Fatalf("expected Neighbors result to be degraded when walk_incomplete is set")
+	}
+	if !strings.Contains(res.Note, "pkg/a.go::Foo (callers): no direct callers") ||
+		!strings.Contains(res.Note, "pkg/a.go::Foo (callees): leaf function") {
+		t.Errorf("Note = %q, want both caller and callee notes", res.Note)
+	}
+	joined := strings.Join(res.Degraded, "\n")
+	if !strings.Contains(joined, "pkg/a.go::Foo (callers): call-blind start file") ||
+		!strings.Contains(joined, "pkg/a.go::Foo (callees): stopped at depth 2") {
+		t.Errorf("Degraded = %v, want both caller and callee walk_incomplete", res.Degraded)
+	}
+}
+
+func TestRunQueryDegradesWhenStatusReportsCoverageGaps(t *testing.T) {
+	statusWithGaps := `{"db_path":"x","generation_id":3,"node_count":1200,"edge_count":9000,` +
+		`"pending_count":0,"quarantined_count":0,"is_fresh":true,"degraded_reason":null,` +
+		`"coverage_gaps":{"parse_failed":{"count":2},"call_blind":{"count":1}}}`
+	c := fake(t, map[string]string{
+		"status": statusWithGaps,
+		"neighbors": `{"neighbors":[{` +
+			`"target":"pkg/a.go::Foo",` +
+			`"callers":{"items":[],"hidden":0},` +
+			`"callees":{"items":[],"hidden":0}` +
+			`}]}`,
+	})
+	res, err := c.Neighbors(context.Background(), 1, "pkg/a.go::Foo")
+	if err != nil {
+		t.Fatalf("Neighbors failed: %v", err)
+	}
+	if res.Clean() {
+		t.Fatalf("expected Clean() == false when Status.CoverageGaps is non-empty")
+	}
+	joined := strings.Join(res.Degraded, "\n")
+	if !strings.Contains(joined, "coverage gaps (call_blind, parse_failed)") {
+		t.Errorf("Degraded = %v, want deterministic coverage gaps entry", res.Degraded)
+	}
+}

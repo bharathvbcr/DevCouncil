@@ -113,15 +113,29 @@ impl CodeGraph for FakeGraph {
             self.basis.clone().unwrap_or(BlobIdentity::Unknown),
         )
     }
-    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, bool) {
-        (Vec::new(), false)
+    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, dc_regress::WalkCompleteness) {
+        (Vec::new(), dc_regress::WalkCompleteness::complete())
     }
-    fn impacted(&self, seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, bool) {
+    fn impacted(
+        &self,
+        seeds: &[String],
+        _depth: u32,
+    ) -> (Vec<ConeEntry>, dc_regress::WalkCompleteness) {
         self.seen_seeds.borrow_mut().extend(seeds.iter().cloned());
-        (self.inbound.clone(), self.inbound_incomplete)
+        (
+            self.inbound.clone(),
+            dc_regress::WalkCompleteness::from_capped(self.inbound_incomplete),
+        )
     }
-    fn affected_tests(&self, _seeds: &[String], _depth: u32) -> (Vec<AffectedTestFile>, bool) {
-        (self.tests.clone(), false)
+    fn affected_tests(
+        &self,
+        _seeds: &[String],
+        _depth: u32,
+    ) -> (Vec<AffectedTestFile>, dc_regress::WalkCompleteness) {
+        (
+            self.tests.clone(),
+            dc_regress::WalkCompleteness::complete(),
+        )
     }
     fn resolve_symptom(&self, _symptom: &str) -> Vec<String> {
         Vec::new()
@@ -193,7 +207,12 @@ fn fixture(label: &str) -> (PathBuf, String, FakeGraph) {
     (repo, head, graph)
 }
 
-fn run(repo: &Path, graph: &FakeGraph, change: &ChangeSet, head: &str) -> dc_regress::BlastReport {
+fn run<G: CodeGraph>(
+    repo: &Path,
+    graph: &G,
+    change: &ChangeSet,
+    head: &str,
+) -> dc_regress::BlastReport {
     blast_change_with_program(
         std::ffi::OsStr::new("git"),
         repo,
@@ -643,6 +662,93 @@ fn a_truncated_inbound_walk_makes_the_report_incomplete() {
         .unavailable
         .iter()
         .any(|u| matches!(u, dc_regress::Unavailable::ImpactIncomplete { .. })));
+    assert!(!report
+        .unavailable
+        .iter()
+        .any(|u| matches!(u, dc_regress::Unavailable::GraphCoverageGap { .. })));
+}
+
+#[test]
+fn typed_completeness_emits_graph_gap_and_resolution_unavailable_without_impact_incomplete() {
+    struct TypedGraph {
+        symbols: Vec<GraphSymbol>,
+        basis: BlobIdentity,
+        impact_completeness: dc_regress::WalkCompleteness,
+        tests_completeness: dc_regress::WalkCompleteness,
+    }
+    impl CodeGraph for TypedGraph {
+        fn symbols_in(&self, file: &str) -> (Vec<GraphSymbol>, BlobIdentity) {
+            (
+                self.symbols
+                    .iter()
+                    .filter(|s| s.file_path == file)
+                    .cloned()
+                    .collect(),
+                self.basis.clone(),
+            )
+        }
+        fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, dc_regress::WalkCompleteness) {
+            (Vec::new(), dc_regress::WalkCompleteness::complete())
+        }
+        fn impacted(
+            &self,
+            _seeds: &[String],
+            _depth: u32,
+        ) -> (Vec<ConeEntry>, dc_regress::WalkCompleteness) {
+            (Vec::new(), self.impact_completeness.clone())
+        }
+        fn affected_tests(
+            &self,
+            _seeds: &[String],
+            _depth: u32,
+        ) -> (Vec<AffectedTestFile>, dc_regress::WalkCompleteness) {
+            (Vec::new(), self.tests_completeness.clone())
+        }
+        fn resolve_symptom(&self, _symptom: &str) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    let (repo, head, _) = fixture("typed-completeness");
+    let graph = TypedGraph {
+        symbols: spans_for(SOURCE),
+        basis: blob_of(&repo, &head, "src/lib.rs"),
+        impact_completeness: dc_regress::WalkCompleteness {
+            capped: false,
+            graph_gaps: vec!["main.tf (`terraform`) is in a language with no call extractor".into()],
+            unmatched_targets: vec!["src/lib.rs::missing".into()],
+            resolution_unavailable: vec!["no persisted generation is available".into()],
+        },
+        tests_completeness: dc_regress::WalkCompleteness::complete(),
+    };
+    let report = run(&repo, &graph, &change_of("src/lib.rs", &[(4, 4)]), &head);
+    assert!(!report.complete);
+    assert!(
+        !report
+            .unavailable
+            .iter()
+            .any(|u| matches!(u, dc_regress::Unavailable::ImpactIncomplete { .. })),
+        "graph gaps without a cap must not emit ImpactIncomplete: {:?}",
+        report.unavailable
+    );
+    assert!(
+        report.unavailable.iter().any(|u| matches!(
+            u,
+            dc_regress::Unavailable::GraphCoverageGap { reason }
+                if reason.contains("no call extractor") && reason.contains("1 walk target(s)")
+        )),
+        "expected GraphCoverageGap: {:?}",
+        report.unavailable
+    );
+    assert!(
+        report.unavailable.iter().any(|u| matches!(
+            u,
+            dc_regress::Unavailable::GraphResolutionUnavailable { reason }
+                if reason.contains("no persisted generation")
+        )),
+        "expected GraphResolutionUnavailable: {:?}",
+        report.unavailable
+    );
 }
 
 /// Two runs over identical input must produce an identical report, or the

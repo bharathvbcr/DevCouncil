@@ -2398,6 +2398,10 @@ impl<'a> StoreQueryEngine<'a> {
         };
         if walk.seeds.is_empty() {
             walk.unresolved_seeds = true;
+            let call_blind =
+                self.call_blind_starts(targets.iter().filter_map(|t| query_file(t.trim())))?;
+            walk.coverage_gap =
+                devmap_analyze::combine_reasons(walk.coverage_gap.take(), call_blind.reason());
             return Ok(walk);
         }
 
@@ -2493,6 +2497,12 @@ impl<'a> StoreQueryEngine<'a> {
                     .flat_map(|band| band.members.iter().cloned()),
             )
             .collect();
+        let call_blind = self.call_blind_starts(
+            walk.seeds
+                .iter()
+                .map(|(_, file)| file.as_str())
+                .chain(walk.unmatched.iter().filter_map(|t| query_file(t.trim()))),
+        )?;
         let radius = self.radius_attribution_gap(
             index.generation(),
             index.analysis(),
@@ -2507,7 +2517,10 @@ impl<'a> StoreQueryEngine<'a> {
             RadiusSide::Callers,
             walk.coverage_gap.take(),
         )?;
-        walk.coverage_gap = devmap_analyze::combine_reasons(corpus, radius);
+        walk.coverage_gap = devmap_analyze::combine_reasons(
+            devmap_analyze::combine_reasons(corpus, radius),
+            call_blind.reason(),
+        );
         Ok(walk)
     }
 
@@ -4099,10 +4112,47 @@ impl<'a> StoreQueryEngine<'a> {
             } else {
                 self.store.callers_page(&at_risk, path, min_confidence)?
             };
-            let (caller_edges, total_unfiltered) = match page {
-                Some(page) => (page.callers, page.total_unfiltered),
-                None => (Vec::new(), 0),
+            let (generation, analysis, caller_edges, total_unfiltered) = match page {
+                Some(page) => (
+                    Some(page.generation),
+                    page.analysis,
+                    page.callers,
+                    page.total_unfiltered,
+                ),
+                None => (None, None, Vec::new(), 0),
             };
+            let call_blind = self.call_blind_starts(std::iter::once(path))?;
+            let reached: BTreeSet<(String, String)> = at_risk
+                .iter()
+                .map(|sym| (sym.clone(), path.to_string()))
+                .chain(
+                    caller_edges
+                        .iter()
+                        .map(|edge| (edge.source_symbol.clone(), edge.source_file.clone())),
+                )
+                .collect();
+            let status_gap = generation.and_then(|_| analysis_status_gap(analysis.as_ref()));
+            let radius_gap = if reached.is_empty() {
+                None
+            } else {
+                self.radius_attribution_gap(
+                    generation,
+                    analysis.as_ref(),
+                    &reached,
+                    RadiusSide::Callers,
+                )?
+            };
+            let corpus_gap = self.radius_corpus_gap(
+                generation,
+                analysis.as_ref(),
+                &reached,
+                RadiusSide::Callers,
+                status_gap,
+            )?;
+            let caller_gap = devmap_analyze::combine_reasons(
+                devmap_analyze::combine_reasons(corpus_gap, radius_gap),
+                call_blind.reason(),
+            );
             let callers: Vec<PreviewCaller> = caller_edges
                 .into_iter()
                 .map(|edge| PreviewCaller {
@@ -4152,6 +4202,11 @@ against nothing and no symbol can be reported as removed; this is not a clean de
                 ),
                 None => (true, degraded_reason),
             };
+            let degraded_reason =
+                devmap_analyze::combine_reasons(degraded_reason, caller_gap.clone());
+            let mut broken_callers =
+                budget_take(callers, token_budget, |_| PREVIEW_CALLER_TOKENS);
+            broken_callers.walk_incomplete = caller_gap;
 
             Ok(PreviewReport {
                 file_path: path.to_string(),
@@ -4163,7 +4218,7 @@ against nothing and no symbol can be reported as removed; this is not a clean de
                 symbols,
                 bodies_not_compared,
                 ambiguous_callers,
-                broken_callers: budget_take(callers, token_budget, |_| PREVIEW_CALLER_TOKENS),
+                broken_callers,
             })
         })
     }

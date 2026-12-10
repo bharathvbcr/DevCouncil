@@ -1441,9 +1441,11 @@ impl Store {
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
+        let analysis = Self::analysis_disclosure_in(&snapshot, generation)?;
         if names.is_empty() {
             return Ok(Some(CallersPage {
                 generation,
+                analysis,
                 callers: Vec::new(),
                 total_unfiltered: 0,
             }));
@@ -1454,6 +1456,7 @@ impl Store {
         };
         Ok(Some(CallersPage {
             generation,
+            analysis,
             callers: Self::callers_in(
                 &snapshot,
                 generation,
