@@ -134,41 +134,107 @@ fn doctor_report(
     Ok(report)
 }
 
-/// Whether the skill files `devmap skills install` wrote under `root` still
-/// match the five skills this binary embeds (`skills install --check`, read
-/// only). `None` when the repository has no `.devcouncil-skills.json` receipt,
-/// since nothing was installed to disagree; only layouts whose directory exists
-/// are compared, so a repository that installed one host's layout is not told
-/// the others are missing. A check that could not run is a warning, never
-/// silence: the receipt is per-workspace state and is not version-controlled.
+/// Whether every skill file recorded in `.devcouncil-skills.json` under `root`
+/// still matches its recorded SHA-256 digest and (for recorded DevMap skills)
+/// the skill bodies this binary embeds. `None` when the repository has no
+/// `.devcouncil-skills.json` receipt, since nothing was installed to disagree.
+/// A check that could not run is a warning, never silence: the receipt is
+/// per-workspace state and is not version-controlled.
 fn skills_receipt_warning(root: &Path) -> Option<String> {
-    let receipt_path = root.join(".devcouncil-skills.json");
-    if !receipt_path.is_file() {
-        return None;
+    match root.join(crate::skills::RECEIPT_REL).symlink_metadata() {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        _ => {}
     }
-    let destinations: Vec<&str> = crate::skills::DEFAULT_DESTINATIONS
-        .iter()
-        .copied()
-        .filter(|dest| root.join(dest).is_dir())
-        .collect();
-    if destinations.is_empty() {
-        return Some(
-            "skills receipt `.devcouncil-skills.json` exists, but none of the default skill \
-             directories (.claude/skills, .cursor/skills, .agents/skills) are present; run \
-             `devmap skills install` to reinstall them"
-                .to_string(),
-        );
-    }
-    match crate::skills::install_devmap_skills(root, &destinations, false, true) {
+    match crate::skills::verify_receipt(root) {
         Ok(report) if report.check_ok => None,
-        Ok(report) => Some(format!(
-            "{} installed skill file(s) are missing or differ from the skills this devmap \
-             embeds; run `devmap skills install` to refresh them",
-            report.differing.len()
-        )),
+        Ok(report) => {
+            let devmap_count = report.devmap_differing.len();
+            let other_count = report.other_differing.len();
+            let total = devmap_count + other_count;
+            let plugin_enabled = claude_plugin_provides_skills();
+            match (devmap_count > 0, other_count > 0) {
+                (true, false) => {
+                    let remedy = devmap_skills_remedy(&report.devmap_differing, plugin_enabled);
+                    Some(format!(
+                        "{devmap_count} installed DevMap skill file(s) are missing or differ from \
+                         the receipt or embedded skills; {remedy}"
+                    ))
+                }
+                (false, true) => Some(format!(
+                    "{other_count} installed DevCouncil skill file(s) are missing or differ from \
+                     the skills receipt; run `devcouncil skills scaffold` to refresh them"
+                )),
+                (true, true) => {
+                    let remedy = devmap_skills_remedy(&report.devmap_differing, plugin_enabled);
+                    Some(format!(
+                        "{total} installed skill file(s) ({devmap_count} DevMap, {other_count} \
+                         DevCouncil) are missing or differ from the skills receipt; {remedy}, and \
+                         run `devcouncil skills scaffold` to refresh DevCouncil skills"
+                    ))
+                }
+                (false, false) => None,
+            }
+        }
         Err(error) => Some(format!(
             "the skills receipt could not be checked against the installed skills: {error}"
         )),
+    }
+}
+
+fn claude_plugin_provides_skills() -> bool {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return false;
+    };
+    let install = crate::claude::claude_plugin_install(&home);
+    crate::integrate::claude_plugin_skills(&install).is_some()
+}
+
+fn receipt_skill_destination(relative: &str) -> Option<&str> {
+    let prefix = relative.strip_suffix("/SKILL.md")?;
+    let (dest, _) = prefix.rsplit_once('/')?;
+    (!dest.is_empty()).then_some(dest)
+}
+
+fn devmap_skills_remedy(devmap_differing: &[String], claude_plugin_enabled: bool) -> String {
+    let mut destinations = std::collections::BTreeSet::new();
+    for rel in devmap_differing {
+        if let Some(dest) = receipt_skill_destination(rel) {
+            destinations.insert(dest);
+        }
+    }
+    if claude_plugin_enabled {
+        let non_claude: Vec<&str> = destinations
+            .into_iter()
+            .filter(|dest| *dest != ".claude/skills")
+            .collect();
+        if non_claude.is_empty() {
+            "run `devmap integrate` (the enabled Claude plugin already ships DevMap skills; pass \
+             explicit non-Claude `--destination` flags to refresh other hosts)"
+                .to_string()
+        } else {
+            let flags = non_claude
+                .iter()
+                .map(|dest| format!("--destination {dest}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(
+                "run `devmap integrate` or `devmap skills install {flags}` to refresh non-Claude \
+                 skills without duplicating the enabled Claude plugin"
+            )
+        }
+    } else if !destinations.is_empty()
+        && destinations
+            .iter()
+            .any(|dest| !crate::skills::DEFAULT_DESTINATIONS.contains(dest))
+    {
+        let flags = destinations
+            .iter()
+            .map(|dest| format!("--destination {dest}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("run `devmap skills install {flags}` to refresh them")
+    } else {
+        "run `devmap skills install` to refresh them".to_string()
     }
 }
 

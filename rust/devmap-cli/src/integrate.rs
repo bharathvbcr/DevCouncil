@@ -2732,7 +2732,7 @@ fn claude_plugin_registration(install: &claude::ClaudePluginInstall) -> Option<P
 /// The same resolution as [`claude_plugin_registration`], so the skills and
 /// the server defer to the same copy. A loaded plugin missing any one skill is
 /// not a substitute: the project copy is installed then.
-fn claude_plugin_skills(install: &claude::ClaudePluginInstall) -> Option<PathBuf> {
+pub(crate) fn claude_plugin_skills(install: &claude::ClaudePluginInstall) -> Option<PathBuf> {
     if install.enabled != Some(true) {
         return None;
     }
