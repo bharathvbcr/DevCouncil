@@ -794,6 +794,7 @@ impl Resolver {
                                     site_binding,
                                     &class_type,
                                     &call.callee_name,
+                                    call.span.start_byte,
                                 )
                                 .filter(|_| !class_is_known);
                             // Swift: a method the type does not write is the one

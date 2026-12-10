@@ -187,7 +187,9 @@ impl Resolver {
         if let Some(chained) = self.swift_chained_receiver(file, scope, name, binding) {
             return Some(chained);
         }
-        if name.contains('.') && !name.contains("::") {
+        if name.contains('.')
+            && (!name.contains("::") || self.family_of_file(file) == Some(LangFamily::Rust))
+        {
             if let Some(chained) = self.resolve_chained_receiver_type(file, scope, name, binding) {
                 return Some(chained);
             }
@@ -246,7 +248,8 @@ impl Resolver {
         }
 
         if let Some(binding) = binding {
-            if let Some(from_facts) = Self::type_from_binding_facts(binding) {
+            let family = self.family_of_file(file);
+            if let Some(from_facts) = Self::type_from_binding_facts_for(family, binding) {
                 return Some(from_facts);
             }
             if let Some(from_header) = self.type_from_rust_header(file, scope, binding) {
@@ -305,7 +308,7 @@ impl Resolver {
                 .declared_types
                 .get(&format!("{file}:{scope}:{name}@type"))
             {
-                return Self::admissible_nominal_type(typed);
+                return Self::admissible_nominal_type_for(self.family_of_file(file), typed);
             }
             if self.scope_declares_local(file, scope, name) {
                 return None;
@@ -379,13 +382,23 @@ impl Resolver {
         binding: Option<&LocalBinding>,
         class_type: &str,
         method: &str,
+        site_pos: usize,
     ) -> Option<(&(String, String), String)> {
         let mut class_type = class_type.to_string();
         for _ in 0..=Self::RUST_DEREF_HOPS {
             let key = (family, class_type.clone(), method.to_string());
             if let Some(hits) = self.type_methods.get(&key) {
                 return self
-                    .receiver_type_method(ext, scope, receiver, binding, &class_type, hits)
+                    .receiver_type_method(
+                        ext,
+                        scope,
+                        receiver,
+                        binding,
+                        &class_type,
+                        method,
+                        site_pos,
+                        hits,
+                    )
                     .map(|hit| (hit, class_type));
             }
             if family != LangFamily::Rust {
@@ -636,7 +649,19 @@ impl Resolver {
         }
         let owner = module.rsplit("::").next()?;
         if owner.starts_with(|ch: char| ch.is_ascii_uppercase()) {
-            return self.unique_type_method(LangFamily::Rust, owner, name);
+            if let Some(found) = self.unique_type_method(LangFamily::Rust, owner, name) {
+                return Some(found);
+            }
+            if let Some(hits) =
+                self.type_methods
+                    .get(&(LangFamily::Rust, owner.to_string(), name.to_string()))
+            {
+                if let Some(picked) =
+                    self.rust_pick_method_for_type_path(file, scope, module, name, hits)
+                {
+                    return Some(picked);
+                }
+            }
         }
         None
     }
@@ -654,7 +679,7 @@ impl Resolver {
             .return_types
             .get(&(callee_file.to_string(), callee.to_string()))?;
         let value = devmap_extract::rustsig::value_type(written, unwrapped)?;
-        let mut nominal = Self::admissible_nominal_type(value)?;
+        let mut nominal = Self::admissible_nominal_type_for(Some(LangFamily::Rust), value)?;
         if nominal == "Self" {
             nominal = self.declaring_type_of(callee_file, callee)?.to_string();
         }
@@ -759,7 +784,10 @@ impl Resolver {
                 })?;
             let header = self.rust_signatures.get(&(callee_file, callee_identity))?;
             let header = rustsig::parse_header(header)?;
-            return Self::admissible_nominal_type(rustsig::closure_parameter(&header, arg, param)?);
+            return Self::admissible_nominal_type_for(
+                Some(LangFamily::Rust),
+                rustsig::closure_parameter(&header, arg, param)?,
+            );
         }
         // `{chain}.upgrade()?`: a `Weak<T>` field or binding upgraded and
         // unwrapped. Not a function's value, so not a header question.
@@ -827,7 +855,9 @@ impl Resolver {
     }
 
     /// Evaluates the nominal receiver type of a dotted member access or method
-    /// chain: `root.step1.step2` or `Builder.new.with_x`.
+    /// chain: `root.step1.step2`, `Builder.new.with_x`, or Rust constructor
+    /// chains like `Client::new().send()` (`Client.new`) and
+    /// `crate_a::Client::new().send()` (`crate_a::Client.new`).
     pub(super) fn resolve_chained_receiver_type(
         &self,
         file: &str,
@@ -839,18 +869,41 @@ impl Resolver {
         if !Self::is_plain_ident(member) {
             return None;
         }
+        let family = self.family_of_file(file)?;
         let root = Self::path_root(prefix);
-        let base_type =
-            self.receiver_type_for(file, scope, prefix, binding.filter(|b| b.name == root))?;
+        if let Some(base_type) =
+            self.receiver_type_for(file, scope, prefix, binding.filter(|b| b.name == root))
+        {
+            // 1. Check if member is a declared field on base_type
+            if let Some(field_type) = self.field_type_through(file, scope, &base_type, member) {
+                return Some(field_type);
+            }
 
-        // 1. Check if member is a declared field on base_type
-        if let Some(field_type) = self.field_type_through(file, scope, &base_type, member) {
-            return Some(field_type);
+            // 2. Check if member is a method on base_type
+            return self.method_return_nominal_type(family, file, scope, &base_type, member);
         }
 
-        // 2. Check if member is a method on base_type
-        let family = self.family_of_file(file)?;
-        self.method_return_nominal_type(family, file, scope, &base_type, member)
+        // Rust constructor / associated function prefix: `Client::new().send()`
+        // (`Client.new`) or `crate_a::Client::new().send()` (`crate_a::Client.new`).
+        // Arbitrary path chains without a known constructor or method return
+        // type abstain because `method_return_nominal_type` requires an indexed
+        // method with a written return type.
+        if family == LangFamily::Rust && !prefix.contains('.') {
+            let valid_type_path = prefix.split("::").all(Self::is_plain_ident)
+                && prefix
+                    .rsplit("::")
+                    .next()
+                    .is_some_and(|tail| tail.starts_with(|ch: char| ch.is_ascii_uppercase()));
+            if valid_type_path {
+                let base_type = if prefix == "Self" {
+                    self.declaring_type_of(file, scope?)?.to_string()
+                } else {
+                    prefix.to_string()
+                };
+                return self.method_return_nominal_type(family, file, scope, &base_type, member);
+            }
+        }
+        None
     }
 
     /// Evaluates the nominal return type of calling `method` on `base_type`.
@@ -859,19 +912,23 @@ impl Resolver {
     pub(super) fn method_return_nominal_type(
         &self,
         family: LangFamily,
-        _file: &str,
-        _scope: Option<&str>,
+        file: &str,
+        scope: Option<&str>,
         base_type: &str,
         method: &str,
     ) -> Option<String> {
-        let key = (family, base_type.to_string(), method.to_string());
+        let bare_base = base_type.rsplit("::").next().unwrap_or(base_type);
+        let key = (family, bare_base.to_string(), method.to_string());
         let (callee_file, callee) = if let Some(hits) = self.type_methods.get(&key) {
             match hits.as_slice() {
                 [(target_file, target_sym)] => (target_file.clone(), target_sym.clone()),
+                _ if family == LangFamily::Rust => {
+                    self.rust_pick_method_for_type_path(file, scope, base_type, method, hits)?
+                }
                 _ => return None, // ambiguous methods abstain
             }
         } else if let Some((found_file, found, _)) =
-            self.inherited_method(family, base_type, method)
+            self.inherited_method(family, bare_base, method)
         {
             (found_file, found)
         } else if family == LangFamily::Rust {
@@ -894,27 +951,29 @@ impl Resolver {
             || written == "this"
             || written.starts_with("Self<")
         {
-            return Some(base_type.to_string());
+            return Some(bare_base.to_string());
         }
 
         // Rust signature value unwrapping
         if family == LangFamily::Rust {
             if let Some(val) = devmap_extract::rustsig::value_type(written, false) {
                 if val == "Self" {
-                    return Some(base_type.to_string());
+                    return Some(bare_base.to_string());
                 }
-                if let Some(nominal) = Self::admissible_nominal_type(val) {
+                if let Some(nominal) =
+                    Self::admissible_nominal_type_for(Some(LangFamily::Rust), val)
+                {
                     if nominal == "Self" {
-                        return Some(base_type.to_string());
+                        return Some(bare_base.to_string());
                     }
                     return Some(nominal);
                 }
             }
         }
 
-        let mut nominal = Self::admissible_nominal_type(written)?;
+        let mut nominal = Self::admissible_nominal_type_for(Some(family), written)?;
         if nominal == "Self" {
-            nominal = base_type.to_string();
+            nominal = bare_base.to_string();
         }
         Some(nominal)
     }
@@ -946,50 +1005,173 @@ impl Resolver {
     ///
     /// Refuses generics, trait objects, and anything that is not a single
     /// path-ending identifier — those need real inference.
-    pub(super) fn type_from_binding_facts(
+    pub(super) fn type_from_binding_facts_for(
+        family: Option<LangFamily>,
         binding: &devmap_extract::model::LocalBinding,
     ) -> Option<String> {
         if let Some(declared) = binding.declared_type.as_deref() {
-            if let Some(ty) = Self::admissible_nominal_type(declared) {
+            if let Some(ty) = Self::admissible_nominal_type_for(family, declared) {
                 return Some(ty);
             }
         }
         binding
             .initializer
             .as_deref()
-            .and_then(Self::type_from_initializer_shape)
+            .and_then(|init| Self::type_from_initializer_shape_for(family, init))
     }
 
-    pub(super) fn type_from_initializer_shape(init: &str) -> Option<String> {
+    pub(super) fn type_from_initializer_shape_for(
+        family: Option<LangFamily>,
+        init: &str,
+    ) -> Option<String> {
         let init = init.trim();
         if let Some(ty) = init.strip_suffix("::new") {
-            return Self::admissible_nominal_type(ty);
+            return Self::admissible_nominal_type_for(family, ty);
         }
         if let Some(ty) = init.strip_suffix("{..}") {
-            return Self::admissible_nominal_type(ty);
+            return Self::admissible_nominal_type_for(family, ty);
         }
         if let Some(ty) = init.strip_suffix("::default") {
-            return Self::admissible_nominal_type(ty);
+            return Self::admissible_nominal_type_for(family, ty);
         }
         if let Some(ty) = init.strip_suffix(".default") {
-            return Self::admissible_nominal_type(ty);
+            return Self::admissible_nominal_type_for(family, ty);
         }
         if let Some(ty) = init.strip_suffix("::builder") {
-            return Self::admissible_nominal_type(ty);
+            return Self::admissible_nominal_type_for(family, ty);
         }
         if let Some(ty) = init.strip_suffix(".builder") {
-            return Self::admissible_nominal_type(ty);
+            return Self::admissible_nominal_type_for(family, ty);
         }
         None
     }
 
-    pub(super) fn admissible_nominal_type(raw: &str) -> Option<String> {
+    /// Strip outer balanced generic arguments (`Store<Postgres>` -> `Store`,
+    /// `crate_a::Store::<Db>` -> `crate_a::Store`, `Client<'a>` -> `Client`).
+    /// Returns `None` if `<` is unbalanced, followed by trailing tokens such as
+    /// `?` or `!`, contains a Kotlin star projection `*`, or names a standard
+    /// container wrapper that must never be conflated with a nominal user type.
+    fn strip_outer_generic_args(s: &str) -> Option<&str> {
+        let lt = s.find('<')?;
+        if !s.ends_with('>') {
+            return None;
+        }
+        let mut depth = 0usize;
+        for (offset, ch) in s[lt..].char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 && lt + offset + 1 != s.len() {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        let inner = s[lt + 1..s.len() - 1].trim();
+        if inner == "*" {
+            return None;
+        }
+        let head = s[..lt].trim().trim_end_matches("::").trim();
+        if head.is_empty() || head.contains(['<', '>', ',']) {
+            return None;
+        }
+        let bare = head.rsplit("::").next()?.rsplit('.').next()?.trim();
+        // Container wrappers own their own methods and must never unwrap to T
+        // (see `devmap_extract::deref`) nor resolve parameterized stdlib
+        // collections as nominal user types.
+        const CONTAINER_WRAPPERS: &[&str] = &[
+            "Vec",
+            "Option",
+            "Result",
+            "Mutex",
+            "RwLock",
+            "RefCell",
+            "Cell",
+            "Weak",
+            "weak_ptr",
+            "List",
+            "MutableList",
+            "Map",
+            "MutableMap",
+            "Set",
+            "MutableSet",
+        ];
+        if CONTAINER_WRAPPERS.contains(&bare) {
+            return None;
+        }
+        Some(head)
+    }
+
+    /// Extract the normalized nominal type path (preserving `::` module
+    /// qualifiers) from a written Rust type like `&'a mut Arc<crate_a::Store<Db>>`.
+    pub(super) fn rust_nominal_type_path(raw: &str) -> Option<String> {
         let mut s = raw.trim();
         loop {
             let next = s
                 .strip_prefix('&')
                 .or_else(|| s.strip_prefix('*'))
-                .or_else(|| s.strip_prefix("mut "));
+                .or_else(|| s.strip_prefix("mut "))
+                .or_else(|| {
+                    s.strip_prefix('\'').and_then(|rest| {
+                        let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
+                        (end > 0 && rest[end..].starts_with(char::is_whitespace))
+                            .then(|| rest[end..].trim_start())
+                    })
+                });
+            match next {
+                Some(rest) => s = rest.trim_start(),
+                None => break,
+            }
+        }
+        s = devmap_extract::deref::strip_deref_transparent(s);
+        let s = match s.strip_prefix("dyn ").or_else(|| s.strip_prefix("impl ")) {
+            Some(bounds) => devmap_extract::rustsig::single_trait_bound(bounds)?,
+            None => s,
+        };
+        let s = if s.contains('<') {
+            Self::strip_outer_generic_args(s)?
+        } else {
+            s
+        };
+        if s.is_empty()
+            || s.contains('<')
+            || s.contains('>')
+            || s.contains(',')
+            || s.starts_with("dyn ")
+            || s.starts_with("impl ")
+        {
+            return None;
+        }
+        let s = s.trim();
+        (!s.is_empty() && s.split("::").all(Self::is_plain_ident)).then(|| s.to_string())
+    }
+
+    pub(super) fn admissible_nominal_type(raw: &str) -> Option<String> {
+        Self::admissible_nominal_type_for(None, raw)
+    }
+
+    pub(super) fn admissible_nominal_type_for(
+        family: Option<LangFamily>,
+        raw: &str,
+    ) -> Option<String> {
+        let mut s = raw.trim();
+        loop {
+            let next = s
+                .strip_prefix('&')
+                .or_else(|| s.strip_prefix('*'))
+                .or_else(|| s.strip_prefix("mut "))
+                .or_else(|| {
+                    s.strip_prefix('\'').and_then(|rest| {
+                        let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
+                        (end > 0 && rest[end..].starts_with(char::is_whitespace))
+                            .then(|| rest[end..].trim_start())
+                    })
+                });
             match next {
                 Some(rest) => s = rest.trim_start(),
                 None => break,
@@ -1022,6 +1204,11 @@ impl Resolver {
             Some(bounds) => devmap_extract::rustsig::single_trait_bound(bounds)?,
             None => s,
         };
+        let s = if family == Some(LangFamily::Rust) && s.contains('<') {
+            Self::strip_outer_generic_args(s)?
+        } else {
+            s
+        };
         if s.is_empty()
             || s.contains('<')
             || s.contains('>')
@@ -1041,17 +1228,18 @@ impl Resolver {
         scope: Option<&str>,
         name: &str,
     ) -> Option<String> {
+        let family = self.family_of_file(file);
         if let Some(scope) = scope {
             if let Some(typed) = self
                 .declared_types
                 .get(&format!("{file}:{scope}:{name}@type"))
             {
-                return Self::admissible_nominal_type(typed);
+                return Self::admissible_nominal_type_for(family, typed);
             }
         }
         self.declared_types
             .get(&format!("{file}:{name}@type"))
-            .and_then(|typed| Self::admissible_nominal_type(typed))
+            .and_then(|typed| Self::admissible_nominal_type_for(family, typed))
     }
 
     /// The declared type of a member named `name` on the type `scope` sits in.
@@ -1456,7 +1644,8 @@ impl Resolver {
 
     /// Type of `field` on `owner`, from the field Type ref indexed at build.
     pub(super) fn field_type_on(&self, file: &str, owner: &str, field: &str) -> Option<String> {
-        let owner = Self::admissible_nominal_type(owner)?;
+        let family = self.family_of_file(file);
+        let owner = Self::admissible_nominal_type_for(family, owner)?;
         let keys = [
             format!("{file}:{file}::{owner}:{field}@type"),
             format!("{file}:{owner}:{field}@type"),
@@ -1465,7 +1654,7 @@ impl Resolver {
             if let Some(typed) = self
                 .declared_types
                 .get(key)
-                .and_then(|t| Self::admissible_nominal_type(t))
+                .and_then(|t| Self::admissible_nominal_type_for(family, t))
             {
                 return Some(typed);
             }
@@ -1480,7 +1669,7 @@ impl Resolver {
         ]
         .iter()
         .find_map(|key| self.scoped_receiver_types.get(key))
-        .and_then(|t| Self::admissible_nominal_type(t))
+        .and_then(|t| Self::admissible_nominal_type_for(family, t))
         // No annotation and no field Type ref: the initializer is the file's
         // only statement of the type, the same fallback the implicit-`self`
         // rung takes. A declaration always outranks it.
