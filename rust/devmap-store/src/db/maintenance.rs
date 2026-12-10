@@ -563,6 +563,19 @@ impl Store {
                 .execute(params![fts_rowid, name, qn, path])?;
             }
         }
+        // Rebuild `ask_fts` alongside `nodes_fts` if present in the schema.
+        let ask_definition: Option<String> = tx
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ask_fts'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(ask_def) = ask_definition {
+            tx.execute_batch("DROP TABLE ask_fts")?;
+            tx.execute_batch(&ask_def)?;
+            Self::backfill_ask_fts(&tx)?;
+        }
         tx.commit()?;
         // The memo described the index this just replaced.
         if let Ok(mut cache) = self.fts_reachable.lock() {
@@ -584,6 +597,8 @@ impl Store {
         let high = low + i64::from(crate::schema::MAX_NODES_PER_PAYLOAD);
         let fts = tx
             .prepare_cached("DELETE FROM nodes_fts WHERE rowid >= ?1 AND rowid < ?2")?
+            .execute(params![low, high])?;
+        tx.prepare_cached("DELETE FROM ask_fts WHERE rowid >= ?1 AND rowid < ?2")?
             .execute(params![low, high])?;
         tx.prepare_cached("DELETE FROM payload_nodes WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
@@ -851,6 +866,7 @@ impl Store {
         // index merges on its own schedule.
         if fts_rows_removed > 0 {
             tx.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('optimize')", [])?;
+            tx.execute("INSERT INTO ask_fts(ask_fts) VALUES('optimize')", [])?;
         }
 
         tx.commit()?;

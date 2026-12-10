@@ -68,12 +68,29 @@ impl Store {
         if corrupt(conn.query_row("SELECT COUNT(*) FROM nodes_fts", [], |row| row.get(0))) {
             return true;
         }
+        let has_ask_fts = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ask_fts'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional();
+        if matches!(has_ask_fts, Ok(Some(_)))
+            && corrupt(conn.query_row("SELECT COUNT(*) FROM ask_fts", [], |row| row.get(0)))
+        {
+            return true;
+        }
         for table in [
             "nodes_fts_data",
             "nodes_fts_idx",
             "nodes_fts_content",
             "nodes_fts_docsize",
             "nodes_fts_config",
+            "ask_fts_data",
+            "ask_fts_idx",
+            "ask_fts_content",
+            "ask_fts_docsize",
+            "ask_fts_config",
         ] {
             let present = conn
                 .query_row(
