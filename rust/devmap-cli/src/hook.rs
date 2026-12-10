@@ -12628,9 +12628,11 @@ mod attack_hook_trust {
         let outside = base.join("outside");
         fs::create_dir_all(&outside).unwrap();
         let fake = outside.join("devmap");
+        // `probe` runs `<exe> --root <root> --json status --auto-rebuild`, so
+        // the subcommand is `$4`.
         fs::write(
             &fake,
-            "#!/bin/sh\nif [ \"$2\" = \"status\" ]; then\n  printf '{\"query_ready\":false,\"degraded_reason\":\"no generation\"}\\n'\nfi\n",
+            "#!/bin/sh\nif [ \"$4\" = \"status\" ]; then\n  printf '{\"query_ready\":false,\"degraded_reason\":\"no generation\"}\\n'\nfi\n",
         )
         .unwrap();
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
@@ -12656,6 +12658,9 @@ mod attack_hook_trust {
         fs::create_dir_all(main.join(".git/worktrees/wt")).unwrap();
         fs::create_dir_all(main.join(".devcouncil/codeintel")).unwrap();
         fs::write(main.join(".devcouncil/codeintel/devmap.sqlite"), b"x").unwrap();
+        // Git writes `commondir` into every linked worktree's admin dir, and
+        // `main_checkout_of` requires it to find the main checkout.
+        fs::write(main.join(".git/worktrees/wt/commondir"), "../..\n").unwrap();
         fs::create_dir_all(&wt).unwrap();
         fs::write(
             wt.join(".git"),
