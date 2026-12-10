@@ -335,5 +335,49 @@ fn a_server_reached_through_a_link_is_started_under_the_name_it_was_looked_up_by
     let _ = fs::remove_dir_all(&base);
 }
 
+#[test]
+fn build_lsp_accepts_timeout_memory_and_max_files_flags() {
+    let dir = tmp_dir("lsp-flags");
+    let src = dir.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("lib.rs"),
+        "pub fn caller() {\n    not_defined_anywhere();\n}\n",
+    )
+    .unwrap();
+    let output = Command::new(bin())
+        .args([
+            "--json",
+            "build",
+            "--lsp",
+            "--lsp-timeout",
+            "15",
+            "--lsp-memory-mb",
+            "1024",
+            "--lsp-max-files",
+            "32",
+            "--db",
+        ])
+        .arg(dir.join("devmap.sqlite"))
+        .arg(&dir)
+        .env("PATH", "")
+        .output()
+        .expect("spawn build --lsp with budget flags");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "build --lsp with budget flags must exit 0 even without rust-analyzer\nstdout={stdout}\nstderr={stderr}"
+    );
+    let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let row = value["lsp"]["servers"]
+        .as_array()
+        .and_then(|servers| servers.iter().find(|row| row["binary"] == "rust-analyzer"))
+        .unwrap_or_else(|| panic!("no rust-analyzer row: {}", value["lsp"]));
+    assert_eq!(row["ran"], false);
+    assert_eq!(row["did_not_run"], "missing_binary");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 include!("../../testsupport/proxy.rs");
