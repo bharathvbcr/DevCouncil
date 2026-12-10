@@ -377,3 +377,147 @@ func TestSetVerificationModeNeverShowsReadersAMissingConfig(t *testing.T) {
 	default:
 	}
 }
+
+func TestMalformedGatesConfigFailsClosed(t *testing.T) {
+	cases := []struct {
+		name     string
+		body     string
+		wantText string
+	}{
+		{"typo gates.mod", "gates:\n  mod: enforce\n", "gates.mod"},
+		{"dotted typo gates.mod", "gates.mod: enforce\n", "gates.mod"},
+		{"empty gates.mode", "gates:\n  mode:\n", "gates.mode"},
+		{"null gates.mode", "gates:\n  mode: null\n", "gates.mode"},
+		{"tilde gates.mode", "gates:\n  mode: ~\n", "gates.mode"},
+		{"empty map gates.mode", "gates:\n  mode: {}\n", "gates.mode"},
+		{"empty list gates.mode", "gates:\n  mode: []\n", "gates.mode"},
+		{"nested gates.mode map", "gates:\n  mode:\n    sub: enforce\n", "gates.mode.sub"},
+		{"empty gates section", "gates:\n", "gates"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeCfg(t, root, tc.body)
+			for _, snap := range []Snapshot{Load(root), Resolve(root)} {
+				if snap.VerificationMode != ModeEnforce || snap.VerificationOrigin != OriginInvalid || !snap.ConfigPresent {
+					t.Fatalf("%s: got %+v, want enforce/invalid with ConfigPresent", tc.name, snap)
+				}
+				if !strings.Contains(snap.Error, tc.wantText) {
+					t.Errorf("%s: error %q does not mention %q", tc.name, snap.Error, tc.wantText)
+				}
+			}
+		})
+	}
+}
+
+func TestRetiredEnforcementKeysFailClosedWhenActive(t *testing.T) {
+	activeCases := []struct {
+		name     string
+		body     string
+		wantKey  string
+		wantLine string
+	}{
+		{
+			name:     "verification.diff_coverage.enforce true",
+			body:     "gates:\n  mode: advisory\nverification:\n  diff_coverage:\n    enforce: true\n",
+			wantKey:  "verification.diff_coverage.enforce",
+			wantLine: ":5:",
+		},
+		{
+			name:     "verification.diff_coverage.min_ratio positive",
+			body:     "gates:\n  mode: enforce\nverification:\n  diff_coverage:\n    min_ratio: 0.8\n",
+			wantKey:  "verification.diff_coverage.min_ratio",
+			wantLine: ":5:",
+		},
+		{
+			name:     "verification.rigor.stub_detection hard",
+			body:     "verification:\n  rigor:\n    stub_detection: hard\n",
+			wantKey:  "verification.rigor.stub_detection",
+			wantLine: ":3:",
+		},
+		{
+			name:     "execution.enforce_file_scope_pre_verify true",
+			body:     "execution:\n  enforce_file_scope_pre_verify: true\n",
+			wantKey:  "execution.enforce_file_scope_pre_verify",
+			wantLine: ":2:",
+		},
+		{
+			name:     "execution.command_timeout positive",
+			body:     "execution:\n  command_timeout: 2400\n",
+			wantKey:  "execution.command_timeout",
+			wantLine: ":2:",
+		},
+	}
+	for _, tc := range activeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeCfg(t, root, tc.body)
+			snap := Load(root)
+			if snap.VerificationMode != ModeEnforce || snap.VerificationOrigin != OriginInvalid {
+				t.Fatalf("got %+v, want enforce/invalid", snap)
+			}
+			if !strings.Contains(snap.Error, tc.wantKey) || !strings.Contains(snap.Error, tc.wantLine) {
+				t.Errorf("error %q must name key %q and line %q", snap.Error, tc.wantKey, tc.wantLine)
+			}
+		})
+	}
+
+	// Inactive/disabled values for retired keys and foreign namespaces stay accepted.
+	root := t.TempDir()
+	writeCfg(t, root, ""+
+		"gates:\n  mode: advisory\n"+
+		"indexing:\n  primary_languages:\n  - go\n"+
+		"integrations:\n  warp:\n    enabled: true\n"+
+		"models:\n  provider: openrouter\n"+
+		"project:\n  name: demo\n"+
+		"verification:\n  diff_coverage:\n    enforce: false\n    min_ratio: 0.0\n")
+	snap := Load(root)
+	if snap.VerificationMode != ModeAdvisory || snap.VerificationOrigin != OriginConfig || snap.Error != "" {
+		t.Fatalf("inactive retired keys + foreign namespaces = %+v, want advisory/config with no error", snap)
+	}
+}
+
+func TestResolveWorkbenchDBRejectsUnknownWorkbenchKeys(t *testing.T) {
+	cases := []struct {
+		name     string
+		body     string
+		wantText string
+	}{
+		{"typo workbench.path", "workbench:\n  path: .devcouncil/custom.sqlite\n", "workbench.path"},
+		{"nested workbench.db.path", "workbench:\n  db:\n    path: .devcouncil/custom.sqlite\n", "workbench.db.path"},
+		{"block list workbench.db", "workbench:\n  db:\n    - .devcouncil/custom.sqlite\n", "block list"},
+		{"scalar workbench", "workbench: .devcouncil/custom.sqlite\n", "workbench"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeCfg(t, root, tc.body)
+			if _, err := ResolveWorkbenchDB(root); err == nil || !strings.Contains(err.Error(), tc.wantText) {
+				t.Fatalf("%s: err = %v, want error containing %q", tc.name, err, tc.wantText)
+			}
+		})
+	}
+}
+
+func TestShippedConfigLoadsCleanly(t *testing.T) {
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var repoRoot string
+	for dir := wd; ; {
+		if _, err := os.Stat(filepath.Join(dir, ".devcouncil", "config.yaml")); err == nil {
+			repoRoot = dir
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Skip("not running from a DevCouncil checkout")
+		}
+		dir = parent
+	}
+	snap := Load(repoRoot)
+	if snap.VerificationMode != ModeEnforce || snap.VerificationOrigin != OriginConfig || snap.Error != "" {
+		t.Fatalf("shipped .devcouncil/config.yaml failed to load cleanly: %+v", snap)
+	}
+}

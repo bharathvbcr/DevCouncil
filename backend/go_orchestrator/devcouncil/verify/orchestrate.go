@@ -413,8 +413,8 @@ func Verdict(gaps []Gap, meta runMeta) (status string, passed bool, reasons []st
 // StatusFromGaps maps gaps to blocked/verified under gate_mode.
 //
 // off skips quality verification. advisory still blocks hard-safety gaps.
-// enforce blocks every gap marked Blocking. Unknown spellings cannot
-// silently enforce — they skip, matching gatescfg.Normalize.
+// enforce blocks every gap marked Blocking. Unrecognized spellings fail closed
+// rather than skipping, matching gatescfg.Normalize.
 func StatusFromGaps(gaps []Gap, gateMode string) (status string, passed bool) {
 	if verificationSkipped(gateMode) {
 		return "skipped", false
@@ -447,10 +447,10 @@ func verdictReasons(gaps []Gap, meta runMeta) []string {
 func verificationSkipped(gateMode string) bool {
 	mode := strings.TrimSpace(strings.ToLower(gateMode))
 	switch mode {
-	case "advisory", "warn", "enforce", "true", "1", "yes":
-		return false
-	default:
+	case "", "off", "false", "0", "no", "none":
 		return true
+	default:
+		return false
 	}
 }
 

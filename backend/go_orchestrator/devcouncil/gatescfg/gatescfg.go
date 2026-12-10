@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -79,14 +81,56 @@ func failClosed(snap Snapshot, reason string) Snapshot {
 	return snap
 }
 
+// retiredEnforcementKeys are legacy execution.* and verification.* keys that
+// used to be shipped in .devcouncil/config.yaml but are not read or enforced
+// by the Go host. Setting any of them to an active value fails closed with an
+// actionable migration message instead of silently passing.
+//
+// Inactive values (false, off, 0, 0.0, no, none, empty) are tolerated so shared
+// configs that explicitly disable them do not break during migration.
+var retiredEnforcementKeys = map[string]string{
+	"execution.command_timeout":                           "not read by the Go host; remove this key",
+	"execution.default_executor":                          "not read by the Go host; remove this key",
+	"execution.enforce_file_scope_pre_verify":             "not read by the Go host; use gates.mode: enforce and policy.file.mode instead",
+	"verification.diff_coverage.enforce":                  "not wired in the Go host (diff_not_exercised is non-blocking in verify/rigor.go); remove this key",
+	"verification.diff_coverage.measure":                  "not read by the Go host; diff coverage runs automatically when dcverify is present",
+	"verification.diff_coverage.min_ratio":                "not wired in the Go host; remove this key",
+	"verification.rigor.acceptance_samples_on_hard":       "not read by the Go host; remove this key",
+	"verification.rigor.coarse_acceptance_proof":          "not read by the Go host; remove this key",
+	"verification.rigor.effort_heuristics":                "not read by the Go host; rigor checks run automatically via dcverify",
+	"verification.rigor.enabled":                          "not read by the Go host; rigor checks run automatically whenever dcverify is present",
+	"verification.rigor.enforce_coverage_on_hard":         "not wired in the Go host; remove this key",
+	"verification.rigor.extra_repair_attempts_on_hard":    "not read by the Go host; remove this key",
+	"verification.rigor.min_added_lines_per_planned_file": "not read by the Go host; remove this key",
+	"verification.rigor.reviewer_required_on_hard":        "not read by the Go host; remove this key",
+	"verification.rigor.stub_detection":                   "not read by the Go host; stub detection runs automatically via dcverify",
+}
+
+// isActiveEnforcementValue reports whether raw requests active enforcement or a
+// non-disabled setting for a retired key.
+func isActiveEnforcementValue(raw string) bool {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	switch s {
+	case "", "off", "false", "0", "no", "none":
+		return false
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil && f == 0 {
+		return false
+	}
+	return true
+}
+
 // Load reads `.devcouncil/config.yaml` under root, uncached. A path that
 // lstat says does not exist is off, origin default, and is the only way to
 // reach the default. A live symlink, a named pipe, a directory, a socket, or
 // any other non-regular file is refused before it is opened. A symlink whose
 // target is gone is opened and that open error is kept: it does not unwrap
 // to a missing path. A file that cannot be parsed, or that holds a scalar
-// `gates`, a block list under `gates` or `gates.mode`, or an unknown mode, is
-// enforce with origin invalid and the reason in Error.
+// `gates`, a block list under `gates` or `gates.mode`, an unknown `gates.*`
+// key, a nested `gates.mode.*` mapping, an explicitly present empty/null
+// `gates.mode`, an unknown mode, or an active retired enforcement key under
+// `execution.*` or `verification.*`, is enforce with origin invalid and the
+// reason in Error.
 func Load(root string) Snapshot {
 	path := filepath.Join(root, ".devcouncil", "config.yaml")
 	snap := Snapshot{
@@ -110,6 +154,9 @@ func Load(root string) Snapshot {
 	}
 	if _, scalar := layer.Values["gates"]; scalar {
 		// `gates: [` and `gates: off` are scalars, not a mapping with mode.
+		if line := layer.Lines["gates"]; line > 0 {
+			return failClosed(snap, fmt.Sprintf("%s:%d: gates must be a mapping with a mode key, not a scalar or empty section", path, line))
+		}
 		return failClosed(snap, path+": gates must be a mapping with a mode key, not a scalar")
 	}
 	if line, listed := layer.Lists["gates"]; listed {
@@ -120,10 +167,73 @@ func Load(root string) Snapshot {
 		// gates.mode used to fall through to the empty-string default.
 		return failClosed(snap, fmt.Sprintf("%s:%d: gates.mode must be a mode, not a block list", path, line))
 	}
-	snap.VerificationMode, snap.VerificationOrigin = Normalize(layer.Values["gates.mode"])
-	if snap.VerificationOrigin == OriginInvalid {
-		snap.Error = fmt.Sprintf("%s: unknown gate mode %q (want off, advisory, or enforce)", path, layer.Values["gates.mode"])
+
+	// Reject any unknown gates.* key or nested gates.mode.* mapping.
+	var badGateKeys []string
+	for k := range layer.Values {
+		if strings.HasPrefix(k, "gates.") && k != "gates.mode" {
+			badGateKeys = append(badGateKeys, k)
+		}
 	}
+	for k := range layer.Lists {
+		if strings.HasPrefix(k, "gates.") && k != "gates.mode" {
+			badGateKeys = append(badGateKeys, k)
+		}
+	}
+	if len(badGateKeys) > 0 {
+		sort.Strings(badGateKeys)
+		k := badGateKeys[0]
+		line := layer.Lines[k]
+		if line == 0 {
+			line = layer.Lists[k]
+		}
+		if strings.HasPrefix(k, "gates.mode.") {
+			return failClosed(snap, fmt.Sprintf("%s:%d: gates.mode must be a mode, not a nested mapping (%s)", path, line, k))
+		}
+		return failClosed(snap, fmt.Sprintf("%s:%d: unknown gates key %q (only gates.mode is supported)", path, line, k))
+	}
+
+	if raw, present := layer.Values["gates.mode"]; present {
+		if strings.TrimSpace(raw) == "" {
+			line := layer.Lines["gates.mode"]
+			return failClosed(snap, fmt.Sprintf("%s:%d: gates.mode is empty or null (want off, advisory, or enforce)", path, line))
+		}
+		snap.VerificationMode, snap.VerificationOrigin = Normalize(raw)
+		if snap.VerificationOrigin == OriginInvalid {
+			line := layer.Lines["gates.mode"]
+			if line > 0 {
+				snap.Error = fmt.Sprintf("%s:%d: unknown gate mode %q (want off, advisory, or enforce)", path, line, raw)
+			} else {
+				snap.Error = fmt.Sprintf("%s: unknown gate mode %q (want off, advisory, or enforce)", path, raw)
+			}
+			return snap
+		}
+	}
+
+	// Refuse retired unwired enforcement keys under execution.* and
+	// verification.* when set to active values so operators do not believe
+	// an unsupported knob is enforcing.
+	var activeRetired []string
+	for k, v := range layer.Values {
+		if _, retired := retiredEnforcementKeys[k]; retired && isActiveEnforcementValue(v) {
+			activeRetired = append(activeRetired, k)
+		}
+	}
+	for k := range layer.Lists {
+		if _, retired := retiredEnforcementKeys[k]; retired {
+			activeRetired = append(activeRetired, k)
+		}
+	}
+	if len(activeRetired) > 0 {
+		sort.Strings(activeRetired)
+		k := activeRetired[0]
+		line := layer.Lines[k]
+		if line == 0 {
+			line = layer.Lists[k]
+		}
+		return failClosed(snap, fmt.Sprintf("%s:%d: unsupported enforcement key %q — %s", path, line, k, retiredEnforcementKeys[k]))
+	}
+
 	// Neither `execution.hook_gate.mode` nor `integrations.<host>.write_gate`
 	// is read. Both named pre-tool-use containment that only DevCouncil's
 	// retired lifecycle hooks ever installed, and `contain` was a mode that
@@ -131,13 +241,6 @@ func Load(root string) Snapshot {
 	// `write_gate: true` reported enforcement that did not exist, which is
 	// worse than reporting none. Copies left in an existing config.yaml are
 	// inert and need no migration.
-	//
-	// Detail on the removed keys. It named a
-	// pre-tool-use write gate that DevCouncil's retired lifecycle hooks used to
-	// install; nothing enforces it now. Publishing it in this snapshot let
-	// `gate status` print a knob that did nothing, which is the shape of a
-	// setting that reads as enforcement without being any. A key left in an
-	// existing config.yaml is inert and needs no migration.
 	return snap
 }
 

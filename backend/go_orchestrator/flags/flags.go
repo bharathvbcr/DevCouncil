@@ -146,8 +146,9 @@ type Registry struct {
 	env       map[string]string
 	overrides map[string]string
 	sealed    bool
-	// envLookup is injected so tests do not mutate the process environment.
+	// envLookup and environ are injected so tests do not mutate the process environment.
 	envLookup func(string) (string, bool)
+	environ   func() []string
 }
 
 // New returns an empty registry reading environment variables from the process.
@@ -158,6 +159,7 @@ func New() *Registry {
 		env:       map[string]string{},
 		overrides: map[string]string{},
 		envLookup: os.LookupEnv,
+		environ:   os.Environ,
 	}
 }
 
@@ -379,11 +381,140 @@ func (r *Registry) LoadLayer(layer ConfigLayer) error {
 	return nil
 }
 
-// LoadEnv reads the environment for every defined flag. An environment
-// variable that fails validation is an error, not a silently ignored value.
+// knownRuntimeEnv lists non-flag MANVI_* environment variables owned by the
+// Manvi / DevCouncil runtime, binary discovery, logging, or test harnesses.
+// Every other MANVI_* variable is rejected by LoadEnv as unknown so a mistyped
+// flag name cannot silently fall back to its default.
+var knownRuntimeEnv = map[string]struct{}{
+	"MANVI_ANTHROPIC_BUDGET_LEDGER": {},
+	"MANVI_ANTHROPIC_BUDGET_USD":    {},
+	"MANVI_AUTO_UPDATE":             {},
+	"MANVI_CHECK_UPDATES":           {},
+	"MANVI_CLAUDE_SANDBOX":          {},
+	"MANVI_COVERAGE":                {},
+	"MANVI_CREDENTIAL_FD":           {},
+	"MANVI_FETCH_HOSTS":             {},
+	"MANVI_FILE_LOG":                {},
+	"MANVI_GATE_SEED":               {},
+	"MANVI_GATE_SOAK":               {},
+	"MANVI_GRAPH":                   {},
+	"MANVI_KEYCHAIN":                {},
+	"MANVI_LOG_DIR":                 {},
+	"MANVI_LOG_LEVEL":               {},
+	"MANVI_MCP_TRUST":               {},
+	"MANVI_MCP_TRUST_FILE":          {},
+	"MANVI_MODEL":                   {},
+	"MANVI_PROJECT_ROOT":            {},
+	"MANVI_ROOT":                    {},
+	"MANVI_SKILL_DIRS":              {},
+	"MANVI_STATE_DIR":               {},
+	"MANVI_STORE_DB":                {},
+	"MANVI_TERM_PROGRESS":           {},
+	"MANVI_TERM_TITLE":              {},
+	"MANVI_TUI_THEME":               {},
+	"MANVI_UPDATE_API_URL":          {},
+	"MANVI_UPDATE_CHECK":            {},
+	"MANVI_UPDATE_CONTRACT":         {},
+	"MANVI_USER_CONFIG":             {},
+	"MANVI_USER_SKILLS":             {},
+	"MANVI_VERIFY_COMMAND":          {},
+	"MANVI_WORKTREE_LAYOUT":         {},
+}
+
+func isKnownRuntimeEnv(key string) bool {
+	if _, ok := knownRuntimeEnv[key]; ok {
+		return true
+	}
+	// Component binary overrides (MANVI_VERIFY_BINARY, MANVI_MAP_BINARY, etc.)
+	// and dynamically defined tier overrides (MANVI_LLM_TIER_*).
+	if strings.HasSuffix(key, "_BINARY") || strings.HasPrefix(key, "MANVI_LLM_TIER_") {
+		return true
+	}
+	return false
+}
+
+// UnknownEnv reports MANVI_* environment variables in environ that do not match
+// any flag defined in r, any retired flag, or any known non-flag runtime
+// variable.
+func (r *Registry) UnknownEnv(environ []string) []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.unknownEnvLocked(environ)
+}
+
+func (r *Registry) unknownEnvLocked(environ []string) []string {
+	known := make(map[string]struct{}, len(r.defs))
+	for k := range r.defs {
+		known[EnvKey(k)] = struct{}{}
+	}
+	retired := make(map[string]struct{}, len(retirements))
+	for _, ret := range Retirements() {
+		retired[ret.Env] = struct{}{}
+	}
+	seen := map[string]struct{}{}
+	var out []string
+	for _, kv := range environ {
+		key, _, ok := strings.Cut(kv, "=")
+		if !ok || !strings.HasPrefix(key, envPrefix) {
+			continue
+		}
+		if _, ok := known[key]; ok {
+			continue
+		}
+		if _, ok := retired[key]; ok {
+			continue
+		}
+		if isKnownRuntimeEnv(key) {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, key)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// LoadEnv reads the environment for every defined flag. Stale DEVHARNESS_*
+// variables, retired MANVI_* variables, unknown MANVI_* variables, and values
+// that fail validation are errors, never silently ignored.
 func (r *Registry) LoadEnv() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.environ != nil {
+		env := r.environ()
+		if stale := StaleEnv(env); len(stale) > 0 {
+			var b strings.Builder
+			b.WriteString("flags: stale environment variable(s) use the retired DEVHARNESS_ prefix and are no longer read:\n")
+			for _, v := range stale {
+				fmt.Fprintf(&b, "  %s -> %s\n", v.Old, v.New)
+			}
+			b.WriteString("rename them to MANVI_*, or unset them to accept the defaults")
+			return fmt.Errorf("%s", b.String())
+		}
+		if retired := RetiredEnv(env); len(retired) > 0 {
+			var filtered []Retirement
+			for _, ret := range retired {
+				if _, defined := r.defs[ret.Key]; !defined {
+					filtered = append(filtered, ret)
+				}
+			}
+			if len(filtered) > 0 {
+				var b strings.Builder
+				b.WriteString("flags: retired environment variable(s) set settings this harness no longer has:\n")
+				for _, ret := range filtered {
+					fmt.Fprintf(&b, "  %s — %s\n", ret.Env, ret.Why)
+				}
+				b.WriteString("unset them")
+				return fmt.Errorf("%s", b.String())
+			}
+		}
+		if unknown := r.unknownEnvLocked(env); len(unknown) > 0 {
+			return fmt.Errorf("flags: unknown environment variable(s): %s", strings.Join(unknown, ", "))
+		}
+	}
 	for key, d := range r.defs {
 		raw, ok := r.envLookup(EnvKey(key))
 		if !ok {

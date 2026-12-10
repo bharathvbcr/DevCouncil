@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
@@ -53,11 +54,43 @@ func ResolveWorkbenchDB(root string) (WorkbenchDB, error) {
 		return out, fmt.Errorf("%s: %w", configPath, err)
 	}
 	defer func() { _ = f.Close() }()
-	values, err := flags.ParseConfig(f)
+	layer, err := flags.ParseConfigLayer(f)
 	if err != nil {
 		return out, fmt.Errorf("%s: %w", configPath, err)
 	}
-	raw, set := values[WorkbenchDBKey]
+	if _, scalar := layer.Values["workbench"]; scalar {
+		if line := layer.Lines["workbench"]; line > 0 {
+			return out, fmt.Errorf("%s:%d: workbench must be a mapping with %s, not a scalar or empty section", configPath, line, WorkbenchDBKey)
+		}
+		return out, fmt.Errorf("%s: workbench must be a mapping with %s, not a scalar", configPath, WorkbenchDBKey)
+	}
+	if line, listed := layer.Lists["workbench"]; listed {
+		return out, fmt.Errorf("%s:%d: workbench must be a mapping with %s, not a block list", configPath, line, WorkbenchDBKey)
+	}
+	if line, listed := layer.Lists[WorkbenchDBKey]; listed {
+		return out, fmt.Errorf("%s:%d: %s must be a file path, not a block list", configPath, line, WorkbenchDBKey)
+	}
+	var badKeys []string
+	for k := range layer.Values {
+		if strings.HasPrefix(k, "workbench.") && k != WorkbenchDBKey {
+			badKeys = append(badKeys, k)
+		}
+	}
+	for k := range layer.Lists {
+		if strings.HasPrefix(k, "workbench.") && k != WorkbenchDBKey {
+			badKeys = append(badKeys, k)
+		}
+	}
+	if len(badKeys) > 0 {
+		sort.Strings(badKeys)
+		k := badKeys[0]
+		line := layer.Lines[k]
+		if line == 0 {
+			line = layer.Lists[k]
+		}
+		return out, fmt.Errorf("%s:%d: unknown workbench key %q (only %s is supported)", configPath, line, k, WorkbenchDBKey)
+	}
+	raw, set := layer.Values[WorkbenchDBKey]
 	if !set || strings.TrimSpace(raw) == "" {
 		return out, checkRepoLocal(root, out.Path)
 	}

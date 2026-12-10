@@ -36,6 +36,11 @@ var HardSafetyGapTypes = map[string]struct{}{
 	"lean_tcb":            {},
 	"unattested_test_run": {},
 	"oracle_tampering":    {},
+	// Invalid gate or verification-environment configuration means the
+	// operator's intended policy could not be loaded. Advisory and warn modes
+	// must never demote a config error into a verified run.
+	"gate_config_invalid":       {},
+	"verify_env_config_invalid": {},
 }
 
 // IsHardSafetyGap reports whether a gap type is in the hard-safety set.

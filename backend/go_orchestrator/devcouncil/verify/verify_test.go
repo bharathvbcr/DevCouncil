@@ -272,8 +272,12 @@ func TestStatusFromGapsModes(t *testing.T) {
 	}
 
 	status, passed = verify.StatusFromGaps([]verify.Gap{failed}, "yolo")
-	if passed || status != "skipped" {
-		t.Fatalf("unknown mode must not silently enforce: status=%s passed=%v", status, passed)
+	if passed || status != "blocked" {
+		t.Fatalf("unknown mode must fail closed: status=%s passed=%v", status, passed)
+	}
+	status, passed = verify.StatusFromGaps([]verify.Gap{failed}, "enforced")
+	if passed || status != "blocked" {
+		t.Fatalf("typo mode enforced must fail closed: status=%s passed=%v", status, passed)
 	}
 	status, passed = verify.StatusFromGaps([]verify.Gap{failed}, "no")
 	if passed || status != "skipped" {

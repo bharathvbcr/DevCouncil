@@ -228,3 +228,50 @@ func TestAnUnreadableEnvAllowIsABlockingGap(t *testing.T) {
 	}
 	t.Fatalf("no blocking %s gap in %+v", VerifyEnvConfigInvalid, gaps)
 }
+
+func TestLoadEnvPolicyRejectsUnknownVerifyKeys(t *testing.T) {
+	cases := []struct {
+		name     string
+		body     string
+		wantText string
+	}{
+		{"typo verify.env_alow", "verify:\n  env_alow: [FOO]\n", "verify.env_alow"},
+		{"nested verify.env_allow.extra", "verify:\n  env_allow:\n    extra: FOO\n", "verify.env_allow.extra"},
+		{"scalar verify", "verify: true\n", "verify"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeConfig(t, root, tc.body)
+			p := LoadEnvPolicy(root)
+			if p.Err == "" || !strings.Contains(p.Err, tc.wantText) {
+				t.Fatalf("%s: Err = %q, want error containing %q", tc.name, p.Err, tc.wantText)
+			}
+		})
+	}
+}
+
+func TestVerificationSkippedFailsClosedOnUnknownModes(t *testing.T) {
+	for _, mode := range []string{"", "off", "false", "0", "no", "none", " OFF "} {
+		if !verificationSkipped(mode) {
+			t.Errorf("verificationSkipped(%q) = false, want true", mode)
+		}
+	}
+	for _, mode := range []string{"enforced", "yolo", "strict", "advisory", "warn", "enforce"} {
+		if verificationSkipped(mode) {
+			t.Errorf("verificationSkipped(%q) = true, want false", mode)
+		}
+	}
+}
+
+func TestAdvisoryModeBlocksConfigInvalidGaps(t *testing.T) {
+	for _, gapType := range []string{GateConfigInvalid, VerifyEnvConfigInvalid} {
+		gaps := []Gap{{ID: "G1", GapType: gapType, Blocking: true, Severity: "high"}}
+		for _, mode := range []string{"advisory", "warn"} {
+			status, passed := StatusFromGaps(gaps, mode)
+			if status != "blocked" || passed {
+				t.Errorf("%s under %s: StatusFromGaps = %q, %v; want blocked, false", gapType, mode, status, passed)
+			}
+		}
+	}
+}

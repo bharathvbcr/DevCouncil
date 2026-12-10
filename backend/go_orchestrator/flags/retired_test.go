@@ -202,15 +202,59 @@ func TestTheRealSharedConfigStillLoads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Guard the premise: if the shipped file stops setting these, this test
-	// would pass while checking nothing.
-	for _, want := range []string{"diff_coverage:", "enforce:", "rigor:"} {
-		if !strings.Contains(string(raw), want) {
-			t.Fatalf("%s no longer contains %q; this test is no longer exercising the removal", path, want)
+	// Guard the premise: the shipped .devcouncil/config.yaml must no longer
+	// advertise the retired unwired execution.* and verification.* keys.
+	for _, retired := range []string{"diff_coverage:", "enforce_file_scope_pre_verify:", "rigor:"} {
+		if strings.Contains(string(raw), retired) {
+			t.Fatalf("%s still contains retired unwired key %q", path, retired)
 		}
 	}
 
 	if _, err := NewHarnessRegistry(path); err != nil {
-		t.Fatalf("the shipped config was refused after the verification keys were removed: %v", err)
+		t.Fatalf("the shipped config was refused: %v", err)
 	}
+}
+
+func TestNewHarnessRegistryRejectsStaleRetiredAndUnknownEnv(t *testing.T) {
+	t.Run("stale DEVHARNESS_ variable", func(t *testing.T) {
+		t.Setenv("DEVHARNESS_HARNESS_POSTURE", "strict")
+		_, err := NewHarnessRegistry("")
+		if err == nil {
+			t.Fatal("expected error for DEVHARNESS_HARNESS_POSTURE")
+		}
+		if !strings.Contains(err.Error(), "DEVHARNESS_HARNESS_POSTURE") || !strings.Contains(err.Error(), "MANVI_HARNESS_POSTURE") {
+			t.Fatalf("error %q should name old and new variable", err.Error())
+		}
+	})
+
+	t.Run("retired MANVI_ variable", func(t *testing.T) {
+		t.Setenv("MANVI_VERIFY_DIFF_COVERAGE_ENFORCE", "true")
+		_, err := NewHarnessRegistry("")
+		if err == nil {
+			t.Fatal("expected error for retired MANVI_VERIFY_DIFF_COVERAGE_ENFORCE")
+		}
+		if !strings.Contains(err.Error(), "MANVI_VERIFY_DIFF_COVERAGE_ENFORCE") || !strings.Contains(err.Error(), "dcverify") {
+			t.Fatalf("error %q should name retired variable and reason", err.Error())
+		}
+	})
+
+	t.Run("unknown MANVI_ variable", func(t *testing.T) {
+		t.Setenv("MANVI_HARNESS_POSTUR", "strict")
+		_, err := NewHarnessRegistry("")
+		if err == nil {
+			t.Fatal("expected error for unknown MANVI_HARNESS_POSTUR")
+		}
+		if !strings.Contains(err.Error(), "MANVI_HARNESS_POSTUR") {
+			t.Fatalf("error %q should name unknown variable", err.Error())
+		}
+	})
+
+	t.Run("known runtime MANVI_ variables are allowed", func(t *testing.T) {
+		t.Setenv("MANVI_STATE_DIR", "/tmp/manvi-state")
+		t.Setenv("MANVI_VERIFY_BINARY", "/usr/local/bin/dcverify")
+		t.Setenv("MANVI_LLM_TIER_MAIN", "claude-sonnet-4-6")
+		if _, err := NewHarnessRegistry(""); err != nil {
+			t.Fatalf("known runtime MANVI_* variables were refused: %v", err)
+		}
+	})
 }
