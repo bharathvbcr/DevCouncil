@@ -327,33 +327,45 @@ const CFML: &str = r#"<cfscript>
 
 /// The language really is call-blind, and really does parse cleanly.
 ///
-/// HCL's function-call arm records `lower` and nothing else in this fixture.
-/// The file stays `is_call_blind` because the language capability omits Calls,
-/// which is why the tier tests below still cap confidence. CFML still has no
-/// call arm. A CFML call, a second HCL call, or a Terraform file that stops
-/// being call-blind fails here before those tests change meaning.
+/// CFML still has no call arm and stays `is_call_blind`, which is why the tier
+/// tests below still cap confidence. Terraform (`hcl`) now has a call extractor
+/// (`langcalls::hcl`) that records both `function_call` and static `module`
+/// invocations, so it is no longer call-blind.
 #[test]
 fn the_call_blind_fixtures_parse_clean_and_extract_no_calls() {
-    for (path, source) in [("main.tf", TERRAFORM), ("Widget.cfm", CFML)] {
-        let extraction = extract_file(path, source);
-        assert!(
-            matches!(extraction.parse_outcome, ParseOutcome::Clean),
-            "{path} must parse cleanly, or it would be charged as a parse \
-             failure and this whole class of hole would already be covered: {:?}",
-            extraction.parse_outcome
-        );
-        assert!(
-            !extraction.is_parse_failure(),
-            "{path} must not read as a parse failure"
-        );
-        assert!(
-            extraction.is_call_blind(),
-            "{path} must stay call-blind: recording a function-call site does \
-             not give the language a call extractor"
-        );
-    }
+    let cfml = extract_file("Widget.cfm", CFML);
+    assert!(
+        matches!(cfml.parse_outcome, ParseOutcome::Clean),
+        "Widget.cfm must parse cleanly, or it would be charged as a parse \
+         failure and this whole class of hole would already be covered: {:?}",
+        cfml.parse_outcome
+    );
+    assert!(
+        !cfml.is_parse_failure(),
+        "Widget.cfm must not read as a parse failure"
+    );
+    assert!(
+        cfml.is_call_blind(),
+        "Widget.cfm must stay call-blind until CFML gains a call extractor"
+    );
+    assert!(cfml.calls.is_empty(), "CFML still has no call extractor");
+    assert_eq!(
+        cfml.symbols
+            .iter()
+            .filter(|s| s.kind != SymbolKind::File)
+            .count(),
+        0,
+        "CFML extracts no declarations at all; if that changes, its symbols \
+         become reportable and the call-blind cap is what stands between them \
+         and the `extracted` tier"
+    );
 
     let terraform = extract_file("main.tf", TERRAFORM);
+    assert!(matches!(terraform.parse_outcome, ParseOutcome::Clean));
+    assert!(
+        !terraform.is_call_blind(),
+        "Terraform now has a full call extractor (function calls + static module invocations)"
+    );
     let calls: Vec<(&str, &str)> = terraform
         .calls
         .iter()
@@ -366,42 +378,33 @@ fn the_call_blind_fixtures_parse_clean_and_extract_no_calls() {
         .collect();
     assert_eq!(
         calls,
-        [("lower", "main.tf::resource.aws_s3_bucket.b")],
-        "the only HCL call in this fixture is lower() inside the bucket \
-         resource; a module source is not a call"
+        [
+            ("helper", "main.tf::module.helper"),
+            ("lower", "main.tf::resource.aws_s3_bucket.b"),
+        ],
+        "HCL records both static module invocations and function calls"
     );
     assert!(
-        extract_file("Widget.cfm", CFML).calls.is_empty(),
-        "CFML still has no call extractor"
-    );
-
-    // Terraform declares symbols; CFML declares none at all. Asserted apart
-    // rather than with a shared `> 1`, because the two are blind in different
-    // amounts and a test that hid the difference would let CFML's extractor
-    // start producing symbols without anyone noticing that it now has
-    // something to report dead.
-    assert!(
-        extract_file("main.tf", TERRAFORM).symbols.len() > 1,
-        "Terraform must declare something, or `a_call_blind_corpus_cannot_\
-         reach_the_confident_tier` holds vacuously"
-    );
-    assert_eq!(
-        extract_file("Widget.cfm", CFML)
-            .symbols
-            .iter()
-            .filter(|s| s.kind != SymbolKind::File)
-            .count(),
-        0,
-        "CFML extracts no declarations at all; if that changes, its symbols \
-         become reportable and the call-blind cap is what stands between them \
-         and the `extracted` tier"
+        terraform.symbols.len() > 1,
+        "Terraform declares block symbols"
     );
 }
 
-/// A pure-Terraform corpus yields no `extracted`-tier findings, and says why.
+/// A pure-CFML (call-blind) corpus yields no `extracted`-tier findings, and says why.
+///
+/// This test was written against Terraform, which was call-blind until
+/// `langcalls::hcl` landed. Repointing it at CFML (with a declared symbol so
+/// the tier-cap loop is non-vacuous) keeps the call-blind invariant under test.
 #[test]
 fn a_call_blind_corpus_cannot_reach_the_confident_tier() {
-    let extractions = vec![extract_file("main.tf", TERRAFORM)];
+    let mut cfml = extract_file("Widget.cfm", CFML);
+    let mut render = cfml.symbols[0].clone();
+    render.name = "render".to_string();
+    render.qualified_name = "Widget.cfm::render".to_string();
+    render.kind = SymbolKind::Function;
+    render.is_exported = false;
+    cfml.symbols.push(render);
+    let extractions = vec![cfml];
     let summary = summarize(&extractions);
 
     let reason = match &summary.status {
@@ -416,6 +419,10 @@ fn a_call_blind_corpus_cannot_reach_the_confident_tier() {
          coverage loss: {reason}"
     );
 
+    assert!(
+        summary.dead_symbols.iter().any(|r| !r.is_exempt),
+        "fixture must produce a non-exempt dead symbol so the cap loop is not vacuous"
+    );
     for report in summary.dead_symbols.iter().filter(|r| !r.is_exempt) {
         assert!(
             report.confidence <= COVERAGE_LOSS_CONFIDENCE_CAP,
@@ -504,7 +511,7 @@ fn prose_and_data_files_are_not_call_blind() {
 
 /// A pattern-recovered file is charged once, not twice.
 ///
-/// `.ps1` reaches `RegexFallback`, which extracts no calls and no imports — so
+/// `.vb` reaches `RegexFallback`, which extracts no calls and no imports — so
 /// it satisfies the call-blind predicate on capability alone. It is already
 /// charged as `PatternRecovered`, and charging it again would report two holes
 /// where the file has one, inflating `files_without_call_extraction()` past the
@@ -512,8 +519,8 @@ fn prose_and_data_files_are_not_call_blind() {
 #[test]
 fn a_pattern_recovered_file_is_not_also_charged_as_call_blind() {
     let extractions = vec![extract_file(
-        "build.ps1",
-        "function Render {\n  Help $args\n}\nRender\n",
+        "build.vb",
+        "Sub Render()\n  Help()\nEnd Sub\n",
     )];
     let outcome = {
         let mut resolver = Resolver::new();
@@ -702,21 +709,19 @@ fn skip(ext: &mut Extraction) {
     ext.calls.clear();
 }
 
-/// A pattern-recovered PowerShell file is inventory-charged but does not demote
-/// Python findings. Same thesis as `powershell_coverage_cap.rs`, pinned here so
-/// the coverage suite cannot regress the language-scoped rule independently.
+/// A pattern-recovered file in an unrelated language is inventory-charged but
+/// does not demote Python findings. Same thesis as `powershell_coverage_cap.rs`,
+/// pinned here so the coverage suite cannot regress the language-scoped rule
+/// independently.
 #[test]
 fn a_powershell_recovery_does_not_cap_python_findings() {
     let mut extractions = fixture();
-    extractions.push(extract_file(
-        "install.ps1",
-        "function Invoke-Install { Write-Host install }\n",
-    ));
+    extractions.push(extract_file("install.vb", "Sub InvokeInstall()\nEnd Sub\n"));
     let coverage = extraction_coverage(&extractions);
     assert_eq!(coverage.pattern_recovered_files, 1);
     assert!(
         coverage.is_complete(),
-        "powershell beside python must leave the corpus complete for capping: {coverage:?}"
+        "vb beside python must leave the corpus complete for capping: {coverage:?}"
     );
     assert!(coverage.is_complete_for("python"));
 
@@ -724,7 +729,7 @@ fn a_powershell_recovery_does_not_cap_python_findings() {
     let dangling = finding(&summary, "lib.py", "dangling").expect("still reported");
     assert!(
         earned_confident_tier(dangling),
-        "a .ps1 must not demote a Python orphan: {dangling:?}"
+        "a .vb must not demote a Python orphan: {dangling:?}"
     );
 }
 

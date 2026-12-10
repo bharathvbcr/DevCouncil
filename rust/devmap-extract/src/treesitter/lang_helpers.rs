@@ -1942,7 +1942,7 @@ pub(super) fn push_module_binding(
 /// Nested blocks (a `lifecycle` inside a `resource`) have no labels and are
 /// attributes of their parent rather than addressable units, so they are
 /// skipped rather than emitted under a misleading name.
-pub(super) fn hcl_block_address(node: Node, source: &str) -> Option<String> {
+pub(crate) fn hcl_block_address(node: Node, source: &str) -> Option<String> {
     let block_type = node.named_child(0)?;
     if block_type.kind() != "identifier" {
         return None;

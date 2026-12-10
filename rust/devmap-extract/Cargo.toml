@@ -60,6 +60,8 @@ tree-sitter-nix = { workspace = true, optional = true }
 tree-sitter-kotlin-ng = { workspace = true, optional = true }
 tree-sitter-svelte-ng = { workspace = true, optional = true }
 tree-sitter-astro-next = { workspace = true, optional = true }
+tree-sitter-proto = { workspace = true, optional = true }
+tree-sitter-powershell = { workspace = true, optional = true }
 ignore.workspace = true
 
 # `kill(2)` against a process *group*, which `std` has no way to express: the
@@ -120,6 +122,8 @@ parse = [
     "dep:tree-sitter-kotlin-ng",
     "dep:tree-sitter-svelte-ng",
     "dep:tree-sitter-astro-next",
+    "dep:tree-sitter-proto",
+    "dep:tree-sitter-powershell",
 ]
 
 # Which integration tests need a grammar.

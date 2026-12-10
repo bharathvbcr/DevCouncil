@@ -1,6 +1,7 @@
-//! Characterization: a PowerShell pattern-recovered file must not corpus-cap
-//! Rust findings. A `.ps1` cannot call Rust symbols; charging it into
+//! Characterization: a pattern-recovered file in an unrelated language must not
+//! corpus-cap Rust findings. A `.vb` cannot call Rust symbols; charging it into
 //! `is_complete()` demotes every confident dead row in the repository.
+//! (PowerShell itself now has a linked tree-sitter grammar and parses `Clean`.)
 
 use devmap_analyze::*;
 use devmap_extract::extract_file;
@@ -14,8 +15,8 @@ fn powershell_pattern_recovery_does_not_cap_rust_findings() {
             "fn orphan() {}\n\nfn live() {}\n\nfn caller() {\n    live();\n}\n",
         ),
         extract_file(
-            "install.ps1",
-            "# Pattern-recovered only\nWrite-Host \"install\"\nfunction Invoke-Install { }\n",
+            "install.vb",
+            "' Pattern-recovered only\nSub InvokeInstall()\nEnd Sub\n",
         ),
     ];
     let mut resolver = Resolver::new();
@@ -31,7 +32,7 @@ fn powershell_pattern_recovery_does_not_cap_rust_findings() {
         .expect("orphan must be reported");
     assert!(
         (orphan.confidence - 0.9).abs() < 0.001,
-        "a .ps1 beside Rust must not demote Rust findings below the confident tier; \
+        "a .vb beside Rust must not demote Rust findings below the confident tier; \
          got confidence={} reason={:?}",
         orphan.confidence,
         orphan.exemption_reason
@@ -42,14 +43,18 @@ fn powershell_pattern_recovery_does_not_cap_rust_findings() {
     );
     assert!(
         coverage.is_complete(),
-        "a PowerShell hole must not make a Rust corpus incomplete for capping: {coverage:?}"
+        "a VB hole must not make a Rust corpus incomplete for capping: {coverage:?}"
     );
     assert!(
         coverage.is_complete_for("rust"),
         "Rust specifically must see a complete scan: {coverage:?}"
     );
     assert!(
+        !language_can_reference("vb", "rust"),
+        "fixture assumption: vb cannot reference rust"
+    );
+    assert!(
         !language_can_reference("powershell", "rust"),
-        "fixture assumption: powershell cannot reference rust"
+        "powershell cannot reference rust either"
     );
 }

@@ -109,7 +109,7 @@ fn a_grammarless_file_still_gets_a_file_node() {
 /// real declaration recovery reports `Fallback`.
 #[test]
 fn the_file_node_alone_is_never_reported_as_a_recovery() {
-    let bare = crate::extract_file("scripts/manifest.psd1", "@{ ModuleVersion = '1.0' }\n");
+    let bare = crate::extract_file("scripts/empty.vb", "' comment only\n");
     assert!(
         matches!(bare.parse_outcome, ParseOutcome::Failed { .. }),
         "a File node is not a recovered declaration, got {:?}",
@@ -121,7 +121,7 @@ fn the_file_node_alone_is_never_reported_as_a_recovery() {
         bare.engine
     );
 
-    let recovered = crate::extract_file("api/user.proto", "message User {\n  string id = 1;\n}\n");
+    let recovered = crate::extract_file("scripts/user.vb", "Class User\nEnd Class\n");
     assert!(
         matches!(recovered.parse_outcome, ParseOutcome::Fallback { .. }),
         "a real declaration recovery still reports Fallback, got {:?}",

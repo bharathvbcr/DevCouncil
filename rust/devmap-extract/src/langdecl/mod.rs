@@ -58,6 +58,8 @@ pub(crate) mod java;
 pub(crate) mod kotlin;
 pub(crate) mod nix;
 pub(crate) mod pascal;
+pub(crate) mod powershell;
+pub(crate) mod protobuf;
 pub(crate) mod r;
 pub(crate) mod ruby;
 pub(crate) mod solidity;
@@ -160,6 +162,8 @@ pub(crate) fn declaration_of(lang: &str, node: Node, source: &str) -> Option<Dec
         "erlang" => erlang::declaration(node, source),
         "nix" => nix::declaration(node, source),
         "pascal" => pascal::declaration(node, source),
+        "powershell" => powershell::declaration(node, source),
+        "protobuf" => protobuf::declaration(node, source),
         "solidity" => solidity::declaration(node, source),
         _ if crate::treesitter::is_c_family_grammar(lang) => {
             crate::treesitter::c_family_declaration(node, source)

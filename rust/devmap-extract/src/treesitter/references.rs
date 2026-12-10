@@ -64,6 +64,11 @@ pub(super) fn maybe_push_name_reference(
         || is_defining_name(node)
         || is_inside_import_or_export(node)
         || is_call_callee(node)
+        || (lang == "protobuf"
+            && bounded_parent(node).is_some_and(|parent| {
+                parent.kind() == "message_or_enum_type"
+                    && bounded_parent(parent).is_some_and(|grand| grand.kind() == "rpc")
+            }))
         || rust_macro_member_name(node, lang)
         // Last: a declaration's own name is refused above and never pays for
         // the extra ancestor walk.
@@ -720,7 +725,15 @@ pub(super) fn is_defining_name(node: Node) -> bool {
     }) {
         return false;
     }
-    if c_declarator_declaration(node).is_some() || is_objc_declaring_identifier(node) {
+    if c_declarator_declaration(node).is_some()
+        || is_objc_declaring_identifier(node)
+        || bounded_parent(node).is_some_and(|parent| {
+            matches!(
+                parent.kind(),
+                "message_name" | "enum_name" | "service_name" | "rpc_name"
+            )
+        })
+    {
         return true;
     }
     // `struct render_state *state` names the type in the same `name` field that

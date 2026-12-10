@@ -957,7 +957,14 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// them are removed. The grammar identity in the cache key already moves
 /// with the crate; the number moves too because the repair pass a v108 row
 /// went through no longer exists.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "109";
+/// v110 enables tree-sitter call extraction for Terraform (`hcl`), Protobuf
+/// (`protobuf`), and PowerShell (`powershell`), linking `tree-sitter-proto` and
+/// `tree-sitter-powershell` under the `parse` feature and extracting `module`
+/// invocations in HCL, `rpc` message references/calls in Protobuf, and command
+/// and method invocations in PowerShell. A v109 row for any of those three
+/// languages lacks those calls (and for `.proto`/`.ps1` came from regex
+/// fallback rather than tree-sitter).
+pub const EXTRACTION_SCHEMA_VERSION: &str = "110";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
@@ -1249,6 +1256,18 @@ pub(crate) fn base_grammar_identity(language: &str) -> String {
                 "sql",
                 tree_sitter_sequel::LANGUAGE.into(),
             ),
+            "protobuf" => (
+                "tree-sitter-proto",
+                env!("DEVMAP_GRAMMAR_PROTO_VERSION"),
+                "protobuf",
+                tree_sitter_proto::LANGUAGE.into(),
+            ),
+            "powershell" => (
+                "tree-sitter-powershell",
+                env!("DEVMAP_GRAMMAR_POWERSHELL_VERSION"),
+                "powershell",
+                tree_sitter_powershell::LANGUAGE.into(),
+            ),
             "kotlin" => (
                 "tree-sitter-kotlin-ng",
                 env!("DEVMAP_GRAMMAR_KOTLIN_VERSION"),
@@ -1405,6 +1424,8 @@ mod tests {
             "astro",
             "vue",
             "liquid",
+            "protobuf",
+            "powershell",
         ];
         let mut seen = std::collections::BTreeSet::new();
         for language in linked {

@@ -106,6 +106,8 @@ mod kotlin_silent_loss;
 #[cfg(feature = "parse")]
 mod langcalls_erlang_pascal;
 #[cfg(feature = "parse")]
+mod langcalls_hcl_proto_powershell;
+#[cfg(feature = "parse")]
 mod langcalls_jvm_dotnet;
 #[cfg(feature = "parse")]
 mod langcalls_lua_r;

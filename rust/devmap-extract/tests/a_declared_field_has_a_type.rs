@@ -491,8 +491,10 @@ fn every_linked_grammar_is_classified() {
         "erlang", // records are typed only by optional specs, not by the field
         "cobol",
         "cfml",
-        "nix", // attribute sets are untyped
-        "hcl", // block arguments are untyped
+        "nix",        // attribute sets are untyped
+        "hcl",        // block arguments are untyped
+        "powershell", // dynamically typed scripting language
+        "protobuf",   // schema IDL; RPC message refs are tracked as calls
         "sql",
         "svelte", // markup; its `<script>` is merged as typescript
         "vue",
