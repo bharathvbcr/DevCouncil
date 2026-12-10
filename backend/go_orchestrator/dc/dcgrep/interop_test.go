@@ -1,6 +1,7 @@
 package dcgrep
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -259,6 +260,187 @@ func TestTheLearnedTierWorksEndToEndAcrossTheBoundary(t *testing.T) {
 	}
 	if len(again.Files) != 2 || again.Files[0].Path != "src/alpha.go" {
 		t.Fatalf("a refused build disturbed the published index: %+v", again.Files)
+	}
+}
+
+func decodeStrict(t *testing.T, raw []byte, dst any) {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		t.Fatalf("strict decode failed for %s: %v", strings.TrimSpace(string(raw)), err)
+	}
+}
+
+func runRawDCGrep(t *testing.T, bin, command string, req any) []byte {
+	t.Helper()
+	cmd := exec.Command(bin, command)
+	if req != nil {
+		body, err := json.Marshal(req)
+		if err != nil {
+			t.Fatalf("marshal %s request: %v", command, err)
+		}
+		cmd.Stdin = bytes.NewReader(body)
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("dcgrep %s failed: %v", command, err)
+	}
+	return out
+}
+
+// TestStrictDecodingAcceptsEveryRealReplyAndRejectsUnknownFields ensures the Go
+// wire types stay in lockstep with every field emitted by the real dcgrep
+// binary across health, index, search, files, and rank.
+func TestStrictDecodingAcceptsEveryRealReplyAndRejectsUnknownFields(t *testing.T) {
+	bin := testsupport.DCGrep(t)
+	root := scratchRepo(t, map[string]string{
+		"src/alpha.go": "package alpha\n// alpha needle token\n",
+		"src/beta.go":  "package beta\n// beta needle token\n",
+	})
+
+	// 1. health
+	healthRaw := runRawDCGrep(t, bin, "health", nil)
+	var health Health
+	decodeStrict(t, healthRaw, &health)
+	if !health.OK || health.SchemaVersion != SchemaVersion || health.Capabilities == nil {
+		t.Fatalf("unexpected health reply: %+v", health)
+	}
+
+	// 2. index
+	indexRaw := runRawDCGrep(t, bin, "index", IndexRequest{Root: root})
+	var idx IndexResult
+	decodeStrict(t, indexRaw, &idx)
+	if !idx.OK || idx.SchemaVersion != SchemaVersion || idx.FilesIndexed < 2 {
+		t.Fatalf("unexpected index reply: %+v", idx)
+	}
+
+	// 3. search (exercising index metadata + truncation/files_pruned)
+	searchRaw := runRawDCGrep(t, bin, "search", Request{
+		Pattern:    "needle",
+		Root:       root,
+		MaxResults: 1,
+	})
+	var res Result
+	decodeStrict(t, searchRaw, &res)
+	if !res.OK || res.SchemaVersion != SchemaVersion {
+		t.Fatalf("unexpected search reply: %+v", res)
+	}
+	if res.Index.Status == "" {
+		t.Fatalf("expected search reply to decode index metadata: %+v", res.Index)
+	}
+
+	// 4. files
+	listRaw := runRawDCGrep(t, bin, "files", ListRequest{
+		Root:       root,
+		MaxResults: 1,
+	})
+	var list ListResult
+	decodeStrict(t, listRaw, &list)
+	if !list.OK || list.SchemaVersion != SchemaVersion || !list.Truncated {
+		t.Fatalf("unexpected files reply: %+v", list)
+	}
+
+	// 5. rank (including index_postings)
+	rankRaw := runRawDCGrep(t, bin, "rank", RankedRequest{
+		Query: "alpha needle",
+		Root:  root,
+	})
+	var ranked RankedResult
+	decodeStrict(t, rankRaw, &ranked)
+	if !ranked.OK || ranked.SchemaVersion != SchemaVersion {
+		t.Fatalf("unexpected rank reply: %+v", ranked)
+	}
+	if ranked.IndexPostings <= 0 {
+		t.Fatalf("expected positive index_postings in ranked reply: %+v", ranked)
+	}
+
+	// Negative control: DisallowUnknownFields must reject an unexpected wire field.
+	var probe Result
+	dec := json.NewDecoder(strings.NewReader(`{"ok":true,"schema_version":1,"unknown_future_field":true}`))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&probe); err == nil {
+		t.Fatal("expected DisallowUnknownFields to reject unknown_future_field")
+	}
+}
+
+// TestExtendedRequestAndListRequestOptionsReachSearcher verifies that the
+// exposed Request and ListRequest options are serialized and honored by dcgrep.
+func TestExtendedRequestAndListRequestOptionsReachSearcher(t *testing.T) {
+	root := scratchRepo(t, map[string]string{
+		".gitignore":             "ignored.txt\n",
+		".ignore":                "!ignored.txt\n",
+		"ignored.txt":            "  (a+)+ literal\n",
+		".hidden/secret.txt":     "  (a+)+ literal\n",
+		".devcouncil/config.yml": "  (a+)+ literal\n",
+		"oversized.txt":          strings.Repeat("x", 2048) + "\n",
+	})
+	client := realClient(t, root)
+
+	// FixedStrings + IncludeHidden + PreserveWhitespace + IncludeDevCouncil + IgnoreDotIgnore
+	res, err := client.Search(context.Background(), Request{
+		Pattern:            "  (a+)+",
+		FixedStrings:       true,
+		IncludeHidden:      true,
+		PreserveWhitespace: true,
+		IncludeDevCouncil:  true,
+		IgnoreDotIgnore:    true,
+	})
+	if err != nil {
+		t.Fatalf("extended search: %v", err)
+	}
+	if res.SchemaVersion != SchemaVersion {
+		t.Fatalf("expected schema_version %d, got %d", SchemaVersion, res.SchemaVersion)
+	}
+	found := map[string]string{}
+	for _, m := range res.Matches {
+		found[m.Path] = m.Line
+	}
+	if _, ok := found["ignored.txt"]; ok {
+		t.Fatalf("ignore_dot_ignore should prevent .ignore from overriding .gitignore: %+v", res.Matches)
+	}
+	if line, ok := found[".hidden/secret.txt"]; !ok || !strings.HasPrefix(line, "  ") {
+		t.Fatalf("expected hidden file with preserved leading whitespace, got: %+v", res.Matches)
+	}
+	if _, ok := found[".devcouncil/config.yml"]; !ok {
+		t.Fatalf("expected .devcouncil/config.yml when include_devcouncil is true, got: %+v", res.Matches)
+	}
+
+	// ListRequest with MaxFileBytes + IncludeOversized + IncludeHidden + IncludeDevCouncil + IgnoreDotIgnore
+	withoutOversized, err := client.List(context.Background(), ListRequest{
+		MaxResults:        MaxListResults,
+		IncludeHidden:     true,
+		IncludeDevCouncil: true,
+		IgnoreDotIgnore:   true,
+		MaxFileBytes:      512,
+	})
+	if err != nil {
+		t.Fatalf("list without oversized: %v", err)
+	}
+	if withoutOversized.Skipped.TooLarge != 1 {
+		t.Fatalf("expected oversized.txt to be skipped at 512 bytes, got: %+v", withoutOversized)
+	}
+
+	withOversized, err := client.List(context.Background(), ListRequest{
+		MaxResults:        MaxListResults,
+		IncludeHidden:     true,
+		IncludeOversized:  true,
+		IncludeDevCouncil: true,
+		IgnoreDotIgnore:   true,
+		MaxFileBytes:      512,
+	})
+	if err != nil {
+		t.Fatalf("list with oversized: %v", err)
+	}
+	hasOversized := false
+	for _, p := range withOversized.Paths {
+		if p == "oversized.txt" {
+			hasOversized = true
+			break
+		}
+	}
+	if !hasOversized {
+		t.Fatalf("expected oversized.txt when include_oversized is true, got: %+v", withOversized.Paths)
 	}
 }
 

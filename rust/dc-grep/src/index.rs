@@ -2,6 +2,7 @@
 //! and a file is excluded only when its opened descriptor matches the version
 //! read into the index. Missing evidence always means running the matcher.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, Metadata, TryLockError};
 use std::io::{self, Read, Write};
@@ -105,7 +106,7 @@ const INDEX_FILES: &[&str] = &[
     "lexical.bin",
 ];
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IndexRequest {
     pub root: PathBuf,
@@ -126,6 +127,7 @@ pub struct IndexRequest {
 #[derive(Debug, Serialize)]
 pub struct IndexResponse {
     pub ok: bool,
+    pub schema_version: u32,
     pub engine: &'static str,
     /// Files the walk reached. The trigram index's ceiling does not end the
     /// walk — the ranked index goes on — so this counts past it; only the
@@ -220,9 +222,10 @@ impl IndexResponse {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SearchIndex {
-    pub status: &'static str,
+    pub status: Cow<'static, str>,
     pub reason: Option<String>,
     pub files_indexed: usize,
     pub files_filtered: u64,
@@ -232,7 +235,7 @@ pub struct SearchIndex {
 impl SearchIndex {
     fn scan(reason: impl Into<String>) -> Self {
         Self {
-            status: "scan",
+            status: Cow::Borrowed("scan"),
             reason: Some(reason.into()),
             files_indexed: 0,
             files_filtered: 0,
@@ -375,7 +378,7 @@ impl Candidates {
             Ok((candidates, count)) => (
                 Some(candidates),
                 SearchIndex {
-                    status: "used",
+                    status: Cow::Borrowed("used"),
                     reason: None,
                     files_indexed: count,
                     files_filtered: 0,
@@ -623,6 +626,7 @@ fn build_with_limits(
     let mut evidence = FileEvidence::default();
     let mut response = IndexResponse {
         ok: true,
+        schema_version: crate::SCHEMA_VERSION,
         engine: "tgrep-core",
         files_seen: 0,
         files_indexed: 0,

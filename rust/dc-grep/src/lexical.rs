@@ -111,7 +111,7 @@ pub const MAX_QUERY_BYTES: usize = 1_024;
 pub const MAX_QUERY_TERMS: usize = 64;
 
 /// One ranked search.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct RankedRequest {
     /// The words to rank by. Not a regular expression: it is tokenised by the
     /// same tokeniser that built the index, because a query split differently
@@ -150,6 +150,7 @@ pub struct RankedHit {
 #[derive(Debug, Serialize)]
 pub struct RankedResponse {
     pub ok: bool,
+    pub schema_version: u32,
     pub query: String,
     pub count: usize,
     pub files: Vec<RankedHit>,
@@ -398,6 +399,7 @@ pub fn ranked_search(request: &RankedRequest) -> Result<RankedResponse, String> 
 
     Ok(RankedResponse {
         ok: true,
+        schema_version: crate::SCHEMA_VERSION,
         query: request.query.clone(),
         count: files.len(),
         files,

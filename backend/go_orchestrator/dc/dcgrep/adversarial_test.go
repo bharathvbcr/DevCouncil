@@ -186,6 +186,9 @@ func TestAvailableRequiresAPositiveIdentification(t *testing.T) {
 		{"ok:false with the right identity", "#!/bin/sh\necho '{\"ok\":false,\"searcher\":\"dc-grep\",\"schema_version\":1}'\n"},
 		{"nothing at all", "#!/bin/sh\nexit 0\n"},
 		{"not JSON", "#!/bin/sh\necho hello\n"},
+		{"missing limits and capabilities", "#!/bin/sh\necho '{\"ok\":true,\"searcher\":\"dc-grep\",\"schema_version\":1}'\n"},
+		{"listing limit below MaxListResults", "#!/bin/sh\necho '{\"ok\":true,\"searcher\":\"dc-grep\",\"schema_version\":1,\"limits\":{\"max_results\":5000,\"max_list_results\":5000},\"capabilities\":{\"fixed_strings\":true,\"include_hidden\":true,\"preserve_whitespace\":true,\"include_oversized\":true,\"include_symlinks\":true,\"precompose_unicode\":true,\"include_devcouncil\":true,\"ignore_dot_ignore\":true,\"include_git_tracked\":true}}'\n"},
+		{"missing required capability", "#!/bin/sh\necho '{\"ok\":true,\"searcher\":\"dc-grep\",\"schema_version\":1,\"limits\":{\"max_results\":5000,\"max_list_results\":200000},\"capabilities\":{\"fixed_strings\":false,\"include_hidden\":true,\"preserve_whitespace\":true,\"include_oversized\":true,\"include_symlinks\":true,\"precompose_unicode\":true,\"include_devcouncil\":true,\"ignore_dot_ignore\":true,\"include_git_tracked\":true}}'\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -197,7 +200,7 @@ func TestAvailableRequiresAPositiveIdentification(t *testing.T) {
 	}
 
 	good := New(fake(t, "good.sh",
-		"#!/bin/sh\necho '{\"ok\":true,\"searcher\":\"dc-grep\",\"schema_version\":1}'\n"), t.TempDir())
+		"#!/bin/sh\necho '{\"ok\":true,\"searcher\":\"dc-grep\",\"schema_version\":1,\"limits\":{\"max_results\":5000,\"max_list_results\":200000},\"capabilities\":{\"fixed_strings\":true,\"include_hidden\":true,\"preserve_whitespace\":true,\"include_oversized\":true,\"include_symlinks\":true,\"precompose_unicode\":true,\"include_devcouncil\":true,\"ignore_dot_ignore\":true,\"include_git_tracked\":true}}'\n"), t.TempDir())
 	if err := good.Available(context.Background()); err != nil {
 		t.Fatalf("a correct handshake must pass, got %v", err)
 	}

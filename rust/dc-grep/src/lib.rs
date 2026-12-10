@@ -62,6 +62,7 @@ use ignore::{WalkBuilder, WalkState};
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
+pub mod cli;
 mod git;
 mod index;
 mod lexical;
@@ -182,7 +183,7 @@ pub const MAX_LINE_BYTES_CEILING: usize = 64 * 1024;
 const ALWAYS_EXCLUDED: &[&str] = &[".git", ".devcouncil"];
 
 /// One search, as the Go execution plane asked for it.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Request {
     /// The regular expression (or literal string when `fixed_strings` is true)
     /// to find. Required, and never empty.
@@ -238,7 +239,7 @@ pub struct Request {
 }
 
 /// One matching line.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Hit {
     /// Repository-relative, forward-slashed on every platform.
     pub path: String,
@@ -246,7 +247,7 @@ pub struct Hit {
     /// The matched line, trimmed of surrounding whitespace and its terminator.
     pub line: String,
     /// Set when `line` is shorter than the line in the file.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub line_truncated: bool,
 }
 
@@ -267,7 +268,8 @@ pub struct Hit {
 /// vary run to run. This is written down rather than tidied away because a
 /// caller deciding whether to warn about coverage needs to know which of these
 /// numbers is a fact about the repository and which is a fact about the run.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Skipped {
     /// Files at or over `max_file_bytes`.
     pub too_large: u64,
@@ -299,25 +301,32 @@ pub struct Skipped {
 }
 
 /// The answer to one `Request`.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Response {
     /// Always true on this type. A failure is a different shape entirely —
     /// `{"ok":false,"error":...}` — so no caller can read a zero count out of
     /// a search that never ran.
     pub ok: bool,
+    /// The wire schema version that produced this response.
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
     pub pattern: String,
+    #[serde(default)]
     pub count: usize,
+    #[serde(default)]
     pub matches: Vec<Hit>,
     /// Set when the match limit stopped the walk early.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
     /// The limit that did the stopping, present whenever `truncated` is.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
     /// Files actually opened and searched.
     ///
     /// When `truncated` is set this is not the size of the tree and is not
     /// meant to be read as coverage: see `files_pruned`.
+    #[serde(default)]
     pub files_searched: u64,
     /// Files not opened because no possible content in them could change any
     /// field of this answer.
@@ -327,14 +336,66 @@ pub struct Response {
     /// one is work done, the other is work that was proved unnecessary. A
     /// caller reading `files_searched` alone against a repository's file
     /// count would otherwise conclude the search had gone blind.
-    #[serde(skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub files_pruned: u64,
     /// Candidate-index use, including exact filtering and stale-file counts.
+    #[serde(default)]
     pub index: SearchIndex,
+    #[serde(default)]
     pub skipped: Skipped,
     /// Whether ignore rules were applied, echoed back so a caller reporting
     /// the result can say which repository it searched.
+    #[serde(default)]
     pub ignore_rules_applied: bool,
+}
+
+/// Wire error envelope returned on stdout when a command cannot run.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ErrorResponse {
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
+/// Search and listing ceilings reported by `dcgrep health`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HealthLimits {
+    pub max_results: usize,
+    pub max_list_results: usize,
+}
+
+/// Feature flags reported by `dcgrep health`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HealthCapabilities {
+    pub fixed_strings: bool,
+    pub include_hidden: bool,
+    pub preserve_whitespace: bool,
+    pub include_oversized: bool,
+    pub include_symlinks: bool,
+    pub precompose_unicode: bool,
+    pub include_devcouncil: bool,
+    pub ignore_dot_ignore: bool,
+    pub include_git_tracked: bool,
+}
+
+/// Structured reply emitted by `dcgrep health`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HealthResponse {
+    pub ok: bool,
+    pub id: String,
+    pub component: String,
+    pub version: String,
+    pub searcher: String,
+    pub schema_version: u32,
+    pub engine: String,
+    pub index_engine: String,
+    pub ranked_engines: Vec<String>,
+    pub ranked_vocabularies: Vec<String>,
+    pub limits: HealthLimits,
+    pub capabilities: Option<HealthCapabilities>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -674,6 +735,7 @@ pub fn search(request: &Request) -> Result<Response, String> {
 
     Ok(Response {
         ok: true,
+        schema_version: SCHEMA_VERSION,
         pattern: request.pattern.clone(),
         count: matches.len(),
         matches,
@@ -688,7 +750,7 @@ pub fn search(request: &Request) -> Result<Response, String> {
 }
 
 /// One file listing, as the Go execution plane asked for it.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ListRequest {
     /// The repository root. Every path is relative to it.
     pub root: PathBuf,
@@ -730,16 +792,20 @@ pub struct ListRequest {
 }
 
 /// The answer to one `ListRequest`.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ListResponse {
     pub ok: bool,
+    #[serde(default)]
+    pub schema_version: u32,
     pub count: usize,
     pub paths: Vec<String>,
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
+    #[serde(default)]
     pub skipped: Skipped,
+    #[serde(default)]
     pub ignore_rules_applied: bool,
 }
 
@@ -791,6 +857,7 @@ pub fn list_files(request: &ListRequest) -> Result<ListResponse, String> {
     if apply_ignore_rules && has_git_root && target_inside_nested_git(&root, &target) {
         return Ok(ListResponse {
             ok: true,
+            schema_version: SCHEMA_VERSION,
             count: 0,
             paths: Vec::new(),
             truncated: false,
@@ -868,6 +935,7 @@ pub fn list_files(request: &ListRequest) -> Result<ListResponse, String> {
 
     Ok(ListResponse {
         ok: true,
+        schema_version: SCHEMA_VERSION,
         count: paths.len(),
         paths,
         truncated,
@@ -3491,5 +3559,68 @@ mod tests {
             assert_eq!(matched, expected, "v{index_version} matches: {res:?}");
             assert_eq!(res.skipped.unreadable, 0);
         }
+    }
+
+    #[test]
+    fn responses_emit_schema_version_and_wire_types_round_trip() {
+        let scratch = Scratch::new();
+        scratch.write("src/main.rs", b"fn schema_probe() {}\n");
+
+        let req = Request {
+            pattern: "schema_probe".to_string(),
+            root: scratch.path.clone(),
+            fixed_strings: true,
+            include_hidden: true,
+            ..Default::default()
+        };
+        let req_json = serde_json::to_string(&req).expect("serialize request");
+        let decoded_req: Request = serde_json::from_str(&req_json).expect("deserialize request");
+        assert_eq!(decoded_req.pattern, req.pattern);
+        assert!(decoded_req.fixed_strings);
+
+        let search_res = search(&decoded_req).expect("search runs");
+        assert_eq!(search_res.schema_version, SCHEMA_VERSION);
+        let search_json = serde_json::to_string(&search_res).expect("serialize response");
+        let decoded_res: Response =
+            serde_json::from_str(&search_json).expect("deserialize response");
+        assert_eq!(decoded_res.schema_version, SCHEMA_VERSION);
+        assert_eq!(decoded_res.count, 1);
+        assert_eq!(decoded_res.index.status.as_ref(), "scan");
+
+        let list_res = list_files(&ListRequest {
+            root: scratch.path.clone(),
+            ..Default::default()
+        })
+        .expect("list runs");
+        assert_eq!(list_res.schema_version, SCHEMA_VERSION);
+        let list_json = serde_json::to_string(&list_res).expect("serialize list response");
+        let decoded_list: ListResponse =
+            serde_json::from_str(&list_json).expect("deserialize list response");
+        assert_eq!(decoded_list.schema_version, SCHEMA_VERSION);
+
+        let index_res = build_index(&IndexRequest {
+            root: scratch.path.clone(),
+            ..Default::default()
+        })
+        .expect("index runs");
+        assert_eq!(index_res.schema_version, SCHEMA_VERSION);
+
+        let ranked_res = ranked_search(&RankedRequest {
+            query: "schema probe".to_string(),
+            root: scratch.path.clone(),
+            ..Default::default()
+        })
+        .expect("rank runs");
+        assert_eq!(ranked_res.schema_version, SCHEMA_VERSION);
+
+        let health = cli::health_response();
+        let health_json = serde_json::to_string(&health).expect("serialize health");
+        let decoded_health: HealthResponse =
+            serde_json::from_str(&health_json).expect("deserialize health");
+        assert!(decoded_health.ok);
+        assert_eq!(decoded_health.schema_version, SCHEMA_VERSION);
+        assert_eq!(decoded_health.limits.max_results, MAX_MAX_RESULTS);
+        assert_eq!(decoded_health.limits.max_list_results, MAX_LIST_RESULTS);
+        assert!(decoded_health.capabilities.is_some());
     }
 }
