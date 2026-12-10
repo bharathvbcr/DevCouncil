@@ -423,11 +423,21 @@ fn run_hook_inner(
         // outcome, its handler is contracted to stay silent when the index
         // cannot answer, and `pre_tool_use_never_emits_a_permission_decision`
         // guards what it may emit. This says nothing there.
-        let stderr_line = Some("devmap hook: no indexed repository found; no-op".to_string());
-        let stdout = if event == HookEvent::SessionStart {
-            unindexed_worktree_notice(&payload, executable)
+        let (stdout, seeded) = if event == HookEvent::SessionStart {
+            match unindexed_worktree_notice_with_status(&payload, executable) {
+                Some(notice) => (Some(notice.stdout), notice.seeded),
+                None => (None, false),
+            }
         } else {
-            None
+            (None, false)
+        };
+        let stderr_line = if seeded {
+            Some(
+                "devmap hook: unindexed worktree found; started background seeded build"
+                    .to_string(),
+            )
+        } else {
+            Some("devmap hook: no indexed repository found; no-op".to_string())
         };
         return Ok(HookOutcome {
             exit_code: 0,
@@ -830,44 +840,83 @@ fn unindexed_context_name(root: &Path) -> String {
 /// is the opt-in: this repository already chose DevMap, so indexing its new
 /// worktree is no decision the hook takes on the user's behalf. Any other
 /// unindexed tree keeps the rule that a hook never creates a store.
-fn unindexed_worktree_notice(payload: &Value, executable: &Path) -> Option<Value> {
-    let cwd = canonicalize_existing(&payload_cwd(payload)?).ok()?;
-    let root = devmap_extract::git_worktree_root(&cwd)?;
-    if is_unsafe_root(&root) || store_exists(&root) {
-        return None;
+struct UnindexedWorktreeNotice {
+    stdout: Value,
+    seeded: bool,
+}
+
+fn unindexed_worktree_candidates(payload: &Value) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    push_unique(&mut candidates, payload_cwd(payload));
+    if let Some(roots) = payload.get("workspace_roots").and_then(Value::as_array) {
+        for root in roots {
+            if let Some(path) = root.as_str() {
+                push_unique(&mut candidates, Some(PathBuf::from(path)));
+            }
+        }
     }
+    candidates
+}
+
+fn unindexed_worktree_notice_with_status(
+    payload: &Value,
+    executable: &Path,
+) -> Option<UnindexedWorktreeNotice> {
+    let root = unindexed_worktree_candidates(payload)
+        .into_iter()
+        .filter_map(|candidate| canonicalize_existing(&candidate).ok())
+        .filter_map(|canon| devmap_extract::git_worktree_root(&canon))
+        .find(|root| !is_unsafe_root(root) && !store_exists(root))?;
     let name = unindexed_context_name(&root);
     let opted_in =
         main_checkout_of(&root).filter(|main| !is_unsafe_root(main) && store_exists(main));
-    let text = match opted_in.map(|main| (detach_seeded_build(executable, &root, &main), main)) {
-        Some((Ok(()), main)) => format!(
-            "{name}: no DevMap index in this working tree yet, so `devmap build --seed-from` \
-             was started here in the background, copying this repository's main checkout ({}) \
-             index and then updating it for this tree. Until it lands (`devmap status` reports \
-             it), devmap_* queries here cannot be trusted: they may answer nothing, and an \
-             empty result is not evidence that a symbol is absent. Do not query the main \
-             checkout's index for this tree: it describes a different working state.",
-            context_line(&main.display().to_string())
-        ),
-        Some((Err(error), _)) => format!(
-            "{name}: no DevMap index in this working tree, and starting `devmap build` here in \
-             the background failed ({}). Run `devmap build` here to enable devmap_* queries; \
-             until then they cannot answer, and an empty result is not evidence that a symbol \
-             is absent.",
-            context_line(&truncate(&error.to_string(), EXEC_REFUSAL_CAP))
-        ),
-        None => format!(
-            "{name}: no DevMap index in this working tree. Run `devmap build` here to enable \
-             devmap_* queries; until then they cannot answer, and an empty result is not \
-             evidence that a symbol is absent."
-        ),
-    };
-    Some(json!({
-        "hookSpecificOutput": {
-            "hookEventName": "SessionStart",
-            "additionalContext": text,
-        }
-    }))
+    let (text, seeded) =
+        match opted_in.map(|main| (detach_seeded_build(executable, &root, &main), main)) {
+            Some((Ok(()), main)) => (
+                format!(
+                    "{name}: no DevMap index in this working tree yet, so `devmap build --seed-from` \
+                     was started here in the background, copying this repository's main checkout ({}) \
+                     index and then updating it for this tree. Until it lands (`devmap status` reports \
+                     it), devmap_* queries here cannot be trusted: they may answer nothing, and an \
+                     empty result is not evidence that a symbol is absent. Do not query the main \
+                     checkout's index for this tree: it describes a different working state.",
+                    context_line(&main.display().to_string())
+                ),
+                true,
+            ),
+            Some((Err(error), _)) => (
+                format!(
+                    "{name}: no DevMap index in this working tree, and starting `devmap build` here in \
+                     the background failed ({}). Run `devmap build` here to enable devmap_* queries; \
+                     until then they cannot answer, and an empty result is not evidence that a symbol \
+                     is absent.",
+                    context_line(&truncate(&error.to_string(), EXEC_REFUSAL_CAP))
+                ),
+                false,
+            ),
+            None => (
+                format!(
+                    "{name}: no DevMap index in this working tree. Run `devmap build` here to enable \
+                     devmap_* queries; until then they cannot answer, and an empty result is not \
+                     evidence that a symbol is absent."
+                ),
+                false,
+            ),
+        };
+    Some(UnindexedWorktreeNotice {
+        stdout: json!({
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": text,
+            }
+        }),
+        seeded,
+    })
+}
+
+#[cfg(test)]
+fn unindexed_worktree_notice(payload: &Value, executable: &Path) -> Option<Value> {
+    unindexed_worktree_notice_with_status(payload, executable).map(|notice| notice.stdout)
 }
 
 /// The main checkout of the linked worktree at `root`, when git has registered
@@ -1035,7 +1084,8 @@ const SESSION_START_CONTEXT_CAP: usize = MAX_HOOK_ROOTS
     * (REPO_CLAUSE_CAP + MARKER_REFUSAL_CAP + EXEC_REFUSAL_CAP)
     + HEALTH_NOTE_CAP
     + HEALTH_REMEDY.len()
-    + 512;
+    + HEALTH_NOTE_CAP
+    + 544;
 
 /// Coverage buckets that mean information was lost.
 ///
@@ -1299,6 +1349,7 @@ fn session_start_within(
     let mut ran_out_of_time = false;
     let mut completed_roots: usize = 0;
     let mut refused_roots: usize = 0;
+    let mut unqueryable_roots: usize = 0;
     for root in &selection.roots {
         if let Some(refusal) = marker_dir_refusal(root) {
             clauses.push(truncate(&refusal, MARKER_REFUSAL_CAP));
@@ -1356,7 +1407,14 @@ fn session_start_within(
             Err(_) => (None, true),
         };
         completed_roots += 1;
-        let catch_up = parse_status(&status_text)
+        let parsed_status = parse_status(&status_text);
+        if parsed_status
+            .as_ref()
+            .is_some_and(|status| status.get("query_ready").and_then(Value::as_bool) != Some(true))
+        {
+            unqueryable_roots += 1;
+        }
+        let catch_up = parsed_status
             .filter(index_is_behind_the_tree)
             .map(|_| catch_up_note(executable, root, started, budget));
         let label = repo_context_label(root, "repo");
@@ -1370,12 +1428,13 @@ fn session_start_within(
         }
         clauses.push(truncate(&clause, REPO_CLAUSE_CAP));
     }
-    // The directive is withheld only when every root was refused: a root that
-    // merely ran out of budget (or whose probe failed) is still queryable, and
-    // the directive was always present when no repository answered.
-    let has_queryable_root = selection.roots.is_empty() || refused_roots < selection.roots.len();
+    // The directive is withheld when every root was refused or reported
+    // `query_ready: false`: a root that merely ran out of budget (or whose
+    // probe failed) is still treated as potentially queryable.
+    let has_queryable_root =
+        selection.roots.is_empty() || (refused_roots + unqueryable_roots) < selection.roots.len();
 
-    let additional = compose_session_start(
+    let additional = compose_session_start_with_codex(
         clauses,
         ran_out_of_time,
         selection.capped,
@@ -1383,6 +1442,7 @@ fn session_start_within(
         selection.roots.len(),
         has_queryable_root,
         crate::installation::plugin_warning(),
+        crate::installation::codex_trust_warning(),
     );
     Ok(json!({
         "hookSpecificOutput": {
@@ -2835,6 +2895,7 @@ pub(crate) fn marker_dir_refusal(root: &Path) -> Option<String> {
 /// admit it was partial was the pass whose admission got cut. Budget logic
 /// reachable only by spawning child processes is budget logic that never gets
 /// a direct test, which is why this takes clauses rather than roots.
+#[cfg(test)]
 fn compose_session_start(
     clauses: Vec<String>,
     ran_out_of_time: bool,
@@ -2843,6 +2904,29 @@ fn compose_session_start(
     total_roots: usize,
     has_queryable_root: bool,
     health: Option<String>,
+) -> String {
+    compose_session_start_with_codex(
+        clauses,
+        ran_out_of_time,
+        capped,
+        completed_roots,
+        total_roots,
+        has_queryable_root,
+        health,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose_session_start_with_codex(
+    clauses: Vec<String>,
+    ran_out_of_time: bool,
+    capped: bool,
+    completed_roots: usize,
+    total_roots: usize,
+    has_queryable_root: bool,
+    health: Option<String>,
+    codex_trust: Option<String>,
 ) -> String {
     let mut lines = clauses;
     // Installation health, stated once. A bundle whose hooks still use
@@ -2855,6 +2939,15 @@ fn compose_session_start(
         if !note.is_empty() {
             lines.push(format!(
                 "DevMap install: {} — {HEALTH_REMEDY}",
+                truncate(note, HEALTH_NOTE_CAP)
+            ));
+        }
+    }
+    if let Some(note) = codex_trust {
+        let note = note.trim();
+        if !note.is_empty() {
+            lines.push(format!(
+                "DevMap Codex config: {}",
                 truncate(note, HEALTH_NOTE_CAP)
             ));
         }
@@ -12363,5 +12456,122 @@ mod attack_hook_trust {
             !notice.contains('\u{202e}'),
             "raw bidi override in hook context: {notice:?}"
         );
+    }
+
+    #[test]
+    fn compose_session_start_with_codex_omits_claude_remedy_for_codex_trust() {
+        let out = compose_session_start_with_codex(
+            vec!["repo: ready".into()],
+            false,
+            false,
+            1,
+            1,
+            true,
+            None,
+            Some("Codex hooks.trust names missing /tmp/hooks.json: stale trust record".into()),
+        );
+        assert!(
+            out.contains("Codex hooks.trust"),
+            "codex trust warning must be emitted: {out}"
+        );
+        assert!(
+            !out.contains("devmap claude plugin"),
+            "codex trust warning must not append Claude plugin remedy: {out}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_start_omits_directive_when_all_roots_are_not_query_ready() {
+        let base = scratch("ss-unqueryable");
+        let repo = base.join("repo");
+        fs::create_dir_all(repo.join(".devcouncil/codeintel")).unwrap();
+        fs::write(repo.join(".devcouncil/codeintel/devmap.sqlite"), b"x").unwrap();
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let fake = outside.join("devmap");
+        fs::write(
+            &fake,
+            "#!/bin/sh\nif [ \"$2\" = \"status\" ]; then\n  printf '{\"query_ready\":false,\"degraded_reason\":\"no generation\"}\\n'\nfi\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let selection = RootSelection::whole(vec![repo.clone()]);
+        let result = session_start_within(&fake, &selection, SESSION_START_BUDGET)
+            .expect("session_start_within succeeds");
+        let _ = fs::remove_dir_all(&base);
+        let text = result.to_string();
+        assert!(text.contains("NOT QUERYABLE"), "{text}");
+        assert!(
+            !text.contains("Ask DevMap before reading files"),
+            "unqueryable roots must omit DEVMAP_DIRECTIVE: {text}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_start_logs_background_seeding_from_cwd_and_workspace_roots() {
+        let base = scratch("ss-auto-seed-stderr");
+        let main = base.join("main");
+        let wt = base.join("wt");
+        fs::create_dir_all(main.join(".git/worktrees/wt")).unwrap();
+        fs::create_dir_all(main.join(".devcouncil/codeintel")).unwrap();
+        fs::write(main.join(".devcouncil/codeintel/devmap.sqlite"), b"x").unwrap();
+        fs::create_dir_all(&wt).unwrap();
+        fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", main.join(".git/worktrees/wt").display()),
+        )
+        .unwrap();
+        fs::write(
+            main.join(".git/worktrees/wt/gitdir"),
+            format!("{}\n", wt.join(".git").display()),
+        )
+        .unwrap();
+
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let fake = outside.join("devmap");
+        fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Case 1: unindexed worktree via `cwd`
+        let cwd_payload = json!({ "cwd": wt.display().to_string() }).to_string();
+        let outcome_cwd = run_hook(HookEvent::SessionStart, cwd_payload.as_bytes(), &fake, None);
+        assert_eq!(outcome_cwd.exit_code, 0);
+        let stderr_cwd = outcome_cwd.stderr_line.as_deref().unwrap_or("");
+        assert!(
+            stderr_cwd.contains("background seeded build") && !stderr_cwd.contains("no-op"),
+            "cwd auto-seed must not log no-op: {stderr_cwd:?}"
+        );
+        assert!(
+            outcome_cwd
+                .stdout
+                .as_ref()
+                .is_some_and(|v| v.to_string().contains("--seed-from")),
+            "cwd auto-seed must report seeded build in stdout: {:?}",
+            outcome_cwd.stdout
+        );
+
+        // Case 2: unindexed worktree via `workspace_roots` (without `cwd`)
+        let ws_payload = json!({ "workspace_roots": [wt.display().to_string()] }).to_string();
+        let outcome_ws = run_hook(HookEvent::SessionStart, ws_payload.as_bytes(), &fake, None);
+        assert_eq!(outcome_ws.exit_code, 0);
+        let stderr_ws = outcome_ws.stderr_line.as_deref().unwrap_or("");
+        assert!(
+            stderr_ws.contains("background seeded build") && !stderr_ws.contains("no-op"),
+            "workspace_roots auto-seed must not log no-op: {stderr_ws:?}"
+        );
+        assert!(
+            outcome_ws
+                .stdout
+                .as_ref()
+                .is_some_and(|v| v.to_string().contains("--seed-from")),
+            "workspace_roots auto-seed must report seeded build in stdout: {:?}",
+            outcome_ws.stdout
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

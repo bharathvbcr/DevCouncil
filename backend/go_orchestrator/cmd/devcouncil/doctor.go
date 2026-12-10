@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 
@@ -18,7 +19,9 @@ Reports the task store (the workbench.db config key, default
 .devcouncil/state.sqlite), whether it can be opened, the gate mode, and how many
 ready items it holds: all of them, and how many next_task would offer under the
 gate mode in force (a task with a blocking gap is not offered under enforce).
-Exits 1 when the store cannot be read.
+Exits 1 when the store cannot be read (under --mcp, an absent default task store
+is noted without failing when all MCP probes pass; an explicit workbench.db that
+is missing or unreadable still exits 1).
 
 --mcp also starts each MCP server an agent here is given (this host's
 "devcouncil mcp" and "devmap mcp"), runs initialize and tools/list under a
@@ -46,6 +49,8 @@ type doctorReport struct {
 	Problems   []string `json:"problems,omitempty"`
 	// MCP is present only under --mcp.
 	MCP []mcpProbe `json:"mcp,omitempty"`
+	// storeAbsent is true when --mcp tolerated an absent default task store.
+	storeAbsent bool
 }
 
 func runDoctor(args []string) int {
@@ -78,7 +83,7 @@ func runDoctor(args []string) int {
 		console.Errorf("doctor: %v\n", err)
 		return 2
 	}
-	report := inspectStore(root)
+	report := inspectStore(root, probeMCP)
 	if probeMCP {
 		report.MCP = probeMCPServers(console.Context(), root)
 		for _, p := range report.MCP {
@@ -102,8 +107,11 @@ func runDoctor(args []string) int {
 }
 
 // inspectStore asks the store the questions next_task depends on. Every
-// question that cannot be answered is a problem, never a zero.
-func inspectStore(root string) doctorReport {
+// question that cannot be answered is a problem, never a zero. When
+// allowAbsentDefaultStore is true (under --mcp), a missing default store path
+// is noted without failing the run; an explicit workbench.db that is missing or
+// unreadable still fails.
+func inspectStore(root string, allowAbsentDefaultStore bool) doctorReport {
 	snap := gatescfg.Resolve(root)
 	report := doctorReport{
 		Root: root, WorkbenchDB: gatescfg.DefaultWorkbenchDB(root), DBOrigin: gatescfg.OriginDefault,
@@ -119,6 +127,11 @@ func inspectStore(root string) doctorReport {
 		return report
 	}
 	if _, err := os.Stat(loc.Path); err != nil {
+		if allowAbsentDefaultStore && loc.Origin == gatescfg.OriginDefault && errors.Is(err, os.ErrNotExist) {
+			report.storeAbsent = true
+			report.OK = len(report.Problems) == 0
+			return report
+		}
 		report.Problems = append(report.Problems, fmt.Sprintf("no task store at %s (create a task with `devcouncil task create`)", loc.Path))
 		return report
 	}
@@ -159,9 +172,13 @@ func inspectStore(root string) doctorReport {
 }
 
 func printDoctor(r doctorReport) {
-	console.Printf("task store:   %s (%s)\n", r.WorkbenchDB, r.DBOrigin)
+	if r.storeAbsent {
+		console.Printf("task store:   %s (%s, not present)\n", r.WorkbenchDB, r.DBOrigin)
+	} else {
+		console.Printf("task store:   %s (%s)\n", r.WorkbenchDB, r.DBOrigin)
+	}
 	console.Printf("gate mode:    %s\n", r.GateMode)
-	if r.ReadyItems > 0 || r.OK {
+	if !r.storeAbsent && (r.ReadyItems > 0 || r.OK) {
 		console.Printf("ready items:  %d (%d offered by next_task under %s, %d blocked by gaps)\n",
 			r.ReadyItems, r.Offered, r.GateMode, r.Blocked)
 		if r.NextTask != "" {
