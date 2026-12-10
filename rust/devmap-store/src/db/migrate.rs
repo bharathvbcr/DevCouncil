@@ -8,9 +8,10 @@ use crate::schema::{
     MIGRATION_V18_TO_V19, MIGRATION_V19_TO_V20, MIGRATION_V20_TO_V21, MIGRATION_V21_TO_V22,
     MIGRATION_V23_TO_V24, MIGRATION_V25_TO_V26, MIGRATION_V26_TO_V27, MIGRATION_V27_TO_V28,
     MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30, MIGRATION_V30_TO_V31, MIGRATION_V31_TO_V32,
-    MIGRATION_V3_TO_V4, MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6,
-    MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10,
-    MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
+    MIGRATION_V32_TO_V33, MIGRATION_V3_TO_V4, MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES,
+    MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9,
+    MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE, SEED_REBIND_TABLE,
+    VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -399,6 +400,13 @@ impl Store {
                 insert_stmt.execute(params![rowid, name_tok, qname_tok, doc_tok])?;
             }
         }
+        Ok(())
+    }
+
+    /// The v33 rung: create the precomputed edge-snapshot and generation status
+    /// summary tables ([`MIGRATION_V32_TO_V33`]).
+    fn migrate_to_v33(conn: &Connection) -> Result<()> {
+        conn.execute_batch(MIGRATION_V32_TO_V33)?;
         Ok(())
     }
 
@@ -913,6 +921,7 @@ impl Store {
             Self::migrate_to_v30(tx)?;
             Self::migrate_to_v31(tx)?;
             Self::migrate_to_v32(tx)?;
+            Self::migrate_to_v33(tx)?;
             // That rung drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -1350,6 +1359,11 @@ impl Store {
             Self::migrate_to_v32(conn)?;
             conn.execute("PRAGMA user_version = 32", [])?;
             version = 32;
+        }
+        if version == 32 {
+            Self::migrate_to_v33(conn)?;
+            conn.execute("PRAGMA user_version = 33", [])?;
+            version = 33;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

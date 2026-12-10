@@ -1233,7 +1233,7 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, 32);
+    assert_eq!(version, 33);
     assert_eq!(floor, 30);
 
     let _ = fs::remove_dir_all(&dir);

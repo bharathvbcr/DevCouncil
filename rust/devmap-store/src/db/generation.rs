@@ -272,6 +272,155 @@ fn unsigned_epoch(text: &str) -> Option<u64> {
     text.parse().ok()
 }
 
+struct ParsedAnalysisStatusFields {
+    resolver_stamp: ResolverStamp,
+    analysis_status: Option<AnalysisStatus>,
+    resolution_rate: Option<Option<devmap_analyze::ResolutionRate>>,
+}
+
+/// Extract `resolver_epoch`, `status`, and `resolution_rate` from
+/// `generations.analysis_json` in a single streaming JSON pass, skipping large
+/// fields such as `dead_symbols` and `communities` without allocating them.
+fn parse_analysis_status_fields(raw: &str) -> ParsedAnalysisStatusFields {
+    struct TopLevelVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for TopLevelVisitor {
+        type Value = ParsedAnalysisStatusFields;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON value")
+        }
+
+        fn visit_bool<E>(self, _v: bool) -> std::result::Result<Self::Value, E> {
+            Ok(non_object_fields())
+        }
+
+        fn visit_i64<E>(self, _v: i64) -> std::result::Result<Self::Value, E> {
+            Ok(non_object_fields())
+        }
+
+        fn visit_u64<E>(self, _v: u64) -> std::result::Result<Self::Value, E> {
+            Ok(non_object_fields())
+        }
+
+        fn visit_f64<E>(self, _v: f64) -> std::result::Result<Self::Value, E> {
+            Ok(non_object_fields())
+        }
+
+        fn visit_str<E>(self, _v: &str) -> std::result::Result<Self::Value, E> {
+            Ok(non_object_fields())
+        }
+
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(non_object_fields())
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(non_object_fields())
+        }
+
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut epoch_count: usize = 0;
+            let mut epoch_string: Option<String> = None;
+            let mut epoch_non_string = false;
+            let mut analysis_status: Option<AnalysisStatus> = None;
+            let mut resolution_rate: Option<Option<devmap_analyze::ResolutionRate>> = Some(None);
+
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                match key.as_ref() {
+                    "resolver_epoch" => {
+                        epoch_count += 1;
+                        let value = map.next_value::<serde_json::Value>()?;
+                        match value {
+                            serde_json::Value::String(s) => epoch_string = Some(s),
+                            _ => epoch_non_string = true,
+                        }
+                    }
+                    "status" => {
+                        let value = map.next_value::<serde_json::Value>()?;
+                        analysis_status = serde_json::from_value::<AnalysisStatus>(value).ok();
+                    }
+                    "resolution_rate" => {
+                        let value = map.next_value::<serde_json::Value>()?;
+                        resolution_rate = match value {
+                            serde_json::Value::Null => Some(None),
+                            other => {
+                                serde_json::from_value::<devmap_analyze::ResolutionRate>(other)
+                                    .ok()
+                                    .map(Some)
+                            }
+                        };
+                    }
+                    _ => {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+            }
+
+            let resolver_stamp = match (epoch_count, epoch_non_string, epoch_string) {
+                (0, _, _) => ResolverStamp::Unrecorded,
+                (1, false, Some(stored)) => {
+                    let current = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
+                    if stored == current {
+                        ResolverStamp::Current
+                    } else {
+                        match (unsigned_epoch(&stored), unsigned_epoch(current)) {
+                            (Some(stored), Some(current)) if stored < current => {
+                                ResolverStamp::Older
+                            }
+                            (Some(stored), Some(current)) if stored > current => {
+                                ResolverStamp::Newer
+                            }
+                            _ => ResolverStamp::Different,
+                        }
+                    }
+                }
+                _ => ResolverStamp::Malformed,
+            };
+
+            Ok(ParsedAnalysisStatusFields {
+                resolver_stamp,
+                analysis_status,
+                resolution_rate,
+            })
+        }
+    }
+
+    fn non_object_fields() -> ParsedAnalysisStatusFields {
+        ParsedAnalysisStatusFields {
+            resolver_stamp: ResolverStamp::Unrecorded,
+            analysis_status: None,
+            resolution_rate: None,
+        }
+    }
+
+    struct Wrapper(ParsedAnalysisStatusFields);
+    impl<'de> serde::Deserialize<'de> for Wrapper {
+        fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(TopLevelVisitor).map(Wrapper)
+        }
+    }
+
+    match serde_json::from_str::<Wrapper>(raw) {
+        Ok(Wrapper(fields)) => fields,
+        Err(_) => ParsedAnalysisStatusFields {
+            resolver_stamp: ResolverStamp::Unreadable,
+            analysis_status: None,
+            resolution_rate: None,
+        },
+    }
+}
+
 impl Store {
     /// Re-measure a build's `build_ms` once all of its work is done.
     ///
@@ -904,7 +1053,7 @@ impl Store {
         };
         let hashes = self.latest_file_hashes()?;
         let stored = self.latest_discovery_inventory()?;
-        let scanned = match devmap_extract::scan_tree(Path::new(&root)) {
+        let scanned = match devmap_extract::scan_tree_hashes(Path::new(&root)) {
             Ok(scanned) => scanned,
             Err(error) => {
                 return Err(refusal(format!(
@@ -1296,16 +1445,36 @@ impl Store {
                 }
             }
         }
-        let nodes: usize = snapshot.query_row(
-            "SELECT COUNT(*) FROM generation_nodes WHERE generation_id = ?1",
-            params![generation],
-            |row| row.get::<_, i64>(0).map(|n| n as usize),
-        )?;
-        let edges: usize = snapshot.query_row(
-            "SELECT COUNT(*) FROM generation_edges WHERE generation_id = ?1",
-            params![generation],
-            |row| row.get::<_, i64>(0).map(|n| n as usize),
-        )?;
+        let persisted: Option<(i64, i64)> =
+            if Self::relation_is_table(snapshot, "generation_status_summary")? {
+                snapshot
+                    .query_row(
+                        "SELECT node_count, edge_count
+                           FROM generation_status_summary
+                          WHERE generation_id = ?1",
+                        params![generation],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?
+            } else {
+                None
+            };
+        let (nodes, edges) = match persisted {
+            Some((n, e)) if n >= 0 && e >= 0 => (n as usize, e as usize),
+            _ => {
+                let nodes: usize = snapshot.query_row(
+                    "SELECT COUNT(*) FROM generation_nodes WHERE generation_id = ?1",
+                    params![generation],
+                    |row| row.get::<_, i64>(0).map(|n| n as usize),
+                )?;
+                let edges: usize = snapshot.query_row(
+                    "SELECT COUNT(*) FROM generation_edges WHERE generation_id = ?1",
+                    params![generation],
+                    |row| row.get::<_, i64>(0).map(|n| n as usize),
+                )?;
+                (nodes, edges)
+            }
+        };
         if let Ok(mut cache) = self.generation_counts.lock() {
             *cache = Some((generation, nodes, edges));
         }
@@ -2225,10 +2394,12 @@ generation {latest}; run `devmap status` to re-verify",
         }
         let scan = match (cancel, max_source_bytes) {
             (Some(flag), Some(limit)) => {
-                devmap_extract::scan_tree_bounded(Path::new(&root), flag, limit)
+                devmap_extract::scan_tree_hashes_bounded(Path::new(&root), flag, limit)
             }
-            (Some(flag), None) => devmap_extract::scan_tree_cancellable(Path::new(&root), flag),
-            (None, _) => devmap_extract::scan_tree(Path::new(&root)),
+            (Some(flag), None) => {
+                devmap_extract::scan_tree_hashes_cancellable(Path::new(&root), flag)
+            }
+            (None, _) => devmap_extract::scan_tree_hashes(Path::new(&root)),
         };
         let scanned = match scan {
             Ok(scanned) => scanned,
@@ -2555,7 +2726,12 @@ generation {latest}; run `devmap status` to re-verify",
                 "generation provenance is unreadable ({error}); run `devmap build` to rewrite it"
             )
         });
-        let resolver_stamp = Self::resolver_stamp_on(&snapshot).map_err(|error| error.to_string());
+        let resolver_stamp = match latest {
+            Some(gen_id) => self
+                .read_status_analysis_meta_once(&snapshot, gen_id, stamp)
+                .map_err(|error| error.to_string()),
+            None => Ok(ResolverStamp::Current),
+        };
         let policy_rule_set: Option<String> = match latest {
             Some(gen_id) => snapshot
                 .query_row(
@@ -2618,6 +2794,35 @@ generation {latest}; run `devmap status` to re-verify",
                 return Ok(None);
             }
         }
+        if let Some(generation) = generation {
+            if Self::relation_is_table(snapshot, "generation_status_summary")? {
+                let persisted_clean: Option<i64> = snapshot
+                    .query_row(
+                        "SELECT payload_encoding_clean
+                           FROM generation_status_summary
+                          WHERE generation_id = ?1",
+                        params![generation],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if persisted_clean == Some(1) {
+                    let has_unconverted: bool = snapshot.query_row(
+                        &format!(
+                            "SELECT EXISTS(SELECT 1 FROM file_payloads WHERE {})",
+                            crate::schema::UNCONVERTED_PAYLOAD_PREDICATE_SQL
+                        ),
+                        [],
+                        |row| row.get::<_, i64>(0).map(|v| v != 0),
+                    )?;
+                    if !has_unconverted {
+                        if let Ok(mut checks) = self.generation_checks.lock() {
+                            checks.payload_encoding_clean = Some(Keyed::new(generation, stamp, ()));
+                        }
+                        return Ok(None);
+                    }
+                }
+            }
+        }
         let reason = Self::payload_encoding_reason_locked(snapshot)?;
         if let (None, Some(generation), Ok(mut checks)) =
             (&reason, generation, self.generation_checks.lock())
@@ -2625,6 +2830,41 @@ generation {latest}; run `devmap status` to re-verify",
             checks.payload_encoding_clean = Some(Keyed::new(generation, stamp, ()));
         }
         Ok(reason)
+    }
+
+    /// Parse `generations.analysis_json` once during `status_snapshot` to
+    /// extract `resolver_epoch`, `status`, and `resolution_rate` in a single
+    /// streaming pass (skipping `dead_symbols` and `communities` via
+    /// `IgnoredAny`), and populate the per-generation caches for
+    /// [`Self::latest_analysis_status`] and [`Self::latest_resolution_rate`].
+    fn read_status_analysis_meta_once(
+        &self,
+        snapshot: &rusqlite::Transaction<'_>,
+        generation: u32,
+        stamp: ConnectionStamp,
+    ) -> Result<ResolverStamp> {
+        let raw: Option<String> = snapshot
+            .query_row(
+                "SELECT analysis_json FROM generations WHERE id = ?1",
+                params![generation],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(ResolverStamp::Current);
+        };
+        let parsed = parse_analysis_status_fields(&raw);
+        if let Some(status) = parsed.analysis_status {
+            if let Ok(mut cache) = self.generation_analysis_status.lock() {
+                *cache = Some((generation, status));
+            }
+        }
+        if let Some(rate) = parsed.resolution_rate {
+            if let Ok(mut checks) = self.generation_checks.lock() {
+                checks.resolution_rate = Some(Keyed::new(generation, stamp, rate));
+            }
+        }
+        Ok(parsed.resolver_stamp)
     }
 
     /// This connection's [`ConnectionStamp`] now.
@@ -3026,9 +3266,15 @@ generation {latest}; run `devmap status` to re-verify",
     /// already enforce. A malformed blob is an error, not an invented default.
     pub fn latest_resolution_rate(&self) -> Result<Option<devmap_analyze::ResolutionRate>> {
         let conn = lock_conn(&self.conn)?;
+        let stamp = Self::connection_stamp(&conn)?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
+        if let Ok(checks) = self.generation_checks.lock() {
+            if let Some(rate) = Keyed::holds(&checks.resolution_rate, generation, stamp) {
+                return Ok(rate.clone());
+            }
+        }
         let raw: Option<String> = snapshot
             .query_row(
                 "SELECT json_extract(analysis_json, '$.resolution_rate')
@@ -3038,16 +3284,20 @@ generation {latest}; run `devmap status` to re-verify",
             )
             .optional()?
             .flatten();
-        let Some(raw) = raw else {
-            return Ok(None);
+        let rate = match raw {
+            None => None,
+            Some(raw) => serde_json::from_str::<devmap_analyze::ResolutionRate>(&raw)
+                .map(Some)
+                .map_err(|error| {
+                    refusal(format!(
+                        "stored generation resolution_rate is invalid: {error}"
+                    ))
+                })?,
         };
-        serde_json::from_str::<devmap_analyze::ResolutionRate>(&raw)
-            .map(Some)
-            .map_err(|error| {
-                refusal(format!(
-                    "stored generation resolution_rate is invalid: {error}"
-                ))
-            })
+        if let Ok(mut checks) = self.generation_checks.lock() {
+            checks.resolution_rate = Some(Keyed::new(generation, stamp, rate.clone()));
+        }
+        Ok(rate)
     }
 
     /// Files of the latest generation that were refused for the wall-clock
@@ -3325,6 +3575,33 @@ generation {latest}; run `devmap status` to re-verify",
             if let Some(count) = Keyed::holds(&checks.edge_confidence_mismatches, generation, stamp)
             {
                 return Ok(Some(*count));
+            }
+        }
+        if Self::relation_is_table(&snapshot, "generation_status_summary")? {
+            let persisted: Option<i64> = snapshot
+                .query_row(
+                    "SELECT edge_confidence_mismatches
+                       FROM generation_status_summary
+                      WHERE generation_id = ?1",
+                    params![generation],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if persisted == Some(0) {
+                let has_mismatch: bool = snapshot.query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM edge_rows WHERE {})",
+                        crate::schema::EDGE_CONFIDENCE_MISMATCH_PREDICATE_SQL
+                    ),
+                    [],
+                    |row| row.get::<_, i64>(0).map(|v| v != 0),
+                )?;
+                if !has_mismatch {
+                    if let Ok(mut checks) = self.generation_checks.lock() {
+                        checks.edge_confidence_mismatches = Some(Keyed::new(generation, stamp, 0));
+                    }
+                    return Ok(Some(0));
+                }
             }
         }
         let ladder: String = ResolutionKind::ALL

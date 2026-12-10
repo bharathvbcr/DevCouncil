@@ -1134,6 +1134,9 @@ struct GenerationChecks {
     /// No unconverted payload was found (a clean answer only; a fault is
     /// re-read, since another process's writer open can heal it).
     payload_encoding_clean: Option<Keyed<()>>,
+    /// Parsed `resolution_rate` from `generations.analysis_json`, populated
+    /// during single-pass `status` analysis parsing.
+    resolution_rate: Option<Keyed<Option<devmap_analyze::ResolutionRate>>>,
 }
 
 /// Process-local memo of the last [`Store::status`] source check.
@@ -2940,6 +2943,25 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     (
         "generation_coverage_gaps",
         &["generation_id", "gap", "path", "reason"],
+    ),
+    (
+        "generation_edge_snapshots",
+        &[
+            "generation_id",
+            "format_version",
+            "edge_count",
+            "snapshot_blob",
+        ],
+    ),
+    (
+        "generation_status_summary",
+        &[
+            "generation_id",
+            "node_count",
+            "edge_count",
+            "edge_confidence_mismatches",
+            "payload_encoding_clean",
+        ],
     ),
     // v19's digest cache. Listed for the same reason the two above are: nothing
     // reads it but the write path, so a migration that created it with the

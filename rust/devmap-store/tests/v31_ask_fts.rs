@@ -74,9 +74,9 @@ fn v31_to_v32_migration_backfills_ask_fts_and_keeps_reader_floor_at_30() {
         .unwrap();
     }
 
-    // Re-opening as writer runs migrate_to_v32 and backfills ask_fts.
+    // Re-opening as writer runs migrate_to_v32 (backfilling ask_fts) and migrate_to_v33.
     let store = Store::open(&db).unwrap();
-    assert_eq!(CURRENT_SCHEMA_VERSION, 32);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 33);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
 
     let conn = rusqlite::Connection::open(&db).unwrap();
@@ -88,7 +88,7 @@ fn v31_to_v32_migration_backfills_ask_fts_and_keeps_reader_floor_at_30() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 32);
+    assert_eq!(version, 33);
     assert_eq!(floor, 30, "v30 read-only readers must still be admitted");
 
     // Querying by camelCase-split docstring terms ("llm", "cache", "timeout")
