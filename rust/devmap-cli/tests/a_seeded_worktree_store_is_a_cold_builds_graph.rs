@@ -1185,14 +1185,26 @@ fn stacked_cli_read_commands_merge_delta_without_writing_a_single_byte_and_refus
     json_of(&fx.devmap(&lane, &["--json", "deps", "--", "src/a.py"]));
 
     let after = state_snapshot(&state);
+    // Query telemetry (`sessions/live.jsonl`, `sessions/queried/`,
+    // `sessions/unattributed.last`) is recorded beside a stacked lane's
+    // `stack_lease.json` on purpose, as it is beside any store (PR #157). It
+    // is the one write a read verb makes; the store, the delta and the lease
+    // stay byte-for-byte unchanged.
+    let telemetry = Path::new("sessions");
     let changed: Vec<&PathBuf> = before
         .keys()
         .chain(after.keys())
+        .filter(|path| !path.starts_with(telemetry))
         .filter(|path| before.get(*path) != after.get(*path))
         .collect();
     assert!(
         changed.is_empty(),
         "CLI read commands changed a byte or an mtime under the lane's state dir: {changed:?}"
+    );
+    assert!(
+        after.contains_key(&telemetry.join("live.jsonl")),
+        "the stacked lane's reads must be on the session record: {:?}",
+        after.keys().collect::<Vec<_>>()
     );
     assert!(!state.join("delta.sqlite-wal").exists());
     assert!(!state.join("delta.sqlite-shm").exists());
