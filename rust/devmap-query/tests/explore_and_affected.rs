@@ -361,6 +361,20 @@ fn a_target_that_matches_nothing_is_reported_rather_than_answered_as_zero() {
         ),
         "a radius with no seed must be unavailable, not an available zero"
     );
+    assert_eq!(
+        report.tests.resolution, report.blast_radius.layers.resolution,
+        "an affected-tests response with no matching target must be unavailable, not an available zero"
+    );
+    assert!(
+        report.tests.walk_incomplete.is_none(),
+        "an unavailable response must not duplicate an unmatched-target warning in walk_incomplete: {:?}",
+        report.tests.walk_incomplete
+    );
+    assert!(
+        report.blast_radius.layers.walk_incomplete.is_none(),
+        "an unavailable blast radius must not duplicate an unmatched-target warning in walk_incomplete: {:?}",
+        report.blast_radius.layers.walk_incomplete
+    );
 
     // A mix must not let the matched half vouch for the unmatched half.
     let mixed = engine
@@ -368,7 +382,7 @@ fn a_target_that_matches_nothing_is_reported_rather_than_answered_as_zero() {
             &["render".to_string(), "no_such_symbol_anywhere".to_string()],
             8_000,
             0.0,
-            3,
+            8,
         )
         .unwrap();
     assert_eq!(
@@ -379,6 +393,47 @@ fn a_target_that_matches_nothing_is_reported_rather_than_answered_as_zero() {
     assert!(
         !mixed.blast_radius.seeds.is_empty(),
         "the matched target must still seed the walk"
+    );
+    assert_eq!(
+        mixed.tests.resolution,
+        ResolutionAvailability::Available,
+        "a partial match must still return available results for the matched targets"
+    );
+    assert!(
+        mixed
+            .tests
+            .walk_incomplete
+            .as_deref()
+            .is_some_and(|reason| reason.contains("1 target(s)")),
+        "partial unmatched targets must mark tests.walk_incomplete: {:?}",
+        mixed.tests.walk_incomplete
+    );
+    assert_eq!(
+        mixed.blast_radius.layers.walk_incomplete, mixed.tests.walk_incomplete,
+        "partial unmatched targets must mark blast_radius.layers.walk_incomplete identically"
+    );
+
+    // Partial unmatched targets coinciding with a depth cap must preserve both reasons.
+    let mixed_capped = engine
+        .affected_tests(
+            &["render".to_string(), "no_such_symbol_anywhere".to_string()],
+            8_000,
+            0.0,
+            1,
+        )
+        .unwrap();
+    let capped_reason = mixed_capped
+        .tests
+        .walk_incomplete
+        .as_deref()
+        .expect("mixed depth-capped walk must be incomplete");
+    assert!(
+        capped_reason.contains("1 target(s)") && capped_reason.contains(';'),
+        "combined walk_incomplete must keep both depth-cap and unmatched-target reasons: {capped_reason}"
+    );
+    assert_eq!(
+        mixed_capped.blast_radius.layers.walk_incomplete,
+        mixed_capped.tests.walk_incomplete,
     );
 }
 
