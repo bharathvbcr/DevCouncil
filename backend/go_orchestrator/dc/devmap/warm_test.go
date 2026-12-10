@@ -62,10 +62,16 @@ func TestWarmMCPHelperProcess(t *testing.T) {
 	if !isMCP {
 		appendLine("cli")
 		if len(args) >= 2 && args[1] == "status" {
-			_, _ = fmt.Fprintf(os.Stdout, `{"db_path":%q,"generation_id":3,"node_count":42,"edge_count":19,"is_fresh":true,"host_contract_version":1,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`+"\n", filepath.Join(repoRoot, "db.sqlite"))
+			appendLine("cli_status")
+			if mode == "unbuilt" {
+				_, _ = fmt.Fprintf(os.Stdout, `{"db_path":%q,"generation_id":0,"node_count":0,"edge_count":0,"is_fresh":false,"host_contract_version":1,"binary_version":"0.2.5-test","schema_version":0,"expected_schema_version":19,"schema_relation":"missing","reader_ready":false,"query_ready":false,"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`+"\n", filepath.Join(repoRoot, ".devcouncil/codeintel/devmap.sqlite"))
+				os.Exit(0)
+			}
+			_, _ = fmt.Fprintf(os.Stdout, `{"db_path":%q,"generation_id":3,"node_count":42,"edge_count":19,"is_fresh":true,"host_contract_version":1,"binary_version":"0.2.5-test","schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`+"\n", filepath.Join(repoRoot, "db.sqlite"))
 			os.Exit(0)
 		}
 		if len(args) >= 2 && args[1] == "search" {
+			appendLine("cli_query")
 			_, _ = os.Stdout.WriteString(`{"items":[{"file_path":"pkga/a.go","symbol_name":"Alpha","kind":"function","score":1.0,"source_span":"1..3"}],"hidden":0}` + "\n")
 			os.Exit(0)
 		}
@@ -156,17 +162,17 @@ func TestWarmMCPHelperProcess(t *testing.T) {
 			var structured map[string]any
 			switch toolName {
 			case "devmap_status":
-				structured = map[string]any{
-					"generation_id":     3,
-					"node_count":        42,
-					"edge_count":        19,
-					"pending_count":     0,
-					"quarantined_count": 0,
-					"is_fresh":          true,
-					"degraded_reason":   nil,
-					"coverage_gaps":     map[string]any{},
-					"repository":        repoAttr,
-				}
+				writeJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      id,
+					"result": map[string]any{
+						"isError": true,
+						"content": []map[string]any{
+							{"type": "text", "text": "unexpected warm MCP devmap_status call: status must route through CLI"},
+						},
+					},
+				})
+				continue
 			case "devmap_dependencies":
 				target, _ := toolArgs["target"].(string)
 				structured = map[string]any{
@@ -443,7 +449,9 @@ func TestWarmSessionSingleProcess25ConcurrentDeps(t *testing.T) {
 	if err != nil {
 		t.Fatalf("available: %v", err)
 	}
-	if st.GenerationID != 3 || st.DBPath == "" {
+	if st.GenerationID != 3 || st.DBPath == "" || st.HostContractVersion != 1 || !st.ReaderReady || !st.QueryReady ||
+		st.SchemaRelation != "current" || st.SchemaVersion <= 0 || st.ExpectedSchemaVersion <= 0 ||
+		st.BinaryVersion == "" || st.Capabilities["explore"] != true {
 		t.Fatalf("unexpected warm status: %+v", st)
 	}
 
@@ -483,10 +491,10 @@ func TestWarmSessionSingleProcess25ConcurrentDeps(t *testing.T) {
 		t.Fatalf("expected 1 probe process, got %v", counts)
 	}
 	if counts["mcp"] != 1 {
-		t.Fatalf("expected 1 warm mcp process across Available + 25 Deps + Search + Dead, got %v", counts)
+		t.Fatalf("expected 1 warm mcp process across 25 Deps + Search + Dead, got %v", counts)
 	}
-	if counts["cli"] != 0 {
-		t.Fatalf("expected 0 CLI fallback processes, got %v", counts)
+	if counts["cli_status"] != 1 || counts["cli"] != 1 || counts["cli_query"] != 0 {
+		t.Fatalf("expected exactly 1 memoized CLI status spawn and 0 query CLI fallbacks, got %v", counts)
 	}
 }
 
@@ -546,23 +554,76 @@ func TestWarmMCPLiveContractMatchesCLI(t *testing.T) {
 	bin := devmapBinary(t)
 	root := fixtureRepo(t)
 
-	cold := New(bin, root)
-	cold.Timeout = 60 * time.Second
 	ctx := context.Background()
-	if _, err := cold.Build(ctx, 2*time.Minute); err != nil {
-		t.Fatalf("build: %v", err)
-	}
-
 	warm := NewWarm(bin, root)
 	warm.Timeout = 60 * time.Second
 	defer warm.Close()
 
-	st, err := warm.Available(WithCall(ctx))
+	// Unbuilt repository: status goes directly to CLI and returns structured unbuilt JSON without error.
+	unbuilt, err := warm.Status(ctx)
+	if err != nil {
+		t.Fatalf("warm status on unbuilt repo: %v", err)
+	}
+	if unbuilt.ReaderReady || unbuilt.QueryReady || unbuilt.SchemaRelation != "missing" {
+		t.Fatalf("unexpected unbuilt status: %+v", unbuilt)
+	}
+	if unbuilt.HostContractVersion != 1 || unbuilt.ExpectedSchemaVersion <= 0 || unbuilt.BinaryVersion == "" {
+		t.Fatalf("unbuilt status missing host contract metadata: %+v", unbuilt)
+	}
+
+	cold := New(bin, root)
+	cold.Timeout = 60 * time.Second
+	if _, err := cold.Build(ctx, 2*time.Minute); err != nil {
+		t.Fatalf("build: %v", err)
+	}
+
+	coldStatus, err := cold.Status(ctx)
+	if err != nil {
+		t.Fatalf("cold status: %v", err)
+	}
+
+	callCtx := WithCall(ctx)
+	st, err := warm.Available(callCtx)
 	if err != nil {
 		t.Fatalf("warm available: %v", err)
 	}
 	if st.GenerationID <= 0 || st.NodeCount <= 0 || st.DBPath == "" {
 		t.Fatalf("unexpected warm status: %+v", st)
+	}
+	if st.HostContractVersion != 1 {
+		t.Fatalf("HostContractVersion = %d, want 1", st.HostContractVersion)
+	}
+	if !st.ReaderReady || !st.QueryReady {
+		t.Fatalf("expected ReaderReady && QueryReady, got reader_ready=%t query_ready=%t", st.ReaderReady, st.QueryReady)
+	}
+	if st.SchemaRelation != "current" {
+		t.Fatalf("SchemaRelation = %q, want %q", st.SchemaRelation, "current")
+	}
+	if st.SchemaVersion <= 0 || st.SchemaVersion != coldStatus.SchemaVersion {
+		t.Fatalf("SchemaVersion = %d, want %d (>0)", st.SchemaVersion, coldStatus.SchemaVersion)
+	}
+	if st.ExpectedSchemaVersion <= 0 || st.ExpectedSchemaVersion != coldStatus.ExpectedSchemaVersion {
+		t.Fatalf("ExpectedSchemaVersion = %d, want %d (>0)", st.ExpectedSchemaVersion, coldStatus.ExpectedSchemaVersion)
+	}
+	if st.BinaryVersion == "" || st.BinaryVersion != coldStatus.BinaryVersion {
+		t.Fatalf("BinaryVersion = %q, want %q (non-empty)", st.BinaryVersion, coldStatus.BinaryVersion)
+	}
+	if len(st.Capabilities) == 0 || st.Capabilities[string(QueryExplore)] != true {
+		t.Fatalf("Capabilities missing explore=true: %+v", st.Capabilities)
+	}
+
+	// Advanced() inside the SAME WithCall scope must reuse the complete CLI status and succeed.
+	adv, err := warm.Advanced(callCtx, AdvancedQuery{
+		Kind:          QueryExplore,
+		Query:         "Alpha",
+		Depth:         2,
+		MinConfidence: 0,
+	})
+	if err != nil {
+		t.Fatalf("warm Advanced(explore) inside WithCall: %v", err)
+	}
+	if err := ValidateAdvancedResult(QueryExplore, adv); err != nil {
+		t.Fatalf("ValidateAdvancedResult: %v", err)
 	}
 
 	coldSearch, err := cold.Search(WithCall(ctx), "Alpha")
@@ -587,20 +648,6 @@ func TestWarmMCPLiveContractMatchesCLI(t *testing.T) {
 	}
 	if len(warmDeps.Items) != len(coldDeps.Items) || len(warmDeps.Items) == 0 {
 		t.Fatalf("warm vs cold deps mismatch: warm=%+v cold=%+v", warmDeps.Items, coldDeps.Items)
-	}
-
-	// Advanced() must still populate CLI-only status readiness fields on a NewWarm client.
-	adv, err := warm.Advanced(ctx, AdvancedQuery{
-		Kind:          QueryExplore,
-		Query:         "Alpha",
-		Depth:         2,
-		MinConfidence: 0,
-	})
-	if err != nil {
-		t.Fatalf("warm Advanced(explore): %v", err)
-	}
-	if err := ValidateAdvancedResult(QueryExplore, adv); err != nil {
-		t.Fatalf("ValidateAdvancedResult: %v", err)
 	}
 }
 
@@ -749,10 +796,99 @@ func TestWarmMCPAdvancedQueriesUseWarmSession(t *testing.T) {
 	if counts["mcp"] != 1 {
 		t.Fatalf("expected exactly 1 warm mcp process across Explore+Impact+Trace+Affected+Neighbors+Deps, got %v", counts)
 	}
-	// Each Advanced() performs 2 CLI-only status checks (before & after snapshot qualification);
-	// Neighbors + Deps under WithCall use warm MCP status, so cli spawns must equal 8 (never query fallbacks).
-	if counts["cli"] != 8 {
-		t.Fatalf("expected 8 CLI status spawns and 0 query CLI fallbacks, got %v", counts)
+	// Each Advanced() performs 2 CLI status checks (before & after snapshot qualification);
+	// Neighbors + Deps under separate WithCall scopes each perform 1 CLI status check (10 total, 0 query fallbacks).
+	if counts["cli"] != 10 || counts["cli_status"] != 10 || counts["cli_query"] != 0 {
+		t.Fatalf("expected 10 CLI status spawns and 0 query CLI fallbacks, got %v", counts)
+	}
+}
+
+func TestWarmMCPWithCallAvailableThenAdvancedSucceeds(t *testing.T) {
+	root := t.TempDir()
+	countFile := filepath.Join(t.TempDir(), "spawns.log")
+	bin := writeWarmHelperWrapper(t, "ok", root, countFile)
+
+	c := NewWarm(bin, root)
+	defer c.Close()
+
+	callCtx := WithCall(context.Background())
+	st, err := c.Available(callCtx)
+	if err != nil {
+		t.Fatalf("Available(callCtx): %v", err)
+	}
+	if st.HostContractVersion != 1 || !st.ReaderReady || !st.QueryReady || st.SchemaRelation != "current" {
+		t.Fatalf("incomplete status from Available: %+v", st)
+	}
+
+	res, err := c.Advanced(callCtx, AdvancedQuery{
+		Kind:          QueryExplore,
+		Query:         "Alpha",
+		Depth:         2,
+		Budget:        1500,
+		MinConfidence: 0.25,
+	})
+	if err != nil {
+		t.Fatalf("Advanced(callCtx) after Available(callCtx): %v", err)
+	}
+	if err := ValidateAdvancedResult(QueryExplore, res); err != nil {
+		t.Fatalf("ValidateAdvancedResult: %v", err)
+	}
+
+	counts := countSpawns(t, countFile)
+	if counts["cli_status"] != 1 || counts["cli_query"] != 0 {
+		t.Fatalf("expected 1 shared CLI status spawn and 0 query CLI fallbacks, got %v", counts)
+	}
+	if counts["mcp"] != 1 {
+		t.Fatalf("expected 1 warm mcp process for explore query, got %v", counts)
+	}
+}
+
+func TestWarmMCPStatusOnUnbuiltRepoUsesCLI(t *testing.T) {
+	root := t.TempDir()
+	countFile := filepath.Join(t.TempDir(), "spawns.log")
+	bin := writeWarmHelperWrapper(t, "unbuilt", root, countFile)
+
+	c := NewWarm(bin, root)
+	defer c.Close()
+
+	st, err := c.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status on unbuilt repo failed: %v", err)
+	}
+	if st.ReaderReady || st.QueryReady || st.SchemaRelation != "missing" || st.HostContractVersion != 1 {
+		t.Fatalf("unexpected unbuilt status: %+v", st)
+	}
+
+	counts := countSpawns(t, countFile)
+	if counts["cli_status"] != 1 || counts["mcp"] != 0 {
+		t.Fatalf("expected 1 CLI status spawn and 0 warm mcp spawns on unbuilt status, got %v", counts)
+	}
+}
+
+func TestCallMemoIgnoresNonCLIStatus(t *testing.T) {
+	root := t.TempDir()
+	countFile := filepath.Join(t.TempDir(), "spawns.log")
+	bin := writeWarmHelperWrapper(t, "ok", root, countFile)
+
+	c := NewWarm(bin, root)
+	defer c.Close()
+
+	scope := WithCall(context.Background())
+	m := scope.Value(callKey{}).(*callMemo)
+	// Simulate an incomplete non-CLI status entry in callMemo.
+	m.client = c
+	m.status = &Status{GenerationID: 3, NodeCount: 42, IsFresh: true}
+	m.statusIsCLI = false
+
+	st, err := c.Status(withCLIStatus(scope))
+	if err != nil {
+		t.Fatalf("Status(withCLIStatus(scope)): %v", err)
+	}
+	if st.HostContractVersion != 1 || !st.ReaderReady || !st.QueryReady || st.SchemaRelation != "current" {
+		t.Fatalf("expected complete CLI status bypassing non-CLI memo, got %+v", st)
+	}
+	if !m.statusIsCLI || m.status.HostContractVersion != 1 {
+		t.Fatalf("expected callMemo to be upgraded with complete CLI status, got isCLI=%t status=%+v", m.statusIsCLI, m.status)
 	}
 }
 
