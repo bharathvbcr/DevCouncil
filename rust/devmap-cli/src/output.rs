@@ -209,7 +209,7 @@ pub(crate) fn emit_truncation(
     }
 }
 
-pub(crate) fn emit_search(resp: &devmap_query::Response<devmap_query::SymbolHit>) {
+pub(crate) fn emit_search(resp: &devmap_query::Response<devmap_query::SymbolHit>, verbose: bool) {
     if let ResolutionAvailability::Unavailable { reason } = &resp.resolution {
         emit_unavailable(reason);
         return;
@@ -232,6 +232,9 @@ pub(crate) fn emit_search(resp: &devmap_query::Response<devmap_query::SymbolHit>
         resp.truncated,
         Some(WIDEN_BUDGET),
     );
+    if let Some(reason) = &resp.walk_incomplete {
+        emit_walk_incomplete(reason, verbose);
+    }
 }
 
 /// One line naming what a scoped answer was ranked over, so a short list in
@@ -284,54 +287,69 @@ fn symbol_id(file: &str, symbol: &str) -> String {
     }
 }
 
-/// Characters of a `walk_incomplete` reason kept in the one-line text form.
+/// Characters of each `walk_incomplete` clause kept in the one-line text form.
 const WALK_INCOMPLETE_TEXT_CHARS: usize = 160;
 
-/// The text-mode form of a `walk_incomplete` reason: its first clause on one
-/// line, with the flags that carry the whole of it. The reason is a paragraph
-/// of several coverage clauses (up to a thousand characters) and every
-/// command repeated it; `--json` and `--verbose` keep it whole.
+fn clip_walk_incomplete_clause(clause: &str) -> String {
+    if clause.chars().count() > WALK_INCOMPLETE_TEXT_CHARS {
+        let head: String = clause.chars().take(WALK_INCOMPLETE_TEXT_CHARS).collect();
+        format!("{}…", head.trim_end())
+    } else {
+        clause.to_string()
+    }
+}
+
+/// The text-mode form of a `walk_incomplete` reason: every caveat clause
+/// summarized on one line, with the flags that carry the whole of it. Only a
+/// walk whose sole stop was the caller's requested depth is downgraded to
+/// `note:`; any secondary caveat keeps `warning:` and stays visible rather
+/// than being dropped. `--json` and `--verbose` keep the full prose verbatim.
 fn walk_incomplete_line(reason: &str, verbose: bool) -> String {
     if verbose {
         return format!("warning: {reason}");
     }
     let flat = reason.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut clauses = flat.split(';').map(str::trim).filter(|c| !c.is_empty());
-    let first = clauses.next().unwrap_or("");
-    // A walk whose only stop was the depth the caller asked for went exactly
+    let clauses: Vec<&str> = flat
+        .split(';')
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .collect();
+    let first = clauses.first().copied().unwrap_or("");
+    // A walk whose ONLY stop was the depth the caller asked for went exactly
     // as deep as asked. Said as "did not complete … a lower bound", agents
     // read it as an unreliable answer and re-derived it with grep (measured
-    // in benchmarks/agenttokens, PREREG.md). It is not called complete: a
-    // budget cut or an unbound call site is reported on its own line. The
-    // JSON keeps the full reason.
+    // in benchmarks/agenttokens, PREREG.md). When any secondary caveat also
+    // fired, depth is not the sole stop condition, so keep `warning:` and
+    // summarize every remaining caveat clause. The JSON keeps the full reason.
     if let Some(depth) = first.strip_prefix("the walk did not complete: stopped at depth ") {
         if depth.chars().all(|c| c.is_ascii_digit()) && !depth.is_empty() {
-            let rest = clauses
+            let rest: Vec<&str> = clauses[1..]
+                .iter()
+                .copied()
                 .filter(|c| *c != "the result is a lower bound, not the full blast radius")
-                .count();
-            let more = if rest > 0 {
-                format!("; +{rest} more caveats (full detail: --verbose or --json)")
-            } else {
-                String::new()
-            };
+                .collect();
+            if rest.is_empty() {
+                return format!(
+                    "note: stopped at the requested depth {depth}; raise --depth to walk further"
+                );
+            }
+            let mut summary = Vec::with_capacity(rest.len() + 1);
+            summary.push(format!("stopped at the requested depth {depth}"));
+            summary.extend(rest.into_iter().map(clip_walk_incomplete_clause));
             return format!(
-                "note: stopped at the requested depth {depth}; raise --depth to walk further{more}"
+                "warning: {} (full detail: --verbose or --json)",
+                summary.join("; ")
             );
         }
     }
-    let dropped = clauses.count();
-    let clipped = if first.chars().count() > WALK_INCOMPLETE_TEXT_CHARS {
-        let head: String = first.chars().take(WALK_INCOMPLETE_TEXT_CHARS).collect();
-        format!("{}…", head.trim_end())
-    } else {
-        first.to_string()
-    };
-    let more = if dropped > 0 {
-        format!("+{dropped} more caveats; ")
-    } else {
-        String::new()
-    };
-    format!("warning: {clipped} ({more}full detail: --verbose or --json)")
+    let summarized: Vec<String> = clauses
+        .into_iter()
+        .map(clip_walk_incomplete_clause)
+        .collect();
+    format!(
+        "warning: {} (full detail: --verbose or --json)",
+        summarized.join("; ")
+    )
 }
 
 /// Print the text-mode `walk_incomplete` line; `verbose` is the CLI's
@@ -531,43 +549,59 @@ mod tests {
     }
 
     /// A multi-line, multi-clause reason prints as exactly one line in text
-    /// mode and points at the flags that show the rest; `--verbose` keeps all.
+    /// mode, preserves `warning:` whenever a secondary caveat accompanies a
+    /// depth stop, and summarizes every caveat clause instead of dropping
+    /// trailing clauses; `--verbose` keeps all verbatim.
     #[test]
     fn a_walk_incomplete_reason_prints_as_one_line_in_text_mode() {
         let reason = "the walk did not complete: stopped at depth 3; the result is a lower bound, \
                       not the full blast radius; the analysis is partial: call extraction did not \
-                      cover the whole corpus:\n1 file(s) failed to parse,\n6 recovered by pattern";
+                      cover the whole corpus:\n1 file(s) failed to parse,\n6 recovered by pattern; \
+                      script.sh (`shell`) is in a language with no call extractor in this build";
         let line = walk_incomplete_line(reason, false);
         assert!(!line.contains('\n'), "{line:?}");
-        // A stop at the requested depth is said as exactly that, not as an
-        // incomplete answer; the lower-bound clause is what that sentence
-        // replaces, and the other clause is still counted rather than hidden.
+        // Depth stop paired with secondary caveats must stay a warning and
+        // summarize every remaining caveat clause.
         assert!(
-            line.starts_with("note: stopped at the requested depth 3; raise --depth"),
+            line.starts_with("warning: stopped at the requested depth 3; "),
             "{line}"
+        );
+        assert!(
+            line.contains("the analysis is partial") && line.contains("script.sh (`shell`)"),
+            "all secondary caveat summaries must be visible: {line}"
         );
         assert!(
             line.contains("--verbose") && line.contains("--json"),
             "{line}"
         );
-        assert!(line.len() < reason.len(), "{line}");
-        assert!(line.contains("+1 more caveats"), "{line}");
-        // A stop that is not the caller's own depth keeps the warning form.
+        // A stop that is not the caller's own depth keeps the warning form and
+        // summarizes every clause.
         let capped =
             "the walk did not complete: stopped at 500 nodes; the result is a lower bound, \
                       not the full blast radius; the analysis is partial";
         let line = walk_incomplete_line(capped, false);
         assert!(
-            line.starts_with("warning: the walk did not complete"),
+            line.starts_with("warning: the walk did not complete: stopped at 500 nodes"),
             "{line}"
         );
-        assert!(line.contains("+2 more caveats"), "{line}");
-        // A reason with a single clause drops nothing and claims nothing.
-        let single = walk_incomplete_line("the walk did not complete: stopped at depth 3", false);
-        assert!(!single.contains("more caveat"), "{single}");
         assert!(
-            single.starts_with("note: stopped at the requested depth 3"),
-            "{single}"
+            line.contains("the analysis is partial"),
+            "trailing caveat clause must not be dropped: {line}"
+        );
+        // Depth-only stop (with or without the paired lower-bound boilerplate)
+        // prints `note:`.
+        let single = walk_incomplete_line("the walk did not complete: stopped at depth 3", false);
+        assert_eq!(
+            single,
+            "note: stopped at the requested depth 3; raise --depth to walk further"
+        );
+        let depth_with_boilerplate = walk_incomplete_line(
+            "the walk did not complete: stopped at depth 3; the result is a lower bound, not the full blast radius",
+            false,
+        );
+        assert_eq!(
+            depth_with_boilerplate,
+            "note: stopped at the requested depth 3; raise --depth to walk further"
         );
         let mixed = walk_incomplete_line(
             "the walk did not complete: stopped at depth 3, stopped at 500 nodes",

@@ -110,17 +110,26 @@ impl CallBlindStarts {
         self.checked > 0 && self.unchecked == 0 && self.blind.len() == self.checked
     }
 
-    /// The caveat, or `None` when no checked start is call-blind.
+    /// The caveat, or `None` when every start file was checked and none is
+    /// call-blind.
     ///
-    /// `None` on every answer about a language that has a call extractor is
-    /// the load-bearing case, for the reason [`analysis_coverage_gap`] gives:
-    /// a caveat that rides on every answer tells a reader nothing. Wording is
-    /// direction-neutral because `impact` and `trace` share it, and it keeps
-    /// the phrase "no call extractor" that `dead`'s `CALL_BLIND_REASON` and
-    /// the coverage report use, so all three read as one fact.
+    /// `None` on every answer about a language that has a call extractor (when
+    /// all start files were checked) is the load-bearing case, for the reason
+    /// [`analysis_coverage_gap`] gives: a caveat that rides on every answer
+    /// tells a reader nothing. Wording is direction-neutral because `impact`
+    /// and `trace` share it, and it keeps the phrase "no call extractor" that
+    /// `dead`'s `CALL_BLIND_REASON` and the coverage report use, so all three
+    /// read as one fact.
     pub(super) fn reason(&self) -> Option<String> {
         if self.blind.is_empty() {
-            return None;
+            return (self.unchecked > 0).then(|| {
+                format!(
+                    "{} start file(s) were not checked for call-extractor coverage \
+                     (check limit: {MAX_CALL_BLIND_FILES_CHECKED}); an empty or short answer \
+                     here may omit calls in unchecked call-blind files",
+                    self.unchecked
+                )
+            });
         }
         let files: Vec<String> = self
             .blind
@@ -1937,6 +1946,49 @@ mod charged_range_tests {
         assert_eq!(
             merge_ranges(vec![(10, 20), (0, 5), (5, 8), (15, 30), (40, 41)]),
             vec![(0, 8), (10, 30), (40, 41)]
+        );
+    }
+
+    #[test]
+    fn call_blind_starts_reason_reports_unchecked_files_even_when_checked_files_are_call_aware() {
+        let clean = CallBlindStarts {
+            blind: Vec::new(),
+            checked: 4,
+            unchecked: 0,
+            clean: BTreeSet::new(),
+        };
+        assert_eq!(clean.reason(), None);
+
+        let unchecked_only = CallBlindStarts {
+            blind: Vec::new(),
+            checked: MAX_CALL_BLIND_FILES_CHECKED,
+            unchecked: 5,
+            clean: BTreeSet::new(),
+        };
+        let reason = unchecked_only
+            .reason()
+            .expect("unchecked start files must emit a caveat even when blind is empty");
+        assert!(reason.contains("5 start file(s)"), "{reason}");
+        assert!(reason.contains("not checked"), "{reason}");
+        assert!(
+            !unchecked_only.every_start_is_blind(),
+            "unchecked files are not confirmed call-blind"
+        );
+        assert_eq!(unchecked_only.refusal_when_empty("new"), None);
+
+        let blind_and_unchecked = CallBlindStarts {
+            blind: vec![("script.sh".to_string(), "shell".to_string())],
+            checked: MAX_CALL_BLIND_FILES_CHECKED,
+            unchecked: 3,
+            clean: BTreeSet::new(),
+        };
+        let reason = blind_and_unchecked
+            .reason()
+            .expect("blind + unchecked must emit a caveat");
+        assert!(reason.contains("script.sh (`shell`)"), "{reason}");
+        assert!(
+            reason.contains("3 more start file(s) were not checked"),
+            "{reason}"
         );
     }
 }
