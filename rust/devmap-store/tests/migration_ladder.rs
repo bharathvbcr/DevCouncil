@@ -109,10 +109,6 @@ fn seed_current_store(db_path: &Path) {
         VALUES (1, 0, 'helper', 'a.py::helper', 'Function', 0, 10, 0, 111, 222, 4),
                (3, 0, 'main', 'b.py::main', 'Function', 0, 10, 1, NULL, NULL, NULL);
 
-        INSERT INTO nodes_fts (rowid, name, qualified_name, path)
-        VALUES ((1 << 24) | 0, 'helper', 'a.py::helper', 'a.py'),
-               ((3 << 24) | 0, 'main', 'b.py::main', 'b.py');
-
         INSERT INTO payload_literals
             (payload_id, line, span_start, value, qualified_name, symbol_name)
         VALUES (1, 2, 20, 'event:open', 'a.py::helper', 'helper'),
@@ -189,6 +185,8 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
+        // MIGRATION_V30_TO_V31: `nodes_fts` moved to `devmap.fts.sqlite`.
+        31 => v27_shape::REDUCE_V31_TO_V30,
         // MIGRATION_V29_TO_V30: `generations.policy_rule_set`.
         30 => v27_shape::REDUCE_V30_TO_V29,
         // MIGRATION_V28_TO_V29: `entry_wiring_json`. The frames in

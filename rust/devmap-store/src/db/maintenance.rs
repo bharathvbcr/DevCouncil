@@ -499,97 +499,35 @@ impl Store {
         match (checkpoint, restored) {
             (Err(error), _) => Err(error),
             (Ok(_), Err(error)) => Err(error),
-            (Ok(result), Ok(())) => Ok(result),
-        }
-    }
-
-    /// Rebuild the full-text index from the latest generation's symbol rows.
-    ///
-    /// The index is dropped and recreated rather than emptied. `DELETE FROM
-    /// nodes_fts` has to read the index to remove each row's postings, so on
-    /// exactly the damage this exists for — a corrupt structure record, the
-    /// "database disk image is malformed" that `status` and search now name —
-    /// it failed with the same error. Dropping an FTS5 table drops its shadow
-    /// tables without reading them. The definition is taken from the store's
-    /// own `sqlite_master`, so the table comes back as this store had it rather
-    /// than as a second copy of the DDL here would say.
-    pub fn repair_fts(&self) -> Result<()> {
-        let mut conn = lock_conn(&self.conn)?;
-        let tx = conn.transaction()?;
-        let definition: String = tx
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'nodes_fts'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| {
-                refusal(
-                    "this store has no `nodes_fts` table to repair; it is not a current \
-                     DevMap store — run `devmap build`",
-                )
-            })?;
-        tx.execute_batch("DROP TABLE nodes_fts")?;
-        tx.execute_batch(&definition)?;
-        // Every payload's symbols, not only the latest generation's: the index
-        // holds a row per symbol of every payload a retained generation names,
-        // and a payload shared by two of them is one set of rows. Rows the
-        // retention prune has not yet collected go back too, which is what the
-        // index held before it was damaged.
-        {
-            let mut stmt = tx.prepare(
-                "SELECT n.payload_id, n.ord_in_file, n.name, n.qualified_name, p.path
-                 FROM payload_nodes n
-                 JOIN file_payloads fp ON fp.payload_id = n.payload_id
-                 JOIN paths p ON p.id = fp.file_id
-                 ORDER BY n.payload_id, n.ord_in_file",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, u32>(1)? as usize,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            })?;
-            let collected: Vec<_> = rows.collect::<Result<Vec<_>>>()?;
-            drop(stmt);
-            for (payload_id, ord, name, qn, path) in collected {
-                let fts_rowid = Self::fts_rowid(payload_id, ord)?;
-                tx.prepare_cached(
-                    "INSERT INTO nodes_fts (rowid, name, qualified_name, path) VALUES (?1, ?2, ?3, ?4)",
-                )?
-                .execute(params![fts_rowid, name, qn, path])?;
+            (Ok(result), Ok(())) => {
+                drop(conn);
+                self.checkpoint_fts_wal();
+                Ok(result)
             }
         }
-        tx.commit()?;
-        // The memo described the index this just replaced.
-        if let Ok(mut cache) = self.fts_reachable.lock() {
-            *cache = None;
-        }
-        Ok(())
     }
 
-    /// Removes the rows derived from one payload: its symbols' full-text
-    /// entries first, then its symbols and its literals. The payload row itself
-    /// is the caller's to keep or delete.
+    /// Rebuild the sibling full-text index (`devmap.fts.sqlite`) from
+    /// `payload_nodes` in `devmap.sqlite` without modifying `devmap.sqlite`.
     ///
-    /// The one owner of "what depends on a payload", called by the in-place
-    /// replacement of a budget refusal, by the reconciliation of a reused
-    /// payload whose symbols no longer match the extraction in hand, and --
-    /// through [`Store::delete_unreferenced_payloads`] -- by retention.
-    pub(super) fn delete_payload_rows(tx: &Connection, payload_id: i64) -> Result<usize> {
-        let low = payload_id << crate::schema::NODE_ORD_BITS;
-        let high = low + i64::from(crate::schema::MAX_NODES_PER_PAYLOAD);
-        let fts = tx
-            .prepare_cached("DELETE FROM nodes_fts WHERE rowid >= ?1 AND rowid < ?2")?
-            .execute(params![low, high])?;
+    /// Unlinks any existing `devmap.fts.sqlite` (and its `-wal`/`-shm`/`-journal`
+    /// sidecars), creates a clean sidecar database, repopulates `nodes_fts`, and
+    /// stamps `fts_meta` with the current `(store_epoch, latest_generation_id)`.
+    pub fn repair_fts(&self) -> Result<()> {
+        let conn = lock_conn(&self.conn)?;
+        self.rebuild_fts_from_primary_locked(&conn)
+    }
+
+    /// Removes the rows derived from one payload in `devmap.sqlite`: its
+    /// symbols and its literals. The payload row itself is the caller's to keep
+    /// or delete; full-text rows live in `devmap.fts.sqlite` and are deleted
+    /// after the primary transaction commits.
+    pub(super) fn delete_payload_rows(tx: &Connection, payload_id: i64) -> Result<()> {
         tx.prepare_cached("DELETE FROM payload_nodes WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
         tx.prepare_cached("DELETE FROM payload_literals WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
-        Ok(fts)
+        Ok(())
     }
 
     /// The identity of one symbol: its payload and its place in that payload,
@@ -624,11 +562,12 @@ impl Store {
     }
 
     /// Deletes every payload no `file_rows` range names, with the rows derived
-    /// from it, and returns how many full-text rows that removed.
+    /// from it, and returns the deleted payload ids so the caller can remove
+    /// their entries from `devmap.fts.sqlite` after the primary commit.
     ///
     /// The one place a payload is retired. Run after the closed ranges have been
     /// deleted, in the retention transaction.
-    pub(super) fn delete_unreferenced_payloads(tx: &Connection) -> Result<usize> {
+    pub(super) fn delete_unreferenced_payloads(tx: &Connection) -> Result<Vec<i64>> {
         let orphans: Vec<i64> = {
             let mut stmt = tx.prepare(
                 "SELECT payload_id FROM file_payloads
@@ -639,13 +578,12 @@ impl Store {
                 .collect::<Result<Vec<_>>>()?;
             ids
         };
-        let mut fts_rows = 0;
         for payload_id in &orphans {
-            fts_rows += Self::delete_payload_rows(tx, *payload_id)?;
+            Self::delete_payload_rows(tx, *payload_id)?;
             tx.prepare_cached("DELETE FROM file_payloads WHERE payload_id = ?1")?
                 .execute(params![payload_id])?;
         }
-        Ok(fts_rows)
+        Ok(orphans)
     }
 
     pub fn prune_generations_except_latest(&self, keep_generations: usize) -> Result<usize> {
@@ -761,7 +699,7 @@ impl Store {
         // Deferred to after the loop rather than run per generation: a payload
         // shared by two pruned generations would otherwise be probed twice, and
         // the anti-join is one index scan either way.
-        let fts_rows_removed = Self::delete_unreferenced_payloads(&tx)?;
+        let retired_payloads = Self::delete_unreferenced_payloads(&tx)?;
 
         // Interned paths are shared by every retained generation and by edge
         // endpoints that need not have an extraction payload. Retire an id
@@ -840,21 +778,11 @@ impl Store {
             refuse_dangling_references(&tx, "unresolved_texts")?;
         }
 
-        // FTS5 deletes only tombstone their postings; without a merge the freed
-        // space stays inside the index and the prune reclaims nothing there.
-        //
-        // Only when this prune removed full-text rows. Until v28 every prune
-        // removed a whole generation's worth, so the merge was unconditional --
-        // and it is a rewrite of every segment, which is not a cost to pay for a
-        // prune that deleted nothing from the index. A one-file edit retires one
-        // payload's rows, and the rows it adds are a small new segment the
-        // index merges on its own schedule.
-        if fts_rows_removed > 0 {
-            tx.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('optimize')", [])?;
-        }
-
         tx.commit()?;
         conn.restore()?;
+        if !retired_payloads.is_empty() {
+            let _ = self.delete_fts_payloads_locked(&conn, &retired_payloads);
+        }
         Ok(pruned_count)
     }
 

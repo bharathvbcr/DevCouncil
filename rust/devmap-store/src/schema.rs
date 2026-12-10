@@ -1401,6 +1401,9 @@ pub const NODE_ORD_BITS: u32 = 24;
 /// One past the largest `ord_in_file` a payload may hold.
 pub const MAX_NODES_PER_PAYLOAD: u32 = 1 << NODE_ORD_BITS;
 
+/// Bitmask for extracting `ord_in_file` from a packed FTS rowid.
+pub const NODE_ORD_MASK: u32 = MAX_NODES_PER_PAYLOAD - 1;
+
 /// The indexes earlier schemas declared that v28 removed along with the tables
 /// they indexed, and whose `CREATE INDEX` is still in a batch of
 /// [`FRESH_SCHEMA_BATCHES`].
@@ -1777,7 +1780,45 @@ pub const MIGRATION_V29_TO_V30: &str = r#"
 ALTER TABLE generations ADD COLUMN policy_rule_set TEXT;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 30;
+/// v31: move `nodes_fts` out of `devmap.sqlite` into a sibling
+/// `devmap.fts.sqlite` sidecar database keyed by the same packed
+/// `(payload_id << 24) | ord_in_file` rowids.
+///
+/// Storing the derived FTS5 virtual table inside `devmap.sqlite` coupled search
+/// index page corruption to the primary store. Dropping `nodes_fts` from
+/// `devmap.sqlite` structurally isolates search index damage so non-search
+/// queries, `open_for_read`, `devmap status`, and `devmap doctor` never fail on
+/// FTS5 shadow-table damage, and `devmap repair --fts` becomes a sidecar
+/// delete-and-rebuild without modifying `devmap.sqlite`.
+pub const MIGRATION_V30_TO_V31: &str = r#"
+DROP TABLE IF EXISTS nodes_fts;
+"#;
+
+/// Schema version stamped via `PRAGMA user_version` on the sibling
+/// `devmap.fts.sqlite` sidecar database.
+pub const FTS_SIDECAR_SCHEMA_VERSION: i32 = 1;
+
+/// Schema for the sibling `devmap.fts.sqlite` sidecar database.
+///
+/// `fts_meta` records the primary store's creation epoch (`pending_state.epoch`)
+/// and the latest generation watermark (`COALESCE(MAX(id), 0)`) so readers
+/// detect missing, stale, or mismatched sidecars and report them as typed
+/// `FtsDamage`.
+pub const CREATE_FTS_SIDECAR_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS fts_meta (
+    singleton     INTEGER PRIMARY KEY CHECK (singleton = 1),
+    store_epoch   TEXT NOT NULL
+        CHECK (length(store_epoch) = 32 AND store_epoch NOT GLOB '*[^0-9a-f]*'),
+    generation_id INTEGER NOT NULL DEFAULT 0
+        CHECK (typeof(generation_id) = 'integer' AND generation_id >= 0)
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(
+    name, qualified_name, path, tokenize='unicode61'
+);
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 31;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -1805,17 +1846,21 @@ pub const CURRENT_SCHEMA_VERSION: i32 = 30;
 ///   joining it by `rowid & 4294967295` would resolve a payload's symbols to
 ///   the wrong rows and answer without an error. v29 is this as well: it
 ///   changes the storage class of `file_payloads.extraction_json` from `TEXT`
-///   to a compressed `BLOB`, which no earlier binary can decode.
+///   to a compressed `BLOB`, which no earlier binary can decode. v31 removes
+///   `nodes_fts` from `devmap.sqlite` and moves it to `devmap.fts.sqlite`, so
+///   older readers that expect `nodes_fts` inside `devmap.sqlite` cannot read
+///   a v31 store.
 ///
 /// Writers stay exact-match: a binary never migrates or writes a store newer
 /// than itself, whatever this floor says.
-pub const MIN_READER_SCHEMA_VERSION: i32 = 30;
+pub const MIN_READER_SCHEMA_VERSION: i32 = 31;
 
 /// `(schema, floor)` for every schema since the floor was introduced, oldest
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
 /// MIN_READER_SCHEMA_VERSION)`; a unit test holds that, so bumping the schema
 /// without deciding the new floor fails rather than silently inheriting one.
-pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[(26, 25), (27, 25), (28, 28), (29, 29), (30, 30)];
+pub const SCHEMA_READER_FLOORS: &[(i32, i32)] =
+    &[(26, 25), (27, 25), (28, 28), (29, 29), (30, 30), (31, 31)];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
 ///
@@ -1894,6 +1939,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V28_TO_V29,
     // v30 adds `policy_rule_set` on `generations`.
     MIGRATION_V29_TO_V30,
+    // v31 drops `nodes_fts` from `devmap.sqlite` (moved to sibling `devmap.fts.sqlite`).
+    MIGRATION_V30_TO_V31,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

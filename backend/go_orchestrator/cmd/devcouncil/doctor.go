@@ -1,12 +1,20 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/console"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gatescfg"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
 const doctorHelp = `devcouncil doctor — which store next_task reads, and what it holds
@@ -39,11 +47,14 @@ type doctorReport struct {
 	// ReadyItems is every ready, unheld item of this repository. Offered is how
 	// many of them next_task hands out under GateMode; Blocked is the ones with
 	// a blocking gap, which only advisory and off offer, and last.
-	ReadyItems int      `json:"ready_items"`
-	Offered    int      `json:"offered_by_next_task"`
-	Blocked    int      `json:"blocked_by_gaps"`
-	NextTask   string   `json:"next_task,omitempty"`
-	Problems   []string `json:"problems,omitempty"`
+	ReadyItems         int      `json:"ready_items"`
+	Offered            int      `json:"offered_by_next_task"`
+	Blocked            int      `json:"blocked_by_gaps"`
+	NextTask           string   `json:"next_task,omitempty"`
+	DevmapStore        string   `json:"devmap_store,omitempty"`
+	DevmapFTSStore     string   `json:"devmap_fts_store,omitempty"`
+	SearchIndexDamaged bool     `json:"search_index_damaged,omitempty"`
+	Problems           []string `json:"problems,omitempty"`
 	// MCP is present only under --mcp.
 	MCP []mcpProbe `json:"mcp,omitempty"`
 }
@@ -79,6 +90,7 @@ func runDoctor(args []string) int {
 		return 2
 	}
 	report := inspectStore(root)
+	inspectDevmapStore(console.Context(), root, &report)
 	if probeMCP {
 		report.MCP = probeMCPServers(console.Context(), root)
 		for _, p := range report.MCP {
@@ -88,6 +100,7 @@ func runDoctor(args []string) int {
 			}
 		}
 	}
+	report.OK = report.OK && len(report.Problems) == 0
 	if jsonOut {
 		if err := console.JSON(report); err != nil {
 			return 1
@@ -182,4 +195,114 @@ func printDoctor(r doctorReport) {
 	for _, p := range r.Problems {
 		console.Printf("problem:      %s\n", p)
 	}
+}
+
+type devmapDoctorPayload struct {
+	StorePath          string `json:"store_path"`
+	FTSStorePath       string `json:"fts_store_path"`
+	StoreWarning       string `json:"store_warning"`
+	SearchIndexDamaged bool   `json:"search_index_damaged"`
+	SearchIndexWarning string `json:"search_index_warning"`
+	SchemaVersion      *int   `json:"schema_version"`
+	ExpectedSchema     *int   `json:"expected_schema_version"`
+}
+
+var sqliteFileHeader = []byte("SQLite format 3\x00")
+
+// resolveDevmapStorePaths finds an existing devmap store and its sibling FTS
+// sidecar under root without creating any files or directories.
+func resolveDevmapStorePaths(root string) (dbPath, ftsPath string, present bool) {
+	candidates := []string{
+		filepath.Join(root, ".devcouncil", "codeintel", "devmap.sqlite"),
+		filepath.Join(root, ".devmap", "codeintel", "devmap.sqlite"),
+	}
+	for _, db := range candidates {
+		fts := filepath.Join(filepath.Dir(db), "devmap.fts.sqlite")
+		_, dbErr := os.Lstat(db)
+		_, ftsErr := os.Lstat(fts)
+		if dbErr == nil || ftsErr == nil {
+			return db, fts, true
+		}
+	}
+	return "", "", false
+}
+
+// inspectDevmapStore inspects devmap.sqlite and its sibling devmap.fts.sqlite
+// strictly read-only (never creating or migrating either database) and records
+// any store or search-index damage in report.Problems.
+func inspectDevmapStore(ctx context.Context, root string, report *doctorReport) {
+	dbPath, ftsPath, present := resolveDevmapStorePaths(root)
+	if !present {
+		return
+	}
+	report.DevmapStore = dbPath
+	report.DevmapFTSStore = ftsPath
+
+	bin, err := proc.ResolveComponent("devmap", root, proc.EnvOverride("DEVMAP_BIN"))
+	if err == nil && bin != "" {
+		probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(probeCtx, bin, "--json", "--root", root, "--db", dbPath, "doctor")
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if runErr := cmd.Run(); runErr != nil {
+			detail := strings.TrimSpace(stderr.String())
+			if detail == "" {
+				detail = runErr.Error()
+			}
+			report.Problems = append(report.Problems, fmt.Sprintf("devmap doctor failed on %s: %s", dbPath, detail))
+			report.OK = false
+			return
+		}
+		var payload devmapDoctorPayload
+		if decErr := json.Unmarshal(stdout.Bytes(), &payload); decErr != nil {
+			report.Problems = append(report.Problems, fmt.Sprintf("devmap doctor returned invalid JSON: %v", decErr))
+			report.OK = false
+			return
+		}
+		if payload.StoreWarning != "" {
+			report.Problems = append(report.Problems, "devmap store: "+payload.StoreWarning)
+			report.OK = false
+		}
+		if payload.SearchIndexDamaged || payload.SearchIndexWarning != "" {
+			report.SearchIndexDamaged = true
+			msg := payload.SearchIndexWarning
+			if msg == "" {
+				msg = fmt.Sprintf("the full-text search index at %s is damaged; run `devmap repair --fts`", ftsPath)
+			}
+			report.Problems = append(report.Problems, "devmap search index: "+msg)
+			report.OK = false
+		}
+		return
+	}
+
+	// Read-only header fallback when the devmap binary is unavailable.
+	if dbErr := checkSQLiteHeaderReadOnly(dbPath); dbErr != nil {
+		report.Problems = append(report.Problems, fmt.Sprintf("devmap store at %s: %v", dbPath, dbErr))
+		report.OK = false
+	}
+	if _, err := os.Stat(ftsPath); os.IsNotExist(err) {
+		report.SearchIndexDamaged = true
+		report.Problems = append(report.Problems, fmt.Sprintf("devmap search index: missing at %s; run `devmap repair --fts`", ftsPath))
+		report.OK = false
+	} else if ftsErr := checkSQLiteHeaderReadOnly(ftsPath); ftsErr != nil {
+		report.SearchIndexDamaged = true
+		report.Problems = append(report.Problems, fmt.Sprintf("devmap search index at %s: %v; run `devmap repair --fts`", ftsPath, ftsErr))
+		report.OK = false
+	}
+}
+
+func checkSQLiteHeaderReadOnly(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	buf := make([]byte, len(sqliteFileHeader))
+	n, err := f.Read(buf)
+	if err != nil || n < len(sqliteFileHeader) || !bytes.Equal(buf, sqliteFileHeader) {
+		return fmt.Errorf("not a valid SQLite database file")
+	}
+	return nil
 }

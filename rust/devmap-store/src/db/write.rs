@@ -20,31 +20,13 @@ use devmap_resolve::model::ResolutionResult;
 #[cfg(feature = "parse")]
 use rusqlite::OptionalExtension;
 #[cfg(feature = "parse")]
-use rusqlite::{params, params_from_iter, Connection, Result, ToSql};
+use rusqlite::{params, Connection, Result};
 #[cfg(feature = "parse")]
 use std::collections::BTreeMap;
 #[cfg(feature = "parse")]
 use std::path::Path;
 #[cfg(feature = "parse")]
 use std::sync::{mpsc, Mutex, PoisonError};
-
-#[cfg(feature = "parse")]
-const FTS_CHUNK_SIZE: usize = 50;
-
-#[cfg(feature = "parse")]
-const FTS_50_SQL: &str = concat!(
-    "INSERT INTO nodes_fts (rowid, name, qualified_name, path) VALUES ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?)"
-);
 
 /// How many extractions may be handed to the serializer threads, per thread,
 /// ahead of the one being inserted. The window of a write is this times the
@@ -644,6 +626,8 @@ impl Store {
         state: PayloadState,
         extraction: &Extraction,
         spent: &mut WriteBreakdown,
+        fts_deleted_payloads: &mut Vec<i64>,
+        fts_inserted_rows: &mut Vec<(i64, String, String, String)>,
     ) -> Result<()> {
         if state == PayloadState::Reused {
             let stored: i64 = tx
@@ -653,8 +637,8 @@ impl Store {
                 return Ok(());
             }
             Self::delete_payload_rows(tx, payload_id)?;
+            fts_deleted_payloads.push(payload_id);
         }
-        let mut fts_chunk: Vec<(i64, &str, &str)> = Vec::with_capacity(FTS_CHUNK_SIZE);
         for (ord_in_file, sym) in extraction.symbols.iter().enumerate() {
             let fts_rowid = Self::fts_rowid(payload_id, ord_in_file)?;
             {
@@ -686,30 +670,12 @@ impl Store {
                     sym.body_signature.map(|s| i64::from(s.nodes)),
                 ])?;
             }
-            fts_chunk.push((fts_rowid, sym.name.as_str(), sym.qualified_name.as_str()));
-            if fts_chunk.len() == FTS_CHUNK_SIZE {
-                let _charge = charge(&mut spent.fts);
-                let mut params_vec: Vec<&dyn ToSql> = Vec::with_capacity(FTS_CHUNK_SIZE * 4);
-                for item in &fts_chunk {
-                    params_vec.push(&item.0);
-                    params_vec.push(&item.1);
-                    params_vec.push(&item.2);
-                    params_vec.push(&extraction.file_path);
-                }
-                tx.prepare_cached(FTS_50_SQL)?
-                    .execute(params_from_iter(params_vec.iter()))?;
-                fts_chunk.clear();
-            }
-        }
-        if !fts_chunk.is_empty() {
-            let _charge = charge(&mut spent.fts);
-            let mut single_stmt = tx.prepare_cached(
-                "INSERT INTO nodes_fts (rowid, name, qualified_name, path)
-                 VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            for (rowid, name, qname) in fts_chunk.drain(..) {
-                single_stmt.execute(params![rowid, name, qname, extraction.file_path])?;
-            }
+            fts_inserted_rows.push((
+                fts_rowid,
+                sym.name.clone(),
+                sym.qualified_name.clone(),
+                extraction.file_path.clone(),
+            ));
         }
         let _charge = charge(&mut spent.literals);
         for lit in &extraction.literals {
@@ -1015,11 +981,13 @@ impl Store {
         if let Some(root) = &opts.repo_root {
             Self::bind_repo_root_in(&tx, &Self::normalized_repo_root(Path::new(root))?)?;
         }
-        let repo_root: Option<String> = tx.query_row(
-            "SELECT repo_root FROM pending_state WHERE singleton = 1",
+        let (repo_root, store_epoch): (Option<String>, String) = tx.query_row(
+            "SELECT repo_root, epoch FROM pending_state WHERE singleton = 1",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        let mut fts_deleted_payloads: Vec<i64> = Vec::new();
+        let mut fts_inserted_rows: Vec<(i64, String, String, String)> = Vec::new();
         // One path-id memo for the whole generation write. See
         // `ensure_path_id_cached`: the edge loop alone asks for two ids per
         // edge drawn from a file set two orders of magnitude smaller.
@@ -1332,6 +1300,8 @@ impl Store {
                         payload_state,
                         extraction,
                         &mut spent,
+                        &mut fts_deleted_payloads,
+                        &mut fts_inserted_rows,
                     )?;
                     // This file's membership as a delta: nothing when its open
                     // row already names this payload, otherwise that row is
@@ -2808,6 +2778,21 @@ impl Store {
         {
             let _charge = charge(&mut spent.commit);
             tx.commit()?;
+        }
+        // Commit order: `devmap.sqlite` commits first, then `devmap.fts.sqlite`.
+        // A crash between the two commits leaves a detectable `generation_id`
+        // watermark mismatch that readers classify as `FtsDamage` and the next
+        // build or `devmap repair --fts` reconciles.
+        {
+            let _charge = charge(&mut spent.fts);
+            self.sync_fts_after_generation_locked(
+                &conn,
+                &store_epoch,
+                prev_gen,
+                gen_id,
+                &fts_deleted_payloads,
+                &fts_inserted_rows,
+            )?;
         }
         spent.attribute_residual(write_started.elapsed().as_secs_f64());
         Ok((gen_id, spent))

@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use devmap_extract::paths::fts_path_for_store;
 use devmap_store::Store;
 use rusqlite::Connection;
 
@@ -98,7 +99,7 @@ fn an_unreadable_index_is_named_by_search_and_status_and_repaired() {
     let dir = tmp_dir("unreadable");
     let (db, found) = indexed_store(&dir);
     {
-        let conn = Connection::open(&db).unwrap();
+        let conn = Connection::open(fts_path_for_store(&db)).unwrap();
         // Id 10 is FTS5's structure record: the list of segments every query
         // starts from. Garbage there fails every MATCH.
         let changed = conn
@@ -141,11 +142,11 @@ fn a_partially_lost_index_is_named_by_status_and_repaired() {
     let (db, found) = indexed_store(&dir);
     let lost = found / 2;
     {
-        let conn = Connection::open(&db).unwrap();
+        let conn = Connection::open(fts_path_for_store(&db)).unwrap();
         let removed = conn
             .execute(
                 "DELETE FROM nodes_fts WHERE rowid IN (
-                     SELECT rowid_ref FROM nodes_fts_map ORDER BY rowid_ref LIMIT ?1)",
+                     SELECT rowid FROM nodes_fts ORDER BY rowid LIMIT ?1)",
                 [lost as i64],
             )
             .unwrap();

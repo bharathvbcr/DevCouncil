@@ -227,6 +227,29 @@ pub fn csr_path_for_store(store: impl AsRef<Path>) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Path to the sibling FTS5 sidecar database accompanying `store`.
+///
+/// For `devmap.sqlite` (or any `<stem>.sqlite` file such as `base.sqlite`),
+/// this yields `<stem>.fts.sqlite` (`devmap.fts.sqlite`, `base.fts.sqlite`).
+/// For staged or non-`.sqlite` names (such as `devmap.sqlite.seed-1234`), it
+/// appends `.fts.sqlite` so staging files remain cleanly isolated under the
+/// staged prefix.
+pub fn fts_path_for_store(store: impl AsRef<Path>) -> PathBuf {
+    let store = store.as_ref();
+    if let Some(file_name) = store.file_name().and_then(|n| n.to_str()) {
+        if let Some(stem) = file_name.strip_suffix(".sqlite") {
+            let fts_name = format!("{stem}.fts.sqlite");
+            return match store.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent.join(fts_name),
+                _ => PathBuf::from(fts_name),
+            };
+        }
+    }
+    let mut name = store.as_os_str().to_owned();
+    name.push(".fts.sqlite");
+    PathBuf::from(name)
+}
+
 /// Largest `.git` gitlink or `commondir` / `gitdir` pointer file accepted.
 const MAX_GITLINK_BYTES: u64 = 4096;
 

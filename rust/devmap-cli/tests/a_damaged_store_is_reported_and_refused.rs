@@ -85,8 +85,13 @@ pub(crate) fn devmap_at(cwd: &Path, db: &Path, args: &[&str]) -> Run {
 /// `file_rows` and `payload_nodes`; smash those.
 pub(crate) fn smash_page_of(db: &Path, table: &str) {
     use std::io::{Seek, SeekFrom, Write};
+    let target = if table.starts_with("nodes_fts_") && table != "nodes_fts_map" {
+        devmap_extract::paths::fts_path_for_store(db)
+    } else {
+        db.to_path_buf()
+    };
     let (root_page, page_size) = {
-        let conn = rusqlite::Connection::open(db).unwrap();
+        let conn = rusqlite::Connection::open(&target).unwrap();
         // Everything in the WAL must be in the main file before its bytes are
         // overwritten, or the damage lands in a file the reader never reads.
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
@@ -108,7 +113,7 @@ pub(crate) fn smash_page_of(db: &Path, table: &str) {
         "`{table}` has rootpage {root_page} in sqlite_master: it is a view or virtual table, \
          not a b-tree with a page to smash; name the table that holds its rows"
     );
-    let mut file = fs::OpenOptions::new().write(true).open(db).unwrap();
+    let mut file = fs::OpenOptions::new().write(true).open(&target).unwrap();
     file.seek(SeekFrom::Start(((root_page - 1) * page_size) as u64))
         .unwrap();
     file.write_all(&vec![0xA5u8; page_size as usize]).unwrap();

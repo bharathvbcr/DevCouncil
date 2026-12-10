@@ -292,9 +292,15 @@ fn b3_measure_one_file_edit(n: usize) -> B3WriteSet {
         );
     }
     let before = |sql: &str| count(sql);
+    let fts_db = devmap_extract::paths::fts_path_for_store(&db);
+    let count_fts = || -> i64 {
+        let conn = rusqlite::Connection::open(&fts_db).unwrap();
+        conn.query_row("SELECT COUNT(*) FROM nodes_fts", [], |row| row.get(0))
+            .unwrap()
+    };
     let payloads_before = before("SELECT COUNT(*) FROM file_payloads");
     let nodes_before = before("SELECT COUNT(*) FROM payload_nodes");
-    let fts_before = before("SELECT COUNT(*) FROM nodes_fts");
+    let fts_before = count_fts();
     let literals_before = before("SELECT COUNT(*) FROM payload_literals");
     let gen1_edges = count("SELECT COUNT(*) FROM edge_rows WHERE valid_from = 1");
 
@@ -331,7 +337,7 @@ fn b3_measure_one_file_edit(n: usize) -> B3WriteSet {
     };
     let set = B3WriteSet {
         nodes: count("SELECT COUNT(*) FROM payload_nodes") - nodes_before,
-        fts: count("SELECT COUNT(*) FROM nodes_fts") - fts_before,
+        fts: count_fts() - fts_before,
         literals: count("SELECT COUNT(*) FROM payload_literals") - literals_before,
         file_rows_opened: count("SELECT COUNT(*) FROM file_rows WHERE valid_from = 2"),
         file_rows_closed: count("SELECT COUNT(*) FROM file_rows WHERE valid_to = 2"),

@@ -38,8 +38,9 @@ use anyhow::{bail, Context, Result};
 use devmap_extract::model::{Extraction, WiringKind};
 use devmap_extract::paths::{
     code_graph_path, compact_code_graph_path, csr_path_for_store, find_legacy_base_store_ref,
-    main_checkout_of, registered_common_git_dir, repo_map_path, repo_root_from_store,
-    same_registered_repo, stack_delta_path, stack_lease_path, state_dir, store_path,
+    fts_path_for_store, main_checkout_of, registered_common_git_dir, repo_map_path,
+    repo_root_from_store, same_registered_repo, stack_delta_path, stack_lease_path, state_dir,
+    store_path,
 };
 use devmap_extract::safe_fs::{Access, Creation, PinnedDir};
 use devmap_resolve::model::{
@@ -74,6 +75,7 @@ pub const DEFAULT_REBASE_DIRTY_FILES: usize = 250;
 pub const DEFAULT_REBASE_DELTA_BYTES: u64 = 16 * 1024 * 1024;
 
 const BASE_SQLITE: &str = "base.sqlite";
+const BASE_FTS: &str = "base.fts.sqlite";
 const BASE_CSR: &str = "base.sqlite.csr";
 const MANIFEST: &str = "manifest.json";
 
@@ -95,6 +97,9 @@ pub struct BaseManifest {
     pub epoch: String,
     pub created_at_unix_ms: u64,
     pub base_sqlite_sha256: String,
+    /// The sibling FTS5 sidecar's sha256, when one was published.
+    #[serde(default)]
+    pub base_fts_sha256: Option<String>,
     /// The CSR sidecar's sha256, when one was published.
     #[serde(default)]
     pub csr_sha256: Option<String>,
@@ -218,6 +223,9 @@ pub struct StackLease {
     pub source_repo_root: String,
     /// The private `base.sqlite`: sha256 and `(len, mtime_ns, ctime_ns, ino, dev)`.
     pub base: FileRecord,
+    /// The private `base.fts.sqlite`, when the donor had one.
+    #[serde(default)]
+    pub base_fts: Option<FileRecord>,
     /// The private CSR sidecar, when the donor had one.
     #[serde(default)]
     pub csr: Option<FileRecord>,
@@ -460,6 +468,15 @@ fn publish_base_snapshot_with(source_root: &Path, reuse: bool) -> Result<(PathBu
     let key = {
         let store = Store::open_read_only(&source_db)
             .with_context(|| format!("cannot read donor store {}", source_db.display()))?;
+        if let Some(damage) = store
+            .fts_health()
+            .with_context(|| format!("cannot read donor store {}", source_db.display()))?
+        {
+            bail!(
+                "cannot read donor store {}: full-text index is damaged ({damage}); run `devmap repair --fts` in the donor checkout first",
+                source_db.display()
+            );
+        }
         let generation_id = store.latest_generation_id()?.ok_or_else(|| {
             anyhow::anyhow!(
                 "donor store {} has no indexed generation",
@@ -506,6 +523,13 @@ fn publish_base_snapshot_with(source_root: &Path, reuse: bool) -> Result<(PathBu
         let staged_sqlite = stage_dir.join(BASE_SQLITE);
         stage_seed_healing_wal(&source_db, &staged_sqlite)?;
         prepare_immutable_snapshot(&staged_sqlite)?;
+        let staged_fts = stage_dir.join(BASE_FTS);
+        let base_fts_sha256 = if staged_fts.is_file() {
+            prepare_immutable_snapshot(&staged_fts)?;
+            Some(sha256_file_hex(&staged_fts)?)
+        } else {
+            None
+        };
         // The donor may have been edited or rebuilt while it was staged:
         // re-ask both questions, and ask the staged copy what it holds.
         {
@@ -553,6 +577,7 @@ fn publish_base_snapshot_with(source_root: &Path, reuse: bool) -> Result<(PathBu
             epoch: key.epoch.clone(),
             created_at_unix_ms: now_unix_ms(),
             base_sqlite_sha256: sha256,
+            base_fts_sha256,
             csr_sha256,
         };
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
@@ -839,6 +864,7 @@ fn verify_base_dir(base_dir: &Path, expected: &BaseKey) -> Result<BaseManifest> 
     check_manifest_matches(&manifest, expected, base_dir)?;
     for (name, recorded) in [
         (BASE_SQLITE, Some(&manifest.base_sqlite_sha256)),
+        (BASE_FTS, manifest.base_fts_sha256.as_ref()),
         (BASE_CSR, manifest.csr_sha256.as_ref()),
     ] {
         let Some(recorded) = recorded else { continue };
@@ -1053,6 +1079,7 @@ fn read_lease_bytes(lease_path: &Path) -> Result<Vec<u8>> {
 /// A base admitted into a lane: the files are the lane's own clones.
 struct AdmittedBase {
     sqlite: FileRecord,
+    fts: Option<FileRecord>,
     csr: Option<FileRecord>,
 }
 
@@ -1086,9 +1113,17 @@ fn admit_published_base(
     let what = format!("published base {}", entry.display());
     for suffix in SQLITE_SIDECARS {
         require_child_absent(&dir, &format!("{BASE_SQLITE}{suffix}"), &what)?;
+        require_child_absent(&dir, &format!("{BASE_FTS}{suffix}"), &what)?;
     }
     let open_entry = |name: &str| open_sealed_child(&dir, name, &format!("published {name}"), None);
     let sqlite_src = open_entry(BASE_SQLITE)?;
+    let fts_src = match published.base_fts_sha256 {
+        Some(_) => Some(open_entry(BASE_FTS)?),
+        None => {
+            require_child_absent(&dir, BASE_FTS, &what)?;
+            None
+        }
+    };
     let csr_src = match published.csr_sha256 {
         Some(_) => Some(open_entry(BASE_CSR)?),
         None => {
@@ -1126,12 +1161,17 @@ fn admit_published_base(
         check_store_holds_key(&admitted, key, &format!("the clone of {what}"))
             .context("the cache entry changed while it was being admitted")?;
     }
+    let fts_record = match (fts_src, &published.base_fts_sha256) {
+        (Some(src), Some(expected)) => Some(admit_clone(&src, BASE_FTS, expected)?.2),
+        _ => None,
+    };
     let csr_record = match (csr_src, &published.csr_sha256) {
         (Some(src), Some(expected)) => Some(admit_clone(&src, BASE_CSR, expected)?.2),
         _ => None,
     };
     Ok(AdmittedBase {
         sqlite: sqlite_record,
+        fts: fts_record,
         csr: csr_record,
     })
 }
@@ -1478,6 +1518,7 @@ pub fn provision_stacked_worktree(source_root: &Path, worktree_root: &Path) -> R
         head_sha: key.head_sha.clone(),
         source_repo_root: key.source_repo_root.clone(),
         base: admitted.sqlite,
+        base_fts: admitted.fts,
         csr: admitted.csr,
         worktree_root: wt_canon.to_string_lossy().into_owned(),
         leased_at_unix_ms: now_unix_ms(),
@@ -1750,6 +1791,7 @@ pub struct StackedStore {
     /// and any re-check all go through this descriptor, never a name. `None`
     /// only after [`Self::release_stack_handles`], once the lane is a store.
     base_file: Option<File>,
+    fts_file: Option<File>,
     csr_file: Option<File>,
     base: Store,
     /// `None` until `delta.sqlite` exists. A read path (hook, MCP, status) never
@@ -1805,6 +1847,23 @@ impl StackedStore {
         } = open_lane_base(&wt_canon, Some(wt_root_str.clone()))?;
         let hint = restack_hint(&lease_path);
 
+        let fts_file = match &lease.base_fts {
+            Some(record) => {
+                let file = open_sealed_child(
+                    &pinned,
+                    BASE_FTS,
+                    "FTS sidecar",
+                    Some((&lease_path, record)),
+                )?;
+                Some(file)
+            }
+            None => {
+                require_child_absent(&pinned, BASE_FTS, "the lane's base directory")
+                    .with_context(|| hint.clone())?;
+                None
+            }
+        };
+
         let csr_file = match &lease.csr {
             Some(record) => {
                 let file = open_sealed_child(
@@ -1839,6 +1898,7 @@ impl StackedStore {
             worktree_root: wt_canon,
             lease,
             base_file: Some(base_file),
+            fts_file,
             csr_file,
             base,
             delta,
@@ -2402,6 +2462,7 @@ impl StackedStore {
         self.delta = None;
         self.delta_writable = false;
         self.csr_file = None;
+        self.fts_file = None;
         self.base_file = None;
         *self
             .merged_edges
@@ -2437,6 +2498,9 @@ impl StackedStore {
         )?;
         let lease_path = stack_lease_path(&self.worktree_root);
         check_identity(base_file, &self.lease.base, "base snapshot", &lease_path)?;
+        if let (Some(file), Some(record)) = (&self.fts_file, &self.lease.base_fts) {
+            check_identity(file, record, "FTS sidecar", &lease_path)?;
+        }
         if let (Some(file), Some(record)) = (&self.csr_file, &self.lease.csr) {
             check_identity(file, record, "CSR sidecar", &lease_path)?;
             verify_csr_content(file, record)?;
@@ -2455,6 +2519,7 @@ impl StackedStore {
             }
         }
         let dst_csr = csr_path_for_store(&target_db);
+        let dst_fts = fts_path_for_store(&target_db);
         let placed = (|| -> Result<()> {
             // The placement is a rename, so `Store::open`'s creation-time sweep
             // never runs: a sidecar an earlier store left at this path would sit
@@ -2462,6 +2527,15 @@ impl StackedStore {
             // unlinked, not followed.
             for suffix in SQLITE_SIDECARS.into_iter().chain(STORE_SIDECARS) {
                 remove_file_if_present(&sidecar(&target_db, suffix))?;
+            }
+            remove_file_if_present(&dst_fts)?;
+            for suffix in SQLITE_SIDECARS {
+                remove_file_if_present(&sidecar(&dst_fts, suffix))?;
+            }
+            if let Some(fts_file) = &self.fts_file {
+                clone_or_copy_file(fts_file, &dst_fts)?;
+                set_file_writable(&dst_fts)?;
+                devmap_store::Store::enable_wal_on_fts_sidecar(&dst_fts)?;
             }
             promote_immutable_base_to_store(base_file, &target_db, &self.worktree_root)?;
             if let Some(csr_file) = &self.csr_file {
@@ -2473,6 +2547,11 @@ impl StackedStore {
         if let Err(err) = placed {
             let _ = set_file_writable(&dst_csr);
             let _ = fs::remove_file(&dst_csr);
+            let _ = set_file_writable(&dst_fts);
+            let _ = fs::remove_file(&dst_fts);
+            for suffix in SQLITE_SIDECARS {
+                let _ = fs::remove_file(sidecar(&dst_fts, suffix));
+            }
             discard_staged(&target_db);
             return Err(err.context(format!(
                 "materialize failed: no store was placed and the lease is intact (stale sidecars at the target path may have been removed); {}",
@@ -7681,6 +7760,11 @@ mod tests {
         let err = admit().expect_err("a writable base.sqlite is refused");
         assert!(err.contains("writable"), "{err}");
         set_file_readonly(&entry.join("base.sqlite")).unwrap();
+        if entry.join(BASE_FTS).exists() {
+            let err = admit().expect_err("a writable base.fts.sqlite is refused");
+            assert!(err.contains("writable"), "{err}");
+            set_file_readonly(&entry.join(BASE_FTS)).unwrap();
+        }
 
         fs::write(entry.join("base.sqlite-wal"), b"x").unwrap();
         let err = admit().expect_err("a sidecar is refused");

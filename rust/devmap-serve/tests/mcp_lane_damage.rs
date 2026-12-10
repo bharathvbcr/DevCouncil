@@ -73,15 +73,16 @@ fn lane(name: &str) -> Lane {
     lane_over(name, false)
 }
 
-/// Overwrite the root pages of the full-text index's tables in place.
+/// Overwrite the root pages of the full-text index's tables in the sibling FTS sidecar.
 fn damage_full_text_index(db: &Path) {
     use std::io::{Seek, SeekFrom, Write};
-    let bytes = std::fs::read(db).unwrap();
+    let fts = devmap_extract::paths::fts_path_for_store(db);
+    let bytes = std::fs::read(&fts).unwrap();
     let raw = u16::from_be_bytes([bytes[16], bytes[17]]);
     let page = if raw == 1 { 65_536 } else { raw as usize };
     let roots: Vec<i64> = {
         let conn =
-            rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            rusqlite::Connection::open_with_flags(&fts, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .unwrap();
         let mut stmt = conn
             .prepare(
@@ -94,7 +95,7 @@ fn damage_full_text_index(db: &Path) {
             .collect()
     };
     assert!(!roots.is_empty(), "precondition: the index has root pages");
-    let mut file = std::fs::OpenOptions::new().write(true).open(db).unwrap();
+    let mut file = std::fs::OpenOptions::new().write(true).open(&fts).unwrap();
     for root in roots {
         file.seek(SeekFrom::Start((root as u64 - 1) * page as u64))
             .unwrap();

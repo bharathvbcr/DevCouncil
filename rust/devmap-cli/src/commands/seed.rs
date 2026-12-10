@@ -606,7 +606,39 @@ fn place_staged(staged_db: &Path, final_db: &Path) -> anyhow::Result<()> {
     for suffix in seed::SQLITE_SIDECARS {
         seed::remove_file_if_present(&seed::sidecar(final_db, suffix))?;
     }
+    let staged_fts = devmap_extract::paths::fts_path_for_store(staged_db);
+    let final_fts = devmap_extract::paths::fts_path_for_store(final_db);
+    for suffix in seed::SQLITE_SIDECARS {
+        seed::remove_file_if_present(&seed::sidecar(&final_fts, suffix))?;
+    }
     let mut placed: Vec<PathBuf> = Vec::new();
+    match std::fs::symlink_metadata(&staged_fts) {
+        Ok(meta) if meta.is_file() => {
+            if let Err(error) = std::fs::rename(&staged_fts, &final_fts) {
+                let error = anyhow::Error::new(error)
+                    .context(format!("cannot place {}", final_fts.display()));
+                return Err(withdraw(&placed, error));
+            }
+            placed.push(final_fts);
+        }
+        Ok(_) => {
+            let error = anyhow!(
+                "staged FTS sidecar {} is not a regular file",
+                staged_fts.display()
+            );
+            return Err(withdraw(&placed, error));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Err(error) = seed::remove_file_if_present(&final_fts) {
+                return Err(withdraw(&placed, error));
+            }
+        }
+        Err(error) => {
+            let error = anyhow::Error::new(error)
+                .context(format!("cannot inspect {}", staged_fts.display()));
+            return Err(withdraw(&placed, error));
+        }
+    }
     for suffix in seed::STORE_SIDECARS {
         let staged_side = seed::sidecar(staged_db, suffix);
         let final_side = seed::sidecar(final_db, suffix);

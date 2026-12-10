@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{bail, Context, Result};
-use devmap_extract::paths::csr_path_for_store;
+use devmap_extract::paths::{csr_path_for_store, fts_path_for_store};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
 use crate::csr::{CsrGraphReader, CsrHeader, DC_GRAPH_MAGIC, DC_GRAPH_VERSION};
@@ -113,6 +113,12 @@ pub fn discard_staged(path: &Path) {
     let sidecars = SQLITE_SIDECARS.into_iter().chain(STORE_SIDECARS);
     for file in
         std::iter::once(path.to_path_buf()).chain(sidecars.map(|suffix| sidecar(path, suffix)))
+    {
+        let _ = std::fs::remove_file(file);
+    }
+    let fts = fts_path_for_store(path);
+    for file in
+        std::iter::once(fts.clone()).chain(SQLITE_SIDECARS.into_iter().map(|s| sidecar(&fts, s)))
     {
         let _ = std::fs::remove_file(file);
     }
@@ -312,8 +318,15 @@ pub fn remove_file_if_present(path: &Path) -> Result<()> {
 }
 
 /// Write a consistent copy of the store at `source` to `staged`, which must not
-/// exist. A symlinked source is refused, not followed.
+/// exist. A symlinked source is refused, not followed. Also stages the sibling
+/// FTS sidecar (`devmap.fts.sqlite`) when present beside `source`.
 pub fn stage_seed(source: &Path, staged: &Path) -> Result<SeedMethod> {
+    let method = stage_sqlite_file(source, staged)?;
+    let _ = stage_donor_fts(source, staged)?;
+    Ok(method)
+}
+
+fn stage_sqlite_file(source: &Path, staged: &Path) -> Result<SeedMethod> {
     let before = Fingerprint::of(source)?;
     if before.wal_len == 0 {
         let method = clone_or_copy(source, staged)?;
@@ -328,7 +341,8 @@ pub fn stage_seed(source: &Path, staged: &Path) -> Result<SeedMethod> {
 
 /// Write a consistent copy of `source` to `staged`, opportunistically healing or
 /// pinning `source`'s WAL so an open `devmap serve` daemon does not force a
-/// 272 MiB `VACUUM INTO` copy (`F7`, Critique 5).
+/// 272 MiB `VACUUM INTO` copy (`F7`, Critique 5). Also stages the sibling FTS
+/// sidecar (`devmap.fts.sqlite`) when present beside `source`.
 ///
 /// 1. When `-wal` is empty, clones directly (`0` SQLite connections).
 /// 2. When `-wal` is non-empty and `source` is writable, tries
@@ -340,6 +354,12 @@ pub fn stage_seed(source: &Path, staged: &Path) -> Result<SeedMethod> {
 /// 4. Falls back to `VACUUM INTO` only if uncheckpointed WAL frames remain or
 ///    `source` is read-only.
 pub fn stage_seed_healing_wal(source: &Path, staged: &Path) -> Result<SeedMethod> {
+    let method = stage_sqlite_file_healing_wal(source, staged)?;
+    let _ = stage_donor_fts(source, staged)?;
+    Ok(method)
+}
+
+fn stage_sqlite_file_healing_wal(source: &Path, staged: &Path) -> Result<SeedMethod> {
     let before = Fingerprint::of(source)?;
     if before.wal_len == 0 {
         let method = clone_or_copy(source, staged)?;
@@ -1032,19 +1052,53 @@ pub fn promote_immutable_base_to_store(
     result
 }
 
-/// Fold the staged store's WAL into the file and drop its sidecars, so what is
-/// placed is one self-contained file.
+/// Fold the staged store's WAL (and its sibling FTS sidecar's WAL, if present)
+/// into the database files and drop their sidecars, so what is placed is
+/// self-contained.
 pub fn settle_staged(staged: &Path) -> Result<()> {
-    let conn = Connection::open(staged)?;
+    settle_sqlite_file(staged)?;
+    let fts = fts_path_for_store(staged);
+    if fts.is_file() {
+        settle_sqlite_file(&fts)?;
+    }
+    Ok(())
+}
+
+fn settle_sqlite_file(path: &Path) -> Result<()> {
+    let conn = Connection::open(path)?;
     let (busy, _log, _checkpointed): (i64, i64, i64) =
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
     if busy != 0 {
-        bail!("the staged store could not be checkpointed (busy)");
+        bail!(
+            "the staged store {} could not be checkpointed (busy)",
+            path.display()
+        );
     }
     conn.close().map_err(|(_, error)| error)?;
-    drop_empty_sidecars(staged)
+    drop_empty_sidecars(path)
+}
+
+/// Stage the donor's sibling FTS sidecar beside `staged_db` when present.
+/// Returns `Ok(true)` if a donor FTS sidecar was staged, `Ok(false)` if the
+/// donor had no regular FTS sidecar file (in which case the caller's first
+/// build or `repair --fts` will create one).
+pub fn stage_donor_fts(donor_db: &Path, staged_db: &Path) -> Result<bool> {
+    let donor_fts = fts_path_for_store(donor_db);
+    let Ok(meta) = std::fs::symlink_metadata(&donor_fts) else {
+        return Ok(false);
+    };
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    let staged_fts = fts_path_for_store(staged_db);
+    let _ = std::fs::remove_file(&staged_fts);
+    for suffix in SQLITE_SIDECARS {
+        let _ = std::fs::remove_file(sidecar(&staged_fts, suffix));
+    }
+    stage_sqlite_file_healing_wal(&donor_fts, &staged_fts)?;
+    Ok(true)
 }
 
 /// Remove the SQLite sidecars beside `staged` that are empty, and refuse any
@@ -1210,6 +1264,8 @@ mod tests {
                 rusqlite::params![&analysis_json, donor_canon.to_str().unwrap()],
             )
             .unwrap();
+            drop(conn);
+            Store::open(&source_db).unwrap().repair_fts().unwrap();
         }
         settle_staged(&source_db).unwrap();
 

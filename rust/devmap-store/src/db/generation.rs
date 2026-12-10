@@ -1,8 +1,8 @@
 use super::{
-    checked_span, fts_damage_reason, fts_match_query, lock_conn, refusal, sqlite_limit,
-    validate_head_sha, BuildHistoryRow, CachedSourceFreshness, ConnectionStamp, FileSymbolsPage,
-    Keyed, LedgerKey, QuerySourceFreshness, SourceTreeDelta, Store, StoreStatus, StoredSymbol,
-    UnresolvedSiteRow, UnresolvedSitesByName, FTS_PAYLOAD_SQL, MAX_PENDING_ATTEMPTS,
+    checked_span, lock_conn, refusal, sqlite_limit, validate_head_sha, BuildHistoryRow,
+    CachedSourceFreshness, ConnectionStamp, FileSymbolsPage, Keyed, LedgerKey,
+    QuerySourceFreshness, SourceTreeDelta, Store, StoreStatus, StoredSymbol, UnresolvedSiteRow,
+    UnresolvedSitesByName, MAX_PENDING_ATTEMPTS,
 };
 use crate::coverage::{CoverageGapRow, CoverageGapSample, CoverageGaps, DiscoveryRefusal};
 use crate::edge_index::ResolutionSource;
@@ -1137,128 +1137,7 @@ impl Store {
         node_count: usize,
         whole: bool,
     ) -> Result<Option<String>> {
-        if node_count == 0 {
-            return Ok(None);
-        }
-        let unreadable = |error: rusqlite::Error| -> Result<Option<String>> {
-            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt) {
-                Ok(Some(fts_damage_reason(&format!(
-                    "the full-text index (`nodes_fts`) could not be read: {error}"
-                ))))
-            } else {
-                Err(error)
-            }
-        };
-
-        let probe: Option<String> = snapshot
-            .query_row(
-                "SELECT n.name
-                   FROM generations g
-                   JOIN file_rows r
-                     ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
-                   JOIN payload_nodes n ON n.payload_id = r.payload_id
-                  WHERE g.id = ?1
-                  ORDER BY n.payload_id, n.ord_in_file LIMIT 1",
-                params![generation],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let probe_hits = match &probe {
-            Some(name) => {
-                let match_query = fts_match_query(name)?;
-                match snapshot.query_row(
-                    &format!(
-                        "SELECT COUNT(*)
-                         FROM nodes_fts
-                         CROSS JOIN file_rows r ON r.payload_id = {FTS_PAYLOAD_SQL}
-                         JOIN generations g
-                           ON g.id = ?1 AND g.id >= r.valid_from
-                          AND (r.valid_to IS NULL OR g.id < r.valid_to)
-                         WHERE nodes_fts MATCH ?2"
-                    ),
-                    params![generation, match_query],
-                    |row| row.get::<_, i64>(0),
-                ) {
-                    Ok(hits) => Some(hits),
-                    Err(error) => return unreadable(error),
-                }
-            }
-            None => None,
-        };
-
-        // The whole check walks every symbol of the generation through the
-        // index, which on a large store is the bulk of a no-change build's work,
-        // so a caller on a hot path (`build`) opts out of it and leaves the
-        // partial-loss count to `status`.
-        // The MATCH above reads the term index and the postings, and nothing
-        // else. The rest of the index is its content and docsize tables, which
-        // a damaged page can break without the probe's one symbol ever touching
-        // them; a page-by-page scan of each is a fraction of the whole check's
-        // per-symbol lookups. Both depths run it, so `status` and `build` can
-        // never disagree about a page one of them can read.
-        for shadow in ["nodes_fts_content", "nodes_fts_docsize"] {
-            if let Err(error) =
-                snapshot.query_row(&format!("SELECT COUNT(*) FROM {shadow}"), [], |row| {
-                    row.get::<_, i64>(0)
-                })
-            {
-                return unreadable(error);
-            }
-        }
-        if !whole {
-            return match (&probe, probe_hits) {
-                (Some(name), Some(0)) => Ok(Some(fts_damage_reason(&format!(
-                    "the full-text index holds generation {generation}'s rows but finds none \
-                     of them: a search for its symbol {name:?} matched nothing"
-                )))),
-                _ => Ok(None),
-            };
-        }
-        let memo = self
-            .fts_reachable
-            .lock()
-            .ok()
-            .and_then(|cache| *cache)
-            .filter(|(cached, _)| *cached == generation)
-            .map(|(_, reachable)| reachable);
-        let reachable = match memo {
-            Some(reachable) => reachable,
-            None => {
-                let counted = snapshot.query_row(
-                    "SELECT COUNT(*)
-                       FROM generations g
-                       JOIN file_rows r
-                         ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
-                       JOIN payload_nodes n ON n.payload_id = r.payload_id
-                       JOIN nodes_fts f ON f.rowid = ((n.payload_id << 24) | n.ord_in_file)
-                      WHERE g.id = ?1",
-                    params![generation],
-                    |row| row.get::<_, i64>(0),
-                );
-                let reachable = match counted {
-                    Ok(count) => usize::try_from(count).unwrap_or(0),
-                    Err(error) => return unreadable(error),
-                };
-                if let Ok(mut cache) = self.fts_reachable.lock() {
-                    *cache = Some((generation, reachable));
-                }
-                reachable
-            }
-        };
-        if reachable < node_count {
-            return Ok(Some(fts_damage_reason(&format!(
-                "the full-text index reaches {reachable} of {node_count} symbols of \
-                 generation {generation}, so searches answer with a subset and report it \
-                 as the whole"
-            ))));
-        }
-        if let (Some(name), Some(0)) = (&probe, probe_hits) {
-            return Ok(Some(fts_damage_reason(&format!(
-                "the full-text index holds generation {generation}'s rows but finds none \
-                 of them: a search for its symbol {name:?} matched nothing"
-            ))));
-        }
-        Ok(None)
+        self.check_fts_health_locked(snapshot, generation, node_count, whole)
     }
 
     /// Why the latest generation's search index cannot be trusted, if it cannot:
