@@ -739,6 +739,35 @@ impl Resolver {
                 .copied()
                 .filter(|first| visible.iter().all(|hit| hit == first));
         }
+        // Rust: reject receivers typed by an external/stdlib qualifier or
+        // external import (without a same-file declaration), and filter hits by
+        // crate visibility before any sole-hit return runs.
+        if ext.language == "rust" {
+            if self.rust_receiver_is_external(ext, scope, receiver, binding, class_type) {
+                return None;
+            }
+            let visible: Vec<&(String, String)> = hits
+                .iter()
+                .filter(|hit| self.rust_member_hit_is_visible_from(&ext.file_path, hit, class_type))
+                .collect();
+            if visible.is_empty() {
+                return None;
+            }
+            if let Some(first) = visible
+                .first()
+                .copied()
+                .filter(|first| visible.iter().all(|hit| hit == first))
+            {
+                return Some(first);
+            }
+            if visible.iter().all(|(path, _)| path == &visible[0].0) {
+                if let Some(one) = Self::one_cfg_identity(&visible) {
+                    return Some(one);
+                }
+            }
+            // Several visible hits: the written type path and the site's
+            // scope (below) decide which one is meant.
+        }
         // JS/TS: the module's own scope says which namesake is meant.
         let all: Vec<&(String, String)> = hits.iter().collect();
         if let Some(scoped) = self.js_module_scoped_hits(&ext.file_path, class_type, &all) {
@@ -814,6 +843,131 @@ impl Resolver {
             return None;
         }
         self.go_own_package_method(ext, class_type, hits)
+    }
+
+    fn rust_qualified_root_for_type<'a>(raw: &'a str, class_type: &str) -> Option<&'a str> {
+        let mut s = raw.trim();
+        loop {
+            let next = s
+                .strip_prefix('&')
+                .or_else(|| s.strip_prefix('*'))
+                .or_else(|| s.strip_prefix("mut "))
+                .or_else(|| s.strip_prefix("dyn "))
+                .or_else(|| s.strip_prefix("impl "));
+            match next {
+                Some(rest) => s = rest.trim_start(),
+                None => break,
+            }
+        }
+        if s.starts_with('\'') {
+            if let Some((_, rest)) = s.split_once(char::is_whitespace) {
+                s = rest.trim_start();
+            }
+        }
+        if let Some(rest) = s.strip_prefix("mut ") {
+            s = rest.trim_start();
+        }
+        let head = s
+            .split('<')
+            .next()
+            .unwrap_or(s)
+            .trim()
+            .trim_end_matches("::");
+        let prefix = head.strip_suffix(class_type)?.strip_suffix("::")?;
+        let root = prefix.split("::").next()?.trim();
+        (!root.is_empty()).then_some(root)
+    }
+
+    fn rust_receiver_is_external(
+        &self,
+        ext: &Extraction,
+        scope: Option<&str>,
+        receiver: &str,
+        binding: Option<&LocalBinding>,
+        class_type: &str,
+    ) -> bool {
+        let is_external_root = |q: &str| {
+            crate::builtins::is_reserved_module_root(LangFamily::Rust, q)
+                || self
+                    .external_imports
+                    .get(&ext.file_path)
+                    .is_some_and(|imports| imports.contains_key(q))
+                || self
+                    .external_module_roots
+                    .get(&ext.file_path)
+                    .is_some_and(|roots| roots.contains(q))
+        };
+        if Self::path_root(receiver) == receiver {
+            let enclosing = scope.unwrap_or(&ext.file_path);
+            if let Some(qualifier) =
+                self.declared_receiver_slot(&ext.file_path, enclosing, receiver, binding, "@mod")
+            {
+                if is_external_root(qualifier) {
+                    return true;
+                }
+            }
+        }
+        if let Some(binding) = binding {
+            if let Some(root) = binding
+                .declared_type
+                .as_deref()
+                .and_then(|ty| Self::rust_qualified_root_for_type(ty, class_type))
+            {
+                if is_external_root(root) {
+                    return true;
+                }
+            }
+            if let Some(init) = binding.initializer.as_deref() {
+                let init = init.trim();
+                let ty = init
+                    .strip_suffix("::new")
+                    .or_else(|| init.strip_suffix("{..}"))
+                    .or_else(|| init.strip_suffix("::default"))
+                    .or_else(|| init.strip_suffix("::builder"));
+                if let Some(root) =
+                    ty.and_then(|ty| Self::rust_qualified_root_for_type(ty, class_type))
+                {
+                    if is_external_root(root) {
+                        return true;
+                    }
+                }
+            }
+        }
+        let effective_scope = binding.and_then(|b| b.scope.as_deref()).or(scope);
+        for reference in ext.references.iter().filter(|reference| {
+            reference.kind == ReferenceKind::Call
+                && reference.assigned_to.as_deref() == Some(receiver)
+                && reference.enclosing_symbol.as_deref() == effective_scope
+        }) {
+            let call_recv = reference.receiver_expr.as_deref().or_else(|| {
+                ext.calls.iter().find_map(|call| {
+                    (call.callee_name == reference.name
+                        && call.span.start_byte <= reference.span.start_byte
+                        && call.span.end_byte >= reference.span.end_byte)
+                        .then_some(call.receiver_expr.as_deref())
+                        .flatten()
+                })
+            });
+            if let Some(root) =
+                call_recv.and_then(|recv| Self::rust_qualified_root_for_type(recv, class_type))
+            {
+                if is_external_root(root) {
+                    return true;
+                }
+            }
+        }
+        let has_same_file_decl = ext.symbols.iter().any(|sym| {
+            sym.name == class_type
+                && matches!(
+                    sym.kind,
+                    SymbolKind::Struct | SymbolKind::Enum | SymbolKind::Trait
+                )
+        });
+        !has_same_file_decl
+            && self
+                .external_imports
+                .get(&ext.file_path)
+                .is_some_and(|imports| imports.contains_key(class_type))
     }
 
     /// Extract the written Rust type path (bare like `Client` or qualified like

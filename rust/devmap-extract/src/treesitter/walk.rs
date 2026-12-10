@@ -266,7 +266,7 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
             (false, true) => ParseOutcome::Failed {
                 reason: format!("no linked tree-sitter grammar for {lang}"),
             },
-            (false, false) => ParseOutcome::Failed {
+            (false, false) => ParseOutcome::Skipped {
                 reason: format!(
                     "{lang} is a prose/data format with no declarations to parse; \
                      indexed as a File node"
@@ -454,9 +454,10 @@ pub(super) fn js_binding_clause(node: Node<'_>) -> Option<Node<'_>> {
     None
 }
 
-/// The local name a default import binds beside braced ones:
-/// `Card` in `import Card, { memo } from './x'`. The grammar puts the default
-/// as the first identifier of the `import_clause`.
+/// The local name a default import binds: `User` in `import User from './x'`,
+/// `import type User from './x'`, `import User, { memo } from './x'`, or
+/// `import User, * as ns from './x'`. The grammar puts the default as the
+/// first identifier of the `import_clause`.
 pub(super) fn js_default_import_local(node: Node<'_>, source: &str) -> Option<String> {
     let mut cursor = node.walk();
     let clause = node
@@ -464,7 +465,67 @@ pub(super) fn js_default_import_local(node: Node<'_>, source: &str) -> Option<St
         .find(|child| child.kind() == "import_clause")?;
     let mut inner = clause.walk();
     let first = clause.named_children(&mut inner).next()?;
-    (first.kind() == "identifier").then(|| get_node_text(first, source))
+    if first.kind() != "identifier" || first.is_missing() {
+        return None;
+    }
+    let name = get_node_text(first, source);
+    (!name.is_empty()).then_some(name)
+}
+
+/// The local name a namespace import binds: `ns` in `import * as ns from './x'`,
+/// `import type * as ns from './x'`, or `import User, * as ns from './x'`.
+pub(super) fn js_namespace_import_local(node: Node<'_>, source: &str) -> Option<String> {
+    let mut cursor = node.walk();
+    let clause = node
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == "import_clause")?;
+    let mut inner = clause.walk();
+    let ns = clause
+        .named_children(&mut inner)
+        .find(|child| child.kind() == "namespace_import")?;
+    let mut ns_cursor = ns.walk();
+    let ident = ns
+        .named_children(&mut ns_cursor)
+        .find(|child| child.kind() == "identifier" && !child.is_missing())?;
+    let name = get_node_text(ident, source);
+    (!name.is_empty()).then_some(name)
+}
+
+/// The exported alias of a namespace re-export: `ns` in
+/// `export * as ns from './x'` or `export type * as ns from './x'`.
+pub(super) fn js_namespace_export_alias(node: Node<'_>, source: &str) -> Option<String> {
+    if node.kind() != "export_statement" {
+        return None;
+    }
+    let mut cursor = node.walk();
+    let ns = node
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == "namespace_export")?;
+    let mut ns_cursor = ns.walk();
+    let target = ns
+        .named_children(&mut ns_cursor)
+        .find(|child| matches!(child.kind(), "identifier" | "string") && !child.is_missing())?;
+    let name = js_specifier_name(target, source);
+    (!name.is_empty()).then_some(name)
+}
+
+/// Whether an `export_statement` is a bare wildcard re-export (`export * from './x'`
+/// or `export type * from './x'`), as opposed to a `namespace_export` or a
+/// malformed `export * as ...` statement.
+pub(super) fn js_has_wildcard_export(node: Node<'_>) -> bool {
+    if node.kind() != "export_statement" {
+        return false;
+    }
+    let mut cursor = node.walk();
+    let mut has_star = false;
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "*" if !child.is_missing() => has_star = true,
+            "namespace_export" | "as" => return false,
+            _ => {}
+        }
+    }
+    has_star
 }
 
 /// The local binding an `export default …` statement publishes, when the

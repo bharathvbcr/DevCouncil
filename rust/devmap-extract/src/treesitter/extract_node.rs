@@ -606,59 +606,67 @@ pub(super) fn extract_node(
                 let mut local_names = vec![];
                 let mod_spec = find_string_child(node, source).unwrap_or_default();
 
-                if text.contains("import * as ") {
-                    if let Some(idx) = text.find("import * as ") {
-                        let rest = &text[idx + 12..];
-                        if let Some(from_idx) = rest.find(" from") {
-                            let ns_alias = rest[..from_idx].trim().to_string();
+                match node.kind() {
+                    "import_statement" => {
+                        if let Some(ns_alias) = js_namespace_import_local(node, source) {
                             alias = Some(ns_alias.clone());
                             imported_names.push("*".to_string());
                             local_names.push(ns_alias);
+                            if let Some(default_local) = js_default_import_local(node, source) {
+                                imported_names.push("default".to_string());
+                                local_names.push(default_local);
+                            }
+                        } else if let Some(clause) = js_binding_clause(node) {
+                            let (names, locals) = js_clause_bindings(clause, source);
+                            imported_names = names;
+                            local_names = locals;
+                            // `import Card, { memo } from './x'` binds the module's
+                            // default export beside its named ones. The braces were all
+                            // this branch read, so the default's local name was lost and
+                            // every use of it named a binding nothing declared.
+                            if let Some(default_local) = js_default_import_local(node, source) {
+                                imported_names.push("default".to_string());
+                                local_names.push(default_local);
+                            }
+                        } else if let Some(default_local) = js_default_import_local(node, source) {
+                            alias = Some(default_local);
                         }
                     }
-                } else if text.contains("export *") {
-                    imported_names.push("*".to_string());
-                    local_names.push("*".to_string());
-                    exports.push(ExtractedExport {
-                        exported_name: "*".to_string(),
-                        local_name: None,
-                        module_specifier: (!mod_spec.is_empty()).then(|| mod_spec.clone()),
-                        span: span.clone(),
-                    });
-                } else if let Some(clause) = js_binding_clause(node) {
-                    let (names, locals) = js_clause_bindings(clause, source);
-                    imported_names = names;
-                    local_names = locals;
-                    // `import Card, { memo } from './x'` binds the module's
-                    // default export beside its named ones. The braces were all
-                    // this branch read, so the default's local name was lost and
-                    // every use of it named a binding nothing declared.
-                    if let Some(default_local) = js_default_import_local(node, source) {
-                        imported_names.push("default".to_string());
-                        local_names.push(default_local);
-                    }
-                    if text.trim_start().starts_with("export") {
-                        for (local, exported) in imported_names.iter().zip(local_names.iter()) {
+                    "export_statement" => {
+                        if let Some(ns_alias) = js_namespace_export_alias(node, source) {
+                            imported_names.push("*".to_string());
+                            local_names.push(ns_alias.clone());
                             exports.push(ExtractedExport {
-                                exported_name: exported.clone(),
-                                local_name: Some(local.clone()),
+                                exported_name: ns_alias,
+                                local_name: Some("*".to_string()),
                                 module_specifier: (!mod_spec.is_empty()).then(|| mod_spec.clone()),
                                 span: span.clone(),
                             });
+                        } else if js_has_wildcard_export(node) {
+                            imported_names.push("*".to_string());
+                            local_names.push("*".to_string());
+                            exports.push(ExtractedExport {
+                                exported_name: "*".to_string(),
+                                local_name: None,
+                                module_specifier: (!mod_spec.is_empty()).then(|| mod_spec.clone()),
+                                span: span.clone(),
+                            });
+                        } else if let Some(clause) = js_binding_clause(node) {
+                            let (names, locals) = js_clause_bindings(clause, source);
+                            imported_names = names;
+                            local_names = locals;
+                            for (local, exported) in imported_names.iter().zip(local_names.iter()) {
+                                exports.push(ExtractedExport {
+                                    exported_name: exported.clone(),
+                                    local_name: Some(local.clone()),
+                                    module_specifier: (!mod_spec.is_empty())
+                                        .then(|| mod_spec.clone()),
+                                    span: span.clone(),
+                                });
+                            }
                         }
                     }
-                } else if text.trim_start().starts_with("import ") {
-                    let rest = text.trim_start().trim_start_matches("import ");
-                    if let Some(from_index) = rest.find(" from ") {
-                        let candidate = rest[..from_index].trim();
-                        if !candidate.is_empty()
-                            && candidate.chars().all(|character| {
-                                character.is_ascii_alphanumeric() || matches!(character, '_' | '$')
-                            })
-                        {
-                            alias = Some(candidate.to_string());
-                        }
-                    }
+                    _ => {}
                 }
 
                 // A module edge needs a module. Gating on `imported_names`

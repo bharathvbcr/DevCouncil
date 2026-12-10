@@ -325,6 +325,11 @@ pub struct Daemon {
     walk_token: Arc<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
     /// Walks started: the cost the settle window exists to bound.
     freshness_walks: Arc<std::sync::atomic::AtomicUsize>,
+    /// Runner used by the background encrypted cache sync coordinator.
+    cache_sync_runner: Arc<dyn crate::cache_sync::CacheSyncRunner>,
+    /// Debounce window after a drain commits a new generation before pushing
+    /// an updated encrypted cache bundle to the relay.
+    cache_push_debounce: Duration,
     /// Runs at the top of every walk, on the walk's thread.
     #[cfg(test)]
     freshness_probe: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -558,6 +563,8 @@ impl Daemon {
             walk_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             walk_token: Arc::new(std::sync::Mutex::new(None)),
             freshness_walks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            cache_sync_runner: crate::cache_sync::default_runner(),
+            cache_push_debounce: crate::cache_sync::DEFAULT_CACHE_PUSH_DEBOUNCE,
             #[cfg(test)]
             freshness_probe: None,
             #[cfg(test)]
@@ -580,6 +587,23 @@ impl Daemon {
     /// `settle` instead of [`DEFAULT_FRESHNESS_SETTLE`].
     pub fn with_freshness_settle(mut self, settle: Duration) -> Self {
         self.freshness_settle = settle;
+        self
+    }
+
+    /// Override the debounce window before pushing a settled generation to the
+    /// remote encrypted DevMap cache.
+    pub fn with_cache_push_debounce(mut self, debounce: Duration) -> Self {
+        self.cache_push_debounce = debounce;
+        self
+    }
+
+    /// Substitute the cache sync runner (used by tests to verify attach-time
+    /// pulls and debounced pushes without hitting a live relay).
+    pub fn with_cache_sync_runner(
+        mut self,
+        runner: Arc<dyn crate::cache_sync::CacheSyncRunner>,
+    ) -> Self {
+        self.cache_sync_runner = runner;
         self
     }
 
@@ -2202,14 +2226,17 @@ impl Daemon {
             info!("bounded-idle retirement disabled (DEVMAP_MAX_IDLE_SECS=0)");
         }
 
-        let state = Arc::new(crate::protocol::ServeState::with_identity(
+        let mut state_val = crate::protocol::ServeState::with_identity(
             crate::protocol::ServeIdentity {
                 build_id: self.build_id.clone(),
                 store_path: self.store_path.clone(),
                 started_executable: started_as,
             },
             Arc::clone(&self.shutdown),
-        ));
+        );
+        state_val.owner_root = Some(self.root.clone());
+        state_val.cache_sync.seed_from_env();
+        let state = Arc::new(state_val);
         state.unapplied.begin_initial_sweep();
         let max_idle = self.resolved_max_idle();
 
@@ -2397,6 +2424,28 @@ impl Daemon {
         let mut verdict_due: Option<tokio::time::Instant> = None;
         let mut verdict_walk: Option<tokio::task::JoinHandle<anyhow::Result<Duration>>> = None;
         let mut walk_token: Option<Arc<std::sync::atomic::AtomicBool>> = None;
+        enum CacheSyncJobOutcome {
+            Pull(Result<(), String>),
+            Push {
+                generation: Option<u32>,
+                result: Result<(), String>,
+            },
+        }
+        let mut cache_push_due: Option<tokio::time::Instant> = None;
+        let mut cache_sync_task: Option<tokio::task::JoinHandle<CacheSyncJobOutcome>> = None;
+        if state.cache_sync.take_pull_request() {
+            if let Some(creds) = state.cache_sync.credentials() {
+                state.cache_sync.begin_pull();
+                let runner = Arc::clone(&self.cache_sync_runner);
+                let root = self.root.clone();
+                cache_sync_task = Some(tokio::task::spawn_blocking(move || {
+                    let res = runner
+                        .run_pull(&root, &creds)
+                        .map_err(|err| crate::cache_sync::scrub_secrets(&err.to_string(), &creds));
+                    CacheSyncJobOutcome::Pull(res)
+                }));
+            }
+        }
         // An untouched activity record means no consumer ever spoke to this
         // daemon — idle time runs from loop start, not from zero. That is the
         // orphan case: spawned, used once, client died, nothing left to ask.
@@ -2466,6 +2515,47 @@ impl Daemon {
                         Err(error) => warn!(
                             "post-drain freshness verification task failed: {error}"
                         ),
+                    }
+                }
+                _ = state.cache_sync.notified(), if cache_sync_task.is_none() => {
+                    if state.cache_sync.take_pull_request() {
+                        if let Some(creds) = state.cache_sync.credentials() {
+                            state.cache_sync.begin_pull();
+                            let runner = Arc::clone(&self.cache_sync_runner);
+                            let root = self.root.clone();
+                            cache_sync_task = Some(tokio::task::spawn_blocking(move || {
+                                let res = runner.run_pull(&root, &creds).map_err(|err| {
+                                    crate::cache_sync::scrub_secrets(&err.to_string(), &creds)
+                                });
+                                CacheSyncJobOutcome::Pull(res)
+                            }));
+                        }
+                    }
+                }
+                joined = async {
+                    match cache_sync_task.as_mut() {
+                        Some(task) => task.await,
+                        None => std::future::pending().await,
+                    }
+                }, if cache_sync_task.is_some() => {
+                    cache_sync_task = None;
+                    match joined {
+                        Ok(CacheSyncJobOutcome::Pull(outcome)) => {
+                            if let Err(ref err) = outcome {
+                                warn!("background devmap cache pull failed: {err}");
+                            }
+                            state.cache_sync.finish_pull(outcome);
+                        }
+                        Ok(CacheSyncJobOutcome::Push { generation, result }) => {
+                            if let Err(ref err) = result {
+                                warn!("background devmap cache push failed: {err}");
+                            }
+                            state.cache_sync.finish_push(generation, result);
+                        }
+                        Err(error) => {
+                            warn!("background devmap cache sync task failed: {error}");
+                            state.cache_sync.finish_pull(Err(format!("cache sync task failed: {error}")));
+                        }
                     }
                 }
                 _ = ticker.tick() => {
@@ -2594,6 +2684,59 @@ impl Daemon {
                                 Ok(_) => {}
                                 Err(error) => {
                                     break LoopExit::ReleaseEndpoint(Err(error.into()));
+                                }
+                            }
+                        }
+                    }
+                    if cache_sync_task.is_none() {
+                        if state.cache_sync.take_pull_request() {
+                            if let Some(creds) = state.cache_sync.credentials() {
+                                state.cache_sync.begin_pull();
+                                let runner = Arc::clone(&self.cache_sync_runner);
+                                let root = self.root.clone();
+                                cache_sync_task = Some(tokio::task::spawn_blocking(move || {
+                                    let res = runner.run_pull(&root, &creds).map_err(|err| {
+                                        crate::cache_sync::scrub_secrets(&err.to_string(), &creds)
+                                    });
+                                    CacheSyncJobOutcome::Pull(res)
+                                }));
+                            }
+                        } else if let Some(due) = cache_push_due {
+                            let now = tokio::time::Instant::now();
+                            if now >= due {
+                                if self.freshness_walk_blocked() {
+                                    cache_push_due = Some(now + self.cache_push_debounce);
+                                } else {
+                                    cache_push_due = None;
+                                    if let Some(creds) = state.cache_sync.credentials() {
+                                        let latest_gen = self
+                                            .store
+                                            .status("daemon")
+                                            .ok()
+                                            .and_then(|s| s.latest_generation);
+                                        if latest_gen.is_some()
+                                            && latest_gen != state.cache_sync.last_synced_generation()
+                                        {
+                                            state.cache_sync.begin_push();
+                                            let runner = Arc::clone(&self.cache_sync_runner);
+                                            let root = self.root.clone();
+                                            cache_sync_task =
+                                                Some(tokio::task::spawn_blocking(move || {
+                                                    let res = runner
+                                                        .run_push(&root, &creds)
+                                                        .map_err(|err| {
+                                                            crate::cache_sync::scrub_secrets(
+                                                                &err.to_string(),
+                                                                &creds,
+                                                            )
+                                                        });
+                                                    CacheSyncJobOutcome::Push {
+                                                        generation: latest_gen,
+                                                        result: res,
+                                                    }
+                                                }));
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2750,6 +2893,8 @@ impl Daemon {
                             // this arms the next one.
                             verdict_due =
                                 Some(tokio::time::Instant::now() + self.freshness_settle);
+                            cache_push_due =
+                                Some(tokio::time::Instant::now() + self.cache_push_debounce);
                         }
                         Err(err) => {
                             // A failed drain is the loudest symptom of a

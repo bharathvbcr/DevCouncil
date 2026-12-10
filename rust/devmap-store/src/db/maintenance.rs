@@ -1292,6 +1292,15 @@ impl Store {
         self.try_get_cached_extraction_with(key, parse_stored_extraction)
     }
 
+    #[cfg(feature = "parse")]
+    pub fn try_get_cached_extraction_for_path(
+        &self,
+        path: &str,
+        key: &devmap_extract::cache::CacheKey,
+    ) -> Result<Option<devmap_extract::model::Extraction>> {
+        self.try_get_cached_extraction_for_path_with(Some(path), key, parse_stored_extraction)
+    }
+
     /// Read one cached extraction, parsing with `parse`.
     ///
     /// The connection guard covers the SELECT only. `parse` runs after that
@@ -1307,12 +1316,104 @@ impl Store {
     where
         E: std::fmt::Display,
     {
+        let mut parse = Some(parse);
+        self.try_get_cached_extraction_for_path_with(None, key, |json| {
+            parse
+                .take()
+                .expect("unfiltered lookup parses at most one payload")(json)
+        })
+    }
+
+    #[cfg(feature = "parse")]
+    fn query_generation_files_fallback(
+        conn: &rusqlite::Connection,
+        path: Option<&str>,
+        key: &devmap_extract::cache::CacheKey,
+        what: &str,
+    ) -> Result<Option<crate::payload_codec::StoredDocument>> {
+        match path {
+            Some(path) => conn
+                .query_row(
+                    "SELECT extraction_json FROM generation_files
+                     WHERE content_hash = ?1 AND language = ?2
+                       AND grammar_version = ?3 AND analyzer_version = ?4
+                       AND file_id = (SELECT id FROM paths WHERE path = ?5)
+                       AND (parse_outcome_json NOT LIKE '{\"Failed\":%'
+                            OR engine_json LIKE '{\"NotApplicable\":%')
+                     ORDER BY generation_id DESC
+                     LIMIT 1",
+                    params![
+                        key.content_hash as i64,
+                        key.language,
+                        key.grammar_version,
+                        key.analyzer_version,
+                        path
+                    ],
+                    |row| crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, what),
+                )
+                .optional(),
+            None => conn
+                .query_row(
+                    "SELECT extraction_json FROM generation_files
+                     WHERE content_hash = ?1 AND language = ?2
+                       AND grammar_version = ?3 AND analyzer_version = ?4
+                       AND (parse_outcome_json NOT LIKE '{\"Failed\":%'
+                            OR engine_json LIKE '{\"NotApplicable\":%')
+                     ORDER BY generation_id DESC
+                     LIMIT 1",
+                    params![
+                        key.content_hash as i64,
+                        key.language,
+                        key.grammar_version,
+                        key.analyzer_version
+                    ],
+                    |row| crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, what),
+                )
+                .optional(),
+        }
+    }
+
+    #[cfg(feature = "parse")]
+    fn decode_cached_payload<E>(
+        table: &str,
+        document: crate::payload_codec::StoredDocument,
+        key: &devmap_extract::cache::CacheKey,
+        parse: &mut impl FnMut(&str) -> std::result::Result<devmap_extract::model::Extraction, E>,
+    ) -> Result<devmap_extract::model::Extraction>
+    where
+        E: std::fmt::Display,
+    {
+        let what = format!("{table} content {:#018x}", key.content_hash);
+        let json = document.into_json(&what)?;
+        parse(&json).map_err(|error| {
+            refusal(format!(
+                "stored extraction payload in {table} for content \
+                 {hash:#018x} ({language}, grammar {grammar}, analyzer \
+                 {analyzer}) is invalid: {error}",
+                hash = key.content_hash,
+                language = key.language,
+                grammar = key.grammar_version,
+                analyzer = key.analyzer_version,
+            ))
+        })
+    }
+
+    #[cfg(feature = "parse")]
+    fn try_get_cached_extraction_for_path_with<E>(
+        &self,
+        path: Option<&str>,
+        key: &devmap_extract::cache::CacheKey,
+        mut parse: impl FnMut(&str) -> std::result::Result<devmap_extract::model::Extraction, E>,
+    ) -> Result<Option<devmap_extract::model::Extraction>>
+    where
+        E: std::fmt::Display,
+    {
+        let what = format!("content {:#018x}", key.content_hash);
         // The guard ends with this block. `parse` must not run while it is
         // held: the incremental extraction pass reloads every cached file on
         // rayon, and decoding under the mutex makes that pass serial.
         let payload = {
             let conn = lock_conn(&self.conn)?;
-            let what = format!("content {:#018x}", key.content_hash);
             let payload: Option<crate::payload_codec::StoredDocument> = conn
                 .query_row(
                     "SELECT payload_json FROM extraction_cache
@@ -1343,28 +1444,12 @@ impl Store {
             // generation's is the one served, and a failed parse is never
             // served: the cache does not admit one (`cache_admits`), and a
             // generation built under a wall-clock refusal would otherwise
-            // hand it back as a hit for bytes that parse.
+            // hand it back as a hit for bytes that parse. Legacy `NotApplicable`
+            // rows (prose/data) are still admitted so existing stores hit cache
+            // immediately.
             match payload {
                 Some(found) => Some(("extraction_cache", found)),
-                None => conn
-                    .query_row(
-                        "SELECT extraction_json FROM generation_files
-                         WHERE content_hash = ?1 AND language = ?2
-                           AND grammar_version = ?3 AND analyzer_version = ?4
-                           AND parse_outcome_json NOT LIKE '{\"Failed\":%'
-                         ORDER BY generation_id DESC
-                         LIMIT 1",
-                        params![
-                            key.content_hash as i64,
-                            key.language,
-                            key.grammar_version,
-                            key.analyzer_version
-                        ],
-                        |row| {
-                            crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, &what)
-                        },
-                    )
-                    .optional()?
+                None => Self::query_generation_files_fallback(&conn, path, key, &what)?
                     .map(|json| ("generation_files", json)),
             }
         };
@@ -1376,23 +1461,35 @@ impl Store {
         // A frame is decompressed here, after the guard: the incremental pass
         // reloads every cached file on rayon, and decompression must not make
         // it serial any more than parsing may.
-        payload
-            .map(|(table, document)| {
-                let what = format!("{table} content {:#018x}", key.content_hash);
-                let json = document.into_json(&what)?;
-                parse(&json).map_err(|error| {
-                    refusal(format!(
-                        "stored extraction payload in {table} for content \
-                         {hash:#018x} ({language}, grammar {grammar}, analyzer \
-                         {analyzer}) is invalid: {error}",
-                        hash = key.content_hash,
-                        language = key.language,
-                        grammar = key.grammar_version,
-                        analyzer = key.analyzer_version,
-                    ))
-                })
-            })
-            .transpose()
+        let Some((table, document)) = payload else {
+            return Ok(None);
+        };
+        let parsed = Self::decode_cached_payload(table, document, key, &mut parse)?;
+        if table == "extraction_cache" {
+            if let Some(expected_path) = path {
+                if parsed.file_path != expected_path {
+                    // `extraction_cache` is keyed without `file_path`, so a
+                    // byte-identical twin may occupy that slot. Fall back to
+                    // the path-filtered `generation_files` lookup instead of
+                    // returning a miss.
+                    let fallback = {
+                        let conn = lock_conn(&self.conn)?;
+                        Self::query_generation_files_fallback(
+                            &conn,
+                            Some(expected_path),
+                            key,
+                            &what,
+                        )?
+                    };
+                    return fallback
+                        .map(|doc| {
+                            Self::decode_cached_payload("generation_files", doc, key, &mut parse)
+                        })
+                        .transpose();
+                }
+            }
+        }
+        Ok(Some(parsed))
     }
 
     #[cfg(feature = "parse")]
@@ -2272,5 +2369,107 @@ mod cached_read_tests {
             .expect("cached read")
             .expect("row");
         assert_eq!(via.file_path, "big.py");
+    }
+
+    fn save_batch(store: &Store, extractions: &[devmap_extract::model::Extraction]) {
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(extractions);
+        let resolution = resolver.resolve_all(extractions).expect("resolve");
+        let analysis = devmap_analyze::analyze(extractions, &resolution);
+        store
+            .save_generation(extractions, &resolution, &analysis)
+            .expect("save generation");
+    }
+
+    #[test]
+    fn try_get_cached_extraction_for_path_resolves_twins_and_falls_back_from_extraction_cache() {
+        let store = Store::open_in_memory().expect("store");
+        let source = "def identical():\n    return 7\n";
+        let twin_a = extract_file("src/twin_a.py", source);
+        let twin_b = extract_file("src/twin_b.py", source);
+        let key = CacheKey::for_source(&twin_a.language, source);
+
+        save_batch(&store, &[twin_a.clone(), twin_b.clone()]);
+
+        let hit_a = store
+            .try_get_cached_extraction_for_path("src/twin_a.py", &key)
+            .expect("read twin_a")
+            .expect("twin_a hit");
+        assert_eq!(hit_a.file_path, "src/twin_a.py");
+
+        let hit_b = store
+            .try_get_cached_extraction_for_path("src/twin_b.py", &key)
+            .expect("read twin_b")
+            .expect("twin_b hit");
+        assert_eq!(hit_b.file_path, "src/twin_b.py");
+
+        assert!(
+            store
+                .try_get_cached_extraction_for_path("src/missing.py", &key)
+                .expect("read missing")
+                .is_none(),
+            "unknown path with identical bytes must miss"
+        );
+
+        // Now populate `extraction_cache` with `twin_a`. Looking up `twin_b`
+        // sees `twin_a` in `extraction_cache` and must fall back to the
+        // path-filtered `generation_files` query instead of returning a miss.
+        store
+            .admit_cached_extraction(&key, &twin_a)
+            .expect("admit twin_a");
+
+        let hit_b_after_cache = store
+            .try_get_cached_extraction_for_path("src/twin_b.py", &key)
+            .expect("read twin_b after cache admit")
+            .expect("twin_b must fall back to generation_files");
+        assert_eq!(hit_b_after_cache.file_path, "src/twin_b.py");
+
+        assert!(
+            store
+                .try_get_cached_extraction_for_path("src/missing.py", &key)
+                .expect("read missing after cache admit")
+                .is_none(),
+            "unknown path must still miss after extraction_cache mismatch"
+        );
+    }
+
+    #[test]
+    fn generation_files_fallback_admits_legacy_not_applicable_failed_but_rejects_unavailable() {
+        let store = Store::open_in_memory().expect("store");
+        let prose = extract_file("docs/notes.md", "# Notes\n");
+        let broken = extract_file("notebooks/broken.ipynb", "not json");
+        let prose_key = CacheKey::for_extraction(&prose);
+        let broken_key = CacheKey::for_extraction(&broken);
+
+        save_batch(&store, &[prose, broken]);
+
+        // Simulate a legacy store written before prose emitted `ParseOutcome::Skipped`:
+        // `parse_outcome_json` is `{"Failed":...}` while `engine_json` is `{"NotApplicable":...}`.
+        {
+            let conn = lock_conn(&store.conn).expect("conn");
+            let updated = conn
+                .execute(
+                    "UPDATE file_payloads
+                     SET parse_outcome_json = '{\"Failed\":{\"reason\":\"legacy prose\"}}'
+                     WHERE engine_json LIKE '{\"NotApplicable\":%'",
+                    [],
+                )
+                .expect("rewrite prose outcome to legacy Failed");
+            assert_eq!(updated, 1);
+        }
+
+        let prose_hit = store
+            .try_get_cached_extraction_for_path("docs/notes.md", &prose_key)
+            .expect("read legacy prose")
+            .expect("legacy NotApplicable row must hit cache");
+        assert_eq!(prose_hit.file_path, "docs/notes.md");
+
+        assert!(
+            store
+                .try_get_cached_extraction_for_path("notebooks/broken.ipynb", &broken_key)
+                .expect("read broken notebook")
+                .is_none(),
+            "genuine Unavailable+Failed parse must still miss cache"
+        );
     }
 }

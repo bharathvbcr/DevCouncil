@@ -1989,13 +1989,15 @@ fn build_text(fx: &Fixture, root: &Path) -> String {
     text_of(&out)
 }
 
-/// Edits only `b.py`, whose definitions nothing mentions, so the affected
-/// closure of one edit is that one file. Each revision adds another definition.
+/// Edits only the body of `gamma` in `b.py`, leaving all non-body declarations
+/// and imports unchanged so the affected closure is that one file and the
+/// seeded reuse cache applies.
 fn edit_b(root: &Path, rev: u32) {
-    let b = root.join("src/b.py");
-    let mut text = fs::read_to_string(&b).unwrap();
-    text.push_str(&format!("\n\ndef epsilon_{rev}():\n    return {rev}\n"));
-    fs::write(b, text).unwrap();
+    fs::write(
+        root.join("src/b.py"),
+        format!("from a import alpha\n\n\ndef gamma():\n    return alpha() + {rev}\n"),
+    )
+    .unwrap();
 }
 
 /// The seeded lane and a cold lane carry the same edits (`revs` of `b.py`);

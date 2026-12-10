@@ -347,6 +347,46 @@ impl Resolver {
             })
     }
 
+    /// Rust: whether the member `hit` (a `type_methods` entry) of the type
+    /// spelled `type_name` can be reached from `file`.
+    ///
+    /// `type_methods` is keyed by the bare type name, so a private type or
+    /// private method in another crate shares a key with every other namesake.
+    /// Both the method symbol and any `Struct`, `Enum`, or `Trait` declaration
+    /// of `type_name` in the hit's own file must be visible from `file`
+    /// (`candidate_is_visible_from` allows same-crate `pub(crate)` / private
+    /// items via `shares_crate_or_unowned`). A file that declares no type of
+    /// that name (an `impl` block in another module of the crate) says nothing
+    /// about the type's visibility, so the method alone decides.
+    pub(super) fn rust_member_hit_is_visible_from(
+        &self,
+        file: &str,
+        hit: &(String, String),
+        type_name: &str,
+    ) -> bool {
+        if !self.candidate_is_visible_from(LangFamily::Rust, file, &hit.0, &hit.1) {
+            return false;
+        }
+        let mut declared = self
+            .symbol_index
+            .get(type_name)
+            .into_iter()
+            .flatten()
+            .filter(|(path, kind, family, _)| {
+                *path == hit.0
+                    && *family == LangFamily::Rust
+                    && matches!(
+                        kind,
+                        SymbolKind::Struct | SymbolKind::Enum | SymbolKind::Trait
+                    )
+            })
+            .peekable();
+        declared.peek().is_none()
+            || declared.any(|(path, _, _, identity)| {
+                self.candidate_is_visible_from(LangFamily::Rust, file, path, identity)
+            })
+    }
+
     /// Languages whose method is reachable by a bare name only from inside a
     /// type: a Kotlin or Swift function outside every type has no implicit
     /// receiver to dispatch on, so a method namesake is not what it calls.

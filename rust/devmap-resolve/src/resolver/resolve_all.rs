@@ -48,7 +48,12 @@ use super::*;
 /// when unshadowed, while `python_scope_lookup` checks local bindings and
 /// nested declarations before `python_scoped_import_bindings` so any local
 /// rebinding in the same scope still abstains.
-pub const RESOLUTION_REUSE_EPOCH: &str = "10";
+/// 11: gate Rust `receiver_type_method` lookup by crate visibility
+/// (`rust_member_hit_is_visible_from`) and external type scope (`@mod`
+/// qualifiers, qualified bindings, and `external_imports`) before the sole-hit
+/// return, with `one_cfg_identity` handling for same-file `#[cfg]` copies.
+/// (Its branch also stamped 10 over different rules, so the merge takes 11.)
+pub const RESOLUTION_REUSE_EPOCH: &str = "11";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

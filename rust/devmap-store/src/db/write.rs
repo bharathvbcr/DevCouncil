@@ -61,6 +61,11 @@ const ASK_FTS_50_SQL: &str = concat!(
     "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?)"
 );
 
+#[cfg(feature = "parse")]
+const LITERAL_INSERT_SQL: &str = "INSERT OR IGNORE INTO payload_literals
+    (payload_id, line, span_start, value, qualified_name, symbol_name)
+ VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+
 /// How many extractions may be handed to the serializer threads, per thread,
 /// ahead of the one being inserted. The window of a write is this times the
 /// threads it started.
@@ -764,12 +769,7 @@ impl Store {
             if lit.value.is_empty() || lit.value.as_bytes().contains(&0) {
                 continue;
             }
-            tx.prepare_cached(
-                "INSERT OR IGNORE INTO payload_literals
-                    (payload_id, line, span_start, value, qualified_name, symbol_name)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?
-            .execute(params![
+            tx.prepare_cached(LITERAL_INSERT_SQL)?.execute(params![
                 payload_id,
                 i64::from(lit.line),
                 i64::try_from(lit.start_byte).unwrap_or(i64::MAX),
@@ -1327,86 +1327,138 @@ impl Store {
                 })
             };
             let inserted = (|| -> Result<()> {
-                for (index, extraction) in fresh.iter().copied().enumerate() {
-                    // The documents of the next extraction in order. See
-                    // `save_generation_tuned` for why the thread waiting here
-                    // runs nothing but its own inserts.
-                    let documents = {
-                        let _charge = charge(&mut spent.serialize);
-                        feed.take(index)?
-                    };
-                    // SQLite has no unsigned integer type. Preserve all 64 bits
-                    // using the same two's-complement representation as the
-                    // extraction cache.
-                    let content_hash = extraction.content_hash as i64;
-                    let PayloadJson {
-                        parse_outcome: parse_json,
-                        engine: engine_json,
-                        extraction: extraction_frame,
-                        extraction_json_bytes: _,
-                        entry_wiring,
-                        digest,
-                    } = documents?;
-                    let file_id =
-                        Self::ensure_path_id_cached(&tx, &mut path_ids, &extraction.file_path)?;
-                    // The identity this payload was produced with, so a stored
-                    // row is usable as a cache fallback without discarding the
-                    // staleness guarantee the cache key exists to enforce (SC8).
-                    // Since v17 it is also the payload's own key.
-                    let identity = devmap_extract::cache::CacheKey::for_extraction(extraction);
-                    let (payload_id, payload_state) = {
-                        let _charge = charge(&mut spent.payloads);
-                        Self::ensure_payload_id(
+                // On a cold write into an empty `payload_literals` table, drop
+                // `idx_payload_literals_value` before the bulk insert loop and
+                // rebuild it once afterwards so SQLite sorts the index entries
+                // in one pass instead of doing random B-tree inserts per row.
+                //
+                // Only when the table is empty and `fresh` actually has at
+                // least one insertable literal: incremental writes must keep
+                // the index live to avoid rebuilding retained rows, and
+                // zero-literal writes leave the schema-created index untouched.
+                // Discard any cached `LITERAL_INSERT_SQL` statement before the
+                // drop and again before the rebuild so rusqlite never reuses a
+                // statement planned against the wrong index state.
+                let rebuild_literals_index = {
+                    let _charge = charge(&mut spent.literals);
+                    let inserting_literals = fresh.iter().any(|extraction| {
+                        extraction
+                            .literals
+                            .iter()
+                            .any(|lit| !lit.value.is_empty() && !lit.value.as_bytes().contains(&0))
+                    });
+                    if inserting_literals {
+                        let literals_table_empty: bool = tx.query_row(
+                            "SELECT NOT EXISTS(SELECT 1 FROM payload_literals)",
+                            [],
+                            |row| row.get(0),
+                        )?;
+                        if literals_table_empty {
+                            tx.prepare_cached(LITERAL_INSERT_SQL)?.discard();
+                            tx.execute_batch("DROP INDEX IF EXISTS idx_payload_literals_value")?;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                let loop_result = (|| -> Result<()> {
+                    for (index, extraction) in fresh.iter().copied().enumerate() {
+                        // The documents of the next extraction in order. See
+                        // `save_generation_tuned` for why the thread waiting here
+                        // runs nothing but its own inserts.
+                        let documents = {
+                            let _charge = charge(&mut spent.serialize);
+                            feed.take(index)?
+                        };
+                        // SQLite has no unsigned integer type. Preserve all 64 bits
+                        // using the same two's-complement representation as the
+                        // extraction cache.
+                        let content_hash = extraction.content_hash as i64;
+                        let PayloadJson {
+                            parse_outcome: parse_json,
+                            engine: engine_json,
+                            extraction: extraction_frame,
+                            extraction_json_bytes: _,
+                            entry_wiring,
+                            digest,
+                        } = documents?;
+                        let file_id =
+                            Self::ensure_path_id_cached(&tx, &mut path_ids, &extraction.file_path)?;
+                        // The identity this payload was produced with, so a stored
+                        // row is usable as a cache fallback without discarding the
+                        // staleness guarantee the cache key exists to enforce (SC8).
+                        // Since v17 it is also the payload's own key.
+                        let identity = devmap_extract::cache::CacheKey::for_extraction(extraction);
+                        let (payload_id, payload_state) = {
+                            let _charge = charge(&mut spent.payloads);
+                            Self::ensure_payload_id(
+                                &tx,
+                                StoredPayload {
+                                    file_id,
+                                    content_hash,
+                                    language: &extraction.language,
+                                    grammar_version: &identity.grammar_version,
+                                    analyzer_version: &identity.analyzer_version,
+                                    parse_outcome_json: &parse_json,
+                                    engine_json: &engine_json,
+                                    extraction_frame: &extraction_frame,
+                                    entry_wiring_json: &entry_wiring,
+                                    payload_digest: &digest,
+                                },
+                            )?
+                        };
+                        // The rows derived from the payload are the payload's, and
+                        // are written when it is.
+                        Self::write_payload_rows(
                             &tx,
-                            StoredPayload {
-                                file_id,
-                                content_hash,
-                                language: &extraction.language,
-                                grammar_version: &identity.grammar_version,
-                                analyzer_version: &identity.analyzer_version,
-                                parse_outcome_json: &parse_json,
-                                engine_json: &engine_json,
-                                extraction_frame: &extraction_frame,
-                                entry_wiring_json: &entry_wiring,
-                                payload_digest: &digest,
-                            },
-                        )?
-                    };
-                    // The rows derived from the payload are the payload's, and
-                    // are written when it is.
-                    Self::write_payload_rows(
-                        &tx,
-                        payload_id,
-                        payload_state,
-                        extraction,
-                        &mut spent,
-                    )?;
-                    // This file's membership as a delta: nothing when its open
-                    // row already names this payload, otherwise that row is
-                    // closed at this generation and the new payload's opened.
-                    {
-                        let _charge = charge(&mut spent.file_rows);
-                        member_files.insert(file_id);
-                        match open_rows.get(&file_id) {
-                            Some((_, open_payload)) if *open_payload == payload_id => {}
-                            existing => {
-                                if let Some((row_id, _)) = existing {
+                            payload_id,
+                            payload_state,
+                            extraction,
+                            &mut spent,
+                        )?;
+                        // This file's membership as a delta: nothing when its open
+                        // row already names this payload, otherwise that row is
+                        // closed at this generation and the new payload's opened.
+                        {
+                            let _charge = charge(&mut spent.file_rows);
+                            member_files.insert(file_id);
+                            match open_rows.get(&file_id) {
+                                Some((_, open_payload)) if *open_payload == payload_id => {}
+                                existing => {
+                                    if let Some((row_id, _)) = existing {
+                                        tx.prepare_cached(
+                                            "UPDATE file_rows SET valid_to = ?2
+                                              WHERE row_id = ?1 AND valid_to IS NULL",
+                                        )?
+                                        .execute(params![row_id, gen_id])?;
+                                    }
                                     tx.prepare_cached(
-                                        "UPDATE file_rows SET valid_to = ?2
-                                          WHERE row_id = ?1 AND valid_to IS NULL",
+                                        "INSERT INTO file_rows (file_id, payload_id, valid_from)
+                                         VALUES (?1, ?2, ?3)",
                                     )?
-                                    .execute(params![row_id, gen_id])?;
+                                    .execute(params![file_id, payload_id, gen_id])?;
                                 }
-                                tx.prepare_cached(
-                                    "INSERT INTO file_rows (file_id, payload_id, valid_from)
-                                     VALUES (?1, ?2, ?3)",
-                                )?
-                                .execute(params![file_id, payload_id, gen_id])?;
                             }
                         }
                     }
+                    Ok(())
+                })();
+                if rebuild_literals_index {
+                    let _charge = charge(&mut spent.literals);
+                    let _ = tx
+                        .prepare_cached(LITERAL_INSERT_SQL)
+                        .map(|stmt| stmt.discard());
+                    if loop_result.is_ok() {
+                        tx.execute_batch(
+                            "CREATE INDEX IF NOT EXISTS idx_payload_literals_value
+                                ON payload_literals (value)",
+                        )?;
+                    }
                 }
-                Ok(())
+                loop_result
             })();
             // However the inserts ended: nothing more is handed out, the job
             // channel is closed so the threads stop, and every one of them is

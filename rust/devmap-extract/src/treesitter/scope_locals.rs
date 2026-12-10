@@ -2148,7 +2148,7 @@ pub(super) fn collect_scope_locals(
         // What `from this_module import *` takes, when `__all__` says: filed
         // under a scope no symbol can have (`{file}::__all__`), so a reader that
         // asks about a real scope never sees it.
-        let all = python_all_exports(source);
+        let all = python_all_exports(root, source);
         if !all.is_empty() {
             by_scope
                 .entry(format!("{file_symbol_name}::__all__"))

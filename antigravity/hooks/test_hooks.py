@@ -275,3 +275,179 @@ def test_post_tool_call_does_not_report_ok_false_as_warmed():
     )
     assert report["ledger_appended"] is False
     assert report["devmap_warmed"] is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'cmd /C "echo x > .env"',
+        'cmd /C "type .env"',
+        'cmd /C "rd /s /q ."',
+        'cmd /C "rmdir /s /q build"',
+        'cmd /C "del /f /q foo.txt"',
+        'cmd /C "del /s foo.txt"',
+        'cmd /C "erase foo.txt"',
+        r'cmd /C "type .\.env"',
+        'cmd /C "echo x >> \\".env.local\\""',
+        r'cmd /C "type C:\repo\id_rsa"',
+        'powershell -Command "Remove-Item -Recurse ."',
+        "cat .env",
+        "echo x > .env",
+        "echo x 1>.env",
+        "echo x 2>>.env.production",
+        "rm -rf .",
+    ],
+)
+def test_shell_blocks_windows_cmd_secret_and_destructive_payloads(command):
+    res = asyncio.run(
+        pre_tool_call_decide_hook(ToolCall(name="run_command", arguments={"CommandLine": command}))
+    )
+    assert res.allow is False
+    assert res.reason
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arg_key", "command"),
+    [
+        ("bash", "command", "cat .env"),
+        ("powershell", "script", "Remove-Item -Recurse ."),
+        ("powershell", "command", "Get-Content .env"),
+        ("exec", "cmd", 'cmd /C "type .env"'),
+        ("shell", "CommandLine", "echo x > .env"),
+        ("cmd", "command", "rd /s /q ."),
+    ],
+)
+def test_shell_gates_alternate_shell_tool_names_and_arg_keys(tool_name, arg_key, command):
+    res = asyncio.run(
+        pre_tool_call_decide_hook(ToolCall(name=tool_name, arguments={arg_key: command}))
+    )
+    assert res.allow is False
+    assert res.reason
+
+
+@pytest.mark.parametrize("tool_name", ["run_command", "bash", "powershell", "exec", "shell", "cmd"])
+@pytest.mark.parametrize("arguments", [{}, {"command": ""}, {"CommandLine": "   "}, {"script": None}])
+def test_shell_rejects_empty_or_missing_commands(tool_name, arguments):
+    res = asyncio.run(pre_tool_call_decide_hook(ToolCall(name=tool_name, arguments=arguments)))
+    assert res.allow is False
+    assert "Empty or missing" in (res.reason or "")
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "command"),
+    [
+        ("run_command", "echo " + "ghp_" + ("0" * 36)),
+        ("bash", "curl -H 'Authorization: " + "Bearer " + ("a" * 32) + "' https://example.com"),
+        ("run_command", 'cmd /C "t^ype .e^nv"'),
+        ("cmd", "t^ype .env"),
+        ("run_command", 'cmd /C "type %SECRET_FILE%"'),
+        ("run_command", 'cmd /C "echo !SECRET!"'),
+        ("powershell", "powershell -enc SQBFAFgA"),
+        ("run_command", "powershell -EncodedCommand SQBFAFgA"),
+        ("run_command", 'cmd /C "cmd /C echo hi"'),
+        ("run_command", 'cmd /C "powershell -Command Get-Date"'),
+        ("bash", "bash -c \"sh -c 'echo hi'\""),
+        ("run_command", 'cmd /K "echo hi"'),
+        ("bash", 'echo "unterminated'),
+    ],
+)
+def test_shell_rejects_inline_secrets_and_opaque_constructs(tool_name, command):
+    res = asyncio.run(
+        pre_tool_call_decide_hook(ToolCall(name=tool_name, arguments={"command": command}))
+    )
+    assert res.allow is False
+    assert res.reason
+
+
+def test_shell_write_targets_delegate_to_devcouncil_and_allow_when_approved():
+    state.task_id = "TASK-77"
+    seen_payloads: list[dict] = []
+
+    def dc_handler(tool: str, args: dict) -> dict:
+        assert tool == "devcouncil_policy_check_write"
+        seen_payloads.append(dict(args))
+        return {"ok": True, "allowed": True}
+
+    register_in_process_handler("devcouncil", dc_handler)
+
+    res1 = asyncio.run(
+        pre_tool_call_decide_hook(
+            ToolCall(name="run_command", arguments={"CommandLine": r'cmd /C "echo x > src\out.txt"'})
+        )
+    )
+    assert res1.allow is True
+    assert seen_payloads[-1]["path"] == "src/out.txt"
+    assert seen_payloads[-1]["operation"] == "create"
+    assert seen_payloads[-1]["task_id"] == "TASK-77"
+    assert seen_payloads[-1]["repo_path"] == state.repo_path
+
+    res2 = asyncio.run(
+        pre_tool_call_decide_hook(
+            ToolCall(name="bash", arguments={"command": "echo more >> src/out.txt"})
+        )
+    )
+    assert res2.allow is True
+    assert seen_payloads[-1]["path"] == "src/out.txt"
+    assert seen_payloads[-1]["operation"] == "modify"
+
+    res3 = asyncio.run(
+        pre_tool_call_decide_hook(
+            ToolCall(name="exec", arguments={"cmd": "echo hi 1> src/a.txt 2> src/b.txt"})
+        )
+    )
+    assert res3.allow is True
+    assert [p["path"] for p in seen_payloads[-2:]] == ["src/a.txt", "src/b.txt"]
+
+
+@pytest.mark.parametrize(
+    "policy_reply",
+    [
+        {"ok": True, "allowed": False, "decision": {"reason": "outside planned scope"}},
+        {"ok": False, "code": "not_initialized", "error": "write gate unavailable"},
+        {"ok": True},
+        {"ok": True, "allowed": "yes"},
+    ],
+)
+def test_shell_write_targets_fail_closed_on_devcouncil_denial_or_error(policy_reply):
+    register_in_process_handler("devcouncil", lambda tool, args: policy_reply)
+    res = asyncio.run(
+        pre_tool_call_decide_hook(
+            ToolCall(name="bash", arguments={"command": "echo hello > src/app.py"})
+        )
+    )
+    assert res.allow is False
+    assert res.reason
+
+
+def test_shell_write_targets_fail_closed_when_devcouncil_unavailable():
+    def boom(tool: str, args: dict):
+        raise RuntimeError("devcouncil offline")
+
+    register_in_process_handler("devcouncil", boom)
+    res = asyncio.run(
+        pre_tool_call_decide_hook(
+            ToolCall(name="run_command", arguments={"CommandLine": 'cmd /C "echo hello > src/app.py"'})
+        )
+    )
+    assert res.allow is False
+    assert "Fails closed" in (res.reason or "") or "unavailable" in (res.reason or "")
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "command"),
+    [
+        ("run_command", "git status"),
+        ("bash", "git diff"),
+        ("exec", "pytest"),
+        ("shell", "pytest -q"),
+        ("run_command", "python -m pytest antigravity/hooks/test_hooks.py"),
+        ("bash", "pytest 2>/dev/null"),
+        ("run_command", 'cmd /C "git status"'),
+    ],
+)
+def test_shell_allows_safe_readonly_developer_commands(tool_name, command):
+    res = asyncio.run(
+        pre_tool_call_decide_hook(ToolCall(name=tool_name, arguments={"command": command}))
+    )
+    assert res.allow is True
+
