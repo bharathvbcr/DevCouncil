@@ -19,25 +19,86 @@ fn health_refuses_a_database_that_does_not_exist_rather_than_creating_one() {
     let real = dir.join("state.sqlite");
     let typo = dir.join("staet.sqlite");
 
-    let seeded = dcstore(&real, &["ready"]);
+    let seeded = dcstore(&real, &["local-repository"]);
     assert_eq!(seeded.code, 0, "{}", seeded.stdout);
     assert!(dcstore(&real, &["health"]).stdout.contains("\"ok\":true"));
+    assert!(dcstore(&real, &["ready"]).stdout.contains("\"ok\":true"));
 
-    let reply = dcstore(&typo, &["health"]);
-    assert_eq!(
-        reply.code, 2,
-        "a health check on a store that does not exist reported success: {}",
-        reply.stdout
-    );
+    for probe in ["health", "ready"] {
+        let reply = dcstore(&typo, &[probe]);
+        assert_eq!(
+            reply.code, 2,
+            "a {probe} check on a store that does not exist reported success: {}",
+            reply.stdout
+        );
+        assert!(
+            reply.stdout.contains("\"ok\":false"),
+            "unexpected {probe} reply: {}",
+            reply.stdout
+        );
+        assert!(
+            !typo.exists(),
+            "the {probe} check created the database it was asked about"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn health_and_ready_succeed_on_readonly_db_without_mutating_mtime_or_wal() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let db = seeded("readonly-probes");
+    plant_db(&db, "TASK-RO-1", "ready", "{}");
+
+    // Checkpoint and switch off WAL sidecars so we can verify no -wal/-shm is
+    // created or modified by read-only probes.
+    let conn = rusqlite::Connection::open(&db).expect("open db");
+    conn.pragma_update(None, "journal_mode", "DELETE")
+        .expect("switch journal mode");
+    drop(conn);
+
+    let before_mtime = std::fs::metadata(&db)
+        .expect("metadata before")
+        .modified()
+        .expect("mtime before");
+    let wal_path = db.with_extension("sqlite-wal");
+    let shm_path = db.with_extension("sqlite-shm");
+    let _ = std::fs::remove_file(&wal_path);
+    let _ = std::fs::remove_file(&shm_path);
+
+    let mut perms = std::fs::metadata(&db).expect("perms").permissions();
+    perms.set_mode(0o444);
+    std::fs::set_permissions(&db, perms).expect("chmod 0444");
+
+    let health = dcstore(&db, &["health"]);
+    let ready = dcstore(&db, &["ready", "--mode", "advisory"]);
+
+    // Restore permissions before asserting so temp cleanup always works.
+    let mut restore = std::fs::metadata(&db).expect("perms").permissions();
+    restore.set_mode(0o644);
+    let _ = std::fs::set_permissions(&db, restore);
+
+    assert_eq!(health.code, 0, "health on 0444 db: {}", health.stdout);
     assert!(
-        reply.stdout.contains("\"ok\":false"),
-        "unexpected reply: {}",
-        reply.stdout
+        health.stdout.contains("\"exclusion_index\":\"verified\""),
+        "health output: {}",
+        health.stdout
     );
+    assert_eq!(ready.code, 0, "ready on 0444 db: {}", ready.stdout);
     assert!(
-        !typo.exists(),
-        "the health check created the database it was asked about"
+        ready.stdout.contains("TASK-RO-1"),
+        "ready output: {}",
+        ready.stdout
     );
+
+    let after_mtime = std::fs::metadata(&db)
+        .expect("metadata after")
+        .modified()
+        .expect("mtime after");
+    assert_eq!(before_mtime, after_mtime, "read-only probe modified mtime");
+    assert!(!wal_path.exists(), "read-only probe created WAL file");
+    assert!(!shm_path.exists(), "read-only probe created SHM file");
 }
 
 /// health is the only command that refuses to create; the commands that do work

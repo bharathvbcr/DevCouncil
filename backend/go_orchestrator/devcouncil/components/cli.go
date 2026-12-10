@@ -64,6 +64,9 @@ func runInstall(args []string, base Options) int {
 	}
 	opts := base
 	opts.Prefix, opts.DryRun, opts.Rev = a.prefix, dry, a.rev
+	if a.noRefresh {
+		opts.NoRefresh = true
+	}
 	if a.src != "" {
 		src, err := resolveSrc(a.src)
 		if err != nil {
@@ -91,6 +94,16 @@ func runInstall(args []string, base Options) int {
 	if !jsonOut || !dry {
 		installErr = Install(cs, opts)
 	}
+	var refresh *RefreshReport
+	if !dry && installErr == nil {
+		if opts.NoRefresh {
+			r := RefreshReport{Skipped: true, Reason: "--no-refresh"}
+			refresh = &r
+		} else {
+			r := runRefresh(opts.prefix(), opts)
+			refresh = &r
+		}
+	}
 	var consumers ConsumerReport
 	switch {
 	case dry:
@@ -101,6 +114,9 @@ func runInstall(args []string, base Options) int {
 		consumers = checkConsumersWithFlag(opts.source(), a.gitpulse, a.gitpulseFlag, opts)
 	}
 	if !jsonOut {
+		if refresh != nil {
+			PrintRefreshReport(*refresh)
+		}
 		PrintConsumerReport(consumers)
 	}
 	if jsonOut {
@@ -119,8 +135,9 @@ func runInstall(args []string, base Options) int {
 			Components []string        `json:"components"`
 			Commands   []string        `json:"commands,omitempty"`
 			Error      string          `json:"error,omitempty"`
+			Refresh    *RefreshReport  `json:"refresh,omitempty"`
 			Consumers  *ConsumerReport `json:"consumers"`
-		}{OK: ok, DryRun: dry, Components: ids, Consumers: &consumers}
+		}{OK: ok, DryRun: dry, Components: ids, Refresh: refresh, Consumers: &consumers}
 		if dry {
 			receipt.Commands = PlannedCommands(cs, opts)
 		}
@@ -172,6 +189,8 @@ type installArgs struct {
 	gitpulseFlag string
 	// strictConsumers fails the install when a consumer lags or was not checked.
 	strictConsumers bool
+	// noRefresh skips the post-install refresh of managed host assets.
+	noRefresh bool
 }
 
 func parseInstallArgs(args []string) (installArgs, error) {
@@ -193,6 +212,8 @@ func parseInstallArgs(args []string) (installArgs, error) {
 			a.names = append(a.names, "host")
 		case "--strict-consumers":
 			a.strictConsumers = true
+		case "--no-refresh":
+			a.noRefresh = true
 		case "--":
 			a.names = append(a.names, args[i+1:]...)
 			return a, nil

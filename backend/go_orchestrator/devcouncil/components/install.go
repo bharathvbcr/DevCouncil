@@ -62,6 +62,9 @@ Options:
   --gitpulse DIR      legacy alias for --waylode
   --strict-consumers  fail the install when a schema consumer is stale or
                       unverifiable, or the check could not run
+  --no-refresh        skip the post-install refresh of recorded host MCP
+                      configs, embedded skills, .devcouncil-agents.json, and
+                      Claude plugins
   --yes               skip uninstall confirmation
   --all               uninstall every catalog component (required when no names)
   -h, --help          this help
@@ -86,7 +89,7 @@ Bootstrap (no host binary yet): bash scripts/install.sh [same arguments], or
 .\scripts\install.ps1 on Windows. Each builds cmd/dcinstall (this command,
 without the Gusset engine the host links) into a temporary directory and runs
 it. Installing the host still needs Gusset checked out beside DevCouncil. Without Go, devmap alone installs with:
-  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag v` + version.Version + ` --locked devmap-cli
+  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag v` + version.Version + ` --locked --root ~/.local devmap-cli
 
 There is no uv / Python install path. Components are native Go and Rust
 binaries.
@@ -154,6 +157,17 @@ type Options struct {
 	// and returns the environment that links the host against it. Unix only;
 	// nil means rust/gusset-engine/cgo-env.sh.
 	CgoEnv func(src string) ([]string, error)
+	// NoRefresh skips the post-install refresh of recorded host configs,
+	// embedded skills, .devcouncil-agents.json, and Claude plugins.
+	NoRefresh bool
+	// RefreshRoot overrides the workspace directory scanned during post-install
+	// refresh (default: current working directory).
+	RefreshRoot string
+	// RefreshHome overrides the user home directory scanned for Claude profiles
+	// during post-install refresh (default: os.UserHomeDir()).
+	RefreshHome string
+	// RefreshFunc overrides the post-install refresh phase for tests.
+	RefreshFunc func(prefix string, opts Options) RefreshReport
 }
 
 func (o Options) runner() Runner {
@@ -298,8 +312,8 @@ func PlannedCommands(cs []Component, o Options) []string {
 				cmds = append(cmds, fmt.Sprintf("go -C %s build -o <stage>\\%s ./cmd/devcouncil, then copy it beside %s and rename it into place (a running copy moves aside)",
 					shellQuote(filepath.Join(src, "backend", "go_orchestrator")), hostBinaryName(), shellQuote(out)))
 			} else {
-				cmds = append(cmds, fmt.Sprintf("go -C %s build -o %s ./cmd/devcouncil",
-					shellQuote(filepath.Join(src, "backend", "go_orchestrator")), shellQuote(out)))
+				cmds = append(cmds, fmt.Sprintf("go -C %s build -o <stage>/%s ./cmd/devcouncil, ad-hoc sign on macOS, then copy it beside %s and rename it into place",
+					shellQuote(filepath.Join(src, "backend", "go_orchestrator")), hostBinaryName(), shellQuote(out)))
 			}
 			cmds = append(cmds, fmt.Sprintf("ln -sf %s %s", hostBinaryName(), shellQuote(filepath.Join(prefix, "bin", "devc"))))
 			cmds = append(cmds, fmt.Sprintf("ln -sf %s %s", hostBinaryName(), shellQuote(filepath.Join(prefix, "bin", "dev"))))
@@ -338,12 +352,14 @@ func PlannedCommands(cs []Component, o Options) []string {
 		return append(cmds, err.Error())
 	}
 	for _, id := range rust {
-		name, args, err := cargoInstallArgs(id, prefix, ref)
+		name, args, err := cargoInstallArgs(id, "<stage>", ref)
 		if err != nil {
 			cmds = append(cmds, err.Error())
 			continue
 		}
-		cmds = append(cmds, name+" "+joinQuoted(args))
+		dest := filepath.Join(prefix, "bin", rustBinaryName(id))
+		cmds = append(cmds, fmt.Sprintf("%s %s, health-check staged binary, then atomically install to %s and refresh aliases",
+			name, joinQuoted(args), shellQuote(dest)))
 	}
 	return cmds
 }
@@ -534,28 +550,19 @@ func installHost(src, prefix string, o Options) error {
 				return fmt.Errorf("build host: %w", err)
 			}
 		}
-		build := out
-		if runtime.GOOS == "windows" {
-			// Windows will not let go build write over a running
-			// devcouncil.exe, and the one running this install is usually
-			// it. Build in a stage and replace through installAtomic, which
-			// moves a running copy aside.
-			stage, err := os.MkdirTemp("", "devcouncil-host-")
-			if err != nil {
-				return fmt.Errorf("build host: %w", err)
-			}
-			defer os.RemoveAll(stage)
-			build = filepath.Join(stage, hostBinaryName())
+		stage, err := os.MkdirTemp("", "devcouncil-host-")
+		if err != nil {
+			return fmt.Errorf("build host: %w", err)
 		}
+		defer os.RemoveAll(stage)
+		build := filepath.Join(stage, hostBinaryName())
 		if err := run.Run("go", []string{"build", "-o", build, "./cmd/devcouncil"}, mod, env); err != nil {
 			return fmt.Errorf("build host: %w", err)
 		}
-		if build != out {
-			if err := installAtomic(build, out); err != nil {
-				return fmt.Errorf("install host: %w", err)
-			}
+		signForMacOS(build, run)
+		if err := installAtomic(build, out); err != nil {
+			return fmt.Errorf("install host: %w", err)
 		}
-		signForMacOS(out, run)
 	} else {
 		return o.hostSourceError()
 	}
@@ -637,17 +644,53 @@ func installRust(src, prefix string, ids []string, ref gitRef, o Options) ([]str
 	if src != "" {
 		return installRustFromCheckout(src, prefix, ids, o)
 	}
+	cs, err := rustComponents(ids)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(prefix, 0o755); err != nil {
+		return nil, err
+	}
+	stageRoot, err := os.MkdirTemp(prefix, ".devcouncil-remote-stage-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(stageRoot)
+
 	run := o.runner()
-	var installed []string
-	for _, id := range ids {
-		name, args, err := cargoInstallArgs(id, prefix, ref)
+	for _, c := range cs {
+		name, args, err := cargoInstallArgs(c.ID, stageRoot, ref)
 		if err != nil {
-			return installed, err
+			return nil, err
 		}
 		if err := run.Run(name, args, "", nil); err != nil {
-			return installed, fmt.Errorf("%s: %w", id, err)
+			return nil, fmt.Errorf("%s: %w", c.ID, err)
 		}
-		installed = append(installed, id)
+		staged := filepath.Join(stageRoot, "bin", rustBinaryName(c.Binary))
+		if _, err := os.Stat(staged); err != nil {
+			return nil, fmt.Errorf("expected staged %s after remote install: %w", staged, err)
+		}
+		if err := healthCheck(c.ID, staged, o.prober()); err != nil {
+			return nil, err
+		}
+		console.Errorf("  %s: healthy\n", c.ID)
+	}
+
+	bindir := filepath.Join(prefix, "bin")
+	installed := make([]string, 0, len(cs))
+	for _, c := range cs {
+		staged := filepath.Join(stageRoot, "bin", rustBinaryName(c.Binary))
+		dest := filepath.Join(bindir, rustBinaryName(c.Binary))
+		if err := installAtomic(staged, dest); err != nil {
+			return installed, fmt.Errorf("install %s: %w", c.ID, err)
+		}
+		for _, alias := range c.Aliases {
+			if err := installComponentLink(bindir, c.Binary, alias); err != nil {
+				return installed, fmt.Errorf("install %s alias %s: %w", c.ID, alias, err)
+			}
+		}
+		console.Errorf("installed %s -> %s\n", c.ID, dest)
+		installed = append(installed, c.ID)
 	}
 	return installed, nil
 }

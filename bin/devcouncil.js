@@ -226,6 +226,70 @@ function missing(name, hint) {
   );
 }
 
+function packageVersion() {
+  try {
+    const pkg = require(path.join(__dirname, "..", "package.json"));
+    return typeof pkg.version === "string" ? pkg.version.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+function parseNativeVersion(output) {
+  if (typeof output !== "string") {
+    return null;
+  }
+  const trimmed = output.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed.version === "string" && parsed.version.trim()) {
+        return parsed.version.trim().replace(/^v/, "");
+      }
+    } catch {
+      // Fall through to text parsing.
+    }
+  }
+  const match = trimmed.match(/\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)\b/);
+  return match ? match[1] : null;
+}
+
+function probeNativeVersion(goBin, env = process.env) {
+  const res = spawnSync(goBin, ["--version"], {
+    cwd: process.cwd(),
+    encoding: "utf8",
+    timeout: 2000,
+    shell: false,
+    env: { ...spawnEnv(), ...childShimDepthEnv(env) },
+  });
+  if (res.error || res.status !== 0) {
+    return null;
+  }
+  return parseNativeVersion(res.stdout || res.stderr || "");
+}
+
+function nativeVersionMismatchWarning(goBin, expectedVersion, opts = {}) {
+  const expected = typeof expectedVersion === "string" ? expectedVersion.trim().replace(/^v/, "") : "";
+  if (!goBin || !expected) {
+    return null;
+  }
+  const probe = opts.probeVersion ?? probeNativeVersion;
+  const actual = probe(goBin, opts.env ?? process.env);
+  if (!actual || actual === expected) {
+    return null;
+  }
+  return `warning: native devcouncil binary (${goBin}) is version ${actual}, but the npm launcher is ${expected}; upgrade with \`devcouncil install\` or \`bash scripts/install.sh\``;
+}
+
+function missingHint(win32 = WIN32) {
+  return win32
+    ? "Run scripts\\install.ps1, which builds it and runs `devcouncil install host`.\nOr build: go -C backend/go_orchestrator build -o %USERPROFILE%\\.local\\bin\\devcouncil.exe ./cmd/devcouncil"
+    : 'Install from a DevCouncil checkout (with sibling ../gusset): bash scripts/install.sh\nOr build with cgo-env.sh:\n  eval "$(bash rust/gusset-engine/cgo-env.sh --export)" && go -C backend/go_orchestrator build -o ~/.local/bin/devcouncil ./cmd/devcouncil';
+}
+
 function main() {
   const args = process.argv.slice(2);
 
@@ -240,12 +304,12 @@ function main() {
     fail(err.message);
   }
   if (!goBin) {
-    missing(
-      "devcouncil",
-      WIN32
-        ? "Build: go -C backend/go_orchestrator build -o %USERPROFILE%\\.local\\bin\\devcouncil.exe ./cmd/devcouncil\nOr run scripts\\install.ps1, which builds it and runs `devcouncil install host`."
-        : "Build: go -C backend/go_orchestrator build -o ~/.local/bin/devcouncil ./cmd/devcouncil\nAlso: ln -sf devcouncil ~/.local/bin/dev"
-    );
+    missing("devcouncil", missingHint(WIN32));
+  }
+
+  const mismatch = nativeVersionMismatchWarning(goBin, packageVersion());
+  if (mismatch) {
+    console.error(mismatch);
   }
 
   const result = run(goBin, args);
@@ -268,6 +332,10 @@ module.exports = {
   shimRecursionProblem,
   shimDepth,
   childShimDepthEnv,
+  packageVersion,
+  parseNativeVersion,
+  nativeVersionMismatchWarning,
+  missingHint,
   SHIM_DEPTH_ENV,
   MAX_SHIM_DEPTH,
 };

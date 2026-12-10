@@ -510,3 +510,86 @@ fn doctor_reports_a_linked_hooks_directory_through_symlink() {
     let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn doctor_handles_empty_skill_destinations_cleanly() {
+    let home = scratch("empty-skills-home");
+    let repo = scratch("empty-skills-repo");
+    fs::write(
+        repo.join(".devcouncil-skills.json"),
+        r#"{"schema":1,"files":{}}"#,
+    )
+    .unwrap();
+
+    let report = doctor_with_home(&home, &repo);
+    let warning = report["skills_receipt_warning"]
+        .as_str()
+        .expect("expected clean warning when skill directories are absent");
+    assert!(
+        !warning.contains("Skill install limit"),
+        "should not fail with destination-count error: {warning}"
+    );
+    assert!(
+        warning.contains(".devcouncil-skills.json") && warning.contains("devmap skills install"),
+        "unexpected warning: {warning}"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn doctor_scans_sibling_claude_profiles_for_plugin_drift() {
+    let home = scratch("sibling-profile-home");
+    let repo = scratch("sibling-profile-repo");
+    let sibling_cache = home.join(".claude-alt/plugins/cache/devmap-local/devmap/0.0.1");
+    write_healthy_bundle(&sibling_cache);
+    let sibling_plugins = home.join(".claude-alt/plugins");
+    fs::create_dir_all(&sibling_plugins).unwrap();
+    fs::write(
+        sibling_plugins.join("installed_plugins.json"),
+        serde_json::json!({"version": 2, "plugins": {"devmap@devmap-local": [
+            {"scope": "user", "installPath": sibling_cache}
+        ]}})
+        .to_string(),
+    )
+    .unwrap();
+
+    let report = doctor_with_home(&home, &repo);
+    let warning = report["plugin_warning"]
+        .as_str()
+        .expect("expected plugin warning for drifted sibling profile");
+    assert!(
+        warning.contains(".claude-alt") && warning.contains("0.0.1"),
+        "warning should identify sibling profile and stale version: {warning}"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn doctor_detects_same_version_plugin_content_digest_drift() {
+    let home = scratch("plugin-digest-home");
+    let repo = scratch("plugin-digest-repo");
+    let cache = home.join(".claude/plugins/cache/devmap-local/devmap");
+    let active = cache.join(env!("CARGO_PKG_VERSION"));
+    write_healthy_bundle(&active);
+    let drifted_skill = active.join("skills/devmap-exploring/SKILL.md");
+    fs::create_dir_all(drifted_skill.parent().unwrap()).unwrap();
+    fs::write(&drifted_skill, "# tampered same-version skill\n").unwrap();
+    record_install(&home, &active);
+
+    let report = doctor_with_home(&home, &repo);
+    let warning = report["plugin_warning"]
+        .as_str()
+        .expect("expected plugin warning for same-version content digest drift");
+    assert!(
+        warning.contains("content digest differs")
+            && warning.contains("skills/devmap-exploring/SKILL.md"),
+        "warning should report content digest drift: {warning}"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&repo);
+}
