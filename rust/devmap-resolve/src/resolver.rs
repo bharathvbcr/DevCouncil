@@ -344,6 +344,14 @@ pub struct Resolver {
     /// Ambiguity abstains rather than picking, the same rule
     /// [`Self::unique_basename`] follows.
     rust_crate_roots: BTreeMap<String, Option<String>>,
+    /// Per-crate dependency root maps keyed by owning manifest directory
+    /// (`RustCrateManifest::dir`), mapping each Cargo dependency's local code
+    /// spelling (`RustDependency::name`) to its target crate's source root
+    /// (`Some(src_root)`), or `None` when the dependency is external,
+    /// unresolved-inherited, or ambiguous. Checked before global
+    /// `rust_crate_roots` so `package = "..."` renames and `path = "..."`
+    /// targets resolve accurately without poisoning duplicate names.
+    rust_crate_dep_roots: BTreeMap<String, BTreeMap<String, Option<String>>>,
     /// The `Cargo.toml` packages the manifest pass read, so a crate is also
     /// known by the names its manifest gives it — `[package] name` and `[lib]
     /// name` — and not only by its directory. Set by
@@ -978,6 +986,7 @@ impl Resolver {
             path_module_bindings: BTreeMap::new(),
             py_search_dirs: BTreeMap::new(),
             rust_crate_roots: BTreeMap::new(),
+            rust_crate_dep_roots: BTreeMap::new(),
             rust_manifest_crates: Vec::new(),
             rust_declared_roots: BTreeMap::new(),
             rust_declared_libs: BTreeMap::new(),

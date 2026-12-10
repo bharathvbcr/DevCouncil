@@ -103,13 +103,31 @@ impl Resolver {
         shapes
     }
 
+    /// Resolves a Rust crate name from `file`: checks the calling crate's
+    /// `Cargo.toml` dependency map (handling `package = "..."` renames and
+    /// `path = "..."` targets) before falling back to global `rust_crate_roots`.
+    pub(super) fn rust_crate_root_for(&self, file: &str, name: &str) -> Option<&Option<String>> {
+        if let Some(manifest) =
+            devmap_extract::gomod::owning_rust_crate(&self.rust_manifest_crates, file)
+        {
+            if let Some(entry) = self
+                .rust_crate_dep_roots
+                .get(&manifest.dir)
+                .and_then(|deps| deps.get(name))
+            {
+                return Some(entry);
+            }
+        }
+        self.rust_crate_roots.get(name)
+    }
+
     pub(super) fn rust_path_root(&self, file: &str, path: &str) -> RustPathRoot {
         let root = path.split("::").next().unwrap_or("");
         if matches!(root, "crate" | "self" | "super") {
             return RustPathRoot::Keyword;
         }
         let child = self.rust_child_shapes(file, root) > 0;
-        match self.rust_crate_roots.get(root) {
+        match self.rust_crate_root_for(file, root) {
             Some(None) => RustPathRoot::Ambiguous,
             Some(Some(_)) if child => RustPathRoot::Ambiguous,
             Some(Some(src)) => RustPathRoot::Crate(src.clone()),

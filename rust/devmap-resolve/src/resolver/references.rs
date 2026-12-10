@@ -152,6 +152,7 @@ impl Resolver {
                         binding,
                         &class_type,
                         &member,
+                        reference.span.start_byte,
                     )
                 {
                     return Some(self.reference_edge(

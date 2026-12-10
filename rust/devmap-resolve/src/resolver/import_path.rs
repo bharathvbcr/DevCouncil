@@ -323,7 +323,7 @@ impl Resolver {
 
         if lang == "rust" {
             let (head, tail) = clean_spec.split_once("::").unwrap_or((clean_spec, ""));
-            if let Some(Some(root)) = self.rust_crate_roots.get(head) {
+            if let Some(Some(root)) = self.rust_crate_root_for(current_file, head) {
                 let root = root.clone();
                 let lib_file = self.rust_library_file(&root);
                 let mut parts: Vec<&str> = if tail.is_empty() {
