@@ -155,3 +155,86 @@ fn a_store_from_before_the_gap_output_columns_reads_without_being_migrated() {
         .unwrap();
     assert_eq!(columns, 0, "a reader added the column");
 }
+
+#[test]
+fn dcstore_health_and_ready_are_strictly_readonly_even_with_lapsed_leases_and_chmod_0444() {
+    let dir = Scratch::new();
+    let path = dir.path().join("state.sqlite");
+    let store = Store::open(&path).unwrap();
+    support::plant(&store, "T-free", "ready", "{}");
+    support::plant(&store, "T-held", "ready", "{}");
+    support::plant(&store, "T-lapsed", "ready", "{}");
+    lease(&store, "T-held", 3600);
+    lease(&store, "T-lapsed", 1);
+    store
+        .connection()
+        .execute(
+            "UPDATE task_leases SET expires_at='2001-01-01T00:00:00Z' WHERE task_id='T-lapsed'",
+            [],
+        )
+        .unwrap();
+    // Switch out of WAL to DELETE journal mode so a chmod 0444 file needs no -shm/-wal writes.
+    store
+        .connection()
+        .pragma_update(None, "journal_mode", "DELETE")
+        .unwrap();
+    drop(store);
+
+    let before_bytes = std::fs::read(&path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    }
+
+    let bin = env!("CARGO_BIN_EXE_dcstore");
+    let health = std::process::Command::new(bin)
+        .args(["--db", path.to_str().unwrap(), "health"])
+        .output()
+        .unwrap();
+    assert!(
+        health.status.success(),
+        "health failed on read-only db: stderr={}",
+        String::from_utf8_lossy(&health.stderr)
+    );
+    let health_out = String::from_utf8_lossy(&health.stdout);
+    assert!(
+        health_out.contains("\"exclusion_index\":\"verified\"")
+            && health_out.contains("\"active_leases\":1"),
+        "unexpected health output: {health_out}"
+    );
+
+    let ready = std::process::Command::new(bin)
+        .args([
+            "--db",
+            path.to_str().unwrap(),
+            "ready",
+            "--mode",
+            "advisory",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ready.status.success(),
+        "ready failed on read-only db: stderr={}",
+        String::from_utf8_lossy(&ready.stderr)
+    );
+    let ready_out = String::from_utf8_lossy(&ready.stdout);
+    assert!(
+        ready_out.contains("\"T-free\"")
+            && ready_out.contains("\"T-lapsed\"")
+            && !ready_out.contains("\"T-held\""),
+        "unexpected ready output: {ready_out}"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let after_bytes = std::fs::read(&path).unwrap();
+    assert_eq!(
+        before_bytes, after_bytes,
+        "health/ready mutated state.sqlite bytes"
+    );
+}

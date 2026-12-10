@@ -6,6 +6,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/console"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/components"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gatescfg"
 )
 
@@ -42,8 +43,9 @@ type doctorReport struct {
 	ReadyItems int      `json:"ready_items"`
 	Offered    int      `json:"offered_by_next_task"`
 	Blocked    int      `json:"blocked_by_gaps"`
-	NextTask   string   `json:"next_task,omitempty"`
-	Problems   []string `json:"problems,omitempty"`
+	NextTask string                 `json:"next_task,omitempty"`
+	Problems []string               `json:"problems,omitempty"`
+	Drift    []components.DriftItem `json:"drift,omitempty"`
 	// MCP is present only under --mcp.
 	MCP []mcpProbe `json:"mcp,omitempty"`
 }
@@ -108,6 +110,7 @@ func inspectStore(root string) doctorReport {
 	report := doctorReport{
 		Root: root, WorkbenchDB: gatescfg.DefaultWorkbenchDB(root), DBOrigin: gatescfg.OriginDefault,
 		ConfigPath: snap.ConfigPath, GateMode: snap.VerificationMode,
+		Drift: inspectDrift(root, components.DefaultPrefix(), nil),
 	}
 	if snap.Error != "" {
 		report.Problems = append(report.Problems, "gate config: "+snap.Error)
@@ -179,7 +182,20 @@ func printDoctor(r doctorReport) {
 			}
 		}
 	}
+	for _, d := range r.Drift {
+		console.Printf("drift %-7s %s\n", "("+d.Kind+"):", d.Message)
+		if d.Remedy != "" {
+			console.Printf("              remedy: %s\n", d.Remedy)
+		}
+	}
 	for _, p := range r.Problems {
 		console.Printf("problem:      %s\n", p)
 	}
+}
+
+func inspectDrift(root, prefix string, lookPath func(string) (string, error)) []components.DriftItem {
+	var items []components.DriftItem
+	items = append(items, components.CheckReceiptDrift(prefix, lookPath, Version)...)
+	items = append(items, components.CheckWorkspaceDrift(root)...)
+	return items
 }

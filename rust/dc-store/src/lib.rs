@@ -372,6 +372,9 @@ pub struct Store {
     backup_retention: workbench::BackupRetention,
     /// What retiring the legacy `tasks` table did while this handle opened.
     retired: workbench::Retired,
+    /// True when opened via [`Store::open_readonly`]; read paths must never
+    /// attempt lazy-expiry writes or DDL on a read-only handle.
+    readonly: bool,
 }
 
 impl std::fmt::Debug for Store {
@@ -469,7 +472,15 @@ impl Store {
             workbench_upgrades: false,
             backup_retention: workbench::BackupRetention::from_environment(),
             retired: workbench::Retired::default(),
+            readonly: true,
         })
+    }
+
+    /// Reads the opened database's schema and verifies the partial unique
+    /// exclusion index on `task_leases` without writing to the database.
+    pub fn verify_exclusion_index(&self) -> Result<()> {
+        schema::verify_exclusion_index(&self.conn)
+            .map_err(|detail| StoreError::ExclusionIndex { detail })
     }
 
     /// Opens an in-memory store, for tests.
@@ -523,6 +534,7 @@ impl Store {
             workbench_upgrades: true,
             backup_retention: workbench::BackupRetention::from_environment(),
             retired: workbench::Retired::default(),
+            readonly: false,
         };
         // The legacy tasks table becomes workbench items and the version is
         // stamped in one transaction: a refusal leaves the store as found, at
@@ -904,9 +916,17 @@ impl Store {
             .collect())
     }
 
-    /// Every currently-live lease, with expiry applied.
+    /// Every currently-live lease, with expiry applied (or observed in memory
+    /// when opened read-only).
     pub fn active_leases(&self) -> Result<Vec<Lease>> {
-        let mut out = self.sweep_expired()?.live;
+        let mut out = if self.readonly {
+            self.observe_leases()?
+                .into_iter()
+                .filter_map(|(lease, state)| (state == LeaseState::Live).then_some(lease))
+                .collect()
+        } else {
+            self.sweep_expired()?.live
+        };
         out.sort_by(|a, b| a.task_id.cmp(&b.task_id));
         Ok(out)
     }
@@ -915,7 +935,16 @@ impl Store {
     /// never offered as ready and never counted as live; surfacing them is how a
     /// store with one planted row reports itself degraded instead of failing.
     pub fn unreadable_leases(&self) -> Result<Vec<Lease>> {
-        let mut out = self.sweep_expired()?.unreadable;
+        let mut out = if self.readonly {
+            self.observe_leases()?
+                .into_iter()
+                .filter_map(|(lease, state)| {
+                    matches!(state, LeaseState::BadExpiry(_)).then_some(lease)
+                })
+                .collect()
+        } else {
+            self.sweep_expired()?.unreadable
+        };
         out.sort_by(|a, b| a.task_id.cmp(&b.task_id));
         Ok(out)
     }

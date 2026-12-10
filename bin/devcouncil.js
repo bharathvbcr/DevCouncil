@@ -226,6 +226,69 @@ function missing(name, hint) {
   );
 }
 
+function packageVersion() {
+  try {
+    return require("../package.json").version || null;
+  } catch {
+    return null;
+  }
+}
+
+function parseSemver(text) {
+  if (typeof text !== "string") {
+    return null;
+  }
+  const match = text.match(/\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b/);
+  return match ? match[1] : null;
+}
+
+// Probe the native binary's version and return a warning message if it
+// disagrees with the npm launcher's package.json version, or null if they
+// match or the probe could not determine a version.
+function nativeVersionSkewWarning(goBin, expectedVersion = packageVersion(), opts = {}) {
+  if (!goBin || !expectedVersion) {
+    return null;
+  }
+  const probe =
+    opts.probe ??
+    ((bin) =>
+      spawnSync(bin, ["--version"], {
+        cwd: process.cwd(),
+        stdio: ["ignore", "pipe", "pipe"],
+        encoding: "utf8",
+        shell: false,
+        timeout: 3000,
+        env: { ...spawnEnv(), ...childShimDepthEnv() },
+      }));
+  let res;
+  try {
+    res = probe(goBin);
+  } catch {
+    return null;
+  }
+  if (!res || res.error || res.status !== 0) {
+    return null;
+  }
+  const nativeVersion = parseSemver(`${res.stdout || ""}\n${res.stderr || ""}`);
+  if (!nativeVersion || nativeVersion === expectedVersion) {
+    return null;
+  }
+  const win32 = (opts.platform ?? process.platform) === "win32";
+  const rebuild = win32
+    ? ".\\scripts\\install.ps1 -Components host (or `devcouncil install host --src <dir>`)"
+    : "bash scripts/install.sh host (or `devcouncil install host --src <dir>`)";
+  return `warning: native devcouncil at ${goBin} is v${nativeVersion}, but npm launcher is v${expectedVersion}; rebuild from your DevCouncil checkout: ${rebuild}`;
+}
+
+function unixMissingHint() {
+  return [
+    "Build from a DevCouncil checkout (requires sibling ../gusset):",
+    "  bash scripts/install.sh host",
+    "Or manually with Gusset CGO flags:",
+    '  eval "$(bash rust/gusset-engine/cgo-env.sh)" && go -C backend/go_orchestrator build -o ~/.local/bin/devcouncil ./cmd/devcouncil && ln -sf devcouncil ~/.local/bin/devc && ln -sf devcouncil ~/.local/bin/dev',
+  ].join("\n");
+}
+
 function main() {
   const args = process.argv.slice(2);
 
@@ -244,8 +307,13 @@ function main() {
       "devcouncil",
       WIN32
         ? "Build: go -C backend/go_orchestrator build -o %USERPROFILE%\\.local\\bin\\devcouncil.exe ./cmd/devcouncil\nOr run scripts\\install.ps1, which builds it and runs `devcouncil install host`."
-        : "Build: go -C backend/go_orchestrator build -o ~/.local/bin/devcouncil ./cmd/devcouncil\nAlso: ln -sf devcouncil ~/.local/bin/dev"
+        : unixMissingHint()
     );
+  }
+
+  const skew = nativeVersionSkewWarning(goBin);
+  if (skew) {
+    console.error(skew);
   }
 
   const result = run(goBin, args);
@@ -268,6 +336,9 @@ module.exports = {
   shimRecursionProblem,
   shimDepth,
   childShimDepthEnv,
+  nativeVersionSkewWarning,
+  parseSemver,
+  unixMissingHint,
   SHIM_DEPTH_ENV,
   MAX_SHIM_DEPTH,
 };

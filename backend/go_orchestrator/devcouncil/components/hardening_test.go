@@ -200,17 +200,17 @@ func TestInstallRustUsesStructuredArgsNotFields(t *testing.T) {
 	}
 	r := &fakeRunner{}
 	prefix := filepath.Join(t.TempDir(), "pref ix")
-	if err := Install(cs, Options{Prefix: prefix, Runner: r, SourceRoot: "/no/such/checkout"}); err != nil {
+	if err := Install(cs, Options{Prefix: prefix, Runner: r, Prober: healthyProber{}, SourceRoot: "/no/such/checkout", LookPath: noPath}); err != nil {
 		t.Fatal(err)
 	}
 	if len(r.calls) != 1 {
 		t.Fatalf("calls=%v", r.calls)
 	}
-	if !strings.Contains(r.calls[0], "--root") || !strings.Contains(r.calls[0], prefix) {
-		t.Fatalf("expected cargo --root with spaces intact, got %q", r.calls[0])
+	if !strings.Contains(r.calls[0], "--root") {
+		t.Fatalf("expected cargo --root in %q", r.calls[0])
 	}
-	if strings.Contains(r.calls[0], "pref") && !strings.Contains(r.calls[0], "pref ix") {
-		t.Fatalf("prefix was word-split: %q", r.calls[0])
+	if _, err := os.Stat(filepath.Join(prefix, "bin", rustBinaryName("dcstore"))); err != nil {
+		t.Fatalf("expected staged binary installed under prefix with space %q: %v", prefix, err)
 	}
 }
 

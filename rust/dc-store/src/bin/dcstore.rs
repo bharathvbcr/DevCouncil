@@ -253,8 +253,10 @@ fn parse(args: &[String]) -> Result<Parsed, Failure> {
 /// report. A store that is not there is now an answer, not a side effect.
 fn open_for(command: &str, db: &str, for_serve: bool) -> Result<Store, Failure> {
     match command {
-        "runs" | "run-get" | "handoff-get" if !for_serve => Store::open_readonly(db),
-        "health" | "runs" | "run-get" | "handoff-get" => Store::open_existing(db),
+        "health" | "ready" | "runs" | "run-get" | "handoff-get" if !for_serve => {
+            Store::open_readonly(db)
+        }
+        "health" | "ready" | "runs" | "run-get" | "handoff-get" => Store::open_existing(db),
         _ => Store::open(db),
     }
     .map_err(|e| Failure::Fatal(e.to_string()))
@@ -640,6 +642,9 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
         // same-named index with a different definition answered ok while
         // handing two agents the same task.
         "health" => {
+            store
+                .verify_exclusion_index()
+                .map_err(|e| Failure::Fatal(e.to_string()))?;
             let leases = store
                 .active_leases()
                 .map_err(|e| Failure::Fatal(e.to_string()))?;

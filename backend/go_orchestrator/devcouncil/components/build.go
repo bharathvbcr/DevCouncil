@@ -193,6 +193,11 @@ func healthCheck(id, bin string, p Prober) error {
 			return err
 		}
 		db := filepath.Join(scratch, "state.sqlite")
+		// ready and health open the store read-only and refuse a missing
+		// database, so initialize the scratch store first.
+		if _, err := ask("--db", db, "local-repository"); err != nil {
+			return err
+		}
 		if _, err := ask("--db", db, "ready"); err != nil {
 			return err
 		}

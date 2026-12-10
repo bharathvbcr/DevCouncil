@@ -63,6 +63,7 @@ fn doctor_report(
         "duplicate_mcp_registration_warning": duplicate_mcp_registration_warning(),
         "stray_state_warning": stray_state_warning(),
         "skills_receipt_warning": skills_receipt_warning(root),
+        "agents_receipt_warning": agents_receipt_warning(root),
         "plugin_warning": plugin_warning(),
         "plugin_cleanup_note": plugin_cleanup_note(),
         "profile_hooks_warning": profile_hooks_warning(&std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf())),
@@ -87,25 +88,89 @@ fn doctor_report(
 /// the others are missing. A check that could not run is a warning, never
 /// silence: the receipt is per-workspace state and is not version-controlled.
 fn skills_receipt_warning(root: &Path) -> Option<String> {
-    if !root.join(".devcouncil-skills.json").is_file() {
+    let receipt_path = root.join(".devcouncil-skills.json");
+    if !receipt_path.is_file() {
         return None;
     }
+    let mut notes = Vec::new();
     let destinations: Vec<&str> = crate::skills::DEFAULT_DESTINATIONS
         .iter()
         .copied()
         .filter(|dest| root.join(dest).is_dir())
         .collect();
-    match crate::skills::install_devmap_skills(root, &destinations, false, true) {
-        Ok(report) if report.check_ok => None,
-        Ok(report) => Some(format!(
-            "{} installed skill file(s) are missing or differ from the skills this devmap \
-             embeds; run `devmap skills install` to refresh them",
-            report.differing.len()
+    if !destinations.is_empty() {
+        match crate::skills::install_devmap_skills(root, &destinations, false, true) {
+            Ok(report) if report.check_ok => {}
+            Ok(report) => notes.push(format!(
+                "{} installed skill file(s) are missing or differ from the skills this devmap \
+                 embeds; run `devmap skills install` to refresh them",
+                report.differing.len()
+            )),
+            Err(error) => notes.push(format!(
+                "the skills receipt could not be checked against the installed skills: {error}"
+            )),
+        }
+    }
+    // Also verify every file recorded in `.devcouncil-skills.json` (which covers
+    // DevCouncil domain skills and deleted destination directories).
+    match check_hash_receipt(root, &receipt_path) {
+        Ok(0) => {}
+        Ok(drifted) if notes.is_empty() => notes.push(format!(
+            "{drifted} skill file(s) recorded in .devcouncil-skills.json are missing or modified; \
+             run `devmap skills install` or `devcouncil skills scaffold` to refresh them"
+        )),
+        Ok(_) => {}
+        Err(error) if notes.is_empty() => notes.push(format!(
+            "the skills receipt could not be checked: {error}; run `devmap skills install`"
+        )),
+        Err(_) => {}
+    }
+    (!notes.is_empty()).then(|| notes.join("; "))
+}
+
+/// Whether the Antigravity agent/rule files recorded in `.devcouncil-agents.json`
+/// still exist on disk and match their recorded SHA-256 digests (read-only).
+fn agents_receipt_warning(root: &Path) -> Option<String> {
+    let receipt_path = root.join(".devcouncil-agents.json");
+    if !receipt_path.is_file() {
+        return None;
+    }
+    match check_hash_receipt(root, &receipt_path) {
+        Ok(0) => None,
+        Ok(drifted) => Some(format!(
+            "{drifted} Antigravity agent/rule file(s) recorded in .devcouncil-agents.json are \
+             missing or modified; run `devcouncil integrate antigravity --apply` to refresh them"
         )),
         Err(error) => Some(format!(
-            "the skills receipt could not be checked against the installed skills: {error}"
+            "the agents receipt (.devcouncil-agents.json) could not be checked: {error}; run \
+             `devcouncil integrate antigravity --apply`"
         )),
     }
+}
+
+/// Read-only verification of a `{"schema": 1, "files": {rel: sha256}}` receipt.
+/// Returns the number of recorded files that are missing or whose SHA-256 differs.
+fn check_hash_receipt(root: &Path, receipt_path: &Path) -> Result<usize, String> {
+    let raw = std::fs::read(receipt_path).map_err(|e| e.to_string())?;
+    let doc: serde_json::Value =
+        serde_json::from_slice(&raw).map_err(|e| format!("invalid JSON: {e}"))?;
+    let files = doc
+        .get("files")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "missing `files` object".to_string())?;
+    let mut drifted = 0usize;
+    for (rel, expected_val) in files {
+        let Some(expected) = expected_val.as_str() else {
+            drifted += 1;
+            continue;
+        };
+        let path = root.join(rel);
+        match std::fs::read(&path) {
+            Ok(bytes) if crate::sha256::sha256_hex(&bytes) == expected => {}
+            _ => drifted += 1,
+        }
+    }
+    Ok(drifted)
 }
 
 /// The git the kernels would run against `root`: where it was found, its

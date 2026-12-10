@@ -17,7 +17,45 @@ type fakeRunner struct {
 
 func (f *fakeRunner) Run(name string, args []string, dir string, env []string) error {
 	f.calls = append(f.calls, name+" "+strings.Join(args, " "))
-	return writeGoBuildOutput(name, args)
+	if err := writeGoBuildOutput(name, args); err != nil {
+		return err
+	}
+	return writeCargoInstallOutput(name, args)
+}
+
+// writeCargoInstallOutput leaves what a successful `cargo install --root DIR ...`
+// leaves: the built binary under DIR/bin/.
+func writeCargoInstallOutput(name string, args []string) error {
+	if name != "cargo" || len(args) == 0 || args[0] != "install" {
+		return nil
+	}
+	root := ""
+	bin := ""
+	for i := range len(args) - 1 {
+		switch args[i] {
+		case "--root":
+			root = args[i+1]
+		case "--bin":
+			bin = args[i+1]
+		}
+	}
+	if root == "" {
+		return nil
+	}
+	if bin == "" {
+		// devmap-cli installs binary `devmap`.
+		pkg := args[len(args)-1]
+		if pkg == "devmap-cli" {
+			bin = "devmap"
+		} else {
+			bin = pkg
+		}
+	}
+	out := filepath.Join(root, "bin", rustBinaryName(bin))
+	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(out, []byte("remote "+bin), 0o755)
 }
 
 // writeGoBuildOutput leaves what a successful `go build -o out` leaves: a file
@@ -316,7 +354,7 @@ func TestRemoteInstallPinsTheHostsReleaseTag(t *testing.T) {
 	}
 	r := &fakeRunner{}
 	prefix := t.TempDir()
-	if err := Install(cs, Options{Prefix: prefix, Runner: r, LookPath: noPath}); err != nil {
+	if err := Install(cs, Options{Prefix: prefix, Runner: r, Prober: healthyProber{}, LookPath: noPath}); err != nil {
 		t.Fatal(err)
 	}
 	if len(r.calls) != len(RustIDs(cs)) {
@@ -334,7 +372,7 @@ func TestRemoteInstallRecordsItsRefAndListPrintsIt(t *testing.T) {
 	noCheckoutEnv(t)
 	prefix := t.TempDir()
 	cs, _ := Resolve([]string{"devmap"})
-	if err := Install(cs, Options{Prefix: prefix, Runner: &fakeRunner{}, LookPath: noPath}); err != nil {
+	if err := Install(cs, Options{Prefix: prefix, Runner: &fakeRunner{}, Prober: healthyProber{}, LookPath: noPath}); err != nil {
 		t.Fatal(err)
 	}
 	st, err := LoadState(prefix)
@@ -429,7 +467,7 @@ func TestRevPinsARemoteInstall(t *testing.T) {
 	noCheckoutEnv(t)
 	prefix := t.TempDir()
 	r := &fakeRunner{}
-	code := runInstall([]string{"devmap", "--rev", "0123abc", "--prefix", prefix}, Options{Runner: r, HostVersion: "0.2.5-dev", LookPath: noPath})
+	code := runInstall([]string{"devmap", "--rev", "0123abc", "--prefix", prefix}, Options{Runner: r, Prober: healthyProber{}, HostVersion: "0.2.5-dev", LookPath: noPath})
 	if code != 0 {
 		t.Fatalf("exit %d", code)
 	}
@@ -557,4 +595,112 @@ func mustGetwd(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return wd
+}
+
+func TestInstallHostStagesAndSwapsAtomically(t *testing.T) {
+	src := checkout(t)
+	prefix := t.TempDir()
+	out := plant(t, prefix, "devcouncil", "old host")
+	cs, err := Resolve([]string{"host"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &fakeRunner{}
+	opts := Options{
+		Prefix:     prefix,
+		Runner:     r,
+		SourceRoot: src,
+		LookPath:   noPath,
+		CgoEnv:     func(string) ([]string, error) { return []string{"CGO_LDFLAGS=-ltest"}, nil },
+	}
+	if err := Install(cs, opts); err != nil {
+		t.Fatal(err)
+	}
+	// Verify `go build -o` targeted a temp staging path, never `out` directly.
+	var buildCall string
+	for _, call := range r.calls {
+		if strings.HasPrefix(call, "go build ") {
+			buildCall = call
+			break
+		}
+	}
+	if buildCall == "" {
+		t.Fatalf("expected go build call, got %v", r.calls)
+	}
+	if strings.Contains(buildCall, out) {
+		t.Fatalf("go build wrote directly to live binary %s: %s", out, buildCall)
+	}
+	got, err := os.ReadFile(out)
+	if err != nil || string(got) != "fake host build" {
+		t.Fatalf("swapped host = %q, %v", got, err)
+	}
+}
+
+func TestRemoteInstallStagesHealthChecksSwapsAndInstallsAliases(t *testing.T) {
+	noCheckoutEnv(t)
+	prefix := t.TempDir()
+	oldBin := plant(t, prefix, "devmap", "old devmap")
+	cs, err := Resolve([]string{"devmap"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Failing health check must leave existing binary untouched.
+	err = Install(cs, Options{
+		Prefix:   prefix,
+		Runner:   &fakeRunner{},
+		Prober:   failingProber{},
+		LookPath: noPath,
+	})
+	if err == nil {
+		t.Fatal("expected unhealthy remote build to fail")
+	}
+	got, _ := os.ReadFile(oldBin)
+	if string(got) != "old devmap" {
+		t.Fatalf("unhealthy remote install overwrote old binary: %q", got)
+	}
+
+	// Healthy remote install must stage into a temp --root (not prefix), swap atomically, and create aliases.
+	r := &fakeRunner{}
+	if err := Install(cs, Options{Prefix: prefix, Runner: r, Prober: healthyProber{}, LookPath: noPath}); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.calls) != 1 || strings.Contains(r.calls[0], "--root "+prefix) {
+		t.Fatalf("remote cargo install targeted prefix directly instead of temp stage: %v", r.calls)
+	}
+	got, err = os.ReadFile(oldBin)
+	if err != nil || string(got) != "remote devmap" {
+		t.Fatalf("swapped devmap = %q, %v", got, err)
+	}
+	for _, alias := range []string{"devc-map", "dc-map"} {
+		aliasPath := filepath.Join(prefix, "bin", rustBinaryName(alias))
+		if _, err := os.Lstat(aliasPath); err != nil {
+			t.Fatalf("expected remote install to create alias %s: %v", aliasPath, err)
+		}
+	}
+}
+
+func TestPostInstallDriftReminderIsReadOnlyAndNamesCommands(t *testing.T) {
+	ws := t.TempDir()
+	// Plant a drifted .devcouncil-skills.json and .devcouncil-integrate-cursor.json.
+	skillsReceipt := filepath.Join(ws, ".devcouncil-skills.json")
+	if err := os.WriteFile(skillsReceipt, []byte(`{"schema":1,"files":{".claude/skills/devmap-explore/SKILL.md":"deadbeef"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	intReceipt := filepath.Join(ws, ".devcouncil-integrate-cursor.json")
+	if err := os.WriteFile(intReceipt, []byte(`{"schema":1,"host":"cursor","wrote":[".cursor/mcp.json"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reminders := postInstallDriftReminders(ws)
+	joined := strings.Join(reminders, "\n")
+	if !strings.Contains(joined, "devmap skills install") {
+		t.Fatalf("expected devmap skills install reminder, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, "devcouncil integrate cursor --apply") {
+		t.Fatalf("expected devcouncil integrate cursor --apply reminder, got:\n%s", joined)
+	}
+	// Verify read-only: neither missing file was created.
+	if _, err := os.Stat(filepath.Join(ws, ".cursor", "mcp.json")); !os.IsNotExist(err) {
+		t.Fatal("drift check created .cursor/mcp.json")
+	}
 }

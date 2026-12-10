@@ -338,3 +338,37 @@ test("win32 ~/.local/bin falls back to USERPROFILE when HOME is not win32-absolu
     "C:\\Users\\u\\.local\\bin\\devcouncil.com",
   ]);
 });
+
+const { nativeVersionSkewWarning, unixMissingHint } = require(shimPath);
+
+test("nativeVersionSkewWarning is null when native version matches package version", () => {
+  const warn = nativeVersionSkewWarning("/usr/local/bin/devcouncil", "0.2.5", {
+    platform: "linux",
+    probe: () => ({ status: 0, stdout: "devcouncil 0.2.5\n", stderr: "" }),
+  });
+  assert.equal(warn, null);
+});
+
+test("nativeVersionSkewWarning warns with rebuild command when native version differs", () => {
+  const warn = nativeVersionSkewWarning("/usr/local/bin/devcouncil", "0.2.5", {
+    platform: "linux",
+    probe: () => ({ status: 0, stdout: "devcouncil 0.2.4\n", stderr: "" }),
+  });
+  assert.ok(warn && warn.includes("v0.2.4") && warn.includes("v0.2.5"), `unexpected warning: ${warn}`);
+  assert.ok(warn.includes("bash scripts/install.sh host"), `missing rebuild command: ${warn}`);
+});
+
+test("nativeVersionSkewWarning is null when probe fails", () => {
+  const warn = nativeVersionSkewWarning("/usr/local/bin/devcouncil", "0.2.5", {
+    platform: "linux",
+    probe: () => ({ status: 1, stdout: "", stderr: "error" }),
+  });
+  assert.equal(warn, null);
+});
+
+test("unixMissingHint names scripts/install.sh, cgo-env.sh, and sibling ../gusset", () => {
+  const hint = unixMissingHint();
+  assert.ok(hint.includes("bash scripts/install.sh host"), hint);
+  assert.ok(hint.includes("rust/gusset-engine/cgo-env.sh"), hint);
+  assert.ok(hint.includes("../gusset"), hint);
+});

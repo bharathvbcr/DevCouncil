@@ -510,3 +510,101 @@ fn doctor_reports_a_linked_hooks_directory_through_symlink() {
     let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn doctor_reports_drifted_agents_receipt_without_mutating_it() {
+    let home = scratch("agents-receipt-home");
+    let cwd = scratch("agents-receipt-cwd");
+
+    let agent_file = cwd.join(".agent/rules/devcouncil.md");
+    fs::create_dir_all(agent_file.parent().unwrap()).unwrap();
+    fs::write(&agent_file, "edited agent rule\n").unwrap();
+    let receipt_path = cwd.join(".devcouncil-agents.json");
+    let receipt_body = serde_json::json!({
+        "schema_version": 1,
+        "host": "antigravity",
+        "files": {
+            ".agent/rules/devcouncil.md": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+    })
+    .to_string();
+    fs::write(&receipt_path, &receipt_body).unwrap();
+
+    let payload = doctor_with_home(&home, &cwd);
+    let warning = payload["agents_receipt_warning"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected agents_receipt_warning, got {payload}"));
+    assert!(
+        warning.contains(".devcouncil-agents.json")
+            && warning.contains("missing or modified")
+            && warning.contains("devcouncil integrate antigravity --apply"),
+        "expected drifted agent receipt warning and remedy, got: {warning}"
+    );
+    // Strictly read-only: neither the receipt nor the file was modified.
+    assert_eq!(fs::read_to_string(&receipt_path).unwrap(), receipt_body);
+    assert_eq!(
+        fs::read_to_string(&agent_file).unwrap(),
+        "edited agent rule\n"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&cwd);
+}
+
+#[test]
+fn doctor_reports_sibling_claude_profile_same_version_plugin_content_drift() {
+    let home = scratch("sibling-plugin-home");
+    let cwd = scratch("sibling-plugin-cwd");
+    let sibling = home.join(".claude-work");
+    let ver = env!("CARGO_PKG_VERSION");
+    let plugin = sibling.join(format!("plugins/cache/devmap-local/devmap/{ver}"));
+    fs::create_dir_all(plugin.join("hooks")).unwrap();
+    fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+    fs::create_dir_all(plugin.join("skills/devmap")).unwrap();
+    fs::create_dir_all(sibling.join("plugins")).unwrap();
+    fs::write(
+        plugin.join("hooks/hooks.json"),
+        r#"{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"/abs/devmap hook session-end","timeout":3}]}]}}"#,
+    )
+    .unwrap();
+    fs::write(
+        plugin.join(".mcp.json"),
+        r#"{"mcpServers":{"devmap":{"type":"stdio","command":"/abs/devmap","args":["mcp"]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        plugin.join(".claude-plugin/plugin.json"),
+        format!(r#"{{"name":"devmap","version":"{ver}"}}"#),
+    )
+    .unwrap();
+    let skill_path = plugin.join("skills/devmap/SKILL.md");
+    fs::write(&skill_path, "stale skill body\n").unwrap();
+    fs::write(
+        sibling.join("plugins/installed_plugins.json"),
+        serde_json::json!({
+            "version": 2,
+            "plugins": {
+                "devmap@devmap-local": [{"scope": "user", "installPath": plugin}]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let payload = doctor_with_home(&home, &cwd);
+    let warning = payload["plugin_warning"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected plugin_warning, got {payload}"));
+    assert!(
+        warning.contains(".claude-work") && warning.contains("differ from this devmap binary"),
+        "expected sibling profile same-version drift warning, got: {warning}"
+    );
+    // Strictly read-only: plugin skill was not modified.
+    assert_eq!(
+        fs::read_to_string(&skill_path).unwrap(),
+        "stale skill body\n"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&cwd);
+}

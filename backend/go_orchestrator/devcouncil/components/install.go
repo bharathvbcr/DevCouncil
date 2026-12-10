@@ -86,7 +86,7 @@ Bootstrap (no host binary yet): bash scripts/install.sh [same arguments], or
 .\scripts\install.ps1 on Windows. Each builds cmd/dcinstall (this command,
 without the Gusset engine the host links) into a temporary directory and runs
 it. Installing the host still needs Gusset checked out beside DevCouncil. Without Go, devmap alone installs with:
-  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag v` + version.Version + ` --locked devmap-cli
+  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag v` + version.Version + ` --locked --root ~/.local devmap-cli
 
 There is no uv / Python install path. Components are native Go and Rust
 binaries.
@@ -298,8 +298,8 @@ func PlannedCommands(cs []Component, o Options) []string {
 				cmds = append(cmds, fmt.Sprintf("go -C %s build -o <stage>\\%s ./cmd/devcouncil, then copy it beside %s and rename it into place (a running copy moves aside)",
 					shellQuote(filepath.Join(src, "backend", "go_orchestrator")), hostBinaryName(), shellQuote(out)))
 			} else {
-				cmds = append(cmds, fmt.Sprintf("go -C %s build -o %s ./cmd/devcouncil",
-					shellQuote(filepath.Join(src, "backend", "go_orchestrator")), shellQuote(out)))
+				cmds = append(cmds, fmt.Sprintf("go -C %s build -o <stage>/%s ./cmd/devcouncil, sign for macOS if needed, then copy it beside %s and rename it into place",
+					shellQuote(filepath.Join(src, "backend", "go_orchestrator")), hostBinaryName(), shellQuote(out)))
 			}
 			cmds = append(cmds, fmt.Sprintf("ln -sf %s %s", hostBinaryName(), shellQuote(filepath.Join(prefix, "bin", "devc"))))
 			cmds = append(cmds, fmt.Sprintf("ln -sf %s %s", hostBinaryName(), shellQuote(filepath.Join(prefix, "bin", "dev"))))
@@ -510,6 +510,13 @@ func Install(cs []Component, o Options) error {
 	for _, note := range resolutionNotes(bindir, names, o.lookPath()) {
 		console.Errorln(note)
 	}
+	if firstErr == nil {
+		if wd, wdErr := os.Getwd(); wdErr == nil {
+			for _, reminder := range postInstallDriftReminders(wd) {
+				console.Errorln(reminder)
+			}
+		}
+	}
 	if firstErr == nil && IncludesHost(cs) {
 		printLocalModelHint()
 	}
@@ -534,28 +541,24 @@ func installHost(src, prefix string, o Options) error {
 				return fmt.Errorf("build host: %w", err)
 			}
 		}
-		build := out
-		if runtime.GOOS == "windows" {
-			// Windows will not let go build write over a running
-			// devcouncil.exe, and the one running this install is usually
-			// it. Build in a stage and replace through installAtomic, which
-			// moves a running copy aside.
-			stage, err := os.MkdirTemp("", "devcouncil-host-")
-			if err != nil {
-				return fmt.Errorf("build host: %w", err)
-			}
-			defer os.RemoveAll(stage)
-			build = filepath.Join(stage, hostBinaryName())
+		// Stage the host build in a temporary directory on every platform so
+		// the live binary is never overwritten in place (preventing ETXTBSY or
+		// truncated reads on Unix, and allowing replace-aside on Windows). On
+		// macOS, ad-hoc sign the staged binary before the atomic swap so the
+		// live binary is signed the moment it lands.
+		stage, err := os.MkdirTemp("", "devcouncil-host-")
+		if err != nil {
+			return fmt.Errorf("build host: %w", err)
 		}
+		defer os.RemoveAll(stage)
+		build := filepath.Join(stage, hostBinaryName())
 		if err := run.Run("go", []string{"build", "-o", build, "./cmd/devcouncil"}, mod, env); err != nil {
 			return fmt.Errorf("build host: %w", err)
 		}
-		if build != out {
-			if err := installAtomic(build, out); err != nil {
-				return fmt.Errorf("install host: %w", err)
-			}
+		signForMacOS(build, run)
+		if err := installAtomic(build, out); err != nil {
+			return fmt.Errorf("install host: %w", err)
 		}
-		signForMacOS(out, run)
 	} else {
 		return o.hostSourceError()
 	}
@@ -631,23 +634,57 @@ func classifyComponentLink(dest, targetBin string) (devLinkKind, error) {
 }
 
 // installRust builds from the checkout when there is one, and otherwise
-// installs from the public repository at ref with cargo. It returns the IDs it
-// put on disk, which a failure part-way through can leave non-empty.
+// installs from the public repository at ref with cargo into a temporary
+// staging --root, health-checks every built binary before swapping any, then
+// swaps binaries atomically into prefix/bin and updates aliases (including
+// Windows .exe copies). It returns the IDs it put on disk, which a failure
+// part-way through can leave non-empty.
 func installRust(src, prefix string, ids []string, ref gitRef, o Options) ([]string, error) {
 	if src != "" {
 		return installRustFromCheckout(src, prefix, ids, o)
 	}
+	cs, err := rustComponents(ids)
+	if err != nil {
+		return nil, err
+	}
+	stageRoot, err := os.MkdirTemp("", "devcouncil-remote-stage-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(stageRoot)
 	run := o.runner()
-	var installed []string
-	for _, id := range ids {
-		name, args, err := cargoInstallArgs(id, prefix, ref)
+	for _, c := range cs {
+		name, args, err := cargoInstallArgs(c.ID, stageRoot, ref)
 		if err != nil {
-			return installed, err
+			return nil, err
 		}
 		if err := run.Run(name, args, "", nil); err != nil {
-			return installed, fmt.Errorf("%s: %w", id, err)
+			return nil, fmt.Errorf("%s: %w", c.ID, err)
 		}
-		installed = append(installed, id)
+		staged := filepath.Join(stageRoot, "bin", rustBinaryName(c.Binary))
+		if _, err := os.Stat(staged); err != nil {
+			return nil, fmt.Errorf("expected %s to exist after cargo install: %w", staged, err)
+		}
+		if err := healthCheck(c.ID, staged, o.prober()); err != nil {
+			return nil, err
+		}
+		console.Errorf("  %s: healthy\n", c.ID)
+	}
+	bindir := filepath.Join(prefix, "bin")
+	installed := make([]string, 0, len(cs))
+	for _, c := range cs {
+		staged := filepath.Join(stageRoot, "bin", rustBinaryName(c.Binary))
+		dest := filepath.Join(bindir, rustBinaryName(c.Binary))
+		if err := installAtomic(staged, dest); err != nil {
+			return installed, fmt.Errorf("install %s: %w", c.ID, err)
+		}
+		for _, alias := range c.Aliases {
+			if err := installComponentLink(bindir, c.Binary, alias); err != nil {
+				return installed, fmt.Errorf("install %s alias %s: %w", c.ID, alias, err)
+			}
+		}
+		console.Errorf("installed %s -> %s\n", c.ID, dest)
+		installed = append(installed, c.ID)
 	}
 	return installed, nil
 }

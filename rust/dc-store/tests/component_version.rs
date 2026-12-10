@@ -92,11 +92,11 @@ fn health_reports_version_and_id() {
     let _ = std::fs::create_dir_all(&dir);
     let db = dir.join("state.sqlite");
 
-    let ready = Command::new(env!("CARGO_BIN_EXE_dcstore"))
-        .args(["--db", db.to_str().unwrap(), "ready"])
+    let seeded = Command::new(env!("CARGO_BIN_EXE_dcstore"))
+        .args(["--db", db.to_str().unwrap(), "local-repository"])
         .output()
-        .expect("ready must run");
-    assert!(ready.status.success());
+        .expect("local-repository must run");
+    assert!(seeded.status.success());
 
     let output = Command::new(env!("CARGO_BIN_EXE_dcstore"))
         .args(["--db", db.to_str().unwrap(), "health"])

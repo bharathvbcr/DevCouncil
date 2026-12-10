@@ -97,11 +97,32 @@ impl Store {
     /// highest), then its board position, then its id. Under
     /// [`ReadyMode::Enforce`] a blocked task is left out.
     pub fn ready_tasks(&self, mode: ReadyMode) -> Result<Vec<ReadyTask>> {
-        self.sweep_expired()?;
+        let held_readonly: Option<std::collections::HashSet<String>> = if self.readonly {
+            // Observe active leases in memory without writing expiry updates.
+            // Both Live and BadExpiry leases hold their task (fail closed).
+            let held = self
+                .observe_leases()?
+                .into_iter()
+                .filter_map(|(lease, state)| {
+                    (!matches!(state, crate::LeaseState::Expired)).then_some(lease.task_id)
+                })
+                .collect();
+            Some(held)
+        } else {
+            self.sweep_expired()?;
+            None
+        };
         if !items_present(&self.conn)? {
             return Ok(Vec::new());
         }
-        let mut stmt = self.conn.prepare(
+        let sql = if held_readonly.is_some() {
+            "SELECT i.id, (SELECT count(*) FROM gaps g WHERE g.task_id = i.id AND g.blocking = 1) AS blocking
+             FROM work_items i
+             WHERE i.deleted = 0 AND i.archived = 0 AND i.status = 'ready'
+               AND i.primary_repository_id = ?1
+             ORDER BY blocking > 0, coalesce(json_extract(i.body, '$.priority'), 2),
+                      coalesce(i.position, 0), i.id"
+        } else {
             "SELECT i.id, (SELECT count(*) FROM gaps g WHERE g.task_id = i.id AND g.blocking = 1) AS blocking
              FROM work_items i
              WHERE i.deleted = 0 AND i.archived = 0 AND i.status = 'ready'
@@ -109,8 +130,9 @@ impl Store {
                AND NOT EXISTS (
                  SELECT 1 FROM task_leases l WHERE l.task_id = i.id AND l.status = 'active')
              ORDER BY blocking > 0, coalesce(json_extract(i.body, '$.priority'), 2),
-                      coalesce(i.position, 0), i.id",
-        )?;
+                      coalesce(i.position, 0), i.id"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map(params![workbench::LOCAL_REPOSITORY_ID], |r| {
             Ok(ReadyTask {
                 id: r.get(0)?,
@@ -120,6 +142,11 @@ impl Store {
         let mut out = Vec::new();
         for row in rows {
             let task = row?;
+            if let Some(held) = &held_readonly
+                && held.contains(&task.id)
+            {
+                continue;
+            }
             if mode == ReadyMode::Enforce && !task.ready_to_checkout() {
                 continue;
             }
