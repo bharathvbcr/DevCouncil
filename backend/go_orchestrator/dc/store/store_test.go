@@ -426,3 +426,48 @@ func TestMoveTaskStatusNamesAMissingTask(t *testing.T) {
 		t.Fatalf("a ready task to in progress: moved=%v err=%v; want moved", moved, err)
 	}
 }
+
+func TestAcquireForwardsWorktreeFlagsAndDecodesLeaseFields(t *testing.T) {
+	c := client(t)
+	seedTask(t, c, "TASK-WT-1")
+	ctx := context.Background()
+
+	lease, err := c.Acquire(ctx, AcquireRequest{
+		TaskID:       "TASK-WT-1",
+		Owner:        "builder-wt",
+		TTL:          5 * time.Minute,
+		WorktreePath: "/tmp/wt/task-wt-1",
+		WorktreeID:   "wt-001",
+	})
+	if err != nil {
+		t.Fatalf("acquire with worktree flags: %v", err)
+	}
+	if lease.WorktreePath != "/tmp/wt/task-wt-1" || lease.WorktreeID != "wt-001" {
+		t.Fatalf("acquired lease lost worktree fields: %+v", lease)
+	}
+
+	active, err := c.ActiveLeases(ctx)
+	if err != nil {
+		t.Fatalf("active leases: %v", err)
+	}
+	if len(active) != 1 || active[0].WorktreePath != "/tmp/wt/task-wt-1" || active[0].WorktreeID != "wt-001" {
+		t.Fatalf("active leases lost worktree fields: %+v", active)
+	}
+}
+
+func TestDecodeReplyPreservesReleasedAtAndRetiredUnreadableLease(t *testing.T) {
+	raw := []byte(`{"ok":true,"lease":{"id":"l-new","task_id":"T-1","owner":"builder-2","token":"tok","status":"active","created_at":"2026-12-09T00:00:00Z","expires_at":"2026-12-09T01:00:00Z","released_at":"2026-12-09T00:30:00Z","worktree_path":"/tmp/wt","worktree_id":"wt-9"},"retired_unreadable_lease":{"lease_id":"l-old","owner":"builder-1","expires_at":"not-a-timestamp"}}`)
+	out, err := decodeReply("acquire", raw, false, nil, nil)
+	if err != nil {
+		t.Fatalf("decodeReply: %v", err)
+	}
+	if out.Lease == nil || out.Lease.ReleasedAt != "2026-12-09T00:30:00Z" || out.Lease.WorktreePath != "/tmp/wt" || out.Lease.WorktreeID != "wt-9" {
+		t.Fatalf("lease fields not decoded: %+v", out.Lease)
+	}
+	if out.RetiredUnreadableLease == nil ||
+		out.RetiredUnreadableLease.LeaseID != "l-old" ||
+		out.RetiredUnreadableLease.Owner != "builder-1" ||
+		out.RetiredUnreadableLease.ExpiresAt != "not-a-timestamp" {
+		t.Fatalf("retired_unreadable_lease not decoded: %+v", out.RetiredUnreadableLease)
+	}
+}
