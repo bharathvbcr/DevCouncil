@@ -112,7 +112,11 @@ fn written_return(callable: Node, source: &str) -> Option<String> {
         .or_else(|| callable.child_by_field_name("result"))
         .or_else(|| {
             (callable.kind() == "method_declaration")
-                .then(|| callable.child_by_field_name("type"))
+                .then(|| {
+                    callable
+                        .child_by_field_name("type")
+                        .or_else(|| callable.child_by_field_name("returns"))
+                })
                 .flatten()
         })
         .or_else(|| swift_return(callable))

@@ -160,6 +160,9 @@ impl Resolver {
             self.ts_projects.clear();
             self.ts_workspaces.clear();
         }
+        if !std::mem::take(&mut self.csharp_projects_fresh) {
+            self.csharp_projects.clear();
+        }
 
         // Pass one establishes the complete file/symbol universe. Import
         // binding resolution must not depend on whether the importer happens

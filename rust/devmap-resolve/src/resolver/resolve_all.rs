@@ -44,7 +44,11 @@ use super::*;
 /// held through `Arc`/`Rc`/`Box` no longer binds the operand's method for a
 /// call the wrapper answers itself (`Arc::clone`), and a local bound by a
 /// clone has the type of what it cloned.
-pub const RESOLUTION_REUSE_EPOCH: &str = "9";
+/// 10: project-scoped C# compilation model: `.csproj` `<Using>` / `<ImplicitUsings>`
+/// parsing and project-partitioned `global using` resolution (replacing the
+/// repo-wide fail-closed flag), plus C# `Task<T>` / `ValueTask<T>` awaitable
+/// return-type unwrapping and typed-local factory receiver resolution.
+pub const RESOLUTION_REUSE_EPOCH: &str = "10";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

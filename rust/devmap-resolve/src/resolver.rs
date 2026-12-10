@@ -673,6 +673,10 @@ pub struct Resolver {
     ts_projects_fresh: bool,
     /// Workspace packages by the name an importer spells them, sorted by name.
     ts_workspaces: Vec<devmap_extract::workspaces::WorkspacePackage>,
+    /// C# `.csproj` project manifests, deepest directory first.
+    csharp_projects: Vec<devmap_extract::CSharpProjectManifest>,
+    /// The `go_modules_fresh` contract, for `csharp_projects`.
+    csharp_projects_fresh: bool,
     /// file_path → Go package identifier (`pkg` in `package pkg`).
     go_package_by_file: BTreeMap<String, String>,
     /// X45. `(directory, package clause, bare name)` → the **package-level**
@@ -1039,6 +1043,8 @@ impl Resolver {
             ts_projects: Vec::new(),
             ts_projects_fresh: false,
             ts_workspaces: Vec::new(),
+            csharp_projects: Vec::new(),
+            csharp_projects_fresh: false,
             go_package_by_file: BTreeMap::new(),
             go_package_symbols: BTreeMap::new(),
             go_package_methods: BTreeMap::new(),

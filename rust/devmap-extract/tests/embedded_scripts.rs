@@ -1137,8 +1137,12 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // ObjC `-`/`+` & category IDs, and `.mm` C++ member recovery (see cache.rs).
     // v107 adds the Rust lane: `method_impls` and `cfg_attr_spans` split from
     // `cfg_spans` in `RustScopeFacts` (see cache.rs).
+    // v110 adds the C# project-scoped compilation model: `.csproj` discovery,
+    // C# field/property/parameter/local/foreach/declaration_pattern bindings,
+    // `langdecl/csharp.rs` enclosing symbol routing, and `method_declaration`
+    // written return types (see cache.rs).
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "109",
+        EXTRACTION_SCHEMA_VERSION, "110",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

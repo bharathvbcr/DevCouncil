@@ -42,6 +42,17 @@ impl Resolver {
         self.ts_projects = projects;
         self.ts_workspaces = manifests.ts_workspaces.clone();
         self.ts_projects_fresh = true;
+        let mut csharp_projects = manifests.csharp_projects.clone();
+        // Deepest first: the nearest enclosing `.csproj` governs each `.cs` file.
+        csharp_projects.sort_by(|left, right| {
+            Self::dir_depth(&right.dir)
+                .cmp(&Self::dir_depth(&left.dir))
+                .then_with(|| right.dir.len().cmp(&left.dir.len()))
+                .then_with(|| left.dir.cmp(&right.dir))
+                .then_with(|| left.path.cmp(&right.path))
+        });
+        self.csharp_projects = csharp_projects;
+        self.csharp_projects_fresh = true;
     }
 
     pub(super) fn dir_depth(dir: &str) -> usize {
