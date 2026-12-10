@@ -2277,7 +2277,7 @@ impl Resolver {
                                     target_f,
                                     target_identity,
                                 )
-                                && !self.rust_unique_rung_declines(
+                                && !self.rust_call_unique_rung_declines(
                                     family,
                                     &ext.file_path,
                                     &call.callee_name,

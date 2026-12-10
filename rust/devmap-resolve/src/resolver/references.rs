@@ -729,6 +729,9 @@ impl Resolver {
             ReferenceKind::Type | ReferenceKind::Heritage | ReferenceKind::HeritageInterface
         );
         let is_type = |kind: SymbolKind| {
+            if family == LangFamily::Rust && reference.kind == ReferenceKind::HeritageInterface {
+                return kind == SymbolKind::Trait;
+            }
             matches!(
                 kind,
                 SymbolKind::Class
@@ -802,10 +805,12 @@ impl Resolver {
             // and either way no declaration reachable by the bare name can be
             // the one written. Falling through would hand the reference to the
             // rungs that read the name alone — which is how `t *testing.T`
-            // bound to a local `type T struct`. A qualifier no import table
-            // names is a different case (Rust makes a crate addressable by path
-            // with no `use` of its root) and still falls through.
-            if self.qualifier_is_bound(&ext.file_path, qualifier) {
+            // bound to a local `type T struct`. In Rust, external and stdlib
+            // paths (`std::...`, `core::...`, `alloc::...`, or unbound crate
+            // prefixes) are written without a `use` of their root, so an
+            // unfollowed Rust `TypeQualifier` must also abstain rather than
+            // falling through to bare-name resolution.
+            if family == LangFamily::Rust || self.qualifier_is_bound(&ext.file_path, qualifier) {
                 return None;
             }
         }
@@ -930,13 +935,16 @@ impl Resolver {
                 if let Some((resolved_file, resolved_sym)) = self
                     .lookup_in_package(target_f, target_sym)
                     .filter(|(resolved_file, resolved_sym)| {
-                        family != LangFamily::CStyle
-                            || self.candidate_is_visible_from(
-                                family,
-                                &ext.file_path,
-                                resolved_file,
-                                resolved_sym,
-                            )
+                        (family != LangFamily::Rust
+                            || reference.kind != ReferenceKind::HeritageInterface
+                            || self.file_declares_as(resolved_file, resolved_sym, is_type))
+                            && (family != LangFamily::CStyle
+                                || self.candidate_is_visible_from(
+                                    family,
+                                    &ext.file_path,
+                                    resolved_file,
+                                    resolved_sym,
+                                ))
                     })
                 {
                     if matches!(
