@@ -237,8 +237,14 @@ impl Resolver {
         scope: Option<&str>,
         source_shape: &str,
     ) -> Option<String> {
-        let (callee_file, callee) =
-            self.resolve_factory_callee(LangFamily::Swift, file, scope, source_shape)?;
+        let (callee_file, callee) = match self.swift_bare_call_member(file, scope, source_shape) {
+            // A bare `load()` inside a type body names the type's own (or an
+            // inherited) `load` before any free function, wherever the member
+            // is declared: an extension or base class in another file shadows
+            // the same-file free function the extractor could see.
+            Some(member) => member?,
+            None => self.resolve_factory_callee(LangFamily::Swift, file, scope, source_shape)?,
+        };
         let written = self
             .return_types
             .get(&(callee_file.clone(), callee.clone()))?
@@ -276,6 +282,69 @@ impl Resolver {
             .collect();
         declarations.dedup_by(|a, b| a.0 == b.0 && a.3 == b.3);
         (declarations.len() == 1).then_some(nominal)
+    }
+
+    /// Swift: whether a bare call `name()` written inside a type's body names a
+    /// member of that type or of one of its supertypes rather than a free
+    /// function. `None`: no member of the name is declared anywhere in the
+    /// hierarchy, so the free-function lookup applies. `Some(None)`: a member
+    /// shadows the free function but which one is not known (abstain).
+    /// `Some(Some(hit))`: the one member the call names.
+    fn swift_bare_call_member(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        name: &str,
+    ) -> Option<Option<(String, String)>> {
+        if !Self::is_plain_ident(name) {
+            return None;
+        }
+        let owner = scope.and_then(|s| self.self_type_at(file, LangFamily::Swift, s))?;
+        let owner_bare = owner.rsplit('.').next().unwrap_or(&owner).to_string();
+        let key = |ty: &str| (LangFamily::Swift, ty.to_string(), name.to_string());
+        for ty in [owner.as_str(), owner_bare.as_str()] {
+            if let Some(hits) = self.type_methods.get(&key(ty)) {
+                return Some(match hits.as_slice() {
+                    [hit] => Some(hit.clone()),
+                    _ => None,
+                });
+            }
+        }
+        if let Some((found_file, found, _)) = self.inherited_method(LangFamily::Swift, &owner, name)
+        {
+            return Some(Some((found_file, found)));
+        }
+        // Any supertype level declaring the name still shadows the free
+        // function, even where the inherited lookup above abstained.
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut frontier = vec![owner.clone(), owner_bare];
+        for _ in 0..Self::HERITAGE_WALK_MAX_DEPTH {
+            let mut next = Vec::new();
+            for ty in frontier.drain(..) {
+                if !seen.insert(ty.clone()) {
+                    continue;
+                }
+                for sup in self
+                    .supertypes
+                    .get(&(LangFamily::Swift, ty))
+                    .into_iter()
+                    .flatten()
+                {
+                    let sup_bare = sup.rsplit('.').next().unwrap_or(sup.as_str());
+                    if self.type_methods.contains_key(&key(sup))
+                        || self.type_methods.contains_key(&key(sup_bare))
+                    {
+                        return Some(None);
+                    }
+                    next.push(sup.clone());
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+        None
     }
 
     fn kotlin_lambda_param_type(
