@@ -35,6 +35,11 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             }),
         ) {
             let db = cli.db();
+            // `cache_sync` describes the answering daemon's background relay
+            // sync (#199) and is meant for clients that talk to the socket
+            // directly. The CLI's local path has no daemon to describe, and a
+            // routed `status` must print what `--no-daemon` prints (#111).
+            payload.remove("cache_sync");
             dedup_budget_refused_from_parse_failed(&mut payload);
             let generation_u32 = payload
                 .get("generation_id")
