@@ -444,6 +444,7 @@ pub(crate) enum Commands {
     Cache(commands::cache::Args),
     /// Seed or stack a linked worktree's index from a registered checkout
     Seed(commands::seed::Args),
+    /// Find symbols by name (FTS5 prefix or `--semantic` TF-IDF).
     Search(commands::search::Args),
     /// Plain-language find over names, docstrings, and the call graph.
     ///
@@ -451,7 +452,9 @@ pub(crate) enum Commands {
     /// re-ranks with personalized PageRank over stored call edges. Distinct
     /// from `--semantic` search, which ranks names only.
     Ask(commands::ask::Args),
+    /// Outbound dependencies of a file or symbol.
     Deps(commands::deps::Args),
+    /// Inbound callers and blast radius of a file or symbol.
     Impact(commands::impact::Args),
     /// Callers and callees for several targets in one invocation.
     ///
@@ -461,6 +464,7 @@ pub(crate) enum Commands {
     /// clock. More than `MAX_NEIGHBOR_TARGETS` targets is refused rather than
     /// trimmed, so a short answer is never mistaken for a complete one.
     Neighbors(commands::neighbors::Args),
+    /// Call graph reachable from a symbol, or a path between two symbols.
     Trace(commands::trace::Args),
     /// Dead-symbol candidates with per-row confidence — not one flat delete list.
     ///
@@ -658,7 +662,9 @@ pub(crate) enum Commands {
     /// prunes and the vacuum, and a CLI build's row also counts the time it
     /// waited for the lock. Compare `build_ms` only within one era.
     History(commands::history::Args),
+    /// Repair store schema, full-text index, pending queue, or page size.
     Repair(commands::repair::Args),
+    /// Semantic snapshots of symbols in the latest generation.
     Snapshots(commands::snapshots::Args),
     /// Serve queries over IPC, watching the tree for changes.
     ///

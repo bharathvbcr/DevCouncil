@@ -6,8 +6,10 @@ use crate::output::{emit_json, open_for_read};
 #[derive(clap::Args)]
 #[group(id = "Snapshots")]
 pub(crate) struct Args {
+    /// Optional repository-relative file path filter.
     #[arg(default_value = "")]
     pub(crate) file: String,
+    /// Maximum token budget for the response.
     #[arg(short, long, default_value_t = 2000)]
     pub(crate) budget: u32,
 }

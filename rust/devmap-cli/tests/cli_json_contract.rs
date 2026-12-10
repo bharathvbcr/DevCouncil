@@ -695,3 +695,275 @@ fn dc_proc_version(line: &str) -> String {
         .collect::<Vec<_>>()
         .join(".")
 }
+
+/// Core subcommands and their flags carry help text in `--help` output.
+#[test]
+fn core_subcommands_and_flags_carry_help_text() {
+    let root = fixture("help-text");
+    let top = run(&root, &["--help"]);
+    assert!(top.status.success(), "top-level --help must exit 0");
+    let top_text = String::from_utf8_lossy(&top.stdout);
+    for sub in ["search", "deps", "impact", "trace", "repair", "snapshots"] {
+        let line = top_text
+            .lines()
+            .find(|line| {
+                let trimmed = line.trim_start();
+                trimmed.starts_with(sub) && trimmed[sub.len()..].starts_with(char::is_whitespace)
+            })
+            .unwrap_or_else(|| panic!("subcommand {sub:?} missing from --help:\n{top_text}"));
+        let desc = line.trim_start()[sub.len()..].trim();
+        assert!(
+            !desc.is_empty(),
+            "subcommand {sub:?} has no description in --help: {line:?}"
+        );
+    }
+
+    let flag_checks: &[(&str, &[&str])] = &[
+        ("search", &["<QUERY>", "--budget"]),
+        ("deps", &["<FILE>", "--budget", "--min-confidence"]),
+        ("impact", &["<TARGET>", "--budget", "--depth"]),
+        ("trace", &["<FROM>", "[TO]", "--budget", "--depth"]),
+        ("repair", &["--fts"]),
+        ("snapshots", &["[FILE]", "--budget"]),
+    ];
+    for (sub, needles) in flag_checks {
+        let out = run(&root, &[sub, "--help"]);
+        assert!(out.status.success(), "{sub} --help must exit 0");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = text.lines().collect();
+        for needle in *needles {
+            let idx = lines
+                .iter()
+                .position(|line| !line.starts_with("Usage:") && line.contains(needle))
+                .unwrap_or_else(|| panic!("{sub} --help missing {needle}:\n{text}"));
+            let line = lines[idx];
+            let after = line
+                .split_once(needle)
+                .map(|(_, rest)| rest.trim())
+                .unwrap_or("");
+            let next_desc = lines.get(idx + 1).map(|l| l.trim()).filter(|l| {
+                !l.is_empty() && !l.starts_with('-') && !l.starts_with('<') && !l.starts_with('[')
+            });
+            assert!(
+                !after.is_empty() || next_desc.is_some(),
+                "{sub} --help flag {needle} has no description on line: {line:?}"
+            );
+        }
+    }
+}
+
+/// Clap parse errors honor `--json` (one JSON line on stdout, preserved exit
+/// code) while ignoring `--json` after `--` or as an option value, and keeping
+/// `--help`/`--version` (exit 0) and `hook` (exit 1) unchanged.
+#[test]
+fn clap_parse_errors_honor_json_contract_and_preserve_exit_codes() {
+    let root = fixture("clap-json-errors");
+
+    let missing_arg = run(&root, &["--json", "search"]);
+    assert_eq!(missing_arg.status.code(), Some(2));
+    let payload = one_json_line(&missing_arg, "--json search missing query");
+    assert!(
+        payload["error"].as_str().is_some_and(|s| !s.is_empty()),
+        "{payload}"
+    );
+
+    let unknown_flag = run(&root, &["search", "--definitely-not-a-flag", "--json"]);
+    assert_eq!(unknown_flag.status.code(), Some(2));
+    let payload = one_json_line(&unknown_flag, "unknown flag with --json");
+    assert!(
+        payload["error"].as_str().is_some_and(|s| !s.is_empty()),
+        "{payload}"
+    );
+
+    // `--json` after `--` must not be treated as the `--json` flag.
+    let after_terminator = run(&root, &["--definitely-not-a-flag", "--", "--json"]);
+    assert_eq!(after_terminator.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&after_terminator.stdout)
+            .trim()
+            .is_empty(),
+        "stdout must stay empty when --json appears after --: {:?}",
+        String::from_utf8_lossy(&after_terminator.stdout)
+    );
+
+    // `--json` consumed as the value of `--db` must not trigger JSON output.
+    let as_value = run(&root, &["--db", "--json"]);
+    assert_eq!(as_value.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&as_value.stdout).trim().is_empty(),
+        "stdout must stay empty when --json is an option value: {:?}",
+        String::from_utf8_lossy(&as_value.stdout)
+    );
+
+    // `--help` and `--version` still exit 0 with plain text.
+    let help = run(&root, &["--json", "--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage:"));
+    let version = run(&root, &["--json", "--version"]);
+    assert_eq!(version.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&version.stdout).contains("store schema"));
+
+    // `devmap hook` clap errors still exit 1, never 2.
+    let hook_err = run(&root, &["hook", "--definitely-not-a-flag"]);
+    assert_eq!(hook_err.status.code(), Some(1));
+}
+
+/// Refused `cypher --json` queries print strictly one JSON line on stdout and
+/// exit non-zero.
+#[test]
+fn refused_cypher_json_prints_one_line_and_exits_non_zero() {
+    let root = fixture("cypher-refusal");
+    std::fs::write(root.join("a.py"), "def alpha():\n    return 1\n").unwrap();
+    let build = run(&root, &["build", "."]);
+    assert!(build.status.success(), "build failed");
+
+    let out = run(&root, &["--json", "cypher", "DELETE (n)"]);
+    assert!(
+        !out.status.success(),
+        "refused cypher --json must exit non-zero"
+    );
+    let payload = one_json_line(&out, "refused cypher --json");
+    assert_eq!(payload["ok"], serde_json::json!(false), "{payload}");
+    assert!(
+        payload["error"].as_str().is_some_and(|s| !s.is_empty()),
+        "{payload}"
+    );
+}
+
+/// Non-FTS read commands still open and answer against a store whose only
+/// damage is in the FTS shadow tables.
+#[test]
+fn open_for_read_tolerates_fts_only_damage() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let root = fixture("fts-damaged-read");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let source: String = (0..20)
+        .map(|n| format!("def widget_{n}():\n    return {n}\n\n"))
+        .collect();
+    std::fs::write(root.join("src/widgets.py"), source).unwrap();
+    std::fs::write(
+        root.join("src/use.py"),
+        "from widgets import widget_1\n\n\ndef go():\n    return widget_1()\n",
+    )
+    .unwrap();
+    let db = root.join("devmap.sqlite");
+    let build = run(&root, &["--db", db.to_str().unwrap(), "build", "."]);
+    assert!(
+        build.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // Smash the FTS config table page after checkpointing WAL.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+        let root_page: i64 = conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_master WHERE name = 'nodes_fts_config'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let page_size: i64 = conn
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap();
+        drop(conn);
+        let mut file = std::fs::OpenOptions::new().write(true).open(&db).unwrap();
+        file.seek(SeekFrom::Start(((root_page - 1) * page_size) as u64))
+            .unwrap();
+        file.write_all(&vec![0xA5u8; page_size as usize]).unwrap();
+        file.sync_all().unwrap();
+    }
+    for ext in ["-wal", "-shm"] {
+        let mut side = db.as_os_str().to_os_string();
+        side.push(ext);
+        let _ = std::fs::remove_file(PathBuf::from(side));
+    }
+
+    let deps = run(
+        &root,
+        &["--db", db.to_str().unwrap(), "--json", "deps", "src/use.py"],
+    );
+    assert!(
+        deps.status.success(),
+        "non-FTS read must tolerate FTS damage: stderr={}",
+        String::from_utf8_lossy(&deps.stderr)
+    );
+    let payload = one_json_line(&deps, "deps on FTS-damaged store");
+    assert!(payload["items"].is_array(), "{payload}");
+}
+
+/// Text renderers surface empty states, stale `source_freshness`, and
+/// `walk_incomplete` warnings.
+#[test]
+fn text_renderers_report_empty_freshness_and_walk_incomplete() {
+    let root = fixture("text-warnings");
+    std::fs::write(
+        root.join("chain.py"),
+        "def leaf():\n    return 1\n\ndef mid():\n    return leaf()\n\ndef top():\n    return mid()\n",
+    )
+    .unwrap();
+    let build = run(&root, &["build", "."]);
+    assert!(
+        build.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // Empty search and empty deps emit explicit empty lines rather than blank stdout.
+    let empty_search = run(&root, &["search", "nonexistent_symbol_xyz"]);
+    assert!(empty_search.status.success());
+    let empty_search_text = String::from_utf8_lossy(&empty_search.stdout);
+    assert!(
+        empty_search_text.contains("(no matches)"),
+        "expected empty search message, got: {empty_search_text:?}"
+    );
+
+    let empty_deps = run(&root, &["deps", "chain.py::leaf"]);
+    assert!(empty_deps.status.success());
+    let empty_deps_text = String::from_utf8_lossy(&empty_deps.stdout);
+    assert!(
+        empty_deps_text.contains("(no edges)"),
+        "expected empty deps message, got: {empty_deps_text:?}"
+    );
+
+    // Explore with depth 1 on a 2-hop chain reports walk_incomplete in text mode.
+    let explore = run(&root, &["explore", "leaf", "--depth", "1"]);
+    assert!(explore.status.success());
+    let explore_text = String::from_utf8_lossy(&explore.stdout);
+    assert!(
+        explore_text.contains("stopped at the requested depth 1")
+            || explore_text.contains("warning:"),
+        "expected depth/walk_incomplete notice in explore output, got:\n{explore_text}"
+    );
+
+    // Modify the source file without rebuilding so `source_freshness.fresh` becomes false.
+    std::fs::write(
+        root.join("chain.py"),
+        "def leaf():\n    return 2\n\ndef mid():\n    return leaf()\n\ndef top():\n    return mid()\n",
+    )
+    .unwrap();
+
+    for args in [
+        &["search", "leaf"][..],
+        &["deps", "chain.py"][..],
+        &["explore", "leaf"][..],
+        &["clones"][..],
+    ] {
+        let out = run(&root, args);
+        assert!(
+            out.status.success(),
+            "devmap {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("warning: index is stale")
+                || text.contains("warning: index freshness unverified"),
+            "devmap {args:?} must warn about stale/unverified index in text mode:\n{text}"
+        );
+    }
+}

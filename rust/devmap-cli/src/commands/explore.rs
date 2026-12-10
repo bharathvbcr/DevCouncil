@@ -2,8 +2,8 @@ use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
 use crate::output::{
-    emit_blast_radius, emit_scope, emit_truncation, emit_unavailable, open_for_read,
-    WIDEN_LIMIT_OR_BUDGET,
+    emit_blast_radius, emit_scope, emit_source_freshness, emit_truncation, emit_unavailable,
+    emit_walk_incomplete, open_for_read, walk_incomplete_line, WIDEN_LIMIT_OR_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -68,6 +68,9 @@ fn emit_explore(report: &devmap_query::ExploreReport, verbose: bool) {
         return;
     }
     emit_scope(report.scope.as_ref());
+    if report.definitions.items.is_empty() {
+        outln!("(no definitions)");
+    }
     for definition in &report.definitions.items {
         outln!(
             "{}:{}-{}  {}  {}",
@@ -108,6 +111,12 @@ fn emit_explore(report: &devmap_query::ExploreReport, verbose: bool) {
                 ""
             },
         );
+        if let Some(reason) = &definition.callers.walk_incomplete {
+            outln!("  callers: {}", walk_incomplete_line(reason, verbose));
+        }
+        if let Some(reason) = &definition.callees.walk_incomplete {
+            outln!("  callees: {}", walk_incomplete_line(reason, verbose));
+        }
     }
     emit_truncation(
         report.definitions.shown,
@@ -116,6 +125,10 @@ fn emit_explore(report: &devmap_query::ExploreReport, verbose: bool) {
         report.definitions.truncated,
         Some(WIDEN_LIMIT_OR_BUDGET),
     );
+    if let Some(reason) = &report.definitions.walk_incomplete {
+        emit_walk_incomplete(reason, verbose);
+    }
+    emit_source_freshness(&report.definitions.source_freshness);
     outln!(
         "budget: {} total = {} definitions + {} per edge direction + {} blast radius",
         report.budget.total,
