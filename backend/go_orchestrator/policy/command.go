@@ -38,6 +38,8 @@ var (
 var devBinaries = map[string]bool{
 	"dev":            true,
 	"dev.exe":        true,
+	"devc":           true,
+	"devc.exe":       true,
 	"devcouncil":     true,
 	"devcouncil.exe": true,
 }

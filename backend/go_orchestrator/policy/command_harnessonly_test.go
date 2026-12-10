@@ -100,6 +100,34 @@ func TestRecordingAReviewIsRefusedInEveryAgentShell(t *testing.T) {
 		"taskset -c 0 dcstore serve",
 		"flock -w 5 /tmp/l dcstore review-append",
 		"A=1 B=2 nice -n 5 devcouncil review record",
+		// Round 6: installed aliases, Windows batch shims, and obfuscated
+		// runner payloads (${IFS}, brace expansion, escaped interpreter strings).
+		"devc review record --file r.json",
+		"devc.exe review record --file r.json",
+		"devc.cmd review record --file r.json",
+		"devc.bat review record --file r.json",
+		"devcouncil.cmd review record --file r.json",
+		"devcouncil.bat review record --file r.json",
+		"dev.cmd review record --file r.json",
+		"dev.bat review record --file r.json",
+		`C:\bin\devc.cmd review record --file r.json`,
+		"devc-store review-append --task T",
+		"dc-store review-append --task T",
+		"devc-store.cmd serve",
+		"dc-store.bat review-append --task T",
+		"dcstore.cmd serve --db s.sqlite",
+		"sh -c 'devcouncil${IFS}review${IFS}record'",
+		"sh -c 'devc${IFS}review${IFS}record'",
+		"sh -c 'dc-store${IFS}review-append'",
+		"sh -c 'devc-store${IFS}serve'",
+		"bash -c '{devcouncil,review,record}'",
+		"bash -c '{devc,review,record}'",
+		"bash -c '{devc-store,serve}'",
+		`python3 -c "import os; os.system('\x64\x65\x76\x63\x20review\x20record')"`,
+		`python3 -c "__import__('os').system('\x64evc\x20review\x20record')"`,
+		`python3 -c "__import__('os').system('\u0064evc\treview\trecord')"`,
+		`python3 -c "__import__('os').system('\U00000064evcouncil\x20review\x20record')"`,
+		`python3 -c "import os; os.system('echo hi\ndevc review record')"`,
 	}
 	for name, gate := range gates {
 		for _, command := range refused {
@@ -122,7 +150,10 @@ func TestEveryCompositionThatRecordsAReviewIsRefused(t *testing.T) {
 		"timeout 5 ", "timeout -s KILL 5 ", "xargs ", "xargs -0 -n1 ", "nohup ", "stdbuf -oL ",
 		"flock -w 5 /tmp/l ", "command ", "exec ",
 	}
-	binaries := []string{"devcouncil", "dev", "/opt/bin/devcouncil", "DevCouncil", "dev\\\ncouncil", "'devcouncil'"}
+	binaries := []string{
+		"devcouncil", "dev", "devc", "/opt/bin/devcouncil", "DevCouncil",
+		"dev\\\ncouncil", "'devcouncil'", "devc.cmd", "devc.bat", "devcouncil.cmd", "devcouncil.bat",
+	}
 	actions := []string{
 		"review record", "review\\\n record", "rev\\\niew record", "review 'record'", `review "record"`,
 		"review {record,}", "review rec?rd", "review $'record'", "review \"$(echo record)\"",
@@ -142,7 +173,7 @@ func TestEveryCompositionThatRecordsAReviewIsRefused(t *testing.T) {
 		}
 	}
 	for _, wrapper := range wrappers {
-		for _, store := range []string{"dcstore", "/usr/bin/dcstore", "DCSTORE"} {
+		for _, store := range []string{"dcstore", "devc-store", "dc-store", "/usr/bin/dcstore", "DCSTORE", "dcstore.cmd", "dc-store.bat"} {
 			for _, rest := range []string{"review-append --task T", "review-\\\nappend", "serve", "ser\\\nve", "{serve,}"} {
 				clause := wrapper + store + " --db s.sqlite " + rest
 				checked++
@@ -196,6 +227,18 @@ func TestReadingReviewsAndLookalikesAreNotHarnessOnly(t *testing.T) {
 		"rg -n 'dcstore' -g '*.go'",
 		`grep -rn dcstore "$ROOT"`,
 		"git log -S dcstore -- '*.rs'",
+		// Round 6: read-only alias/shim commands and benign lookalikes with
+		// expansion characters, punctuation, or Windows paths.
+		"devc review list --task TASK-1",
+		"devc review subject",
+		"dc-store reviews --task T",
+		"devc-store reviews --task T",
+		"devc.cmd review list",
+		"dc-store.bat reviews --task T",
+		"rg -e 'foo$bar' file.go",
+		"rg -e '(foo|bar)' file.go",
+		`python3 -c "print('devc review list')"`,
+		`python3 -c "print('C:\\bin\\devcouncil.exe review list')"`,
 	} {
 		if reason := harnessOnlyViolation(command); reason != "" {
 			t.Errorf("%q refused as harness-only: %s", command, reason)
@@ -211,5 +254,21 @@ func TestHarnessOnlyIsNotAnUnreadableRule(t *testing.T) {
 	}
 	if SeverityOf(RuleCommandHarnessOnly) != Hard || SubjectOf(RuleCommandHarnessOnly) != SubjectCommand {
 		t.Fatalf("severity %s subject %v", SeverityOf(RuleCommandHarnessOnly), SubjectOf(RuleCommandHarnessOnly))
+	}
+}
+
+func TestNormalizeAllowlistDevcAliases(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		want    string
+	}{
+		{"devc map", "dev map"},
+		{"devc.exe map", "dev map"},
+		{".venv/bin/devc map", "dev map"},
+		{".venv/bin/devc.exe map", "dev map"},
+	} {
+		if got := NormalizeAllowlistCommand(tc.command); got != tc.want {
+			t.Errorf("NormalizeAllowlistCommand(%q) = %q, want %q", tc.command, got, tc.want)
+		}
 	}
 }
