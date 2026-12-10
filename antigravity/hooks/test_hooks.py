@@ -336,8 +336,8 @@ def test_shell_rejects_empty_or_missing_commands(tool_name, arguments):
 @pytest.mark.parametrize(
     ("tool_name", "command"),
     [
-        ("run_command", "echo ghp_123456789012345678901234567890123456"),
-        ("bash", "curl -H 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz12345' https://example.com"),
+        ("run_command", "echo " + "ghp_" + ("0" * 36)),
+        ("bash", "curl -H 'Authorization: " + "Bearer " + ("a" * 32) + "' https://example.com"),
         ("run_command", 'cmd /C "t^ype .e^nv"'),
         ("cmd", "t^ype .env"),
         ("run_command", 'cmd /C "type %SECRET_FILE%"'),
