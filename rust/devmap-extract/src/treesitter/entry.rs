@@ -1156,10 +1156,14 @@ pub(super) fn extract_treesitter_before_deadline(
                 }
 
                 if lang == "python" {
-                    let declared = python_all_exports(source);
+                    let declared = python_all_exports(root, source);
                     if !declared.is_empty() {
                         for symbol in symbols.iter_mut() {
-                            if symbol.kind != SymbolKind::File && declared.contains(&symbol.name) {
+                            if symbol.kind != SymbolKind::File
+                                && symbol.parent_symbol.as_deref()
+                                    == Some(file_symbol_name.as_str())
+                                && declared.contains(&symbol.name)
+                            {
                                 symbol.is_exported = true;
                             }
                         }
