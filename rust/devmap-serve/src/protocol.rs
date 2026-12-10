@@ -239,6 +239,12 @@ establish — run `devmap build`, or restart the daemon once the store accepts w
 pub struct ServeState {
     pub activity: Activity,
     pub unapplied: UnappliedEdits,
+    /// Canonical repository root owned by a running `devmap serve` daemon.
+    /// When present, `IpcCommand::FederateImpact` is answered from this root's
+    /// workspace registry over the local Unix socket.
+    pub owner_root: Option<std::path::PathBuf>,
+    /// In-memory background cache sync coordinator state and ephemeral credentials.
+    pub cache_sync: Arc<crate::cache_sync::CacheSyncState>,
 }
 
 fn default_true() -> bool {
@@ -705,6 +711,21 @@ pub enum IpcCommand {
         #[serde(default)]
         path: Option<String>,
     },
+    /// Ephemeral credential handoff from Waylode's AccountService over the
+    /// local domain socket. Secrets are held strictly in memory inside
+    /// `RedactedSecret` wrappers and never touch disk, logs, or argv.
+    CacheSyncConfig {
+        relay_url: String,
+        relay_token: crate::cache_sync::RedactedSecret,
+        encryption_key: crate::cache_sync::RedactedSecret,
+        scope: String,
+        #[serde(default)]
+        space_id: Option<String>,
+        #[serde(default)]
+        crypto_preview: bool,
+        #[serde(default)]
+        pull_on_attach: bool,
+    },
 }
 
 fn default_preview_confidence() -> f32 {
@@ -1002,6 +1023,25 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                 return Err(format!("source_repo exceeds {MAX_QUERY_BYTES} bytes"));
             }
             check_workspace_rows(*limit)?;
+            return Ok(());
+        }
+        IpcCommand::CacheSyncConfig {
+            relay_url,
+            relay_token,
+            encryption_key,
+            scope,
+            space_id,
+            crypto_preview,
+            ..
+        } => {
+            crate::cache_sync::CacheSyncCredentials::validated(
+                relay_url,
+                relay_token.as_str(),
+                encryption_key.as_str(),
+                scope,
+                space_id.as_deref(),
+                *crypto_preview,
+            )?;
             return Ok(());
         }
         IpcCommand::Cypher { query, limit } => {
@@ -2074,6 +2114,11 @@ pub(crate) fn dispatch_with_stacked(
                 path.as_deref(),
             )?)?)
         }
+        IpcCommand::CacheSyncConfig { .. } => {
+            anyhow::bail!(
+                "cache_sync_config is handled by the daemon transport, not store dispatch"
+            )
+        }
     }
 }
 
@@ -2260,14 +2305,81 @@ where
             Err(error) => failure("invalid_parameters", error),
             Ok(()) => {
                 state.activity.touch();
-                dispatch_with_timeout(
-                    Arc::clone(&store),
-                    request,
-                    QUERY_TIMEOUT,
-                    devmap_query::Cancel::new(),
-                    &state.unapplied,
-                )
-                .await
+                match request.command {
+                    IpcCommand::CacheSyncConfig {
+                        relay_url,
+                        relay_token,
+                        encryption_key,
+                        scope,
+                        space_id,
+                        crypto_preview,
+                        pull_on_attach,
+                    } => match crate::cache_sync::CacheSyncCredentials::validated(
+                        &relay_url,
+                        relay_token.as_str(),
+                        encryption_key.as_str(),
+                        &scope,
+                        space_id.as_deref(),
+                        crypto_preview,
+                    ) {
+                        Ok(creds) => {
+                            let pull_queued = state.cache_sync.configure(creds, pull_on_attach);
+                            success(json!({
+                                "configured": true,
+                                "pull_queued": pull_queued,
+                            }))
+                        }
+                        Err(err) => failure("invalid_parameters", err),
+                    },
+                    IpcCommand::FederateImpact { .. } if state.owner_root.is_some() => {
+                        let owner = state.owner_root.clone().unwrap();
+                        let cancel = devmap_query::Cancel::new();
+                        let worker_cancel = cancel.clone();
+                        let cmd = request.command;
+                        let dispatched = tokio::time::timeout(
+                            QUERY_TIMEOUT,
+                            tokio::task::spawn_blocking(move || {
+                                crate::workspace_tools::answer(&owner, &cmd, &worker_cancel)
+                            }),
+                        )
+                        .await;
+                        match dispatched {
+                            Err(_) => {
+                                cancel.cancel();
+                                failure(
+                                    "query_timeout",
+                                    format!("query exceeded {QUERY_TIMEOUT:?}"),
+                                )
+                            }
+                            Ok(Err(error)) => {
+                                failure("internal_error", format!("query task failed: {error}"))
+                            }
+                            Ok(Ok(Ok(result))) => success(result),
+                            Ok(Ok(Err(error))) => failure("request_failed", error.to_string()),
+                        }
+                    }
+                    _ => {
+                        let is_status = matches!(request.command, IpcCommand::Status);
+                        let mut env = dispatch_with_timeout(
+                            Arc::clone(&store),
+                            request,
+                            QUERY_TIMEOUT,
+                            devmap_query::Cancel::new(),
+                            &state.unapplied,
+                        )
+                        .await;
+                        if is_status && state.owner_root.is_some() {
+                            if let Some(Value::Object(ref mut map)) = env.result {
+                                if let Ok(sync_val) =
+                                    serde_json::to_value(state.cache_sync.snapshot())
+                                {
+                                    map.insert("cache_sync".into(), sync_val);
+                                }
+                            }
+                        }
+                        env
+                    }
+                }
             }
         },
         Err(error) => failure("invalid_request", error.to_string()),
