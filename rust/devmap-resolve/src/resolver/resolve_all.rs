@@ -44,7 +44,10 @@ use super::*;
 /// held through `Arc`/`Rc`/`Box` no longer binds the operand's method for a
 /// call the wrapper answers itself (`Arc::clone`), and a local bound by a
 /// clone has the type of what it cloned.
-pub const RESOLUTION_REUSE_EPOCH: &str = "9";
+/// 10: virtual dispatch fan-out (`overriding_methods` -> `dispatch_through_interface`)
+/// and cross-file field typing (`field_type_through`) extended to Java, C#,
+/// C++ (`CStyle`), PHP, and Ruby.
+pub const RESOLUTION_REUSE_EPOCH: &str = "10";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -871,11 +874,18 @@ impl Resolver {
                                                 targets,
                                             )
                                         }),
-                                    // A Kotlin receiver typed by an interface, an
-                                    // abstract or an open class may run any indexed
-                                    // subtype's override: the declaration is a symbol
-                                    // and each override is a possible runtime target.
-                                    LangFamily::Kotlin => {
+                                    // A receiver typed by an interface, abstract
+                                    // class, or base class in Kotlin, Java, C#,
+                                    // C++ (`CStyle`), PHP, or Ruby may run any
+                                    // indexed subtype's override: the declaration
+                                    // is a symbol and each override is a possible
+                                    // runtime target.
+                                    LangFamily::Kotlin
+                                    | LangFamily::Java
+                                    | LangFamily::CSharp
+                                    | LangFamily::CStyle
+                                    | LangFamily::Php
+                                    | LangFamily::Ruby => {
                                         let overriders = self.overriding_methods(
                                             family,
                                             &class_type,
