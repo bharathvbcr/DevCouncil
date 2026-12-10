@@ -148,6 +148,8 @@ type Registry struct {
 	sealed    bool
 	// envLookup is injected so tests do not mutate the process environment.
 	envLookup func(string) (string, bool)
+	// envList enumerates environment entries for stale/retired/unknown checks.
+	envList func() []string
 }
 
 // New returns an empty registry reading environment variables from the process.
@@ -158,6 +160,7 @@ func New() *Registry {
 		env:       map[string]string{},
 		overrides: map[string]string{},
 		envLookup: os.LookupEnv,
+		envList:   os.Environ,
 	}
 }
 
@@ -379,11 +382,84 @@ func (r *Registry) LoadLayer(layer ConfigLayer) error {
 	return nil
 }
 
-// LoadEnv reads the environment for every defined flag. An environment
-// variable that fails validation is an error, not a silently ignored value.
+// knownRuntimeEnv names non-flag MANVI_* environment variables read directly
+// by DevCouncil/Manvi runtime components (binary overrides, state dir, model).
+var knownRuntimeEnv = map[string]struct{}{
+	"MANVI_VERIFY_BINARY": {},
+	"MANVI_MAP_BINARY":    {},
+	"MANVI_GREP_BINARY":   {},
+	"MANVI_STORE_BINARY":  {},
+	"MANVI_STATE_DIR":     {},
+	"MANVI_MODEL":         {},
+}
+
+// ValidateEnv rejects legacy DEVHARNESS_* variables, retired MANVI_* variables,
+// and unknown MANVI_* variables against this registry's defined flags and known
+// runtime environment variables.
+func (r *Registry) ValidateEnv(environ []string) error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.validateEnvLocked(environ)
+}
+
+func (r *Registry) validateEnvLocked(environ []string) error {
+	if stale := StaleEnv(environ); len(stale) > 0 {
+		parts := make([]string, 0, len(stale))
+		for _, s := range stale {
+			parts = append(parts, fmt.Sprintf("%s (use %s)", s.Old, s.New))
+		}
+		return fmt.Errorf("flags: legacy %s environment variable(s) are no longer read: %s", legacyEnvPrefix, strings.Join(parts, ", "))
+	}
+	if retired := RetiredEnv(environ); len(retired) > 0 {
+		parts := make([]string, 0, len(retired))
+		for _, rt := range retired {
+			parts = append(parts, fmt.Sprintf("%s (%s)", rt.Env, rt.Why))
+		}
+		return fmt.Errorf("flags: retired environment variable(s) are set: %s", strings.Join(parts, "; "))
+	}
+	known := make(map[string]struct{}, len(r.defs)+len(knownRuntimeEnv))
+	for key := range r.defs {
+		known[EnvKey(key)] = struct{}{}
+	}
+	for key := range knownRuntimeEnv {
+		known[key] = struct{}{}
+	}
+	var unknown []string
+	seenUnknown := map[string]struct{}{}
+	for _, kv := range environ {
+		key, _, ok := strings.Cut(kv, "=")
+		if !ok || !strings.HasPrefix(key, envPrefix) {
+			continue
+		}
+		if _, ok := known[key]; ok {
+			continue
+		}
+		if _, dup := seenUnknown[key]; dup {
+			continue
+		}
+		seenUnknown[key] = struct{}{}
+		unknown = append(unknown, key)
+	}
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+		return fmt.Errorf("flags: unknown %s environment variable(s): %s", envPrefix, strings.Join(unknown, ", "))
+	}
+	return nil
+}
+
+// LoadEnv reads the environment for every defined flag. Legacy DEVHARNESS_*,
+// retired MANVI_*, unknown MANVI_*, or invalid flag values are errors, never
+// silently ignored.
 func (r *Registry) LoadEnv() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	listFn := r.envList
+	if listFn == nil {
+		listFn = os.Environ
+	}
+	if err := r.validateEnvLocked(listFn()); err != nil {
+		return err
+	}
 	for key, d := range r.defs {
 		raw, ok := r.envLookup(EnvKey(key))
 		if !ok {

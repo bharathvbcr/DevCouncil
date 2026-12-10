@@ -173,10 +173,16 @@ func runDiffRigorGates(ctx context.Context, in Input, taskID string, planned []s
 		return rigorSkipped("no diff to check", coverageReason)
 	}
 
+	coveragePath := in.CoveragePath
+	if !in.VerificationConfig.DiffCoverage.ShouldMeasure() {
+		coveragePath = ""
+		coverageReason = "disabled by verification.diff_coverage.measure: false"
+	}
+
 	result, err := in.Rigor.Check(ctx, dcverify.Request{
 		Diff:         in.DiffContent,
 		Planned:      planned,
-		CoveragePath: in.CoveragePath,
+		CoveragePath: coveragePath,
 	})
 	if err != nil {
 		// A configured verifier that could not answer. Reported as a blocking
@@ -227,7 +233,11 @@ func runDiffRigorGates(ctx context.Context, in Input, taskID string, planned []s
 	}
 	if out.coverageMeasured {
 		cov := result.Coverage()
-		out.gaps = append(out.gaps, gapsFromCoverage(taskID, cov)...)
+		difficulty := in.Difficulty
+		if difficulty == "" && in.Task != nil {
+			difficulty = in.Task.Difficulty
+		}
+		out.gaps = append(out.gaps, gapsFromCoverage(taskID, cov, in.VerificationConfig.DiffCoverage, in.VerificationConfig.Rigor, difficulty)...)
 		if len(cov.Unmeasured) > 0 {
 			// A profile that says nothing about a changed executable file has
 			// not measured the change. Reported as unmeasured, with the files
@@ -449,17 +459,18 @@ func gapsFromFindings(taskID string, findings []dcverify.Finding) []Gap {
 
 // gapsFromCoverage reports changed files whose added lines were not executed.
 //
-// Non-blocking, which is the documented default: the gate is signal-first, so
-// an unexercised diff is surfaced in gaps and next_actions without failing the
-// task. Promoting it under `verification.diff_coverage.enforce` is not wired
-// into this host, and this file does not pretend otherwise — a gap that claims
-// to be enforcing when nothing reads the flag would be worse than one that
-// says plainly what it is.
+// By default (when diff_coverage.enforce is false and enforce_coverage_on_hard
+// does not apply) the gate is signal-first and emits non-blocking gaps. When
+// enforcement is enabled via `verification.diff_coverage.enforce: true` or via
+// `verification.rigor.enforce_coverage_on_hard: true` on a hard task, a file
+// whose added-line coverage ratio falls below `min_ratio` (or below 100% when
+// `min_ratio == 0`) emits a blocking `diff_not_exercised` gap.
 //
 // Only called when a profile was supplied. Without one the verifier reports no
 // gaps at all, and emitting nothing from that would be reporting a fully
 // exercised diff for a run that measured nothing.
-func gapsFromCoverage(taskID string, coverage dcverify.Coverage) []Gap {
+func gapsFromCoverage(taskID string, coverage dcverify.Coverage, cfg DiffCoverageConfig, rigor RigorConfig, difficulty string) []Gap {
+	enforcing := cfg.Enforce || (rigor.EnforceCoverageOnHard && strings.EqualFold(strings.TrimSpace(difficulty), "hard"))
 	gaps := make([]Gap, 0, len(coverage.Gaps))
 	for _, gap := range coverage.Gaps {
 		lines := make([]string, 0, len(gap.UncoveredLines))
@@ -467,6 +478,26 @@ func gapsFromCoverage(taskID string, coverage dcverify.Coverage) []Gap {
 			lines = append(lines, itoa(line))
 		}
 		first := gap.UncoveredLines[0]
+		covered := gap.AddedLines - len(gap.UncoveredLines)
+		if covered < 0 {
+			covered = 0
+		}
+		ratio := 1.0
+		if gap.AddedLines > 0 {
+			ratio = float64(covered) / float64(gap.AddedLines)
+		}
+		blocking := false
+		if enforcing {
+			if cfg.MinRatio > 0 {
+				blocking = ratio < cfg.MinRatio
+			} else {
+				blocking = len(gap.UncoveredLines) > 0
+			}
+		}
+		evidence := []string{gap.Path + " uncovered lines: " + strings.Join(lines, ", ")}
+		if enforcing {
+			evidence = append(evidence, fmt.Sprintf("diff coverage ratio: %.2f (min_ratio: %.2f)", ratio, cfg.MinRatio))
+		}
 		gaps = append(gaps, Gap{
 			ID:       StableGapID(taskID, "COVERAGE", "coverage:"+gap.Path),
 			Severity: "medium",
@@ -474,10 +505,10 @@ func gapsFromCoverage(taskID string, coverage dcverify.Coverage) []Gap {
 			TaskID:   taskID,
 			Description: gap.Path + ": " + itoa(len(gap.UncoveredLines)) + " of " +
 				itoa(gap.AddedLines) + " added lines were not executed by the verification run.",
-			Evidence: []string{gap.Path + " uncovered lines: " + strings.Join(lines, ", ")},
+			Evidence: evidence,
 			RecommendedFix: "Add or extend a test that executes the changed lines in " +
 				gap.Path + ", then re-verify.",
-			Blocking: false,
+			Blocking: blocking,
 			File:     filePtr(gap.Path),
 			Line:     &first,
 		})

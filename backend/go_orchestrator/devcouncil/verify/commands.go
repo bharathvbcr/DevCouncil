@@ -251,7 +251,16 @@ func DefaultRunCommand(ctx context.Context, root string) func(string) CommandOut
 // RunCommandWithEnv is DefaultRunCommand with the environment policy already
 // resolved, for a caller that also records the policy (VerifyTask does).
 func RunCommandWithEnv(ctx context.Context, root string, policy EnvPolicy) func(string) CommandOutcome {
-	return runCommandWithPolicy(ctx, root, CommandTimeout, commandOutputLimit, policy)
+	return RunCommandWithEnvAndTimeout(ctx, root, policy, CommandTimeout)
+}
+
+// RunCommandWithEnvAndTimeout is RunCommandWithEnv with an explicit per-command
+// timeout (e.g. from execution.command_timeout in .devcouncil/config.yaml).
+func RunCommandWithEnvAndTimeout(ctx context.Context, root string, policy EnvPolicy, timeout time.Duration) func(string) CommandOutcome {
+	if timeout <= 0 {
+		timeout = CommandTimeout
+	}
+	return runCommandWithPolicy(ctx, root, timeout, commandOutputLimit, policy)
 }
 
 // runCommand is DefaultRunCommand with its bounds as parameters.

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 
@@ -109,7 +110,10 @@ func Load(root string) Snapshot {
 		return failClosed(snap, fmt.Sprintf("%s: %v", path, err))
 	}
 	if _, scalar := layer.Values["gates"]; scalar {
-		// `gates: [` and `gates: off` are scalars, not a mapping with mode.
+		// `gates: [`, `gates: off`, `gates: {}`, and empty `gates:` are not a mapping with mode.
+		if line, ok := layer.Lines["gates"]; ok {
+			return failClosed(snap, fmt.Sprintf("%s:%d: gates must be a mapping with a mode key, not a scalar or empty section", path, line))
+		}
 		return failClosed(snap, path+": gates must be a mapping with a mode key, not a scalar")
 	}
 	if line, listed := layer.Lists["gates"]; listed {
@@ -120,9 +124,55 @@ func Load(root string) Snapshot {
 		// gates.mode used to fall through to the empty-string default.
 		return failClosed(snap, fmt.Sprintf("%s:%d: gates.mode must be a mode, not a block list", path, line))
 	}
-	snap.VerificationMode, snap.VerificationOrigin = Normalize(layer.Values["gates.mode"])
-	if snap.VerificationOrigin == OriginInvalid {
-		snap.Error = fmt.Sprintf("%s: unknown gate mode %q (want off, advisory, or enforce)", path, layer.Values["gates.mode"])
+	var unknown []string
+	seenUnknown := map[string]struct{}{}
+	recordUnknown := func(k string, line int) {
+		if _, dup := seenUnknown[k]; dup {
+			return
+		}
+		seenUnknown[k] = struct{}{}
+		if line > 0 {
+			unknown = append(unknown, fmt.Sprintf("%s (line %d)", k, line))
+		} else {
+			unknown = append(unknown, k)
+		}
+	}
+	for k := range layer.Values {
+		if strings.HasPrefix(k, "gates.") && k != "gates.mode" {
+			recordUnknown(k, layer.Lines[k])
+		}
+	}
+	for k, line := range layer.Lines {
+		if strings.HasPrefix(k, "gates.") && k != "gates.mode" {
+			recordUnknown(k, line)
+		}
+	}
+	for k, line := range layer.Lists {
+		if strings.HasPrefix(k, "gates.") && k != "gates.mode" {
+			recordUnknown(k, line)
+		}
+	}
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+		return failClosed(snap, fmt.Sprintf("%s: unknown gates config key(s): %s (allowed: gates.mode)", path, strings.Join(unknown, ", ")))
+	}
+	raw, hasVal := layer.Values["gates.mode"]
+	line, hasLine := layer.Lines["gates.mode"]
+	if hasVal || hasLine {
+		if strings.TrimSpace(raw) == "" {
+			if hasLine {
+				return failClosed(snap, fmt.Sprintf("%s:%d: gates.mode must not be empty (want off, advisory, or enforce)", path, line))
+			}
+			return failClosed(snap, path+": gates.mode must not be empty (want off, advisory, or enforce)")
+		}
+		snap.VerificationMode, snap.VerificationOrigin = Normalize(raw)
+		if snap.VerificationOrigin == OriginInvalid {
+			if hasLine {
+				snap.Error = fmt.Sprintf("%s:%d: unknown gate mode %q (want off, advisory, or enforce)", path, line, raw)
+			} else {
+				snap.Error = fmt.Sprintf("%s: unknown gate mode %q (want off, advisory, or enforce)", path, raw)
+			}
+		}
 	}
 	// Neither `execution.hook_gate.mode` nor `integrations.<host>.write_gate`
 	// is read. Both named pre-tool-use containment that only DevCouncil's
