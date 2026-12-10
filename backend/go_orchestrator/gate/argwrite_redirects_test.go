@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
@@ -101,7 +100,7 @@ func TestDemotedCommandStillHasItsArgumentWritesJudged(t *testing.T) {
 		"cp src/calc.go .env",
 		"mv src/calc.go .env",
 	} {
-		g := newGate(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+		g := newGate(t, map[string]string{KeyHarnessPosture: PostureDev})
 		d, err := g.EvaluateCommand(command, task)
 		if err != nil {
 			t.Fatalf("EvaluateCommand(%q): %v", command, err)
@@ -111,7 +110,7 @@ func TestDemotedCommandStillHasItsArgumentWritesJudged(t *testing.T) {
 				command, d.Action, d.Rule, d.Reason, policy.RuleSecretPath)
 		}
 	}
-	g := newGate(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+	g := newGate(t, map[string]string{KeyHarnessPosture: PostureDev})
 	d, err := g.EvaluateCommand("sed -i s/a/b/ src/calc.go", task)
 	if err != nil {
 		t.Fatal(err)

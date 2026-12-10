@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
@@ -198,7 +197,7 @@ func TestUnscopedHostBehaviourIsUnchanged(t *testing.T) {
 func TestArgumentWritesToSecretsAreHardUnderDevPosture(t *testing.T) {
 	for name, template := range scopedWriteCommands {
 		command := strings.ReplaceAll(template, "TARGET", ".env")
-		g := newGate(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+		g := newGate(t, map[string]string{KeyHarnessPosture: PostureDev})
 		d, err := g.EvaluateCommand(command, scopedWriteTask())
 		if err != nil {
 			t.Fatal(err)

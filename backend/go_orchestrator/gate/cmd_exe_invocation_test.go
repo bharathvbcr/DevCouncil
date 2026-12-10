@@ -4,15 +4,14 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
 // An invocation of cmd the model does not recognise is refused in every
 // posture, yolo included, without the marker a host softens on.
 func TestCmdInvocationsOutsideTheModelAreRefusedInEveryPosture(t *testing.T) {
-	for _, posture := range []string{flags.PostureStrict, flags.PostureDev, flags.PostureYolo} {
-		g := newGate(t, map[string]string{flags.HarnessPosture: posture})
+	for _, posture := range []string{PostureStrict, PostureDev, PostureYolo} {
+		g := newGate(t, map[string]string{KeyHarnessPosture: posture})
 		task := testTask()
 		task.AllowedCommands = []string{"*", "cmd *", "cmd", "echo *", "printf *", "cp *"}
 		for _, command := range []string{

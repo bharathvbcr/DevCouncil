@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
@@ -119,8 +118,8 @@ func ruleIn(rule policy.RuleID, rules []policy.RuleID) bool {
 func TestExpansionBeforeDotDotRefusedHard(t *testing.T) {
 	mainRoot, _, _ := setupGateWorktreeEnv(t)
 	os.MkdirAll(mainRoot+"/src", 0o755)
-	for _, posture := range []string{flags.PostureStrict, flags.PostureDev} {
-		g := newGateAtRoot(t, mainRoot, map[string]string{flags.HarnessPosture: posture})
+	for _, posture := range []string{PostureStrict, PostureDev} {
+		g := newGateAtRoot(t, mainRoot, map[string]string{KeyHarnessPosture: posture})
 		starTask := func() *dc.Task {
 			task := testTask()
 			task.PlannedFiles = append(task.PlannedFiles, dc.PlannedFile{Path: "src/**", AllowedChange: dc.ChangeModify})
@@ -154,7 +153,7 @@ func TestExpansionBeforeDotDotRefusedHard(t *testing.T) {
 // unmodelled-operand rung); the change must keep that rule, not replace it.
 func TestExpansionBeforeDotDotDevKeepsUnverifiableRule(t *testing.T) {
 	mainRoot, _, _ := setupGateWorktreeEnv(t)
-	g := newGateAtRoot(t, mainRoot, map[string]string{flags.HarnessPosture: flags.PostureDev})
+	g := newGateAtRoot(t, mainRoot, map[string]string{KeyHarnessPosture: PostureDev})
 	for _, cmd := range []string{
 		"cp -t src/$zz/../.. src/calc.go",
 		"dd if=src/calc.go of=src/$zz/../../o.txt",

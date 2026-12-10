@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
@@ -25,9 +24,9 @@ func (m downMatcher) MatchAnyFold([]string, string) (bool, error) {
 // and a command's redirect target — and an engine that cannot answer is a
 // hard denial that neither the dev posture nor the mode flag demotes.
 func TestGateMatcherReachesEveryLadderAndFailsClosed(t *testing.T) {
-	for _, posture := range []string{flags.PostureStrict, flags.PostureDev} {
+	for _, posture := range []string{PostureStrict, PostureDev} {
 		calls := 0
-		g := newGate(t, map[string]string{flags.HarnessPosture: posture})
+		g := newGate(t, map[string]string{KeyHarnessPosture: posture})
 		g.Matcher = downMatcher{calls: &calls}
 		task := testTask()
 		task.AllowedCommands = []string{"echo *", "go test *"}

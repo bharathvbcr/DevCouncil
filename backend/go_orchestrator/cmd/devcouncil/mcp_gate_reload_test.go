@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 )
 
@@ -56,13 +55,13 @@ func allowed(t *testing.T, out any) (verdict bool, answered bool) {
 // MCP host never printed, so an env override was invisible.
 func TestMCPGateAnnouncesWeakenedFlagsAndRefusals(t *testing.T) {
 	t.Run("operator env override is named with its origin", func(t *testing.T) {
-		t.Setenv(flags.EnvKey(flags.PolicyHardRules), "false")
+		t.Setenv(gate.EnvKey(gate.KeyPolicyHardRules), "false")
 		var out bytes.Buffer
 		g, err := openAnnouncedGate(gateRepo(t, nil), &out, "devcouncil mcp")
 		if err != nil || g == nil {
 			t.Fatalf("an operator env override must still build a gate: %v", err)
 		}
-		for _, want := range []string{"weakened safety flags", flags.PolicyHardRules, "(" + string(flags.OriginEnv) + ")"} {
+		for _, want := range []string{"weakened safety flags", gate.KeyPolicyHardRules, "(" + gate.OriginEnv + ")"} {
 			if !strings.Contains(out.String(), want) {
 				t.Errorf("startup notice %q does not contain %q", out.String(), want)
 			}
@@ -85,7 +84,7 @@ func TestMCPGateAnnouncesWeakenedFlagsAndRefusals(t *testing.T) {
 		if err == nil || g != nil {
 			t.Fatalf("a loosening repository config built a gate (err %v)", err)
 		}
-		for _, want := range []string{"write gate unavailable", cfg, flags.PolicyHardRules} {
+		for _, want := range []string{"write gate unavailable", cfg, gate.KeyPolicyHardRules} {
 			if !strings.Contains(out.String(), want) {
 				t.Errorf("refusal notice %q does not contain %q", out.String(), want)
 			}
@@ -129,7 +128,7 @@ func TestMCPPolicyCheckFollowsConfigEditsAndFailsClosed(t *testing.T) {
 			t.Fatalf("%s: payload %+v, want not_initialized naming %q", label, out, wantInErr)
 		}
 	}
-	failClosed("loosening config", "harness:\n  posture: yolo\n  # loosen\n", flags.HarnessPosture)
+	failClosed("loosening config", "harness:\n  posture: yolo\n  # loosen\n", gate.KeyHarnessPosture)
 	// Repairing the file recovers on the same server.
 	writeRepoConfigAt(t, root, "harness:\n  posture: strict\n")
 	if ok, answered := allowed(t, policyCheck(t, reg, unplanned)); !answered || ok {
@@ -163,23 +162,23 @@ func TestMCPPolicyCheckDoesNotRebuildAnUnchangedConfig(t *testing.T) {
 // runMCP serves newMCPRegistry's registry, which builds the gate before the
 // first request: the weakened-flag line is on stderr at startup.
 func TestMCPStartupBuildsTheGateAndAnnouncesIt(t *testing.T) {
-	t.Setenv(flags.EnvKey(flags.PolicyHardRules), "false")
+	t.Setenv(gate.EnvKey(gate.KeyPolicyHardRules), "false")
 	var out bytes.Buffer
 	newMCPRegistry(gateRepo(t, nil), nil, &out)
 	if !strings.Contains(out.String(), "devcouncil mcp: write gate running with weakened safety flags") ||
-		!strings.Contains(out.String(), flags.PolicyHardRules) {
+		!strings.Contains(out.String(), gate.KeyPolicyHardRules) {
 		t.Fatalf("nothing about the weakened flag was printed at startup: %q", out.String())
 	}
 }
 
 // The dev tool path builds the same announced gate.
 func TestToolPathAnnouncesWeakenedFlagsToo(t *testing.T) {
-	t.Setenv(flags.EnvKey(flags.PolicyHardRules), "false")
+	t.Setenv(gate.EnvKey(gate.KeyPolicyHardRules), "false")
 	stderr, restore := swapStderr(t)
 	answer := callToolInProcess(gateRepo(t, nil), "devcouncil_policy_check_write", map[string]any{"path": ".env"})
 	restore()
 	if !strings.Contains(stderr.String(), "devcouncil tool: write gate running with weakened") ||
-		!strings.Contains(stderr.String(), flags.PolicyHardRules) {
+		!strings.Contains(stderr.String(), gate.KeyPolicyHardRules) {
 		t.Fatalf("dev tool path printed %q (answer %q)", stderr.String(), answer.Text)
 	}
 }

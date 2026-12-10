@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
@@ -59,18 +58,15 @@ func shellPath(p string) string { return filepath.ToSlash(p) }
 
 func newGateAtRoot(t *testing.T, root string, overrides map[string]string) *Gate {
 	t.Helper()
-	reg := flags.New()
-	if err := flags.DefineHarnessFlags(reg); err != nil {
-		t.Fatalf("define: %v", err)
-	}
-	merged := map[string]string{flags.HarnessPosture: flags.PostureStrict}
+	settings := NewSettings()
+	merged := map[string]string{KeyHarnessPosture: PostureStrict}
 	for k, v := range overrides {
 		merged[k] = v
 	}
-	if err := reg.LoadConfig(merged); err != nil {
+	if err := settings.LoadConfig(merged); err != nil {
 		t.Fatalf("config: %v", err)
 	}
-	g, err := New(reg, root, nil)
+	g, err := New(settings, root, nil)
 	if err != nil {
 		t.Fatalf("new gate: %v", err)
 	}

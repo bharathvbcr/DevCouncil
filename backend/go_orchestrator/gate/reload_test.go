@@ -1,13 +1,19 @@
 package gate
 
 import (
+	"errors"
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/grants"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
+
+type unreadableSettings struct{ *Settings }
+
+func (unreadableSettings) GrantsEnabled() (bool, error) {
+	return false, errors.New("settings unavailable")
+}
 
 // TestGrantPolicyIsStaleUntilReloaded is the divergence this seam closes.
 //
@@ -24,7 +30,7 @@ func TestGrantPolicyIsStaleUntilReloaded(t *testing.T) {
 		t.Fatal("agent grants should start enabled; the fixture asserts nothing otherwise")
 	}
 
-	if err := g.Flags.Set(flags.Human, flags.GrantsAgentEnabled, "false"); err != nil {
+	if err := g.Settings.(*Settings).Set(KeyGrantsAgentEnabled, "false"); err != nil {
 		t.Fatalf("set: %v", err)
 	}
 	// Stated rather than assumed: the staleness is the reason ReloadPolicy
@@ -61,7 +67,7 @@ func TestReloadPolicyKeepsIssuedGrants(t *testing.T) {
 		t.Fatalf("issue: %v", err)
 	}
 
-	if err := g.Flags.Set(flags.Human, flags.GrantsEnabled, "false"); err != nil {
+	if err := g.Settings.(*Settings).Set(KeyGrantsEnabled, "false"); err != nil {
 		t.Fatalf("set: %v", err)
 	}
 	if err := g.ReloadPolicy(); err != nil {
@@ -85,8 +91,8 @@ func TestReloadPolicyKeepsIssuedGrants(t *testing.T) {
 // that configures it.
 func TestReloadPolicyRefusesAnUnreadableRegistry(t *testing.T) {
 	g := newGate(t, nil)
-	// A registry with no definitions at all cannot answer any of the six keys.
-	g.Flags = flags.New()
+	// A settings provider that cannot answer grants.enabled must fail reload.
+	g.Settings = unreadableSettings{NewSettings()}
 	if err := g.ReloadPolicy(); err == nil {
 		t.Fatal("a reload that could not read grants.enabled reported success")
 	}

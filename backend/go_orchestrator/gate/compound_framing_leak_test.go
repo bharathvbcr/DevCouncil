@@ -4,7 +4,6 @@ import (
 	"os"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
@@ -17,7 +16,7 @@ func vLeakRun(t *testing.T, rows []string) {
 	if err := os.WriteFile(mainRoot+"/.env", []byte("SECRET=1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	g := newGateAtRoot(t, mainRoot, map[string]string{flags.HarnessPosture: flags.PostureStrict})
+	g := newGateAtRoot(t, mainRoot, map[string]string{KeyHarnessPosture: PostureStrict})
 	for _, withTask := range []bool{true, false} {
 		task := testTask()
 		task.AllowedCommands = []string{"cat *", "git push *", "git diff *", "echo *"}

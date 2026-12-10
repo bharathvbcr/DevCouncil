@@ -1,5 +1,5 @@
-// Package gate composes the three seams a write must pass: the flag registry
-// that says how strict the gate is, the policy ladder that decides, and the
+// Package gate composes the three seams a write must pass: the policy settings
+// that say how strict the gate is, the policy ladder that decides, and the
 // grant ledger that may clear a soft denial.
 //
 // It is the consumer in the seam rule — it owns none of the three definitions
@@ -7,19 +7,49 @@
 package gate
 
 import (
+	"errors"
 	"fmt"
+	"reflect"
 	"sync"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/grants"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
+// WeakenedSetting names a safety setting that is not at its safest value,
+// together with its effective value and the origin responsible.
+type WeakenedSetting struct {
+	Key    string
+	Value  string
+	Origin string
+}
+
+// PolicySettings is the narrow 12-key configuration contract that Gate depends
+// on: harness.posture, the 5 policy.* keys, and the 6 grants.* keys.
+type PolicySettings interface {
+	Posture() (string, error)
+	FileMode() (mode string, origin string, err error)
+	CommandMode() (mode string, origin string, err error)
+	HardRules() (on bool, origin string, err error)
+	AllowNeighbors() (bool, error)
+	AllowSameDir() (bool, error)
+
+	GrantsEnabled() (bool, error)
+	GrantsAgentEnabled() (bool, error)
+	GrantsRequireReason() (bool, error)
+	GrantsAgentMaxTTL() (time.Duration, error)
+	GrantsHumanMaxTTL() (time.Duration, error)
+	GrantsAgentCommands() (bool, error)
+
+	Weakened() []WeakenedSetting
+}
+
 // Gate decides whether a file operation may proceed.
 type Gate struct {
-	Flags  *flags.Registry
-	Ledger *grants.Ledger
+	Settings PolicySettings
+	Ledger   *grants.Ledger
 	Root   string
 	// Subsystems may be nil; the policy layer reports that as a degradation.
 	Subsystems policy.SubsystemMap
@@ -68,14 +98,30 @@ type tally struct {
 	total, clean, granted, demoted, widened, denied, degraded int
 }
 
-// New builds a gate from a flag registry.
-func New(reg *flags.Registry, root string, subsystems policy.SubsystemMap) (*Gate, error) {
-	p, err := grantPolicyFrom(reg)
+func isNilPolicySettings(settings PolicySettings) bool {
+	if settings == nil {
+		return true
+	}
+	v := reflect.ValueOf(settings)
+	switch v.Kind() {
+	case reflect.Ptr, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
+// New builds a gate from policy settings.
+func New(settings PolicySettings, root string, subsystems policy.SubsystemMap) (*Gate, error) {
+	if isNilPolicySettings(settings) {
+		return nil, errors.New("gate: policy settings must not be nil")
+	}
+	p, err := grantPolicyFrom(settings)
 	if err != nil {
 		return nil, err
 	}
 	g := &Gate{
-		Flags:      reg,
+		Settings:   settings,
 		Ledger:     grants.NewLedger(p),
 		Root:       root,
 		Subsystems: subsystems,
@@ -106,7 +152,10 @@ func New(reg *flags.Registry, root string, subsystems policy.SubsystemMap) (*Gat
 // Callers run this after a successful move. The grants already in the ledger
 // are kept; see Ledger.SetPolicy.
 func (g *Gate) ReloadPolicy() error {
-	p, err := grantPolicyFrom(g.Flags)
+	if g.Settings == nil {
+		return errors.New("gate: policy settings must not be nil")
+	}
+	p, err := grantPolicyFrom(g.Settings)
 	if err != nil {
 		return err
 	}
@@ -122,19 +171,19 @@ func (g *Gate) ReloadPolicy() error {
 // was allowed because enforcement is off still carries the rule that would
 // have fired — which is what makes an advisory run useful rather than blank.
 func (g *Gate) EvaluateWrite(path string, task *dc.Task, op dc.Operation) (policy.Decision, error) {
-	mode, modeOrigin, err := flags.EffectiveGateMode(g.Flags, flags.PolicyFileMode)
+	mode, modeOrigin, err := g.Settings.FileMode()
 	if err != nil {
 		return policy.Decision{}, err
 	}
-	hardRules, _, err := flags.EffectiveHardRules(g.Flags)
+	hardRules, _, err := g.Settings.HardRules()
 	if err != nil {
 		return policy.Decision{}, err
 	}
-	neighbors, _, err := g.Flags.Bool(flags.PolicyNeighborScope)
+	neighbors, err := g.Settings.AllowNeighbors()
 	if err != nil {
 		return policy.Decision{}, err
 	}
-	sameDir, _, err := g.Flags.Bool(flags.PolicyScopeSameDir)
+	sameDir, err := g.Settings.AllowSameDir()
 	if err != nil {
 		return policy.Decision{}, err
 	}
@@ -148,7 +197,7 @@ func (g *Gate) EvaluateWrite(path string, task *dc.Task, op dc.Operation) (polic
 		Matcher:        g.Matcher,
 	}
 	decision := fg.EvaluateFileChange(path, task, op, false)
-	return g.settle(decision, mode, modeOrigin, flags.PolicyFileMode), nil
+	return g.settle(decision, mode, modeOrigin, KeyPolicyFileMode), nil
 }
 
 // EvaluateRead runs the decision path for reading one file.
@@ -158,11 +207,11 @@ func (g *Gate) EvaluateWrite(path string, task *dc.Task, op dc.Operation) (polic
 // see policy.FileGate.EvaluateRead for why reading is judged only against the
 // credential paths.
 func (g *Gate) EvaluateRead(path string, task *dc.Task) (policy.Decision, error) {
-	mode, modeOrigin, err := flags.EffectiveGateMode(g.Flags, flags.PolicyFileMode)
+	mode, modeOrigin, err := g.Settings.FileMode()
 	if err != nil {
 		return policy.Decision{}, err
 	}
-	hardRules, _, err := flags.EffectiveHardRules(g.Flags)
+	hardRules, _, err := g.Settings.HardRules()
 	if err != nil {
 		return policy.Decision{}, err
 	}
@@ -172,7 +221,7 @@ func (g *Gate) EvaluateRead(path string, task *dc.Task) (policy.Decision, error)
 		HardRules:  hardRules,
 		Matcher:    g.Matcher,
 	}
-	return g.settle(fg.EvaluateRead(path, task), mode, modeOrigin, flags.PolicyFileMode), nil
+	return g.settle(fg.EvaluateRead(path, task), mode, modeOrigin, KeyPolicyFileMode), nil
 }
 
 // EvaluateCommand runs the shell-command gate through the same three seams:
@@ -188,11 +237,11 @@ func (g *Gate) EvaluateRead(path string, task *dc.Task) (policy.Decision, error)
 // grant and a mode demotion turn a denial into an allow. See EvaluateRedirects
 // for the invariant and for what the earlier ordering let through.
 func (g *Gate) EvaluateCommand(command string, task *dc.Task) (policy.Decision, error) {
-	mode, modeOrigin, err := flags.EffectiveGateMode(g.Flags, flags.PolicyCommandMode)
+	mode, modeOrigin, err := g.Settings.CommandMode()
 	if err != nil {
 		return policy.Decision{}, err
 	}
-	hardRules, _, err := flags.EffectiveHardRules(g.Flags)
+	hardRules, _, err := g.Settings.HardRules()
 	if err != nil {
 		return policy.Decision{}, err
 	}
@@ -229,7 +278,7 @@ func (g *Gate) EvaluateCommand(command string, task *dc.Task) (policy.Decision, 
 	// they did not: `exec > .env`, `false || echo x > .env` and `(echo x > .env)`
 	// all wrote .env, while the same redirect alone was refused as path.secret.
 	if decision.Blocked() && decision.Severity == policy.Hard && !policy.IsUnreadableRule(decision.Rule) {
-		return g.settle(decision, mode, modeOrigin, flags.PolicyCommandMode), nil
+		return g.settle(decision, mode, modeOrigin, KeyPolicyCommandMode), nil
 	}
 
 	refusal, err := EvaluateRedirectsOpsInRoot(command, g.Root, taskIDOf(task), task != nil, func(target string, op dc.Operation) (policy.Decision, error) {
@@ -242,7 +291,7 @@ func (g *Gate) EvaluateCommand(command string, task *dc.Task) (policy.Decision, 
 	}, func(siblingRoot, target string, op dc.Operation) (policy.Decision, error) {
 		// Registered sibling `git -C <sibling>` writes face hard rules against
 		// the sibling worktree (never caller planned_files or RuleNoTask).
-		fileMode, fileOrigin, err := flags.EffectiveGateMode(g.Flags, flags.PolicyFileMode)
+		fileMode, fileOrigin, err := g.Settings.FileMode()
 		if err != nil {
 			return policy.Decision{}, err
 		}
@@ -253,7 +302,7 @@ func (g *Gate) EvaluateCommand(command string, task *dc.Task) (policy.Decision, 
 			Matcher:    g.Matcher,
 		}.EvaluateFileChange(target, nil, op, false)
 		if d.Blocked() && d.Severity == policy.Hard {
-			return g.settle(d, fileMode, fileOrigin, flags.PolicyFileMode), nil
+			return g.settle(d, fileMode, fileOrigin, KeyPolicyFileMode), nil
 		}
 		return policy.Decision{Action: policy.Allow, Reason: "Sibling worktree write passed hard rules.", Target: target}, nil
 	})
@@ -295,7 +344,7 @@ func (g *Gate) EvaluateCommand(command string, task *dc.Task) (policy.Decision, 
 		!policy.NamesCmdProgram(command) {
 		decision = policy.WithUnreadableOnly(decision)
 	}
-	return g.settle(decision, mode, modeOrigin, flags.PolicyCommandMode), nil
+	return g.settle(decision, mode, modeOrigin, KeyPolicyCommandMode), nil
 }
 
 // WriteEvaluator judges one file the command would write — a redirection
@@ -562,7 +611,7 @@ func taskIDOf(task *dc.Task) string {
 
 // settle applies the override ledger and then the gate mode, and records the
 // decision. Shared by both gates so the two cannot drift apart.
-func (g *Gate) settle(decision policy.Decision, mode string, modeOrigin flags.Origin, modeFlag string) policy.Decision {
+func (g *Gate) settle(decision policy.Decision, mode string, modeOrigin string, modeFlag string) policy.Decision {
 	if decision.Blocked() {
 		if cleared, used := g.Ledger.Apply(decision); used {
 			decision = cleared
@@ -578,7 +627,7 @@ func (g *Gate) settle(decision policy.Decision, mode string, modeOrigin flags.Or
 	// reached this point still stands.
 	if decision.Blocked() && decision.Severity != policy.Hard {
 		switch mode {
-		case flags.ModeAdvisory, flags.ModeOff:
+		case ModeAdvisory, ModeOff:
 			decision.Action = policy.Allow
 			decision.Demoted = fmt.Sprintf("%s=%s (%s)", modeFlag, mode, modeOrigin)
 		}
@@ -725,7 +774,7 @@ func (r Report) Strict() bool {
 	// reported Strict() == true. "Was this checked?" and "did it pass?" are
 	// both halves of what this answers, and a refusal is a failure of the
 	// second one however cleanly the rules were enforced.
-	return r.Posture == flags.PostureStrict && r.HardRules &&
+	return r.Posture == PostureStrict && r.HardRules &&
 		r.Denied == 0 && r.Granted == 0 && r.Demoted == 0 && r.Widened == 0 &&
 		r.Degraded == 0 && len(r.WeakenedFlags) == 0
 }
@@ -747,40 +796,40 @@ func (g *Gate) Report() Report {
 		DecisionsSampled: len(decisions),
 		DecisionsDropped: t.total - len(decisions),
 	}
-	if posture, _, err := g.Flags.String(flags.HarnessPosture); err == nil {
+	if posture, err := g.Settings.Posture(); err == nil {
 		rep.Posture = posture
 	}
-	if hard, _, err := flags.EffectiveHardRules(g.Flags); err == nil {
+	if hard, _, err := g.Settings.HardRules(); err == nil {
 		rep.HardRules = hard
 	}
 	rep.GrantLines = grants.Summary(decisions)
 	rep.IssuedGrantLines = grants.IssuedSummary(g.Ledger.Issued(), used)
-	for _, v := range g.Flags.Weakened() {
-		rep.WeakenedFlags = append(rep.WeakenedFlags, fmt.Sprintf("%s=%s (%s)", v.Key, v.Raw, v.Origin))
+	for _, v := range g.Settings.Weakened() {
+		rep.WeakenedFlags = append(rep.WeakenedFlags, fmt.Sprintf("%s=%s (%s)", v.Key, v.Value, v.Origin))
 	}
 	return rep
 }
 
-func grantPolicyFrom(reg *flags.Registry) (grants.Policy, error) {
+func grantPolicyFrom(s PolicySettings) (grants.Policy, error) {
 	p := grants.DefaultPolicy()
 	var err error
-	if p.Enabled, _, err = reg.Bool(flags.GrantsEnabled); err != nil {
+	if p.Enabled, err = s.GrantsEnabled(); err != nil {
 		return p, err
 	}
-	if p.AgentEnabled, _, err = reg.Bool(flags.GrantsAgentEnabled); err != nil {
+	if p.AgentEnabled, err = s.GrantsAgentEnabled(); err != nil {
 		return p, err
 	}
-	if p.RequireReason, _, err = reg.Bool(flags.GrantsRequireReason); err != nil {
+	if p.RequireReason, err = s.GrantsRequireReason(); err != nil {
 		return p, err
 	}
-	if p.AgentMaxTTL, _, err = reg.Duration(flags.GrantsAgentMaxTTL); err != nil {
+	if p.AgentMaxTTL, err = s.GrantsAgentMaxTTL(); err != nil {
 		return p, err
 	}
-	if p.HumanMaxTTL, _, err = reg.Duration(flags.GrantsHumanMaxTTL); err != nil {
+	if p.HumanMaxTTL, err = s.GrantsHumanMaxTTL(); err != nil {
 		return p, err
 	}
 
-	allowCommands, _, err := reg.Bool(flags.GrantsAgentCommands)
+	allowCommands, err := s.GrantsAgentCommands()
 	if err != nil {
 		return p, err
 	}

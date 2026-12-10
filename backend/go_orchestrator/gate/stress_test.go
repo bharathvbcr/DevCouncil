@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/grants"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
@@ -32,18 +31,19 @@ func TestDecisionsUnderALiveSettingsChange(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		modes := []string{flags.ModeEnforce, flags.ModeAdvisory, flags.ModeOff}
+		modes := []string{ModeEnforce, ModeAdvisory, ModeOff}
+		settings := g.Settings.(*Settings)
 		for i := 0; ; i++ {
 			select {
 			case <-stop:
 				return
 			default:
 			}
-			if err := g.Flags.Set(flags.Human, flags.PolicyFileMode, modes[i%len(modes)]); err != nil {
+			if err := settings.Set(KeyPolicyFileMode, modes[i%len(modes)]); err != nil {
 				t.Errorf("set: %v", err)
 				return
 			}
-			if err := g.Flags.Set(flags.Human, flags.GrantsAgentEnabled, []string{"true", "false"}[i%2]); err != nil {
+			if err := settings.Set(KeyGrantsAgentEnabled, []string{"true", "false"}[i%2]); err != nil {
 				t.Errorf("set: %v", err)
 				return
 			}

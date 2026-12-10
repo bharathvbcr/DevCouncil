@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
@@ -12,8 +11,8 @@ import (
 // rules off or demote scope, a write to a prompt input is still refused, and so
 // is the shell redirect that performs the same write.
 func TestPromptInputsAreRefusedUnderEveryPosture(t *testing.T) {
-	for _, posture := range []string{flags.PostureStrict, flags.PostureDev, flags.PostureYolo} {
-		g := newGate(t, map[string]string{flags.HarnessPosture: posture})
+	for _, posture := range []string{PostureStrict, PostureDev, PostureYolo} {
+		g := newGate(t, map[string]string{KeyHarnessPosture: posture})
 		task := testTask()
 		task.PlannedFiles = append(task.PlannedFiles, dc.PlannedFile{Path: "**", AllowedChange: dc.ChangeModify})
 		for _, name := range []string{"AGENTS.md", "CLAUDE.md", "GEMINI.md", "mcp.json", ".mcp.json", "docs/AGENTS.md",

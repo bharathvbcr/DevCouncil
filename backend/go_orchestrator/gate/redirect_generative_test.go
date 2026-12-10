@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 )
 
 // A generated differential. The hand-written corpus in redirect_test.go covers
@@ -135,7 +134,7 @@ func TestGeneratedCommandsNeverOutrunTheirOwnWriteVerdict(t *testing.T) {
 		seed = n
 	}
 
-	postures := []string{flags.PostureStrict, flags.PostureDev}
+	postures := []string{PostureStrict, PostureDev}
 	allowed, refused, wroteSomething := 0, 0, 0
 
 	for i := 0; i < cases; i++ {
@@ -143,7 +142,7 @@ func TestGeneratedCommandsNeverOutrunTheirOwnWriteVerdict(t *testing.T) {
 		command := generateCommandLine(rng)
 		posture := postures[i%len(postures)]
 
-		g := newGate(t, map[string]string{flags.HarnessPosture: posture})
+		g := newGate(t, map[string]string{KeyHarnessPosture: posture})
 		decision, err := g.EvaluateCommand(command, generativeTask())
 		if err != nil {
 			// An error is a refusal at every call site; it is not an allow.
@@ -161,7 +160,7 @@ func TestGeneratedCommandsNeverOutrunTheirOwnWriteVerdict(t *testing.T) {
 			wroteSomething++
 		}
 		for _, path := range written {
-			wg := newGate(t, map[string]string{flags.HarnessPosture: posture})
+			wg := newGate(t, map[string]string{KeyHarnessPosture: posture})
 			w, wErr := wg.EvaluateWrite(path, generativeTask(), dc.OpWrite)
 			if wErr != nil {
 				t.Fatalf("seed %d posture %s: EvaluateWrite(%q): %v", seed+int64(i), posture, path, wErr)

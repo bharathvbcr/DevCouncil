@@ -8,7 +8,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/configfile"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
@@ -90,7 +90,7 @@ func LoadEnvPolicy(root string) EnvPolicy {
 		}
 		return EnvPolicy{Err: fmt.Sprintf("%s: %v", path, err)}
 	}
-	values, err := flags.ParseConfig(strings.NewReader(string(data)))
+	values, err := configfile.ParseConfig(strings.NewReader(string(data)))
 	if err != nil {
 		return EnvPolicy{Err: fmt.Sprintf("%s: %v", path, err)}
 	}
