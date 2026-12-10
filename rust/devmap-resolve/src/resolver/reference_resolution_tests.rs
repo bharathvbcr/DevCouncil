@@ -684,3 +684,71 @@ fn a_go_route_with_a_function_literal_handler_is_handled_by_the_enclosing_functi
         ]
     );
 }
+
+#[test]
+#[cfg(feature = "parse")]
+fn rust_unique_rung_declines_absent_and_preserves_glob_and_sole_block_glob() {
+    let absent_exts = vec![
+        extract_file("crate_a/src/lib.rs", "pub enum Receiver { One }\n"),
+        extract_file(
+            "crate_b/src/lib.rs",
+            "pub fn check(_x: &std::sync::mpsc::Receiver<()>) {}\n",
+        ),
+    ];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&absent_exts);
+    let site_pos = absent_exts[1]
+        .references
+        .iter()
+        .find(|r| r.name == "Receiver")
+        .expect("Receiver reference")
+        .span
+        .start_byte;
+    assert_eq!(
+        resolver.rust_origin_at("crate_b/src/lib.rs", "Receiver", Site::of(site_pos)),
+        Some(rust_site_scope::RustOrigin::Absent)
+    );
+    assert!(
+        resolver.rust_unique_rung_declines(
+            LangFamily::Rust,
+            "crate_b/src/lib.rs",
+            "Receiver",
+            "crate_a/src/lib.rs",
+            Site::of(site_pos),
+        ),
+        "rust_unique_rung_declines must return true when rust_origin_at is Some(RustOrigin::Absent)"
+    );
+
+    // Module-level glob import: RustOrigin::Glob must NOT be declined.
+    let glob_exts = vec![
+        extract_file("src/lib.rs", "pub mod defs;\npub mod user;\n"),
+        extract_file("src/defs.rs", "pub struct Target;\n"),
+        extract_file(
+            "src/user.rs",
+            "use crate::defs::*;\npub fn take(_t: Target) {}\n",
+        ),
+    ];
+    let mut glob_resolver = Resolver::new();
+    glob_resolver.index_extractions(&glob_exts);
+    let glob_site_pos = glob_exts[2]
+        .references
+        .iter()
+        .find(|r| r.name == "Target")
+        .expect("Target reference")
+        .span
+        .start_byte;
+    assert_eq!(
+        glob_resolver.rust_origin_at("src/user.rs", "Target", Site::of(glob_site_pos)),
+        Some(rust_site_scope::RustOrigin::Glob)
+    );
+    assert!(
+        !glob_resolver.rust_unique_rung_declines(
+            LangFamily::Rust,
+            "src/user.rs",
+            "Target",
+            "src/defs.rs",
+            Site::of(glob_site_pos),
+        ),
+        "rust_unique_rung_declines must not decline RustOrigin::Glob"
+    );
+}
