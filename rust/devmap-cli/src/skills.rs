@@ -25,7 +25,7 @@ const MAX_RECEIPT_ENTRIES: usize = 4096;
 const MAX_DESTINATIONS: usize = 16;
 const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
-const RECEIPT_REL: &str = ".devcouncil-skills.json";
+pub const RECEIPT_REL: &str = ".devcouncil-skills.json";
 const LOCK_REL: &str = ".devcouncil-skills.lock";
 
 /// Default destinations when the caller names none.
@@ -45,6 +45,18 @@ pub struct SkillInstallReport {
     pub differing: Vec<PathBuf>,
     /// Paths written on a successful apply.
     pub written: Vec<PathBuf>,
+    pub receipt: PathBuf,
+    pub check_ok: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptVerificationReport {
+    /// Recorded DevMap skill entries (relative paths) that are missing, differ
+    /// from their recorded SHA-256 digest, or differ from the embedded skill body.
+    pub devmap_differing: Vec<String>,
+    /// Recorded non-DevMap skill entries (relative paths) that are missing or
+    /// differ from their recorded SHA-256 digest.
+    pub other_differing: Vec<String>,
     pub receipt: PathBuf,
     pub check_ok: bool,
 }
@@ -107,6 +119,26 @@ pub fn parse_library(bytes: &[u8]) -> anyhow::Result<Vec<Skill>> {
         .collect()
 }
 
+fn devmap_skill_content(body: &str) -> Vec<u8> {
+    let mut text = body.to_string();
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.into_bytes()
+}
+
+fn embedded_devmap_skill_for_path(relative: &str) -> Option<Vec<u8>> {
+    let prefix = relative.strip_suffix("/SKILL.md")?;
+    let name = prefix.rsplit('/').next()?;
+    if name.is_empty() {
+        return None;
+    }
+    PLUGIN_SKILLS
+        .iter()
+        .find(|(skill_name, _)| *skill_name == name)
+        .map(|(_, body)| devmap_skill_content(body))
+}
+
 /// Install the five embedded DevMap skills under each destination.
 pub fn install_devmap_skills(
     project_root: &Path,
@@ -116,18 +148,59 @@ pub fn install_devmap_skills(
 ) -> anyhow::Result<SkillInstallReport> {
     let skills: Vec<Skill> = PLUGIN_SKILLS
         .iter()
-        .map(|(name, body)| {
-            let mut text = (*body).to_string();
-            if !text.ends_with('\n') {
-                text.push('\n');
-            }
-            Skill {
-                name: (*name).to_string(),
-                content: text.into_bytes(),
-            }
+        .map(|(name, body)| Skill {
+            name: (*name).to_string(),
+            content: devmap_skill_content(body),
         })
         .collect();
     install_skills(project_root, destinations, &skills, dry_run, check)
+}
+
+/// Verify every file recorded in `.devcouncil-skills.json` against its recorded
+/// SHA-256 digest, and compare recorded DevMap skills against the bodies this
+/// binary embeds. Read-only: never writes files or acquires the install lock.
+pub fn verify_receipt(project_root: &Path) -> anyhow::Result<ReceiptVerificationReport> {
+    let root = project_root
+        .canonicalize()
+        .with_context(|| format!("skill destination root {}", project_root.display()))?;
+    if !root.is_dir() {
+        bail!(
+            "{}: skill destination root is not a directory",
+            root.display()
+        );
+    }
+    let receipt = validate_relative(&root, RECEIPT_REL)?;
+    let hashes = read_receipt_hashes(&root, &receipt)?;
+
+    let mut devmap_differing = Vec::new();
+    let mut other_differing = Vec::new();
+    for (relative, expected_digest) in &hashes {
+        let target = validate_relative(&root, relative)?;
+        let current = read_bounded(&target, SKILL_FILE_LIMIT)?;
+        if let Some(embedded) = embedded_devmap_skill_for_path(relative) {
+            let matches = current
+                .as_deref()
+                .is_some_and(|bytes| sha256_hex(bytes) == *expected_digest && bytes == embedded);
+            if !matches {
+                devmap_differing.push(relative.clone());
+            }
+        } else {
+            let matches = current
+                .as_deref()
+                .is_some_and(|bytes| sha256_hex(bytes) == *expected_digest);
+            if !matches {
+                other_differing.push(relative.clone());
+            }
+        }
+    }
+
+    let check_ok = devmap_differing.is_empty() && other_differing.is_empty();
+    Ok(ReceiptVerificationReport {
+        devmap_differing,
+        other_differing,
+        receipt,
+        check_ok,
+    })
 }
 
 /// Install `skills` under each destination, all or nothing.
@@ -307,12 +380,7 @@ fn validate_relative(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
-fn scaffold_plan(
-    root: &Path,
-    rendered: &BTreeMap<PathBuf, Vec<u8>>,
-    receipt: &Path,
-    check_only: bool,
-) -> anyhow::Result<(Vec<SkillInstallPlan>, BTreeMap<String, String>)> {
+fn read_receipt_hashes(root: &Path, receipt: &Path) -> anyhow::Result<BTreeMap<String, String>> {
     let _ = validate_relative(root, RECEIPT_REL)?;
     let saved = match read_bounded(receipt, SKILL_RECEIPT_LIMIT)? {
         None => json!({"schema": 1, "files": {}}),
@@ -347,6 +415,16 @@ fn scaffold_plan(
             receipt.display()
         );
     }
+    Ok(hashes)
+}
+
+fn scaffold_plan(
+    root: &Path,
+    rendered: &BTreeMap<PathBuf, Vec<u8>>,
+    receipt: &Path,
+    check_only: bool,
+) -> anyhow::Result<(Vec<SkillInstallPlan>, BTreeMap<String, String>)> {
+    let mut hashes = read_receipt_hashes(root, receipt)?;
 
     let mut plan = Vec::new();
     for (target, content) in rendered {
@@ -1057,6 +1135,174 @@ mod tests {
         let receipt: Value =
             serde_json::from_slice(&fs::read(root.join(RECEIPT_REL)).unwrap()).unwrap();
         assert_eq!(receipt["files"][".claude/skills/other/SKILL.md"], other);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn verify_receipt_handles_empty_files_map() {
+        let root = scratch("verify-empty");
+        fs::write(root.join(RECEIPT_REL), r#"{"schema":1,"files":{}}"#).unwrap();
+        let report = verify_receipt(&root).unwrap();
+        assert!(report.check_ok);
+        assert!(report.devmap_differing.is_empty());
+        assert!(report.other_differing.is_empty());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn verify_receipt_checks_devcouncil_only_skills_and_detects_drift() {
+        let root = scratch("verify-devcouncil-only");
+        install_skills(
+            &root,
+            &[".claude/skills", ".cursor/skills"],
+            &[example("architecture", "Domain guidance")],
+            false,
+            false,
+        )
+        .unwrap();
+
+        let clean = verify_receipt(&root).unwrap();
+        assert!(clean.check_ok);
+        assert!(clean.devmap_differing.is_empty());
+        assert!(clean.other_differing.is_empty());
+
+        fs::write(
+            root.join(".claude/skills/architecture/SKILL.md"),
+            "corrupted\n",
+        )
+        .unwrap();
+        fs::remove_file(root.join(".cursor/skills/architecture/SKILL.md")).unwrap();
+
+        let drifted = verify_receipt(&root).unwrap();
+        assert!(!drifted.check_ok);
+        assert!(drifted.devmap_differing.is_empty());
+        assert_eq!(
+            drifted.other_differing,
+            vec![
+                ".claude/skills/architecture/SKILL.md".to_string(),
+                ".cursor/skills/architecture/SKILL.md".to_string(),
+            ]
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn verify_receipt_checks_custom_destination() {
+        let root = scratch("verify-custom-dest");
+        install_devmap_skills(&root, &["custom/skills"], false, false).unwrap();
+
+        let clean = verify_receipt(&root).unwrap();
+        assert!(clean.check_ok);
+        assert!(clean.devmap_differing.is_empty());
+        assert!(clean.other_differing.is_empty());
+
+        fs::write(root.join("custom/skills/devmap/SKILL.md"), "edited\n").unwrap();
+        let drifted = verify_receipt(&root).unwrap();
+        assert!(!drifted.check_ok);
+        assert_eq!(
+            drifted.devmap_differing,
+            vec!["custom/skills/devmap/SKILL.md".to_string()]
+        );
+        assert!(drifted.other_differing.is_empty());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn verify_receipt_detects_upgraded_devmap_skill() {
+        let root = scratch("verify-upgraded-devmap");
+        let stale_body = b"---\nname: devmap\ndescription: Old version\n---\nold body\n";
+        let rel = ".cursor/skills/devmap/SKILL.md";
+        let target = root.join(rel);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, stale_body).unwrap();
+        let digest = sha256_hex(stale_body);
+        fs::write(
+            root.join(RECEIPT_REL),
+            json!({"schema": 1, "files": { rel: digest }}).to_string(),
+        )
+        .unwrap();
+
+        let report = verify_receipt(&root).unwrap();
+        assert!(!report.check_ok);
+        assert_eq!(report.devmap_differing, vec![rel.to_string()]);
+        assert!(report.other_differing.is_empty());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn verify_receipt_separates_devmap_and_other_drift() {
+        let root = scratch("verify-mixed");
+        install_devmap_skills(&root, &[".agents/skills"], false, false).unwrap();
+        install_skills(
+            &root,
+            &[".agents/skills"],
+            &[example("security-review", "Domain guidance")],
+            false,
+            false,
+        )
+        .unwrap();
+
+        fs::write(root.join(".agents/skills/devmap-impact/SKILL.md"), "x\n").unwrap();
+        fs::write(root.join(".agents/skills/security-review/SKILL.md"), "y\n").unwrap();
+
+        let report = verify_receipt(&root).unwrap();
+        assert!(!report.check_ok);
+        assert_eq!(
+            report.devmap_differing,
+            vec![".agents/skills/devmap-impact/SKILL.md".to_string()]
+        );
+        assert_eq!(
+            report.other_differing,
+            vec![".agents/skills/security-review/SKILL.md".to_string()]
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn verify_receipt_rejects_corrupt_receipt_invalid_path_and_oversized_file() {
+        let root = scratch("verify-corrupt");
+        fs::write(root.join(RECEIPT_REL), "{broken").unwrap();
+        assert!(verify_receipt(&root).is_err());
+
+        let digest = sha256_hex(b"ok");
+        fs::write(
+            root.join(RECEIPT_REL),
+            json!({"schema": 1, "files": { "../escape/SKILL.md": digest }}).to_string(),
+        )
+        .unwrap();
+        assert!(verify_receipt(&root).is_err());
+
+        let oversized_rel = ".agents/skills/big/SKILL.md";
+        let oversized = root.join(oversized_rel);
+        fs::create_dir_all(oversized.parent().unwrap()).unwrap();
+        fs::File::create(&oversized)
+            .unwrap()
+            .set_len((SKILL_FILE_LIMIT + 1) as u64)
+            .unwrap();
+        fs::write(
+            root.join(RECEIPT_REL),
+            json!({"schema": 1, "files": { oversized_rel: digest }}).to_string(),
+        )
+        .unwrap();
+        assert!(verify_receipt(&root).is_err());
+
+        #[cfg(unix)]
+        {
+            let link_root = scratch("verify-symlink");
+            let outside = link_root.join("outside.md");
+            fs::write(&outside, "secret\n").unwrap();
+            let repo = link_root.join("repo");
+            fs::create_dir_all(repo.join(".agents/skills/sym")).unwrap();
+            std::os::unix::fs::symlink(&outside, repo.join(".agents/skills/sym/SKILL.md")).unwrap();
+            fs::write(
+                repo.join(RECEIPT_REL),
+                json!({"schema": 1, "files": { ".agents/skills/sym/SKILL.md": sha256_hex(b"secret\n") }}).to_string(),
+            )
+            .unwrap();
+            assert!(verify_receipt(&repo).is_err());
+            fs::remove_dir_all(&link_root).ok();
+        }
+
         fs::remove_dir_all(&root).ok();
     }
 }
