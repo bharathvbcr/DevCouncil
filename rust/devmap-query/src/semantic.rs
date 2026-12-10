@@ -28,16 +28,44 @@ use crate::cancel::{Cancel, QueryCancelled};
 /// is one term, not three, because `HTTP` is a word and `H`, `T`, `T`, `P` are
 /// not. Digits attach to the term they sit in, so `utf8` stays whole.
 pub fn tokenize(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut terms: Vec<String> = Vec::new();
+    let mut chars = Vec::new();
     let mut current = String::new();
+    let mut terms = Vec::new();
+    for_each_token(text, &mut chars, &mut current, |term| {
+        terms.push(term.to_string());
+    });
+    terms
+}
+
+/// Core tokenizer shared by [`tokenize`] and [`SemanticIndex`] construction.
+/// Reuses `chars` and `current` scratch buffers across documents to avoid
+/// per-document heap allocations while emitting the exact same lowercase terms
+/// with length > 1 char.
+fn for_each_token(
+    text: &str,
+    chars: &mut Vec<char>,
+    current: &mut String,
+    mut emit: impl FnMut(&str),
+) {
+    chars.clear();
+    chars.extend(text.chars());
+    current.clear();
+
+    let flush = |buf: &mut String, emit: &mut dyn FnMut(&str)| {
+        if !buf.is_empty() {
+            // Single characters are dropped: `a`, `x`, `i` appear everywhere and
+            // separate nothing.
+            if buf.chars().count() > 1 {
+                emit(buf.as_str());
+            }
+            buf.clear();
+        }
+    };
 
     for index in 0..chars.len() {
         let ch = chars[index];
         if !ch.is_alphanumeric() {
-            if !current.is_empty() {
-                terms.push(std::mem::take(&mut current));
-            }
+            flush(current, &mut emit);
             continue;
         }
         let previous_was_upper = index > 0 && chars[index - 1].is_uppercase();
@@ -54,40 +82,27 @@ pub fn tokenize(text: &str) -> Vec<String> {
         let starts_new_word =
             ch.is_uppercase() && !current.is_empty() && (!previous_was_upper || next_is_lower);
         if starts_new_word {
-            terms.push(std::mem::take(&mut current));
+            flush(current, &mut emit);
         }
         current.extend(ch.to_lowercase());
     }
-    if !current.is_empty() {
-        terms.push(current);
-    }
-    // Single characters are dropped: `a`, `x`, `i` appear everywhere and
-    // separate nothing.
-    terms.retain(|term| term.chars().count() > 1);
-    terms
+    flush(current, &mut emit);
 }
 
-/// Sub-linear term frequency: `1 + ln(count)`.
-///
-/// A name that repeats a term twice is not twice as much about it, and raw
-/// counts let a long qualified name dominate on repetition alone.
-fn term_frequencies(terms: &[String]) -> HashMap<&str, f32> {
-    let mut counts: HashMap<&str, u32> = HashMap::new();
-    for term in terms {
-        *counts.entry(term.as_str()).or_default() += 1;
-    }
-    counts
-        .into_iter()
-        .map(|(term, count)| (term, 1.0 + (count as f32).ln()))
-        .collect()
-}
-
-/// A scored corpus of symbol names.
+/// A scored corpus of symbol names (and optionally docstrings), stored in a
+/// compact interned CSR representation so an 87k-symbol corpus occupies ~10 MiB
+/// instead of hundreds of MiB of per-document `HashMap<String, f32>` tables.
 pub struct SemanticIndex {
-    /// Per document, its unit-normalised sparse weight vector.
-    documents: Vec<HashMap<String, f32>>,
-    /// Smoothed inverse document frequency per term.
-    idf: HashMap<String, f32>,
+    /// Interned vocabulary mapping each unique lowercase term to its `u32` ID.
+    vocab: HashMap<String, u32>,
+    /// Smoothed inverse document frequency per term ID (`idf.len() == vocab.len()`).
+    idf: Vec<f32>,
+    /// CSR offsets into `doc_terms` and `doc_weights` (`offsets.len() == num_docs + 1`).
+    offsets: Vec<u32>,
+    /// Interned term IDs, sorted ascending within each document's slice.
+    doc_terms: Vec<u32>,
+    /// Unit-normalised TF-IDF weights parallel to `doc_terms`.
+    doc_weights: Vec<f32>,
 }
 
 impl SemanticIndex {
@@ -101,60 +116,129 @@ impl SemanticIndex {
     /// been answered with a timeout must be able to stop it here rather than
     /// pay for it to finish on a blocking-pool thread nobody is reading.
     pub fn build(texts: &[String], cancel: &Cancel) -> Result<Self, QueryCancelled> {
-        let mut tokenized: Vec<Vec<String>> = Vec::with_capacity(texts.len());
-        for (index, text) in texts.iter().enumerate() {
-            cancel.check_every(index)?;
-            tokenized.push(tokenize(text));
-        }
+        Self::build_from_segments(
+            texts.len(),
+            texts.iter().map(|t| [t.as_str(), "", ""]),
+            cancel,
+        )
+    }
 
-        let mut document_frequency: HashMap<&str, u32> = HashMap::new();
-        for (index, terms) in tokenized.iter().enumerate() {
+    /// Build directly over `(name, qualified_name, docstring)` triples without
+    /// allocating an intermediate `Vec<String>` of concatenated seed texts.
+    /// Produces the exact same index as [`Self::build`] over [`crate::ask::seed_text`].
+    pub fn build_for_symbols(
+        symbols: &[devmap_store::StoredSymbol],
+        cancel: &Cancel,
+    ) -> Result<Self, QueryCancelled> {
+        Self::build_from_segments(
+            symbols.len(),
+            symbols.iter().map(|s| {
+                let doc = s
+                    .docstring
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or("");
+                [s.name.as_str(), s.qualified_name.as_str(), doc]
+            }),
+            cancel,
+        )
+    }
+
+    fn build_from_segments<'a>(
+        num_docs: usize,
+        corpus: impl Iterator<Item = [&'a str; 3]>,
+        cancel: &Cancel,
+    ) -> Result<Self, QueryCancelled> {
+        let mut vocab: HashMap<String, u32> = HashMap::new();
+        let mut df: Vec<u32> = Vec::new();
+        let mut offsets: Vec<u32> = Vec::with_capacity(num_docs + 1);
+        offsets.push(0);
+        let mut doc_terms: Vec<u32> = Vec::with_capacity(num_docs.saturating_mul(8));
+        let mut doc_weights: Vec<f32> = Vec::with_capacity(num_docs.saturating_mul(8));
+
+        let mut chars: Vec<char> = Vec::new();
+        let mut current = String::new();
+        let mut doc_ids: Vec<u32> = Vec::new();
+
+        for (index, segments) in corpus.enumerate() {
             cancel.check_every(index)?;
-            let mut seen: Vec<&str> = terms.iter().map(String::as_str).collect();
-            seen.sort_unstable();
-            seen.dedup();
-            for term in seen {
-                *document_frequency.entry(term).or_default() += 1;
+            doc_ids.clear();
+            for segment in segments {
+                if segment.is_empty() {
+                    continue;
+                }
+                for_each_token(segment, &mut chars, &mut current, |term| {
+                    let id = if let Some(&existing) = vocab.get(term) {
+                        existing
+                    } else {
+                        let next_id = df.len() as u32;
+                        vocab.insert(term.to_string(), next_id);
+                        df.push(0);
+                        next_id
+                    };
+                    doc_ids.push(id);
+                });
             }
+            if !doc_ids.is_empty() {
+                doc_ids.sort_unstable();
+                let mut i = 0;
+                while i < doc_ids.len() {
+                    let term_id = doc_ids[i];
+                    let mut j = i + 1;
+                    while j < doc_ids.len() && doc_ids[j] == term_id {
+                        j += 1;
+                    }
+                    let count = (j - i) as u32;
+                    df[term_id as usize] += 1;
+                    doc_terms.push(term_id);
+                    // Sub-linear term frequency: `1 + ln(count)`.
+                    doc_weights.push(1.0 + (count as f32).ln());
+                    i = j;
+                }
+            }
+            offsets.push(doc_terms.len() as u32);
         }
 
-        let total = tokenized.len() as f32;
+        let total = num_docs as f32;
         // Smoothed, so a term appearing in every document gets a small positive
         // weight rather than exactly zero. An unsmoothed IDF makes a query made
         // entirely of common terms score every document at zero, and a ranking
         // where everything ties is indistinguishable from no ranking at all.
-        let idf: HashMap<String, f32> = document_frequency
-            .iter()
-            .map(|(term, count)| {
-                let value = ((total + 1.0) / (*count as f32 + 1.0)).ln() + 1.0;
-                ((*term).to_string(), value)
-            })
-            .collect();
-
-        let mut documents = Vec::with_capacity(tokenized.len());
-        for (index, terms) in tokenized.iter().enumerate() {
-            cancel.check_every(index)?;
-            documents.push(Self::unit_vector(terms, &idf));
-        }
-
-        Ok(Self { documents, idf })
-    }
-
-    fn unit_vector(terms: &[String], idf: &HashMap<String, f32>) -> HashMap<String, f32> {
-        let mut vector: HashMap<String, f32> = term_frequencies(terms)
+        let idf: Vec<f32> = df
             .into_iter()
-            .map(|(term, tf)| {
-                let weight = tf * idf.get(term).copied().unwrap_or(1.0);
-                (term.to_string(), weight)
-            })
+            .map(|count| ((total + 1.0) / (count as f32 + 1.0)).ln() + 1.0)
             .collect();
-        let norm: f32 = vector.values().map(|w| w * w).sum::<f32>().sqrt();
-        if norm > 0.0 {
-            for weight in vector.values_mut() {
-                *weight /= norm;
+
+        for doc_idx in 0..num_docs {
+            cancel.check_every(doc_idx)?;
+            let start = offsets[doc_idx] as usize;
+            let end = offsets[doc_idx + 1] as usize;
+            let mut norm_sq = 0.0f32;
+            for k in start..end {
+                let term_id = doc_terms[k] as usize;
+                let weight = doc_weights[k] * idf[term_id];
+                doc_weights[k] = weight;
+                norm_sq += weight * weight;
+            }
+            let norm = norm_sq.sqrt();
+            if norm > 0.0 {
+                for weight in &mut doc_weights[start..end] {
+                    *weight /= norm;
+                }
             }
         }
-        vector
+
+        doc_terms.shrink_to_fit();
+        doc_weights.shrink_to_fit();
+
+        Ok(Self {
+            vocab,
+            idf,
+            offsets,
+            doc_terms,
+            doc_weights,
+        })
     }
 
     /// Cosine similarity of `query` against every document, as
@@ -179,16 +263,57 @@ impl SemanticIndex {
         if terms.is_empty() {
             return Ok(Vec::new());
         }
-        let query_vector = Self::unit_vector(terms, &self.idf);
+        let mut counts: HashMap<&str, u32> = HashMap::new();
+        for term in terms {
+            *counts.entry(term.as_str()).or_default() += 1;
+        }
+        let mut query_vector: Vec<(u32, f32)> = Vec::with_capacity(counts.len());
+        let mut norm_sq = 0.0f32;
+        for (term, count) in counts {
+            let tf = 1.0 + (count as f32).ln();
+            if let Some(&term_id) = self.vocab.get(term) {
+                let weight = tf * self.idf[term_id as usize];
+                norm_sq += weight * weight;
+                query_vector.push((term_id, weight));
+            } else {
+                // Unseen query terms still contribute `tf * 1.0` to the query
+                // norm, preserving exact cosine similarity with the previous
+                // HashMap implementation.
+                norm_sq += tf * tf;
+            }
+        }
+        if query_vector.is_empty() {
+            return Ok(Vec::new());
+        }
+        let norm = norm_sq.sqrt();
+        if norm > 0.0 {
+            for (_, weight) in &mut query_vector {
+                *weight /= norm;
+            }
+        }
+        query_vector.sort_unstable_by_key(|&(term_id, _)| term_id);
+        let q_min = query_vector[0].0;
+        let q_max = query_vector[query_vector.len() - 1].0;
+
+        let num_docs = self.offsets.len().saturating_sub(1);
         let mut scored: Vec<(usize, f32)> = Vec::new();
-        for (index, document) in self.documents.iter().enumerate() {
+        for index in 0..num_docs {
             cancel.check_every(index)?;
-            // Iterate the smaller side; a query has a handful of terms and a
-            // document rarely more.
-            let score: f32 = query_vector
-                .iter()
-                .filter_map(|(term, weight)| document.get(term).map(|w| w * weight))
-                .sum();
+            let start = self.offsets[index] as usize;
+            let end = self.offsets[index + 1] as usize;
+            if start == end {
+                continue;
+            }
+            let d_terms = &self.doc_terms[start..end];
+            if q_min > d_terms[d_terms.len() - 1] || q_max < d_terms[0] {
+                continue;
+            }
+            let mut score = 0.0f32;
+            for &(q_id, q_weight) in &query_vector {
+                if let Ok(pos) = d_terms.binary_search(&q_id) {
+                    score += self.doc_weights[start + pos] * q_weight;
+                }
+            }
             if score > 0.0 {
                 scored.push((index, score));
             }
@@ -233,14 +358,22 @@ impl SemanticIndex {
         }
         let (present, absent): (Vec<&String>, Vec<&String>) = terms
             .iter()
-            .partition(|term| self.idf.contains_key(term.as_str()));
+            .partition(|term| self.vocab.contains_key(term.as_str()));
+        let present_ids: Vec<u32> = present
+            .iter()
+            .filter_map(|term| self.vocab.get(term.as_str()).copied())
+            .collect();
+        let num_docs = self.offsets.len().saturating_sub(1);
         let best = hits
             .iter()
-            .filter_map(|&index| self.documents.get(index))
-            .map(|document| {
-                present
+            .filter(|&&index| index < num_docs)
+            .map(|&index| {
+                let start = self.offsets[index] as usize;
+                let end = self.offsets[index + 1] as usize;
+                let d_terms = &self.doc_terms[start..end];
+                present_ids
                     .iter()
-                    .filter(|term| document.contains_key(term.as_str()))
+                    .filter(|id| d_terms.binary_search(id).is_ok())
                     .count()
             })
             .max()
@@ -397,6 +530,76 @@ mod tests {
             assert!(
                 (0.0..=1.0001).contains(&score),
                 "cosine similarity out of range: {score}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_for_symbols_matches_seed_text_build_and_coverage_note() {
+        let symbols = vec![
+            devmap_store::StoredSymbol {
+                name: "computeFreshness".into(),
+                qualified_name: "src/cache.rs::computeFreshness".into(),
+                kind: "Function".into(),
+                path: "src/cache.rs".into(),
+                span_start: 0,
+                span_end: 10,
+                is_exported: true,
+                content_hash: 1,
+                docstring: Some("  Recomputes stale cache entries on demand.  ".into()),
+            },
+            devmap_store::StoredSymbol {
+                name: "evictExpired".into(),
+                qualified_name: "src/cache.rs::evictExpired".into(),
+                kind: "Function".into(),
+                path: "src/cache.rs".into(),
+                span_start: 11,
+                span_end: 20,
+                is_exported: false,
+                content_hash: 1,
+                docstring: Some("   ".into()),
+            },
+            devmap_store::StoredSymbol {
+                name: "parseHTTPResponse".into(),
+                qualified_name: "src/http.rs::parseHTTPResponse".into(),
+                kind: "Function".into(),
+                path: "src/http.rs".into(),
+                span_start: 0,
+                span_end: 15,
+                is_exported: true,
+                content_hash: 2,
+                docstring: None,
+            },
+        ];
+        let seed_texts: Vec<String> = symbols
+            .iter()
+            .map(|s| crate::ask::seed_text(&s.name, &s.qualified_name, s.docstring.as_deref()))
+            .collect();
+
+        let from_texts = SemanticIndex::build(&seed_texts, &Cancel::new()).unwrap();
+        let from_symbols = SemanticIndex::build_for_symbols(&symbols, &Cancel::new()).unwrap();
+
+        for query in [
+            "stale cache entries",
+            "stale cache nonexistentterm",
+            "http response parser",
+            "completely absent words",
+        ] {
+            let a = from_texts.score(query, &Cancel::new()).unwrap();
+            let b = from_symbols.score(query, &Cancel::new()).unwrap();
+            assert_eq!(a.len(), b.len(), "result count mismatch for {query:?}");
+            for ((ia, sa), (ib, sb)) in a.iter().zip(b.iter()) {
+                assert_eq!(ia, ib, "rank order mismatch for {query:?}");
+                assert!(
+                    (sa - sb).abs() < 1e-6,
+                    "score mismatch for {query:?}: {sa} vs {sb}"
+                );
+            }
+            let head: Vec<usize> = a.iter().map(|(i, _)| *i).collect();
+            assert_eq!(
+                from_texts.coverage_note(query, &head),
+                from_symbols.coverage_note(query, &head),
+                "coverage_note mismatch for {query:?}"
             );
         }
     }

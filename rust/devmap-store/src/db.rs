@@ -797,6 +797,10 @@ pub struct Store {
     /// The index is unfiltered; `min_confidence` is applied per request against
     /// the same rounding rule the SQL used, so the answer is unchanged.
     edge_index: Mutex<Option<(u32, std::sync::Arc<GenerationEdges>)>>,
+    /// Generation-scoped semantic index (owned by `devmap-query`), keyed by
+    /// `generation_id` so a build that commits a new generation replaces it
+    /// automatically and memory stays bounded to a single generation.
+    semantic_index: Mutex<Option<(u32, std::sync::Arc<dyn std::any::Any + Send + Sync>)>>,
     /// `(generation, node_count, edge_count)` for the generation last asked
     /// about.
     ///
@@ -1549,6 +1553,8 @@ pub struct StoredSymbol {
     pub is_exported: bool,
     /// Source identity from the same generation as the symbol row.
     pub content_hash: u64,
+    /// Trimmed non-empty docstring persisted on `payload_nodes`, if any.
+    pub docstring: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2415,6 +2421,7 @@ fn stored_symbol_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredSym
         span_end,
         is_exported: row.get::<_, i64>(6)? != 0,
         content_hash: row.get::<_, i64>(7)? as u64,
+        docstring: row.get(8)?,
     })
 }
 
@@ -2952,6 +2959,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "body_exact",
             "body_structural",
             "body_nodes",
+            "docstring",
         ],
     ),
     (

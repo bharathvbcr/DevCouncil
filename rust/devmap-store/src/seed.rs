@@ -910,6 +910,25 @@ pub fn strip_staged_literals(staged: &Path) -> Result<()> {
                 upd.execute(rusqlite::params![compressed, digest, payload_id])?;
             }
         }
+        let has_payload_nodes: i64 = tx.query_row(
+            "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'payload_nodes'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_payload_nodes > 0 {
+            let has_docstring = tx
+                .prepare("PRAGMA table_info(payload_nodes)")?
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+                .iter()
+                .any(|col| col == "docstring");
+            if has_docstring {
+                tx.execute(
+                    "UPDATE payload_nodes SET docstring = NULL WHERE docstring IS NOT NULL",
+                    [],
+                )?;
+            }
+        }
         tx.commit()?;
 
         let target = vacuumed

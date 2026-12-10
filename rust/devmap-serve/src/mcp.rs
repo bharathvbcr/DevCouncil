@@ -4027,6 +4027,16 @@ async fn recover_from_full_text_damage(
 type DispatchOutcome =
     Result<Result<anyhow::Result<Value>, tokio::task::JoinError>, tokio::time::error::Elapsed>;
 
+/// Maximum concurrent heavy MCP query dispatches on the blocking worker pool.
+/// Bounding concurrency caps peak thread count and per-thread allocator arenas
+/// in long-lived MCP server processes.
+const MCP_DISPATCH_CONCURRENCY: usize = 4;
+
+fn mcp_dispatch_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MCP_DISPATCH_CONCURRENCY)))
+}
+
 /// Run one request on the blocking pool under `budget`.
 ///
 /// The cancel flag is what stops the traversal when the budget runs out;
@@ -4038,12 +4048,24 @@ async fn run_dispatch(
     cancel: &devmap_query::Cancel,
     budget: Duration,
 ) -> DispatchOutcome {
+    let deadline = tokio::time::Instant::now() + budget;
+    let permit = match tokio::time::timeout_at(
+        deadline,
+        Arc::clone(mcp_dispatch_semaphore()).acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => return Ok(Ok(Err(anyhow::anyhow!("MCP dispatch pool closed")))),
+        Err(elapsed) => return Err(elapsed),
+    };
     let worker_cancel = cancel.clone();
     let unapplied = crate::protocol::UnappliedEdits::default();
     let handle = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         dispatch_with_stacked_overlay(&engine, &attr_root, request, &worker_cancel, &unapplied)
     });
-    tokio::time::timeout(budget, handle).await
+    tokio::time::timeout_at(deadline, handle).await
 }
 
 fn dispatch_with_stacked_overlay(

@@ -2500,6 +2500,12 @@ impl StackedStore {
                     span_end: s.span.end_byte,
                     is_exported: s.is_exported,
                     content_hash: ext.content_hash,
+                    docstring: s
+                        .docstring
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_string),
                 })
                 .collect());
         }
@@ -2519,6 +2525,12 @@ impl StackedStore {
                 span_end: s.span.end_byte,
                 is_exported: s.is_exported,
                 content_hash: ext.content_hash,
+                docstring: s
+                    .docstring
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_string),
             })
             .collect())
     }
@@ -2787,6 +2799,12 @@ impl StackedStore {
                         span_end: sym.span.end_byte,
                         is_exported: sym.is_exported,
                         content_hash: ext.content_hash,
+                        docstring: sym
+                            .docstring
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|text| !text.is_empty())
+                            .map(str::to_string),
                     });
                 }
             }
