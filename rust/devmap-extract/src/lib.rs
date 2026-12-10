@@ -489,6 +489,33 @@ pub fn source_identity_bytes(bytes: &[u8]) -> u64 {
     fold_length(fnv1a64(bytes), bytes.len() as u64)
 }
 
+/// Streaming equivalent of [`source_identity_bytes`]: updates FNV-1a 64 across
+/// chunks from `reader` and applies [`fold_length`] at EOF without buffering
+/// the whole file in memory.
+pub fn source_identity_reader<R: std::io::Read>(mut reader: R) -> std::io::Result<u64> {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    const CHUNK_SIZE: usize = 16 * 1024;
+
+    let mut hash = FNV_OFFSET_BASIS;
+    let mut len: u64 = 0;
+    let mut buffer = [0u8; CHUNK_SIZE];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                for &byte in &buffer[..read] {
+                    hash = (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+                }
+                len = len.wrapping_add(read as u64);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(fold_length(hash, len))
+}
+
 /// [`source_identity_bytes`] over the UTF-8 bytes of `source`.
 pub fn source_identity(source: &str) -> u64 {
     source_identity_bytes(source.as_bytes())
@@ -3602,5 +3629,49 @@ mod ignore_walk_stability_tests {
         assert!(settled(true)(&verdict("ignored.py")));
         assert!(settled(false)(&verdict("agent.py")));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_identity_reader_matches_source_identity_bytes() {
+        use std::io::{self, Read};
+
+        struct ChunkedInterruptedReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            step: usize,
+            interrupted_once: bool,
+        }
+
+        impl Read for ChunkedInterruptedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.interrupted_once && self.pos > 0 {
+                    self.interrupted_once = true;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "retry"));
+                }
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let n = self.step.min(buf.len()).min(self.data.len() - self.pos);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let large: Vec<u8> = (0..(40 * 1024)).map(|i| (i % 251) as u8).collect();
+        for sample in [b"".as_slice(), b"def alpha():\n    return 1\n", &large] {
+            let expected = super::source_identity_bytes(sample);
+            let streamed = super::source_identity_reader(sample).unwrap();
+            assert_eq!(streamed, expected);
+
+            let chunked = super::source_identity_reader(ChunkedInterruptedReader {
+                data: sample,
+                pos: 0,
+                step: 7,
+                interrupted_once: false,
+            })
+            .unwrap();
+            assert_eq!(chunked, expected);
+        }
     }
 }

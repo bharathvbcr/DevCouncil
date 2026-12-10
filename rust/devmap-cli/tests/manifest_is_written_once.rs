@@ -155,7 +155,7 @@ fn one_invocation_writes_the_artifacts_and_reports_the_store() {
     assert_eq!(
         map["content_fingerprint"]
             .as_str()
-            .map(|value| value.starts_with("c2:")),
+            .map(|value| value.starts_with("c3:")),
         Some(true),
         "content_fingerprint must be stamped: {}",
         map["content_fingerprint"]
