@@ -106,6 +106,22 @@ const GateDiffCoverage = "diff_coverage"
 // finding's gate field.
 const GateSubstance = "substance"
 
+// OwnedGates returns the canonical list of rigor gates owned by dcverify.
+// Callers use this when reporting that the verifier did not run, so degradation
+// messages name every gate owned by the binary rather than a drifting local copy.
+func OwnedGates() []string {
+	return []string{
+		GateSecretScan,
+		GateStubDetection,
+		GateDiffCoverage,
+		GateRunnerHijack,
+		GateLeanTCB,
+		GateAssertFreeTest,
+		GateSkippedTest,
+		GateSubstance,
+	}
+}
+
 // The severities a finding may carry, spelled by dc-verify's Severity enum.
 // Anything else is refused: Go would decode an unknown string without
 // complaint, and the caller's "is this blocking" test would then answer false
@@ -151,6 +167,10 @@ const (
 	// allocate the whole thing before anyone looks.
 	maxOutput = 16 << 20
 
+	// maxHealthOutput bounds the health probe reply, which is a single small
+	// JSON object identifying the binary and its schema version.
+	maxHealthOutput = 64 << 10
+
 	// maxStderr bounds the diagnostic half. It exists to make a failure
 	// reportable, not to capture a log.
 	maxStderr = 64 << 10
@@ -170,6 +190,11 @@ type Client struct {
 	Root string
 	// Timeout bounds one invocation. Zero means defaultTimeout.
 	Timeout time.Duration
+	// Env specifies the environment of the verifier subprocess. When nil, the
+	// child inherits the current process environment (os/exec default). Callers
+	// that withhold provider credentials (e.g. via childenv.Inherit()) set this
+	// explicitly.
+	Env []string
 
 	// maxOutput and maxStderr bound what one invocation may hand back, in
 	// bytes. They are fields rather than the constants they shadow so a test
@@ -228,6 +253,9 @@ type Request struct {
 	// coverage gate does not run — see Coverage.Measured for why that is not
 	// the same as a diff with no coverage gaps.
 	CoveragePath string
+	// Timeout optionally overrides Client.Timeout and effectiveTimeout for this
+	// single Check invocation when positive.
+	Timeout time.Duration
 }
 
 // Finding is one rigor finding: a gate, where it fired, and what it saw.
@@ -519,6 +547,10 @@ func (r *Result) GatesRun() []string {
 // finding list.
 var ErrNoBinary = errors.New("no dcverify binary configured")
 
+// ErrTimeout is wrapped by errors returned when a verifier invocation exceeds
+// its deadline, so callers can distinguish timeouts via errors.Is.
+var ErrTimeout = errors.New("verifier timed out")
+
 // Check runs the rigor gates over one diff.
 //
 // Every error here names a fault, and none of them is reachable by a diff that
@@ -544,7 +576,7 @@ func (c *Client) Check(ctx context.Context, req Request) (*Result, error) {
 	}
 
 	var wire wireResult
-	if err := c.run(ctx, args, req.Diff, &wire); err != nil {
+	if err := c.run(ctx, req.Timeout, c.outputBound(), args, req.Diff, &wire); err != nil {
 		return nil, err
 	}
 	out := &Result{
@@ -604,8 +636,13 @@ func encodePlanned(planned []string) (string, error) {
 // Both operations go through it so the bound, the caps, the group isolation
 // and — most of all — the refusal to read a reply as an answer unless it says
 // ok cannot be present at one call site and missing at the other.
-func (c *Client) run(ctx context.Context, args []string, stdin string, out any) error {
-	timeout := c.effectiveTimeout()
+func (c *Client) run(ctx context.Context, timeout time.Duration, outputLimit int, args []string, stdin string, out any) error {
+	if timeout <= 0 {
+		timeout = c.effectiveTimeout()
+	}
+	if outputLimit <= 0 {
+		outputLimit = c.outputBound()
+	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -614,29 +651,44 @@ func (c *Client) run(ctx context.Context, args []string, stdin string, out any) 
 	// flag *values*. None of them is a command, and none reaches here from a
 	// model.
 	cmd := exec.CommandContext(ctx, c.Binary, args...)
+	if c.Env != nil {
+		cmd.Env = c.Env
+	}
 	// See proc.ConfigureGroup. The verifier spawns nothing today, which is
 	// exactly the argument that was made at the boundaries where a grandchild
 	// later appeared and held the pipe open past the deadline.
 	proc.ConfigureGroup(cmd)
 	cmd.Stdin = strings.NewReader(stdin)
-	stdout := &proc.CappedBuffer{Limit: c.outputBound()}
+	stdout := &proc.CappedBuffer{Limit: outputLimit}
 	stderr := &proc.CappedBuffer{Limit: c.stderrBound()}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.WaitDelay = waitDelay
 
-	runErr, timedOut := proc.RunBounded(ctx, cmd.Run)
+	runErr, timedOut := proc.RunBounded(ctx, func() error {
+		err := cmd.Run()
+		// Reap the process group on clean or failed exit as well as on timeout,
+		// so a child that backgrounds a descendant before exiting cannot leave
+		// it behind.
+		if cmd.Process != nil {
+			proc.KillGroup(cmd.Process.Pid)
+		}
+		return err
+	})
 	if timedOut {
 		// RunBounded abandons the goroutine on a deadline, so the buffers may
 		// still be written. Nothing below reads them on this path.
-		return fmt.Errorf("verifier timed out after %s", timeout)
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("%w after %s", ErrTimeout, timeout)
+		}
+		return fmt.Errorf("verifier canceled: %w", ctx.Err())
 	}
 	if stdout.Overflowed() {
 		// Refused rather than decoded from the prefix. A truncated reply can
 		// still be valid JSON — the findings array simply ends early — and
 		// accepting it would report a capped sample of the gates' findings as
 		// everything they found.
-		return fmt.Errorf("verifier produced more than %d bytes", c.outputBound())
+		return fmt.Errorf("verifier produced more than %d bytes", outputLimit)
 	}
 
 	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), out); err != nil {
@@ -864,11 +916,12 @@ func (c *Client) Available(ctx context.Context) error {
 	if c == nil || c.Binary == "" {
 		return ErrNoBinary
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-
 	var health healthReply
-	if err := c.run(ctx, []string{"health"}, "", &health); err != nil {
+	limit := c.outputBound()
+	if limit > maxHealthOutput {
+		limit = maxHealthOutput
+	}
+	if err := c.run(ctx, 10*time.Second, limit, []string{"health"}, "", &health); err != nil {
 		return err
 	}
 	if health.Verifier != identity {

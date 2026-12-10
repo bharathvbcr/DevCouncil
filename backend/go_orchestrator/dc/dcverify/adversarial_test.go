@@ -676,3 +676,93 @@ func TestLeanKernelTimeoutMillisStayInsideTheContract(t *testing.T) {
 		}
 	}
 }
+
+func TestClientEnvAppliesWhenNonNilAndInheritsWhenNil(t *testing.T) {
+	t.Setenv("DCVERIFY_TEST_SECRET", "top-secret-value")
+	dump := filepath.Join(t.TempDir(), "env.txt")
+	bin := fake(t, "#!/bin/sh\ncat >/dev/null\nenv > '"+dump+"'\necho '"+cleanReply+"'\n")
+
+	// With Env set, only the supplied variables reach the child.
+	stripped := New(bin, t.TempDir())
+	stripped.Timeout = 5 * time.Second
+	stripped.Env = []string{"DCVERIFY_TEST_ALLOWED=yes"}
+	if _, err := stripped.Check(context.Background(), Request{Diff: oneFileDiff}); err != nil {
+		t.Fatalf("Check with custom Env: %v", err)
+	}
+	seen, err := os.ReadFile(dump)
+	if err != nil {
+		t.Fatalf("read env dump: %v", err)
+	}
+	if strings.Contains(string(seen), "top-secret-value") {
+		t.Errorf("custom Env leaked parent secret into child env:\n%s", seen)
+	}
+	if !strings.Contains(string(seen), "DCVERIFY_TEST_ALLOWED=yes") {
+		t.Errorf("custom Env did not pass DCVERIFY_TEST_ALLOWED:\n%s", seen)
+	}
+
+	// With Env nil, default inheritance applies.
+	inherited := New(bin, t.TempDir())
+	inherited.Timeout = 5 * time.Second
+	if _, err := inherited.Check(context.Background(), Request{Diff: oneFileDiff}); err != nil {
+		t.Fatalf("Check with nil Env: %v", err)
+	}
+	seen, err = os.ReadFile(dump)
+	if err != nil {
+		t.Fatalf("read env dump: %v", err)
+	}
+	if !strings.Contains(string(seen), "DCVERIFY_TEST_SECRET=top-secret-value") {
+		t.Errorf("nil Env did not inherit parent environment:\n%s", seen)
+	}
+}
+
+func TestRequestTimeoutOverridesClientTimeoutAndWrapsErrTimeout(t *testing.T) {
+	client := New(fake(t, "#!/bin/sh\nexec sleep 300\n"), t.TempDir())
+	client.Timeout = 30 * time.Second
+
+	start := time.Now()
+	result, err := client.Check(context.Background(), Request{
+		Diff:    oneFileDiff,
+		Timeout: 200 * time.Millisecond,
+	})
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatalf("expected timeout error, got result: %+v", result)
+	}
+	if !errors.Is(err, ErrTimeout) {
+		t.Errorf("err = %v, want errors.Is(err, ErrTimeout)", err)
+	}
+	if !strings.Contains(err.Error(), "200ms") {
+		t.Errorf("err = %q, want it to name the 200ms request override", err)
+	}
+	if elapsed > 10*time.Second {
+		t.Errorf("took %s; Request.Timeout did not override Client.Timeout", elapsed)
+	}
+}
+
+func TestOwnedGatesListsAllEightCanonicalGatesAndReturnsFreshSlice(t *testing.T) {
+	want := []string{
+		GateSecretScan,
+		GateStubDetection,
+		GateDiffCoverage,
+		GateRunnerHijack,
+		GateLeanTCB,
+		GateAssertFreeTest,
+		GateSkippedTest,
+		GateSubstance,
+	}
+	got := OwnedGates()
+	if len(got) != len(want) {
+		t.Fatalf("OwnedGates() = %v (len %d), want %v (len %d)", got, len(got), want, len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("OwnedGates()[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+	// Mutating the returned slice must not affect subsequent calls.
+	got[0] = "mutated"
+	if again := OwnedGates(); again[0] != GateSecretScan {
+		t.Errorf("mutating OwnedGates() leaked into next call: %v", again)
+	}
+}
