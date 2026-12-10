@@ -198,3 +198,74 @@ func TestIntegrateDevmapCommandFlagIsValidated(t *testing.T) {
 		t.Fatalf("a refused flag wrote into the repository: %v", entries)
 	}
 }
+
+func TestDoctorReportsCodexIntegrationDriftParseErrorAndRefusal(t *testing.T) {
+	_, repo := integrateEnv(t)
+	if code, stdout, stderr := runDispatch(t, "integrate", "codex", "--apply", "--project-root", repo,
+		"--devmap-command", testDevmapCommand); code != 0 {
+		t.Fatalf("apply codex: exit %d\nstdout=%s\nstderr=%s", code, stdout, stderr)
+	}
+
+	codexConfig := filepath.Join(repo, ".codex", "config.toml")
+	installed, err := os.ReadFile(codexConfig)
+	if err != nil {
+		t.Fatalf("read %s: %v", codexConfig, err)
+	}
+
+	// Clean Codex registration produces no codex integration problems.
+	_, stdout, stderr := runDispatch(t, "doctor", "--json", "--project-root", repo)
+	if strings.Contains(stdout, "codex integration:") {
+		t.Fatalf("healthy codex integration reported a problem:\nstdout=%s\nstderr=%s", stdout, stderr)
+	}
+
+	// 1. Drifted `[mcp_servers.devcouncil]` (wrong command) is reported without modifying the file.
+	drifted := strings.Replace(string(installed), "args = [\"mcp\"]", "args = [\"stale\"]", 1)
+	if drifted == string(installed) {
+		t.Fatalf("could not construct drifted config from:\n%s", installed)
+	}
+	if err := os.WriteFile(codexConfig, []byte(drifted), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr := runDispatch(t, "doctor", "--json", "--project-root", repo)
+	if code != 1 {
+		t.Fatalf("doctor on drifted codex config: exit %d, want 1\nstdout=%s\nstderr=%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "codex integration:") || !strings.Contains(stdout, "drifted") {
+		t.Fatalf("doctor did not report codex drift:\nstdout=%s\nstderr=%s", stdout, stderr)
+	}
+	if got, _ := os.ReadFile(codexConfig); string(got) != drifted {
+		t.Fatalf("doctor modified drifted %s", codexConfig)
+	}
+
+	// 2. Broken TOML (parse error) is reported without modifying the file.
+	broken := "this is = = not toml\n"
+	if err := os.WriteFile(codexConfig, []byte(broken), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr = runDispatch(t, "doctor", "--json", "--project-root", repo)
+	if code != 1 {
+		t.Fatalf("doctor on broken codex config: exit %d, want 1\nstdout=%s\nstderr=%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "codex integration:") || !strings.Contains(stdout, "not TOML") {
+		t.Fatalf("doctor did not report codex TOML parse error:\nstdout=%s\nstderr=%s", stdout, stderr)
+	}
+	if got, _ := os.ReadFile(codexConfig); string(got) != broken {
+		t.Fatalf("doctor modified broken %s", codexConfig)
+	}
+
+	// 3. Uneditable inline table layout refusal is reported without modifying the file.
+	inlineRefusal := "mcp_servers = { devcouncil = { command = \"/old/devcouncil\", args = [\"mcp\"] } }\n"
+	if err := os.WriteFile(codexConfig, []byte(inlineRefusal), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr = runDispatch(t, "doctor", "--json", "--project-root", repo)
+	if code != 1 {
+		t.Fatalf("doctor on inline-table codex config: exit %d, want 1\nstdout=%s\nstderr=%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "codex integration:") || !strings.Contains(stdout, "edit it by hand") {
+		t.Fatalf("doctor did not report codex layout refusal:\nstdout=%s\nstderr=%s", stdout, stderr)
+	}
+	if got, _ := os.ReadFile(codexConfig); string(got) != inlineRefusal {
+		t.Fatalf("doctor modified refused %s", codexConfig)
+	}
+}
