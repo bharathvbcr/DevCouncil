@@ -107,6 +107,7 @@ mod integrate;
 mod interrupt;
 mod output;
 mod presentation;
+mod process_inspect;
 mod progress;
 mod reporter;
 mod session;
@@ -260,6 +261,7 @@ fn on_command_stack<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
+    devmap_serve::mcp::set_build_id(env!("DEVMAP_BUILD_ID"));
     // Held to the end of `main`: a detached hook build on Windows removes its
     // coalescing lock when it finishes (see `hook::spawn_detached_with_cleanup`).
     let _owned_lock = hook::OwnedLock::from_env();

@@ -86,7 +86,11 @@ func (s *Server) negotiate(asked string) (revision string, ok bool) {
 }
 
 func serverInfo() map[string]any {
-	return map[string]any{"name": "devcouncil", "version": version.Version}
+	return map[string]any{
+		"name":    "devcouncil",
+		"version": version.Version,
+		"buildId": version.BuildID(),
+	}
 }
 
 // eraOf reads the era off a request. A request carrying `_meta` with a
