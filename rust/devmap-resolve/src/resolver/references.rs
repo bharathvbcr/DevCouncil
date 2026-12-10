@@ -1657,7 +1657,7 @@ impl Resolver {
         // `+ 1` because `crate::a::b` probes `src/a/b.rs`, which has one more
         // path component than the specifier has segments. Deliberately
         // generous: this must never cut a rung that could have matched.
-        let ceiling = self.max_indexed_path_depth.saturating_add(1);
+        let ceiling = self.max_indexed_path_depth.get().saturating_add(1);
         if parts.len() > ceiling {
             parts.truncate(ceiling);
         }

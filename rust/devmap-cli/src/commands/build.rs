@@ -900,31 +900,20 @@ fn run_build(
         None
     };
 
-    // `affected` narrows what this generation *writes*. Analysis still
-    // receives every edge. Handing it only the files just resolved is the
-    // measured failure: one edited file produced 433 dead-code candidates
-    // instead of 14, because liveness and community detection are global.
+    // Index every file before validating the per-file reuse cache so each
+    // cached blob's recorded `(bucket_id, fingerprint)` index dependencies can
+    // be checked against the current build's resolver indexes.
     //
-    // Files outside the closure are reused from the pre-pass cache when
-    // their content hash matches, and only while the cache's generation.json
-    // binding names the store's latest generation row (a drain, or a replaced
-    // store, unbinds it; no binding resolves every file). The post-pass
-    // (package membership, inert values) runs again on the union, so a reused
-    // file is not a stale edge list. A miss, a corrupt blob, a budget that the
-    // reused files were not charged against, or a previous generation that was
-    // itself capped, resolves the file. The unchanged tick returned above and
-    // does not read or write this cache.
-    // K4: `--full` writes a full generation. An empty affected set *is*
-    // the full-rewrite signal to the store, so the closure — whose only
-    // job is to narrow the write — is not computed at all.
-    let affected = if *full {
-        None
-    } else {
-        progress.timed("affected:closure", || {
-            affected_closure(&store, &extractions)
-        })?
-    };
-
+    // A cached file is reused only when its `content_hash` AND every recorded
+    // index-bucket fingerprint match the current build, and only while the
+    // cache's `generation.json` binding names the store's latest generation row
+    // (a drain, or a replaced store, unbinds it; no binding resolves every
+    // file). The post-pass (package membership, inert values) runs again on
+    // the union, so analysis always receives every edge. A miss, a corrupt
+    // blob, an invalidated index dependency, a budget that the reused files
+    // were not charged against, or a previous generation that was itself
+    // capped, resolves the file. The unchanged tick returned above and does
+    // not read or write this cache.
     let mut resolver = Resolver::new();
     progress.timed("resolver:index", || {
         resolver.index_project_manifests(&manifests);
@@ -936,6 +925,13 @@ fn run_build(
         ));
         Ok::<(), !>(())
     })?;
+    let change_state = if *full {
+        None
+    } else {
+        Some(progress.timed("affected:changes", || {
+            changed_file_state(&store, &extractions)
+        })?)
+    };
     progress.stage(
         2,
         format_args!("resolving {}", progress::count(extractions.len(), "file")),
@@ -947,8 +943,9 @@ fn run_build(
     let mut loaded = load_resolution_reuse(
         path,
         &store,
+        &resolver,
         &extractions,
-        affected.as_ref(),
+        change_state.as_ref(),
         *full,
         *lsp,
         disabled_rung,
@@ -1053,17 +1050,29 @@ fn run_build(
         analysis.qualify(&reason);
     }
 
+    let narrowed_affected: Vec<String> = if !*full
+        && !full_resolve
+        && change_state
+            .as_ref()
+            .is_some_and(|state| state.can_narrow_write)
+        && !produced.is_empty()
+        && produced.len() * 2 < extractions.len()
+    {
+        produced.keys().cloned().collect()
+    } else {
+        Vec::new()
+    };
     let opts = GenerationWriteOpts {
-        affected_paths: match (&affected, split_csv(affected_flag)) {
+        affected_paths: match split_csv(affected_flag) {
             // `--full` overrides both: an empty list is the
             // full-rewrite signal and must not be narrowed by a stale
             // `--affected` from the caller.
             _ if *full => Vec::new(),
-            // An explicit --affected list wins; otherwise use the
-            // computed closure. Empty means a full rewrite.
-            (_, explicit) if !explicit.is_empty() => explicit,
-            (Some(set), _) => set.iter().cloned().collect(),
-            (None, _) => Vec::new(),
+            // An explicit --affected list wins; otherwise narrow the store
+            // write to the files that changed content hashes or failed reuse
+            // validation. Empty means a full rewrite.
+            explicit if !explicit.is_empty() => explicit,
+            _ => narrowed_affected,
         },
         deleted_paths: split_csv(deleted),
         // Canonical, so a query process resolves node paths against a
@@ -1707,8 +1716,9 @@ fn previous_resolution_disabled_rung(status: &devmap_analyze::AnalysisStatus) ->
 fn load_resolution_reuse(
     repo: &std::path::Path,
     store: &Store,
+    resolver: &Resolver,
     extractions: &[devmap_extract::model::Extraction],
-    affected: Option<&std::collections::BTreeSet<String>>,
+    change_state: Option<&ChangedFileState>,
     full: bool,
     lsp: bool,
     disabled_rung: bool,
@@ -1719,10 +1729,9 @@ fn load_resolution_reuse(
         usage: None,
         diagnostics: Vec::new(),
     };
-    // `--full`, `--lsp`, a cold build, and an empty closure all resolve
-    // every file. The empty closure is not the unchanged tick: that one
-    // returned before resolve and must not touch this directory.
-    let Some(affected) = affected.filter(|set| !set.is_empty() && !full && !lsp) else {
+    // `--full`, `--lsp`, a cold build, and an extractor-upgrade build all
+    // resolve every file.
+    let Some(state) = change_state.filter(|state| state.can_reuse && !full && !lsp) else {
         return Ok(loaded);
     };
     if disabled_rung {
@@ -1787,12 +1796,14 @@ fn load_resolution_reuse(
     }
     loaded.usage = Some(receipt.usage);
     for extraction in extractions {
-        if affected.contains(&extraction.file_path) {
+        if state.changed.contains(&extraction.file_path) {
             continue;
         }
         match read_reuse_blob(&dir, &extraction.file_path, extraction.content_hash) {
             Ok(file) => {
-                loaded.files.insert(extraction.file_path.clone(), file);
+                if resolver.dependencies_match(&file.index_deps) {
+                    loaded.files.insert(extraction.file_path.clone(), file);
+                }
             }
             Err(error) => loaded.diagnostics.push(format!(
                 "resolution reuse: {} is a miss: {error}",
@@ -2164,52 +2175,43 @@ fn split_csv(raw: &Option<String>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Suggested source-file write set, or `None` for a full generation write.
-///
-/// Resolution reads two global maps — the symbol index and the type/method
-/// index — and both are keyed by symbol *name*. A source file's edges can
-/// change if its own content changed, or if a name it mentions was defined or
-/// removed elsewhere. The closure is the changed files plus every file
-/// mentioning such a name.
-///
-/// A resolution input is the exception. `tsconfig` `paths`, a `go.mod`
-/// replace, and the other manifests [`devmap_extract::is_resolution_input_name`]
-/// names change where importers bind without changing a symbol name and
-/// without changing the importer's bytes. Reusing those files would keep the
-/// old edge. Any such change is a full write.
-///
-/// Analysis always receives every edge. This set narrows the store write and
-/// which files are resolved again. A file outside it is reused when its
-/// content hash matches a cached pre-pass resolution. The store still checks
-/// content and row digests before carrying a row forward.
-///
-/// Returns `None` (meaning "write everything") whenever the cheap, safe
-/// answer is unavailable: no previous generation, a file added or deleted, or
-/// a closure so large that narrowing it saves nothing. Falling back to a full
-/// write is always correct; the danger is only ever narrowing too far.
-fn affected_closure(
+/// Comparison of the current extraction set against the store's latest
+/// generation: which files changed content hash (or were previously refused
+/// for the parse budget), whether per-file reuse blobs may be consulted, and
+/// whether differential SQLite writes are eligible.
+struct ChangedFileState {
+    changed: std::collections::BTreeSet<String>,
+    can_reuse: bool,
+    can_narrow_write: bool,
+}
+
+fn changed_file_state(
     store: &Store,
     extractions: &[devmap_extract::model::Extraction],
-) -> anyhow::Result<Option<std::collections::BTreeSet<String>>> {
-    use std::collections::{BTreeMap, BTreeSet};
+) -> anyhow::Result<ChangedFileState> {
+    use std::collections::BTreeSet;
 
     let previous_hashes = store.latest_file_hashes()?;
     if previous_hashes.is_empty() {
-        return Ok(None); // No prior generation: this is a cold build.
+        return Ok(ChangedFileState {
+            changed: BTreeSet::new(),
+            can_reuse: false,
+            can_narrow_write: false,
+        });
     }
     // Nothing stored may be reused when the kernel that stored it is not the
     // kernel running now. Content hashes are unchanged across an extractor
     // upgrade — that is exactly the case this catches — so asking them first
     // would report "nothing changed" over payloads that are entirely stale.
     if !store.latest_generation_payload_is_current()? {
-        return Ok(None);
-    }
-    // An added or removed file changes the file set itself; take the full path
-    // rather than reason about it.
-    if previous_hashes.len() != extractions.len() {
-        return Ok(None);
+        return Ok(ChangedFileState {
+            changed: BTreeSet::new(),
+            can_reuse: false,
+            can_narrow_write: false,
+        });
     }
 
+    let mut same_file_set = previous_hashes.len() == extractions.len();
     let mut changed: BTreeSet<String> = BTreeSet::new();
     for extraction in extractions {
         match previous_hashes.get(&extraction.file_path) {
@@ -2218,7 +2220,10 @@ fn affected_closure(
                 changed.insert(extraction.file_path.clone());
             }
             // A path present now but not before is an addition.
-            None => return Ok(None),
+            None => {
+                same_file_set = false;
+                changed.insert(extraction.file_path.clone());
+            }
         }
     }
     // A file the previous generation refused for the parse budget has an
@@ -2230,171 +2235,12 @@ fn affected_closure(
             changed.insert(path);
         }
     }
-    if changed.is_empty() {
-        return Ok(Some(BTreeSet::new()));
-    }
-    // Manifest bytes are inputs to other files' resolution. The name closure
-    // below cannot see that, and a narrowed write would carry the old edges
-    // forward. Full write, full resolve.
-    if changed.iter().any(|path| {
-        devmap_extract::is_resolution_input_name(path.rsplit(['/', '\\']).next().unwrap_or(path))
-    }) {
-        return Ok(None);
-    }
 
-    // Names the changed files define now, against the names they defined
-    // before. The symmetric difference is every name whose definition moved.
-    let previous_symbols = store.latest_symbol_names_by_file()?;
-    let mut changed_names: BTreeSet<String> = BTreeSet::new();
-    let mut current_symbols: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for extraction in extractions {
-        current_symbols.insert(
-            extraction.file_path.as_str(),
-            extraction
-                .symbols
-                .iter()
-                .map(|symbol| symbol.name.as_str())
-                .collect(),
-        );
-    }
-    for file in &changed {
-        let empty = BTreeSet::new();
-        let before = previous_symbols.get(file).unwrap_or(&empty);
-        let after = current_symbols
-            .get(file.as_str())
-            .cloned()
-            .unwrap_or_default();
-        for name in before {
-            if !after.contains(name.as_str()) {
-                changed_names.insert(name.clone());
-            }
-        }
-        for name in after {
-            if !before.contains(name) {
-                changed_names.insert(name.to_string());
-            }
-        }
-    }
-
-    let mut affected = changed.clone();
-    // Adding, removing, or retargeting a `mod foo;` / `#[path = "..."] mod foo;`
-    // changes the crate membership and `pub(super)`/`pub(crate)` visibility of
-    // the target module without changing any symbol names in the declaring file.
-    let by_path: BTreeMap<&str, &devmap_extract::model::Extraction> = extractions
-        .iter()
-        .map(|ext| (ext.file_path.as_str(), ext))
-        .collect();
-    let mut mod_targets: Vec<String> = Vec::new();
-    for file in changed.iter().filter(|path| path.ends_with(".rs")) {
-        let current_mods = by_path
-            .get(file.as_str())
-            .map(|ext| rust_mod_decls_of(ext))
-            .unwrap_or_default();
-        let previous_mods = store
-            .latest_extraction_for_path(file)?
-            .map(|ext| rust_mod_decls_of(&ext))
-            .unwrap_or_default();
-        if current_mods == previous_mods {
-            continue;
-        }
-        for (mod_name, spec) in current_mods
-            .symmetric_difference(&previous_mods)
-            .chain(current_mods.iter())
-        {
-            for candidate in rust_mod_target_candidates(file, mod_name, spec) {
-                if by_path.contains_key(candidate.as_str()) {
-                    mod_targets.push(candidate);
-                }
-            }
-        }
-    }
-    for target in mod_targets {
-        if affected.insert(target.clone()) {
-            if let Some(names) = current_symbols.get(target.as_str()) {
-                changed_names.extend(names.iter().map(|s| (*s).to_string()));
-            }
-        }
-    }
-    if !changed_names.is_empty() {
-        for extraction in extractions {
-            if affected.contains(&extraction.file_path) {
-                continue;
-            }
-            let mentions = extraction
-                .calls
-                .iter()
-                .any(|call| changed_names.contains(&call.callee_name))
-                || extraction
-                    .references
-                    .iter()
-                    .any(|reference| changed_names.contains(&reference.name))
-                || extraction.imports.iter().any(|import| {
-                    import
-                        .imported_names
-                        .iter()
-                        .any(|name| changed_names.contains(name))
-                });
-            if mentions {
-                affected.insert(extraction.file_path.clone());
-            }
-        }
-    }
-
-    // Narrowing only pays when it actually narrows.
-    if affected.len() * 2 >= extractions.len() {
-        return Ok(None);
-    }
-    Ok(Some(affected))
-}
-
-fn rust_mod_decls_of(
-    ext: &devmap_extract::model::Extraction,
-) -> std::collections::BTreeSet<(String, String)> {
-    ext.imports
-        .iter()
-        .filter_map(|imp| {
-            let name = devmap_extract::model::rust_mod_declaration_name(&imp.raw_import)?;
-            Some((name.to_string(), imp.module_specifier.clone()))
-        })
-        .collect()
-}
-
-fn rust_mod_target_candidates(declarer: &str, mod_name: &str, spec: &str) -> Vec<String> {
-    let dir = declarer.rsplit_once('/').map_or("", |(d, _)| d);
-    let file_name = declarer.rsplit('/').next().unwrap_or(declarer);
-    let join = |base: &str, rel: &str| {
-        let mut parts: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
-        for seg in rel.split('/') {
-            match seg {
-                "" | "." => {}
-                ".." => {
-                    parts.pop();
-                }
-                s => parts.push(s),
-            }
-        }
-        parts.join("/")
-    };
-    let mut out = Vec::new();
-    let tail = spec.strip_prefix("self::").unwrap_or(spec);
-    if tail.contains('/') || tail.ends_with(".rs") || tail.starts_with('.') {
-        out.push(join(dir, tail));
-        return out;
-    }
-    let is_mod_root = matches!(file_name, "lib.rs" | "main.rs" | "mod.rs");
-    let base = if is_mod_root {
-        dir.to_string()
-    } else {
-        let stem = file_name.strip_suffix(".rs").unwrap_or(file_name);
-        if dir.is_empty() {
-            stem.to_string()
-        } else {
-            format!("{dir}/{stem}")
-        }
-    };
-    out.push(join(&base, &format!("{mod_name}.rs")));
-    out.push(join(&base, &format!("{mod_name}/mod.rs")));
-    out
+    Ok(ChangedFileState {
+        changed,
+        can_reuse: true,
+        can_narrow_write: same_file_set,
+    })
 }
 
 /// The summary rows for calls the resolver could not tie to a definition.
@@ -2830,6 +2676,7 @@ mod tests {
                 edges: Vec::new(),
                 unresolved: Vec::new(),
                 package_groups: std::collections::BTreeMap::new(),
+                index_deps: Vec::new(),
             },
         );
         let outcome = |visits| ResolveReuse {
@@ -2895,21 +2742,17 @@ mod tests {
     }
 
     #[test]
-    fn affected_closure_invalidates_rust_mod_and_path_targets_without_symbol_changes() {
-        let dir = std::env::temp_dir().join(format!(
-            "devmap-mod-closure-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        let db = dir.join("devmap.sqlite");
-        let store = Store::open(&db).unwrap();
-
-        let ext_sub = devmap_extract::extract_file("src/sub.rs", "pub(super) fn f() {}\n");
-        let ext_alt = devmap_extract::extract_file("src/alt.rs", "pub(super) fn f() {}\n");
-        let ext_lib_v1 = devmap_extract::extract_file("src/lib.rs", "mod sub;\n");
+    fn reuse_deps_invalidate_rust_mod_and_path_targets_without_symbol_changes() {
+        let ext_sub = devmap_extract::extract_file(
+            "src/sub.rs",
+            "pub(super) fn f() {}\npub fn call_root() { crate::root_helper(); }\n",
+        );
+        let ext_alt = devmap_extract::extract_file(
+            "src/alt.rs",
+            "pub(super) fn f() {}\npub fn call_root() { crate::root_helper(); }\n",
+        );
+        let ext_lib_v1 =
+            devmap_extract::extract_file("src/lib.rs", "mod sub;\npub fn root_helper() {}\n");
         let mut exts_v1 = vec![ext_lib_v1, ext_sub.clone(), ext_alt.clone()];
         let mut exts_v2_rest = vec![ext_sub, ext_alt];
         for i in 0..6 {
@@ -2920,32 +2763,51 @@ mod tests {
             exts_v1.push(filler.clone());
             exts_v2_rest.push(filler);
         }
-        let mut resolver = devmap_resolve::Resolver::new();
-        resolver.index_extractions(&exts_v1);
-        let resolution = resolver.resolve_all(&exts_v1).unwrap();
-        let analysis =
-            devmap_analyze::analyze_with_discovery(&exts_v1, &resolution, Default::default());
-        store
-            .save_generation(&exts_v1, &resolution, &analysis)
+        let mut resolver_v1 = devmap_resolve::Resolver::new();
+        resolver_v1.index_extractions(&exts_v1);
+        let outcome_v1 = resolver_v1
+            .resolve_all_with_limits_reusing(
+                &exts_v1,
+                ResolutionLimits::default(),
+                &std::collections::BTreeMap::new(),
+            )
             .unwrap();
 
-        let ext_lib_v2 =
-            devmap_extract::extract_file("src/lib.rs", "#[path = \"alt.rs\"] mod sub;\n");
+        let ext_lib_v2 = devmap_extract::extract_file(
+            "src/lib.rs",
+            "#[path = \"alt.rs\"] mod sub;\npub fn root_helper() {}\n",
+        );
         let mut exts_v2 = vec![ext_lib_v2];
         exts_v2.extend(exts_v2_rest);
-        let affected = affected_closure(&store, &exts_v2)
-            .unwrap()
-            .expect("narrowed closure");
-        let _ = std::fs::remove_dir_all(&dir);
+        let mut resolver_v2 = devmap_resolve::Resolver::new();
+        resolver_v2.index_extractions(&exts_v2);
+        let outcome_v2 = resolver_v2
+            .resolve_all_with_limits_reusing(
+                &exts_v2,
+                ResolutionLimits::default(),
+                &outcome_v1.produced,
+            )
+            .unwrap();
+        let full_v2 = resolver_v2.resolve_all(&exts_v2).unwrap();
 
-        assert!(affected.contains("src/lib.rs"), "{affected:?}");
         assert!(
-            affected.contains("src/sub.rs"),
-            "previous mod target must be invalidated: {affected:?}"
+            outcome_v2.produced.contains_key("src/lib.rs"),
+            "changed file must be re-resolved"
         );
         assert!(
-            affected.contains("src/alt.rs"),
-            "new #[path] mod target must be invalidated: {affected:?}"
+            outcome_v2.produced.contains_key("src/sub.rs"),
+            "previous mod target must be invalidated: {:?}",
+            outcome_v2.produced.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            outcome_v2.produced.contains_key("src/alt.rs"),
+            "new #[path] mod target must be invalidated: {:?}",
+            outcome_v2.produced.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            serde_json::to_value(&outcome_v2.result.edges).unwrap(),
+            serde_json::to_value(&full_v2.edges).unwrap(),
+            "incremental resolution must match full resolution after #[path] retarget"
         );
     }
 }

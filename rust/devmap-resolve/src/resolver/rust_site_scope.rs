@@ -78,6 +78,8 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::deps::{self, Fingerprint, TableId, TrackedMap};
+
 use devmap_extract::model::{
     cfg_canonical, rust_mod_declaration_name, ExtractedCall, ExtractedImport, Extraction,
     RustExternCrate, RustScopeKind, SymbolKind, WiringKind, RUST_MACRO_FACTS_VERSION,
@@ -3117,24 +3119,98 @@ struct RawModDecl {
 /// Root-down Rust crate-instance and module-parent graph, built once per
 /// snapshot inside `rust_site_scope`. Replaces both `rust_path_modules` and
 /// `rust_crate_src_root`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(super) struct RustModuleGraph {
     crate_roots: Vec<CrateRootInfo>,
-    crate_id_by_root: BTreeMap<String, u32>,
-    instances: BTreeMap<String, Vec<ModuleInstance>>,
+    crate_id_by_root: TrackedMap<String, u32>,
+    instances: TrackedMap<String, Vec<ModuleInstance>>,
     /// `(crate_id, module_path)` -> module file path (includes crate root at path `[]`).
-    crate_module_map: BTreeMap<(u32, Vec<String>), String>,
+    crate_module_map: TrackedMap<(u32, Vec<String>), String>,
     /// `(crate_id, module_path)` keys claimed by more than one module file shape (`foo.rs` + `foo/mod.rs`).
     ambiguous_mod_paths: BTreeSet<(u32, Vec<String>)>,
     /// `(crate_id, module_path)` -> `(host_file, inline_chain)` for inline modules.
-    inline_module_map: BTreeMap<(u32, Vec<String>), (String, Vec<String>)>,
+    inline_module_map: TrackedMap<(u32, Vec<String>), (String, Vec<String>)>,
     /// Fallback `<pkg>/src` directories that have no indexed crate root file.
     fallback_src_crates: BTreeMap<String, u32>,
     crate_sets: Vec<Vec<u32>>,
-    crate_set_of: BTreeMap<String, usize>,
+    crate_set_of: TrackedMap<String, usize>,
+}
+
+impl Default for RustModuleGraph {
+    fn default() -> Self {
+        Self {
+            crate_roots: Vec::new(),
+            crate_id_by_root: TrackedMap::new(TableId::RustModuleGraphCrateIdByRoot),
+            instances: TrackedMap::new(TableId::RustModuleGraphInstances),
+            crate_module_map: TrackedMap::new(TableId::RustModuleGraphCrateModuleMap),
+            ambiguous_mod_paths: BTreeSet::new(),
+            inline_module_map: TrackedMap::new(TableId::RustModuleGraphInlineModuleMap),
+            fallback_src_crates: BTreeMap::new(),
+            crate_sets: Vec::new(),
+            crate_set_of: TrackedMap::new(TableId::RustModuleGraphCrateSetOf),
+        }
+    }
 }
 
 impl RustModuleGraph {
+    pub(super) fn write_fingerprints(&self, out: &mut deps::BucketMap) {
+        use std::hash::Hash as _;
+        self.crate_id_by_root.write_fingerprints(out);
+        self.crate_module_map.write_fingerprints(out);
+        self.inline_module_map.write_fingerprints(out);
+
+        // `instances` entries reference `crate_roots[crate_id]`, so include the
+        // resolved `CrateRootInfo` in each file's fingerprint.
+        let mut whole_inst = deps::DetHasher::new();
+        self.instances.as_untracked().len().hash(&mut whole_inst);
+        for (file, insts) in self.instances.as_untracked() {
+            let mut h = deps::DetHasher::new();
+            insts.len().hash(&mut h);
+            for inst in insts {
+                deps::fingerprint_debug(inst, &mut h);
+                if let Some(root) = self.crate_roots.get(inst.crate_id as usize) {
+                    deps::fingerprint_debug(root, &mut h);
+                }
+            }
+            let bid = deps::bucket_id(TableId::RustModuleGraphInstances, file);
+            let fp = h.finish_non_zero();
+            deps::put_fingerprint(out, bid, fp);
+            bid.hash(&mut whole_inst);
+            fp.hash(&mut whole_inst);
+        }
+        deps::put_fingerprint(
+            out,
+            deps::whole_bucket_id(TableId::RustModuleGraphInstances),
+            whole_inst.finish_non_zero(),
+        );
+
+        // `crate_set_of` maps file -> index into `crate_sets`; hash the
+        // resolved crate set so set-content changes always invalidate.
+        let mut whole_set = deps::DetHasher::new();
+        self.crate_set_of.as_untracked().len().hash(&mut whole_set);
+        for (file, &set_id) in self.crate_set_of.as_untracked() {
+            let mut h = deps::DetHasher::new();
+            set_id.hash(&mut h);
+            if let Some(ids) = self.crate_sets.get(set_id) {
+                ids.fingerprint(&mut h);
+                for &cid in ids {
+                    if let Some(root) = self.crate_roots.get(cid as usize) {
+                        deps::fingerprint_debug(root, &mut h);
+                    }
+                }
+            }
+            let bid = deps::bucket_id(TableId::RustModuleGraphCrateSetOf, file);
+            let fp = h.finish_non_zero();
+            deps::put_fingerprint(out, bid, fp);
+            bid.hash(&mut whole_set);
+            fp.hash(&mut whole_set);
+        }
+        deps::put_fingerprint(
+            out,
+            deps::whole_bucket_id(TableId::RustModuleGraphCrateSetOf),
+            whole_set.finish_non_zero(),
+        );
+    }
     fn dir_of(file: &str) -> String {
         file.rsplit_once('/')
             .map(|(dir, _)| dir.to_string())
@@ -3557,7 +3633,7 @@ impl RustModuleGraph {
 
         // Intern per-file sorted crate_id sets for O(1) candidate view keys & crate overlap.
         let mut set_intern: BTreeMap<Vec<u32>, usize> = BTreeMap::new();
-        for (file, insts) in &mut graph.instances {
+        for (file, insts) in graph.instances.as_mut_untracked() {
             insts.sort_by(|a, b| {
                 a.crate_id
                     .cmp(&b.crate_id)
@@ -4473,7 +4549,7 @@ impl Resolver {
 
     /// Whether `key` (`<file>::<local>`) is claimed by a restricted explicit
     /// `use`, which collides with any glob over the same identifier.
-    pub(super) fn glob_name_collides(claims: &BTreeSet<String>, key: &str) -> bool {
+    pub(super) fn glob_name_collides(claims: &deps::TrackedSet<String>, key: &str) -> bool {
         claims.contains(key)
     }
 
@@ -4527,7 +4603,7 @@ impl Resolver {
     pub(super) fn demote_restricted_rust_chains(&mut self) {
         let mut kept = BTreeMap::new();
         let mut demoted = BTreeMap::new();
-        for (key, terminal) in std::mem::take(&mut self.reexport_chains) {
+        for (key, terminal) in std::mem::take(self.reexport_chains.as_mut_untracked()) {
             let Some((file, name)) = terminal.rsplit_once("::") else {
                 kept.insert(key, terminal);
                 continue;
@@ -4563,8 +4639,8 @@ impl Resolver {
                 }
             }
         }
-        self.reexport_chains = kept;
-        self.rust_demoted_chains = demoted;
+        self.reexport_chains.replace(kept);
+        self.rust_demoted_chains.replace(demoted);
     }
 
     pub(super) fn merge_glob_cutoffs(
@@ -4606,8 +4682,8 @@ impl Resolver {
                     vis: glob.vis.clone(),
                 });
         }
-        let seed = &self.rust_demoted_chains;
-        let mut collisions = self.rust_glob_collisions.clone();
+        let seed = self.rust_demoted_chains.as_untracked();
+        let mut collisions = self.rust_glob_collisions.as_untracked().clone();
         let mut hops: BTreeMap<String, RustRestrictedHop> = seed.clone();
         if named.is_empty() && globs.is_empty() {
             return RustRestrictedMaps {
@@ -4961,7 +5037,7 @@ impl Resolver {
             }
         }
         let prefix = format!("{target}::");
-        for (name, terminal) in Self::prefixed(&self.reexport_chains, &prefix) {
+        for (name, terminal) in Self::prefixed(self.reexport_chains.as_untracked(), &prefix) {
             if name.is_empty() || name.contains("::") || name == "*" {
                 continue;
             }

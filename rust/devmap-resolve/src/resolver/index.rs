@@ -20,7 +20,7 @@ impl Resolver {
         self.rust_signatures.clear();
         self.unexported_symbols.clear();
         self.reexport_chains.clear();
-        self.reexport_glob_cutoff = None;
+        self.reexport_glob_cutoff.set(None);
         self.rust_restricted_reexports.clear();
         self.rust_restricted_module_globs.clear();
         self.rust_glob_collisions.clear();
@@ -107,24 +107,28 @@ impl Resolver {
         self.rust_blanket_methods.clear();
         self.cpp_index.clear();
         self.csharp_index.clear();
-        self.rust_crate_of_file = extractions
-            .iter()
-            .filter(|ext| LangFamily::from_lang(&ext.language) == LangFamily::Rust)
-            .map(|ext| {
-                (
-                    ext.file_path.clone(),
-                    super::rust_site_scope::rust_crate_key_in(
-                        &self.rust_manifest_crates,
-                        &ext.file_path,
-                    ),
-                )
-            })
-            .collect();
-        self.max_indexed_path_depth = extractions
-            .iter()
-            .map(|ext| ext.file_path.split('/').count())
-            .max()
-            .unwrap_or(0);
+        self.rust_crate_of_file.replace(
+            extractions
+                .iter()
+                .filter(|ext| LangFamily::from_lang(&ext.language) == LangFamily::Rust)
+                .map(|ext| {
+                    (
+                        ext.file_path.clone(),
+                        super::rust_site_scope::rust_crate_key_in(
+                            &self.rust_manifest_crates,
+                            &ext.file_path,
+                        ),
+                    )
+                })
+                .collect(),
+        );
+        self.max_indexed_path_depth.set(
+            extractions
+                .iter()
+                .map(|ext| ext.file_path.split('/').count())
+                .max()
+                .unwrap_or(0),
+        );
         self.unique_basename.clear();
         for ext in extractions {
             let basename = ext
@@ -692,7 +696,7 @@ impl Resolver {
         for files in files_by_dir.values_mut() {
             files.sort();
         }
-        self.files_by_dir = files_by_dir;
+        self.files_by_dir.replace(files_by_dir);
         let mut py_files_by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for path in self
             .file_symbols
@@ -705,7 +709,7 @@ impl Resolver {
                 .or_default()
                 .push(path.clone());
         }
-        self.py_files_by_name = py_files_by_name;
+        self.py_files_by_name.replace(py_files_by_name);
         let mut py_package_parents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for path in self.file_symbols.keys() {
             let Some(package_dir) = path.strip_suffix("/__init__.py") else {
@@ -723,7 +727,7 @@ impl Resolver {
                     .insert(parent);
             }
         }
-        self.py_package_parents = py_package_parents;
+        self.py_package_parents.replace(py_package_parents);
 
         // Which crate each indexed `src/lib.rs` or `src/main.rs` is the root
         // of, keyed by the name a `use` would spell. Built here for the same
@@ -818,9 +822,9 @@ impl Resolver {
         for dir in &shared_lib_dirs {
             declared_libs.remove(dir);
         }
-        self.rust_crate_roots = rust_crate_roots;
-        self.rust_declared_roots = declared_roots;
-        self.rust_declared_libs = declared_libs;
+        self.rust_crate_roots.replace(rust_crate_roots);
+        self.rust_declared_roots.replace(declared_roots);
+        self.rust_declared_libs.replace(declared_libs);
         self.index_cpp_extractions(extractions);
         self.index_csharp_extractions(extractions);
         // Python packages this corpus indexes, by the name an absolute import
@@ -884,45 +888,56 @@ impl Resolver {
         // Between the passes, and necessarily so: following a barrel needs the
         // complete symbol universe pass one builds, and pass two's import
         // bindings need the chains.
-        self.default_exports = extractions
-            .iter()
-            .filter_map(|ext| {
-                ext.exports
-                    .iter()
-                    .find(|export| {
-                        export.exported_name == "default" && export.module_specifier.is_none()
-                    })
-                    .and_then(|export| export.local_name.clone())
-                    .filter(|local| !local.is_empty() && local != "default")
-                    .map(|local| (ext.file_path.clone(), local))
-            })
-            .collect();
+        self.default_exports.replace(
+            extractions
+                .iter()
+                .filter_map(|ext| {
+                    ext.exports
+                        .iter()
+                        .find(|export| {
+                            export.exported_name == "default" && export.module_specifier.is_none()
+                        })
+                        .and_then(|export| export.local_name.clone())
+                        .filter(|local| !local.is_empty() && local != "default")
+                        .map(|local| (ext.file_path.clone(), local))
+                })
+                .collect(),
+        );
         // Build the root-down module/crate graph before reexport chains and
         // macro passes so `resolve_import_path` and visibility checks share one model.
         self.rust_module_graph = super::rust_site_scope::RustModuleGraph::build(
             extractions,
             &self.rust_manifest_crates,
-            &self.rust_site_scope,
+            self.rust_site_scope.as_untracked(),
         );
-        self.rust_restricted_claims = Self::collect_rust_restricted_claims(extractions);
+        self.rust_restricted_claims
+            .replace(Self::collect_rust_restricted_claims(extractions));
         let (chains, public_cutoff, glob_collisions) = self.compute_reexport_chains(extractions);
-        self.reexport_chains = chains;
-        self.rust_glob_collisions = glob_collisions;
+        self.reexport_chains.replace(chains);
+        self.rust_glob_collisions.replace(glob_collisions);
         self.demote_restricted_rust_chains();
         let restricted = self.compute_rust_restricted_reexports(extractions);
-        self.rust_restricted_reexports = restricted.hops;
-        self.rust_restricted_module_globs = restricted.module_globs;
-        self.rust_glob_collisions = restricted.collisions;
-        self.reexport_glob_cutoff = Self::merge_glob_cutoffs(public_cutoff, restricted.cutoff);
-        self.rust_module_globs = self.compute_rust_module_globs(extractions);
-        self.rust_opaque_publishers = self.compute_rust_opaque_publishers(extractions);
-        self.rust_scope_globs = self.compute_rust_scope_globs(extractions);
-        self.rust_scope_named = self.compute_rust_scope_named(extractions);
+        self.rust_restricted_reexports.replace(restricted.hops);
+        self.rust_restricted_module_globs
+            .replace(restricted.module_globs);
+        self.rust_glob_collisions.replace(restricted.collisions);
+        self.reexport_glob_cutoff
+            .set(Self::merge_glob_cutoffs(public_cutoff, restricted.cutoff));
+        self.rust_module_globs
+            .replace(self.compute_rust_module_globs(extractions));
+        self.rust_opaque_publishers
+            .replace(self.compute_rust_opaque_publishers(extractions));
+        self.rust_scope_globs
+            .replace(self.compute_rust_scope_globs(extractions));
+        self.rust_scope_named
+            .replace(self.compute_rust_scope_named(extractions));
         // After `rust_module_graph`: a `#[macro_use] mod m;` looks for its file
         // beside the declaring file, wherever that was loaded from.
-        self.rust_crate_macros = self.compute_rust_crate_macros(extractions);
+        self.rust_crate_macros
+            .replace(self.compute_rust_crate_macros(extractions));
         self.apply_rust_macro_facts(extractions);
-        self.rust_glob_names = self.compute_rust_glob_names(extractions);
+        self.rust_glob_names
+            .replace(self.compute_rust_glob_names(extractions));
 
         // Pass two resolves aliases and receiver hints against the complete
         // universe built above.
@@ -1449,7 +1464,7 @@ impl Resolver {
                         // the same population `swift_module_symbols` holds —
                         // so a method of some type cannot become a bare callee.
                         if let Some(module) = self.swift_module_named_by(&imp.module_specifier) {
-                            for ((owner, name), decls) in &self.swift_module_symbols {
+                            for ((owner, name), decls) in self.swift_module_symbols.iter() {
                                 if owner != module {
                                     continue;
                                 }
@@ -1950,6 +1965,7 @@ impl Resolver {
                 );
             }
         }
+        self.refresh_bucket_fingerprints();
     }
 
     /// Resolve every file.
@@ -2101,7 +2117,7 @@ impl Resolver {
                         if poisoned.contains(&key) {
                             continue;
                         }
-                        if Self::glob_name_collides(claimed, &key) {
+                        if claimed.contains(&key) {
                             collided.insert(key);
                             continue;
                         }
@@ -2312,7 +2328,7 @@ impl Resolver {
     /// non-indexed `from numpy import *` is where a bare `zeros` may come from,
     /// so it counts under [`STAR_IMPORT`] exactly as a named import does.
     pub(super) fn names_a_non_local_import(&self, file: &str, name: &str) -> bool {
-        let names = |imports: &BTreeMap<String, BTreeMap<String, String>>| {
+        let names = |imports: &deps::TrackedMap<String, BTreeMap<String, String>>| {
             imports.get(file).is_some_and(|imports| {
                 imports.contains_key(name) || imports.contains_key(STAR_IMPORT)
             })
@@ -3341,7 +3357,7 @@ impl Resolver {
         let cutoff = Self::expand_glob_hops_with_claims(
             &mut hops,
             &globs,
-            &self.rust_restricted_claims,
+            self.rust_restricted_claims.as_untracked(),
             &mut collisions,
             &glob_symbols,
             Self::REEXPORT_GLOB_MAX_HOPS,
