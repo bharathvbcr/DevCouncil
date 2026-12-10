@@ -45,6 +45,7 @@ pub(crate) mod savings;
 pub(crate) mod search;
 pub(crate) mod seed;
 pub(crate) mod serve;
+pub(crate) mod serve_rpc;
 pub(crate) mod session_report;
 pub(crate) mod shape_check;
 pub(crate) mod skeleton;
@@ -131,6 +132,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::Repair(args) => repair::run(cli, args),
         Commands::Snapshots(args) => snapshots::run(cli, args),
         Commands::Serve(args) => serve::run(cli, args).await,
+        Commands::ServeRpc(args) => serve_rpc::run(cli, args),
         Commands::Mcp(args) => mcp::run(cli, args).await,
         Commands::Pdg(args) => pdg::run(cli, args),
         Commands::Cypher(args) => cypher::run(cli, args),

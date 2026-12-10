@@ -668,6 +668,9 @@ pub(crate) enum Commands {
     /// bound, or to 0 to keep serving forever.
     Serve(commands::serve::Args),
 
+    /// Serve all devmap commands over the unified versioned framed stdio RPC protocol (`dc-stdio-rpc/1`).
+    ServeRpc(commands::serve_rpc::Args),
+
     /// Speak the Model Context Protocol on stdin/stdout, for an agent host.
     ///
     /// This is the connection an agent actually makes. It answers `tools/call`
@@ -1058,6 +1061,7 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
         | Commands::Workspace(_)
         | Commands::Federate(_)
         | Commands::Serve(_)
+        | Commands::ServeRpc(_)
         | Commands::Mcp(_)
         | Commands::Html(_)
         | Commands::Cypher(_)
@@ -1085,7 +1089,10 @@ impl Commands {
     /// reason to exit, and the ignored-`SIGPIPE` disposition Rust's runtime
     /// installs is the right one. Everything else is a one-shot command.
     pub(crate) fn serves(&self) -> bool {
-        matches!(self, Commands::Serve(_) | Commands::Mcp(_))
+        matches!(
+            self,
+            Commands::Serve(_) | Commands::ServeRpc(_) | Commands::Mcp(_)
+        )
     }
 
     /// The durable-log role of a background run, and the subcommand name the

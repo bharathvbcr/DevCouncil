@@ -66,6 +66,7 @@
 pub mod cli;
 pub mod diskio;
 pub mod lean_kernel;
+pub mod stdio_rpc;
 
 use std::ffi::OsStr;
 use std::fmt;

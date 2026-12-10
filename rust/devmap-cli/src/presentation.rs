@@ -69,6 +69,7 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
     Some(match command {
         Commands::Build(_)
         | Commands::Serve(_)
+        | Commands::ServeRpc(_)
         | Commands::Mcp(_)
         | Commands::Version(_)
         | Commands::Logs(_)

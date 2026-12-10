@@ -26,6 +26,7 @@ on:
       # policy's contract tests read these, including the CHECKSUMS check
       # that fails when a contract changes without its manifest.
       - "backend/contracts/**"
+      - "protocols/**"
       - ".github/workflows/analysis-plane.yml"
       - ".github/actions/setup-gusset/**"
       - ".github/actions/setup-rust/**"
@@ -37,6 +38,7 @@ on:
       # policy's contract tests read these, including the CHECKSUMS check
       # that fails when a contract changes without its manifest.
       - "backend/contracts/**"
+      - "protocols/**"
       - ".github/workflows/analysis-plane.yml"
       - ".github/actions/setup-gusset/**"
       - ".github/actions/setup-rust/**"
@@ -261,6 +263,31 @@ jobs:
           fi
           echo "$out" | grep -q -- '--- PASS: TestTheLiveContractHolds' || {
             echo "::error::TestTheLiveContractHolds did not run"; exit 1; }
+
+      # The unified stdio-rpc conformance suite replays every method declared in
+      # protocols/stdio-rpc/v1.schema.json against all four live component
+      # binaries (devmap, dcstore, dcverify, dcgrep) plus version-mismatch
+      # negotiation checks. A skip would leave protocol drift undetected.
+      - name: Live stdio-rpc conformance must have run
+        working-directory: backend/go_orchestrator
+        run: |
+          set +e
+          out="$(go test ./dc/stdiorpc/ -count=1 -run '^(TestTheLiveStdioRpcConformance|TestStdioRpcVersionMismatchAllComponents)$' -v 2>&1)"
+          status="$?"
+          set -e
+          echo "$out"
+          if [ "$status" -ne 0 ]; then
+            echo "::error::live stdio-rpc conformance suite failed"
+            exit 1
+          fi
+          if echo "$out" | grep -q -- '--- SKIP'; then
+            echo "::error::live stdio-rpc conformance tests skipped; producers were not driven"
+            exit 1
+          fi
+          echo "$out" | grep -q -- '--- PASS: TestTheLiveStdioRpcConformance' || {
+            echo "::error::TestTheLiveStdioRpcConformance did not run"; exit 1; }
+          echo "$out" | grep -q -- '--- PASS: TestStdioRpcVersionMismatchAllComponents' || {
+            echo "::error::TestStdioRpcVersionMismatchAllComponents did not run"; exit 1; }
 
       # The flag table and the state-dir port also drive the real devmap.
       # testsupport.Devmap fails when the binary cannot be built, and skips
