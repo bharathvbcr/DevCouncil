@@ -3,9 +3,11 @@ package dcgrep
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -259,6 +261,80 @@ func TestTheLearnedTierWorksEndToEndAcrossTheBoundary(t *testing.T) {
 	}
 	if len(again.Files) != 2 || again.Files[0].Path != "src/alpha.go" {
 		t.Fatalf("a refused build disturbed the published index: %+v", again.Files)
+	}
+}
+
+func TestExcludePathsSkipsExactFilesAndSupportsLargeLists(t *testing.T) {
+	files := map[string]string{
+		".env":          "needle secret\n",
+		"cfg/.env":      "needle nested secret\n",
+		"cfg/app.go":    "needle app\n",
+		"src/visible.go": "needle visible\n",
+	}
+	root := scratchRepo(t, files)
+	client := realClient(t, root)
+
+	if !client.SupportsExcludePaths(context.Background()) {
+		t.Fatal("real dcgrep binary must advertise exclude_paths capability")
+	}
+
+	// Include 2,000 non-matching excluded paths alongside the two real ones to
+	// exercise stdin JSON transport well beyond OS CLI argument limits.
+	excludes := make([]string, 0, 2002)
+	excludes = append(excludes, ".env", "cfg/.env")
+	for i := range 2000 {
+		excludes = append(excludes, "many/nested/secret_"+itoa(i)+".env")
+	}
+
+	res, err := client.Search(context.Background(), Request{
+		Pattern:        "needle",
+		IncludeIgnored: true,
+		ExcludePaths:   excludes,
+	})
+	if err != nil {
+		t.Fatalf("search with exclude_paths failed: %v", err)
+	}
+	if res.Count != 2 || res.FilesSearched != 2 {
+		t.Fatalf("got count=%d files_searched=%d, want 2/2: %+v", res.Count, res.FilesSearched, res)
+	}
+	for _, m := range res.Matches {
+		if m.Path == ".env" || m.Path == "cfg/.env" {
+			t.Fatalf("excluded path %q appeared in matches: %+v", m.Path, res.Matches)
+		}
+	}
+}
+
+func TestExcludePathsRefusedAgainstOlderBinaryWithoutCapability(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell wrapper test requires POSIX sh")
+	}
+	root := scratchRepo(t, map[string]string{
+		".env":     "needle secret\n",
+		"src/a.go": "needle visible\n",
+	})
+	wrapper := filepath.Join(t.TempDir(), "dcgrep-old")
+	script := `#!/bin/sh
+if [ "$1" = "health" ]; then
+  printf '{"ok":true,"searcher":"dc-grep","schema_version":1,"capabilities":{"fixed_strings":true}}\n'
+  exit 0
+fi
+printf '{"ok":false,"error":"search should not have been invoked"}\n'
+exit 2
+`
+	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil { //nolint:gosec // test wrapper script
+		t.Fatal(err)
+	}
+	client := New(wrapper, root)
+	if client.SupportsExcludePaths(context.Background()) {
+		t.Fatal("older binary without exclude_paths capability must report false")
+	}
+	_, err := client.Search(context.Background(), Request{
+		Pattern:        "needle",
+		IncludeIgnored: true,
+		ExcludePaths:   []string{".env"},
+	})
+	if !errors.Is(err, ErrExcludePathsUnsupported) {
+		t.Fatalf("err = %v, want ErrExcludePathsUnsupported", err)
 	}
 }
 
