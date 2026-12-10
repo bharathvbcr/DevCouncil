@@ -322,6 +322,7 @@ fn a_svelte_dynamic_import_is_an_import() {
     assert_every_span_is_inside(&extraction, SOURCE);
 }
 
+#[cfg(devmap_has_vendored_grammars)]
 #[test]
 fn a_vue_script_block_declares_symbols_imports_and_calls() {
     let extraction = extract_file("src/Summary.vue", VUE);

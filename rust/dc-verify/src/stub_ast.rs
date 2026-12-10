@@ -238,13 +238,13 @@ fn analyze_capped(
     let deadline = std::time::Instant::now() + budget;
     let mut over_budget = false;
     let tree = {
-        // Polled by tree-sitter during the parse; returning true cancels it.
-        let mut cancel = |_: &tree_sitter::ParseState| -> bool {
+        // Polled by tree-sitter during the parse; returning Break cancels it.
+        let mut cancel = |_: &tree_sitter::ParseState| -> std::ops::ControlFlow<()> {
             if std::time::Instant::now() >= deadline {
                 over_budget = true;
-                return true;
+                return std::ops::ControlFlow::Break(());
             }
-            false
+            std::ops::ControlFlow::Continue(())
         };
         let options = tree_sitter::ParseOptions::new().progress_callback(&mut cancel);
         let bytes = source.as_bytes();
@@ -2021,12 +2021,12 @@ pub fn analyze_runner_hijack(
     let deadline = std::time::Instant::now() + PARSE_BUDGET;
     let mut over_budget = false;
     let tree = {
-        let mut cancel = |_: &tree_sitter::ParseState| -> bool {
+        let mut cancel = |_: &tree_sitter::ParseState| -> std::ops::ControlFlow<()> {
             if std::time::Instant::now() >= deadline {
                 over_budget = true;
-                return true;
+                return std::ops::ControlFlow::Break(());
             }
-            false
+            std::ops::ControlFlow::Continue(())
         };
         let options = tree_sitter::ParseOptions::new().progress_callback(&mut cancel);
         let bytes = source.as_bytes();
