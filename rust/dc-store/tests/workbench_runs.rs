@@ -1907,3 +1907,53 @@ fn skip_checkout_occupancy_validates_input_and_preserves_run_invariants() {
         "expired"
     );
 }
+
+#[test]
+fn prepare_persists_optional_runner_id_and_preserves_backwards_compatibility() {
+    let (store, _) = fixture();
+    // Local run without runner_id loads with null runner_id.
+    let local = call(&store, "runs.prepare", PREPARE);
+    let local_runner: Option<String> = store
+        .connection()
+        .query_row(
+            "SELECT json_extract(?1,'$.item.runner_id')",
+            [&local],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(local_runner, None);
+
+    // Remote run with runner_id persists runner_id across reads and claim.
+    let remote = PREPARE
+        .replace(r#""id":"run""#, r#""id":"run-remote""#)
+        .replace(
+            r#""request_id":"prepare""#,
+            r#""request_id":"prepare-remote""#,
+        )
+        .replacen(
+            '{',
+            r#"{"runner_id":"r-0123456789ab","skip_checkout_occupancy":true,"#,
+            1,
+        );
+    let prepared = call(&store, "runs.prepare", &remote);
+    assert_eq!(
+        text(&store, &prepared, "$.item.runner_id"),
+        "r-0123456789ab"
+    );
+    let fetched = call(&store, "runs.get", r#"{"id":"run-remote"}"#);
+    assert_eq!(text(&store, &fetched, "$.item.runner_id"), "r-0123456789ab");
+
+    // Invalid runner_id (blank or bad characters) is rejected.
+    let bad = PREPARE
+        .replace(r#""id":"run""#, r#""id":"run-bad""#)
+        .replace(r#""request_id":"prepare""#, r#""request_id":"prepare-bad""#)
+        .replacen(
+            '{',
+            r#"{"runner_id":"bad runner id!","skip_checkout_occupancy":true,"#,
+            1,
+        );
+    assert_eq!(
+        request(&store, "runs.prepare", &bad).unwrap_err().code,
+        "invalid_input"
+    );
+}
