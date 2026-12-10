@@ -2,8 +2,8 @@ use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
 use crate::output::{
-    emit_scope, emit_search, emit_truncation, emit_unavailable, emit_walk_incomplete,
-    open_for_read, WIDEN_BUDGET,
+    emit_honesty_summary, emit_honesty_summary_prefixed, emit_scope, emit_search, emit_truncation,
+    emit_unavailable, open_for_read, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -72,7 +72,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             if cli.json {
                 store.emit_answer(cli, serde_json::to_value(&resp)?)?;
             } else {
-                emit_search(&resp);
+                emit_search(&resp, cli.verbose);
                 store.warn_incomplete()?;
             }
         }
@@ -212,11 +212,10 @@ fn emit_evidence_pack(pack: &devmap_query::EvidencePack, verbose: bool) {
         pack.truncated,
         Some(WIDEN_BUDGET),
     );
-    if let Some(reason) = &pack.walk_incomplete {
-        emit_walk_incomplete(reason, verbose);
-    }
+    emit_honesty_summary(&pack.effective_honesty(), verbose);
     let tests = &pack.related_tests;
-    if !tests.items.is_empty() || tests.hidden > 0 || tests.walk_incomplete.is_some() {
+    let tests_honesty = tests.effective_honesty();
+    if !tests.items.is_empty() || tests.hidden > 0 || !tests_honesty.is_empty() {
         outln!("");
         outln!("Related tests (reach the hits over call edges; not run):");
         for test in &tests.items {
@@ -253,9 +252,7 @@ fn emit_evidence_pack(pack: &devmap_query::EvidencePack, verbose: bool) {
             tests.truncated,
             Some(WIDEN_BUDGET),
         );
-        if let Some(reason) = &tests.walk_incomplete {
-            emit_walk_incomplete(&format!("related tests: {reason}"), verbose);
-        }
+        emit_honesty_summary_prefixed("related tests", &tests_honesty, verbose);
     }
     if let Some(gap) = &pack.coverage_gap {
         outln!("note: call-graph coverage: {gap}");
