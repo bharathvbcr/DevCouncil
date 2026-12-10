@@ -141,18 +141,30 @@ func TestTheLiveDCStoreStdioContractReplay(t *testing.T) {
 	doc, exit := runDCStore(t, bin, "--version")
 	check("version", doc, exit, 0)
 
-	// `ready` creates the database on first use
+	// `ready` and `health` are read-only probes: they never create a missing
+	// store, because a database conjured from a mistyped path answers every
+	// question with an empty-but-healthy store. Both refuse with the error
+	// envelope before the store exists.
+	doc, exit = runDCStore(t, bin, "--db", db, "ready")
+	check("error_envelope", doc, exit, 2)
+	doc, exit = runDCStore(t, bin, "--db", db, "health")
+	check("error_envelope", doc, exit, 2)
+	if _, err := os.Stat(db); !os.IsNotExist(err) {
+		t.Fatalf("a read-only probe created the store at %s (stat err %v)", db, err)
+	}
+
+	// A writing command creates the store on first use.
+	doc, exit = runDCStore(t, bin, "--db", db, "local-repository")
+	check("local_repository", doc, exit, 0)
+
 	doc, exit = runDCStore(t, bin, "--db", db, "ready")
 	check("ready", doc, exit, 0)
 
 	doc, exit = runDCStore(t, bin, "--db", db, "health")
 	check("health", doc, exit, 0)
-	if got := int(doc["schema_version"].(float64)); got != wantSchema {
-		t.Errorf("health.schema_version = %d, contract declares %d", got, wantSchema)
+	if got, ok := doc["schema_version"].(float64); !ok || int(got) != wantSchema {
+		t.Errorf("health.schema_version = %v, contract declares %d", doc["schema_version"], wantSchema)
 	}
-
-	doc, exit = runDCStore(t, bin, "--db", db, "local-repository")
-	check("local_repository", doc, exit, 0)
 
 	doc, exit = runDCStore(t, bin, "--db", db, "list")
 	check("list", doc, exit, 0)

@@ -26,7 +26,7 @@
       "command": "dcstore --db PATH ready [--mode enforce|advisory|off]",
       "stdin": "none",
       "required": {"ok": "boolean", "mode": "string", "tasks": "array", "ready": "array", "unreadable_leases": "array"},
-      "exit": "0"
+      "exit": "0 when the store exists; 2 with error_envelope when the database is missing (a read-only probe: it never creates the store)"
     },
     "local_repository": {
       "command": "dcstore --db PATH local-repository",
