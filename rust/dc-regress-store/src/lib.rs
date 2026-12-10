@@ -285,6 +285,16 @@ fn file_of(node_id: &str) -> Option<&str> {
 /// A file node has no span, so reporting one as an impacted *symbol* puts a
 /// thing that cannot be looked at into a list of things to look at, and
 /// `roll_up_files` counts it among its own file's symbols.
+fn merge_completeness(
+    acc: &mut Option<dc_regress::CompletenessEnvelope>,
+    env: &dc_regress::CompletenessEnvelope,
+) {
+    match acc {
+        Some(existing) => existing.merge(env),
+        None => *acc = Some(env.clone()),
+    }
+}
+
 fn fold_band(nodes: &[String], distance: u32, nearest: &mut HashMap<String, (String, u32)>) {
     for node in nodes {
         let Some(file) = file_of(node) else {
@@ -311,7 +321,7 @@ impl CodeGraph for StoreGraph<'_> {
         (symbols, self.basis_for(file))
     }
 
-    fn cone(&self, symbol: &str, depth: u32) -> (Vec<ConeEntry>, bool) {
+    fn cone(&self, symbol: &str, depth: u32) -> (Vec<ConeEntry>, dc_regress::CompletenessEnvelope) {
         // **Forward**, not inbound. This walked `impact_layered` first, which
         // is the wrong direction and produced a cone holding nothing but the
         // seed: impact answers "what breaks if I change this", and the
@@ -328,8 +338,14 @@ impl CodeGraph for StoreGraph<'_> {
             min_confidence: 0.0,
             max_depth: depth as usize,
         };
-        let Ok(traced) = engine.trace(request) else {
-            return (Vec::new(), true);
+        let traced = match engine.trace(request) {
+            Ok(traced) => traced,
+            Err(err) => {
+                return (
+                    Vec::new(),
+                    dc_regress::CompletenessEnvelope::unavailable(err.to_string()),
+                );
+            }
         };
 
         // `trace` hands back an edge set, not bands, so the distances are
@@ -372,12 +388,16 @@ impl CodeGraph for StoreGraph<'_> {
             }
         }
 
-        // A truncated edge set means the walk is a lower bound, and so is every
-        // suspect list built on it.
-        (entries, traced.truncated)
+        // Propagate the full completeness envelope (truncation, coverage gaps,
+        // call-blind files, staleness, resolution) rather than a single bool.
+        (entries, traced.completeness)
     }
 
-    fn impacted(&self, seeds: &[String], depth: u32) -> (Vec<ConeEntry>, bool) {
+    fn impacted(
+        &self,
+        seeds: &[String],
+        depth: u32,
+    ) -> (Vec<ConeEntry>, dc_regress::CompletenessEnvelope) {
         // **Inbound**, the opposite of `cone` above. A change breaks what
         // calls it; what it calls is unaffected by it. `impact_layered` is the
         // inbound walk and — unlike `trace` — it already bands by distance, so
@@ -385,11 +405,11 @@ impl CodeGraph for StoreGraph<'_> {
         // for the banding to drift from the one `explore` and `affected`
         // publish.
         if seeds.is_empty() {
-            return (Vec::new(), false);
+            return (Vec::new(), dc_regress::CompletenessEnvelope::clean());
         }
         let engine = StoreQueryEngine::new(self.store).with_stacked(self.stacked);
         let mut nearest: HashMap<String, (String, u32)> = HashMap::new();
-        let mut incomplete = false;
+        let mut completeness: Option<dc_regress::CompletenessEnvelope> = None;
 
         // One request per seed. `impact_layered` takes a single query, and a
         // seed set of hundreds is the normal case for a change — so the bands
@@ -402,25 +422,30 @@ impl CodeGraph for StoreGraph<'_> {
                 min_confidence: 0.0,
                 max_depth: depth as usize,
             };
-            let Ok(layered) = engine.impact_layered(request) else {
-                incomplete = true;
-                continue;
+            let layered = match engine.impact_layered(request) {
+                Ok(layered) => layered,
+                Err(err) => {
+                    merge_completeness(
+                        &mut completeness,
+                        &dc_regress::CompletenessEnvelope::unavailable(err.to_string()),
+                    );
+                    continue;
+                }
             };
-            // A target the walk could not resolve contributes nothing, and a
-            // silent nothing is the failure this whole crate is built around.
+            merge_completeness(&mut completeness, &layered.edges.completeness);
+            merge_completeness(&mut completeness, &layered.blast_radius.layers.completeness);
             if !layered.blast_radius.unmatched_targets.is_empty() {
-                incomplete = true;
-            }
-            if layered.blast_radius.layers.truncated || layered.edges.truncated {
-                incomplete = true;
+                if let Some(acc) = completeness.as_mut() {
+                    for target in &layered.blast_radius.unmatched_targets {
+                        acc.push_unmatched_target(target.clone());
+                    }
+                }
             }
             for layer in &layered.blast_radius.layers.items {
-                // A band that was trimmed by the per-layer cap is a band
-                // missing symbols, and nothing downstream could tell. The
-                // count is right there, so read it rather than trusting the
-                // list's length.
                 if layer.nodes_omitted > 0 {
-                    incomplete = true;
+                    if let Some(acc) = completeness.as_mut() {
+                        acc.cap_truncation.truncated = true;
+                    }
                 }
                 fold_band(&layer.nodes, layer.depth as u32, &mut nearest);
             }
@@ -441,12 +466,19 @@ impl CodeGraph for StoreGraph<'_> {
                 .then(a.file_path.cmp(&b.file_path))
                 .then(a.qualified_name.cmp(&b.qualified_name))
         });
-        (entries, incomplete)
+        (
+            entries,
+            completeness.unwrap_or_else(dc_regress::CompletenessEnvelope::clean),
+        )
     }
 
-    fn affected_tests(&self, seeds: &[String], depth: u32) -> (Vec<AffectedTestFile>, bool) {
+    fn affected_tests(
+        &self,
+        seeds: &[String],
+        depth: u32,
+    ) -> (Vec<AffectedTestFile>, dc_regress::CompletenessEnvelope) {
         if seeds.is_empty() {
-            return (Vec::new(), false);
+            return (Vec::new(), dc_regress::CompletenessEnvelope::clean());
         }
         // `affected_tests` refuses more than `MAX_NEIGHBOR_TARGETS` targets
         // outright rather than trimming, so a change touching more symbols
@@ -457,16 +489,24 @@ impl CodeGraph for StoreGraph<'_> {
         // seeds that did not fit, with nothing in the report to say so.
         let engine = StoreQueryEngine::new(self.store).with_stacked(self.stacked);
         let mut nearest: HashMap<String, u32> = HashMap::new();
-        let mut incomplete = false;
+        let mut completeness: Option<dc_regress::CompletenessEnvelope> = None;
+        let mut fold_env = |env: &dc_regress::CompletenessEnvelope| match &mut completeness {
+            Some(acc) => acc.merge(env),
+            None => completeness = Some(env.clone()),
+        };
 
         for chunk in seeds.chunks(devmap_query::MAX_NEIGHBOR_TARGETS) {
-            let Ok(report) = engine.affected_tests(chunk, TESTS_BUDGET, 0.0, depth as usize) else {
-                incomplete = true;
-                continue;
+            let report = match engine.affected_tests(chunk, TESTS_BUDGET, 0.0, depth as usize) {
+                Ok(report) => report,
+                Err(err) => {
+                    fold_env(&dc_regress::CompletenessEnvelope::unavailable(
+                        err.to_string(),
+                    ));
+                    continue;
+                }
             };
-            if report.tests.truncated || report.blast_radius.layers.truncated {
-                incomplete = true;
-            }
+            fold_env(&report.tests.completeness);
+            fold_env(&report.blast_radius.layers.completeness);
             for test in &report.tests.items {
                 let distance = test.depth as u32;
                 nearest
@@ -481,7 +521,10 @@ impl CodeGraph for StoreGraph<'_> {
             .map(|(path, distance)| AffectedTestFile { path, distance })
             .collect();
         tests.sort_by(|a, b| a.distance.cmp(&b.distance).then(a.path.cmp(&b.path)));
-        (tests, incomplete)
+        (
+            tests,
+            completeness.unwrap_or_else(dc_regress::CompletenessEnvelope::clean),
+        )
     }
 
     fn resolve_symptom(&self, symptom: &str) -> Vec<String> {
@@ -812,8 +855,8 @@ mod tests {
             assert!(matches!(delta_basis, BlobIdentity::Worktree { .. }));
 
             // Cone from delta symptom reaches committed target_fn.
-            let (cone, incomplete) = graph.cone("src/delta_caller.rs::delta_symptom", 3);
-            assert!(!incomplete);
+            let (cone, completeness) = graph.cone("src/delta_caller.rs::delta_symptom", 3);
+            assert!(!completeness.is_incomplete(), "{completeness:?}");
             assert!(
                 cone.iter()
                     .any(|e| e.qualified_name == "src/lib.rs::target_fn"),

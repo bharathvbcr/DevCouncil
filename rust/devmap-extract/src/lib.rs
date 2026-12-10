@@ -5,6 +5,7 @@
 pub mod androidmanifest;
 pub mod cache;
 pub mod clonesig;
+pub mod completeness;
 #[cfg(feature = "parse")]
 mod cmacro;
 pub mod deref;

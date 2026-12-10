@@ -111,7 +111,12 @@ pub fn workspace_search(
             .then_with(|| a.hit.symbol_name.cmp(&b.hit.symbol_name))
     });
 
-    let budgeted = budget_take(all, token_budget, |entry| search_hit_tokens(&entry.hit));
+    let budgeted = budget_take(
+        all,
+        token_budget,
+        |entry| search_hit_tokens(&entry.hit),
+        crate::model::CompletenessEnvelope::clean(),
+    );
     // `matched_total` counts every match each repository found, so it is never
     // below what was shown; the saturating subtraction is belt-and-braces
     // against a store that miscounts rather than a state this can reach.

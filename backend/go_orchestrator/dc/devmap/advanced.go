@@ -43,8 +43,9 @@ type AdvancedQuery struct {
 // store identity and generation before and after the query; it does not claim a
 // database transaction spans the subprocess calls.
 type AdvancedResult struct {
-	Data  json.RawMessage `json:"data"`
-	Index *Status         `json:"index"`
+	Data         json.RawMessage      `json:"data"`
+	Index        *Status              `json:"index"`
+	Completeness CompletenessEnvelope `json:"completeness"`
 }
 
 // ValidateAdvancedQuery validates host-controlled query fields without
@@ -180,7 +181,45 @@ func (c *Client) Advanced(ctx context.Context, q AdvancedQuery) (AdvancedResult,
 		return AdvancedResult{}, fmt.Errorf("devmap index changed during %s (before db=%q generation=%d; after db=%q generation=%d); the answer cannot be qualified atomically",
 			q.Kind, before.DBPath, before.GenerationID, status.DBPath, status.GenerationID)
 	}
-	return AdvancedResult{Data: data, Index: status}, nil
+	completeness := extractAdvancedCompleteness(q.Kind, data)
+	completeness.MergeStatus(status)
+	return AdvancedResult{Data: data, Index: status, Completeness: completeness}, nil
+}
+
+func extractAdvancedCompleteness(kind QueryKind, data json.RawMessage) CompletenessEnvelope {
+	trimmed := bytes.TrimSpace(data)
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &top); err != nil || top == nil {
+		return CleanCompleteness()
+	}
+	switch kind {
+	case QueryExplore:
+		env := extractCompletenessFromRaw(top["definitions"])
+		if rawBlast, ok := top["blast_radius"]; ok {
+			var blast map[string]json.RawMessage
+			if json.Unmarshal(rawBlast, &blast) == nil {
+				env.Merge(extractCompletenessFromRaw(blast["layers"]))
+			}
+		}
+		return env
+	case QueryAffected:
+		env := extractCompletenessFromRaw(top["tests"])
+		if rawBlast, ok := top["blast_radius"]; ok {
+			var blast map[string]json.RawMessage
+			if json.Unmarshal(rawBlast, &blast) == nil {
+				env.Merge(extractCompletenessFromRaw(blast["layers"]))
+			}
+		}
+		return env
+	case QueryAskEvidence:
+		env := extractCompletenessFromRaw(trimmed)
+		if rawRel, ok := top["related_tests"]; ok {
+			env.Merge(extractCompletenessFromRaw(rawRel))
+		}
+		return env
+	default:
+		return extractCompletenessFromRaw(trimmed)
+	}
 }
 
 // ValidateAdvancedResult checks an interchangeable adapter's success value at
@@ -339,8 +378,8 @@ func validateAdvancedStatus(status *Status, kind QueryKind) error {
 	if status == nil {
 		return fmt.Errorf("devmap status is missing")
 	}
-	if status.HostContractVersion != 1 {
-		return fmt.Errorf("devmap host contract %d is unsupported; this build requires 1", status.HostContractVersion)
+	if status.HostContractVersion != HostContractVersion {
+		return fmt.Errorf("devmap host contract %d is unsupported; this build requires %d", status.HostContractVersion, HostContractVersion)
 	}
 	// The versioned host contract owns compatibility. Schema numbers and the
 	// relation string are diagnostics; treating exact equality as the contract

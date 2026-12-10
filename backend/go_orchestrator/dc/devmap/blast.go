@@ -46,6 +46,8 @@ type Blast struct {
 	Unattributed []BlastUnattributed
 	// Unavailable names every way the answer is a lower bound.
 	Unavailable []BlastUnavailable
+	// Completeness is the unified completeness envelope emitted by devmap v2+.
+	Completeness CompletenessEnvelope
 }
 
 // BlastChangedFile is one file of the diff. Status is the producer's kind:
@@ -139,7 +141,8 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 				NearestSymbol string `json:"nearest_symbol"`
 			} `json:"reason"`
 		} `json:"unattributed"`
-		Unavailable *[]json.RawMessage `json:"unavailable"`
+		Unavailable  *[]json.RawMessage    `json:"unavailable"`
+		Completeness *CompletenessEnvelope `json:"completeness"`
 	}
 	if err := json.Unmarshal(trimmed, &w); err != nil {
 		return nil, fmt.Errorf("devmap blast returned unparseable output: %w", err)
@@ -162,7 +165,23 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 		return nil, fmt.Errorf("devmap blast lacks required field(s) %s; its completeness cannot be qualified", strings.Join(missing, ", "))
 	}
 
-	b := &Blast{Change: *w.Change, Complete: *w.Complete, Seeds: *w.Seeds, Impacted: *w.Impacted, Tests: *w.Tests}
+	b := &Blast{
+		Change:       *w.Change,
+		Complete:     *w.Complete,
+		Seeds:        *w.Seeds,
+		Impacted:     *w.Impacted,
+		Tests:        *w.Tests,
+		Completeness: CleanCompleteness(),
+	}
+	if w.Completeness != nil {
+		b.Completeness = *w.Completeness
+		b.Completeness.Normalize()
+		for i, cb := range b.Completeness.CallBlindFiles {
+			if err := checkRepoPath(cb.Path); err != nil {
+				return nil, fmt.Errorf("devmap blast completeness.call_blind_files[%d]: %w", i, err)
+			}
+		}
+	}
 	for i, f := range *w.ChangedFiles {
 		if err := checkRepoPath(f.Path); err != nil {
 			return nil, fmt.Errorf("devmap blast changed_files[%d]: %w", i, err)

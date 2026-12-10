@@ -67,14 +67,27 @@ impl CodeGraph for FakeGraph {
             self.basis.clone().unwrap_or(BlobIdentity::Unknown),
         )
     }
-    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, bool) {
-        (Vec::new(), false)
+    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, dc_regress::CompletenessEnvelope) {
+        (Vec::new(), dc_regress::CompletenessEnvelope::clean())
     }
-    fn impacted(&self, _seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, bool) {
-        (Vec::new(), false)
+    fn impacted(
+        &self,
+        _seeds: &[String],
+        _depth: u32,
+    ) -> (Vec<ConeEntry>, dc_regress::CompletenessEnvelope) {
+        (Vec::new(), dc_regress::CompletenessEnvelope::clean())
     }
-    fn affected_tests(&self, _seeds: &[String], _depth: u32) -> (Vec<AffectedTestFile>, bool) {
-        (self.tests.clone(), self.tests_incomplete)
+    fn affected_tests(
+        &self,
+        _seeds: &[String],
+        _depth: u32,
+    ) -> (Vec<AffectedTestFile>, dc_regress::CompletenessEnvelope) {
+        let env = if self.tests_incomplete {
+            dc_regress::CompletenessEnvelope::cap_truncated("affected tests walk capped")
+        } else {
+            dc_regress::CompletenessEnvelope::clean()
+        };
+        (self.tests.clone(), env)
     }
     fn resolve_symptom(&self, _symptom: &str) -> Vec<String> {
         Vec::new()

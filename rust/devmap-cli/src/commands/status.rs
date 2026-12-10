@@ -385,7 +385,7 @@ fn host_contract_fields(
     };
     let reader_ready = relation == "current";
     serde_json::Map::from_iter([
-        ("host_contract_version".into(), serde_json::json!(1)),
+        ("host_contract_version".into(), serde_json::json!(2)),
         (
             "binary_version".into(),
             serde_json::json!(env!("CARGO_PKG_VERSION")),

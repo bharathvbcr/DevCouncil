@@ -15,18 +15,24 @@ const (
 	BlastErrUnattributedMismatch = "blast_unattributed_mismatch"
 	BlastErrInvalidPath          = "blast_invalid_path"
 
-	BlastDegFileNotIndexed     = "blast_file_not_indexed"
-	BlastDegBasisMismatch      = "blast_basis_mismatch"
-	BlastDegContentUnavailable = "blast_content_unavailable"
-	BlastDegBeyondEndOfFile    = "blast_beyond_end_of_file"
-	BlastDegUnknownUnavailable = "blast_unknown_unavailable"
-	BlastDegUnknownUnattrib    = "blast_unknown_unattributed"
+	BlastDegFileNotIndexed        = "blast_file_not_indexed"
+	BlastDegBasisMismatch         = "blast_basis_mismatch"
+	BlastDegContentUnavailable    = "blast_content_unavailable"
+	BlastDegBeyondEndOfFile       = "blast_beyond_end_of_file"
+	BlastDegUnknownUnavailable    = "blast_unknown_unavailable"
+	BlastDegUnknownUnattrib       = "blast_unknown_unattributed"
+	BlastDegGraphCoverageGap      = "blast_graph_coverage_gap"
+	BlastDegCallBlindFile         = "blast_call_blind_file"
+	BlastDegResolutionUnavailable = "blast_resolution_unavailable"
+	BlastDegUnmatchedTarget       = "blast_unmatched_target"
+	BlastDegIndexStale            = "blast_index_stale"
 
 	BlastNoticeImpactIncomplete   = "blast_impact_incomplete"
 	BlastNoticeTestsIncomplete    = "blast_affected_tests_incomplete"
 	BlastNoticeOwnersUnavailable  = "blast_owners_unavailable"
 	BlastNoticeOutsideEverySymbol = "blast_outside_every_symbol"
 	BlastNoticeNoPostImageLines   = "blast_no_post_image_lines"
+	BlastNoticeCapTruncated       = "blast_cap_truncated"
 )
 
 // QualifyBlast validates a DevMap blast result against headSHA and classifies
@@ -80,6 +86,13 @@ func QualifyBlast(blast *devmap.Blast, blastErr error, headSHA string) BlastQual
 			return q
 		}
 	}
+	for _, cb := range blast.Completeness.CallBlindFiles {
+		if err := gitrev.CheckRepoPath(cb.Path); err != nil {
+			q.Error = true
+			q.ErrorCode = BlastErrInvalidPath
+			return q
+		}
+	}
 
 	// Check change_unattributed consistency against the unattributed list.
 	hasChangeUnattrib := false
@@ -111,9 +124,11 @@ func QualifyBlast(blast *devmap.Blast, blastErr error, headSHA string) BlastQual
 	}
 	sort.Strings(q.AffectedTests)
 
+	hasCapNotice := false
 	for _, u := range blast.Unavailable {
 		switch u.Kind {
 		case "impact_incomplete":
+			hasCapNotice = true
 			msg := "Impact walk stopped at depth limit; impact counts are a lower bound."
 			if u.Depth != nil && u.Reached != nil {
 				msg = fmt.Sprintf("Impact walk stopped at depth %d (%d symbols reached); impact counts are a lower bound.", *u.Depth, *u.Reached)
@@ -123,6 +138,7 @@ func QualifyBlast(blast *devmap.Blast, blastErr error, headSHA string) BlastQual
 				Message: msg,
 			})
 		case "affected_tests_incomplete":
+			hasCapNotice = true
 			q.Notices = append(q.Notices, NoticeItem{
 				Code:    BlastNoticeTestsIncomplete,
 				Message: "Affected-test walk stopped at limit; test list is a lower bound.",
@@ -140,6 +156,52 @@ func QualifyBlast(blast *devmap.Blast, blastErr error, headSHA string) BlastQual
 				Message: "DevMap blast reported an unrecognized completeness limitation.",
 			})
 		}
+	}
+
+	// Consume the unified CompletenessEnvelope with fixed-vocabulary messages
+	// (never copying free-form Rust diagnostic text into PR gate output).
+	env := blast.Completeness
+	if len(env.GraphCoverageGaps) > 0 {
+		q.Complete = false
+		q.Degraded = append(q.Degraded, DegradedItem{
+			Code:    BlastDegGraphCoverageGap,
+			Message: "DevMap reported graph coverage gaps; impact analysis is incomplete.",
+		})
+	}
+	for _, cb := range env.CallBlindFiles {
+		q.Complete = false
+		q.Degraded = append(q.Degraded, DegradedItem{
+			Code:    BlastDegCallBlindFile,
+			Path:    cb.Path,
+			Message: "File language has no call extractor in DevMap; callers cannot be verified.",
+		})
+	}
+	if env.Resolution.Status == devmap.ResolutionUnavailable {
+		q.Complete = false
+		q.Degraded = append(q.Degraded, DegradedItem{
+			Code:    BlastDegResolutionUnavailable,
+			Message: "DevMap symbol resolution was unavailable for blast analysis.",
+		})
+	}
+	if len(env.UnmatchedTargets) > 0 {
+		q.Complete = false
+		q.Degraded = append(q.Degraded, DegradedItem{
+			Code:    BlastDegUnmatchedTarget,
+			Message: "One or more blast targets could not be matched in the DevMap index.",
+		})
+	}
+	if env.IsStale() {
+		q.Complete = false
+		q.Degraded = append(q.Degraded, DegradedItem{
+			Code:    BlastDegIndexStale,
+			Message: "DevMap index is stale relative to the working tree.",
+		})
+	}
+	if env.CapTruncation.Truncated && !hasCapNotice {
+		q.Notices = append(q.Notices, NoticeItem{
+			Code:    BlastNoticeCapTruncated,
+			Message: "DevMap blast result was truncated by a cap; counts are a lower bound.",
+		})
 	}
 
 	for _, u := range blast.Unattributed {

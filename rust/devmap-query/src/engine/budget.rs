@@ -1,7 +1,7 @@
 use super::EXPLORE_DEFINITION_OVERHEAD_TOKENS;
 use crate::model::{
-    AffectedTest, BlastLayer, ExploreBudget, ExploreDefinition, ResolutionAvailability, Response,
-    SourceFreshness,
+    AffectedTest, BlastLayer, CompletenessEnvelope, ExploreBudget, ExploreDefinition,
+    ResolutionAvailability, Response, SourceFreshness,
 };
 use devmap_extract::model::Span;
 use std::collections::{BTreeMap, BTreeSet};
@@ -116,6 +116,12 @@ pub(super) fn record_test_hit(
 /// `finish`; the in-memory engine has no store and keeps this sentence, which
 /// is the one its answers already carry.
 pub(super) fn unavailable_response<T>(resolution: ResolutionAvailability) -> Response<T> {
+    let completeness = match &resolution {
+        ResolutionAvailability::Available => CompletenessEnvelope::clean(),
+        ResolutionAvailability::Unavailable { reason } => {
+            CompletenessEnvelope::unavailable(reason.clone())
+        }
+    };
     Response {
         source_freshness: SourceFreshness::unverified(
             "whole-tree source freshness was not checked for this answer",
@@ -136,6 +142,7 @@ pub(super) fn unavailable_response<T>(resolution: ResolutionAvailability) -> Res
         unresolved_namesakes: None,
         note: None,
         scope: None,
+        completeness,
     }
 }
 
@@ -266,7 +273,12 @@ pub(super) fn search_rank_pool_size(token_budget: u32) -> usize {
         .max(page)
 }
 
-pub fn budget_take<T, F>(items: Vec<T>, token_budget: u32, cost_of: F) -> Response<T>
+pub fn budget_take<T, F>(
+    items: Vec<T>,
+    token_budget: u32,
+    cost_of: F,
+    mut completeness: CompletenessEnvelope,
+) -> Response<T>
 where
     F: Fn(&T) -> u32,
 {
@@ -293,12 +305,27 @@ where
         out.push(item);
     }
 
+    let hidden = total.saturating_sub(out.len() as u32);
+    if truncated || hidden > 0 {
+        completeness.cap_truncation.truncated = true;
+        completeness.cap_truncation.budget_truncated = Some(true);
+        if hidden > 0 {
+            completeness.cap_truncation.hidden = Some(
+                completeness
+                    .cap_truncation
+                    .hidden
+                    .unwrap_or(0)
+                    .saturating_add(hidden),
+            );
+        }
+    }
+
     Response {
         source_freshness: crate::model::SourceFreshness::unverified(
             "whole-tree source freshness was not checked for this answer",
         ),
         shown: out.len() as u32,
-        hidden: total.saturating_sub(out.len() as u32),
+        hidden,
         total,
         truncated,
         tokens_used: current_tokens,
@@ -313,10 +340,16 @@ where
         unresolved_namesakes: None,
         note: None,
         scope: None,
+        completeness,
     }
 }
 
-pub(super) fn atomic_budget_take<T, F>(items: Vec<T>, token_budget: u32, cost_of: F) -> Response<T>
+pub(super) fn atomic_budget_take<T, F>(
+    items: Vec<T>,
+    token_budget: u32,
+    cost_of: F,
+    mut completeness: CompletenessEnvelope,
+) -> Response<T>
 where
     F: Fn(&T) -> u32,
 {
@@ -325,6 +358,18 @@ where
         .iter()
         .fold(0u32, |sum, item| sum.saturating_add(cost_of(item)));
     if required > token_budget {
+        let truncated = total > 0;
+        if truncated {
+            completeness.cap_truncation.truncated = true;
+            completeness.cap_truncation.budget_truncated = Some(true);
+            completeness.cap_truncation.hidden = Some(
+                completeness
+                    .cap_truncation
+                    .hidden
+                    .unwrap_or(0)
+                    .saturating_add(total),
+            );
+        }
         return Response {
             source_freshness: crate::model::SourceFreshness::unverified(
                 "whole-tree source freshness was not checked for this answer",
@@ -333,7 +378,7 @@ where
             shown: 0,
             hidden: total,
             total,
-            truncated: total > 0,
+            truncated,
             tokens_used: 0,
             resolution: ResolutionAvailability::Available,
             walk_incomplete: None,
@@ -345,6 +390,7 @@ where
             unresolved_namesakes: None,
             note: None,
             scope: None,
+            completeness,
         };
     }
     Response {
@@ -367,6 +413,7 @@ where
         unresolved_namesakes: None,
         note: None,
         scope: None,
+        completeness,
     }
 }
 

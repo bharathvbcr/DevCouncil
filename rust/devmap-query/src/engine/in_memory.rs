@@ -53,6 +53,7 @@ impl<'a> QueryEngine<'a> {
                 unresolved_namesakes: None,
                 note: None,
                 scope: None,
+                completeness: crate::model::CompletenessEnvelope::clean(),
             };
         }
         let q_lower = req.query.to_lowercase();
@@ -137,11 +138,16 @@ impl<'a> QueryEngine<'a> {
                 .then_with(|| a.span.cmp(&b.span))
         });
 
-        let mut response = budget_take(hits, req.token_budget, |hit| {
-            u32::try_from(hit.source_span.len() / 4)
-                .unwrap_or(u32::MAX)
-                .saturating_add(20)
-        });
+        let mut response = budget_take(
+            hits,
+            req.token_budget,
+            |hit| {
+                u32::try_from(hit.source_span.len() / 4)
+                    .unwrap_or(u32::MAX)
+                    .saturating_add(20)
+            },
+            crate::model::CompletenessEnvelope::clean(),
+        );
         // The same caveat the store-backed search carries, from the same owner
         // asked of what this engine actually has. A refused extraction in the
         // slice hides its symbols from this loop exactly as a refused row hides
@@ -165,6 +171,7 @@ impl<'a> QueryEngine<'a> {
                 empty_result_gap(response.total, &req.query),
             ),
         );
+        response.sync_completeness();
         response
     }
 
@@ -320,12 +327,20 @@ impl<'a> QueryEngine<'a> {
             min_rung: None,
             shadowed_symbols,
         });
-        let mut response = budget_take(deps, req.token_budget, |_| 25);
+        let mut completeness = crate::model::CompletenessEnvelope::clean();
+        if let Some(ref gap) = coverage_gap {
+            completeness.push_coverage_gap(gap.clone());
+        }
+        for (path, lang) in &call_blind.blind {
+            completeness.push_call_blind_file(path.clone(), lang.clone());
+        }
+        let mut response = budget_take(deps, req.token_budget, |_| 25, completeness);
         response.note = note;
         response.walk_incomplete = devmap_analyze::combine_reasons(
             devmap_analyze::combine_reasons(response.walk_incomplete.take(), coverage_gap),
             call_blind.reason(),
         );
+        response.sync_completeness();
         response
     }
 
@@ -378,7 +393,24 @@ impl<'a> QueryEngine<'a> {
         });
         let radius =
             self.radius_attribution_gap(&reached_by(starts, &inbound), RadiusSide::Callers);
-        let mut response = budget_take(inbound, req.token_budget, |_| 25);
+        let mut completeness = crate::model::CompletenessEnvelope::clean();
+        if let Some(ref gap) = self.coverage_gap {
+            completeness.push_coverage_gap(gap.clone());
+        }
+        if let Some(ref r) = radius {
+            completeness.push_coverage_gap(r.clone());
+        }
+        if let Some(stop_reason) = walk.stop.reason(opts.max_depth, opts.max_nodes) {
+            completeness.cap_truncation.truncated = true;
+            if walk.stop.depth_capped {
+                completeness.cap_truncation.depth_capped = Some(true);
+            }
+            if walk.stop.node_capped {
+                completeness.cap_truncation.node_capped = Some(true);
+            }
+            completeness.cap_truncation.reason = Some(stop_reason);
+        }
+        let mut response = budget_take(inbound, req.token_budget, |_| 25, completeness);
         // The walk's own "I stopped looking" signal, carried the way
         // `StoreQueryEngine::traverse` carries it (engine.rs, `traverse`).
         // Discarding it published a depth-capped walk as a complete answer:
@@ -392,6 +424,7 @@ impl<'a> QueryEngine<'a> {
             walk.stop.reason(opts.max_depth, opts.max_nodes),
             devmap_analyze::combine_reasons(self.coverage_gap.clone(), radius),
         );
+        response.sync_completeness();
         response
     }
 
@@ -460,12 +493,30 @@ impl<'a> QueryEngine<'a> {
         });
         let radius =
             self.radius_attribution_gap(&reached_by(starts, &outbound), RadiusSide::Callees);
-        let mut response = budget_take(outbound, req.token_budget, |_| 25);
+        let mut completeness = crate::model::CompletenessEnvelope::clean();
+        if let Some(ref gap) = self.coverage_gap {
+            completeness.push_coverage_gap(gap.clone());
+        }
+        if let Some(ref r) = radius {
+            completeness.push_coverage_gap(r.clone());
+        }
+        if let Some(stop_reason) = walk.stop.reason(opts.max_depth, opts.max_nodes) {
+            completeness.cap_truncation.truncated = true;
+            if walk.stop.depth_capped {
+                completeness.cap_truncation.depth_capped = Some(true);
+            }
+            if walk.stop.node_capped {
+                completeness.cap_truncation.node_capped = Some(true);
+            }
+            completeness.cap_truncation.reason = Some(stop_reason);
+        }
+        let mut response = budget_take(outbound, req.token_budget, |_| 25, completeness);
         // Same signal, same reason as `impact` above.
         response.walk_incomplete = devmap_analyze::combine_reasons(
             walk.stop.reason(opts.max_depth, opts.max_nodes),
             devmap_analyze::combine_reasons(self.coverage_gap.clone(), radius),
         );
+        response.sync_completeness();
         response
     }
 }

@@ -125,7 +125,7 @@ fn test_v12_dead_honest_counts() {
         .into_iter()
         .filter(|d| !d.is_exempt)
         .collect();
-    let payload = budget_take(dead, 50, |_| 20);
+    let payload = budget_take(dead, 50, |_| 20, devmap_query::CompletenessEnvelope::clean());
     assert_eq!(payload.shown + payload.hidden, payload.total);
     assert_eq!(payload.hidden, payload.total - payload.shown);
     if payload.truncated {

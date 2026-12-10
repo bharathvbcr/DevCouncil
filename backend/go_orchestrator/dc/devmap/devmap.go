@@ -388,7 +388,7 @@ type Edge struct {
 func (e Edge) identified() bool { return e.SourceFile != "" || e.TargetFile != "" }
 
 // page is the wire shape of a list query (`search`, `dead`, `deps`, and each
-// half of `neighbors`), including the producer's note and partial-walk mark.
+// half of `neighbors`), including the producer's note and completeness envelope.
 type page[T any] struct {
 	Items  []T `json:"items"`
 	Hidden int `json:"hidden"`
@@ -397,16 +397,34 @@ type page[T any] struct {
 	Note string `json:"note"`
 	// WalkIncomplete is the producer's statement that the answer is partial.
 	WalkIncomplete string `json:"walk_incomplete"`
+	// Completeness is the unified completeness envelope emitted by devmap v2+.
+	Completeness *CompletenessEnvelope `json:"completeness,omitempty"`
 }
 
-// annotated is implemented by wire shapes that carry the producer's own
-// qualifications of an answer, so runQuery can pass them on instead of
-// flattening the answer to its items.
-type annotated interface {
-	annotations() (note, walkIncomplete string)
+// wireEnvelope is enforced at compile time on every runQuery wire type so no
+// query surface can silently drop its completeness metadata.
+type wireEnvelope interface {
+	completenessEnvelope() (note, walkIncomplete string, env CompletenessEnvelope)
 }
 
-func (p page[T]) annotations() (string, string) { return p.Note, p.WalkIncomplete }
+func (p page[T]) completenessEnvelope() (string, string, CompletenessEnvelope) {
+	var env CompletenessEnvelope
+	if p.Completeness != nil {
+		env = *p.Completeness
+		env.Normalize()
+	} else {
+		env = CleanCompleteness()
+		if p.Hidden > 0 {
+			env.CapTruncation.Truncated = true
+			h := p.Hidden
+			env.CapTruncation.Hidden = &h
+		}
+		if p.WalkIncomplete != "" {
+			env.PushCoverageGap(p.WalkIncomplete)
+		}
+	}
+	return p.Note, p.WalkIncomplete, env
+}
 
 type (
 	edgeResult   = page[Edge]
@@ -434,6 +452,36 @@ type neighborsResult struct {
 	Neighbors []NeighborEntry `json:"neighbors"`
 }
 
+func (n neighborsResult) completenessEnvelope() (string, string, CompletenessEnvelope) {
+	var notes []string
+	var incompletes []string
+	var merged *CompletenessEnvelope
+	fold := func(p edgeResult) {
+		note, inc, env := p.completenessEnvelope()
+		if note != "" {
+			notes = append(notes, note)
+		}
+		if inc != "" {
+			incompletes = append(incompletes, inc)
+		}
+		if merged == nil {
+			cp := env
+			merged = &cp
+		} else {
+			merged.Merge(env)
+		}
+	}
+	for _, entry := range n.Neighbors {
+		fold(entry.Callers)
+		fold(entry.Callees)
+	}
+	if merged == nil {
+		clean := CleanCompleteness()
+		merged = &clean
+	}
+	return strings.Join(notes, "; "), strings.Join(incompletes, "; "), *merged
+}
+
 // Result wraps any answer with what the caller needs to judge it.
 type Result[T any] struct {
 	Items []T
@@ -451,10 +499,15 @@ type Result[T any] struct {
 	Stale bool
 	// Degraded names why an answer is less than it appears.
 	Degraded []string
+	// Completeness is the unified completeness envelope merged from the wire
+	// response and the index status check.
+	Completeness CompletenessEnvelope
 }
 
 // Clean reports whether the answer is complete and current.
-func (r Result[T]) Clean() bool { return !r.Stale && r.Hidden == 0 && len(r.Degraded) == 0 }
+func (r Result[T]) Clean() bool {
+	return !r.Stale && r.Hidden == 0 && len(r.Degraded) == 0 && !r.Completeness.HasGraphGaps()
+}
 
 // Refusal is one file the indexer declined to read, and the reason it gave.
 type Refusal struct {
@@ -1097,7 +1150,7 @@ func queryPage[T any](ctx context.Context, c *Client, command string, extra ...s
 // Freshness is read per query rather than cached. The case that matters is the
 // query issued after ten minutes of editing, when a status checked at startup
 // would still say fresh.
-func runQuery[T any, W any](ctx context.Context, c *Client,
+func runQuery[T any, W wireEnvelope](ctx context.Context, c *Client,
 	extract func(W) ([]T, int), args ...string) (Result[T], error) {
 
 	var wire W
@@ -1108,14 +1161,36 @@ func runQuery[T any, W any](ctx context.Context, c *Client,
 	if err := assertShape(args[0], items); err != nil {
 		return Result[T]{}, err
 	}
-	result := Result[T]{Items: items, Hidden: hidden}
-	if a, ok := any(wire).(annotated); ok {
-		note, incomplete := a.annotations()
-		result.Note = note
-		if incomplete != "" {
-			result.Degraded = append(result.Degraded,
-				"devmap says the answer is partial: "+incomplete)
+	note, incomplete, env := wire.completenessEnvelope()
+	if hidden > 0 {
+		env.CapTruncation.Truncated = true
+		if env.CapTruncation.Hidden == nil {
+			h := hidden
+			env.CapTruncation.Hidden = &h
 		}
+	}
+	result := Result[T]{
+		Items:        items,
+		Hidden:       hidden,
+		Note:         note,
+		Completeness: env,
+	}
+	if incomplete != "" {
+		result.Degraded = append(result.Degraded,
+			"devmap says the answer is partial: "+incomplete)
+	} else if env.Resolution.Status == ResolutionUnavailable {
+		reason := env.Resolution.Reason
+		if reason == "" {
+			reason = "resolution unavailable"
+		}
+		result.Degraded = append(result.Degraded,
+			"devmap resolution unavailable: "+reason)
+	} else if len(env.GraphCoverageGaps) > 0 {
+		result.Degraded = append(result.Degraded,
+			"devmap says the answer is partial: "+strings.Join(env.GraphCoverageGaps, "; "))
+	} else if len(env.CallBlindFiles) > 0 {
+		result.Degraded = append(result.Degraded,
+			fmt.Sprintf("devmap touched %d call-blind file(s) with no call extractor", len(env.CallBlindFiles)))
 	}
 
 	status, err := c.Status(ctx)
@@ -1127,6 +1202,7 @@ func runQuery[T any, W any](ctx context.Context, c *Client,
 			fmt.Sprintf("index freshness unknown: %v", err))
 		return result, nil
 	}
+	result.Completeness.MergeStatus(status)
 	if !status.IsFresh {
 		result.Stale = true
 		result.Degraded = append(result.Degraded,
@@ -1139,6 +1215,9 @@ func runQuery[T any, W any](ctx context.Context, c *Client,
 	if status.Quarantined > 0 {
 		result.Degraded = append(result.Degraded,
 			fmt.Sprintf("%d file(s) are quarantined and are not represented", status.Quarantined))
+	}
+	for _, gap := range statusCoverageGapSummaries(status.CoverageGaps) {
+		result.Degraded = append(result.Degraded, "index coverage gap: "+gap)
 	}
 	if hidden > 0 {
 		result.Degraded = append(result.Degraded,
