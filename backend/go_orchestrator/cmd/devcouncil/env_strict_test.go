@@ -40,3 +40,25 @@ func TestOpenGateRejectsStaleRetiredAndUnknownEnvVars(t *testing.T) {
 		}
 	})
 }
+
+// The gate is opened from hooks, in whatever environment the host exported:
+// Manvi's own runtime variables, its CI's, GitPulse's. Those are not typos and
+// must not stop the gate from opening.
+func TestOpenGateAcceptsConsumerRuntimeEnvVars(t *testing.T) {
+	for name, value := range map[string]string{
+		"MANVI_FILE_LOG":            "0",
+		"MANVI_KEYCHAIN":            "off",
+		"MANVI_REQUIRE_MODULE_PINS": "1",
+		"MANVI_USER_CONFIG":         "/nonexistent/manvi/config.yaml",
+		"MANVI_PROJECT_ROOT":        "/nonexistent/project",
+		"MANVI_LLM_TIER_MAIN":       "claude-test",
+		"MANVI_HARNESS_SPEC":        "review",
+		"MANVI_CLAUDE_BINARY":       "/nonexistent/claude",
+		"MANVI_REV":                 "0000000000000000000000000000000000000000",
+	} {
+		t.Setenv(name, value)
+	}
+	if _, err := openGate(t.TempDir()); err != nil {
+		t.Fatalf("openGate refused an environment a consumer sets: %v", err)
+	}
+}

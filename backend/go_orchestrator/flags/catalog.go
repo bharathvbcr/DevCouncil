@@ -897,6 +897,14 @@ func refuseRetiredConfig(path string) error {
 // there may only be tightened, and a line that would loosen one fails the build
 // of the registry, naming the file, line and key. The environment is operator
 // scope and keeps full authority.
+//
+// The environment is loaded here, before the caller holds the registry, so it
+// is checked against this catalogue and the runtime names in runtimeenv.go
+// only. A consumer that defines flags of its own on the returned registry, or
+// reads MANVI_* variables directly, names their variables with
+// DeclareRuntimeEnv before calling this — otherwise a legal setting of one is
+// refused here as unknown — and calls LoadEnv again after its Define, which is
+// what reads those flags and checks the environment against the full set.
 func NewHarnessRegistry(configPath string) (*Registry, error) {
 	r := New()
 	if err := DefineHarnessFlags(r); err != nil {

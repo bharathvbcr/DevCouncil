@@ -382,20 +382,13 @@ func (r *Registry) LoadLayer(layer ConfigLayer) error {
 	return nil
 }
 
-// knownRuntimeEnv names non-flag MANVI_* environment variables read directly
-// by DevCouncil/Manvi runtime components (binary overrides, state dir, model).
-var knownRuntimeEnv = map[string]struct{}{
-	"MANVI_VERIFY_BINARY": {},
-	"MANVI_MAP_BINARY":    {},
-	"MANVI_GREP_BINARY":   {},
-	"MANVI_STORE_BINARY":  {},
-	"MANVI_STATE_DIR":     {},
-	"MANVI_MODEL":         {},
-}
-
 // ValidateEnv rejects legacy DEVHARNESS_* variables, retired MANVI_* variables,
-// and unknown MANVI_* variables against this registry's defined flags and known
-// runtime environment variables.
+// and unknown MANVI_* variables against this registry's defined flags and the
+// runtime environment variables runtimeenv.go names.
+//
+// The three checks run in that order and the first to find something is the
+// one reported, so a runtime name can never excuse a legacy or retired one: a
+// name on the retired list is refused before the runtime list is consulted.
 func (r *Registry) ValidateEnv(environ []string) error {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -417,12 +410,9 @@ func (r *Registry) validateEnvLocked(environ []string) error {
 		}
 		return fmt.Errorf("flags: retired environment variable(s) are set: %s", strings.Join(parts, "; "))
 	}
-	known := make(map[string]struct{}, len(r.defs)+len(knownRuntimeEnv))
+	known := make(map[string]struct{}, len(r.defs))
 	for key := range r.defs {
 		known[EnvKey(key)] = struct{}{}
-	}
-	for key := range knownRuntimeEnv {
-		known[key] = struct{}{}
 	}
 	var unknown []string
 	seenUnknown := map[string]struct{}{}
@@ -432,6 +422,9 @@ func (r *Registry) validateEnvLocked(environ []string) error {
 			continue
 		}
 		if _, ok := known[key]; ok {
+			continue
+		}
+		if IsRuntimeEnv(key) || r.inOpenDeferredNamespaceLocked(key) {
 			continue
 		}
 		if _, dup := seenUnknown[key]; dup {
