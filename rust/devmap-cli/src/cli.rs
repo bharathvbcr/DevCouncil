@@ -624,7 +624,7 @@ pub(crate) enum Commands {
     /// into this build, the resolved store path, and every `devmap` found on
     /// `PATH` plus common host configs (with version), so binary skew is visible
     /// before a hook or MCP entry points at the wrong one.
-    Doctor,
+    Doctor(commands::doctor::Args),
     /// Write a session insights report from the MCP query log.
     ///
     /// SessionEnd hooks share a short budget, so this only reads the live log
@@ -1054,7 +1054,7 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
         | Commands::Cache(_)
         | Commands::Seed(_)
         | Commands::Status(_)
-        | Commands::Doctor
+        | Commands::Doctor(_)
         | Commands::SessionReport(_)
         // Its arguments are validated by `session::record_gap`, which refuses
         // before it writes. Checking them here as well would put the same rule

@@ -124,7 +124,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::MapHtml(args) => map_html::run(cli, args),
         Commands::Freshness(args) => freshness::run(cli, args),
         Commands::Status(args) => status::run(cli, args),
-        Commands::Doctor => doctor::run(cli),
+        Commands::Doctor(args) => doctor::run(cli, args),
         Commands::SessionReport(args) => session_report::run(cli, args),
         Commands::GapRecord(args) => gap_record::run(cli, args),
         Commands::Paths(args) => paths::run(cli, args),

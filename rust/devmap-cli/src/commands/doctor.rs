@@ -6,14 +6,22 @@ use devmap_store::Store;
 use crate::agents;
 use crate::cli::Cli;
 use crate::installation::{
-    binaries_skew_warning, build_identity_json, duplicate_registration_message,
-    host_command_defect_warning, inventory_devmap_binaries, mcp_registration_inventory,
-    missing_binary_warning, plugin_cleanup_note, plugin_warning, post_tool_use_matcher_warning,
-    profile_hooks_warning, stale_server_warning, stray_state_warning,
+    binaries_skew_warning, build_identity_json, codex_trust_warning,
+    duplicate_registration_message, host_command_defect_warning, inventory_devmap_binaries,
+    mcp_registration_inventory, missing_binary_warning, plugin_cleanup_note, plugin_warning,
+    post_tool_use_matcher_warning, profile_hooks_warning, stale_server_warning,
+    stray_state_warning,
 };
 use crate::output::emit_json;
 
-pub(crate) fn run(cli: &Cli) -> anyhow::Result<()> {
+#[derive(clap::Args, Debug, Default)]
+pub(crate) struct Args {
+    /// Exit with status 1 if any warning field in the doctor report is non-null.
+    #[arg(long)]
+    pub fail_on_warnings: bool,
+}
+
+pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     // Never creates a store. The probe is what a host runs *before* it
     // trusts this binary against a tree it may not own; creating one
     // here would turn "is this binary usable?" into a write.
@@ -24,7 +32,30 @@ pub(crate) fn run(cli: &Cli) -> anyhow::Result<()> {
         cli.cli_freshness_walk_budget(),
     )?;
     emit_json(cli, &payload)?;
+    if args.fail_on_warnings && has_active_warnings(&payload) {
+        crate::filelog::finish(1);
+        std::process::exit(1);
+    }
     Ok(())
+}
+
+/// Whether the doctor report carries any non-null `*_warning` field (or a
+/// non-null nested `git.warning`). Housekeeping notes such as
+/// `plugin_cleanup_note` are excluded.
+fn has_active_warnings(report: &serde_json::Value) -> bool {
+    let Some(fields) = report.as_object() else {
+        return false;
+    };
+    if fields
+        .iter()
+        .any(|(key, value)| key.ends_with("_warning") && !value.is_null())
+    {
+        return true;
+    }
+    fields
+        .get("git")
+        .and_then(|git| git.get("warning"))
+        .is_some_and(|value| !value.is_null())
 }
 
 /// The structured answer `devmap doctor` emits.
@@ -72,6 +103,7 @@ fn doctor_report(
         "stray_state_warning": stray_state_warning(),
         "skills_receipt_warning": skills_receipt_warning(root),
         "plugin_warning": plugin_warning(),
+        "codex_trust_warning": codex_trust_warning(),
         "plugin_cleanup_note": plugin_cleanup_note(),
         "profile_hooks_warning": profile_hooks_warning(&abs_root),
         "post_tool_use_matcher_warning": post_tool_use_matcher_warning(&abs_root),
@@ -210,7 +242,32 @@ fn doctor_edge_confidence_mismatches(
     db: &std::path::Path,
     schema_version: Option<i32>,
 ) -> Result<usize, String> {
-    match schema_version {
+    let (target_db, target_schema) = match schema_version {
+        None => {
+            let lease_path = db.parent().map(|dir| dir.join("stack_lease.json"));
+            match lease_path {
+                Some(path) if path.is_file() => {
+                    let lease =
+                        devmap_query::stacked::StackLease::read_from(&path).map_err(|error| {
+                            format!("stacked worktree lease is corrupt or unreadable: {error}")
+                        })?;
+                    let base_sqlite = lease.base_sqlite_path();
+                    if !base_sqlite.is_file() {
+                        return Err(format!(
+                            "stacked worktree lease points to missing base snapshot {}",
+                            base_sqlite.display()
+                        ));
+                    }
+                    let base_schema = Store::stored_schema_version(&base_sqlite)
+                        .map_err(|error| format!("stacked base store unreadable: {error}"))?;
+                    (base_sqlite, base_schema)
+                }
+                _ => return Err("no devmap store at this path".to_string()),
+            }
+        }
+        Some(version) => (db.to_path_buf(), Some(version)),
+    };
+    match target_schema {
         None => return Err("no devmap store at this path".to_string()),
         Some(version) if version != devmap_store::CURRENT_SCHEMA_VERSION => {
             return Err(format!(
@@ -220,7 +277,8 @@ fn doctor_edge_confidence_mismatches(
         }
         Some(_) => {}
     }
-    let store = Store::open_read_only(db).map_err(|error| format!("store unreadable: {error}"))?;
+    let store =
+        Store::open_read_only(&target_db).map_err(|error| format!("store unreadable: {error}"))?;
     store
         .edge_confidence_mismatches()
         .map_err(|error| format!("edge read failed: {error}"))?
@@ -466,5 +524,36 @@ fn doctor_stacked_lane_freshness(
             "source_freshness": null,
             "error": err.to_string(),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_active_warnings_detects_any_warning_and_ignores_cleanup_notes() {
+        let clean = serde_json::json!({
+            "edge_confidence_warning": null,
+            "plugin_warning": null,
+            "codex_trust_warning": null,
+            "plugin_cleanup_note": "leftover cache version 0.0.1; safe to delete",
+            "git": { "warning": null, "error": null },
+        });
+        assert!(!has_active_warnings(&clean));
+
+        let with_codex = serde_json::json!({
+            "edge_confidence_warning": null,
+            "plugin_warning": null,
+            "codex_trust_warning": "Codex hooks.trust names missing /tmp/hooks.json: stale trust record",
+            "git": { "warning": null, "error": null },
+        });
+        assert!(has_active_warnings(&with_codex));
+
+        let with_git_warning = serde_json::json!({
+            "edge_confidence_warning": null,
+            "git": { "warning": "git too old", "error": null },
+        });
+        assert!(has_active_warnings(&with_git_warning));
     }
 }

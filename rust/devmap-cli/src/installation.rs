@@ -1998,31 +1998,47 @@ pub(crate) fn duplicate_registration_message(inventory: &serde_json::Value) -> O
     Some(message)
 }
 
-fn stray_state_dir_without_store(dir: &Path) -> bool {
-    dir.is_dir() && !dir.join("codeintel").join("devmap.sqlite").is_file()
+fn stray_state_dir_without_store(dir: &Path, is_home_devcouncil: bool) -> bool {
+    if !dir.is_dir() || dir.join("codeintel").join("devmap.sqlite").is_file() {
+        return false;
+    }
+    if is_home_devcouncil {
+        // `$HOME/.devcouncil` may legitimately hold non-codeintel DevCouncil
+        // files (config, task store, logs, caches). Only flag it as stray when
+        // it is empty or contains nothing outside `codeintel/`.
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            if entries
+                .flatten()
+                .any(|entry| entry.file_name().as_os_str() != "codeintel")
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 pub(crate) fn stray_state_warning() -> Option<String> {
     let mut hits = Vec::new();
-    let mut candidates = Vec::new();
+    let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
         let home = PathBuf::from(home);
-        candidates.push(home.join(".devcouncil"));
-        candidates.push(home.join(".devmap"));
+        candidates.push((home.join(".devcouncil"), true));
+        candidates.push((home.join(".devmap"), false));
     }
     for base in ["/tmp", "/private/tmp"] {
-        candidates.push(PathBuf::from(base).join(".devcouncil"));
-        candidates.push(PathBuf::from(base).join(".devmap"));
+        candidates.push((PathBuf::from(base).join(".devcouncil"), false));
+        candidates.push((PathBuf::from(base).join(".devmap"), false));
     }
     if let Ok(tmpdir) = std::env::var("TMPDIR") {
         if !tmpdir.is_empty() {
             let base = PathBuf::from(tmpdir);
-            candidates.push(base.join(".devcouncil"));
-            candidates.push(base.join(".devmap"));
+            candidates.push((base.join(".devcouncil"), false));
+            candidates.push((base.join(".devmap"), false));
         }
     }
-    for dir in candidates {
-        if stray_state_dir_without_store(&dir) {
+    for (dir, is_home_devcouncil) in candidates {
+        if stray_state_dir_without_store(&dir, is_home_devcouncil) {
             hits.push(dir.display().to_string());
         }
     }
@@ -2039,10 +2055,20 @@ pub(crate) fn stray_state_warning() -> Option<String> {
 /// Problems with the plugin Claude Code actually loads, each repaired by
 /// regenerating and reinstalling the bundle. SessionStart injects this, so it
 /// must never carry anything that remedy does not fix — see
-/// [`plugin_cleanup_note`] for what it deliberately leaves out.
+/// [`plugin_cleanup_note`] and [`codex_trust_warning`] for what it deliberately
+/// leaves out.
 pub(crate) fn plugin_warning() -> Option<String> {
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
     let issues = plugin_health(&home).issues;
+    (!issues.is_empty()).then(|| issues.join("; "))
+}
+
+/// Stale Codex `hooks.trust` records in `~/.codex/config.toml` that point to a
+/// missing `hooks.json`. Kept separate from [`plugin_warning`] because
+/// regenerating the Claude plugin bundle does not repair Codex configuration.
+pub(crate) fn codex_trust_warning() -> Option<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let issues = codex_trust_issues(&home);
     (!issues.is_empty()).then(|| issues.join("; "))
 }
 
@@ -2389,82 +2415,87 @@ fn plugin_health(home: &Path) -> PluginHealth {
                 .join(", ")
         ));
     }
-    for plugin in &install.loaded {
-        let dir = &plugin.dir;
-        if !dir.is_dir() {
-            let named_by = match plugin.origin {
-                claude::LoadOrigin::InstallRecord => "installed_plugins.json names this install",
-                claude::LoadOrigin::InPlace => {
-                    "the local marketplace loads the plugin in place from here"
-                }
-            };
-            issues.push(format!(
-                "{}: {named_by}, and it does not exist",
-                dir.display()
-            ));
-            continue;
-        }
-        let hooks = dir.join("hooks").join("hooks.json");
-        let mcp = dir.join(".mcp.json");
-        if !hooks.is_file() || !mcp.is_file() {
-            issues.push(format!(
-                "{}: installed plugin dir is missing hooks/hooks.json or .mcp.json at root \
-                 (malformed layout)",
-                dir.display()
-            ));
-            continue;
-        }
-        match plugin.version.as_deref() {
-            Some(version) if version == binary_version => {}
-            Some(version) => issues.push(format!(
-                "{}: installed plugin version {version} does not match binary {binary_version}",
-                dir.display()
-            )),
-            None => issues.push(format!(
-                "{}: no version could be read for the loaded plugin (`version` in \
-                 .claude-plugin/plugin.json for an in-place copy, the directory name for a \
-                 cached one); its version is unchecked",
-                dir.display()
-            )),
-        }
-        if let Ok(text) = integrate::read_host_config(&hooks) {
-            if text.contains("\"args\"") || text.contains("\"async\"") {
+    if install.enabled != Some(false) {
+        for plugin in &install.loaded {
+            let dir = &plugin.dir;
+            if !dir.is_dir() {
+                let named_by = match plugin.origin {
+                    claude::LoadOrigin::InstallRecord => {
+                        "installed_plugins.json names this install"
+                    }
+                    claude::LoadOrigin::InPlace => {
+                        "the local marketplace loads the plugin in place from here"
+                    }
+                };
                 issues.push(format!(
-                    "{}: hooks still use args/async; regenerate with `devmap claude plugin` \
-                     (shell-form required for Cursor/Codex)",
-                    hooks.display()
+                    "{}: {named_by}, and it does not exist",
+                    dir.display()
                 ));
+                continue;
             }
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-                if let Some(groups) = value
-                    .pointer("/hooks/SessionEnd")
-                    .and_then(|v| v.as_array())
-                {
-                    for group in groups {
-                        if let Some(handlers) = group.get("hooks").and_then(|v| v.as_array()) {
-                            for handler in handlers {
-                                if let Some(timeout) =
-                                    handler.get("timeout").and_then(serde_json::Value::as_f64)
-                                {
-                                    if timeout > f64::from(claude::SESSION_END_MAX_TIMEOUT_SECS) {
-                                        issues.push(format!(
-                                            "{}: SessionEnd timeout {timeout} exceeds host budget \
-                                             (max {})",
-                                            hooks.display(),
-                                            claude::SESSION_END_MAX_TIMEOUT_SECS
-                                        ));
+            let hooks = dir.join("hooks").join("hooks.json");
+            let mcp = dir.join(".mcp.json");
+            if !hooks.is_file() || !mcp.is_file() {
+                issues.push(format!(
+                    "{}: installed plugin dir is missing hooks/hooks.json or .mcp.json at root \
+                     (malformed layout)",
+                    dir.display()
+                ));
+                continue;
+            }
+            match plugin.version.as_deref() {
+                Some(version) if version == binary_version => {}
+                Some(version) => issues.push(format!(
+                    "{}: installed plugin version {version} does not match binary {binary_version}",
+                    dir.display()
+                )),
+                None => issues.push(format!(
+                    "{}: no version could be read for the loaded plugin (`version` in \
+                     .claude-plugin/plugin.json for an in-place copy, the directory name for a \
+                     cached one); its version is unchecked",
+                    dir.display()
+                )),
+            }
+            if let Ok(text) = integrate::read_host_config(&hooks) {
+                if text.contains("\"args\"") || text.contains("\"async\"") {
+                    issues.push(format!(
+                        "{}: hooks still use args/async; regenerate with `devmap claude plugin` \
+                         (shell-form required for Cursor/Codex)",
+                        hooks.display()
+                    ));
+                }
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if let Some(groups) = value
+                        .pointer("/hooks/SessionEnd")
+                        .and_then(|v| v.as_array())
+                    {
+                        for group in groups {
+                            if let Some(handlers) = group.get("hooks").and_then(|v| v.as_array()) {
+                                for handler in handlers {
+                                    if let Some(timeout) =
+                                        handler.get("timeout").and_then(serde_json::Value::as_f64)
+                                    {
+                                        if timeout > f64::from(claude::SESSION_END_MAX_TIMEOUT_SECS)
+                                        {
+                                            issues.push(format!(
+                                                "{}: SessionEnd timeout {timeout} exceeds host \
+                                                 budget (max {})",
+                                                hooks.display(),
+                                                claude::SESSION_END_MAX_TIMEOUT_SECS
+                                            ));
+                                        }
                                     }
-                                }
-                                if let Some(command) =
-                                    handler.get("command").and_then(serde_json::Value::as_str)
-                                {
-                                    if let Some(why) = claude::command_word_defect(command) {
-                                        issues.push(format!(
-                                            "{}: hook command {:?} starts with an executable that \
-                                             {why}; use an absolute shell-form path",
-                                            hooks.display(),
-                                            command.trim()
-                                        ));
+                                    if let Some(command) =
+                                        handler.get("command").and_then(serde_json::Value::as_str)
+                                    {
+                                        if let Some(why) = claude::command_word_defect(command) {
+                                            issues.push(format!(
+                                                "{}: hook command {:?} starts with an executable \
+                                                 that {why}; use an absolute shell-form path",
+                                                hooks.display(),
+                                                command.trim()
+                                            ));
+                                        }
                                     }
                                 }
                             }
@@ -2475,6 +2506,11 @@ fn plugin_health(home: &Path) -> PluginHealth {
         }
     }
 
+    PluginHealth { issues, cleanup }
+}
+
+fn codex_trust_issues(home: &Path) -> Vec<String> {
+    let mut issues = Vec::new();
     // Codex trust records naming a missing hooks.json.
     let codex_config = home.join(".codex").join("config.toml");
     if let Ok(text) = integrate::read_host_config(&codex_config) {
@@ -2494,8 +2530,7 @@ fn plugin_health(home: &Path) -> PluginHealth {
             }
         }
     }
-
-    PluginHealth { issues, cleanup }
+    issues
 }
 
 /// Parse `ps` elapsed time — `[[dd-]hh:]mm:ss` — into a duration.

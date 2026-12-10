@@ -105,7 +105,7 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
         }
         Commands::Freshness(_) => ("Freshness", "Checking what changed"),
         Commands::Status(_) => ("Status", "Taking the pulse"),
-        Commands::Doctor => ("Diagnostics", "Checking the moving parts"),
+        Commands::Doctor(_) => ("Diagnostics", "Checking the moving parts"),
         Commands::SessionReport(_) => ("Session report", "Retracing the session"),
         Commands::GapRecord(_) => ("Gap recorded", "Writing down what could not be answered"),
         Commands::Paths(_) => ("Paths", "Getting our bearings"),
