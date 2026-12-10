@@ -1201,6 +1201,43 @@ func (c *Client) decode(ctx context.Context, into any, timeout time.Duration, ar
 	return out.stderr, nil
 }
 
+// DoctorReport is the JSON output of `devmap --json doctor`.
+type DoctorReport struct {
+	StorePath          string `json:"store_path"`
+	FTSStorePath       string `json:"fts_store_path"`
+	StoreWarning       string `json:"store_warning"`
+	SearchIndexDamaged bool   `json:"search_index_damaged"`
+	SearchIndexWarning string `json:"search_index_warning"`
+	SchemaVersion      *int   `json:"schema_version"`
+	ExpectedSchema     *int   `json:"expected_schema_version"`
+}
+
+// Doctor inspects the DevMap store and its sibling FTS sidecar strictly
+// read-only by running `devmap --json doctor`. When dbPath is non-empty it is
+// passed via `--db` so the exact discovered store is inspected.
+func (c *Client) Doctor(ctx context.Context, dbPath string) (DoctorReport, error) {
+	args := []string{"doctor", "--root", c.Root}
+	if dbPath != "" {
+		args = append(args, "--db", dbPath)
+	}
+	timeout := c.Timeout
+	if timeout <= 0 || timeout > 15*time.Second {
+		timeout = 15 * time.Second
+	}
+	out, err := c.invoke(ctx, timeout, nil, args...)
+	if err != nil {
+		return DoctorReport{}, err
+	}
+	if out.runErr != nil {
+		return DoctorReport{}, out.failure("doctor")
+	}
+	var report DoctorReport
+	if err := json.Unmarshal(bytes.TrimSpace(out.stdout), &report); err != nil {
+		return DoctorReport{}, fmt.Errorf("devmap doctor returned invalid JSON: %w", err)
+	}
+	return report, nil
+}
+
 // invocation is one finished run: its bounded stdout, its notices, and how it
 // exited. A non-zero exit is carried rather than returned, because some
 // commands (`integrate --check`) answer with a report *and* a failing status.

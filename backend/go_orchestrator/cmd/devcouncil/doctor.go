@@ -3,15 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/console"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gatescfg"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
@@ -197,16 +195,6 @@ func printDoctor(r doctorReport) {
 	}
 }
 
-type devmapDoctorPayload struct {
-	StorePath          string `json:"store_path"`
-	FTSStorePath       string `json:"fts_store_path"`
-	StoreWarning       string `json:"store_warning"`
-	SearchIndexDamaged bool   `json:"search_index_damaged"`
-	SearchIndexWarning string `json:"search_index_warning"`
-	SchemaVersion      *int   `json:"schema_version"`
-	ExpectedSchema     *int   `json:"expected_schema_version"`
-}
-
 var sqliteFileHeader = []byte("SQLite format 3\x00")
 
 // resolveDevmapStorePaths finds an existing devmap store and its sibling FTS
@@ -257,24 +245,10 @@ func inspectDevmapStore(ctx context.Context, root string, report *doctorReport) 
 
 	bin, err := proc.ResolveComponent("devmap", root, proc.EnvOverride("DEVMAP_BIN"))
 	if err == nil && bin != "" {
-		probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(probeCtx, bin, "--json", "--root", root, "--db", dbPath, "doctor")
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		if runErr := cmd.Run(); runErr != nil {
-			detail := strings.TrimSpace(stderr.String())
-			if detail == "" {
-				detail = runErr.Error()
-			}
-			report.Problems = append(report.Problems, fmt.Sprintf("devmap doctor failed on %s: %s", dbPath, detail))
-			report.OK = false
-			return
-		}
-		var payload devmapDoctorPayload
-		if decErr := json.Unmarshal(stdout.Bytes(), &payload); decErr != nil {
-			report.Problems = append(report.Problems, fmt.Sprintf("devmap doctor returned invalid JSON: %v", decErr))
+		client := devmap.New(bin, root)
+		payload, runErr := client.Doctor(ctx, dbPath)
+		if runErr != nil {
+			report.Problems = append(report.Problems, fmt.Sprintf("devmap doctor failed on %s: %v", dbPath, runErr))
 			report.OK = false
 			return
 		}
