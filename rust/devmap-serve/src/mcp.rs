@@ -1331,6 +1331,42 @@ impl ToolSet {
     }
 }
 
+/// The `devmap` CLI command that answers the same question as a known MCP tool.
+///
+/// Used when a known tool is omitted from the active [`ToolSet`] (for example
+/// `DEVMAP_MCP_TOOLS=core` in Claude plugin sessions) so the in-band fallback
+/// gives the model an exact command to run instead of a dead end.
+pub fn cli_command_for_tool(name: &str) -> Option<&'static str> {
+    let (_, tag) = TOOLS.iter().find(|(tool, _)| *tool == name)?;
+    Some(match *tag {
+        "status" => "devmap status",
+        "search" => "devmap search",
+        "ask" => "devmap ask",
+        "ask_evidence" => "devmap ask --evidence",
+        "deps" => "devmap deps",
+        "impact" => "devmap impact",
+        "trace" => "devmap trace",
+        "neighbors" => "devmap neighbors",
+        "dead" => "devmap dead",
+        "skeleton" => "devmap skeleton",
+        "clones" => "devmap clones",
+        "preview" => "devmap preview",
+        "explore" => "devmap explore",
+        "literals" => "devmap literals",
+        "doc_drift" => "devmap doc-drift",
+        "affected" => "devmap affected",
+        "suspects" => "devmap suspects",
+        "blast" => "devmap blast",
+        "routes" => "devmap routes",
+        "api_impact" => "devmap api-impact",
+        "cypher" => "devmap cypher",
+        "workspace_search" => "devmap workspace search",
+        "workspace_links" => "devmap workspace links",
+        "federate_impact" => "devmap federate impact",
+        other => unreachable!("TOOLS tag {other} has no CLI command mapping"),
+    })
+}
+
 fn budget_prop(default: u32) -> Value {
     json!({
         "type": "integer",
@@ -3489,16 +3525,17 @@ async fn call_tool(
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::new(codes::INVALID_PARAMS, "tools/call requires a string 'name'"))?
         .to_string();
-    // Listing and answering agree: a tool this server did not list is a tool
-    // it does not have, so the same request fault an unknown name gets.
+    // Known DevMap tools omitted from the active tool profile (e.g.
+    // DEVMAP_MCP_TOOLS=core in Claude plugin sessions) return an in-band
+    // `isError: true` tool result with the exact CLI fallback so the model can
+    // recover immediately, whereas truly unknown tool names remain a JSON-RPC
+    // `-32602` protocol error.
     if TOOL_NAMES.contains(&name.as_str()) && !store.tool_set().serves(&name) {
-        return Err(RpcError::new(
-            codes::INVALID_PARAMS,
-            format!(
-                "unknown tool '{name}': this server serves the core tool set \
-(DEVMAP_MCP_TOOLS=core); the `devmap` CLI answers the same question"
-            ),
-        ));
+        let cli_cmd = cli_command_for_tool(&name).unwrap_or("devmap");
+        return Ok(tool_error(format!(
+            "tool '{name}' is not enabled in this server's core tool profile \
+(DEVMAP_MCP_TOOLS=core); run `{cli_cmd}` via the `devmap` CLI instead"
+        )));
     }
 
     let started = Instant::now();
@@ -6079,5 +6116,73 @@ mod cache_open_stat_and_poison_tests {
         let after_mid = slot.get().expect("fresh store after recover_from_poison");
         assert!(!Arc::ptr_eq(&before_mid, &after_mid));
         assert!(!after_mid.is_poisoned());
+    }
+
+    #[tokio::test]
+    async fn core_mode_returns_in_band_cli_fallback_for_non_core_tools_and_protocol_error_for_unknown(
+    ) {
+        let scratch_dir = scratch("core-fallback");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = build_generations(&root, 1);
+        let slot = Arc::new(StoreSlot::new(&db).with_tool_set(super::ToolSet::Core));
+
+        let non_core: Vec<&str> = super::TOOL_NAMES
+            .iter()
+            .copied()
+            .filter(|name| !super::CORE_TOOL_NAMES.contains(name))
+            .collect();
+        assert_eq!(non_core.len(), 17, "CORE_TOOL_NAMES stays 7 of 24 tools");
+
+        for tool_name in non_core {
+            let expected_cli = super::cli_command_for_tool(tool_name)
+                .unwrap_or_else(|| panic!("missing CLI mapping for {tool_name}"));
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": {}}
+            })
+            .to_string();
+            let reply = handle_line(&slot, &frame)
+                .await
+                .unwrap_or_else(|| panic!("no reply for {tool_name}"));
+            assert!(
+                reply.get("error").is_none(),
+                "{tool_name} must not return a JSON-RPC protocol error: {reply}"
+            );
+            assert_eq!(
+                reply["result"]["isError"],
+                json!(true),
+                "{tool_name} must return an in-band isError tool result: {reply}"
+            );
+            let text = reply["result"]["content"][0]["text"]
+                .as_str()
+                .expect("tool error text");
+            assert!(
+                text.contains("DEVMAP_MCP_TOOLS=core"),
+                "{tool_name} fallback must name active profile: {text}"
+            );
+            assert!(
+                text.contains(expected_cli),
+                "{tool_name} fallback must include `{expected_cli}`: {text}"
+            );
+        }
+
+        // Truly unknown tool names remain a JSON-RPC -32602 protocol error.
+        let unknown_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "devmap_not_a_real_tool", "arguments": {}}
+        })
+        .to_string();
+        let unknown_reply = handle_line(&slot, &unknown_frame)
+            .await
+            .expect("reply for unknown tool");
+        assert_eq!(
+            unknown_reply["error"]["code"],
+            json!(super::codes::INVALID_PARAMS),
+            "unknown tool must return JSON-RPC -32602: {unknown_reply}"
+        );
     }
 }

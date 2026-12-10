@@ -310,18 +310,34 @@ fn the_core_tool_set_lists_and_answers_only_the_core_tools() {
     core.sort();
     assert_eq!(listed, core, "the core server lists exactly the core tools");
 
-    // A tool the full server has and this one did not list.
+    // A known DevMap tool the full server has and this core profile omits
+    // returns an in-band `isError: true` fallback naming the profile and exact
+    // CLI command, rather than a JSON-RPC -32602 protocol error.
     let reply = server.request(
         json!(3),
         "tools/call",
         json!({"name": "devmap_dead_symbols", "arguments": {}}),
         "tools/call devmap_dead_symbols",
     );
-    let message = reply["error"]["message"].as_str().unwrap_or_else(|| {
-        panic!("an unlisted tool is a request fault, not a tool answer: {reply}")
-    });
+    assert!(
+        reply.get("error").is_none(),
+        "an omitted known tool returns an in-band tool error, not a protocol error: {reply}"
+    );
+    assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+    let message = reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected tool error text: {reply}"));
+    assert!(message.contains("DEVMAP_MCP_TOOLS=core"), "{message}");
+    assert!(message.contains("devmap dead"), "{message}");
+
+    // A truly unknown tool name still returns JSON-RPC -32602.
+    let reply = server.request(
+        json!(30),
+        "tools/call",
+        json!({"name": "devmap_not_a_real_tool", "arguments": {}}),
+        "tools/call devmap_not_a_real_tool",
+    );
     assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
-    assert!(message.contains("unknown tool"), "{message}");
 
     // A listed tool still answers.
     let reply = server.request(
