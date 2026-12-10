@@ -477,6 +477,8 @@ pub enum IpcCommand {
         budget: u32,
         #[serde(default = "default_depth")]
         depth: usize,
+        #[serde(default)]
+        min_confidence: f32,
         /// See `Deps::min_rung`. `impact` and `trace` took no threshold at all
         /// before this, so the two queries a refactor actually runs were the
         /// two that could not be narrowed.
@@ -499,6 +501,8 @@ pub enum IpcCommand {
         budget: u32,
         #[serde(default = "default_depth")]
         depth: usize,
+        #[serde(default)]
+        min_confidence: f32,
         /// See `Deps::min_rung`.
         #[serde(default)]
         min_rung: Option<String>,
@@ -1042,13 +1046,15 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             target,
             budget,
             depth,
+            min_confidence,
             ..
-        } => (target.as_str(), *budget, *depth, None),
+        } => (target.as_str(), *budget, *depth, Some(*min_confidence)),
         IpcCommand::Trace {
             from,
             to,
             budget,
             depth,
+            min_confidence,
             ..
         } => {
             if to
@@ -1057,7 +1063,7 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             {
                 return Err(format!("trace destination exceeds {MAX_QUERY_BYTES} bytes"));
             }
-            (from.as_str(), *budget, *depth, None)
+            (from.as_str(), *budget, *depth, Some(*min_confidence))
         }
         IpcCommand::Neighbors {
             targets,
@@ -1799,6 +1805,7 @@ pub(crate) fn dispatch_with_stacked(
             target,
             budget,
             depth,
+            min_confidence,
             min_rung,
             layers: true,
         } => {
@@ -1808,7 +1815,7 @@ pub(crate) fn dispatch_with_stacked(
             Ok(serde_json::to_value(engine.impact_layered(Request {
                 query: target,
                 token_budget: budget,
-                min_confidence: 0.0,
+                min_confidence,
                 max_depth: depth,
             })?)?)
         }
@@ -1816,13 +1823,14 @@ pub(crate) fn dispatch_with_stacked(
             target,
             budget,
             depth,
+            min_confidence,
             min_rung,
             layers: false,
         } => Ok(serde_json::to_value(engine.impact_at_rung(
             Request {
                 query: target,
                 token_budget: budget,
-                min_confidence: 0.0,
+                min_confidence,
                 max_depth: depth,
             },
             parsed_min_rung(&min_rung),
@@ -1832,6 +1840,7 @@ pub(crate) fn dispatch_with_stacked(
             to,
             budget,
             depth,
+            min_confidence,
             min_rung,
         } => {
             let response = if let Some(destination) = to {
@@ -1843,7 +1852,7 @@ pub(crate) fn dispatch_with_stacked(
                 engine.trace_between(Request {
                     query: (from, destination),
                     token_budget: budget,
-                    min_confidence: rung_floor(&min_rung),
+                    min_confidence: min_confidence.max(rung_floor(&min_rung)),
                     max_depth: depth,
                 })?
             } else {
@@ -1851,7 +1860,7 @@ pub(crate) fn dispatch_with_stacked(
                     Request {
                         query: from,
                         token_budget: budget,
-                        min_confidence: 0.0,
+                        min_confidence,
                         max_depth: depth,
                     },
                     parsed_min_rung(&min_rung),
@@ -3497,6 +3506,7 @@ mod tests {
                 target: "a.go::T.m".to_string(),
                 budget: 10,
                 depth,
+                min_confidence: 0.0,
                 min_rung: None,
                 layers: false,
             },
@@ -3512,6 +3522,7 @@ mod tests {
                 to: Some(to),
                 budget: 10,
                 depth: 1,
+                min_confidence: 0.0,
                 min_rung: None,
             },
         };
@@ -3538,6 +3549,7 @@ mod tests {
                 target: "a.py::f".to_string(),
                 budget: 10,
                 depth: 2,
+                min_confidence: 0.0,
                 min_rung: min_rung.map(str::to_string),
                 layers,
             },
@@ -4154,6 +4166,7 @@ mod tests {
                 to: Some(destination),
                 budget: 2_000,
                 depth: 3,
+                min_confidence: 0.0,
                 min_rung: None,
             },
         };

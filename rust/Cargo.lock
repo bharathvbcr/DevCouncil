@@ -466,6 +466,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "devmap-mcp-contract"
+version = "0.2.5"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "devmap-query"
 version = "0.2.5"
 dependencies = [
@@ -517,6 +525,7 @@ dependencies = [
  "dc-regress-store",
  "devmap-analyze",
  "devmap-extract",
+ "devmap-mcp-contract",
  "devmap-query",
  "devmap-resolve",
  "devmap-store",

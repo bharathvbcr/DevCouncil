@@ -123,7 +123,7 @@ async fn raw_state_directory_aliases_are_refused_before_canonicalization() {
 }
 
 #[test]
-fn every_tool_declares_optional_repo_path() {
+fn every_tool_declares_required_repo_path_and_omits_root() {
     for spec in tool_specs() {
         let name = spec["name"].as_str().unwrap();
         let properties = spec["inputSchema"]["properties"]
@@ -134,21 +134,21 @@ fn every_tool_declares_optional_repo_path() {
             "{name} must accept repo_path"
         );
         assert!(
-            properties.contains_key("root"),
-            "{name} must accept root as an alias of repo_path"
+            !properties.contains_key("root"),
+            "{name} must omit root from published schema"
         );
         let description = spec["description"].as_str().unwrap_or("");
         assert!(
-            description.contains("repo_path"),
-            "{name} description must mention repo_path so a host that cached an empty schema still sees the argument: {description}"
+            description.contains("repo_path") && description.contains("repository.root"),
+            "{name} description must carry the full Cursor multi-tab repo_path/repository.root warning: {description}"
         );
         let required = spec["inputSchema"]["required"]
             .as_array()
             .cloned()
             .unwrap_or_default();
         assert!(
-            !required.iter().any(|v| v.as_str() == Some("repo_path")),
-            "{name}: repo_path is optional so a single-root client still works"
+            required.iter().any(|v| v.as_str() == Some("repo_path")),
+            "{name}: repo_path must be required in published schema"
         );
     }
 }
