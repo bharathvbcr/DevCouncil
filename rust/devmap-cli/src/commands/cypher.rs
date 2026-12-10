@@ -13,13 +13,36 @@ pub(crate) struct Args {
     pub(crate) limit: usize,
 }
 
+/// Marker error returned after `cypher --json` has already printed its
+/// single-line JSON refusal payload on stdout so `main` exits non-zero
+/// without emitting a second JSON line.
+#[derive(Debug)]
+pub(crate) struct JsonRefusal(String);
+
+impl std::fmt::Display for JsonRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for JsonRefusal {}
+
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let Args { query, limit } = args;
     let store = open_for_read(cli)?.require_plain()?;
     let graph = devmap_query::graph_core_for_store(&store)?;
     let result = devmap_query::cypher::run(&graph, query, *limit);
     if cli.json {
+        let refused_message = (result["ok"].as_bool() == Some(false)).then(|| {
+            result["error"]
+                .as_str()
+                .unwrap_or("query refused")
+                .to_string()
+        });
         emit_store_answer(cli, &store, result)?;
+        if let Some(message) = refused_message {
+            return Err(JsonRefusal(message).into());
+        }
     } else if result["ok"].as_bool() == Some(true) {
         for row in result["rows"].as_array().into_iter().flatten() {
             match row.get("rel").and_then(serde_json::Value::as_str) {

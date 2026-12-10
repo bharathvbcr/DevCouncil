@@ -85,7 +85,19 @@ pub(crate) fn open_for_read(cli: &Cli) -> anyhow::Result<ReadStore> {
         );
     }
     // Navigation must never perform a compatibility upgrade under live clients.
-    let store = Store::open_read_only(&db)?;
+    // A store whose only fault is its full-text index can still answer graph
+    // queries that do not touch FTS; search itself fails with the typed FTS
+    // error when queried.
+    let store = match Store::open_read_only(&db) {
+        Ok(store) => store,
+        Err(error) if Store::sqlite_error_is_full_text_damage(&error) => {
+            Store::open_read_only_with(
+                &db,
+                devmap_store::ReaderMemory::CURRENT.tolerating_full_text_damage(),
+            )?
+        }
+        Err(error) => return Err(error.into()),
+    };
     if cli.db.is_none() {
         store.validate_repo_root(&cli.root_hint())?;
     }
@@ -209,21 +221,52 @@ pub(crate) fn emit_truncation(
     }
 }
 
-pub(crate) fn emit_search(resp: &devmap_query::Response<devmap_query::SymbolHit>) {
+fn source_freshness_line(freshness: &devmap_query::SourceFreshness) -> Option<String> {
+    let reason = freshness
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    match freshness.fresh {
+        Some(true) => None,
+        Some(false) => Some(match reason {
+            Some(reason) => {
+                format!("warning: index is stale ({reason}); run `devmap build` to refresh")
+            }
+            None => "warning: index is stale; run `devmap build` to refresh".to_string(),
+        }),
+        None => Some(match reason {
+            Some(reason) => format!("warning: index freshness unverified ({reason})"),
+            None => "warning: index freshness unverified".to_string(),
+        }),
+    }
+}
+
+pub(crate) fn emit_source_freshness(freshness: &devmap_query::SourceFreshness) {
+    if let Some(line) = source_freshness_line(freshness) {
+        outln!("{line}");
+    }
+}
+
+pub(crate) fn emit_search(resp: &devmap_query::Response<devmap_query::SymbolHit>, verbose: bool) {
     if let ResolutionAvailability::Unavailable { reason } = &resp.resolution {
         emit_unavailable(reason);
         return;
     }
     emit_scope(resp.scope.as_ref());
-    for hit in &resp.items {
-        outln!(
-            "{}:{}-{}  {}  {}",
-            hit.file_path,
-            hit.span.0,
-            hit.span.1,
-            hit.kind,
-            hit.symbol_name
-        );
+    if resp.items.is_empty() {
+        outln!("(no matches)");
+    } else {
+        for hit in &resp.items {
+            outln!(
+                "{}:{}-{}  {}  {}",
+                hit.file_path,
+                hit.span.0,
+                hit.span.1,
+                hit.kind,
+                hit.symbol_name
+            );
+        }
     }
     emit_truncation(
         resp.shown,
@@ -232,6 +275,10 @@ pub(crate) fn emit_search(resp: &devmap_query::Response<devmap_query::SymbolHit>
         resp.truncated,
         Some(WIDEN_BUDGET),
     );
+    if let Some(reason) = &resp.walk_incomplete {
+        emit_walk_incomplete(reason, verbose);
+    }
+    emit_source_freshness(&resp.source_freshness);
 }
 
 /// One line naming what a scoped answer was ranked over, so a short list in
@@ -291,7 +338,7 @@ const WALK_INCOMPLETE_TEXT_CHARS: usize = 160;
 /// line, with the flags that carry the whole of it. The reason is a paragraph
 /// of several coverage clauses (up to a thousand characters) and every
 /// command repeated it; `--json` and `--verbose` keep it whole.
-fn walk_incomplete_line(reason: &str, verbose: bool) -> String {
+pub(crate) fn walk_incomplete_line(reason: &str, verbose: bool) -> String {
     if verbose {
         return format!("warning: {reason}");
     }
@@ -348,8 +395,12 @@ pub(crate) fn emit_edges(
         emit_unavailable(reason);
         return;
     }
-    for edge in &resp.items {
-        outln!("{}", edge_line(edge));
+    if resp.items.is_empty() {
+        outln!("(no edges)");
+    } else {
+        for edge in &resp.items {
+            outln!("{}", edge_line(edge));
+        }
     }
     emit_truncation(
         resp.shown,
@@ -386,6 +437,7 @@ pub(crate) fn emit_edges(
     if let Some(note) = &resp.note {
         outln!("note: {note}");
     }
+    emit_source_freshness(&resp.source_freshness);
 }
 
 pub(crate) fn emit_blast_radius(radius: &devmap_query::BlastRadius, verbose: bool) {
@@ -617,5 +669,31 @@ mod tests {
             "ensure_parent must create the full parent chain"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn source_freshness_line_warns_only_when_stale_or_unverified() {
+        let fresh = devmap_query::SourceFreshness::verified(true, 1);
+        assert_eq!(source_freshness_line(&fresh), None);
+
+        let stale =
+            devmap_query::SourceFreshness::verified_with_reason(false, 1, "2 files changed");
+        let stale_line = source_freshness_line(&stale).expect("stale warns");
+        assert!(
+            stale_line.starts_with("warning: index is stale"),
+            "{stale_line}"
+        );
+        assert!(stale_line.contains("2 files changed"), "{stale_line}");
+
+        let unverified = devmap_query::SourceFreshness::unverified("walk disabled");
+        let unverified_line = source_freshness_line(&unverified).expect("unverified warns");
+        assert!(
+            unverified_line.starts_with("warning: index freshness unverified"),
+            "{unverified_line}"
+        );
+        assert!(
+            unverified_line.contains("walk disabled"),
+            "{unverified_line}"
+        );
     }
 }

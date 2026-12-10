@@ -12,6 +12,7 @@ pub(crate) struct Args {
     /// Explicitly upgrade the store schema after coordinating all readers and writers.
     #[arg(long, conflicts_with_all = ["fts", "pending", "page_size"])]
     pub(crate) schema: bool,
+    /// Rebuild the FTS5 full-text search index.
     #[arg(long)]
     pub(crate) fts: bool,
     /// Drop pending-queue rows that no drain can ever process: quarantined
