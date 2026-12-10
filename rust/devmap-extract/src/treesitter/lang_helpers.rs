@@ -1970,11 +1970,13 @@ pub(super) fn hcl_block_address(node: Node, source: &str) -> Option<String> {
 pub(crate) fn generic_symbol_kind(kind: &str) -> Option<SymbolKind> {
     Some(match kind {
         "class_declaration" | "class_definition" | "class_specifier" | "class"
-        | "object_definition" | "singleton_class" => SymbolKind::Class,
+        | "object_definition" | "singleton_class" | "record_declaration" => SymbolKind::Class,
         // A Solidity contract is the unit that owns functions, like a class.
         "contract_declaration" | "library_declaration" => SymbolKind::Class,
         "interface_declaration" | "protocol_declaration" => SymbolKind::Interface,
-        "struct_specifier" | "struct_declaration" | "struct_item" => SymbolKind::Struct,
+        "struct_specifier" | "struct_declaration" | "struct_item" | "record_struct_declaration" => {
+            SymbolKind::Struct
+        }
         "enum_declaration" | "enum_specifier" | "enum_item" => SymbolKind::Enum,
         "trait_item" | "trait_declaration" => SymbolKind::Trait,
         "module" | "namespace_declaration" | "package_declaration" => SymbolKind::Module,

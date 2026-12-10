@@ -82,12 +82,17 @@ pub(crate) fn extract_field_type(
     if field.name.is_empty() {
         return None;
     }
-    // A Java parameter or typed local is the enclosing method's, never a field of
-    // the type around it: the owner walk below does not stop at a constructor,
-    // so a constructor parameter would be typed as a field of its class. Only a
-    // record component, written in the record's header, is both.
+    // A Java or C# parameter or typed local is the enclosing callable's, never
+    // a field of the type around it: the owner walk below does not stop at a
+    // constructor, so a constructor parameter would be typed as a field of its
+    // class. Only a record component / primary constructor parameter, written
+    // in the record's header, stays attached to the owning record type.
     let java_binding =
         lang == "java" && node.kind() != "field_declaration" && !java_is_record_component(node);
+    let csharp_binding = lang == "csharp"
+        && !matches!(node.kind(), "field_declaration" | "property_declaration")
+        && !csharp_is_record_component(node);
+    let callable_binding = java_binding || csharp_binding;
     let enclosing = if matches!(lang, "c" | "cpp" | "cuda") {
         let owner = crate::treesitter::c_enclosing_type(node, source)?;
         match crate::treesitter::c_enclosing_namespace(node, source) {
@@ -95,7 +100,7 @@ pub(crate) fn extract_field_type(
             None => format!("{file_symbol_name}::{owner}"),
         }
     } else {
-        match owning_type_name(node, source).filter(|_| !java_binding) {
+        match owning_type_name(node, source).filter(|_| !callable_binding) {
             Some(owner) => format!("{file_symbol_name}::{owner}"),
             // A Kotlin parameter, or a typed local, is the enclosing function's: the
             // owner walk stops at a callable, and the binding is that callable's.
@@ -105,7 +110,9 @@ pub(crate) fn extract_field_type(
                 lang,
                 file_symbol_name,
             )?,
-            None if java_binding && java_binding_is_in_a_callable(node) => {
+            None if (java_binding && java_binding_is_in_a_callable(node))
+                || (csharp_binding && csharp_binding_is_in_a_callable(node)) =>
+            {
                 crate::langcalls::scope::enclosing_emitted_symbol(
                     node,
                     source,
@@ -253,7 +260,14 @@ fn field_node_kinds(lang: &str) -> Option<&'static [&'static str]> {
             "instanceof_expression",
             "type_pattern",
         ],
-        "csharp" => &["field_declaration", "property_declaration"],
+        "csharp" => &[
+            "field_declaration",
+            "property_declaration",
+            "parameter",
+            "local_declaration_statement",
+            "foreach_statement",
+            "declaration_pattern",
+        ],
         "dart" => &["declaration"],
         "kotlin" => &["property_declaration", "class_parameter", "parameter"],
         "php" | "swift" => &["property_declaration"],
@@ -323,26 +337,9 @@ fn field_of(lang: &str, node: Node, source: &str) -> Option<FieldType> {
                 .and_then(|d| declarator_name(d, source, 0)),
             node.child_by_field_name("type"),
         ),
-        // C# wraps a field's name and type together in `variable_declaration`;
-        // a property states both directly.
-        "csharp" => {
-            if kind == "property_declaration" {
-                return plain(
-                    get_child_text(node, "name", source),
-                    node.child_by_field_name("type"),
-                );
-            }
-            let declaration = node
-                .named_children(&mut node.walk())
-                .find(|child| child.kind() == "variable_declaration")?;
-            let declarator = declaration
-                .named_children(&mut declaration.walk())
-                .find(|child| child.kind() == "variable_declarator")?;
-            plain(
-                get_child_text(declarator, "name", source),
-                declaration.child_by_field_name("type"),
-            )
-        }
+        // C# bindings: fields, properties, parameters, typed locals, `foreach`
+        // variables, and `is`/`case` declaration patterns.
+        "csharp" => csharp_field(node, source),
         // Swift's `name:` is a pattern wrapping the binding; the type sits in a
         // sibling `type_annotation` rather than on a `type:` field. A property
         // wrapper with no annotation states its type on `wrappedValue`.
@@ -509,6 +506,88 @@ fn java_binding_is_in_a_callable(node: Node) -> bool {
     false
 }
 
+/// A C# binding and the type it is written with: a field, a property, a
+/// parameter, a typed local, a `foreach` variable, or a declaration pattern.
+///
+/// `var` (`implicit_type`) states no type, so it yields none and lets
+/// initializer-based inference type the local instead.
+fn csharp_field(node: Node, source: &str) -> Option<FieldType> {
+    let typed = |name: Option<String>, type_node: Option<Node>| {
+        let type_node = type_node
+            .filter(|ty| ty.kind() != "implicit_type" && get_node_text(*ty, source) != "var")?;
+        Some(FieldType {
+            name: name?,
+            type_name: nominal_type_name(type_node, source, 0),
+            qualifier: None,
+        })
+    };
+    match node.kind() {
+        "property_declaration" | "parameter" | "declaration_pattern" => typed(
+            get_child_text(node, "name", source),
+            node.child_by_field_name("type"),
+        ),
+        "field_declaration" | "local_declaration_statement" => {
+            let declaration = node
+                .named_children(&mut node.walk())
+                .find(|child| child.kind() == "variable_declaration")?;
+            let declarator = declaration
+                .named_children(&mut declaration.walk())
+                .find(|child| child.kind() == "variable_declarator")?;
+            typed(
+                get_child_text(declarator, "name", source),
+                declaration.child_by_field_name("type"),
+            )
+        }
+        "foreach_statement" => {
+            let left = node
+                .child_by_field_name("left")
+                .filter(|child| child.kind() == "identifier")?;
+            typed(
+                Some(get_node_text(left, source)),
+                node.child_by_field_name("type"),
+            )
+        }
+        _ => None,
+    }
+}
+
+/// Whether `node` is a primary constructor parameter in a C# record's header:
+/// `Lease` in `record Holder(Lease Lease)`.
+fn csharp_is_record_component(node: Node) -> bool {
+    node.kind() == "parameter"
+        && bounded_parent(node)
+            .and_then(bounded_parent)
+            .is_some_and(|record| {
+                matches!(
+                    record.kind(),
+                    "record_declaration" | "record_struct_declaration"
+                )
+            })
+}
+
+/// Whether a C# binding is written inside a callable (method, constructor, or
+/// local function), as opposed to at a type's own level.
+fn csharp_binding_is_in_a_callable(node: Node) -> bool {
+    let mut ancestor = bounded_parent(node);
+    while let Some(parent) = ancestor {
+        match parent.kind() {
+            "method_declaration" | "constructor_declaration" | "local_function_statement" => {
+                return true;
+            }
+            "declaration_list"
+            | "class_declaration"
+            | "struct_declaration"
+            | "interface_declaration"
+            | "record_declaration"
+            | "record_struct_declaration"
+            | "enum_declaration"
+            | "compilation_unit" => return false,
+            _ => ancestor = bounded_parent(parent),
+        }
+    }
+    false
+}
+
 /// A Kotlin typed binding: a property, a function parameter, or a primary
 /// constructor `val`/`var` parameter (which is a property of the class).
 ///
@@ -643,19 +722,25 @@ fn nominal_type_name(node: Node, source: &str, depth: usize) -> Option<String> {
             .and_then(recurse)
             .or_else(|| node.named_children(&mut node.walk()).find_map(recurse)),
         // A generic is its head: `Box<Lease>` is a `Box`.
-        "generic_type" | "template_type" => node
+        "generic_type" | "template_type" | "generic_name" => node
             .child_by_field_name("type")
             .or_else(|| node.child_by_field_name("name"))
             .and_then(recurse)
             .or_else(|| {
                 node.named_children(&mut node.walk())
                     .find(|child| {
-                        !matches!(child.kind(), "type_arguments" | "template_argument_list")
+                        !matches!(
+                            child.kind(),
+                            "type_arguments" | "template_argument_list" | "type_argument_list"
+                        )
                     })
                     .and_then(recurse)
             }),
         // `std::vector<Lease>` — the scope is not the type, the name is.
-        "qualified_identifier" | "scoped_type_identifier" | "scoped_identifier" => node
+        "qualified_identifier"
+        | "scoped_type_identifier"
+        | "scoped_identifier"
+        | "qualified_name" => node
             .child_by_field_name("name")
             .and_then(recurse)
             .or_else(|| bare_leaf(node, source)),
@@ -731,6 +816,7 @@ fn owning_type_name(node: Node, source: &str) -> Option<String> {
             | "class_definition"
             | "struct_declaration"
             | "record_declaration"
+            | "record_struct_declaration"
             | "interface_declaration"
             | "object_declaration"
             | "trait_item"

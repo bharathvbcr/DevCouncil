@@ -618,3 +618,55 @@ fn a_swift_wrapped_type_nested_in_the_wrapper_or_the_user_is_not_the_fields_type
         "a Client nested in the using type is R.Client, not the wrapper's"
     );
 }
+
+#[test]
+fn csharp_extracts_all_binding_kinds_generics_and_qualified_types() {
+    let source = concat!(
+        "namespace App {\n",
+        "    public record Holder(Repo<User> PrimaryRepo, Ns.Service PrimarySvc) {\n",
+        "        private Repo<User> _repo;\n",
+        "        public Ns.Service Svc { get; set; }\n",
+        "        private User[] _items;\n",
+        "        public void Run(Client client, object raw, IEnumerable<Item> list) {\n",
+        "            Lease localLease = GetLease();\n",
+        "            var inferred = GetLease();\n",
+        "            foreach (Item item in list) {\n",
+        "                item.Process();\n",
+        "            }\n",
+        "            foreach (var skipped in list) {\n",
+        "                skipped.Process();\n",
+        "            }\n",
+        "            if (raw is Handler handler) {\n",
+        "                handler.Handle();\n",
+        "            }\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+    let facts = field_types("App.cs", source);
+    for expected in [
+        ("Repo", "PrimaryRepo", "App.cs::Holder"),
+        ("Service", "PrimarySvc", "App.cs::Holder"),
+        ("Repo", "_repo", "App.cs::Holder"),
+        ("Service", "Svc", "App.cs::Holder"),
+        ("Client", "client", "App.cs::Holder.Run"),
+        ("IEnumerable", "list", "App.cs::Holder.Run"),
+        ("Lease", "localLease", "App.cs::Holder.Run"),
+        ("Item", "item", "App.cs::Holder.Run"),
+        ("Handler", "handler", "App.cs::Holder.Run"),
+    ] {
+        assert!(
+            facts.iter().any(|(ty, name, owner)| ty == expected.0
+                && name == expected.1
+                && owner == expected.2),
+            "missing C# binding {expected:?} in {facts:?}"
+        );
+    }
+    // `var` locals/foreach and array collections must not emit declared types.
+    for refused in ["_items", "inferred", "skipped"] {
+        assert!(
+            !facts.iter().any(|(_, name, _)| name == refused),
+            "C# binding `{refused}` must not emit a declared type: {facts:?}"
+        );
+    }
+}

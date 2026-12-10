@@ -19,7 +19,14 @@
 //! - **`using Alias = MyNs.Target;`**: resolves `Alias.<member>()`,
 //!   `new Alias()`, and `Alias` type references (and blocks `UniqueGlobal 0.9`
 //!   when the alias target is external).
-//! - **`global using` and pre-extraction payloads (`!ext.csharp_using_extracted`)**:
+//! - **Corpus-wide `global using ...;`**: indexes `global using Ns;`,
+//!   `global using Alias = Target;`, and `global using static Type;` across the
+//!   C# corpus; file-local usings and enclosing namespaces take precedence,
+//!   in-repo matches bind via `Resolution::ImportScoped`, conflicting global
+//!   targets abstain as `Ambiguous`, and external `global using static` or
+//!   global alias targets return `UnresolvedClass::External` to block
+//!   `UniqueGlobal 0.9` fallback.
+//! - **Pre-extraction payloads (`!ext.csharp_using_extracted`)**:
 //!   fail closed cleanly to `Unmodelled` (`Resolution::Unresolved` with exact
 //!   ledger reason) rather than fabricating `UniqueGlobal 0.9`.
 
@@ -44,8 +51,13 @@ pub(super) struct CSharpIndex {
     /// `(type_fqn, member_name)` -> `(file, qualified_name, kind)` for methods,
     /// functions, fields, and constants declared directly inside that type.
     type_members: BTreeMap<(String, String), Vec<CSharpTarget>>,
-    /// True when any indexed C# file contains a `global using ...;` directive.
-    corpus_has_global_using: bool,
+    /// Corpus-wide `global using Namespace;` targets.
+    global_namespaces: BTreeSet<String>,
+    /// Corpus-wide `global using Alias = Target;` directives (`alias -> targets`).
+    /// Multiple distinct targets for the same alias are detected as ambiguous.
+    global_aliases: BTreeMap<String, BTreeSet<String>>,
+    /// Corpus-wide `global using static Type;` targets.
+    global_statics: BTreeSet<String>,
 }
 
 impl CSharpIndex {
@@ -54,7 +66,9 @@ impl CSharpIndex {
         self.ns_types.clear();
         self.type_by_fqn.clear();
         self.type_members.clear();
-        self.corpus_has_global_using = false;
+        self.global_namespaces.clear();
+        self.global_aliases.clear();
+        self.global_statics.clear();
     }
 }
 
@@ -104,7 +118,6 @@ enum TypeLookup {
     Bound { fqn: String, resolution: Resolution },
     External { module: String, reason: String },
     Ambiguous { reason: String },
-    GlobalUsingUnmodelled { reason: String },
     NotFound,
 }
 
@@ -171,8 +184,33 @@ impl Resolver {
             if LangFamily::from_lang(&ext.language) != LangFamily::CSharp {
                 continue;
             }
-            if ext.csharp_usings.iter().any(|u| u.is_global) {
-                self.csharp_index.corpus_has_global_using = true;
+            for u in &ext.csharp_usings {
+                if !u.is_global {
+                    continue;
+                }
+                match u.kind {
+                    CSharpUsingKind::Namespace => {
+                        if !u.target.is_empty() {
+                            self.csharp_index.global_namespaces.insert(u.target.clone());
+                        }
+                    }
+                    CSharpUsingKind::Alias => {
+                        if let Some(alias) = &u.alias {
+                            if !alias.is_empty() && !u.target.is_empty() {
+                                self.csharp_index
+                                    .global_aliases
+                                    .entry(alias.clone())
+                                    .or_default()
+                                    .insert(u.target.clone());
+                            }
+                        }
+                    }
+                    CSharpUsingKind::Static => {
+                        if !u.target.is_empty() {
+                            self.csharp_index.global_statics.insert(u.target.clone());
+                        }
+                    }
+                }
             }
             for scope in &ext.csharp_namespace_scopes {
                 let mut cur = scope.path.as_str();
@@ -284,10 +322,6 @@ impl Resolver {
         }
     }
 
-    fn csharp_has_global_using(&self, ext: &Extraction) -> bool {
-        self.csharp_index.corpus_has_global_using || ext.csharp_usings.iter().any(|u| u.is_global)
-    }
-
     fn resolve_csharp_type_fqn(&self, target: &str, ns_chain: &[String]) -> Option<String> {
         if self.csharp_index.type_by_fqn.contains_key(target) {
             return Some(target.to_string());
@@ -304,7 +338,7 @@ impl Resolver {
         None
     }
 
-    fn lookup_csharp_type_in_scope(
+    fn lookup_csharp_type_local_scope(
         &self,
         ext: &Extraction,
         byte: usize,
@@ -449,16 +483,108 @@ impl Resolver {
             scope_idx = end_idx;
         }
 
-        // 4. `global using` present -> fail closed cleanly to Unmodelled.
-        if self.csharp_has_global_using(ext) {
-            return TypeLookup::GlobalUsingUnmodelled {
+        TypeLookup::NotFound
+    }
+
+    fn lookup_csharp_type_global_namespaces(&self, bare_name: &str) -> TypeLookup {
+        let mut hits: Vec<(String, String, String, String)> = Vec::new();
+        for ns in &self.csharp_index.global_namespaces {
+            if let Some(ns_hits) = self
+                .csharp_index
+                .ns_types
+                .get(&(ns.clone(), bare_name.to_string()))
+            {
+                for (file, qname, _) in ns_hits {
+                    let fqn = format!("{ns}.{bare_name}");
+                    if !hits.iter().any(|(f, q, _, _)| f == file && q == qname) {
+                        hits.push((file.clone(), qname.clone(), fqn, ns.clone()));
+                    }
+                }
+            }
+        }
+        if hits.len() == 1 {
+            let (file, qname, fqn, imported_from) = hits.remove(0);
+            return TypeLookup::Bound {
+                fqn,
+                resolution: Resolution::ImportScoped {
+                    target_symbol: qname,
+                    target_file: file,
+                    imported_from,
+                },
+            };
+        }
+        if hits.len() > 1 {
+            return TypeLookup::Ambiguous {
                 reason: format!(
-                    "C# `global using` directives are present; implicit global-using lookup for `{bare_name}` is unmodelled"
+                    "ambiguous C# type `{bare_name}` across multiple `global using` namespaces ({} candidates)",
+                    hits.len()
                 ),
             };
         }
-
         TypeLookup::NotFound
+    }
+
+    fn lookup_csharp_type_in_scope(
+        &self,
+        ext: &Extraction,
+        byte: usize,
+        bare_name: &str,
+    ) -> TypeLookup {
+        // 1-3. File-local aliases, enclosing namespaces, and file-local `using Ns;`.
+        let local = self.lookup_csharp_type_local_scope(ext, byte, bare_name);
+        if !matches!(local, TypeLookup::NotFound) {
+            return local;
+        }
+
+        // 4. Corpus-wide `global using Alias = Target;`.
+        if let Some(targets) = self.csharp_index.global_aliases.get(bare_name) {
+            if targets.len() > 1 {
+                return TypeLookup::Ambiguous {
+                    reason: format!(
+                        "ambiguous C# `global using` alias `{bare_name}` has {} conflicting targets",
+                        targets.len()
+                    ),
+                };
+            }
+            if let Some(target) = targets.iter().next() {
+                if let Some(fqn) = self.resolve_csharp_type_fqn(target, &[]) {
+                    let hits = self
+                        .csharp_index
+                        .type_by_fqn
+                        .get(&fqn)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    if hits.len() == 1 {
+                        let (file, qname, _) = &hits[0];
+                        return TypeLookup::Bound {
+                            fqn,
+                            resolution: Resolution::ImportScoped {
+                                target_symbol: qname.clone(),
+                                target_file: file.clone(),
+                                imported_from: format!("{bare_name} = {target}"),
+                            },
+                        };
+                    }
+                    if hits.len() > 1 {
+                        return TypeLookup::Ambiguous {
+                            reason: format!(
+                                "C# `global using` alias `{bare_name} = {target}` matches {} declarations",
+                                hits.len()
+                            ),
+                        };
+                    }
+                }
+                return TypeLookup::External {
+                    module: target.clone(),
+                    reason: format!(
+                        "C# `global using` alias `{bare_name} = {target}` targets an external type; refusing global fallback"
+                    ),
+                };
+            }
+        }
+
+        // 5. Corpus-wide `global using Namespace;` directives.
+        self.lookup_csharp_type_global_namespaces(bare_name)
     }
 
     fn resolve_csharp_member_on_fqn(
@@ -581,21 +707,57 @@ impl Resolver {
             idx = end_idx;
         }
 
-        // An active external `using static Ext.Util;` blocks `UniqueGlobal 0.9`
-        // binding to an unrelated in-repo namesake.
-        if let Some(ext_target) = external_statics.first() {
-            return CSharpBareVerdict::External {
-                module: ext_target.clone(),
+        // 2. Corpus-wide `global using static Type;` directives (fallback after
+        //    file-local `using static`).
+        let mut global_static_hits: Vec<(String, String, String)> = Vec::new();
+        let mut global_external_statics: Vec<String> = Vec::new();
+        for target in &self.csharp_index.global_statics {
+            if let Some(type_fqn) = self.resolve_csharp_type_fqn(target, &[]) {
+                if let Some(members) = self
+                    .csharp_index
+                    .type_members
+                    .get(&(type_fqn.clone(), call.callee_name.clone()))
+                {
+                    for (file, qname, _) in members {
+                        if !global_static_hits
+                            .iter()
+                            .any(|(f, q, _)| f == file && q == qname)
+                        {
+                            global_static_hits.push((
+                                file.clone(),
+                                qname.clone(),
+                                type_fqn.clone(),
+                            ));
+                        }
+                    }
+                }
+            } else if !global_external_statics.contains(target) {
+                global_external_statics.push(target.clone());
+            }
+        }
+        if global_static_hits.len() == 1 {
+            let (file, qname, type_fqn) = global_static_hits.remove(0);
+            return CSharpBareVerdict::Bind(Resolution::ImportScoped {
+                target_symbol: qname,
+                target_file: file,
+                imported_from: type_fqn,
+            });
+        }
+        if global_static_hits.len() > 1 {
+            return CSharpBareVerdict::Ambiguous {
+                class: UnresolvedClass::Unresolved,
                 reason: format!(
-                    "bare call `{}` may resolve via external C# `using static {ext_target}`; refusing global fallback",
-                    call.callee_name
+                    "ambiguous C# `global using static` call `{}` matched {} in-repo types",
+                    call.callee_name,
+                    global_static_hits.len()
                 ),
             };
         }
 
-        // 2. Constructor call (`new Target()` or `new Alias()`): check if this
+        // 3. Constructor call (`new Target()` or `new Alias()`): check if this
         //    call span corresponds to a `ReferenceKind::Constructor` reference
-        //    so `new Target()` / `new Alias()` resolves through C# type scope.
+        //    so `new Target()` / `new Alias()` resolves through C# type scope
+        //    before external `using static` blocks bare static calls.
         let is_constructor_call = ext.references.iter().any(|r| {
             r.kind == ReferenceKind::Constructor
                 && call.span.start_byte <= r.span.start_byte
@@ -616,19 +778,27 @@ impl Resolver {
                         reason,
                     };
                 }
-                TypeLookup::GlobalUsingUnmodelled { reason } => {
-                    return CSharpBareVerdict::Unmodelled { reason };
-                }
                 TypeLookup::NotFound => {}
             }
         }
 
-        // 3. `global using` present anywhere in the file or C# corpus -> fail
-        //    closed cleanly to `Unmodelled` instead of fabricating `UniqueGlobal`.
-        if self.csharp_has_global_using(ext) {
-            return CSharpBareVerdict::Unmodelled {
+        // 4. An active external `using static Ext.Util;` or corpus-wide
+        //    `global using static Ext.Util;` blocks `UniqueGlobal 0.9` binding
+        //    to an unrelated in-repo namesake.
+        if let Some(ext_target) = external_statics.first() {
+            return CSharpBareVerdict::External {
+                module: ext_target.clone(),
                 reason: format!(
-                    "C# `global using` directives are present; implicit global-using bare-call lookup for `{}` is unmodelled",
+                    "bare call `{}` may resolve via external C# `using static {ext_target}`; refusing global fallback",
+                    call.callee_name
+                ),
+            };
+        }
+        if let Some(ext_target) = global_external_statics.first() {
+            return CSharpBareVerdict::External {
+                module: ext_target.clone(),
+                reason: format!(
+                    "bare call `{}` may resolve via external C# `global using static {ext_target}`; refusing global fallback",
                     call.callee_name
                 ),
             };
@@ -805,11 +975,11 @@ impl Resolver {
             }
         }
 
-        // 4. Bare type receiver (`Target.Method()`): resolve `Target` via
-        //    enclosing namespace or active `using Ns;` directives so two
-        //    namespaces declaring `Target` disambiguate cleanly.
+        // 4. Bare type receiver (`Target.Method()`) in local scope: enclosing
+        //    namespace or file-local `using Ns;` takes precedence over global
+        //    usings.
         if tail.is_none() {
-            match self.lookup_csharp_type_in_scope(ext, byte, head) {
+            match self.lookup_csharp_type_local_scope(ext, byte, head) {
                 TypeLookup::Bound {
                     fqn, resolution, ..
                 } => {
@@ -841,8 +1011,115 @@ impl Resolver {
                 TypeLookup::Ambiguous { reason } => {
                     return CSharpQualifiedVerdict::Ambiguous { reason };
                 }
-                TypeLookup::GlobalUsingUnmodelled { reason } => {
-                    return CSharpQualifiedVerdict::Unmodelled { reason };
+                TypeLookup::NotFound => {}
+            }
+        }
+
+        // 5. Corpus-wide `global using Alias = Target;` prefix (`Alias.M()`,
+        //    `new NsAlias.Target()`, `NsAlias.Target.M()`).
+        if let Some(targets) = self.csharp_index.global_aliases.get(head) {
+            if targets.len() > 1 {
+                return CSharpQualifiedVerdict::Ambiguous {
+                    reason: format!(
+                        "ambiguous C# `global using` alias `{head}` has {} conflicting targets",
+                        targets.len()
+                    ),
+                };
+            }
+            if let Some(target) = targets.iter().next() {
+                let expanded = match tail {
+                    Some(rest) => format!("{target}.{rest}"),
+                    None => target.clone(),
+                };
+                let import_label = format!("{head} = {target}");
+                if let Some(type_fqn) = self.resolve_csharp_type_fqn(&expanded, &[]) {
+                    return match self.resolve_csharp_member_on_fqn(
+                        ext,
+                        &type_fqn,
+                        &call.callee_name,
+                        Some(import_label),
+                        None,
+                    ) {
+                        Some(Ok(res)) => CSharpQualifiedVerdict::Bind(res),
+                        Some(Err(reason)) => CSharpQualifiedVerdict::Ambiguous { reason },
+                        None => CSharpQualifiedVerdict::Unresolved {
+                            reason: format!(
+                                "C# `global using` alias `{head} = {target}` resolves to indexed type `{type_fqn}` which declares no `{}`",
+                                call.callee_name
+                            ),
+                        },
+                    };
+                }
+                if self.csharp_index.known_namespaces.contains(&expanded) {
+                    if let Some(hits) = self
+                        .csharp_index
+                        .ns_types
+                        .get(&(expanded.clone(), call.callee_name.clone()))
+                    {
+                        if hits.len() == 1 {
+                            let (file, qname, _) = &hits[0];
+                            return CSharpQualifiedVerdict::Bind(Resolution::ImportScoped {
+                                target_symbol: qname.clone(),
+                                target_file: file.clone(),
+                                imported_from: import_label,
+                            });
+                        }
+                        if hits.len() > 1 {
+                            return CSharpQualifiedVerdict::Ambiguous {
+                                reason: format!(
+                                    "ambiguous C# type `{expanded}.{}` via global alias `{head}`",
+                                    call.callee_name
+                                ),
+                            };
+                        }
+                    }
+                    return CSharpQualifiedVerdict::Unresolved {
+                        reason: format!(
+                            "C# global namespace alias `{head} = {target}` declares no `{}`",
+                            call.callee_name
+                        ),
+                    };
+                }
+                return CSharpQualifiedVerdict::External {
+                    module: target.clone(),
+                    reason: format!(
+                        "C# `global using` alias `{head} = {target}` targets an external namespace/type; refusing global fallback"
+                    ),
+                };
+            }
+        }
+
+        // 6. Bare type receiver (`Target.Method()`) via corpus-wide
+        //    `global using Ns;` directives.
+        if tail.is_none() {
+            match self.lookup_csharp_type_global_namespaces(head) {
+                TypeLookup::Bound {
+                    fqn, resolution, ..
+                } => {
+                    let imported_from = match &resolution {
+                        Resolution::ImportScoped { imported_from, .. } => {
+                            Some(imported_from.clone())
+                        }
+                        _ => None,
+                    };
+                    if let Some(outcome) = self.resolve_csharp_member_on_fqn(
+                        ext,
+                        &fqn,
+                        &call.callee_name,
+                        imported_from,
+                        None,
+                    ) {
+                        return match outcome {
+                            Ok(res) => CSharpQualifiedVerdict::Bind(res),
+                            Err(reason) => CSharpQualifiedVerdict::Ambiguous { reason },
+                        };
+                    }
+                }
+                TypeLookup::External { module, reason } => {
+                    return CSharpQualifiedVerdict::External { module, reason };
+                }
+                TypeLookup::Ambiguous { reason } => {
+                    return CSharpQualifiedVerdict::Ambiguous { reason };
                 }
                 TypeLookup::NotFound => {}
             }
@@ -974,6 +1251,54 @@ impl Resolver {
                     }
                 }
             }
+
+            // Corpus-wide `global using Alias = Target;` fallback for qualified type refs.
+            if let Some(targets) = self.csharp_index.global_aliases.get(head) {
+                if targets.len() > 1 {
+                    return CSharpTypeRefVerdict::Ambiguous {
+                        reason: format!(
+                            "ambiguous C# `global using` alias `{head}` has {} conflicting targets",
+                            targets.len()
+                        ),
+                    };
+                }
+                if let Some(target) = targets.iter().next() {
+                    let expanded_ns = match tail {
+                        Some(rest) => format!("{target}.{rest}"),
+                        None => target.clone(),
+                    };
+                    let full = format!("{expanded_ns}.{name}");
+                    if let Some(fqn) = self.resolve_csharp_type_fqn(&full, &[]) {
+                        if let Some(hits) = self.csharp_index.type_by_fqn.get(&fqn) {
+                            if hits.len() == 1 {
+                                let (file, qname, _) = &hits[0];
+                                return CSharpTypeRefVerdict::Bind(Resolution::ImportScoped {
+                                    target_symbol: qname.clone(),
+                                    target_file: file.clone(),
+                                    imported_from: format!("{head} = {target}"),
+                                });
+                            }
+                            if hits.len() > 1 {
+                                return CSharpTypeRefVerdict::Ambiguous {
+                                    reason: format!(
+                                        "ambiguous C# qualified type `{qual}.{name}` via global alias `{head}`"
+                                    ),
+                                };
+                            }
+                        }
+                    }
+                    if !self.csharp_index.known_namespaces.contains(&expanded_ns)
+                        && self.resolve_csharp_type_fqn(&expanded_ns, &[]).is_none()
+                    {
+                        return CSharpTypeRefVerdict::External {
+                            module: target.clone(),
+                            reason: format!(
+                                "C# `global using` alias `{head} = {target}` targets an external namespace/type; refusing global fallback"
+                            ),
+                        };
+                    }
+                }
+            }
             return CSharpTypeRefVerdict::PassThrough;
         }
 
@@ -984,9 +1309,6 @@ impl Resolver {
                 CSharpTypeRefVerdict::External { module, reason }
             }
             TypeLookup::Ambiguous { reason } => CSharpTypeRefVerdict::Ambiguous { reason },
-            TypeLookup::GlobalUsingUnmodelled { reason } => {
-                CSharpTypeRefVerdict::Unmodelled { reason }
-            }
             TypeLookup::NotFound => CSharpTypeRefVerdict::PassThrough,
         }
     }

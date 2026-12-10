@@ -664,7 +664,7 @@ pub(super) fn collect_site_bindings(
 ) -> Vec<LocalBinding> {
     let fixtures = python_fixture_names(root, source, imports);
     let mut declared_types = binding_declared_types(references);
-    if lang == "java" {
+    if matches!(lang, "java" | "csharp") {
         drop_conflicting_java_types(&mut declared_types, references);
     }
     let mut initializers = binding_initializers(references, calls);
@@ -810,17 +810,17 @@ pub(super) fn collect_site_bindings(
                             }
                             let named_scope = callable_binding_name(scope, source).is_some()
                                 || is_c_family_callable(scope)
-                                || lang == "java";
+                                || matches!(lang, "java" | "csharp");
                             let scope_name = named_scope
                                 .then(|| {
                                     scope.child(0).and_then(|child| {
-                                        // Kotlin names a member `Type.m` and an
-                                        // extension `Receiver.m`, which only the
-                                        // declaration emitter spells; the generic
-                                        // walk would answer `F::m`, so the binding
-                                        // would never meet the type facts keyed by
-                                        // the emitted identity.
-                                        if matches!(lang, "kotlin" | "java") {
+                                        // Kotlin, Java, and C# name a member `Type.m`
+                                        // (including struct, record, and interface
+                                        // methods), which only the declaration emitter
+                                        // spells; the generic walk would answer `F::m`,
+                                        // so the binding would never meet the type
+                                        // facts keyed by the emitted identity.
+                                        if matches!(lang, "kotlin" | "java" | "csharp") {
                                             crate::langcalls::scope::enclosing_emitted_symbol(
                                                 child,
                                                 source,
@@ -1260,7 +1260,7 @@ pub(super) fn assignment_is_conditional(region: Node, start: usize, use_start: u
 /// same node kind means something else (C# has a `constructor_declaration` too,
 /// and widening the shared predicate would move its scopes).
 fn java_constructor(lang: &str, node: Node) -> bool {
-    lang == "java" && node.kind() == "constructor_declaration"
+    matches!(lang, "java" | "csharp") && node.kind() == "constructor_declaration"
 }
 
 /// Withdraw every Java binding written with two different types.

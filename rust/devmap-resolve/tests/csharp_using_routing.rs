@@ -410,8 +410,8 @@ fn global_using_and_pre_extraction_payloads_fail_closed_to_unmodelled() {
         "    }\n",
         "}\n",
     );
-    // 1. Cross-file `global using` causes unresolved bare calls in sibling files
-    //    to fail closed cleanly to Unmodelled rather than bind UniqueGlobal 0.9.
+    // 1. Cross-file external `global using static External.GlobalTools;` blocks
+    //    `UniqueGlobal` fallback with `UnresolvedClass::External`.
     let global_usings_cs = "global using static External.GlobalTools;\n";
     let app_cs = concat!(
         "namespace App {\n",
@@ -427,16 +427,22 @@ fn global_using_and_pre_extraction_payloads_fail_closed_to_unmodelled() {
     ]);
     assert!(
         calls_from(&global_res, "App/Runner.cs").is_empty(),
-        "`global using` must fail closed instead of binding UniqueGlobal: {:?}",
+        "external `global using static` must block UniqueGlobal: {:?}",
         calls_from(&global_res, "App/Runner.cs")
     );
     let g_rows = unresolved_from(&global_res, "App/Runner.cs", "UniqueHelper");
     assert_eq!(g_rows.len(), 1);
+    assert_eq!(
+        g_rows[0].class,
+        UnresolvedClass::External {
+            module: "External.GlobalTools".to_string()
+        }
+    );
     match &g_rows[0].resolution {
         Resolution::Unresolved { reason } => {
             assert!(
-                reason.contains("global using") && reason.contains("unmodelled"),
-                "expected exact global-using unmodelled reason, got: {reason}"
+                reason.contains("global using static") && reason.contains("External.GlobalTools"),
+                "expected exact external global-using-static reason, got: {reason}"
             );
         }
         other => panic!("expected Resolution::Unresolved, got {other:?}"),
@@ -464,6 +470,286 @@ fn global_using_and_pre_extraction_payloads_fail_closed_to_unmodelled() {
             );
         }
         other => panic!("expected Resolution::Unresolved, got {other:?}"),
+    }
+}
+
+#[test]
+fn corpus_scoped_global_usings_resolve_namespaces_aliases_and_statics_across_files() {
+    let global_usings = concat!(
+        "global using MyNs;\n",
+        "global using Alias = AliasedNs.Target;\n",
+        "global using NsAlias = AliasedNs;\n",
+        "global using static StaticNs.MathTools;\n",
+        "global using ExtAlias = External.Lib.Remote;\n",
+    );
+    let my_ns_worker = concat!(
+        "namespace MyNs {\n",
+        "    public class Worker {\n",
+        "        public static int Run() { return 1; }\n",
+        "    }\n",
+        "}\n",
+    );
+    let aliased_target = concat!(
+        "namespace AliasedNs {\n",
+        "    public class Target {\n",
+        "        public static int Ping() { return 2; }\n",
+        "    }\n",
+        "}\n",
+    );
+    let static_tools = concat!(
+        "namespace StaticNs {\n",
+        "    public static class MathTools {\n",
+        "        public static int Double(int x) { return x * 2; }\n",
+        "    }\n",
+        "}\n",
+    );
+    let decoy = concat!(
+        "namespace Decoy {\n",
+        "    public class Remote {\n",
+        "        public static int Fetch() { return 0; }\n",
+        "    }\n",
+        "}\n",
+    );
+    let consumer = concat!(
+        "namespace App {\n",
+        "    public class Consumer {\n",
+        "        public Worker Field;\n",
+        "        public Alias AliasedField;\n",
+        "        public int Go() {\n",
+        "            var a = new Alias();\n",
+        "            var b = new NsAlias.Target();\n",
+        "            return Worker.Run() + Alias.Ping() + Double(3) + ExtAlias.Fetch();\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+
+    let res = resolve(&[
+        ("GlobalUsings.cs", global_usings),
+        ("MyNs/Worker.cs", my_ns_worker),
+        ("AliasedNs/Target.cs", aliased_target),
+        ("StaticNs/MathTools.cs", static_tools),
+        ("Decoy/Remote.cs", decoy),
+        ("App/Consumer.cs", consumer),
+    ]);
+
+    let calls = calls_from(&res, "App/Consumer.cs");
+    for expected in [
+        (
+            "App/Consumer.cs::Consumer.Go".to_string(),
+            "MyNs/Worker.cs::Worker.Run".to_string(),
+            "ImportScoped".to_string(),
+        ),
+        (
+            "App/Consumer.cs::Consumer.Go".to_string(),
+            "AliasedNs/Target.cs::Target.Ping".to_string(),
+            "ImportScoped".to_string(),
+        ),
+        (
+            "App/Consumer.cs::Consumer.Go".to_string(),
+            "AliasedNs/Target.cs::AliasedNs.Target".to_string(),
+            "ImportScoped".to_string(),
+        ),
+        (
+            "App/Consumer.cs::Consumer.Go".to_string(),
+            "StaticNs/MathTools.cs::MathTools.Double".to_string(),
+            "ImportScoped".to_string(),
+        ),
+    ] {
+        assert!(
+            calls.contains(&expected),
+            "missing expected global-using call edge {expected:?} in {calls:?}"
+        );
+    }
+    assert!(
+        !calls.iter().any(|(_, dst, _)| dst.contains("Decoy")),
+        "external global alias must never bind to Decoy: {calls:?}"
+    );
+    let ext_rows = unresolved_from(&res, "App/Consumer.cs", "Fetch");
+    assert_eq!(ext_rows.len(), 1);
+    assert_eq!(
+        ext_rows[0].class,
+        UnresolvedClass::External {
+            module: "External.Lib.Remote".to_string()
+        }
+    );
+
+    let refs = type_refs_from(&res, "App/Consumer.cs");
+    assert!(
+        refs.iter().any(|(f, s, r)| f == "MyNs/Worker.cs"
+            && s == "MyNs/Worker.cs::MyNs.Worker"
+            && r == "ImportScoped"),
+        "global using Ns must resolve Worker type ref via ImportScoped: {refs:?}"
+    );
+    assert!(
+        refs.iter().any(|(f, s, r)| f == "AliasedNs/Target.cs"
+            && s == "AliasedNs/Target.cs::AliasedNs.Target"
+            && r == "ImportScoped"),
+        "global using Alias must resolve Alias type ref via ImportScoped: {refs:?}"
+    );
+}
+
+#[test]
+fn global_usings_yield_to_local_scope_and_abstain_when_conflicting() {
+    let alpha_cs = concat!(
+        "namespace Alpha {\n",
+        "    public class Worker { public static int Run() { return 1; } }\n",
+        "    public static class UtilA { public static int Shared() { return 1; } }\n",
+        "}\n",
+    );
+    let beta_cs = concat!(
+        "namespace Beta {\n",
+        "    public class Worker { public static int Run() { return 2; } }\n",
+        "    public static class UtilB { public static int Shared() { return 2; } }\n",
+        "}\n",
+    );
+    let globals_cs = concat!(
+        "global using Alpha;\n",
+        "global using Beta;\n",
+        "global using static Alpha.UtilA;\n",
+        "global using static Beta.UtilB;\n",
+    );
+    // File-local `using Alpha;` disambiguates Worker even though global usings conflict.
+    let local_wins_cs = concat!(
+        "using Alpha;\n",
+        "namespace App {\n",
+        "    public class LocalWins {\n",
+        "        public int Go() { return Worker.Run(); }\n",
+        "    }\n",
+        "}\n",
+    );
+    // No file-local using -> conflicting global usings abstain as Ambiguous.
+    let ambig_cs = concat!(
+        "namespace App {\n",
+        "    public class Ambig {\n",
+        "        public Worker Field;\n",
+        "        public int Go() { return Worker.Run() + Shared(); }\n",
+        "    }\n",
+        "}\n",
+    );
+
+    let res = resolve(&[
+        ("Alpha/Alpha.cs", alpha_cs),
+        ("Beta/Beta.cs", beta_cs),
+        ("GlobalUsings.cs", globals_cs),
+        ("App/LocalWins.cs", local_wins_cs),
+        ("App/Ambig.cs", ambig_cs),
+    ]);
+
+    assert_eq!(
+        calls_from(&res, "App/LocalWins.cs"),
+        vec![(
+            "App/LocalWins.cs::LocalWins.Go".to_string(),
+            "Alpha/Alpha.cs::Worker.Run".to_string(),
+            "ImportScoped".to_string(),
+        )],
+        "file-local `using Alpha;` must win over conflicting global usings"
+    );
+
+    assert!(
+        calls_from(&res, "App/Ambig.cs").is_empty(),
+        "conflicting global usings must abstain on Worker.Run() and Shared(): {:?}",
+        calls_from(&res, "App/Ambig.cs")
+    );
+    assert!(
+        type_refs_from(&res, "App/Ambig.cs").is_empty(),
+        "conflicting global usings must abstain on Worker type ref: {:?}",
+        type_refs_from(&res, "App/Ambig.cs")
+    );
+    let shared_rows = unresolved_from(&res, "App/Ambig.cs", "Shared");
+    assert_eq!(shared_rows.len(), 1);
+    assert_eq!(shared_rows[0].class, UnresolvedClass::Unresolved);
+    match &shared_rows[0].resolution {
+        Resolution::Unresolved { reason } => {
+            assert!(
+                reason.contains("ambiguous") && reason.contains("global using static"),
+                "expected ambiguous global using static reason, got: {reason}"
+            );
+        }
+        other => panic!("expected Resolution::Unresolved, got {other:?}"),
+    }
+}
+
+#[test]
+fn csharp_typed_receivers_returns_and_non_class_scopes_resolve_end_to_end() {
+    let globals_cs = "global using Domain;\n";
+    let domain_cs = concat!(
+        "namespace Domain {\n",
+        "    public class User {\n",
+        "        public void Activate() {}\n",
+        "    }\n",
+        "    public class Repo<T> {\n",
+        "        public User Find() { return new User(); }\n",
+        "    }\n",
+        "    public class AuditService {\n",
+        "        public void Record() {}\n",
+        "    }\n",
+        "}\n",
+    );
+    let app_cs = concat!(
+        "namespace App {\n",
+        "    public class Workflow {\n",
+        "        private Repo<User> _repo;\n",
+        "        public Domain.AuditService Audit { get; set; }\n",
+        "        public void Execute(Repo<User> paramRepo) {\n",
+        "            User found = paramRepo.Find();\n",
+        "            found.Activate();\n",
+        "            var fromField = _repo.Find();\n",
+        "            fromField.Activate();\n",
+        "            Audit.Record();\n",
+        "        }\n",
+        "    }\n",
+        "    public record Runner(Domain.AuditService Svc) {\n",
+        "        public void Run(User u) {\n",
+        "            u.Activate();\n",
+        "            Svc.Record();\n",
+        "        }\n",
+        "    }\n",
+        "    public struct StructRunner {\n",
+        "        public void Run(User u) {\n",
+        "            u.Activate();\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+
+    let res = resolve(&[
+        ("GlobalUsings.cs", globals_cs),
+        ("Domain/Domain.cs", domain_cs),
+        ("App/Workflow.cs", app_cs),
+    ]);
+
+    let calls = calls_from(&res, "App/Workflow.cs");
+    for (src, dst) in [
+        (
+            "App/Workflow.cs::Workflow.Execute",
+            "Domain/Domain.cs::Repo.Find",
+        ),
+        (
+            "App/Workflow.cs::Workflow.Execute",
+            "Domain/Domain.cs::User.Activate",
+        ),
+        (
+            "App/Workflow.cs::Workflow.Execute",
+            "Domain/Domain.cs::AuditService.Record",
+        ),
+        (
+            "App/Workflow.cs::Runner.Run",
+            "Domain/Domain.cs::User.Activate",
+        ),
+        (
+            "App/Workflow.cs::Runner.Run",
+            "Domain/Domain.cs::AuditService.Record",
+        ),
+        (
+            "App/Workflow.cs::StructRunner.Run",
+            "Domain/Domain.cs::User.Activate",
+        ),
+    ] {
+        assert!(
+            calls.iter().any(|(s, d, _)| s == src && d == dst),
+            "missing expected C# receiver/return call edge {src} -> {dst}; got: {calls:?}"
+        );
     }
 }
 

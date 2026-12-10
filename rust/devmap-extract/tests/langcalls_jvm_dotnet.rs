@@ -466,6 +466,64 @@ fn csharp_declarations_are_present_and_this_change_does_not_move_them() {
     }
 }
 
+#[test]
+fn csharp_local_bindings_in_struct_record_and_interface_match_emitted_method_keys() {
+    let source = concat!(
+        "namespace Example {\n",
+        "    public class Meter { public int Measure() { return 1; } }\n",
+        "    public struct Point {\n",
+        "        public int Length(Meter m) {\n",
+        "            Meter local = m;\n",
+        "            return local.Measure();\n",
+        "        }\n",
+        "    }\n",
+        "    public record Box(Meter DefaultMeter) {\n",
+        "        public int MeasureAll(Meter m) {\n",
+        "            return m.Measure();\n",
+        "        }\n",
+        "    }\n",
+        "    public record struct SpanBox(Meter DefaultMeter) {\n",
+        "        public int Compute(Meter m) {\n",
+        "            return m.Measure();\n",
+        "        }\n",
+        "    }\n",
+        "    public interface IShape {\n",
+        "        int Area(Meter m) {\n",
+        "            Meter local = m;\n",
+        "            return local.Measure();\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+    let extraction = extract_file("App.cs", source);
+    let emitted: Vec<&str> = extraction
+        .symbols
+        .iter()
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+
+    for expected_method in [
+        "App.cs::Point.Length",
+        "App.cs::Box.MeasureAll",
+        "App.cs::SpanBox.Compute",
+        "App.cs::IShape.Area",
+    ] {
+        assert!(
+            emitted.contains(&expected_method),
+            "missing emitted method symbol {expected_method}: {emitted:?}"
+        );
+        let matching_binding = extraction.local_bindings.iter().find(|b| {
+            b.scope.as_deref() == Some(expected_method)
+                && b.declared_type.as_deref() == Some("Meter")
+        });
+        assert!(
+            matching_binding.is_some(),
+            "expected a local binding with scope `{expected_method}` and declared_type `Meter`; got: {:?}",
+            extraction.local_bindings
+        );
+    }
+}
+
 // ---------------------------------------------------------------- Kotlin
 
 #[test]

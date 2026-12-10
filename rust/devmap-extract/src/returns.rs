@@ -105,14 +105,19 @@ fn kotlin_return(callable: Node) -> Option<Node> {
 /// The written return type of `callable`, trimmed, or `None`.
 ///
 /// Grammar fields, as declared by each grammar's `node-types.json`: Go
-/// `result`, Java `type`, and `return_type` for TypeScript, Python and Rust.
+/// `result`, Java `type`, C# `returns`, and `return_type` for TypeScript,
+/// Python and Rust.
 fn written_return(callable: Node, source: &str) -> Option<String> {
     let node = callable
         .child_by_field_name("return_type")
         .or_else(|| callable.child_by_field_name("result"))
         .or_else(|| {
             (callable.kind() == "method_declaration")
-                .then(|| callable.child_by_field_name("type"))
+                .then(|| {
+                    callable
+                        .child_by_field_name("type")
+                        .or_else(|| callable.child_by_field_name("returns"))
+                })
                 .flatten()
         })
         .or_else(|| swift_return(callable))
@@ -143,7 +148,8 @@ fn written_return(callable: Node, source: &str) -> Option<String> {
         .trim()
         .trim_matches(|c| c == '"' || c == '\'')
         .trim();
-    (!text.is_empty() && text.len() <= MAX_RETURN_TYPE_BYTES).then(|| text.to_string())
+    (!text.is_empty() && text != "void" && text.len() <= MAX_RETURN_TYPE_BYTES)
+        .then(|| text.to_string())
 }
 
 /// A Swift declaration's return type. tree-sitter-swift gives it no field: it is
@@ -238,5 +244,29 @@ mod tests {
         assert_eq!(return_of("f.rs", source, "new").as_deref(), Some("Self"));
         assert_eq!(return_of("f.rs", source, "make").as_deref(), Some("Svc"));
         assert_eq!(return_of("f.rs", source, "unit"), None);
+    }
+
+    #[test]
+    fn csharp_reads_written_return_types_and_omits_void() {
+        let source = "namespace App {\n\
+                          public class Svc {\n\
+                              public Svc() {}\n\
+                              public Svc Clone() { return this; }\n\
+                              public Repo<User> Load() { return null; }\n\
+                              public Ns.Service Resolve() { return null; }\n\
+                              public void Reset() {}\n\
+                          }\n\
+                      }\n";
+        assert_eq!(return_of("f.cs", source, "Clone").as_deref(), Some("Svc"));
+        assert_eq!(
+            return_of("f.cs", source, "Load").as_deref(),
+            Some("Repo<User>")
+        );
+        assert_eq!(
+            return_of("f.cs", source, "Resolve").as_deref(),
+            Some("Ns.Service")
+        );
+        assert_eq!(return_of("f.cs", source, "Reset"), None);
+        assert_eq!(return_of("f.cs", source, "Svc"), None);
     }
 }
