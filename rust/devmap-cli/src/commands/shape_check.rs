@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use crate::cli::{default_root_hint, root_parser, Cli};
 use crate::commands::routes::{repo_root_for, report_scan, scan_budget};
-use crate::output::{emit_json, open_for_read};
+use crate::output::{open_for_read, ReadStore};
 
 #[derive(clap::Args)]
 #[group(id = "ShapeCheck")]
@@ -25,15 +25,24 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         max_files,
         max_file_bytes,
     } = args;
-    let store = open_for_read(cli)?.require_plain()?;
-    let graph = devmap_query::graph_core_for_store(&store)?;
+    let read_store = open_for_read(cli)?;
+    let (root, graph) = match &read_store {
+        ReadStore::Plain(store) => (
+            repo_root_for(store, path)?,
+            devmap_query::graph_core_for_store(store)?,
+        ),
+        ReadStore::Stacked(stacked) => (
+            stacked.worktree_root().to_path_buf(),
+            devmap_query::graph_core_for_stacked(stacked)?,
+        ),
+    };
     let budget = scan_budget(*max_files, *max_file_bytes);
-    let root = repo_root_for(&store, path)?;
     let checked = devmap_query::api_routes::shape_check(&root, &graph, &budget, filter.as_deref());
     if cli.json {
-        emit_json(cli, &checked)?;
+        read_store.emit_answer(cli, checked)?;
     } else {
         report_shape_check(&checked);
+        read_store.warn_incomplete()?;
     }
     Ok(())
 }

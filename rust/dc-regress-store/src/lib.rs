@@ -65,10 +65,15 @@ pub struct StoreGraph<'a> {
     /// Optional stacked-worktree delta overlay (`base.sqlite` + `delta.sqlite` + tombstones).
     stacked: Option<&'a StackedStore>,
     repo: PathBuf,
-    /// The commit the generation was built at. `None` when the store never
-    /// recorded one, which makes every basis `Unknown` and every file refuse —
-    /// loudly, which is the intent.
+    /// The commit the generation (or stacked worktree) is evaluated at. `None`
+    /// when none was recorded or resolved, which makes every basis `Unknown`
+    /// and every file refuse — loudly, which is the intent.
     head_sha: Option<String>,
+    /// The commit the base store's generation was built at. For untouched base
+    /// files in a stacked lane, spans describe this commit rather than a newer
+    /// worktree `HEAD`, so unsynced commits on the stacked branch surface as a
+    /// `BlobMismatch` instead of matching stale base byte offsets.
+    base_head_sha: Option<String>,
     /// Symbols by file, read once. The alternative is a full table scan per
     /// file in the cone, and the cone is chosen precisely because it spans
     /// several files.
@@ -114,7 +119,16 @@ impl<'a> StoreGraph<'a> {
         stacked: Option<&'a StackedStore>,
         repo: &Path,
     ) -> anyhow::Result<Self> {
-        let head_sha = store.latest_generation_head_sha()?;
+        let base_head_sha = store.latest_generation_head_sha()?;
+        let head_sha = match stacked {
+            Some(stacked) => dc_regress::history::commit_oid(
+                std::ffi::OsStr::new("git"),
+                stacked.worktree_root(),
+                "HEAD",
+            )
+            .ok(),
+            None => base_head_sha.clone(),
+        };
         let mut by_file: HashMap<String, Vec<GraphSymbol>> = HashMap::new();
         let mut file_nodes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         let symbols = match stacked {
@@ -163,6 +177,7 @@ impl<'a> StoreGraph<'a> {
             stacked,
             repo: repo.to_path_buf(),
             head_sha,
+            base_head_sha,
             by_file,
             file_nodes,
             blobs: BlobReader::new(std::ffi::OsStr::new("git"), repo),
@@ -174,6 +189,10 @@ impl<'a> StoreGraph<'a> {
     /// be given the same program to share this graph's reader.
     pub fn with_program(mut self, program: &std::ffi::OsStr) -> Self {
         self.blobs = BlobReader::new(program, &self.repo);
+        if let Some(stacked) = self.stacked {
+            self.head_sha =
+                dc_regress::history::commit_oid(program, stacked.worktree_root(), "HEAD").ok();
+        }
         self
     }
 
@@ -228,11 +247,24 @@ impl<'a> StoreGraph<'a> {
             if stacked.overlay().is_file_tombstoned(path) {
                 return BlobIdentity::Unknown;
             }
-            // Delta-overlay spans were extracted from the worktree's edited
-            // file on disk rather than the base snapshot's `head_sha` blob.
-            // Reporting a `Worktree` identity prevents matching edited byte
-            // offsets against the stale base commit's lines.
+            // Delta-overlay spans were extracted from the worktree's file on
+            // disk. When those exact bytes match the committed blob at the
+            // worktree's `HEAD`, report that `Blob` identity so commits made on
+            // the stacked branch after the donor base snapshot attribute
+            // cleanly. Otherwise (uncommitted edits or a file missing from
+            // `HEAD`), report `Worktree` so mismatched byte offsets are refused
+            // by name rather than matched against stale commit lines.
             if let Some(ext) = stacked.overlay().added_extractions.get(file) {
+                if let (Some(head), Some(cas_hash)) = (
+                    self.head_sha.as_deref(),
+                    stacked.overlay().modified_files.get(path),
+                ) {
+                    if let Ok(blob) = self.blobs.read(head, file) {
+                        if devmap_query::blake3_hash(blob.content.as_bytes()) == *cas_hash {
+                            return blob.identity;
+                        }
+                    }
+                }
                 return BlobIdentity::Worktree {
                     digest: format!("delta:{:016x}", ext.content_hash),
                 };
@@ -241,7 +273,12 @@ impl<'a> StoreGraph<'a> {
                 return BlobIdentity::Unknown;
             }
         }
-        let Some(head) = &self.head_sha else {
+        // For untouched base files in a stacked lane, spans come from the base
+        // generation (`base_head_sha`). If the file is unchanged between the
+        // donor base and worktree `HEAD`, git returns the same blob OID; if a
+        // stacked commit edited the file without syncing `delta.sqlite`, the
+        // blob OIDs disagree and the join refuses it by name.
+        let Some(head) = &self.base_head_sha else {
             return BlobIdentity::Unknown;
         };
         match self.blobs.identity(head, file) {
@@ -908,6 +945,103 @@ mod tests {
             );
 
             drop(graph);
+            drop(stacked);
+            let _ = remove_readonly_tree(&root);
+        }
+
+        #[test]
+        fn stacked_store_resolves_worktree_head_and_attributes_stacked_branch_commits() {
+            let (root, _anchor, lane, _c1, c2, _base_store) = setup_stacked_fixture("branch-head");
+
+            // Make a new commit `c3` on the stacked branch modifying `src/lib.rs`.
+            fs::write(
+                lane.join("src/lib.rs"),
+                "pub fn target_fn(x: i32) -> i32 {\n    x + 100\n}\n",
+            )
+            .unwrap();
+            git(&lane, &["add", "src/lib.rs"]);
+            git(&lane, &["commit", "-m", "stacked branch edit"]);
+            let c3 = git(&lane, &["rev-parse", "HEAD"]);
+            assert_ne!(c3, c2);
+
+            // Also add an uncommitted delta caller in the stacked worktree.
+            fs::write(
+                lane.join("src/branch_caller.rs"),
+                "use crate::lib::target_fn;\npub fn branch_caller() -> i32 {\n    target_fn(9)\n}\n",
+            )
+            .unwrap();
+
+            // Before syncing delta.sqlite: indexed_head() already reflects the
+            // worktree HEAD (c3), and `src/lib.rs` (whose spans are still from c2)
+            // refuses by BlobMismatch rather than matching stale base spans.
+            let unsynced = StackedStore::open(&lane).unwrap();
+            let unsynced_graph = StoreGraph::from_stacked(&unsynced).unwrap();
+            assert_eq!(unsynced_graph.indexed_head(), Some(c3.as_str()));
+            let unsynced_blast = dc_regress::blast(&lane, &unsynced_graph, &c2, &c3, 3);
+            assert!(
+                !unsynced_blast.complete,
+                "unsynced stacked commit must refuse stale base spans: {unsynced_blast:?}"
+            );
+            drop(unsynced_graph);
+            drop(unsynced);
+
+            // After syncing delta.sqlite: `src/lib.rs` matches c3's blob, so
+            // blast and suspects cleanly attribute commit `c3`.
+            let mut stacked = StackedStore::open(&lane).unwrap();
+            stacked.sync_worktree().unwrap();
+            let graph = StoreGraph::from_stacked(&stacked).unwrap();
+            assert_eq!(graph.indexed_head(), Some(c3.as_str()));
+            let (_, lib_basis) = graph.symbols_in("src/lib.rs");
+            assert!(
+                matches!(lib_basis, BlobIdentity::Blob(_)),
+                "committed + synced delta file should match HEAD blob: {lib_basis:?}"
+            );
+
+            let suspect_report = dc_regress::suspects(&lane, &graph, "base_caller", &c2, &c3, 3);
+            assert!(
+                suspect_report.suspects.iter().any(|s| s.commit == c3),
+                "suspects should blame stacked branch commit c3: {suspect_report:?}"
+            );
+
+            let blast_report = dc_regress::blast(&lane, &graph, &c2, &c3, 3);
+            assert!(
+                blast_report
+                    .seeds
+                    .iter()
+                    .any(|s| s.qualified_name == "src/lib.rs::target_fn"),
+                "blast should attribute c3 edit to target_fn: {blast_report:?}"
+            );
+            assert!(
+                blast_report
+                    .impacted
+                    .iter()
+                    .any(|s| s.qualified_name == "src/base_caller.rs::base_caller")
+                    && blast_report
+                        .impacted
+                        .iter()
+                        .any(|s| s.qualified_name == "src/branch_caller.rs::branch_caller"),
+                "blast should include both base and branch callers: {:?}",
+                blast_report.impacted
+            );
+            drop(graph);
+
+            // An uncommitted edit on top of c3 (synced into delta) must report
+            // BlobIdentity::Worktree rather than Blob so edited spans are never
+            // matched against c3's stale commit lines.
+            fs::write(
+                lane.join("src/lib.rs"),
+                "// extra line\npub fn target_fn(x: i32) -> i32 {\n    x + 200\n}\n",
+            )
+            .unwrap();
+            stacked.sync_worktree().unwrap();
+            let dirty_graph = StoreGraph::from_stacked(&stacked).unwrap();
+            let (_, dirty_basis) = dirty_graph.symbols_in("src/lib.rs");
+            assert!(
+                matches!(dirty_basis, BlobIdentity::Worktree { .. }),
+                "uncommitted delta edit must keep Worktree basis: {dirty_basis:?}"
+            );
+
+            drop(dirty_graph);
             drop(stacked);
             let _ = remove_readonly_tree(&root);
         }

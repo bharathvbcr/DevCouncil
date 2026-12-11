@@ -1886,3 +1886,208 @@ async fn mcp_dead_over_a_lane_drops_the_cluster_scan_when_the_delta_deletes_the_
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn mcp_stacked_lane_answers_blast_suspects_routes_and_api_impact_from_worktree() {
+    fn git(cwd: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(["-c", "commit.gpgSign=false", "-c", "core.hooksPath="])
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+    let base = scratch("mcp-stacked-impact-routes");
+    let anchor = base.join("anchor");
+    let lane = base.join("lane");
+    std::fs::create_dir_all(&anchor).unwrap();
+    git(&anchor, &["init", "-q", "-b", "main"]);
+
+    std::fs::write(anchor.join("core.py"), "def shared_core():\n    return 1\n").unwrap();
+    std::fs::write(
+        anchor.join("caller.py"),
+        "from core import shared_core\n\ndef base_entry():\n    return shared_core()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        anchor.join("api.py"),
+        "from flask import Flask\napp = Flask(__name__)\n\n@app.get('/base-route')\ndef base_handler():\n    return {'ok': True}\n",
+    )
+    .unwrap();
+    git(&anchor, &["add", "."]);
+    git(&anchor, &["commit", "-qm", "initial"]);
+    let base_head = git(&anchor, &["rev-parse", "HEAD"]);
+
+    git(
+        &anchor,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "lane",
+            lane.to_str().unwrap(),
+        ],
+    );
+
+    // Index anchor.
+    {
+        let mut exts = Vec::new();
+        for name in ["core.py", "caller.py", "api.py"] {
+            let src = std::fs::read_to_string(anchor.join(name)).unwrap();
+            exts.push(devmap_extract::extract_file(name, &src));
+        }
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).unwrap();
+        let analysis = devmap_analyze::analyze(&exts, &res);
+        let db = devmap_extract::paths::store_path(&anchor);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let store = Store::open(&db).unwrap();
+        store
+            .bind_repo_root(&anchor.canonicalize().unwrap())
+            .unwrap();
+        store
+            .save_generation_with_metadata(
+                &exts,
+                &res,
+                &analysis,
+                devmap_store::GenerationWriteOpts::default(),
+                &base_head,
+            )
+            .unwrap();
+        let _ = store.write_latest_csr_sidecar().unwrap();
+    }
+
+    devmap_query::stacked::provision_stacked_worktree(&anchor, &lane).unwrap();
+
+    // Edit core.py, add a new route + consumer, delete api.py, and commit on the lane branch.
+    std::fs::write(lane.join("core.py"), "def shared_core():\n    return 99\n").unwrap();
+    std::fs::write(
+        lane.join("lane_api.py"),
+        "from flask import Flask\napp = Flask(__name__)\n\n@app.post('/lane-route')\ndef lane_handler():\n    return {'lane': True}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        lane.join("lane_client.ts"),
+        "export async function callLane() {\n  await fetch('/lane-route', { method: 'POST' });\n}\n",
+    )
+    .unwrap();
+    std::fs::remove_file(lane.join("api.py")).unwrap();
+    git(&lane, &["add", "."]);
+    git(&lane, &["commit", "-qm", "lane changes"]);
+    let lane_head = git(&lane, &["rev-parse", "HEAD"]);
+
+    {
+        let mut s = devmap_query::stacked::StackedStore::open(&lane).unwrap();
+        s.sync_worktree().unwrap();
+    }
+
+    let slot = Arc::new(StoreSlot::resolving(
+        None,
+        lane.clone(),
+        Some(anchor.clone()),
+    ));
+    let repo = lane.display().to_string();
+
+    // 1. devmap_blast attributes the lane commit to core.py::shared_core and impacts caller.py::base_entry.
+    let blast = call(
+        &slot,
+        "devmap_blast",
+        json!({"repo_path": repo, "since": base_head}),
+    )
+    .await;
+    assert_eq!(blast["result"]["isError"], json!(false), "{blast}");
+    assert!(
+        structured(&blast)["seeds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["qualified_name"] == "core.py::shared_core"),
+        "MCP blast must attribute stacked branch commit: {blast}"
+    );
+    assert!(
+        structured(&blast)["impacted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["qualified_name"] == "caller.py::base_entry"),
+        "MCP blast must include impacted caller: {blast}"
+    );
+
+    // 2. devmap_suspects blames the lane commit.
+    let suspects = call(
+        &slot,
+        "devmap_suspects",
+        json!({"repo_path": repo, "symptom": "base_entry", "since": base_head}),
+    )
+    .await;
+    assert_eq!(suspects["result"]["isError"], json!(false), "{suspects}");
+    assert!(
+        structured(&suspects)["suspects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["commit"] == lane_head),
+        "MCP suspects must blame lane commit {lane_head}: {suspects}"
+    );
+
+    // 3. devmap_routes reflects added /lane-route and deleted /base-route.
+    let routes = call(&slot, "devmap_routes", json!({"repo_path": repo})).await;
+    assert_eq!(routes["result"]["isError"], json!(false), "{routes}");
+    let route_paths: Vec<&str> = structured(&routes)["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["path"].as_str())
+        .collect();
+    assert!(
+        route_paths.contains(&"/lane-route") && !route_paths.contains(&"/base-route"),
+        "MCP routes must reflect lane additions and deletions: {routes}"
+    );
+
+    // 4. devmap_api_impact finds /lane-route and its worktree consumer.
+    let api_impact = call(
+        &slot,
+        "devmap_api_impact",
+        json!({"repo_path": repo, "route": "/lane-route"}),
+    )
+    .await;
+    assert_eq!(
+        api_impact["result"]["isError"],
+        json!(false),
+        "{api_impact}"
+    );
+    assert_eq!(
+        structured(&api_impact)["found"],
+        json!(true),
+        "{api_impact}"
+    );
+    assert_eq!(
+        structured(&api_impact)["consumers"]
+            .as_array()
+            .map(Vec::len),
+        Some(1),
+        "{api_impact}"
+    );
+
+    // Unsynced edit must propagate walk_incomplete in MCP responses.
+    std::fs::write(
+        lane.join("unsynced_mcp.py"),
+        "def pending():\n    return 1\n",
+    )
+    .unwrap();
+    let lagging = call(&slot, "devmap_routes", json!({"repo_path": repo})).await;
+    assert_eq!(lagging["result"]["isError"], json!(false), "{lagging}");
+    assert!(
+        structured(&lagging)["walk_incomplete"]
+            .as_str()
+            .is_some_and(|w| w.contains("unsynced_mcp.py")),
+        "MCP routes over lagging lane must emit walk_incomplete: {lagging}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

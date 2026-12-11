@@ -4522,6 +4522,71 @@ pub fn graph_core_for_store_cancellable(
     ))
 }
 
+/// The stacked lane's graph core — base extractions and edges merged with the
+/// worktree's delta overlay, rooted at [`StackedStore::worktree_root`].
+pub fn graph_core_for_stacked(stacked: &crate::StackedStore) -> anyhow::Result<serde_json::Value> {
+    graph_core_for_stacked_cancellable(stacked, &Cancel::new())
+}
+
+/// [`graph_core_for_stacked`], stopped when `cancel` is tripped.
+///
+/// Strictly read-only: never writes to `delta.sqlite` or the donor base store.
+pub fn graph_core_for_stacked_cancellable(
+    stacked: &crate::StackedStore,
+    cancel: &Cancel,
+) -> anyhow::Result<serde_json::Value> {
+    cancel.check()?;
+    let base = stacked.base_store();
+    base.latest_generation_id()?
+        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
+    let base_extractions = latest_extractions_cancellable(base, cancel)?;
+    cancel.check()?;
+    let overlay = stacked.overlay();
+    let mut extractions =
+        Vec::with_capacity(base_extractions.len() + overlay.added_extractions.len());
+    for (index, ext) in base_extractions.into_iter().enumerate() {
+        cancel.check_every(index + 1)?;
+        let path = std::path::Path::new(&ext.file_path);
+        if overlay.is_file_tombstoned(path)
+            || overlay.modified_files.contains_key(path)
+            || overlay.added_extractions.contains_key(&ext.file_path)
+        {
+            continue;
+        }
+        extractions.push(ext);
+    }
+    for (index, (path, ext)) in overlay.added_extractions.iter().enumerate() {
+        cancel.check_every(index + 1)?;
+        if overlay.is_file_tombstoned(std::path::Path::new(path)) {
+            continue;
+        }
+        extractions.push(ext.clone());
+    }
+    cancel.check()?;
+    let analysis = base
+        .latest_analysis()?
+        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
+    cancel.check()?;
+    let edges = match stacked.generation_edges_with_id(cancel)? {
+        Some((_, index)) => (0..index.len() as u32)
+            .enumerate()
+            .map(|(i, id)| {
+                cancel.check_every(i + 1)?;
+                resolved_edge_from_stored(index.stored_edge(id))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?,
+        None => Vec::new(),
+    };
+    cancel.check()?;
+    let repo_root = stacked.worktree_root().to_string_lossy();
+    Ok(crate::build_graph_core_value(
+        &extractions,
+        &analysis,
+        &edges,
+        Some(repo_root.as_ref()),
+    ))
+}
+
 /// Every extraction of the latest generation, abandoned between rows once
 /// `cancel` is tripped. The decode holds the store's connection, so stopping
 /// between rows is what hands it back to the next query.
