@@ -1,6 +1,6 @@
 module devcouncil/tools/accuracy
 
-go 1.27.4
+go 1.27.5
 
 require golang.org/x/tools v0.52.0
 
