@@ -323,6 +323,12 @@ func (g CommandGate) evaluateSingleCommand(command string, task *dc.Task, depth 
 		if reason := harnessOnlyViolation(command); reason != "" {
 			return g.noteHardRules(deny(RuleCommandHarnessOnly, reason, normalized, taskID))
 		}
+		// Remote PR mutations (gh pr merge/close/reopen, mutating gh api PR
+		// calls) require a verified single-use signed approval ticket. See
+		// RuleCommandRemotePrMutation.
+		if reason := remotePrMutationViolation(command); reason != "" {
+			return g.noteHardRules(deny(RuleCommandRemotePrMutation, reason, normalized, taskID))
+		}
 	}
 
 	var f clauseFindings
