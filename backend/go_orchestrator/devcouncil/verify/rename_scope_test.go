@@ -341,6 +341,11 @@ func TestVerifyRunAllowsPlannedToPlannedRename(t *testing.T) {
 	in.Root = root
 	in.GateMode = "enforce"
 	in.AllowNoRigor = true
+	// A code change verified with no command and no acceptance criterion is
+	// degraded, never passed (#175), so the rename is verified by one
+	// passing check; this test is about scope, not about missing evidence.
+	in.Commands = []string{"required-check"}
+	in.RunCommand = func(string) CommandOutcome { return CommandOutcome{} }
 	in.WithGitState(state)
 
 	gaps, meta := Run(context.Background(), in)

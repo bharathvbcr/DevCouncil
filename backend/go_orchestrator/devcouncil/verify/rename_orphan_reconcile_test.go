@@ -45,13 +45,25 @@ func syntheticDCVerify(t *testing.T, inScope, orphans []string) *dcverify.Client
 	if orphans == nil {
 		orphans = []string{}
 	}
+	// Every field of the v2 check reply (dc/dcverify wire_gen.go wireResult):
+	// the client refuses a reply without schema_version, and an absent
+	// degradation list must not stand in for an empty one.
 	payload := map[string]any{
-		"ok":                true,
-		"files":             len(inScope) + len(orphans),
-		"in_scope":          inScope,
-		"orphans":           orphans,
-		"untouched_planned": []string{},
-		"findings":          []any{},
+		"ok":                       true,
+		"schema_version":           dcverify.SchemaVersion,
+		"files":                    len(inScope) + len(orphans),
+		"in_scope":                 inScope,
+		"orphans":                  orphans,
+		"untouched_planned":        []string{},
+		"findings":                 []any{},
+		"coverage_unmeasured":      []string{},
+		"coverage_gaps":            []any{},
+		"coverage_skipped_by_type": []string{},
+		"stub_ast_parsed_files":    0,
+		"runner_hijack_checked":    true,
+		"lean_tcb_checked":         false,
+		"stub_ast_degraded":        []string{},
+		"binary_scan_degraded":     []any{},
 		"substance": map[string]any{
 			"added_lines":       0,
 			"substantive_lines": 0,
@@ -263,6 +275,11 @@ func TestDCVerifyOrphanReconciliation(t *testing.T) {
 			DiffEmpty:    false,
 			WorkPresent:  true,
 			Rigor:        client,
+			// A code change with no command and no acceptance criterion is
+			// degraded, never verified (#175); one passing check supplies the
+			// evidence so the verdict reflects scope alone.
+			Commands:   []string{"required-check"},
+			RunCommand: func(string) verify.CommandOutcome { return verify.CommandOutcome{} },
 		}
 
 		gaps, meta := verify.Run(context.Background(), in)
