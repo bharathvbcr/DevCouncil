@@ -2934,6 +2934,52 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "symbol_name",
         ],
     ),
+    (
+        "generation_layers",
+        &[
+            "generation_id",
+            "layer_name",
+            "rank",
+            "subsystem_count",
+            "file_count",
+        ],
+    ),
+    (
+        "generation_subsystems",
+        &[
+            "generation_id",
+            "subsystem_id",
+            "name",
+            "layer_name",
+            "parent_id",
+            "depth",
+            "summary",
+            "cohesion_score",
+            "file_count",
+            "symbol_count",
+            "entry_points_json",
+        ],
+    ),
+    (
+        "generation_file_subsystems",
+        &[
+            "generation_id",
+            "file_id",
+            "subsystem_id",
+            "layer_name",
+            "is_entry_point",
+        ],
+    ),
+    (
+        "generation_subsystem_edges",
+        &[
+            "generation_id",
+            "source_subsystem",
+            "target_subsystem",
+            "edge_count",
+            "sample_edges_json",
+        ],
+    ),
     // v28's base tables, listed for the reason `edge_rows` is: the views above
     // are checked through `PRAGMA table_info`, which says nothing about what
     // they are views over, and a store whose payload tables had lost a column

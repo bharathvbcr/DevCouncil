@@ -57,6 +57,52 @@ CREATE TABLE IF NOT EXISTS delta_meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS delta_file_subsystems (
+    path           TEXT PRIMARY KEY,
+    subsystem_id   TEXT NOT NULL,
+    layer_name     TEXT NOT NULL,
+    is_entry_point INTEGER NOT NULL CHECK (is_entry_point IN (0, 1)),
+    symbol_count   INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (path) REFERENCES delta_files(path) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS delta_subsystem_edges (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    path             TEXT NOT NULL,
+    source_subsystem TEXT NOT NULL,
+    target_subsystem TEXT NOT NULL,
+    source_file      TEXT NOT NULL,
+    target_file      TEXT NOT NULL,
+    FOREIGN KEY (path) REFERENCES delta_files(path) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_delta_subsystem_edges_path
+    ON delta_subsystem_edges(path);
+"#;
+
+const DELTA_ARCH_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS delta_file_subsystems (
+    path           TEXT PRIMARY KEY,
+    subsystem_id   TEXT NOT NULL,
+    layer_name     TEXT NOT NULL,
+    is_entry_point INTEGER NOT NULL CHECK (is_entry_point IN (0, 1)),
+    symbol_count   INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (path) REFERENCES delta_files(path) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS delta_subsystem_edges (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    path             TEXT NOT NULL,
+    source_subsystem TEXT NOT NULL,
+    target_subsystem TEXT NOT NULL,
+    source_file      TEXT NOT NULL,
+    target_file      TEXT NOT NULL,
+    FOREIGN KEY (path) REFERENCES delta_files(path) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_delta_subsystem_edges_path
+    ON delta_subsystem_edges(path);
 "#;
 
 /// The core tables [`DELTA_SCHEMA_DDL`] creates; a read-only open counts them
@@ -92,6 +138,32 @@ pub struct DeltaEdgeRecord {
     pub target_symbol: String,
     pub edge_kind: String,
     pub confidence: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeltaFileSubsystemRecord {
+    pub path: String,
+    pub subsystem_id: String,
+    pub layer_name: String,
+    pub is_entry_point: bool,
+    pub symbol_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeltaSubsystemEdgeRecord {
+    pub path: String,
+    pub source_subsystem: String,
+    pub target_subsystem: String,
+    pub source_file: String,
+    pub target_file: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DeltaArchitectureOverrides {
+    pub file_subsystems: Vec<DeltaFileSubsystemRecord>,
+    pub subsystem_edges: Vec<DeltaSubsystemEdgeRecord>,
+    pub tombstoned_paths: Vec<String>,
+    pub dirty_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -547,6 +619,58 @@ impl DeltaStore {
                 ],
             )?;
         }
+        tx.execute_batch(DELTA_ARCH_DDL)?;
+        let subsystem_id = crate::architecture::subsystem_id_for_path(rel_path);
+        let (layer_name, _) = crate::architecture::infer_layer(&subsystem_id, &[rel_path]);
+        let is_entry_point = crate::architecture::is_entry_point_extraction(extraction);
+        tx.execute(
+            "INSERT OR REPLACE INTO delta_file_subsystems
+                (path, subsystem_id, layer_name, is_entry_point, symbol_count)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                rel_path,
+                subsystem_id,
+                layer_name,
+                is_entry_point as i32,
+                extraction.symbols.len() as i64,
+            ],
+        )?;
+        let mut seen_sub_edges = std::collections::BTreeSet::new();
+        for edge in edges {
+            if edge.edge_kind == "Imports" {
+                let target_file = crate::architecture::resolve_relative_import_path(
+                    rel_path,
+                    &edge.target_symbol,
+                )
+                .or_else(|| {
+                    let cleaned = edge
+                        .target_symbol
+                        .replace('\\', "/")
+                        .trim_start_matches('/')
+                        .to_string();
+                    cleaned.contains('/').then_some(cleaned)
+                });
+                if let Some(target_file) = target_file {
+                    let target_subsystem = crate::architecture::subsystem_id_for_path(&target_file);
+                    if target_subsystem != subsystem_id
+                        && seen_sub_edges.insert((target_subsystem.clone(), target_file.clone()))
+                    {
+                        tx.execute(
+                            "INSERT INTO delta_subsystem_edges
+                                (path, source_subsystem, target_subsystem, source_file, target_file)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            params![
+                                rel_path,
+                                subsystem_id,
+                                target_subsystem,
+                                rel_path,
+                                target_file,
+                            ],
+                        )?;
+                    }
+                }
+            }
+        }
         tx.execute(
             "CREATE TABLE IF NOT EXISTS delta_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
             [],
@@ -699,6 +823,93 @@ impl DeltaStore {
             symbols,
             edges,
             extraction_schema_version,
+        })
+    }
+
+    /// Load incremental architecture overrides from `delta.sqlite`.
+    ///
+    /// Compatible with older read-only `delta.sqlite` files that predate
+    /// `delta_file_subsystems` / `delta_subsystem_edges`: returns empty
+    /// architecture vectors when those tables do not exist.
+    pub fn load_architecture_overrides(&self) -> Result<DeltaArchitectureOverrides> {
+        tag_damage(&self.path, self.load_architecture_overrides_untagged())
+    }
+
+    fn load_architecture_overrides_untagged(&self) -> Result<DeltaArchitectureOverrides> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("delta store mutex poisoned"))?;
+        let mut tombstoned_paths = Vec::new();
+        let mut dirty_paths = Vec::new();
+        {
+            let mut stmt =
+                conn.prepare("SELECT path, tombstoned FROM delta_files ORDER BY path")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+            })?;
+            for row in rows {
+                let (path, tombstoned) = row?;
+                dirty_paths.push(path.clone());
+                if tombstoned {
+                    tombstoned_paths.push(path);
+                }
+            }
+        }
+
+        let has_file_subsystems: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'delta_file_subsystems'",
+            [],
+            |row| row.get(0),
+        )?;
+        let file_subsystems = if has_file_subsystems > 0 {
+            let mut stmt = conn.prepare(
+                "SELECT path, subsystem_id, layer_name, is_entry_point, symbol_count
+                 FROM delta_file_subsystems ORDER BY path",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(DeltaFileSubsystemRecord {
+                    path: row.get(0)?,
+                    subsystem_id: row.get(1)?,
+                    layer_name: row.get(2)?,
+                    is_entry_point: row.get::<_, i64>(3)? != 0,
+                    symbol_count: u32::try_from(row.get::<_, i64>(4)?.max(0)).unwrap_or(0),
+                })
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
+
+        let has_sub_edges: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'delta_subsystem_edges'",
+            [],
+            |row| row.get(0),
+        )?;
+        let subsystem_edges = if has_sub_edges > 0 {
+            let mut stmt = conn.prepare(
+                "SELECT path, source_subsystem, target_subsystem, source_file, target_file
+                 FROM delta_subsystem_edges ORDER BY id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(DeltaSubsystemEdgeRecord {
+                    path: row.get(0)?,
+                    source_subsystem: row.get(1)?,
+                    target_subsystem: row.get(2)?,
+                    source_file: row.get(3)?,
+                    target_file: row.get(4)?,
+                })
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
+
+        Ok(DeltaArchitectureOverrides {
+            file_subsystems,
+            subsystem_edges,
+            tombstoned_paths,
+            dirty_paths,
         })
     }
 }

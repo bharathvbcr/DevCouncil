@@ -1271,6 +1271,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("devmap_workspace_search", "workspace_search"),
     ("devmap_workspace_links", "workspace_links"),
     ("devmap_federate_impact", "federate_impact"),
+    ("devmap_architecture", "architecture"),
 ];
 
 /// The declared tool names, in published order.
@@ -1319,6 +1320,7 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "devmap_explore",
     "devmap_trace",
     "devmap_affected_tests",
+    "devmap_architecture",
 ];
 
 impl ToolSet {
@@ -1777,6 +1779,24 @@ indexed root is read as the relative path it denotes): only the groups holding a
 with every member listed. Omit for the whole corpus. Refused, never answered empty: a path naming the \
 whole repository, a `..` component, an absolute path outside the root, and a path no indexed file is \
 under."}
+                },
+                "additionalProperties": false
+            }),
+        ),
+        "architecture" => (
+            "Architectural layers, subsystem boundaries, entry points, and cross-subsystem \
+dependency edges from normalized store tables (merged with live worktree delta overlays). \
+Filter by subsystem prefix, layer name, hierarchy depth, and token budget.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "subsystem": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Restrict to one subsystem id or directory prefix (e.g. 'rust/devmap-store')."},
+                    "layer": {"type": "string", "minLength": 1, "maxLength": 128,
+                        "description": "Restrict to one architectural layer (e.g. 'ui', 'cli', 'api', 'service', 'core', 'data', 'infra', 'tests')."},
+                    "depth": {"type": "integer", "minimum": 0, "maximum": 64,
+                        "description": "Maximum directory hierarchy depth to include (0 = top-level areas)."},
+                    "budget": budget_prop(2000)
                 },
                 "additionalProperties": false
             }),
@@ -2343,6 +2363,31 @@ Candidate list to verify, not a delete list.",
         with this large means 'we could not look', not 'there is no duplication'."}
             },
             "required": ["groups", "signed_symbols", "unsigned_symbols"],
+            "additionalProperties": true
+        }),
+        "architecture" => json!({
+            "type": "object",
+            "properties": {
+                "generation_id": {"type": "integer"},
+                "layers": {"type": "array",
+                    "description": "Architectural layers ordered by rank with subsystem and file counts."},
+                "subsystems": {"type": "array",
+                    "description": "Budgeted list of subsystems with layer, hierarchy depth, entry points, and edge counts."},
+                "edges": {"type": "array",
+                    "description": "Cross-subsystem dependency edges with edge counts and sample file handoffs."},
+                "shown": {"type": "integer"},
+                "hidden": {"type": "integer"},
+                "total": {"type": "integer"},
+                "truncated": {"type": "boolean"},
+                "total_layers": {"type": "integer"},
+                "edges_shown": {"type": "integer"},
+                "edges_hidden": {"type": "integer"},
+                "edges_total": {"type": "integer"},
+                "edges_truncated": {"type": "boolean"},
+                "resolution": {"type": ["string", "object"]},
+                "source_freshness": {"type": "object"}
+            },
+            "required": ["layers", "subsystems", "edges", "shown", "hidden", "total", "truncated", "source_freshness"],
             "additionalProperties": true
         }),
         "preview" => json!({
@@ -6079,5 +6124,110 @@ mod cache_open_stat_and_poison_tests {
         let after_mid = slot.get().expect("fresh store after recover_from_poison");
         assert!(!Arc::ptr_eq(&before_mid, &after_mid));
         assert!(!after_mid.is_poisoned());
+    }
+
+    #[tokio::test]
+    async fn devmap_architecture_is_core_tool_and_returns_budgeted_architecture() {
+        assert!(super::TOOLS
+            .iter()
+            .any(|(name, _)| *name == "devmap_architecture"));
+        assert!(super::CORE_TOOL_NAMES.contains(&"devmap_architecture"));
+
+        let root = std::env::temp_dir().join(format!(
+            "devmap-mcp-arch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("api")).unwrap();
+        std::fs::create_dir_all(root.join("store")).unwrap();
+        std::fs::write(
+            root.join("store/db.ts"),
+            "export function fetchRow() { return 1; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("api/handler.ts"),
+            "import { fetchRow } from '../store/db';\nexport function handle() { return fetchRow(); }\n",
+        )
+        .unwrap();
+
+        let db = root.join(".devmap/codeintel/devmap.sqlite");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let extractions = vec![
+            devmap_extract::extract_file(
+                "store/db.ts",
+                "export function fetchRow() { return 1; }\n",
+            ),
+            devmap_extract::extract_file(
+                "api/handler.ts",
+                "import { fetchRow } from '../store/db';\nexport function handle() { return fetchRow(); }\n",
+            ),
+        ];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+        let store = Store::open(&db).expect("create store");
+        store
+            .save_generation(&extractions, &resolution, &analysis)
+            .expect("save generation");
+        drop(store);
+
+        let slot = Arc::new(StoreSlot::new(&db));
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_architecture",
+                "arguments": {
+                    "repo_path": root.to_string_lossy(),
+                    "budget": 2000
+                }
+            }
+        });
+        let reply = super::handle_line(&slot, &request.to_string())
+            .await
+            .expect("architecture reply");
+        assert_eq!(reply["result"]["isError"], json!(false), "{reply}");
+        let sc = &reply["result"]["structuredContent"];
+        assert!(sc["layers"].is_array(), "{sc}");
+        assert!(sc["subsystems"].is_array(), "{sc}");
+        assert_eq!(sc["edges"].as_array().map(|a| a.len()), Some(1), "{sc}");
+        assert_eq!(sc["total"], json!(2), "{sc}");
+        assert_eq!(sc["truncated"], json!(false), "{sc}");
+        assert!(sc["source_freshness"].is_object(), "{sc}");
+
+        // Verify layer filter works over MCP.
+        let filtered_req = json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_architecture",
+                "arguments": {
+                    "repo_path": root.to_string_lossy(),
+                    "layer": "api",
+                    "depth": 0,
+                    "budget": 2000
+                }
+            }
+        });
+        let filtered_reply = super::handle_line(&slot, &filtered_req.to_string())
+            .await
+            .expect("filtered architecture reply");
+        assert_eq!(
+            filtered_reply["result"]["isError"],
+            json!(false),
+            "{filtered_reply}"
+        );
+        let fsc = &filtered_reply["result"]["structuredContent"];
+        assert_eq!(fsc["total"], json!(1), "{fsc}");
+        assert_eq!(fsc["subsystems"][0]["subsystem_id"], json!("api"), "{fsc}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -2674,6 +2674,26 @@ impl<'a> StoreQueryEngine<'a> {
     /// default budget showed 48 of 396 groups, and the two copies of a
     /// `step.rs` an auditor asked about were in none of them, with no way to
     /// ask for that file's groups short of paging through all of them.
+    pub fn architecture(
+        &self,
+        query: &crate::architecture::ArchitectureQuery,
+    ) -> anyhow::Result<crate::architecture::ArchitectureReport> {
+        self.exit(|| {
+            self.cancel.check()?;
+            let arch = if let Some(stacked) = self.stacked {
+                stacked.latest_architecture()?
+            } else {
+                self.store.latest_architecture()?
+            };
+            let Some(arch) = arch else {
+                return Ok(crate::architecture::ArchitectureReport::unavailable(
+                    "no persisted generation is available",
+                ));
+            };
+            Ok(crate::architecture::build_architecture_report(arch, query))
+        })
+    }
+
     pub fn clones(
         &self,
         token_budget: u32,

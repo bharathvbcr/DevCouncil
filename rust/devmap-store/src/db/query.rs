@@ -1921,6 +1921,117 @@ impl Store {
     /// Called only when a search came back empty, so a query that matched
     /// nothing pays two `EXISTS` probes — both primary-key range lookups on
     /// `WITHOUT ROWID` tables — and a query that matched pays nothing.
+    /// Read normalized architectural layers, subsystems, file membership, and
+    /// cross-subsystem edges for the latest generation without reading
+    /// `generations.analysis_json`.
+    pub fn latest_architecture(&self) -> Result<Option<crate::architecture::StoredArchitecture>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self::architecture_in(&snapshot, gen)?))
+    }
+
+    /// Read normalized architectural rows for one generation.
+    pub(crate) fn architecture_in(
+        snapshot: &Connection,
+        gen: u32,
+    ) -> Result<crate::architecture::StoredArchitecture> {
+        use crate::architecture::{
+            StoredArchitecture, StoredFileSubsystem, StoredLayer, StoredSubsystem,
+            StoredSubsystemEdge,
+        };
+
+        let mut layer_stmt = snapshot.prepare(
+            "SELECT layer_name, rank, subsystem_count, file_count
+             FROM generation_layers
+             WHERE generation_id = ?1
+             ORDER BY rank, layer_name",
+        )?;
+        let layers: Vec<StoredLayer> = layer_stmt
+            .query_map(params![gen], |row| {
+                Ok(StoredLayer {
+                    layer_name: row.get(0)?,
+                    rank: row.get(1)?,
+                    subsystem_count: row.get(2)?,
+                    file_count: row.get(3)?,
+                })
+            })?
+            .collect::<Result<_>>()?;
+
+        let mut sub_stmt = snapshot.prepare(
+            "SELECT subsystem_id, name, layer_name, parent_id, depth, summary,
+                    cohesion_score, file_count, symbol_count, entry_points_json
+             FROM generation_subsystems
+             WHERE generation_id = ?1
+             ORDER BY subsystem_id",
+        )?;
+        let subsystems: Vec<StoredSubsystem> = sub_stmt
+            .query_map(params![gen], |row| {
+                let ep_json: String = row.get(9)?;
+                let entry_points: Vec<String> = serde_json::from_str(&ep_json).unwrap_or_default();
+                Ok(StoredSubsystem {
+                    subsystem_id: row.get(0)?,
+                    name: row.get(1)?,
+                    layer_name: row.get(2)?,
+                    parent_id: row.get(3)?,
+                    depth: row.get(4)?,
+                    summary: row.get(5)?,
+                    cohesion_score: row.get::<_, f64>(6)? as f32,
+                    file_count: row.get(7)?,
+                    symbol_count: row.get(8)?,
+                    entry_points,
+                })
+            })?
+            .collect::<Result<_>>()?;
+
+        let mut file_stmt = snapshot.prepare(
+            "SELECT p.path, gfs.subsystem_id, gfs.layer_name, gfs.is_entry_point
+             FROM generation_file_subsystems gfs
+             JOIN paths p ON p.id = gfs.file_id
+             WHERE gfs.generation_id = ?1
+             ORDER BY p.path",
+        )?;
+        let files: Vec<StoredFileSubsystem> = file_stmt
+            .query_map(params![gen], |row| {
+                Ok(StoredFileSubsystem {
+                    file_path: row.get(0)?,
+                    subsystem_id: row.get(1)?,
+                    layer_name: row.get(2)?,
+                    is_entry_point: row.get::<_, i64>(3)? != 0,
+                })
+            })?
+            .collect::<Result<_>>()?;
+
+        let mut edge_stmt = snapshot.prepare(
+            "SELECT source_subsystem, target_subsystem, edge_count, sample_edges_json
+             FROM generation_subsystem_edges
+             WHERE generation_id = ?1
+             ORDER BY edge_count DESC, source_subsystem, target_subsystem",
+        )?;
+        let edges: Vec<StoredSubsystemEdge> = edge_stmt
+            .query_map(params![gen], |row| {
+                let samples_json: String = row.get(3)?;
+                let sample_edges: Vec<String> =
+                    serde_json::from_str(&samples_json).unwrap_or_default();
+                Ok(StoredSubsystemEdge {
+                    source_subsystem: row.get(0)?,
+                    target_subsystem: row.get(1)?,
+                    edge_count: row.get(2)?,
+                    sample_edges,
+                })
+            })?
+            .collect::<Result<_>>()?;
+
+        Ok(StoredArchitecture {
+            generation_id: gen,
+            layers,
+            subsystems,
+            files,
+            edges,
+        })
+    }
+
     fn require_searchable_index(conn: &Connection, gen: u32) -> Result<()> {
         let has_symbols: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM generation_nodes WHERE generation_id = ?1)",

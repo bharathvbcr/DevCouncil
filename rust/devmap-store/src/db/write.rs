@@ -2033,6 +2033,93 @@ impl Store {
         }
         drop(dead_charge);
 
+        // v31: normalized architectural layers, subsystems, file membership,
+        // and cross-subsystem edges so live queries never read `analysis_json`.
+        {
+            let arch = crate::architecture::derive_generation_architecture(
+                gen_id,
+                extractions,
+                resolution,
+                analysis,
+            );
+            let mut insert_layer = tx.prepare(
+                "INSERT INTO generation_layers
+                 (generation_id, layer_name, rank, subsystem_count, file_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for layer in &arch.layers {
+                insert_layer.execute(params![
+                    gen_id,
+                    layer.layer_name,
+                    layer.rank,
+                    layer.subsystem_count,
+                    layer.file_count,
+                ])?;
+            }
+            let mut insert_subsystem = tx.prepare(
+                "INSERT INTO generation_subsystems
+                 (generation_id, subsystem_id, name, layer_name, parent_id, depth,
+                  summary, cohesion_score, file_count, symbol_count, entry_points_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?;
+            for sub in &arch.subsystems {
+                let entry_points_json = serde_json::to_string(&sub.entry_points).map_err(|e| {
+                    refusal(format!(
+                        "subsystem entry_points serialization failed for {}: {e}",
+                        sub.subsystem_id
+                    ))
+                })?;
+                insert_subsystem.execute(params![
+                    gen_id,
+                    sub.subsystem_id,
+                    sub.name,
+                    sub.layer_name,
+                    sub.parent_id,
+                    sub.depth,
+                    sub.summary,
+                    f64::from(sub.cohesion_score),
+                    sub.file_count,
+                    sub.symbol_count,
+                    entry_points_json,
+                ])?;
+            }
+            let mut insert_file_sub = tx.prepare(
+                "INSERT OR REPLACE INTO generation_file_subsystems
+                 (generation_id, file_id, subsystem_id, layer_name, is_entry_point)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for file in &arch.files {
+                let file_id = Self::ensure_path_id_cached(&tx, &mut path_ids, &file.file_path)?;
+                insert_file_sub.execute(params![
+                    gen_id,
+                    file_id,
+                    file.subsystem_id,
+                    file.layer_name,
+                    file.is_entry_point as i32,
+                ])?;
+            }
+            let mut insert_sub_edge = tx.prepare(
+                "INSERT INTO generation_subsystem_edges
+                 (generation_id, source_subsystem, target_subsystem, edge_count, sample_edges_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for edge in &arch.edges {
+                let sample_edges_json = serde_json::to_string(&edge.sample_edges).map_err(|e| {
+                    refusal(format!(
+                        "subsystem sample_edges serialization failed for {}->{}: {e}",
+                        edge.source_subsystem, edge.target_subsystem
+                    ))
+                })?;
+                insert_sub_edge.execute(params![
+                    gen_id,
+                    edge.source_subsystem,
+                    edge.target_subsystem,
+                    edge.edge_count,
+                    sample_edges_json,
+                ])?;
+            }
+        }
+
         // D17: the unresolved-call ledger. Written inside the same transaction
         // as everything else, so a generation can never be observable while
         // claiming a completeness it did not record.

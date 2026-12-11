@@ -577,6 +577,10 @@ pub(crate) enum Commands {
     /// `structural` groups are the same shape under renaming, and are limited
     /// to callables.
     Clones(commands::clones::Args),
+    /// Query architectural layers, subsystem boundaries, entry points, and
+    /// cross-subsystem edges from normalized store tables (merged with live
+    /// worktree delta overlays).
+    Architecture(commands::architecture::Args),
     /// Write the consumer artifacts: `repo_map.json` and its symbol-level
     /// companion `code_graph.json`.
     ///
@@ -1026,6 +1030,15 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             check_confidence(*min_confidence)
         }
         Commands::Clones(commands::clones::Args { budget, .. }) => check_budget(*budget),
+        Commands::Architecture(commands::architecture::Args { budget, depth, .. }) => {
+            check_budget(*budget)?;
+            if let Some(d) = depth {
+                if *d as usize > MAX_TRAVERSAL_DEPTH {
+                    return Err(format!("--depth must be at most {MAX_TRAVERSAL_DEPTH}"));
+                }
+            }
+            Ok(())
+        }
         Commands::History(commands::history::Args { last }) => {
             if *last == 0 {
                 return Err("--last must be at least 1".to_string());
@@ -1126,6 +1139,7 @@ impl Commands {
             Commands::Affected(_) => "affected",
             Commands::Preview(_) => "preview",
             Commands::Clones(_) => "clones",
+            Commands::Architecture(_) => "architecture",
             Commands::Cypher(_) => "cypher",
             Commands::Routes(_) => "routes",
             Commands::ApiImpact(_) => "api_impact",
@@ -1246,6 +1260,11 @@ mod tests {
                 "devmap_preview",
             ),
             (&["devmap", "clones"], "clones", "devmap_clones"),
+            (
+                &["devmap", "architecture"],
+                "architecture",
+                "devmap_architecture",
+            ),
             (
                 &["devmap", "cypher", "MATCH (a)-[r]->(b) RETURN a, b LIMIT 1"],
                 "cypher",

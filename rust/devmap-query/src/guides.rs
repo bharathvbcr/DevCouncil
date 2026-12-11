@@ -272,6 +272,8 @@ it."
 
 /// Longest a repository-derived name may be in a generated guide.
 const MAX_INLINE_CHARS: usize = 160;
+/// Longest a sanitized subsystem summary may be in `agent_reference.md`.
+const MAX_SUMMARY_INLINE_CHARS: usize = 512;
 
 /// A repository-derived string made safe to place on one line of a guide.
 ///
@@ -286,7 +288,11 @@ const MAX_INLINE_CHARS: usize = 160;
 /// look-alike punctuation; leading `#`, `>`, `-`, `*`, `+` and `=` that
 /// would make a Markdown block of it are dropped; and the length is capped.
 fn inline_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(MAX_INLINE_CHARS * 4));
+    inline_text_capped(raw, MAX_INLINE_CHARS)
+}
+
+fn inline_text_capped(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars * 4));
     let mut pending_space = false;
     let mut chars = 0;
     for c in raw.chars() {
@@ -313,7 +319,7 @@ fn inline_text(raw: &str) -> String {
         if out.is_empty() && matches!(c, '#' | '>' | '-' | '*' | '+' | '=' | '\u{203a}') {
             continue;
         }
-        if chars >= MAX_INLINE_CHARS {
+        if chars >= max_chars {
             out.push('\u{2026}');
             break;
         }
@@ -328,22 +334,54 @@ fn inline_text(raw: &str) -> String {
     out
 }
 
-/// The "important surfaces" list: the first few subsystems, else the important
-/// files, else an honest pointer at the artifact itself.
+/// The "important surfaces" list: a structured, layer-grouped index of all
+/// subsystems (no 6-item cap), else the important files, else an honest
+/// pointer at the artifact itself.
 fn important_surfaces(map: &Value, map_rel: &str) -> Vec<String> {
-    let mut lines: Vec<String> = subsystems(map)
-        .take(6)
-        .enumerate()
-        .filter_map(|(index, sub)| {
-            let area = inline_text(sub.get("area").and_then(Value::as_str)?);
-            let summary = inline_text(sub.get("summary").and_then(Value::as_str).unwrap_or(""));
-            Some(if summary.is_empty() {
-                format!("{}. `{area}/`", index + 1)
-            } else {
-                format!("{}. `{area}/` — {summary}", index + 1)
-            })
-        })
-        .collect();
+    let mut by_layer: std::collections::BTreeMap<(i32, String), Vec<(String, String)>> =
+        std::collections::BTreeMap::new();
+    for sub in subsystems(map) {
+        let Some(raw_area) = sub.get("area").and_then(Value::as_str) else {
+            continue;
+        };
+        let area = inline_text(raw_area);
+        if area.is_empty() {
+            continue;
+        }
+        let summary = inline_text_capped(
+            sub.get("summary").and_then(Value::as_str).unwrap_or(""),
+            MAX_SUMMARY_INLINE_CHARS,
+        );
+        let (layer_name, rank) = match sub.get("layer").and_then(Value::as_str) {
+            Some(explicit) if !explicit.trim().is_empty() => {
+                let clean = inline_text(explicit);
+                let r = devmap_store::architecture::layer_rank(&clean);
+                (clean, r)
+            }
+            _ => {
+                let (inferred, r) = devmap_store::architecture::infer_layer(raw_area, &[]);
+                (inferred.to_string(), r)
+            }
+        };
+        by_layer
+            .entry((rank, layer_name))
+            .or_default()
+            .push((area, summary));
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    if !by_layer.is_empty() {
+        for ((_, layer), entries) in by_layer {
+            lines.push(format!("### Layer: {layer}"));
+            for (index, (area, summary)) in entries.into_iter().enumerate() {
+                if summary.is_empty() {
+                    lines.push(format!("{}. `{area}/`", index + 1));
+                } else {
+                    lines.push(format!("{}. `{area}/` — {summary}", index + 1));
+                }
+            }
+        }
+    }
 
     if lines.is_empty() {
         lines = map
@@ -352,7 +390,6 @@ fn important_surfaces(map: &Value, map_rel: &str) -> Vec<String> {
             .map(|files| files.as_slice())
             .unwrap_or(&[])
             .iter()
-            .take(6)
             .filter_map(Value::as_str)
             .enumerate()
             .map(|(index, path)| format!("{}. `{}`", index + 1, inline_text(path)))
@@ -429,6 +466,7 @@ pub const NAVIGATION_COMMANDS: &[&str] = &[
     "- One symbol's callers, callees and blast radius: `devmap explore <name>`.",
     "- How two symbols connect: `devmap trace <a> <b>`.",
     "- Tests that reach a file or symbol: `devmap affected <file-or-symbol>`.",
+    "- Architectural layers, subsystem boundaries and cross-subsystem edges: `devmap architecture`.",
 ];
 
 /// What an answer's caveats mean, said once so an agent neither trusts a cut
@@ -500,8 +538,9 @@ or reading files:"
     lines.extend([
         String::new(),
         "The MCP tools answer the same questions (`devmap_impact`, `devmap_search`, \
-`devmap_ask_evidence`, `devmap_explore`, `devmap_trace`, `devmap_affected_tests`); pass the \
-absolute `repo_path` on every call and check `repository.root` in the answer."
+`devmap_ask_evidence`, `devmap_explore`, `devmap_trace`, `devmap_affected_tests`, \
+`devmap_architecture`); pass the absolute `repo_path` on every call and check \
+`repository.root` in the answer."
             .to_string(),
         String::new(),
         READING_ANSWERS.to_string(),
@@ -2513,5 +2552,60 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn agents_guide_names_devmap_architecture_and_reference_lists_all_subsystems_by_layer() {
+        let long_summary = "Provides normalized architectural storage, query planning, and incremental worktree delta merging without scanning multi-megabyte JSON blobs or triggering full static manifest rebuilds across stacked worktrees.";
+        assert!(
+            long_summary.len() > MAX_INLINE_CHARS,
+            "test summary must exceed 160 chars to verify no premature truncation"
+        );
+        let map = json!({
+            "subsystems": [
+                {"area": "web/ui", "summary": "Frontend UI"},
+                {"area": "cli/cmd", "summary": "CLI commands"},
+                {"area": "api/routes", "summary": "HTTP API routes"},
+                {"area": "service/query", "summary": "Query service"},
+                {"area": "core/engine", "summary": "Core engine"},
+                {"area": "store/db", "summary": long_summary},
+                {"area": "infra/scripts", "summary": "Build scripts"},
+                {"area": "tests/integration", "summary": "Integration test suite"}
+            ]
+        });
+
+        let guide = agent_guide_text(&map, "m.json", "g.json", "s.sqlite");
+        assert!(
+            guide.contains("devmap architecture"),
+            "AGENTS.md must name `devmap architecture`: {guide}"
+        );
+        assert!(
+            guide.contains("devmap_architecture"),
+            "AGENTS.md must name `devmap_architecture`: {guide}"
+        );
+
+        let reference = agent_reference_text(&map, "m.json", "g.json", "s.sqlite");
+        // All 8 subsystems (>6) must appear, grouped by layer headings.
+        for area in [
+            "web/ui/",
+            "cli/cmd/",
+            "api/routes/",
+            "service/query/",
+            "core/engine/",
+            "store/db/",
+            "infra/scripts/",
+            "tests/integration/",
+        ] {
+            assert!(
+                reference.contains(area),
+                "agent_reference.md missing subsystem {area}: {reference}"
+            );
+        }
+        assert!(reference.contains("### Layer: ui"));
+        assert!(reference.contains("### Layer: data"));
+        assert!(
+            reference.contains(long_summary),
+            "long summary must not be truncated prematurely at 160 chars: {reference}"
+        );
     }
 }
