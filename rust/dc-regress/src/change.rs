@@ -277,8 +277,26 @@ pub fn parse_location(at: &str) -> Result<(String, u32, u32), String> {
     if at.is_empty() {
         return Err("a location needs a path, optionally followed by `:start-end`".to_string());
     }
-    let Some((path, range)) = at.rsplit_once(':') else {
-        return Ok((at.to_string(), 1, WHOLE_FILE_END_LINE));
+    fn strip_leading_dot_slash(mut p: &str) -> &str {
+        while let Some(rest) = p.strip_prefix("./").or_else(|| p.strip_prefix(".\\")) {
+            p = rest;
+        }
+        p
+    }
+    let is_windows_drive_colon = |prefix: &str, suffix: &str| -> bool {
+        prefix.len() == 1
+            && prefix.as_bytes()[0].is_ascii_alphabetic()
+            && (suffix.starts_with('/') || suffix.starts_with('\\'))
+    };
+    let Some((path, range)) = at
+        .rsplit_once(':')
+        .filter(|(prefix, suffix)| !is_windows_drive_colon(prefix, suffix))
+    else {
+        let normalized = strip_leading_dot_slash(at);
+        if normalized.is_empty() {
+            return Err("a location needs a path, optionally followed by `:start-end`".to_string());
+        }
+        return Ok((normalized.to_string(), 1, WHOLE_FILE_END_LINE));
     };
     let parse_line = |field: &str| -> Result<u32, String> {
         let value: u32 = field.trim().parse().map_err(|_| {
@@ -305,10 +323,11 @@ pub fn parse_location(at: &str) -> Result<(String, u32, u32), String> {
              names no lines"
         ));
     }
-    if path.is_empty() {
+    let normalized = strip_leading_dot_slash(path);
+    if normalized.is_empty() {
         return Err("a location needs a path before the line range".to_string());
     }
-    Ok((path.to_string(), start, end))
+    Ok((normalized.to_string(), start, end))
 }
 
 /// How many parents `commit` has.
@@ -1306,6 +1325,36 @@ mod tests {
             parse_location("C:/src/f.rs:4").expect("parses"),
             ("C:/src/f.rs".to_string(), 4, 4)
         );
+        assert_eq!(
+            parse_location(r"C:\src\f.rs:10-20").expect("parses windows range"),
+            (r"C:\src\f.rs".to_string(), 10, 20)
+        );
+        assert_eq!(
+            parse_location(r"C:\src\f.rs").expect("parses bare windows backslash path"),
+            (r"C:\src\f.rs".to_string(), 1, u32::MAX)
+        );
+        assert_eq!(
+            parse_location("C:/src/f.rs").expect("parses bare windows slash path"),
+            ("C:/src/f.rs".to_string(), 1, u32::MAX)
+        );
+    }
+
+    #[test]
+    fn a_location_strips_leading_dot_slash_segments() {
+        assert_eq!(
+            parse_location("./src/f.rs").expect("bare ./ path"),
+            ("src/f.rs".to_string(), 1, u32::MAX)
+        );
+        assert_eq!(
+            parse_location("././src/f.rs:10-20").expect("nested ./ range"),
+            ("src/f.rs".to_string(), 10, 20)
+        );
+        assert_eq!(
+            parse_location(r".\src\f.rs:7").expect("windows .\\ single line"),
+            (r"src\f.rs".to_string(), 7, 7)
+        );
+        assert!(parse_location("./").is_err());
+        assert!(parse_location("./:10").is_err());
     }
 
     #[test]
