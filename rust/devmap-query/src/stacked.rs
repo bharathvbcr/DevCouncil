@@ -1743,6 +1743,21 @@ pub enum SyncTarget {
     NoLease,
 }
 
+/// Cached whole-graph dead-symbol and abandoned-cycle analysis over the merged
+/// base + delta extractions, built on the first dirty `dead_page` query and
+/// dropped whenever the overlay is rebuilt.
+#[derive(Debug, Clone)]
+struct CachedDeadAnalysis {
+    generation: u32,
+    analysis: Option<devmap_analyze::model::AnalysisDisclosure>,
+    dead_clusters: Option<devmap_analyze::DeadClusterScan>,
+    /// All non-exempt dead rows, sorted identically to `Store::dead_symbols_page_in`
+    /// (`confidence DESC, file_path ASC, symbol_name ASC, ordinal ASC`).
+    non_exempt_rows: Vec<devmap_analyze::DeadSymbolReport>,
+    total_non_exempt: usize,
+    excluded: devmap_analyze::model::ExcludedPopulation,
+}
+
 pub struct StackedStore {
     worktree_root: PathBuf,
     lease: StackLease,
@@ -1761,6 +1776,10 @@ pub struct StackedStore {
     /// The base edge index merged with the delta's edges, built on first use and
     /// dropped whenever the overlay is rebuilt. Unused while the delta is empty.
     merged_edges: Mutex<Option<(u32, Arc<GenerationEdges>)>>,
+    /// Cached whole-graph dead-symbol and abandoned-cycle diagnostics over the
+    /// merged graph, built on first dirty `dead_page` query and dropped
+    /// whenever the overlay is rebuilt. Unused while the delta is empty.
+    merged_dead_analysis: Mutex<Option<Arc<CachedDeadAnalysis>>>,
 }
 
 impl std::fmt::Debug for StackedStore {
@@ -1846,6 +1865,7 @@ impl StackedStore {
             delta_extraction_schema_version,
             overlay,
             merged_edges: Mutex::new(None),
+            merged_dead_analysis: Mutex::new(None),
         })
     }
 
@@ -1941,76 +1961,6 @@ impl StackedStore {
             self.lease.generation_id,
             self.overlay.modified_files.len(),
             self.overlay.tombstoned_files.len()
-        ))
-    }
-
-    /// Why `dead` over this lane may be missing symbols, or `None` when the
-    /// delta changes nothing (the answer is then the base's own).
-    ///
-    /// `dead_page` filters the base's dead rows against the merged edges, so it
-    /// can only ever drop rows the delta resurrected. It cannot add the two
-    /// kinds the delta creates: a base symbol whose only caller the delta edited
-    /// away or deleted, and a symbol the delta adds with no caller. Listing
-    /// them would take the base's exemption rules (entry points, tests,
-    /// visibility) re-applied over the merged graph, so the answer says it is a
-    /// lower bound instead, naming the delta files that can cause it.
-    pub fn dead_lower_bound_reason(&self) -> Option<String> {
-        let delta = self.delta_files_summary()?;
-        Some(format!(
-            "dead symbols over this lane are a lower bound: the stacked delta {delta}, so a base symbol whose only caller the delta removed, and a symbol the delta adds with no caller, may be missing from the list; run `devmap build` for a complete answer"
-        ))
-    }
-
-    /// Why the base's abandoned-cycle scan is not reported over this lane, or
-    /// `None` when the delta changes nothing. The scan is a whole-graph pass
-    /// over the base; a delta that deletes a cycle's file, or adds a caller
-    /// into one, makes its clusters false, and the engine does not re-run it
-    /// over the merged edges, so it is dropped rather than passed through.
-    pub fn dead_clusters_dropped_reason(&self) -> Option<String> {
-        let delta = self.delta_files_summary()?;
-        Some(format!(
-            "abandoned-cycle clusters are not reported over this lane: the base's cluster scan cannot see the stacked delta, which {delta}; run `devmap build` for the cluster list"
-        ))
-    }
-
-    /// "edits or adds N file(s) (..) and deletes M (..)" for the delta, or
-    /// `None` when it changes nothing.
-    fn delta_files_summary(&self) -> Option<String> {
-        if !self.has_delta_changes() {
-            return None;
-        }
-        let mut edited: Vec<String> = self
-            .overlay
-            .modified_files
-            .keys()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        let mut deleted: Vec<String> = self
-            .overlay
-            .tombstoned_files
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        edited.sort();
-        deleted.sort();
-        let name = |files: &[String]| {
-            let shown: Vec<&str> = files.iter().take(5).map(String::as_str).collect();
-            format!(
-                "{}{}",
-                shown.join(", "),
-                if files.len() > shown.len() {
-                    ", ..."
-                } else {
-                    ""
-                }
-            )
-        };
-        Some(format!(
-            "edits or adds {} file(s) ({}) and deletes {} ({})",
-            edited.len(),
-            name(&edited),
-            deleted.len(),
-            name(&deleted)
         ))
     }
 
@@ -2405,6 +2355,10 @@ impl StackedStore {
         self.base_file = None;
         *self
             .merged_edges
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .merged_dead_analysis
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.base = Store::open_in_memory()
@@ -2954,6 +2908,154 @@ impl StackedStore {
         Ok(symbols)
     }
 
+    /// Recompute whole-graph liveness and abandoned-cycle clusters over the
+    /// merged base + delta extractions, caching the result until the overlay is
+    /// rebuilt.
+    ///
+    /// Checks `cancel` before and between every expensive phase; a cancelled
+    /// recomputation returns [`crate::cancel::QueryCancelled`] and leaves the
+    /// cache untouched.
+    fn recompute_dead_analysis(
+        &self,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<Option<Arc<CachedDeadAnalysis>>> {
+        let mut guard = self
+            .merged_dead_analysis
+            .lock()
+            .map_err(|_| anyhow::anyhow!("StackedStore merged_dead_analysis mutex poisoned"))?;
+        if let Some(cached) = guard.as_ref() {
+            return Ok(Some(Arc::clone(cached)));
+        }
+        cancel.check()?;
+        let Some(generation) = self.base.latest_generation_id()? else {
+            return Ok(None);
+        };
+        let mut extractions = self.merged_extractions_cancellable(cancel)?;
+        extractions.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+        cancel.check()?;
+
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        cancel.check()?;
+        let resolution = resolver.resolve_all(&extractions)?;
+        cancel.check()?;
+
+        let liveness = devmap_analyze::analyze_liveness_with_coverage(
+            &extractions,
+            &resolution,
+            devmap_analyze::DiscoveryCoverage::none(),
+        );
+        cancel.check()?;
+
+        let mut dead_clusters = devmap_analyze::dead_clusters::dead_clusters_with(
+            &extractions,
+            &resolution,
+            &liveness.exempt_names,
+            &liveness.unresolved_names,
+        );
+        let degraded = !liveness.coverage.is_complete();
+        for cluster in &mut dead_clusters.clusters {
+            cluster.confidence = liveness
+                .coverage
+                .cap_cluster(cluster.confidence, cluster.size);
+            if degraded {
+                cluster.reason.push_str(
+                    " — but call extraction did not cover every file, and one \
+                     missed call edge into this component makes the whole \
+                     finding wrong",
+                );
+            }
+        }
+        cancel.check()?;
+
+        let lang_by_path: HashMap<&str, &str> = extractions
+            .iter()
+            .map(|ext| (ext.file_path.as_str(), ext.language.as_str()))
+            .collect();
+        let mut grouped_exempt: BTreeMap<(String, Option<String>), u64> = BTreeMap::new();
+        let mut non_exempt_rows = Vec::new();
+        for report in liveness.reports {
+            if report.is_exempt {
+                let lang = lang_by_path
+                    .get(report.file_path.as_str())
+                    .copied()
+                    .unwrap_or("")
+                    .to_string();
+                *grouped_exempt
+                    .entry((lang, report.exemption_reason))
+                    .or_default() += 1;
+            } else {
+                non_exempt_rows.push(report);
+            }
+        }
+        let excluded = devmap_analyze::model::ExcludedPopulation::from_grouped_rows(
+            grouped_exempt
+                .into_iter()
+                .map(|((lang, reason), count)| (lang, reason, count)),
+        );
+        non_exempt_rows.sort_by(|a, b| {
+            b.confidence
+                .total_cmp(&a.confidence)
+                .then_with(|| a.file_path.cmp(&b.file_path))
+                .then_with(|| a.symbol_name.cmp(&b.symbol_name))
+        });
+        let total_non_exempt = non_exempt_rows.len();
+
+        let budget_gaps = resolution.budget_gaps();
+        let budget_reason = (!budget_gaps.is_empty()).then(|| {
+            budget_gaps
+                .iter()
+                .map(devmap_resolve::model::ResolutionBudgetGap::describe)
+                .collect::<Vec<_>>()
+                .join("; ")
+        });
+        let corpus_wide = budget_reason.is_some();
+        let status = match devmap_analyze::combine_reasons(
+            liveness.coverage.degraded_reason(),
+            budget_reason,
+        ) {
+            None => devmap_analyze::model::AnalysisStatus::Ok,
+            Some(reason) => devmap_analyze::model::AnalysisStatus::Partial { reason },
+        };
+        let partial_causes = matches!(
+            status,
+            devmap_analyze::model::AnalysisStatus::Partial { .. }
+        )
+        .then(|| devmap_analyze::model::PartialCauses {
+            parse_failed: liveness.coverage.parse_failed_files,
+            pattern_recovered: liveness.coverage.pattern_recovered_files,
+            call_blind: liveness.coverage.call_blind_files,
+            over_limit: liveness.coverage.over_limit_files,
+            partial_charged: liveness.coverage.partial_parse_files,
+            discovery_refused: None,
+            corpus_wide,
+        });
+        let rate = devmap_analyze::resolution_rate(&extractions, &resolution);
+        let analysis = Some(devmap_analyze::model::AnalysisDisclosure {
+            total_files: extractions.len(),
+            total_symbols: extractions.iter().map(|e| e.symbols.len()).sum(),
+            total_edges: resolution.edges.len(),
+            status,
+            partial_causes,
+            unresolved_calls: Some(resolution.unresolved.len()),
+            resolution_rate: Some(devmap_analyze::model::AttributionCoverage {
+                unresolved_sites: rate.unresolved_sites,
+                explained_sites: rate.explained_sites,
+            }),
+        });
+
+        let built = Arc::new(CachedDeadAnalysis {
+            generation,
+            analysis,
+            dead_clusters: Some(dead_clusters),
+            non_exempt_rows,
+            total_non_exempt,
+            excluded,
+        });
+        *guard = Some(Arc::clone(&built));
+        Ok(Some(built))
+    }
+
     pub fn dead_page(
         &self,
         limit: usize,
@@ -2962,44 +3064,18 @@ impl StackedStore {
         if !self.has_delta_changes() {
             return Ok(self.base.dead_page(limit)?);
         }
-        let fetch = limit.saturating_add(self.overlay.modified_files.len() * 8 + 64);
-        let Some(mut page) = self.base.dead_page(fetch)? else {
+        let Some(cached) = self.recompute_dead_analysis(cancel)? else {
             return Ok(None);
         };
-        let edges_opt = self.generation_edges_with_id(cancel)?.map(|(_, idx)| idx);
-        let before_filter = page.rows.len();
-        page.rows.retain(|row| {
-            let p = Path::new(&row.file_path);
-            let qn = node_id_of(&row.file_path, &row.symbol_name);
-            if self.overlay.is_file_tombstoned(p)
-                || self.overlay.modified_files.contains_key(p)
-                || self.overlay.is_symbol_tombstoned(&qn)
-                || self.overlay.is_symbol_tombstoned(&row.symbol_name)
-            {
-                return false;
-            }
-            if let Some(ref idx) = edges_opt {
-                let has_inbound_call = idx
-                    .into_target_symbol(&qn)
-                    .iter()
-                    .chain(idx.into_target_symbol(&row.symbol_name).iter())
-                    .any(|id| {
-                        idx.kind(*id) != devmap_extract::model::EdgeKind::Contains
-                            && idx.source_symbol(*id) != qn
-                            && idx.source_symbol(*id) != row.symbol_name
-                    });
-                if has_inbound_call {
-                    return false;
-                }
-            }
-            true
-        });
-        let removed_count = before_filter.saturating_sub(page.rows.len());
-        page.total_non_exempt = page.total_non_exempt.saturating_sub(removed_count);
-        if page.rows.len() > limit {
-            page.rows.truncate(limit);
-        }
-        Ok(Some(page))
+        let rows = cached.non_exempt_rows.iter().take(limit).cloned().collect();
+        Ok(Some(DeadPage {
+            generation: cached.generation,
+            analysis: cached.analysis.clone(),
+            dead_clusters: cached.dead_clusters.clone(),
+            rows,
+            total_non_exempt: cached.total_non_exempt,
+            excluded: cached.excluded.clone(),
+        }))
     }
 
     pub fn callers_page(
@@ -3098,39 +3174,33 @@ impl StackedStore {
     }
 
     pub fn latest_clone_candidates(&self) -> Result<(Vec<devmap_analyze::CloneCandidate>, usize)> {
-        let (mut candidates, mut unsigned) = self.base.latest_clone_candidates()?;
         if !self.has_delta_changes() {
-            return Ok((candidates, unsigned));
+            return Ok(self.base.latest_clone_candidates()?);
         }
-        candidates.retain(|cand| {
-            let p = Path::new(&cand.file_path);
-            !self.overlay.is_file_tombstoned(p)
-                && !self.overlay.modified_files.contains_key(p)
-                && !self.overlay.is_symbol_tombstoned(&cand.qualified_name)
-        });
-        let mut dirty_paths: Vec<&String> = self.overlay.added_extractions.keys().collect();
-        dirty_paths.sort();
-        for path in dirty_paths {
-            if let Some(ext) = self.overlay.added_extractions.get(path) {
-                for sym in &ext.symbols {
-                    if let Some(sig) = sym.body_signature {
-                        candidates.push(devmap_analyze::CloneCandidate {
-                            file_path: path.clone(),
-                            symbol_name: sym.name.clone(),
-                            qualified_name: sym.qualified_name.clone(),
-                            span_start: sym.span.start_byte,
-                            span_end: sym.span.end_byte,
-                            kind: sym.kind,
-                            exact: sig.exact,
-                            structural: sig.structural,
-                            nodes: sig.nodes,
-                        });
-                    } else {
-                        unsigned += 1;
-                    }
-                }
+        let mut excluded_paths: HashSet<&str> = HashSet::new();
+        for path in &self.overlay.tombstoned_files {
+            if let Some(s) = path.to_str() {
+                excluded_paths.insert(s);
             }
         }
+        for path in self.overlay.modified_files.keys() {
+            if let Some(s) = path.to_str() {
+                excluded_paths.insert(s);
+            }
+        }
+        let (mut candidates, mut unsigned) = self
+            .base
+            .latest_clone_candidates_excluding(&excluded_paths)?;
+        let mut dirty_paths: Vec<&String> = self.overlay.added_extractions.keys().collect();
+        dirty_paths.sort();
+        let delta_extractions: Vec<Extraction> = dirty_paths
+            .into_iter()
+            .filter_map(|path| self.overlay.added_extractions.get(path).cloned())
+            .collect();
+        candidates.extend(devmap_analyze::candidates_from_extractions(
+            &delta_extractions,
+        ));
+        unsigned += devmap_analyze::clone_coverage(&delta_extractions).unsigned_symbols;
         Ok((candidates, unsigned))
     }
 
@@ -3219,11 +3289,17 @@ impl StackedStore {
         )?;
         self.overlay = overlay;
         self.delta_extraction_schema_version = delta_extraction_schema_version;
-        // The merged edge index was built from the overlay just replaced.
+        // The merged edge index and dead-analysis cache were built from the
+        // overlay just replaced.
         *self
             .merged_edges
             .get_mut()
             .map_err(|_| anyhow::anyhow!("StackedStore merged_edges mutex poisoned"))? = None;
+        *self
+            .merged_dead_analysis
+            .get_mut()
+            .map_err(|_| anyhow::anyhow!("StackedStore merged_dead_analysis mutex poisoned"))? =
+            None;
         Ok(())
     }
 }
@@ -9471,47 +9547,262 @@ mod tests {
 
     #[cfg(all(feature = "parse", unix))]
     #[test]
-    fn dead_over_a_lane_is_a_named_lower_bound_exactly_when_the_delta_changes_something() {
+    fn dead_over_a_dirty_lane_recomputes_symbols_and_clusters_with_delta_caching() {
         let (root, _anchor, lane) = lane_over(
-            "dead-lower-bound",
+            "dead-recompute-cache",
             &[
-                ("src/helper.rs", "pub fn helper() -> i32 { 1 }\n"),
-                ("src/user.rs", "pub fn user() -> i32 { helper() }\n"),
+                (
+                    "src/ring.rs",
+                    "fn helper() -> i32 { 1 }\n\
+                     fn cyc_a() -> i32 { cyc_b() }\n\
+                     fn cyc_b() -> i32 { cyc_c() }\n\
+                     fn cyc_c() -> i32 { cyc_a() }\n\
+                     pub fn entry() -> i32 { helper() + cyc_a() }\n",
+                ),
+                ("src/user.rs", "fn caller() -> i32 { entry() }\n"),
             ],
         );
+
+        // Clean lane stays on the fast base path and never populates the dirty cache.
         let clean = StackedStore::open(&lane).unwrap();
-        assert_eq!(clean.dead_lower_bound_reason(), None);
-        let engine = crate::StoreQueryEngine::new(clean.base_store()).with_stacked(Some(&clean));
+        let clean_engine =
+            crate::StoreQueryEngine::new(clean.base_store()).with_stacked(Some(&clean));
+        let clean_answer = clean_engine.dead_symbols(4000).unwrap();
+        assert!(
+            clean.merged_dead_analysis.lock().unwrap().is_none(),
+            "clean lane must not populate merged_dead_analysis cache"
+        );
+        assert!(
+            clean_answer
+                .walk_incomplete
+                .as_deref()
+                .is_none_or(|r| !r.contains("lower bound")),
+            "clean lane walk_incomplete: {:?}",
+            clean_answer.walk_incomplete
+        );
+
+        // Remove the entry caller of `helper` and `cyc_a`/`cyc_b`/`cyc_c`, and add a new uncalled delta symbol.
+        fs::write(
+            lane.join("src/ring.rs"),
+            "fn helper() -> i32 { 1 }\n\
+             fn cyc_a() -> i32 { cyc_b() }\n\
+             fn cyc_b() -> i32 { cyc_c() }\n\
+             fn cyc_c() -> i32 { cyc_a() }\n\
+             pub fn entry() -> i32 { 0 }\n",
+        )
+        .unwrap();
+        fs::write(
+            lane.join("src/fresh.rs"),
+            "fn fresh_orphan() -> i32 { 3 }\n",
+        )
+        .unwrap();
+        a3_sync(&lane);
+
+        let dirty = StackedStore::open(&lane).unwrap();
+        assert!(dirty.merged_dead_analysis.lock().unwrap().is_none());
+
+        // Pre-cancelled query aborts cleanly and does not populate the cache.
+        let (cancel, _) = counting_cancel(Some(1));
+        let err = dirty
+            .dead_page(10, &cancel)
+            .expect_err("pre-cancelled dead_page must error");
+        assert!(err
+            .downcast_ref::<crate::cancel::QueryCancelled>()
+            .is_some());
+        assert!(
+            dirty.merged_dead_analysis.lock().unwrap().is_none(),
+            "cancelled recomputation must not populate cache"
+        );
+
+        // First real query recomputes over the merged graph and populates the cache.
+        let engine = crate::StoreQueryEngine::new(dirty.base_store()).with_stacked(Some(&dirty));
         let answer = engine.dead_symbols(4000).unwrap();
+        assert!(
+            dirty.merged_dead_analysis.lock().unwrap().is_some(),
+            "dirty dead_symbols must populate merged_dead_analysis cache"
+        );
         assert!(
             answer
                 .walk_incomplete
                 .as_deref()
                 .is_none_or(|r| !r.contains("lower bound")),
-            "a lane with no delta answers as its base: {:?}",
+            "dirty lane must not emit lower-bound warning: {:?}",
             answer.walk_incomplete
+        );
+        assert!(
+            answer.dead_clusters_incomplete.is_none(),
+            "dirty lane must not drop dead_clusters: {:?}",
+            answer.dead_clusters_incomplete
         );
 
-        fs::remove_file(lane.join("src/user.rs")).unwrap();
-        fs::write(lane.join("src/fresh.rs"), "pub fn fresh() -> i32 { 3 }\n").unwrap();
-        a3_sync(&lane);
-        let dirty = StackedStore::open(&lane).unwrap();
-        let reason = dirty
-            .dead_lower_bound_reason()
-            .expect("a delta that edits and deletes files is a lower bound");
+        // Build a cold flat store over the exact same working tree and assert parity.
+        let cold_db = root.join("cold_dead.sqlite");
+        let cold_store = Store::open(&cold_db).unwrap();
+        let cold_exts: Vec<_> = ["src/ring.rs", "src/user.rs", "src/fresh.rs"]
+            .iter()
+            .map(|rel| {
+                devmap_extract::extract_file(rel, &fs::read_to_string(lane.join(rel)).unwrap())
+            })
+            .collect();
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&cold_exts);
+        let cold_res = resolver.resolve_all(&cold_exts).unwrap();
+        let cold_analysis = devmap_analyze::analyze(&cold_exts, &cold_res);
+        cold_store
+            .save_generation_with_opts(
+                &cold_exts,
+                &cold_res,
+                &cold_analysis,
+                devmap_store::GenerationWriteOpts::default(),
+            )
+            .unwrap();
+        let cold_answer = crate::StoreQueryEngine::new(&cold_store)
+            .dead_symbols(4000)
+            .unwrap();
+
+        let stacked_dead: BTreeSet<(String, String)> = answer
+            .items
+            .iter()
+            .map(|d| (d.file_path.clone(), d.symbol_name.clone()))
+            .collect();
+        let cold_dead: BTreeSet<(String, String)> = cold_answer
+            .items
+            .iter()
+            .map(|d| (d.file_path.clone(), d.symbol_name.clone()))
+            .collect();
+        assert_eq!(stacked_dead, cold_dead);
         assert!(
-            reason.contains("src/fresh.rs") && reason.contains("src/user.rs"),
-            "the reason names the delta's files: {reason}"
+            stacked_dead.contains(&("src/ring.rs".to_string(), "helper".to_string())),
+            "newly abandoned base symbol must be reported: {stacked_dead:?}"
         );
-        let engine = crate::StoreQueryEngine::new(dirty.base_store()).with_stacked(Some(&dirty));
-        let answer = engine.dead_symbols(4000).unwrap();
         assert!(
-            answer
-                .walk_incomplete
+            stacked_dead.contains(&("src/fresh.rs".to_string(), "fresh_orphan".to_string())),
+            "newly added uncalled delta symbol must be reported: {stacked_dead:?}"
+        );
+        assert_eq!(answer.total, cold_answer.total);
+        assert_eq!(answer.truncated, cold_answer.truncated);
+        assert_eq!(answer.excluded, cold_answer.excluded);
+
+        let canonical_clusters = |clusters: &Option<Vec<devmap_analyze::DeadClusterReport>>| {
+            clusters
                 .as_deref()
-                .is_some_and(|r| r.contains("lower bound") && r.contains("src/user.rs")),
-            "{:?}",
-            answer.walk_incomplete
+                .unwrap_or(&[])
+                .iter()
+                .map(|c| {
+                    let mut m = c.members.clone();
+                    m.sort();
+                    m
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        let stacked_clusters = canonical_clusters(&answer.dead_clusters);
+        let cold_clusters = canonical_clusters(&cold_answer.dead_clusters);
+        assert_eq!(stacked_clusters, cold_clusters);
+        assert!(
+            !stacked_clusters.is_empty(),
+            "newly abandoned cyc_a/cyc_b cycle must be detected on dirty lane"
+        );
+
+        // Repeated query with a tighter budget serves from the exact same cached Arc without recomputing.
+        let cached_ptr = Arc::as_ptr(dirty.merged_dead_analysis.lock().unwrap().as_ref().unwrap());
+        let paged = engine.dead_symbols(30).unwrap();
+        assert_eq!(
+            Arc::as_ptr(dirty.merged_dead_analysis.lock().unwrap().as_ref().unwrap()),
+            cached_ptr,
+            "repeated dead_symbols must reuse cached Arc"
+        );
+        assert_eq!(paged.total, answer.total);
+        assert!(paged.shown < paged.total);
+        assert!(paged.truncated);
+
+        // Reloading the overlay invalidates the cache.
+        drop(engine);
+        let mut dirty = dirty;
+        dirty.reload_overlay().unwrap();
+        assert!(
+            dirty.merged_dead_analysis.lock().unwrap().is_none(),
+            "reload_overlay must invalidate merged_dead_analysis cache"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn clones_over_a_dirty_lane_matches_cold_unsigned_and_groups_after_edits_and_deletions() {
+        let dup_body = "fn dup_one(a: i32, b: i32) -> i32 {\n\
+            let x = a + b;\n\
+            let y = x * 2;\n\
+            let z = y - a;\n\
+            let w = z + b * 3;\n\
+            if w > 10 { w + x + y } else { w - z - x }\n\
+        }\n";
+        let dup_body_2 = dup_body.replace("dup_one", "dup_two");
+        let (root, _anchor, lane) = lane_over(
+            "clones-dirty-parity",
+            &[
+                (
+                    "src/a.rs",
+                    &format!("{dup_body}\nfn tiny_a() -> i32 {{ 1 }}\n"),
+                ),
+                (
+                    "src/b.rs",
+                    &format!("{dup_body_2}\nfn tiny_b() -> i32 {{ 2 }}\n"),
+                ),
+                (
+                    "src/c.rs",
+                    "fn tiny_c1() -> i32 { 3 }\nfn tiny_c2() -> i32 { 4 }\n",
+                ),
+            ],
+        );
+
+        // Modify src/a.rs (replacing its unsigned tiny function) and delete src/c.rs (removing two unsigned symbols).
+        fs::write(
+            lane.join("src/a.rs"),
+            format!("{dup_body}\nfn tiny_a_renamed() -> i32 {{ 9 }}\n"),
+        )
+        .unwrap();
+        fs::remove_file(lane.join("src/c.rs")).unwrap();
+        a3_sync(&lane);
+
+        let dirty = StackedStore::open(&lane).unwrap();
+        let stacked_report = crate::StoreQueryEngine::new(dirty.base_store())
+            .with_stacked(Some(&dirty))
+            .clones(4000, None, 0, None)
+            .unwrap();
+
+        let cold_db = root.join("cold_clones.sqlite");
+        let cold_store = Store::open(&cold_db).unwrap();
+        let cold_exts: Vec<_> = ["src/a.rs", "src/b.rs"]
+            .iter()
+            .map(|rel| {
+                devmap_extract::extract_file(rel, &fs::read_to_string(lane.join(rel)).unwrap())
+            })
+            .collect();
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&cold_exts);
+        let cold_res = resolver.resolve_all(&cold_exts).unwrap();
+        let cold_analysis = devmap_analyze::analyze(&cold_exts, &cold_res);
+        cold_store
+            .save_generation_with_opts(
+                &cold_exts,
+                &cold_res,
+                &cold_analysis,
+                devmap_store::GenerationWriteOpts::default(),
+            )
+            .unwrap();
+        let cold_report = crate::StoreQueryEngine::new(&cold_store)
+            .clones(4000, None, 0, None)
+            .unwrap();
+
+        assert_eq!(stacked_report.signed_symbols, cold_report.signed_symbols);
+        assert_eq!(
+            stacked_report.unsigned_symbols, cold_report.unsigned_symbols,
+            "dirty stacked unsigned_symbols must not double-count modified or deleted base files"
+        );
+        assert_eq!(
+            stacked_report.groups.items.len(),
+            cold_report.groups.items.len()
         );
         let _ = remove_readonly_tree(&root);
     }

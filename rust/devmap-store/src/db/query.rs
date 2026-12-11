@@ -1690,6 +1690,20 @@ impl Store {
     /// rows to their payloads' symbols: a range scan of `payload_nodes` per
     /// file, in the order the symbols were written.
     pub fn latest_clone_candidates(&self) -> Result<(Vec<CloneCandidate>, usize)> {
+        self.latest_clone_candidates_excluding(&std::collections::HashSet::new())
+    }
+
+    /// Rebuild clone candidates from the latest generation's symbol rows,
+    /// skipping any file path in `excluded_paths` for both candidate emission
+    /// and the `unsigned` denominator count.
+    ///
+    /// Used by `StackedStore::latest_clone_candidates` to exclude tombstoned
+    /// and modified base files before adding delta extractions so deleted or
+    /// edited files do not double-count `unsigned_symbols`.
+    pub fn latest_clone_candidates_excluding(
+        &self,
+        excluded_paths: &std::collections::HashSet<&str>,
+    ) -> Result<(Vec<CloneCandidate>, usize)> {
         let conn = lock_conn(&self.conn)?;
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok((Vec::new(), 0));
@@ -1723,6 +1737,9 @@ impl Store {
         let mut unsigned = 0usize;
         for row in rows {
             let (path, name, qn, kind, start, end, exact, structural, nodes) = row?;
+            if excluded_paths.contains(path.as_str()) {
+                continue;
+            }
             // All three or none. A row missing any part carries no usable
             // signature, and half a signature must not be grouped on.
             let (Some(exact), Some(structural), Some(nodes)) = (exact, structural, nodes) else {
