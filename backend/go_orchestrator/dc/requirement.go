@@ -3,6 +3,7 @@ package dc
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 )
 
 // Requirement and AcceptanceCriterion are the half of DevCouncil's task model
@@ -33,11 +34,12 @@ type VerificationMethod string
 // (devcouncil/verify/criteria.go): a ReviewRecord in the store, made by the
 // harness that ran the reviewers, for exactly the content verify is looking at.
 const (
-	VerifyUnitTest        VerificationMethod = "unit_test"
-	VerifyIntegrationTest VerificationMethod = "integration_test"
-	VerifyManual          VerificationMethod = "manual"
-	VerifyStaticCheck     VerificationMethod = "static_check"
-	VerifyLLMReview       VerificationMethod = "llm_review"
+	VerifyUnitTest             VerificationMethod = "unit_test"
+	VerifyIntegrationTest      VerificationMethod = "integration_test"
+	VerifyManual               VerificationMethod = "manual"
+	VerifyStaticCheck          VerificationMethod = "static_check"
+	VerifyLLMReview            VerificationMethod = "llm_review"
+	VerifyArchitectureBoundary VerificationMethod = "architecture_boundary"
 )
 
 // VerificationMethods is every method a criterion may carry. The verifier's
@@ -45,7 +47,14 @@ const (
 // an executor or an explicit unsupported gap fails a test rather than passing
 // silently.
 func VerificationMethods() []VerificationMethod {
-	return []VerificationMethod{VerifyUnitTest, VerifyIntegrationTest, VerifyManual, VerifyStaticCheck, VerifyLLMReview}
+	return []VerificationMethod{
+		VerifyUnitTest,
+		VerifyIntegrationTest,
+		VerifyManual,
+		VerifyStaticCheck,
+		VerifyLLMReview,
+		VerifyArchitectureBoundary,
+	}
 }
 
 func (m VerificationMethod) valid() bool {
@@ -96,6 +105,27 @@ func (s Source) valid() bool {
 	return false
 }
 
+// ArchitecturalScope binds a requirement or acceptance criterion to DevMap's
+// architectural subsystem hierarchy and allowed dependency cone.
+type ArchitecturalScope struct {
+	AllowedSubsystems     []string `json:"allowed_subsystems,omitempty"`
+	AllowedDependencyCone bool     `json:"allowed_dependency_cone,omitempty"`
+	ProtectedLayers       []string `json:"protected_layers,omitempty"`
+}
+
+// Equal reports whether two ArchitecturalScope values declare the same bounds.
+func (s *ArchitecturalScope) Equal(other *ArchitecturalScope) bool {
+	if s == nil && other == nil {
+		return true
+	}
+	if s == nil || other == nil {
+		return false
+	}
+	return s.AllowedDependencyCone == other.AllowedDependencyCone &&
+		slices.Equal(s.AllowedSubsystems, other.AllowedSubsystems) &&
+		slices.Equal(s.ProtectedLayers, other.ProtectedLayers)
+}
+
 // AcceptanceCriterion is one checkable statement about the finished work.
 type AcceptanceCriterion struct {
 	ID          string             `json:"id"`
@@ -109,16 +139,27 @@ type AcceptanceCriterion struct {
 	// defaults readily -- would silently arrive as optional. The criterion
 	// would still be listed, still look checked, and quietly stop being
 	// something the work has to satisfy.
-	Required bool `json:"required"`
+	Required           bool                `json:"required"`
+	ArchitecturalScope *ArchitecturalScope `json:"architectural_scope,omitempty"`
+}
+
+// Equal reports whether two acceptance criteria declare the same contract.
+func (a AcceptanceCriterion) Equal(other AcceptanceCriterion) bool {
+	return a.ID == other.ID &&
+		a.Description == other.Description &&
+		a.Method == other.Method &&
+		a.Required == other.Required &&
+		a.ArchitecturalScope.Equal(other.ArchitecturalScope)
 }
 
 // acceptanceWire decodes with Required as a pointer so an absent key is
 // distinguishable from an explicit false.
 type acceptanceWire struct {
-	ID          string             `json:"id"`
-	Description string             `json:"description"`
-	Method      VerificationMethod `json:"verification_method"`
-	Required    *bool              `json:"required"`
+	ID                 string              `json:"id"`
+	Description        string              `json:"description"`
+	Method             VerificationMethod  `json:"verification_method"`
+	Required           *bool               `json:"required"`
+	ArchitecturalScope *ArchitecturalScope `json:"architectural_scope,omitempty"`
 }
 
 func (a *AcceptanceCriterion) UnmarshalJSON(data []byte) error {
@@ -139,6 +180,7 @@ func (a *AcceptanceCriterion) UnmarshalJSON(data []byte) error {
 	a.Description = w.Description
 	a.Method = w.Method
 	a.Required = w.Required == nil || *w.Required
+	a.ArchitecturalScope = w.ArchitecturalScope
 	return nil
 }
 
@@ -158,6 +200,7 @@ type Requirement struct {
 	// documents are loadable.
 	Source             Source                `json:"source"`
 	AcceptanceCriteria []AcceptanceCriterion `json:"acceptance_criteria"`
+	ArchitecturalScope *ArchitecturalScope   `json:"architectural_scope,omitempty"`
 }
 
 type requirementWire struct {
@@ -167,6 +210,7 @@ type requirementWire struct {
 	Priority           Priority              `json:"priority"`
 	Source             *Source               `json:"source"`
 	AcceptanceCriteria []AcceptanceCriterion `json:"acceptance_criteria"`
+	ArchitecturalScope *ArchitecturalScope   `json:"architectural_scope,omitempty"`
 }
 
 func (r *Requirement) UnmarshalJSON(data []byte) error {
@@ -197,6 +241,7 @@ func (r *Requirement) UnmarshalJSON(data []byte) error {
 	r.Priority = w.Priority
 	r.Source = source
 	r.AcceptanceCriteria = w.AcceptanceCriteria
+	r.ArchitecturalScope = w.ArchitecturalScope
 	return nil
 }
 

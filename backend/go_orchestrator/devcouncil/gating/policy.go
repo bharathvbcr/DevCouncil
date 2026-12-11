@@ -36,6 +36,11 @@ var HardSafetyGapTypes = map[string]struct{}{
 	"lean_tcb":            {},
 	"unattested_test_run": {},
 	"oracle_tampering":    {},
+	// Architectural provenance hard safety gaps: violations of protected
+	// subsystem/layer boundaries and unproven required architecture_boundary
+	// acceptance criteria must never be demoted under warn/advisory gate modes.
+	"protected_architecture_boundary_violation": {},
+	"architecture_boundary_unproven":            {},
 }
 
 // IsHardSafetyGap reports whether a gap type is in the hard-safety set.
@@ -44,13 +49,35 @@ func IsHardSafetyGap(gapType string) bool {
 	return ok
 }
 
+// IsHardSafetyGapWithExtra reports whether gapType is in HardSafetyGapTypes or
+// in a caller-configured list of additional hard-safety gap types (for example,
+// repository-specific protected architectural boundary gap types).
+func IsHardSafetyGapWithExtra(gapType string, extra []string) bool {
+	if IsHardSafetyGap(gapType) {
+		return true
+	}
+	for _, e := range extra {
+		if e == gapType {
+			return true
+		}
+	}
+	return false
+}
+
 // MayDemote returns false for hard-safety types. Soft types may be demoted
 // under gate_mode=warn.
 func MayDemote(gapType string, blocking bool) bool {
+	return MayDemoteWithExtra(gapType, blocking, nil)
+}
+
+// MayDemoteWithExtra returns false for hard-safety types (including any
+// repository-configured extra hard-safety types). Soft types may be demoted
+// under gate_mode=warn.
+func MayDemoteWithExtra(gapType string, blocking bool, extra []string) bool {
 	if !blocking {
 		return false
 	}
-	if IsHardSafetyGap(gapType) {
+	if IsHardSafetyGapWithExtra(gapType, extra) {
 		return false
 	}
 	return true

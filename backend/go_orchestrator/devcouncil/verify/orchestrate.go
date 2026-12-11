@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/arch"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gating"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
@@ -260,8 +261,10 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	gaps = append(gaps, commandGaps...)
 	meta.Commands = commandRecords
 
+	var coneVerdict *DevMapConeVerdict
 	if in.DevMapCone != nil {
 		cone := VerifyDevMapCone(taskID, *in.DevMapCone)
+		coneVerdict = &cone
 		gaps = append(gaps, cone.Gaps...)
 		meta.DegradedReasons = append(meta.DegradedReasons, cone.DegradedReasons...)
 	}
@@ -274,7 +277,7 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 		claimed = in.Task.AcceptanceCriterionIDs
 	}
 	commandsPassed := len(commands) > 0 && len(commandGaps) == 0
-	gaps = append(gaps, dispatchCriteria(taskID, claimed, in.Requirements, in.RequirementsErr, commands, commandsPassed, in.Reviews)...)
+	gaps = append(gaps, dispatchCriteria(taskID, claimed, in.Requirements, in.RequirementsErr, commands, commandsPassed, in.Reviews, in.DevMapCone, coneVerdict)...)
 
 	// Stub detection, secret scanning and diff∩coverage, all of which live in
 	// dcverify. The outcome carries its own account of what ran: never
@@ -1175,6 +1178,7 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 			readOnlyOracles = append(readOnlyOracles, pf.Path)
 		}
 	}
+	devMapCone := collectTaskDevMapCone(ctx, root, state.Changed, task.AcceptanceCriterionIDs, linked, linkedErr)
 	in := Input{
 		Requirements:    linked,
 		RequirementsErr: linkedErr,
@@ -1183,6 +1187,7 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 		Task:            task,
 		Sandbox:         resolvedSandbox,
 		OraclePaths:     readOnlyOracles,
+		DevMapCone:      devMapCone,
 		GateMode:        gate.Mode,
 		GateOrigin:      gate.Origin,
 		GateConfigPath:  gate.ConfigPath,
@@ -1220,6 +1225,96 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 		}
 	}
 	return result, gaps, nil
+}
+
+// collectTaskDevMapCone loads the shared DevMap hierarchy adapter and builds
+// DevMapConeEvidence for a task verification run. When a task claims an
+// architecture_boundary criterion or declares an architectural scope, missing
+// or unreadable DevMap hierarchy graphs fail closed with WalkIncomplete=true.
+func collectTaskDevMapCone(
+	ctx context.Context,
+	root string,
+	changedFiles []string,
+	claimedCriteria []string,
+	linked store.LinkedRequirements,
+	linkedErr error,
+) *DevMapConeEvidence {
+	var allowedSubsystems []string
+	var protectedLayers []string
+	allowDirectNeighbors := false
+	needsArch := false
+
+	if linkedErr == nil {
+		claimedSet := make(map[string]bool, len(claimedCriteria))
+		for _, id := range claimedCriteria {
+			claimedSet[id] = true
+		}
+		seenAllowed := make(map[string]bool)
+		seenProtected := make(map[string]bool)
+		addScope := func(scope *dc.ArchitecturalScope) {
+			if scope == nil {
+				return
+			}
+			needsArch = true
+			if scope.AllowedDependencyCone {
+				allowDirectNeighbors = true
+			}
+			for _, sub := range scope.AllowedSubsystems {
+				if sub != "" && !seenAllowed[sub] {
+					seenAllowed[sub] = true
+					allowedSubsystems = append(allowedSubsystems, sub)
+				}
+			}
+			for _, layer := range scope.ProtectedLayers {
+				if layer != "" && !seenProtected[layer] {
+					seenProtected[layer] = true
+					protectedLayers = append(protectedLayers, layer)
+				}
+			}
+		}
+		for _, req := range linked.Requirements {
+			addScope(req.ArchitecturalScope)
+			for _, ac := range req.AcceptanceCriteria {
+				if !claimedSet[ac.ID] {
+					continue
+				}
+				if ac.Method == dc.VerifyArchitectureBoundary {
+					needsArch = true
+				}
+				addScope(ac.ArchitecturalScope)
+			}
+		}
+	}
+
+	hierarchy, err := arch.LoadHierarchy(root, nil)
+	if err != nil {
+		if !needsArch {
+			return nil
+		}
+		return &DevMapConeEvidence{
+			WalkIncomplete:        true,
+			AllowedSubsystems:     allowedSubsystems,
+			AllowedDependencyCone: allowDirectNeighbors,
+			DegradedReasons: []string{
+				"devmap hierarchy graph could not be loaded: " + err.Error(),
+			},
+		}
+	}
+	if hierarchy == nil && !needsArch {
+		return nil
+	}
+	ev := BuildDevMapConeEvidence(ctx, hierarchy, changedFiles, allowedSubsystems, protectedLayers, allowDirectNeighbors)
+	if ev == nil && needsArch {
+		return &DevMapConeEvidence{
+			WalkIncomplete:        true,
+			AllowedSubsystems:     allowedSubsystems,
+			AllowedDependencyCone: allowDirectNeighbors,
+			DegradedReasons: []string{
+				"devmap hierarchy graph is absent; rebuild with `devmap manifest` to verify architectural boundaries",
+			},
+		}
+	}
+	return ev
 }
 
 // AllowNoRigorEnv is the explicit opt-out for an enforce run without dcverify:

@@ -37,6 +37,12 @@ func FixedGapMessage(gapType string) string {
 		return "Added lines were not exercised by supplied coverage profile."
 	case "rigor_check_unavailable":
 		return "Required verification gate could not run."
+	case "protected_architecture_boundary_violation":
+		return "Change violates a protected architectural subsystem boundary."
+	case "architecture_boundary_unproven":
+		return "Required architectural boundary acceptance criterion is unproven."
+	case "architecture_drift":
+		return "Change touches symbols or subsystems outside the declared dependency cone."
 	default:
 		return "Verification finding detected."
 	}
@@ -58,6 +64,8 @@ func FixedDegradedMessage(code string) string {
 		return "Stub AST parser degraded on one or more files; weaker line checks used."
 	case verify.DegradedBinarySecretScanSkipped:
 		return "Secret scan could not read one or more binary files."
+	case verify.DegradedArchitectureBoundary:
+		return "Architectural boundary verification degraded due to incomplete DevMap graph."
 	default:
 		return "Verification check degraded and could not run completely."
 	}
@@ -98,13 +106,14 @@ func Evaluate(in EvalInput) Report {
 		return errorReport(in, "checkout_head_mismatch", "devcouncil pr-gate: checked-out HEAD does not match PR head SHA")
 	}
 
-	blastQ := QualifyBlast(in.Blast, in.BlastErr, in.HeadSHA)
+	blastQ := QualifyBlastWithHierarchy(in.Blast, in.BlastErr, in.HeadSHA, in.Hierarchy)
 
 	findings := make([]FindingItem, 0, len(in.Range.Gaps))
 	stubAllowed := make([]StubAllowedItem, 0, in.Range.StubAllowedCount)
 	blockingCount := 0
 	advisoryCount := 0
 	hardSafetyCount := 0
+	seenFindingIDs := make(map[string]struct{}, len(in.Range.Gaps))
 
 	for _, g := range in.Range.Gaps {
 		path := ""
@@ -121,12 +130,19 @@ func Evaluate(in EvalInput) Report {
 				Line: line,
 			})
 		}
+		subsystem := ""
+		if in.Hierarchy != nil && path != "" && !policy.SecretPathSpelling(path) {
+			if area, ok := in.Hierarchy.AreaForPath(path); ok {
+				subsystem = area
+			}
+		}
 		item := FindingItem{
 			ID:         g.ID,
 			GapType:    g.GapType,
 			Severity:   g.Severity,
 			Blocking:   g.Blocking,
 			HardSafety: gating.IsHardSafetyGap(g.GapType),
+			Subsystem:  subsystem,
 			Path:       redactSecretPath(path),
 			Line:       line,
 			Message:    FixedGapMessage(g.GapType),
@@ -136,6 +152,7 @@ func Evaluate(in EvalInput) Report {
 		if g.GapType == "security_risk" && !policy.SecretPathSpelling(path) && len(g.Evidence) > 0 {
 			item.EvidenceRedacted = boundUTF8(g.Evidence[0], MaxEvidenceBytes)
 		}
+		seenFindingIDs[item.ID] = struct{}{}
 		findings = append(findings, item)
 		if g.Blocking {
 			blockingCount++
@@ -144,6 +161,81 @@ func Evaluate(in EvalInput) Report {
 			}
 		} else {
 			advisoryCount++
+		}
+	}
+
+	var archDegraded []DegradedItem
+	if len(in.AllowedSubsystems) > 0 || len(in.ProtectedLayers) > 0 {
+		changedPaths := in.Range.ChangedFiles
+		if len(changedPaths) == 0 && in.Blast != nil {
+			changedPaths = make([]string, 0, len(in.Blast.ChangedFiles))
+			for _, f := range in.Blast.ChangedFiles {
+				changedPaths = append(changedPaths, f.Path)
+			}
+		}
+		cone := verify.BuildDevMapConeEvidence(
+			nil,
+			in.Hierarchy,
+			changedPaths,
+			in.AllowedSubsystems,
+			in.ProtectedLayers,
+			in.AllowedDependencyCone,
+		)
+		if cone != nil {
+			verdict := verify.VerifyDevMapCone("pr-gate", *cone)
+			for _, g := range verdict.Gaps {
+				if _, dup := seenFindingIDs[g.ID]; dup {
+					continue
+				}
+				seenFindingIDs[g.ID] = struct{}{}
+				path := ""
+				if g.File != nil {
+					path = *g.File
+				}
+				subsystem := ""
+				if in.Hierarchy != nil && path != "" && !policy.SecretPathSpelling(path) {
+					if area, ok := in.Hierarchy.AreaForPath(path); ok {
+						subsystem = area
+					}
+				}
+				if subsystem == "" {
+					for _, ev := range g.Evidence {
+						if strings.HasPrefix(ev, "subsystem: ") {
+							subsystem = strings.TrimPrefix(ev, "subsystem: ")
+							break
+						}
+					}
+				}
+				blocking := g.Blocking
+				if mode == "warn" && gating.MayDemote(g.GapType, blocking) {
+					blocking = false
+				}
+				item := FindingItem{
+					ID:         g.ID,
+					GapType:    g.GapType,
+					Severity:   g.Severity,
+					Blocking:   blocking,
+					HardSafety: gating.IsHardSafetyGap(g.GapType),
+					Subsystem:  subsystem,
+					Path:       redactSecretPath(path),
+					Message:    FixedGapMessage(g.GapType),
+				}
+				findings = append(findings, item)
+				if item.Blocking {
+					blockingCount++
+					if item.HardSafety {
+						hardSafetyCount++
+					}
+				} else {
+					advisoryCount++
+				}
+			}
+			for range verdict.DegradedReasons {
+				archDegraded = append(archDegraded, DegradedItem{
+					Code:    verify.DegradedArchitectureBoundary,
+					Message: FixedDegradedMessage(verify.DegradedArchitectureBoundary),
+				})
+			}
 		}
 	}
 
@@ -169,6 +261,7 @@ func Evaluate(in EvalInput) Report {
 			Message: d.Message,
 		})
 	}
+	degraded = append(degraded, archDegraded...)
 	degraded = sortDegradedItems(degraded)
 
 	var notices []NoticeItem

@@ -288,9 +288,36 @@ func (r ReviewRecord) Validate() error {
 }
 
 // CriterionDigest is the SHA-256, in lowercase hex, of what a review of ac
-// answers: its id, its method and its description, each NUL-terminated.
+// answers: its id, its method and its description, each NUL-terminated. When
+// ArchitecturalScope is set, its normalized fields are appended so re-planning
+// a criterion's architectural boundary invalidates prior digests.
 func CriterionDigest(ac AcceptanceCriterion) string {
-	sum := sha256.Sum256([]byte(ac.ID + "\x00" + string(ac.Method) + "\x00" + ac.Description + "\x00"))
+	var b strings.Builder
+	b.WriteString(ac.ID)
+	b.WriteByte('\x00')
+	b.WriteString(string(ac.Method))
+	b.WriteByte('\x00')
+	b.WriteString(ac.Description)
+	b.WriteByte('\x00')
+	if ac.ArchitecturalScope != nil {
+		b.WriteString("arch\x00")
+		if ac.ArchitecturalScope.AllowedDependencyCone {
+			b.WriteString("cone=1\x00")
+		} else {
+			b.WriteString("cone=0\x00")
+		}
+		for _, sub := range ac.ArchitecturalScope.AllowedSubsystems {
+			b.WriteString("allow:")
+			b.WriteString(sub)
+			b.WriteByte('\x00')
+		}
+		for _, layer := range ac.ArchitecturalScope.ProtectedLayers {
+			b.WriteString("protect:")
+			b.WriteString(layer)
+			b.WriteByte('\x00')
+		}
+	}
+	sum := sha256.Sum256([]byte(b.String()))
 	return hex.EncodeToString(sum[:])
 }
 

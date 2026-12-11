@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/console"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/arch"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
@@ -249,23 +250,11 @@ Exit codes:
 		rigorClient = nil
 	}
 
-	rangeRes := verify.RunRange(ctx, verify.RangeInput{
-		Root:         root,
-		BaseSHA:      mergeBaseSHA,
-		HeadSHA:      headSHA,
-		GateMode:     mode,
-		State:        state,
-		GitErr:       rangeGitErr,
-		Rigor:        rigorClient,
-		CoveragePath: coveragePath,
-	})
-	if dcverifyErr != nil && rangeRes.RigorError {
-		rangeRes.RigorErrorDetail = dcverifyErr.Error()
-	}
-
-	// Run DevMap build (if requested) + blast on mergeBase..headSHA.
+	// Run DevMap build (if requested) + blast on mergeBase..headSHA and load
+	// the shared DevMap hierarchy adapter for verify and prgate.
 	var blast *devmap.Blast
 	var blastErr error
+	var dm *devmap.Client
 	if rangeGitErr != nil {
 		blastErr = rangeGitErr
 	} else {
@@ -273,7 +262,7 @@ Exit codes:
 		if dmErr != nil {
 			blastErr = dmErr
 		} else {
-			dm := devmap.New(dmBin, root)
+			dm = devmap.New(dmBin, root)
 			dm.Timeout = timeout
 			if buildIndex {
 				if _, buildErr := dm.Build(ctx, timeout); buildErr != nil {
@@ -285,6 +274,22 @@ Exit codes:
 			}
 		}
 	}
+	hierarchy, _ := arch.LoadHierarchy(root, dm)
+
+	rangeRes := verify.RunRange(ctx, verify.RangeInput{
+		Root:         root,
+		BaseSHA:      mergeBaseSHA,
+		HeadSHA:      headSHA,
+		GateMode:     mode,
+		State:        state,
+		GitErr:       rangeGitErr,
+		Rigor:        rigorClient,
+		CoveragePath: coveragePath,
+		Hierarchy:    hierarchy,
+	})
+	if dcverifyErr != nil && rangeRes.RigorError {
+		rangeRes.RigorErrorDetail = dcverifyErr.Error()
+	}
 
 	rep := prgate.Evaluate(prgate.EvalInput{
 		Mode:         mode,
@@ -294,6 +299,7 @@ Exit codes:
 		Range:        rangeRes,
 		Blast:        blast,
 		BlastErr:     blastErr,
+		Hierarchy:    hierarchy,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {

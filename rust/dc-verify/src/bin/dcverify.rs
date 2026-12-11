@@ -137,7 +137,7 @@ fn run(args: &[String]) -> Result<String, String> {
 
     match positional.first().copied() {
         Some("health") => Ok(format!(
-            "{{\"ok\":true,\"id\":{},\"component\":{},\"version\":{},\"verifier\":{},\"schema_version\":{},\"evidence_schema_versions\":[1]}}",
+            "{{\"ok\":true,\"id\":{},\"component\":{},\"version\":{},\"verifier\":{},\"schema_version\":{},\"evidence_schema_versions\":[1,2]}}",
             quote(COMPONENT_ID),
             quote(IDENTITY),
             quote(env!("CARGO_PKG_VERSION")),

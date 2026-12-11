@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/arch"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
@@ -779,16 +780,28 @@ func execSandboxedProcess(
 	}
 }
 
-// DevMapConeEvidence summarizes a DevMap symbol-impact cone check over changed
-// symbols. Because static call graphs do not prove the absence of reflection,
-// dynamic dispatch, or build-script edges, DevMap cone checks are explicitly
-// classified at StrengthDerived (never StrengthProven), and incomplete walks or
-// partial parses fail closed into DegradedReasons rather than passing as clean.
+// ProtectedBoundaryViolation aliases devmap.ProtectedBoundaryViolation so
+// verify and prgate share one attribution type for protected layer breaks.
+type ProtectedBoundaryViolation = arch.ProtectedBoundaryViolation
+
+// DevMapConeEvidence summarizes a DevMap symbol-impact cone and architectural
+// subsystem boundary check over changed files/symbols. Because static call
+// graphs do not prove the absence of reflection, dynamic dispatch, or
+// build-script edges, DevMap cone checks are explicitly classified at
+// StrengthDerived (never StrengthProven), and incomplete walks or partial
+// parses fail closed into DegradedReasons rather than passing as clean.
 type DevMapConeEvidence struct {
-	WalkIncomplete    bool
-	PartialParseFiles []string
-	Truncated         bool
-	OutOfConeTouches  []string
+	WalkIncomplete           bool
+	PartialParseFiles        []string
+	Truncated                bool
+	OutOfConeTouches         []string
+	GenerationDigest         string
+	TouchedSubsystems        []string
+	AllowedSubsystems        []string
+	AllowedDependencyCone    bool
+	OutOfScopeSubsystems     []string
+	ProtectedLayerViolations []ProtectedBoundaryViolation
+	DegradedReasons          []string
 }
 
 // DevMapConeVerdict is the result of evaluating a DevMapConeEvidence envelope.
@@ -798,8 +811,47 @@ type DevMapConeVerdict struct {
 	DegradedReasons []string
 }
 
-// VerifyDevMapCone evaluates DevMap symbol-cone evidence with fail-closed
-// handling of incomplete walks, partial parses, and truncated traversals.
+// BuildDevMapConeEvidence queries the shared DevMap hierarchy adapter to
+// produce DevMapConeEvidence for a set of changed files and declared
+// architectural boundaries. When architectural bounds are declared but the
+// hierarchy is unavailable, it fails closed with WalkIncomplete=true.
+func BuildDevMapConeEvidence(
+	ctx context.Context,
+	hierarchy *arch.HierarchyAdapter,
+	changedFiles []string,
+	allowedSubsystems []string,
+	protectedLayers []string,
+	allowDirectNeighbors bool,
+) *DevMapConeEvidence {
+	hasBounds := len(allowedSubsystems) > 0 || len(protectedLayers) > 0
+	if hierarchy == nil {
+		if !hasBounds {
+			return nil
+		}
+		return &DevMapConeEvidence{
+			WalkIncomplete:        true,
+			AllowedSubsystems:     append([]string(nil), allowedSubsystems...),
+			AllowedDependencyCone: allowDirectNeighbors,
+			DegradedReasons: []string{
+				"devmap hierarchy adapter is unavailable; cannot verify declared architectural boundaries",
+			},
+		}
+	}
+	eval := hierarchy.EvaluatePaths(ctx, changedFiles, allowedSubsystems, protectedLayers, allowDirectNeighbors)
+	return &DevMapConeEvidence{
+		GenerationDigest:         eval.GenerationDigest,
+		TouchedSubsystems:        eval.TouchedSubsystems,
+		AllowedSubsystems:        append([]string(nil), allowedSubsystems...),
+		AllowedDependencyCone:    allowDirectNeighbors,
+		OutOfScopeSubsystems:     eval.OutOfScopeSubsystems,
+		ProtectedLayerViolations: eval.ProtectedViolations,
+		DegradedReasons:          eval.DegradedReasons,
+	}
+}
+
+// VerifyDevMapCone evaluates DevMap symbol-cone and architectural boundary
+// evidence with fail-closed handling of incomplete walks, partial parses,
+// truncated traversals, and protected layer crossings.
 func VerifyDevMapCone(taskID string, ev DevMapConeEvidence) DevMapConeVerdict {
 	verdict := DevMapConeVerdict{Strength: dcverify.StrengthDerived}
 	if ev.WalkIncomplete {
@@ -814,6 +866,11 @@ func VerifyDevMapCone(taskID string, ev DevMapConeEvidence) DevMapConeVerdict {
 		verdict.DegradedReasons = append(verdict.DegradedReasons,
 			"devmap reported partial_parse on "+itoa(len(ev.PartialParseFiles))+" file(s): "+strings.Join(ev.PartialParseFiles, ", "))
 	}
+	for _, reason := range ev.DegradedReasons {
+		if strings.TrimSpace(reason) != "" {
+			verdict.DegradedReasons = append(verdict.DegradedReasons, reason)
+		}
+	}
 	for _, sym := range ev.OutOfConeTouches {
 		verdict.Gaps = append(verdict.Gaps, Gap{
 			ID:             StableGapID(taskID, "CONE-"+sym),
@@ -824,6 +881,52 @@ func VerifyDevMapCone(taskID string, ev DevMapConeEvidence) DevMapConeVerdict {
 			Evidence:       []string{"symbol: " + sym, "strength: " + dcverify.StrengthDerived},
 			RecommendedFix: "Verify whether touching `" + sym + "` was intended; revert out-of-cone edits or ask the task owner to widen planned scope.",
 			Blocking:       false,
+		})
+	}
+	for _, sub := range ev.OutOfScopeSubsystems {
+		blocking := len(ev.AllowedSubsystems) > 0
+		severity := "medium"
+		if blocking {
+			severity = "high"
+		}
+		evidence := []string{"subsystem: " + sub, "strength: " + dcverify.StrengthDerived}
+		if len(ev.AllowedSubsystems) > 0 {
+			evidence = append(evidence, "allowed_subsystems: "+strings.Join(ev.AllowedSubsystems, ", "))
+		}
+		if ev.GenerationDigest != "" {
+			evidence = append(evidence, "devmap_generation_digest: "+ev.GenerationDigest)
+		}
+		verdict.Gaps = append(verdict.Gaps, Gap{
+			ID:             StableGapID(taskID, "SUBSYS-"+sub),
+			Severity:       severity,
+			GapType:        "architecture_drift",
+			TaskID:         taskID,
+			Description:    "Changed files touch subsystem `" + sub + "` outside the declared architectural scope.",
+			Evidence:       evidence,
+			RecommendedFix: "Keep changes within the declared allowed subsystems or update the requirement's architectural_scope.",
+			Blocking:       blocking,
+		})
+	}
+	for _, v := range ev.ProtectedLayerViolations {
+		evidence := []string{
+			"subsystem: " + v.Subsystem,
+			"protected_layer: " + v.Layer,
+			"path: " + v.Path,
+			"strength: " + dcverify.StrengthDerived,
+		}
+		if ev.GenerationDigest != "" {
+			evidence = append(evidence, "devmap_generation_digest: "+ev.GenerationDigest)
+		}
+		verdict.Gaps = append(verdict.Gaps, Gap{
+			ID:             StableGapID(taskID, "PROTLAYER-"+v.Layer+"-"+v.Path),
+			Severity:       "critical",
+			GapType:        "protected_architecture_boundary_violation",
+			TaskID:         taskID,
+			File:           filePtr(v.Path),
+			Description:    "Changed path `" + v.Path + "` in subsystem `" + v.Subsystem + "` violates protected architectural layer `" + v.Layer + "`.",
+			Evidence:       evidence,
+			RecommendedFix: "Revert edits in protected layer `" + v.Layer + "` or obtain explicit architectural approval in allowed_subsystems.",
+			Blocking:       true,
 		})
 	}
 	return verdict

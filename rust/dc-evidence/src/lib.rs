@@ -9,9 +9,10 @@ mod strict_json;
 mod types;
 
 pub use types::{
-    Action, Artifact, Bundle, Contract, Criterion, CriterionResult, Disposition, EpochTransition,
-    ExpectedRun, HumanAction, Intervention, InterventionStatus, Issue, LocatorHit, Observation,
-    Outcome, OutcomeKind, Predicate, RecoveryApplied, Report, Verdict,
+    Action, ArchitecturalProvenance, ArchitecturalScope, Artifact, Bundle, ConeVerdict, Contract,
+    Criterion, CriterionResult, Disposition, EpochTransition, ExpectedRun, HumanAction,
+    Intervention, InterventionStatus, Issue, LocatorHit, Observation, Outcome, OutcomeKind,
+    Predicate, RecoveryApplied, Report, Verdict,
 };
 
 use serde::de::DeserializeOwned;
@@ -20,7 +21,9 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION_V1: u32 = 1;
+pub const SCHEMA_VERSION_V2: u32 = 2;
+pub const SCHEMA_VERSION: u32 = SCHEMA_VERSION_V2;
 pub const MAX_CONTRACT_BYTES: usize = 1024 * 1024;
 pub const MAX_BUNDLE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
@@ -55,10 +58,21 @@ fn parse<T: DeserializeOwned>(bytes: &[u8], limit: usize) -> Result<T, Error> {
 
 pub fn parse_contract(bytes: &[u8]) -> Result<Contract, Error> {
     let contract: Contract = parse(bytes, MAX_CONTRACT_BYTES)?;
-    if contract.schema_version != SCHEMA_VERSION {
+    if !matches!(
+        contract.schema_version,
+        SCHEMA_VERSION_V1 | SCHEMA_VERSION_V2
+    ) {
         return Err(Error("unsupported contract schema_version".into()));
     }
     identifier(&contract.id)?;
+    if contract.schema_version == SCHEMA_VERSION_V1 && contract.architectural_scope.is_some() {
+        return Err(Error(
+            "architectural_scope requires contract schema_version 2".into(),
+        ));
+    }
+    if let Some(scope) = &contract.architectural_scope {
+        validate_architectural_scope(scope)?;
+    }
     if contract.criteria.is_empty() || contract.criteria.len() > MAX_CRITERIA {
         return Err(Error("contract must contain 1..256 criteria".into()));
     }
@@ -71,6 +85,14 @@ pub fn parse_contract(bytes: &[u8]) -> Result<Contract, Error> {
         identifier(&criterion.fact)?;
         if !ids.insert(&criterion.id) {
             return Err(Error("duplicate criterion id".into()));
+        }
+        if contract.schema_version == SCHEMA_VERSION_V1 && criterion.architectural_scope.is_some() {
+            return Err(Error(
+                "criterion architectural_scope requires contract schema_version 2".into(),
+            ));
+        }
+        if let Some(scope) = &criterion.architectural_scope {
+            validate_architectural_scope(scope)?;
         }
         match &criterion.predicate {
             Predicate::Minimum { value } if !safe_number(value) => {
@@ -89,7 +111,7 @@ pub fn parse_contract(bytes: &[u8]) -> Result<Contract, Error> {
 
 pub fn parse_bundle(bytes: &[u8]) -> Result<Bundle, Error> {
     let bundle: Bundle = parse(bytes, MAX_BUNDLE_BYTES)?;
-    if bundle.schema_version != SCHEMA_VERSION {
+    if !matches!(bundle.schema_version, SCHEMA_VERSION_V1 | SCHEMA_VERSION_V2) {
         return Err(Error("unsupported bundle schema_version".into()));
     }
     identifier(&bundle.run_id)?;
@@ -104,6 +126,14 @@ pub fn parse_bundle(bytes: &[u8]) -> Result<Bundle, Error> {
     }
     if let Some(outcome) = &bundle.outcome {
         identifier(&outcome.id)?;
+    }
+    if bundle.schema_version == SCHEMA_VERSION_V1 && bundle.architectural_scope.is_some() {
+        return Err(Error(
+            "architectural_scope requires bundle schema_version 2".into(),
+        ));
+    }
+    if let Some(prov) = &bundle.architectural_scope {
+        validate_architectural_provenance(prov)?;
     }
     if bundle.actions.len() + bundle.observations.len() + bundle.epoch_transitions.len()
         > MAX_EVENTS
@@ -145,6 +175,56 @@ pub fn parse_bundle(bytes: &[u8]) -> Result<Bundle, Error> {
         return Err(Error("artifacts exceed 64 MiB aggregate limit".into()));
     }
     Ok(bundle)
+}
+
+fn validate_architectural_scope(scope: &ArchitecturalScope) -> Result<(), Error> {
+    if scope.allowed_subsystems.len() > MAX_CRITERIA || scope.protected_layers.len() > MAX_CRITERIA
+    {
+        return Err(Error(
+            "architectural_scope subsystem or layer list exceeds 256".into(),
+        ));
+    }
+    let mut seen_allowed = BTreeSet::new();
+    for sub in &scope.allowed_subsystems {
+        identifier(sub)?;
+        if !seen_allowed.insert(sub.as_str()) {
+            return Err(Error("duplicate allowed_subsystems entry".into()));
+        }
+    }
+    let mut seen_protected = BTreeSet::new();
+    for layer in &scope.protected_layers {
+        identifier(layer)?;
+        if !seen_protected.insert(layer.as_str()) {
+            return Err(Error("duplicate protected_layers entry".into()));
+        }
+    }
+    Ok(())
+}
+
+fn validate_architectural_provenance(prov: &ArchitecturalProvenance) -> Result<(), Error> {
+    digest(&prov.devmap_generation_digest)?;
+    if prov.touched_subsystems.len() > MAX_CRITERIA
+        || prov.out_of_cone_touches.len() > MAX_CRITERIA
+        || prov.partial_parse_files.len() > MAX_CRITERIA
+    {
+        return Err(Error(
+            "bundle architectural_scope lists exceed 256 entries".into(),
+        ));
+    }
+    let mut seen_touched = BTreeSet::new();
+    for sub in &prov.touched_subsystems {
+        identifier(sub)?;
+        if !seen_touched.insert(sub.as_str()) {
+            return Err(Error("duplicate touched_subsystems entry".into()));
+        }
+    }
+    for touch in &prov.out_of_cone_touches {
+        identifier(touch)?;
+    }
+    for file in &prov.partial_parse_files {
+        identifier(file)?;
+    }
+    Ok(())
 }
 
 fn validate_side_records(bundle: &Bundle) -> Result<(), Error> {
@@ -287,7 +367,7 @@ pub fn verify(
     let contract_hash = sha256(contract_bytes);
     let mut report = Report {
         ok: true,
-        evidence_schema_version: SCHEMA_VERSION,
+        evidence_schema_version: contract.schema_version,
         verdict: Verdict::Passed,
         contract_sha256: contract_hash.clone(),
         bundle_sha256: sha256(bundle_bytes),
@@ -295,6 +375,9 @@ pub fn verify(
         criteria: Vec::new(),
         issues: Vec::new(),
     };
+    if contract.schema_version != bundle.schema_version {
+        report.issue("schema_version_mismatch", Verdict::Failed);
+    }
     if contract_hash != expected.contract_sha256
         || bundle.contract_sha256 != expected.contract_sha256
         || bundle.capability_sha256 != expected.capability_sha256
@@ -333,6 +416,7 @@ pub fn verify(
     if artifacts.keys().any(|id| !seen.contains(id)) {
         return Err(Error("provided artifact is not declared in bundle".into()));
     }
+    validate_architectural_contract(&contract, &bundle, &mut report);
     // Only the final observation can establish the final state. Earlier success
     // cannot survive a later action or a later contradictory/missing fact.
     // Bundle-level facts `outcome.id`, `outcome.kind`, and
@@ -343,6 +427,10 @@ pub fn verify(
     for criterion in &contract.criteria {
         let (verdict, reason) = if !journal_valid {
             (Verdict::Incomplete, "evidence prerequisites not satisfied")
+        } else if let Some(arch_failure) =
+            evaluate_criterion_architecture(criterion.architectural_scope.as_ref(), &bundle)
+        {
+            arch_failure
         } else if let Some(value) = resolve_fact(&bundle, latest, &criterion.fact) {
             predicate(&criterion.predicate, &value)
         } else {
@@ -359,6 +447,108 @@ pub fn verify(
         }
     }
     Ok(report)
+}
+
+fn subsystem_matches(subsystem: &str, scope_entry: &str) -> bool {
+    let sub = subsystem.trim_matches('/');
+    let entry = scope_entry.trim_matches('/');
+    !entry.is_empty() && (sub == entry || sub.starts_with(&format!("{entry}/")))
+}
+
+fn provenance_is_degraded(prov: &ArchitecturalProvenance) -> bool {
+    prov.walk_incomplete
+        || prov.truncated
+        || !prov.partial_parse_files.is_empty()
+        || prov.cone_verdict == ConeVerdict::Degraded
+}
+
+fn scope_violations(scope: &ArchitecturalScope, prov: &ArchitecturalProvenance) -> (bool, bool) {
+    let mut protected_violation = false;
+    let mut undeclared_touch = false;
+    for touched in &prov.touched_subsystems {
+        let explicitly_allowed = scope
+            .allowed_subsystems
+            .iter()
+            .any(|allowed| subsystem_matches(touched, allowed));
+        if !scope.protected_layers.is_empty()
+            && !explicitly_allowed
+            && scope
+                .protected_layers
+                .iter()
+                .any(|layer| subsystem_matches(touched, layer))
+        {
+            protected_violation = true;
+        }
+        if !scope.allowed_subsystems.is_empty() && !explicitly_allowed {
+            undeclared_touch = true;
+        }
+    }
+    (protected_violation, undeclared_touch)
+}
+
+fn validate_architectural_contract(contract: &Contract, bundle: &Bundle, report: &mut Report) {
+    if contract.schema_version < SCHEMA_VERSION_V2 {
+        return;
+    }
+    let requires_arch = contract.architectural_scope.is_some()
+        || contract
+            .criteria
+            .iter()
+            .any(|c| c.required && c.architectural_scope.is_some());
+    let Some(prov) = &bundle.architectural_scope else {
+        if requires_arch {
+            report.issue("architectural_provenance_missing", Verdict::Incomplete);
+        }
+        return;
+    };
+    if provenance_is_degraded(prov) {
+        report.issue("architectural_cone_degraded", Verdict::Incomplete);
+    }
+    if prov.cone_verdict == ConeVerdict::Violation || !prov.out_of_cone_touches.is_empty() {
+        report.issue("architectural_boundary_violation", Verdict::Failed);
+    }
+    if let Some(scope) = &contract.architectural_scope {
+        let (protected_violation, undeclared_touch) = scope_violations(scope, prov);
+        if protected_violation {
+            report.issue("protected_layer_violation", Verdict::Failed);
+        }
+        if undeclared_touch {
+            report.issue("undeclared_subsystem_touch", Verdict::Failed);
+        }
+    }
+}
+
+fn evaluate_criterion_architecture(
+    scope: Option<&ArchitecturalScope>,
+    bundle: &Bundle,
+) -> Option<(Verdict, &'static str)> {
+    let scope = scope?;
+    let Some(prov) = &bundle.architectural_scope else {
+        return Some((
+            Verdict::Incomplete,
+            "required architectural provenance is missing",
+        ));
+    };
+    if provenance_is_degraded(prov) {
+        return Some((
+            Verdict::Incomplete,
+            "devmap architectural cone is incomplete or degraded",
+        ));
+    }
+    if prov.cone_verdict == ConeVerdict::Violation || !prov.out_of_cone_touches.is_empty() {
+        return Some((Verdict::Failed, "devmap dependency cone boundary violated"));
+    }
+    let (protected_violation, undeclared_touch) = scope_violations(scope, prov);
+    if protected_violation {
+        return Some((Verdict::Failed, "protected architectural layer violated"));
+    }
+    if undeclared_touch {
+        return Some((
+            Verdict::Failed,
+            "touched subsystem lies outside criterion architectural_scope",
+        ));
+    }
+    None
 }
 
 /// Resolve a contract fact from bundle-level outcome/handoff state or the
@@ -380,6 +570,29 @@ fn resolve_fact(bundle: &Bundle, latest: Option<&Observation>, fact: &str) -> Op
             )
         }),
         "human_control_returned" => Some(Value::Bool(human_control_returned(bundle))),
+        "architecture.devmap_generation_digest" => bundle
+            .architectural_scope
+            .as_ref()
+            .map(|p| Value::String(p.devmap_generation_digest.clone())),
+        "architecture.cone_verdict" => bundle.architectural_scope.as_ref().map(|p| {
+            Value::String(
+                match p.cone_verdict {
+                    ConeVerdict::Clean => "clean",
+                    ConeVerdict::Violation => "violation",
+                    ConeVerdict::Degraded => "degraded",
+                }
+                .into(),
+            )
+        }),
+        "architecture.touched_subsystems" => bundle.architectural_scope.as_ref().map(|p| {
+            Value::Array(
+                p.touched_subsystems
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect(),
+            )
+        }),
         _ => latest.and_then(|o| o.facts.get(fact).cloned()),
     }
 }

@@ -471,7 +471,7 @@ fn artifact_paths_are_portable_relative_and_bounded() {
 fn schemas_duplicates_defaults_and_depth_fail_closed() {
     let contract: Value = serde_json::from_slice(CONTRACT).unwrap();
     let mut bad = contract.clone();
-    bad["schema_version"] = json!(2);
+    bad["schema_version"] = json!(3);
     assert!(parse_contract(&serde_json::to_vec(&bad).unwrap()).is_err());
     bad = contract.clone();
     bad["criteria"][0]
