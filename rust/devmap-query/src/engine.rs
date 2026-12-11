@@ -2530,26 +2530,81 @@ impl<'a> StoreQueryEngine<'a> {
         &self,
         token_budget: u32,
     ) -> anyhow::Result<Response<devmap_analyze::DeadSymbolReport>> {
+        self.dead_symbols_filtered(token_budget, None, 0.0)
+    }
+
+    /// [`Self::dead_symbols`] with optional path/language/kind scope and
+    /// minimum confidence threshold, plus forwarded `unreachable_files` from
+    /// `DeadClusterScan`.
+    pub fn dead_symbols_filtered(
+        &self,
+        token_budget: u32,
+        filter: Option<&crate::scope::NameQueryFilter>,
+        min_confidence: f32,
+    ) -> anyhow::Result<Response<devmap_analyze::DeadSymbolReport>> {
         self.exit(|| {
-            // One snapshot. This resolved the generation three times — an existence
-            // check, the analysis, then the rows — so the coverage disclosure could
-            // describe a different generation than the findings it was attached to.
-            // That combination is what promotes a row from "look at this" to "safe
-            // to delete": a disclosure saying the corpus was fully covered, over
-            // rows from a generation where it was not.
-            //
-            // Bounded by the answer, not by the corpus. The exempt filter and the
-            // cut both run in SQL now; this used to materialise every dead row of
-            // the generation and drop almost all of them here — 80,000 read to show
-            // 66 on the benchmark corpus. One more row than the budget can seat is
-            // read on purpose, so `budget_take` still sees something it cannot fit
-            // and reports `truncated` for the right reason.
+            devmap_store::checked_min_confidence(min_confidence)?;
             let limit = (token_budget / DEAD_SYMBOL_TOKENS) as usize + 1;
             self.cancel.check()?;
-            let page = if let Some(stacked) = self.stacked {
-                stacked.dead_page(limit, &self.cancel)?
+
+            let (store_filter, scope_report, resolved_files) = if let Some(filter) = filter {
+                let Some((_, root, files)) = self.latest_scope_inputs()? else {
+                    return Ok(unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: "no persisted generation is available".to_string(),
+                    }));
+                };
+                let (paths, languages, mut report, admitted) = match filter.symbol_scope()? {
+                    Some(scope) => {
+                        let resolved = scope.resolve(&files, root.as_deref())?;
+                        (
+                            resolved.report.paths.clone(),
+                            resolved.report.languages.clone(),
+                            resolved.report.clone(),
+                            Some(resolved),
+                        )
+                    }
+                    None => (
+                        Vec::new(),
+                        Vec::new(),
+                        crate::scope::ScopeReport {
+                            paths: Vec::new(),
+                            languages: Vec::new(),
+                            kinds: Vec::new(),
+                            files: u32::try_from(files.len()).unwrap_or(u32::MAX),
+                            symbols: 0,
+                            corpus_files: u32::try_from(files.len()).unwrap_or(u32::MAX),
+                            corpus_symbols: 0,
+                            related_tests_outside_scope: 0,
+                        },
+                        None,
+                    ),
+                };
+                report.kinds = filter.kinds().to_vec();
+                (
+                    devmap_store::DeadQueryFilter {
+                        paths,
+                        languages,
+                        kinds: filter.kinds().to_vec(),
+                        min_confidence,
+                    },
+                    Some(report),
+                    admitted,
+                )
             } else {
-                self.store.dead_page(limit)?
+                (
+                    devmap_store::DeadQueryFilter {
+                        min_confidence,
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                )
+            };
+
+            let page = if let Some(stacked) = self.stacked {
+                stacked.dead_page_filtered(limit, &store_filter, &self.cancel)?
+            } else {
+                self.store.dead_page_filtered(limit, &store_filter)?
             };
             let Some(page) = page else {
                 return Ok(unavailable_response(ResolutionAvailability::Unavailable {
@@ -2560,48 +2615,117 @@ impl<'a> StoreQueryEngine<'a> {
             self.locate_dead_evidence(&mut rows)?;
             let mut response = budget_take(rows, token_budget, |_| DEAD_SYMBOL_TOKENS);
             response.excluded = Some(page.excluded);
-            // `budget_take` counts the page it was handed, and the page is now a
-            // bounded read — so the generation-wide count has to be restored as the
-            // denominator, exactly as `explore` does for definitions. Without this
-            // a capped list would report itself as the whole truth.
+            response.scope = scope_report;
             response.total = u32::try_from(page.total_non_exempt)
                 .unwrap_or(u32::MAX)
                 .max(response.shown);
             response.hidden = response.total.saturating_sub(response.shown);
             response.truncated = response.hidden > 0;
             response.walk_incomplete = analysis_coverage_gap(page.analysis.as_ref());
-            // A lane's list is the base's with the delta's resurrections
-            // removed; what the delta killed is not in it, so say so.
             if let Some(reason) = self.stacked.and_then(|s| s.dead_lower_bound_reason()) {
                 response.walk_incomplete =
                     devmap_analyze::combine_reasons(response.walk_incomplete.take(), Some(reason));
             }
             self.note_failed_parses(&mut response)?;
-            // The other half of the answer, and until now the half nothing could
-            // see. A one-hop inbound-edge join structurally cannot report a
-            // subsystem whose functions call each other, so a `dead` answer without
-            // the component pass is not a shorter list — it is a list missing an
-            // entire class of finding. `DeadClusterScan::clusters` is capped at
-            // `DEAD_CLUSTER_CAP` by the producer, so this needs no budget of its
-            // own; what the cap dropped travels beside it.
+
             let dropped = self.stacked.and_then(|s| s.dead_clusters_dropped_reason());
+            let unreachable_dropped = self
+                .stacked
+                .and_then(|s| s.unreachable_files_dropped_reason());
             if let Some(reason) = dropped {
-                // The base's scan describes the base, not this lane.
                 response.dead_clusters_incomplete = Some(reason);
+                response.unreachable_files_incomplete = unreachable_dropped;
             } else if let Some(scan) = page.dead_clusters {
                 if scan.refused_oversized_graph {
-                    // The one outcome an `Option<Vec<_>>` cannot hold. Leaving the
-                    // empty list here would say the walk ran and found nothing.
-                    response.dead_clusters_incomplete = Some(format!(
+                    let msg = format!(
                         "the call graph exceeded {} distinct symbols, so no \
                      component scan ran for this generation",
                         devmap_analyze::dead_clusters::DEAD_CLUSTER_MAX_NODES
-                    ));
+                    );
+                    response.dead_clusters_incomplete = Some(msg.clone());
+                    response.unreachable_files_incomplete = Some(msg);
                 } else {
                     response.dead_clusters_truncated = scan.truncated_clusters;
                     response.dead_clusters = Some(scan.clusters);
+                    let unreachable: Vec<String> = if let Some(ref resolved) = resolved_files {
+                        scan.unreachable_files
+                            .into_iter()
+                            .filter(|p| resolved.contains(p))
+                            .collect()
+                    } else {
+                        scan.unreachable_files
+                    };
+                    response.unreachable_files = Some(unreachable);
                 }
             }
+            Ok(response)
+        })
+    }
+
+    /// Unwired source files in the latest generation (and stacked delta when
+    /// running on a dirty worktree), optionally including unreachable files.
+    pub fn unwired_files(
+        &self,
+        token_budget: u32,
+        scope: Option<&crate::scope::SymbolScope>,
+        include_unreachable: bool,
+    ) -> anyhow::Result<Response<devmap_analyze::FileLivenessReport>> {
+        self.exit(|| {
+            self.cancel.check()?;
+            let (store_filter, scope_report) = if let Some(scope) = scope {
+                let Some((_, root, files)) = self.latest_scope_inputs()? else {
+                    return Ok(unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: "no persisted generation is available".to_string(),
+                    }));
+                };
+                let resolved = scope.resolve(&files, root.as_deref())?;
+                (
+                    devmap_store::UnwiredQueryFilter {
+                        paths: resolved.report.paths.clone(),
+                        languages: resolved.report.languages.clone(),
+                        include_unreachable,
+                    },
+                    Some(resolved.report),
+                )
+            } else {
+                (
+                    devmap_store::UnwiredQueryFilter {
+                        include_unreachable,
+                        ..Default::default()
+                    },
+                    None,
+                )
+            };
+
+            let limit = (token_budget / traversal::UNWIRED_FILE_TOKENS) as usize + 1;
+            let page = if let Some(stacked) = self.stacked {
+                stacked.unwired_page(limit, &store_filter, &self.cancel)?
+            } else {
+                self.store.unwired_page(limit, &store_filter)?
+            };
+            let Some(page) = page else {
+                return Ok(unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: "no persisted generation is available".to_string(),
+                }));
+            };
+            if !page.liveness_recorded {
+                return Ok(unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: "file-liveness data is not recorded for this generation; rebuild with `devmap build`".to_string(),
+                }));
+            }
+
+            let mut response =
+                budget_take(page.rows, token_budget, |_| traversal::UNWIRED_FILE_TOKENS);
+            response.total = u32::try_from(page.total_matching)
+                .unwrap_or(u32::MAX)
+                .max(response.shown);
+            response.hidden = response.total.saturating_sub(response.shown);
+            response.truncated = response.hidden > 0;
+            response.scope = scope_report;
+            response.unwired_exclusions = page.exclusions;
+            response.unreachable_files_incomplete = page.unreachable_incomplete;
+            response.walk_incomplete = analysis_coverage_gap(page.analysis.as_ref());
+            self.note_failed_parses(&mut response)?;
             Ok(response)
         })
     }
@@ -3894,6 +4018,9 @@ impl<'a> StoreQueryEngine<'a> {
                 dead_clusters: None,
                 dead_clusters_truncated: 0,
                 dead_clusters_incomplete: None,
+                unreachable_files: None,
+                unreachable_files_incomplete: None,
+                unwired_exclusions: None,
                 excluded: None,
                 unresolved_namesakes: None,
                 note: None,

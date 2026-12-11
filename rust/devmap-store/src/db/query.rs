@@ -1546,19 +1546,334 @@ impl Store {
     /// The dead-symbol rows and the analysis that qualifies them, against one
     /// generation. See [`DeadPage`].
     pub fn dead_page(&self, limit: usize) -> Result<Option<DeadPage>> {
+        self.dead_page_filtered(limit, &super::DeadQueryFilter::default())
+    }
+
+    /// SQL-filtered dead-symbol rows and the analysis that qualifies them,
+    /// against one generation.
+    pub fn dead_page_filtered(
+        &self,
+        limit: usize,
+        filter: &super::DeadQueryFilter,
+    ) -> Result<Option<DeadPage>> {
+        let min_confidence = super::checked_min_confidence(filter.min_confidence)?;
         let conn = lock_conn(&self.conn)?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
         let analysis = Self::analysis_disclosure_in(&snapshot, generation)?;
         let dead_clusters = Self::dead_clusters_in(&snapshot, generation)?;
+        let rows = if filter.is_empty() {
+            Self::dead_symbols_page_in(&snapshot, generation, limit)?
+        } else {
+            Self::dead_symbols_page_filtered_in(
+                &snapshot,
+                generation,
+                limit,
+                filter,
+                min_confidence,
+            )?
+        };
+        let total_non_exempt = if filter.is_empty() {
+            Self::count_dead_non_exempt_in(&snapshot, generation)?
+        } else {
+            Self::count_dead_non_exempt_filtered_in(&snapshot, generation, filter, min_confidence)?
+        };
         Ok(Some(DeadPage {
             generation,
             analysis,
             dead_clusters,
-            rows: Self::dead_symbols_page_in(&snapshot, generation, limit)?,
-            total_non_exempt: Self::count_dead_non_exempt_in(&snapshot, generation)?,
+            rows,
+            total_non_exempt,
             excluded: Self::dead_excluded_in(&snapshot, generation)?,
+        }))
+    }
+
+    fn build_dead_filter_clauses(
+        gen: u32,
+        filter: &super::DeadQueryFilter,
+        min_confidence: f32,
+    ) -> (String, Vec<rusqlite::types::Value>) {
+        let mut clauses = vec![
+            "d.generation_id = ?".to_string(),
+            "d.is_exempt = 0".to_string(),
+        ];
+        let mut values: Vec<rusqlite::types::Value> =
+            vec![rusqlite::types::Value::Integer(i64::from(gen))];
+
+        if min_confidence > 0.0 {
+            let millis = devmap_extract::model::confidence_millis(min_confidence);
+            clauses.push("CAST(ROUND(d.confidence * 1000.0) AS INTEGER) >= ?".to_string());
+            values.push(rusqlite::types::Value::Integer(millis));
+        }
+
+        if !filter.paths.is_empty() {
+            let mut path_parts = Vec::with_capacity(filter.paths.len());
+            for prefix in &filter.paths {
+                path_parts.push("(d.file_path = ? OR d.file_path LIKE ? ESCAPE '\\')".to_string());
+                values.push(rusqlite::types::Value::Text(prefix.clone()));
+                values.push(rusqlite::types::Value::Text(format!(
+                    "{}/%",
+                    Self::escape_like_prefix(prefix)
+                )));
+            }
+            clauses.push(format!("({})", path_parts.join(" OR ")));
+        }
+
+        if !filter.languages.is_empty() {
+            let placeholders = vec!["?"; filter.languages.len()].join(", ");
+            clauses.push(format!(
+                "EXISTS (SELECT 1 FROM paths p \
+                 JOIN generation_files f ON f.generation_id = d.generation_id AND f.file_id = p.id \
+                 WHERE p.path = d.file_path AND LOWER(f.language) IN ({placeholders}))"
+            ));
+            for lang in &filter.languages {
+                values.push(rusqlite::types::Value::Text(lang.to_ascii_lowercase()));
+            }
+        }
+
+        if !filter.kinds.is_empty() {
+            let placeholders = vec!["?"; filter.kinds.len()].join(", ");
+            clauses.push(format!(
+                "EXISTS (SELECT 1 FROM paths p \
+                 JOIN generation_nodes n ON n.generation_id = d.generation_id AND n.file_id = p.id \
+                 WHERE p.path = d.file_path \
+                   AND (n.qualified_name = d.symbol_name OR n.name = d.symbol_name) \
+                   AND LOWER(n.kind) IN ({placeholders}))"
+            ));
+            for kind in &filter.kinds {
+                values.push(rusqlite::types::Value::Text(kind.to_ascii_lowercase()));
+            }
+        }
+
+        (clauses.join(" AND "), values)
+    }
+
+    fn escape_like_prefix(prefix: &str) -> String {
+        let mut out = String::with_capacity(prefix.len());
+        for ch in prefix.chars() {
+            if matches!(ch, '\\' | '%' | '_') {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out
+    }
+
+    fn dead_symbols_page_filtered_in(
+        snapshot: &Connection,
+        gen: u32,
+        limit: usize,
+        filter: &super::DeadQueryFilter,
+        min_confidence: f32,
+    ) -> Result<Vec<DeadSymbolReport>> {
+        let (where_sql, mut values) = Self::build_dead_filter_clauses(gen, filter, min_confidence);
+        values.push(rusqlite::types::Value::Integer(
+            i64::try_from(limit).unwrap_or(i64::MAX),
+        ));
+        let sql = format!(
+            "SELECT d.symbol_name, d.file_path, d.confidence, d.is_exempt, d.exemption_reason,
+                    d.evidence_sites, d.evidence_path, d.evidence_byte
+             FROM generation_dead_symbols d
+             WHERE {where_sql}
+             ORDER BY d.confidence DESC, d.file_path, d.symbol_name, d.ordinal
+             LIMIT ?"
+        );
+        let mut stmt = snapshot.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |row| {
+            Ok(DeadSymbolReport {
+                symbol_name: row.get(0)?,
+                file_path: row.get(1)?,
+                confidence: row.get(2)?,
+                is_exempt: row.get::<_, i64>(3)? != 0,
+                exemption_reason: row.get(4)?,
+                evidence: dead_evidence_from(row, 5)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    fn count_dead_non_exempt_filtered_in(
+        snapshot: &Connection,
+        gen: u32,
+        filter: &super::DeadQueryFilter,
+        min_confidence: f32,
+    ) -> Result<usize> {
+        let (where_sql, values) = Self::build_dead_filter_clauses(gen, filter, min_confidence);
+        let sql = format!("SELECT COUNT(*) FROM generation_dead_symbols d WHERE {where_sql}");
+        snapshot.query_row(&sql, rusqlite::params_from_iter(values.iter()), |row| {
+            row.get::<_, i64>(0).map(|count| count as usize)
+        })
+    }
+
+    /// SQL-filtered file-liveness page against one generation.
+    pub fn unwired_page(
+        &self,
+        limit: usize,
+        filter: &super::UnwiredQueryFilter,
+    ) -> Result<Option<super::UnwiredPage>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+            return Ok(None);
+        };
+        let analysis = Self::analysis_disclosure_in(&snapshot, generation)?;
+        let exclusions = Self::file_liveness_summary_in(&snapshot, generation)?;
+        let Some(exclusions) = exclusions else {
+            return Ok(Some(super::UnwiredPage {
+                generation,
+                analysis,
+                rows: Vec::new(),
+                total_matching: 0,
+                exclusions: None,
+                liveness_recorded: false,
+                unreachable_incomplete: None,
+            }));
+        };
+
+        let unreachable_incomplete = if filter.include_unreachable {
+            Self::dead_clusters_in(&snapshot, generation)?.and_then(|scan| {
+                if scan.refused_oversized_graph {
+                    Some(format!(
+                        "the call graph exceeded {} distinct symbols, so unreachable_files \
+                         could not be computed for this generation",
+                        devmap_analyze::dead_clusters::DEAD_CLUSTER_MAX_NODES
+                    ))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
+        let mut clauses = vec!["generation_id = ?".to_string()];
+        let mut values: Vec<rusqlite::types::Value> =
+            vec![rusqlite::types::Value::Integer(i64::from(generation))];
+
+        if filter.include_unreachable && unreachable_incomplete.is_none() {
+            clauses.push("(is_unwired = 1 OR is_unreachable = 1)".to_string());
+        } else {
+            clauses.push("is_unwired = 1".to_string());
+        }
+
+        if !filter.paths.is_empty() {
+            let mut path_parts = Vec::with_capacity(filter.paths.len());
+            for prefix in &filter.paths {
+                path_parts.push("(file_path = ? OR file_path LIKE ? ESCAPE '\\')".to_string());
+                values.push(rusqlite::types::Value::Text(prefix.clone()));
+                values.push(rusqlite::types::Value::Text(format!(
+                    "{}/%",
+                    Self::escape_like_prefix(prefix)
+                )));
+            }
+            clauses.push(format!("({})", path_parts.join(" OR ")));
+        }
+
+        if !filter.languages.is_empty() {
+            let placeholders = vec!["?"; filter.languages.len()].join(", ");
+            clauses.push(format!("LOWER(language) IN ({placeholders})"));
+            for lang in &filter.languages {
+                values.push(rusqlite::types::Value::Text(lang.to_ascii_lowercase()));
+            }
+        }
+
+        let where_sql = clauses.join(" AND ");
+        let total_matching: usize = snapshot.query_row(
+            &format!("SELECT COUNT(*) FROM generation_file_liveness WHERE {where_sql}"),
+            rusqlite::params_from_iter(values.iter()),
+            |row| row.get::<_, i64>(0).map(|count| count as usize),
+        )?;
+
+        values.push(rusqlite::types::Value::Integer(
+            i64::try_from(limit).unwrap_or(i64::MAX),
+        ));
+        let mut stmt = snapshot.prepare(&format!(
+            "SELECT file_path, language, is_unwired, is_unreachable, exclusion_reason
+             FROM generation_file_liveness
+             WHERE {where_sql}
+             ORDER BY file_path
+             LIMIT ?"
+        ))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                Ok(devmap_analyze::FileLivenessReport {
+                    file_path: row.get(0)?,
+                    language: row.get(1)?,
+                    is_unwired: row.get::<_, i64>(2)? != 0,
+                    is_unreachable: row.get::<_, i64>(3)? != 0,
+                    exclusion_reason: row.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok(Some(super::UnwiredPage {
+            generation,
+            analysis,
+            rows,
+            total_matching,
+            exclusions: Some(exclusions),
+            liveness_recorded: true,
+            unreachable_incomplete,
+        }))
+    }
+
+    fn file_liveness_summary_in(
+        snapshot: &Connection,
+        generation: u32,
+    ) -> Result<Option<devmap_analyze::UnwiredExclusions>> {
+        let row: Option<(i64, i64, i64, i64, i64, String, String)> = snapshot
+            .query_row(
+                "SELECT excluded_coverage_loss, excluded_import_blind, excluded_not_code,
+                        excluded_exempt, excluded_directory_unit,
+                        excluded_not_code_json, excluded_import_blind_paths_json
+                 FROM generation_file_liveness_summary
+                 WHERE generation_id = ?1",
+                params![generation],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            coverage_loss,
+            import_blind,
+            not_code,
+            exempt,
+            directory_unit,
+            not_code_json,
+            import_blind_paths_json,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        let not_code_reasons: std::collections::BTreeMap<String, usize> =
+            serde_json::from_str(&not_code_json).map_err(|error| {
+                refusal(format!(
+                    "stored file-liveness not_code_reasons is invalid: {error}"
+                ))
+            })?;
+        let import_blind_paths: Vec<String> = serde_json::from_str(&import_blind_paths_json)
+            .map_err(|error| {
+                refusal(format!(
+                    "stored file-liveness import_blind_paths is invalid: {error}"
+                ))
+            })?;
+        Ok(Some(devmap_analyze::UnwiredExclusions {
+            coverage_loss: usize::try_from(coverage_loss).unwrap_or(0),
+            import_blind: usize::try_from(import_blind).unwrap_or(0),
+            import_blind_paths,
+            not_code: usize::try_from(not_code).unwrap_or(0),
+            not_code_reasons,
+            exempt: usize::try_from(exempt).unwrap_or(0),
+            directory_unit: usize::try_from(directory_unit).unwrap_or(0),
         }))
     }
 

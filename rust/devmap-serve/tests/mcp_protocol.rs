@@ -77,7 +77,7 @@ fn every_declared_tool_maps_to_a_command() {
     let specs = tool_specs();
     assert_eq!(
         specs.len(),
-        24,
+        25,
         "the tool surface changed; update this count"
     );
     for spec in &specs {
@@ -86,7 +86,9 @@ fn every_declared_tool_maps_to_a_command() {
         // optional must have a serde default, which is the other half of the
         // claim this test makes.
         let arguments = match name {
-            "devmap_status" | "devmap_dead_symbols" | "devmap_clones" => json!({}),
+            "devmap_status" | "devmap_dead_symbols" | "devmap_unwired_files" | "devmap_clones" => {
+                json!({})
+            }
             "devmap_search" => json!({"query": "helper"}),
             "devmap_ask" | "devmap_ask_evidence" => json!({"query": "cache freshness"}),
             "devmap_skeleton" => json!({"file": "core.py"}),
@@ -1061,4 +1063,41 @@ async fn a_scope_that_cannot_be_honoured_is_a_tool_error() {
         );
         assert!(response.to_string().contains(names), "{tool}: {response}");
     }
+}
+
+#[tokio::test]
+async fn unwired_files_and_filtered_dead_symbols_work_over_mcp() {
+    let store = corpus();
+
+    // Unwired files with singular alias `language` and `include_unreachable`.
+    let unwired = call(
+        &store,
+        "devmap_unwired_files",
+        json!({"language": "python", "include_unreachable": true}),
+    )
+    .await;
+    assert!(
+        unwired["result"]["isError"].is_null() || unwired["result"]["isError"] == json!(false),
+        "devmap_unwired_files failed: {unwired}"
+    );
+    let structured = &unwired["result"]["structuredContent"];
+    assert!(structured["items"].is_array());
+    assert!(structured["unwired_exclusions"].is_object());
+    assert!(structured["scope"].is_object());
+
+    // Dead symbols with singular aliases `language`, `kind`, and `min_confidence`.
+    let dead = call(
+        &store,
+        "devmap_dead_symbols",
+        json!({"language": "python", "kind": "function", "min_confidence": 0.4}),
+    )
+    .await;
+    assert!(
+        dead["result"]["isError"].is_null() || dead["result"]["isError"] == json!(false),
+        "devmap_dead_symbols failed: {dead}"
+    );
+    let dead_sc = &dead["result"]["structuredContent"];
+    assert!(dead_sc["items"].is_array());
+    assert!(dead_sc["scope"].is_object());
+    assert!(dead_sc.get("unreachable_files").is_some());
 }

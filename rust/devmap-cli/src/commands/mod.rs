@@ -53,6 +53,7 @@ pub(crate) mod snapshots;
 pub(crate) mod status;
 pub(crate) mod suspects;
 pub(crate) mod trace;
+pub(crate) mod unwired;
 pub(crate) mod version;
 pub(crate) mod workspace;
 
@@ -107,6 +108,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::Neighbors(args) => neighbors::run(cli, args),
         Commands::Trace(args) => trace::run(cli, args),
         Commands::Dead(args) => dead::run(cli, args),
+        Commands::Unwired(args) => unwired::run(cli, args),
         Commands::Skeleton(args) => skeleton::run(cli, args),
         Commands::Suspects(args) => suspects::run(cli, args),
         Commands::Blast(args) => blast::run(cli, args),

@@ -16,8 +16,15 @@ pub mod record_identity;
 pub mod resolution_rate;
 pub mod scoping;
 pub mod traversal;
+pub mod unwired;
 
 pub use scoping::*;
+pub use unwired::{
+    classify_file_liveness, file_is_in_imported_go_package, file_liveness_scan,
+    go_file_package_dir, go_package_dir_from_target, is_non_authoring_importer, is_wiring_evidence,
+    is_wiring_evidence_parts, reached_dynamically, unwired_candidates, FileLivenessDecision,
+    FileLivenessReport, FileLivenessScan, UnwiredExclusions, UnwiredScan, EXTRACTED_FLOOR_MILLIS,
+};
 
 pub use clones::{
     candidates_from_extractions, clone_coverage, clone_signatures_under, group_clones,

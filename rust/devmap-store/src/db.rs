@@ -1421,6 +1421,59 @@ pub struct DeadPage {
     pub excluded: devmap_analyze::model::ExcludedPopulation,
 }
 
+/// Optional SQL filters for [`Store::dead_page_filtered`].
+#[derive(Debug, Clone, Default)]
+pub struct DeadQueryFilter {
+    /// Repository-relative path prefixes (segment-boundary match).
+    pub paths: Vec<String>,
+    /// Lowercased language labels.
+    pub languages: Vec<String>,
+    /// Canonical `SymbolKind::as_str` names (matched case-insensitively).
+    pub kinds: Vec<String>,
+    /// Minimum confidence in `[0.0, 1.0]`.
+    pub min_confidence: f32,
+}
+
+impl DeadQueryFilter {
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+            && self.languages.is_empty()
+            && self.kinds.is_empty()
+            && self.min_confidence <= 0.0
+    }
+}
+
+/// Optional SQL filters for [`Store::unwired_page`].
+#[derive(Debug, Clone, Default)]
+pub struct UnwiredQueryFilter {
+    /// Repository-relative path prefixes (segment-boundary match).
+    pub paths: Vec<String>,
+    /// Lowercased language labels.
+    pub languages: Vec<String>,
+    /// Whether to include files marked `is_unreachable` (in addition to `is_unwired`).
+    pub include_unreachable: bool,
+}
+
+/// One consistent snapshot of file-liveness rows for a generation.
+#[derive(Debug, Clone)]
+pub struct UnwiredPage {
+    pub generation: u32,
+    pub analysis: Option<AnalysisDisclosure>,
+    /// Matching file-liveness rows, ordered by `file_path`, at most `limit`.
+    pub rows: Vec<devmap_analyze::FileLivenessReport>,
+    /// Exact total count of matching rows in this generation, independent of `limit`.
+    pub total_matching: usize,
+    /// Generation-level exclusion counts, or `None` when the generation predates
+    /// `generation_file_liveness`.
+    pub exclusions: Option<devmap_analyze::UnwiredExclusions>,
+    /// `false` when the generation predates v31 and has no recorded file-liveness
+    /// summary row.
+    pub liveness_recorded: bool,
+    /// Set when `include_unreachable` was requested and `unreachable_files` could
+    /// not be computed (e.g. oversized graph refusal or dirty stacked lane).
+    pub unreachable_incomplete: Option<String>,
+}
+
 /// One consistent snapshot of a search: the matching rows, the count they were
 /// drawn from, the repo root they resolve against, and the disclosure that says
 /// how much of the repository the corpus behind them covers — all from the same
@@ -2920,6 +2973,30 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "evidence_sites",
             "evidence_path",
             "evidence_byte",
+        ],
+    ),
+    (
+        "generation_file_liveness",
+        &[
+            "generation_id",
+            "file_path",
+            "language",
+            "is_unwired",
+            "is_unreachable",
+            "exclusion_reason",
+        ],
+    ),
+    (
+        "generation_file_liveness_summary",
+        &[
+            "generation_id",
+            "excluded_coverage_loss",
+            "excluded_import_blind",
+            "excluded_not_code",
+            "excluded_exempt",
+            "excluded_directory_unit",
+            "excluded_not_code_json",
+            "excluded_import_blind_paths_json",
         ],
     ),
     (

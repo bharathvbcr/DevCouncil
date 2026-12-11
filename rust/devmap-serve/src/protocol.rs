@@ -528,6 +528,32 @@ pub enum IpcCommand {
     Dead {
         #[serde(default = "default_budget")]
         budget: u32,
+        /// Path prefixes, applied to dead-symbol candidates before budgeting.
+        #[serde(default)]
+        paths: Vec<String>,
+        /// Languages, as the extractor labels them.
+        #[serde(default)]
+        languages: Vec<String>,
+        /// Symbol kinds. One unknown entry refuses the call.
+        #[serde(default)]
+        kinds: Vec<String>,
+        /// Minimum confidence threshold (0.0 to 1.0).
+        #[serde(default)]
+        min_confidence: f32,
+    },
+    /// Unwired source files in the latest generation (and stacked delta).
+    Unwired {
+        #[serde(default = "default_budget")]
+        budget: u32,
+        /// Path prefixes, applied to unwired files before budgeting.
+        #[serde(default)]
+        paths: Vec<String>,
+        /// Languages, as the extractor labels them.
+        #[serde(default)]
+        languages: Vec<String>,
+        /// Also include files marked unreachable by the call-graph dead-cluster pass.
+        #[serde(default)]
+        include_unreachable: bool,
     },
     /// Definitions in one file as signature plus span — never the body.
     Skeleton {
@@ -1087,7 +1113,12 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             }
             ("", *budget, *depth, Some(*min_confidence))
         }
-        IpcCommand::Dead { budget } => ("", *budget, 1, None),
+        IpcCommand::Dead {
+            budget,
+            min_confidence,
+            ..
+        } => ("", *budget, 1, Some(*min_confidence)),
+        IpcCommand::Unwired { budget, .. } => ("", *budget, 1, None),
         IpcCommand::Skeleton { file, budget } => (file.as_str(), *budget, 1, None),
         IpcCommand::Explore {
             query,
@@ -1874,7 +1905,35 @@ pub(crate) fn dispatch_with_stacked(
                 parsed_min_rung(&min_rung),
             )?,
         })),
-        IpcCommand::Dead { budget } => Ok(serde_json::to_value(engine.dead_symbols(budget)?)?),
+        IpcCommand::Dead {
+            budget,
+            paths,
+            languages,
+            kinds,
+            min_confidence,
+        } => {
+            let filter = devmap_query::NameQueryFilter::new(&paths, &languages, &kinds)
+                .map_err(anyhow::Error::msg)?;
+            Ok(serde_json::to_value(engine.dead_symbols_filtered(
+                budget,
+                filter.as_ref(),
+                min_confidence,
+            )?)?)
+        }
+        IpcCommand::Unwired {
+            budget,
+            paths,
+            languages,
+            include_unreachable,
+        } => {
+            let scope =
+                devmap_query::SymbolScope::new(&paths, &languages).map_err(anyhow::Error::msg)?;
+            Ok(serde_json::to_value(engine.unwired_files(
+                budget,
+                scope.as_ref(),
+                include_unreachable,
+            )?)?)
+        }
         IpcCommand::Skeleton { file, budget } => {
             Ok(serde_json::to_value(engine.skeleton(&file, budget)?)?)
         }

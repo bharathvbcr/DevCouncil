@@ -564,22 +564,24 @@ the manifest or the language proves module-private) and its `evidence` names the
 per language, the uncalled symbols never examined (`not_examined` for visibility, `exempt` \
 by reason), so a short list over a mostly-exported corpus is not \"no dead code\". `NoNamesake` sites are explained gaps \
 in the unresolved ledger, not dead findings. Every answer also carries `walk_incomplete` when \
-unattributed calls mean the list is a lower bound. Prefer `unwired_candidates` / \
-`dead_symbol_candidates` in the map over `unreachable_files` (static BFS is noisy for routers, \
-dynamic imports and JSX). If `entry_roots` is empty or `liveness_unreachable_unreliable` is set, \
-ignore `unreachable_files` entirely. Check `unwired_candidates` before creating a new module — \
-wire what you create into a real caller. Neither list can ever name prose, data, a lockfile, an \
-environment file, a Terraform file, a package marker, a fixture tree, a shebang script or a \
-tool config; how many were left out, and why, is in `liveness_meta.unwired.excluded_*`, so an \
-empty list means nothing is unwired rather than that the filter swallowed the repository."
+unattributed calls mean the list is a lower bound. For module wiring checks, run \
+`devmap unwired` / `devmap_unwired_files` (preferring it over `unreachable_files`, because \
+static BFS is noisy for routers, dynamic imports and JSX); use `devmap dead` / \
+`devmap_dead_symbols` for symbol-level cleanup. If `entry_roots` is empty or \
+`liveness_unreachable_unreliable` is set, ignore `unreachable_files` entirely. Check \
+`devmap unwired` before creating a new module — wire what you create into a real caller. \
+Neither list can ever name prose, data, a lockfile, an environment file, a Terraform file, \
+a package marker, a fixture tree, a shebang script or a tool config; how many were left out, \
+and why, is in `unwired_exclusions` (and `liveness_meta.unwired.excluded_*` in exported maps), \
+so an empty list means nothing is unwired rather than that the filter swallowed the repository."
             .to_string(),
         format!(
             "8. Prefer DevMap MCP tools (`devmap_explore`, `devmap_search`, `devmap_ask_evidence`, `devmap_impact`, \
-`devmap_trace`, `devmap_neighbors`, `devmap_dead_symbols`, `devmap_affected_tests`, \
+`devmap_trace`, `devmap_neighbors`, `devmap_dead_symbols`, `devmap_unwired_files`, `devmap_affected_tests`, \
 `devmap_blast`, `devmap_suspects`) \
 or the matching `devmap` CLI commands: `devmap explore <name>`, `devmap search`, \
 `devmap ask --evidence \"<question>\"`, \
-`devmap impact`, `devmap trace <a> <b>`, `devmap dead`, `devmap affected <target>`, \
+`devmap impact`, `devmap trace <a> <b>`, `devmap dead`, `devmap unwired`, `devmap affected <target>`, \
 `devmap blast --since <rev>`, `devmap suspects <symptom> --since <rev>`. \
 `ask_evidence` is for a behaviour whose name you do not know: it returns the ranked \
 files with their source, the call edges between the hits, and the tests that reach \
@@ -658,7 +660,7 @@ alwaysApply: true\n\
 \n\
 Use `{map_rel}` as the primary file index for this workspace. Run `devmap paths --json` and `devmap status --json` before relying on graph answers. Generated state is per-worktree and is not copied by Git; if the store or map is missing, run `devmap build --manifest` from this worktree's root.\n\
 \n\
-Prefer DevMap MCP tools (`devmap_explore`, `devmap_search`, `devmap_ask_evidence`, `devmap_impact`, `devmap_trace`, `devmap_neighbors`, `devmap_dead_symbols`, `devmap_affected_tests`, `devmap_blast`, `devmap_suspects`) or the matching `devmap` CLI commands. For a behaviour whose name you do not know, start with `devmap_ask_evidence`: ranked files, their source and the tests that reach them in one answer. `devmap_blast` answers what a change affects and `devmap_suspects` what could have caused a symptom; they walk opposite directions and a `blast` report's `unattributed` list must be read before its `impacted` one, because changed lines inside no symbol make the impact a lower bound. An `impact` answer's `unresolved_namesakes` lists call sites that name the target but were never bound to it — candidates to verify before trusting the caller list — and `layers: true` separates the direct callers (band 1) from the rest of the walk. Always pass `repo_path` (the absolute repository path) on every `devmap_*` call, and check `repository.root` in the envelope before trusting the answer — Cursor shares one MCP process across workspace tabs. Read `truncated` and `total` on every envelope before treating a list as complete. {gap_record}\n\
+Prefer DevMap MCP tools (`devmap_explore`, `devmap_search`, `devmap_ask_evidence`, `devmap_impact`, `devmap_trace`, `devmap_neighbors`, `devmap_dead_symbols`, `devmap_unwired_files`, `devmap_affected_tests`, `devmap_blast`, `devmap_suspects`) or the matching `devmap` CLI commands. For a behaviour whose name you do not know, start with `devmap_ask_evidence`: ranked files, their source and the tests that reach them in one answer. `devmap_blast` answers what a change affects and `devmap_suspects` what could have caused a symptom; they walk opposite directions and a `blast` report's `unattributed` list must be read before its `impacted` one, because changed lines inside no symbol make the impact a lower bound. An `impact` answer's `unresolved_namesakes` lists call sites that name the target but were never bound to it — candidates to verify before trusting the caller list — and `layers: true` separates the direct callers (band 1) from the rest of the walk. Always pass `repo_path` (the absolute repository path) on every `devmap_*` call, and check `repository.root` in the envelope before trusting the answer — Cursor shares one MCP process across workspace tabs. Read `truncated` and `total` on every envelope before treating a list as complete. {gap_record}\n\
 \n\
 Before editing a symbol, run impact analysis. Before committing, review the diff and query affected tests. Neither the index nor a skill replaces source review and the repository's required verification commands.\n\
 \n\

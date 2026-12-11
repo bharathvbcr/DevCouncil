@@ -2,7 +2,8 @@ use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
 use crate::output::{
-    emit_truncation, emit_unavailable, emit_walk_incomplete, open_for_read, WIDEN_BUDGET,
+    emit_scope, emit_truncation, emit_unavailable, emit_walk_incomplete, open_for_read,
+    WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -10,12 +11,35 @@ use crate::output::{
 pub(crate) struct Args {
     #[arg(short, long, default_value_t = 2000)]
     pub(crate) budget: u32,
+    /// Dead-symbol candidates under this repository-relative path prefix (repeatable).
+    /// A prefix matching no indexed file is refused.
+    #[arg(long = "path", value_name = "PREFIX")]
+    pub(crate) paths: Vec<String>,
+    /// Dead-symbol candidates in this language, as the index labels it (repeatable).
+    #[arg(long = "language", value_name = "LANGUAGE")]
+    pub(crate) languages: Vec<String>,
+    /// Dead-symbol candidates of this kind (repeatable). Case is ignored.
+    #[arg(long = "kind", value_name = "KIND")]
+    pub(crate) kinds: Vec<String>,
+    /// Minimum confidence threshold (0.0 to 1.0).
+    #[arg(long, default_value_t = 0.0)]
+    pub(crate) min_confidence: f32,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
-    let Args { budget } = args;
+    let Args {
+        budget,
+        paths,
+        languages,
+        kinds,
+        min_confidence,
+    } = args;
+    let filter = devmap_query::NameQueryFilter::new(paths, languages, kinds)?;
     let store = open_for_read(cli)?;
-    let payload = store.engine().dead_symbols(*budget)?;
+    let payload =
+        store
+            .engine()
+            .dead_symbols_filtered(*budget, filter.as_ref(), *min_confidence)?;
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&payload)?)?;
     } else {
@@ -30,6 +54,7 @@ fn emit_dead(resp: &devmap_query::Response<devmap_analyze::DeadSymbolReport>, ve
         emit_unavailable(reason);
         return;
     }
+    emit_scope(resp.scope.as_ref());
     // Two tiers, named — a single undifferentiated list is how a 0.4
     // `only_ambiguous_callers` row used to read as "safe to delete".
     let (confident, unconfirmed): (Vec<_>, Vec<_>) = resp
@@ -70,6 +95,25 @@ fn emit_dead(resp: &devmap_query::Response<devmap_analyze::DeadSymbolReport>, ve
         outln!("{line}");
     }
     emit_dead_clusters(resp);
+    emit_unreachable_files(resp);
+}
+
+fn emit_unreachable_files(resp: &devmap_query::Response<devmap_analyze::DeadSymbolReport>) {
+    if let Some(reason) = resp.unreachable_files_incomplete.as_ref() {
+        outln!("\nunreachable files: not computed — {reason}");
+        return;
+    }
+    let Some(files) = resp.unreachable_files.as_ref() else {
+        return;
+    };
+    if files.is_empty() {
+        outln!("\nunreachable files: none");
+        return;
+    }
+    outln!("\nunreachable files ({}):", files.len());
+    for path in files {
+        outln!("  {path}");
+    }
 }
 
 /// The population the list never examined, one line per language.
@@ -280,6 +324,9 @@ mod tests {
                 dead_clusters: clusters,
                 dead_clusters_truncated: 0,
                 dead_clusters_incomplete: incomplete.map(str::to_string),
+                unreachable_files: None,
+                unreachable_files_incomplete: None,
+                unwired_exclusions: None,
                 excluded: None,
                 unresolved_namesakes: None,
                 note: None,

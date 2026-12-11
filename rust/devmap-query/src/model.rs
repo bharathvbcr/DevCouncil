@@ -269,6 +269,20 @@ pub struct Response<T> {
     /// them would report a complete dead-symbol list as partial.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dead_clusters_incomplete: Option<String>,
+    /// Files whose every declared symbol belongs to a dead cluster, forwarded
+    /// from `DeadClusterScan.unreachable_files` on `dead_symbols`.
+    ///
+    /// `None` when not computed (older generation, oversized graph refusal, or
+    /// dirty stacked lane); `Some([])` when computed and none were found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreachable_files: Option<Vec<String>>,
+    /// Why `unreachable_files` is absent or incomplete (oversized graph refusal
+    /// or dirty stacked delta).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreachable_files_incomplete: Option<String>,
+    /// Generation-level exclusion counts accompanying `unwired_files` answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwired_exclusions: Option<devmap_analyze::UnwiredExclusions>,
     /// The symbols a dead-code answer never examined. Set by `dead_symbols`
     /// alone, as `dead_clusters` is.
     ///

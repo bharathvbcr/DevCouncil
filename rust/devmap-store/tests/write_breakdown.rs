@@ -312,7 +312,11 @@ fn a_one_file_edit_writes_one_files_worth_of_rows_to_every_relation() {
         if *rows >= 100
             && !matches!(
                 table.as_str(),
-                "generations" | "build_history" | "generation_dead_symbols"
+                "generations"
+                    | "build_history"
+                    | "generation_dead_symbols"
+                    | "generation_file_liveness"
+                    | "generation_file_liveness_summary"
             )
         {
             assert!(
