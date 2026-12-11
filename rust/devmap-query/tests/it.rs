@@ -54,6 +54,8 @@ mod an_import_must_reach_the_defining_package;
 mod answers_agree_with_each_other;
 mod artifacts_sidecar_adversarial;
 #[cfg(feature = "parse")]
+mod ask_and_semantic_cache_parity;
+#[cfg(feature = "parse")]
 mod ask_evidence;
 #[cfg(feature = "parse")]
 mod ask_ranking;
@@ -190,6 +192,7 @@ const ISOLATED: &[&str] = &[
     "a_fan_out_pays_for_its_index_once_per_direction",
     "query_work_is_bounded_by_the_answer",
     "stacked_cstyle_family_split",
+    "warm_ask_and_semantic_reuse_cache",
 ];
 
 mod every_test_file_is_a_module {
