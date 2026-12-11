@@ -1807,7 +1807,10 @@ fn compose_write_blast(root: &Path, payload: &Value, budget: Duration) -> Option
     if started.elapsed() >= budget {
         return Some("DevMap blast skipped: opening the store spent the leftover budget.".into());
     }
-    let graph = match dc_regress_store::StoreGraph::new(store, root) {
+    let graph = match match &hook_store {
+        HookStore::Plain(store) => dc_regress_store::StoreGraph::new(store, root),
+        HookStore::Stacked(stacked) => dc_regress_store::StoreGraph::from_stacked(stacked),
+    } {
         Ok(graph) => graph,
         Err(err) => {
             return Some(format!(
@@ -1815,6 +1818,7 @@ fn compose_write_blast(root: &Path, payload: &Value, budget: Duration) -> Option
             ));
         }
     };
+    let graph_root = graph.indexed_repo().to_path_buf();
     let until = match graph.indexed_head() {
         Some(head) => head.to_string(),
         None => {
@@ -1861,7 +1865,7 @@ fn compose_write_blast(root: &Path, payload: &Value, budget: Duration) -> Option
         };
         let report = dc_regress::blast::blast_change_bounded(
             std::ffi::OsStr::new("git"),
-            root,
+            &graph_root,
             &graph,
             &dc_regress::ChangeSet::at(path, *start, *end),
             &label_at,
@@ -1896,9 +1900,9 @@ fn stacked_blast_note(stacked: &devmap_query::StackedStore) -> String {
     };
     match in_delta {
         Some(delta) => format!(
-            "stacked lane: {delta} file(s) are dirty or deleted in the delta{missing}; unsynced count not computed within the hook budget; the walk reads the immutable base, so this list is a lower bound."
+            "stacked lane: {delta} file(s) are dirty or deleted in the delta{missing}; unsynced count not computed within the hook budget; the walk reads the base plus synced delta, so unsynced edits are excluded and this list is a lower bound."
         ),
-        None => "stacked lane: the delta counts could not be read and the unsynced count was not computed within the hook budget; the walk reads the immutable base, so this list is a lower bound.".into(),
+        None => "stacked lane: the delta counts could not be read and the unsynced count was not computed within the hook budget; the walk reads the base plus synced delta, so unsynced edits are excluded and this list is a lower bound.".into(),
     }
 }
 
@@ -9982,6 +9986,35 @@ mod tests {
         assert!(note.contains("no delta.sqlite yet"), "{note}");
         assert!(note.contains("lower bound"), "{note}");
         drop(stacked);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// PostToolUse blast on a stacked lane constructs `StoreGraph::from_stacked`
+    /// so callers added in `delta.sqlite` appear in the blast output rather than
+    /// being dropped by unwrapping `base_store()`.
+    #[test]
+    fn stacked_hook_blast_sees_synced_delta_callers() {
+        let (base, _main, lane) = stacked_lane_fixture("stacked-blast-delta-caller");
+        std::fs::write(
+            lane.join("caller.rs"),
+            "use crate::lib::base_only;\npub fn lane_delta_caller() -> i32 { base_only() }\n",
+        )
+        .unwrap();
+        {
+            let mut stacked = devmap_query::StackedStore::open(&lane).expect("open lane");
+            stacked.sync_worktree().expect("sync delta");
+        }
+        let payload = json!({
+            "file_path": lane.join("lib.rs").to_str().unwrap(),
+            "old_string": "pub fn base_only() -> i32 { 1 }",
+            "new_string": "pub fn base_only() -> i32 { 2 }"
+        });
+        let note = compose_write_blast(&lane, &payload, Duration::from_secs(10))
+            .expect("stacked hook blast must produce output");
+        assert!(
+            note.contains("lane_delta_caller"),
+            "hook blast on stacked lane must include synced delta caller: {note}"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

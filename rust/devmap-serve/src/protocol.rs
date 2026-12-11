@@ -291,8 +291,25 @@ fn route_scan_root(store: &Store) -> anyhow::Result<std::path::PathBuf> {
         })
 }
 
-fn git_joined_graph(store: &Store) -> anyhow::Result<dc_regress_store::StoreGraph<'_>> {
-    dc_regress_store::StoreGraph::for_indexed_repo(store)
+fn git_joined_graph<'a>(
+    store: &'a Store,
+    stacked: Option<&'a devmap_query::stacked::StackedStore>,
+) -> anyhow::Result<dc_regress_store::StoreGraph<'a>> {
+    match stacked {
+        Some(stacked) => dc_regress_store::StoreGraph::from_stacked(stacked),
+        None => dc_regress_store::StoreGraph::for_indexed_repo(store),
+    }
+}
+
+fn refuse_stacked_route_command(
+    command: &str,
+    stacked: &devmap_query::stacked::StackedStore,
+) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "worktree at {} uses a stacked delta store (no standalone devmap.sqlite); \
+         `{command}` requires a standalone store, so run `devmap build` in that worktree first",
+        stacked.worktree_root().display()
+    )
 }
 
 /// Which of `blast`'s two selectors was given, refusing neither and both.
@@ -1648,11 +1665,11 @@ pub(crate) fn dispatch(
     dispatch_with_stacked(store, None, request, cancel, unapplied)
 }
 
-/// [`dispatch`] over a stacked worktree: `stacked` carries the lane's delta, and
-/// the engine answers from the base merged with it. `store` must be the stacked
-/// store's own base (`StackedStore::base_store`); the commands that read the
-/// store directly (`status`, `blast`, `suspects`, the graph and route views)
-/// still answer from that base alone.
+/// [`dispatch`] over a stacked worktree: `stacked` carries the lane's delta,
+/// and the engine and git-joined commands (`blast`, `suspects`) answer from the
+/// base merged with it. `store` must be the stacked store's own base
+/// (`StackedStore::base_store`); route commands (`routes`, `api_impact`) fail
+/// closed on stacked lanes until stacked `graph_core` construction exists.
 pub(crate) fn dispatch_with_stacked(
     store: &Store,
     stacked: Option<&devmap_query::stacked::StackedStore>,
@@ -1935,7 +1952,7 @@ pub(crate) fn dispatch_with_stacked(
         } => {
             // Before the store, for the same reason as `Blast` above.
             check_since(&since).map_err(|error| anyhow::anyhow!(error))?;
-            let graph = git_joined_graph(store)?;
+            let graph = git_joined_graph(store, stacked)?;
             let root = graph.indexed_repo().to_path_buf();
             let until = indexed_head_of(&graph)?;
             Ok(serde_json::to_value(
@@ -1957,7 +1974,7 @@ pub(crate) fn dispatch_with_stacked(
             // cannot.
             let selector = blast_selector(since.as_deref(), at.as_deref())
                 .map_err(|error| anyhow::anyhow!(error))?;
-            let graph = git_joined_graph(store)?;
+            let graph = git_joined_graph(store, stacked)?;
             let root = graph.indexed_repo().to_path_buf();
             let until = indexed_head_of(&graph)?;
             let report = match selector {
@@ -1988,6 +2005,9 @@ pub(crate) fn dispatch_with_stacked(
             Ok(serde_json::to_value(report)?)
         }
         IpcCommand::Routes { filter, budget } => {
+            if let Some(stacked) = stacked {
+                refuse_stacked_route_command("devmap_routes", stacked)?;
+            }
             let root = route_scan_root(store)?;
             let graph = devmap_query::graph_core_for_store_cancellable(store, cancel)?;
             let mut mapped =
@@ -2005,6 +2025,9 @@ pub(crate) fn dispatch_with_stacked(
             Ok(mapped)
         }
         IpcCommand::ApiImpact { route } => {
+            if let Some(stacked) = stacked {
+                refuse_stacked_route_command("devmap_api_impact", stacked)?;
+            }
             let root = route_scan_root(store)?;
             let graph = devmap_query::graph_core_for_store_cancellable(store, cancel)?;
             let impact = devmap_query::api_routes::api_impact(

@@ -65,10 +65,15 @@ pub struct StoreGraph<'a> {
     /// Optional stacked-worktree delta overlay (`base.sqlite` + `delta.sqlite` + tombstones).
     stacked: Option<&'a StackedStore>,
     repo: PathBuf,
-    /// The commit the generation was built at. `None` when the store never
-    /// recorded one, which makes every basis `Unknown` and every file refuse —
-    /// loudly, which is the intent.
+    /// The commit the analysis runs against (`until`). For a plain store this
+    /// is the commit the generation was built at; for a stacked worktree it is
+    /// the worktree's `HEAD`. `None` when none could be resolved, which makes
+    /// callers refuse loudly.
     head_sha: Option<String>,
+    /// The commit the base store's persisted generation was built at, used by
+    /// [`Self::basis_for`] for files not overlaid by the stacked delta so an
+    /// unsynced worktree commit cannot silently match stale base spans.
+    basis_head_sha: Option<String>,
     /// Symbols by file, read once. The alternative is a full table scan per
     /// file in the cone, and the cone is chosen precisely because it spans
     /// several files.
@@ -114,7 +119,16 @@ impl<'a> StoreGraph<'a> {
         stacked: Option<&'a StackedStore>,
         repo: &Path,
     ) -> anyhow::Result<Self> {
-        let head_sha = store.latest_generation_head_sha()?;
+        let basis_head_sha = store.latest_generation_head_sha()?;
+        let head_sha = match stacked {
+            Some(stacked) => dc_regress::history::commit_oid(
+                std::ffi::OsStr::new("git"),
+                stacked.worktree_root(),
+                "HEAD",
+            )
+            .ok(),
+            None => basis_head_sha.clone(),
+        };
         let mut by_file: HashMap<String, Vec<GraphSymbol>> = HashMap::new();
         let mut file_nodes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         let symbols = match stacked {
@@ -163,6 +177,7 @@ impl<'a> StoreGraph<'a> {
             stacked,
             repo: repo.to_path_buf(),
             head_sha,
+            basis_head_sha,
             by_file,
             file_nodes,
             blobs: BlobReader::new(std::ffi::OsStr::new("git"), repo),
@@ -241,7 +256,7 @@ impl<'a> StoreGraph<'a> {
                 return BlobIdentity::Unknown;
             }
         }
-        let Some(head) = &self.head_sha else {
+        let Some(head) = &self.basis_head_sha else {
             return BlobIdentity::Unknown;
         };
         match self.blobs.identity(head, file) {
@@ -905,6 +920,54 @@ mod tests {
                     .any(|t| t.path == "tests/base_test.rs"),
                 "rewritten base_test.rs without target_fn call should not appear in tests: {:?}",
                 blast_report.tests
+            );
+
+            drop(graph);
+            drop(stacked);
+            let _ = remove_readonly_tree(&root);
+        }
+
+        #[test]
+        fn stacked_store_resolves_worktree_head_not_donor_base_head() {
+            let (root, _anchor, lane, c1, c2, _base_store) = setup_stacked_fixture("worktree-head");
+
+            // Advance the stacked worktree's HEAD with a new commit beyond the donor base c2.
+            fs::write(
+                lane.join("src/lane_caller.rs"),
+                "use crate::lib::target_fn;\npub fn lane_caller() -> i32 {\n    target_fn(9)\n}\n",
+            )
+            .unwrap();
+            git(&lane, &["add", "src/lane_caller.rs"]);
+            git(&lane, &["commit", "-m", "add lane caller"]);
+            let c3 = git(&lane, &["rev-parse", "HEAD"]);
+            assert_ne!(c3, c2, "worktree HEAD must advance past donor base head");
+
+            let mut stacked = StackedStore::open(&lane).unwrap();
+            stacked.sync_worktree().unwrap();
+
+            let graph = StoreGraph::from_stacked(&stacked).unwrap();
+            assert_eq!(
+                graph.indexed_head(),
+                Some(c3.as_str()),
+                "StoreGraph::from_stacked must resolve worktree HEAD, not donor base head"
+            );
+
+            let until = graph.indexed_head().unwrap().to_string();
+            let suspect_report = dc_regress::suspects(&lane, &graph, "lane_caller", &c1, &until, 3);
+            assert!(
+                suspect_report.suspects.iter().any(|s| s.commit == c2),
+                "suspects at worktree HEAD should find c2 via delta edge: {:?}",
+                suspect_report
+            );
+
+            let blast_report = dc_regress::blast(&lane, &graph, &c1, &until, 3);
+            assert!(
+                blast_report
+                    .impacted
+                    .iter()
+                    .any(|s| s.qualified_name == "src/lane_caller.rs::lane_caller"),
+                "blast at worktree HEAD should include lane_caller: {:?}",
+                blast_report.impacted
             );
 
             drop(graph);
