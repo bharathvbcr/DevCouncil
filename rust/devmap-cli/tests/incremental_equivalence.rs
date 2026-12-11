@@ -297,11 +297,15 @@ fn age_payloads(conn: &rusqlite::Connection, analyzer: Option<&str>) -> usize {
     // What nothing points at goes, with the rows derived from it: since v28 a
     // payload owns its symbols, literals and full-text entries.
     const ORPHAN: &str = "payload_id NOT IN (SELECT payload_id FROM file_rows)";
-    conn.execute(
-        &format!("DELETE FROM nodes_fts WHERE (rowid >> 24) IN (SELECT payload_id FROM file_payloads WHERE {ORPHAN})"),
-        [],
-    )
-    .unwrap();
+    for fts in ["nodes_fts", "ask_fts"] {
+        conn.execute(
+            &format!(
+                "DELETE FROM {fts} WHERE (rowid >> 24) IN (SELECT payload_id FROM file_payloads WHERE {ORPHAN})"
+            ),
+            [],
+        )
+        .unwrap();
+    }
     for table in ["payload_nodes", "payload_literals", "file_payloads"] {
         conn.execute(&format!("DELETE FROM {table} WHERE {ORPHAN}"), [])
             .unwrap();

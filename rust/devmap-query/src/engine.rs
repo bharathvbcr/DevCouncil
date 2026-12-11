@@ -3525,6 +3525,9 @@ impl<'a> StoreQueryEngine<'a> {
             crate::ask::ASK_FTS_CANDIDATE_LIMIT.max(search_page_size(token_budget));
         let allowed_paths = resolved.as_ref().map(|r| r.files());
 
+        // Check cancellation before querying `ask_fts` so a caller that has
+        // already gone does not pay for the store's FTS5 read.
+        self.cancel.check()?;
         let page_opt = if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
             stacked.ask_fts_candidates(
                 &query_terms,
