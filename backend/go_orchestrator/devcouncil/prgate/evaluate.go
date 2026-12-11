@@ -47,7 +47,7 @@ func FixedGapMessage(gapType string) string {
 func FixedDegradedMessage(code string) string {
 	switch code {
 	case verify.DegradedDiffTooLarge:
-		return "Diff exceeded verification size cap; partial scans are refused."
+		return "Diff exceeded verification size cap; prioritized partial scan ran and unscanned paths remain."
 	case verify.DegradedGitlinkMoved:
 		return "Submodule gitlink changed; submodule commit range was not scanned."
 	case verify.DegradedBinaryDiffSuppressed:
@@ -202,6 +202,7 @@ func Evaluate(in EvalInput) Report {
 
 	sensitive := redactPaths(in.Range.SensitiveFiles)
 	deps := redactPaths(in.Range.DependencyFiles)
+	unscanned := redactPaths(in.Range.UnscannedPaths)
 
 	cov := CoverageSummary{Measured: in.Range.CoverageMeasured, Status: "not measured"}
 	if in.Range.CoverageMeasured {
@@ -225,6 +226,7 @@ func Evaluate(in EvalInput) Report {
 		Notices:         notices,
 		SensitivePaths:  sensitive,
 		DependencyPaths: deps,
+		UnscannedPaths:  unscanned,
 		Summary: SummaryCounts{
 			ChangedFiles:     len(in.Range.ChangedFiles),
 			BlockingFindings: blockingCount,
@@ -241,9 +243,18 @@ func Evaluate(in EvalInput) Report {
 
 	// Cross-check blast.ChangedFiles against range.ChangedFiles when blast
 	// succeeded cleanly so a stale/partial blast cannot silently disagree with
-	// git's commit range.
+	// git's commit range. When blast explicitly declared partial_coverage,
+	// its changed files must still be a subset of git's range (never foreign
+	// paths), while blastQ.Degraded keeps the gate fail-closed.
+	blastPartial := false
+	for _, d := range blastQ.Degraded {
+		if d.Code == BlastDegPartialCoverage {
+			blastPartial = true
+			break
+		}
+	}
 	blastChangedMismatch := blastQ.Available && !in.Range.RigorError && !blastQ.Error &&
-		!changedFilesAgree(in.Range.ChangedFiles, in.Blast.ChangedFiles)
+		!changedFilesConsistent(in.Range.ChangedFiles, in.Blast.ChangedFiles, blastPartial)
 
 	// Strict fail-closed outcome & exit-code mapping.
 	// Degraded NEVER maps to neutral or success.
@@ -295,7 +306,7 @@ func Evaluate(in EvalInput) Report {
 	return rep
 }
 
-func changedFilesAgree(rangeChanged []string, blastChanged []devmap.BlastChangedFile) bool {
+func changedFilesConsistent(rangeChanged []string, blastChanged []devmap.BlastChangedFile, allowSubset bool) bool {
 	want := make(map[string]struct{}, len(rangeChanged))
 	for _, p := range rangeChanged {
 		if p != "" {
@@ -310,6 +321,14 @@ func changedFilesAgree(rangeChanged []string, blastChanged []devmap.BlastChanged
 		if f.RenamedFrom != "" {
 			got[f.RenamedFrom] = struct{}{}
 		}
+	}
+	if allowSubset {
+		for p := range got {
+			if _, ok := want[p]; !ok {
+				return false
+			}
+		}
+		return true
 	}
 	if len(want) != len(got) {
 		return false
