@@ -55,6 +55,7 @@ func makeFakeDevmapForPRGate(t *testing.T, baseSHA, headSHA string) string {
 	binDir := t.TempDir()
 	bin := filepath.Join(binDir, "devmap")
 	blastJSON := `{"change":"` + baseSHA + `..` + headSHA + `","complete":true,"changed_files":[{"path":"app.go","status":{"kind":"modified"}}],"seeds":[{"file_path":"app.go","qualified_name":"app.go::Run","start_line":1,"end_line":3}],"impacted":[],"tests":[{"distance":1,"path":"app_test.go"}],"unattributed":[],"unavailable":[]}`
+	breakingJSON := `{"schema":"dc.breaking_check/v1","base_sha":"` + baseSHA + `","head_sha":"` + headSHA + `","generation_id":1,"verdict":"pass","blocking_count":0,"advisory_count":0,"broken_callers_count":0,"transitive_broken_callers_count":0,"updated_callers_count":0,"route_mismatches_count":0,"api_impact_high_risk_count":0,"findings":[],"files":[],"route_contracts":[],"degraded":[],"cache_stats":{"range_cache_hit":false,"file_cache_hits":0,"file_cache_misses":2,"files_evaluated":1,"files_skipped_unchanged":0,"extractor_mode":"treesitter"}}`
 	script := `#!/bin/sh
 if [ "$1" = "--json" ]; then
   shift
@@ -69,11 +70,15 @@ case "$1" in
     exit 0
     ;;
   status)
-    echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'
+    echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":31,"expected_schema_version":31,"reader_ready":true,"query_ready":true}'
     exit 0
     ;;
   blast)
     printf '%s\n' '` + blastJSON + `'
+    exit 0
+    ;;
+  breaking-check)
+    printf '%s\n' '` + breakingJSON + `'
     exit 0
     ;;
   *)

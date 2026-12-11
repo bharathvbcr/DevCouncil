@@ -10,6 +10,7 @@ pub(crate) mod api_impact;
 pub(crate) mod ask;
 pub(crate) mod ast;
 pub(crate) mod blast;
+pub(crate) mod breaking_check;
 pub(crate) mod build;
 pub(crate) mod cache;
 pub(crate) mod claude;
@@ -140,6 +141,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::ShapeCheck(args) => shape_check::run(cli, args),
         Commands::LeanTcb(args) => lean_tcb::run(cli, args),
         Commands::ApiImpact(args) => api_impact::run(cli, args),
+        Commands::BreakingCheck(args) => breaking_check::run(cli, args),
         Commands::Html(args) => html::run(cli, args),
         Commands::Hook(args) => hook::run(cli, args),
         Commands::Logs(args) => logs::run(cli, args),

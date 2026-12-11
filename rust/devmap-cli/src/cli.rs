@@ -204,6 +204,7 @@ impl Cli {
             | Commands::Routes(commands::routes::Args { path, .. })
             | Commands::ShapeCheck(commands::shape_check::Args { path, .. })
             | Commands::ApiImpact(commands::api_impact::Args { path, .. })
+            | Commands::BreakingCheck(commands::breaking_check::Args { path, .. })
             | Commands::Paths(commands::paths::Args { path }) => path.clone(),
             // The positional is optional here so `run` can tell a spelled path
             // from the default and refuse one that names another repository
@@ -730,6 +731,10 @@ pub(crate) enum Commands {
     #[command(name = "api-impact")]
     ApiImpact(commands::api_impact::Args),
 
+    /// Evaluate breaking changes (symbol deltas, transitive callers, route contracts) over a git range.
+    #[command(name = "breaking-check")]
+    BreakingCheck(commands::breaking_check::Args),
+
     /// Audit Lean 4 (`.lean`) Trusted Computing Base (TCB) boundaries and soundness holes.
     #[command(name = "lean-tcb")]
     LeanTcb(commands::lean_tcb::Args),
@@ -1067,6 +1072,7 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
         | Commands::Routes(_)
         | Commands::ShapeCheck(_)
         | Commands::ApiImpact(_)
+        | Commands::BreakingCheck(_)
         | Commands::Claude(_)
         | Commands::Skills(_)
         | Commands::Agents(_)
