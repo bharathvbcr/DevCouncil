@@ -2,10 +2,14 @@ package prgate
 
 import (
 	"fmt"
+	"path"
 	"sort"
+	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 )
 
 // Blast error, degraded, and notice codes (fixed vocabulary).
@@ -39,6 +43,14 @@ const (
 //   - file_not_indexed, basis_mismatch, content_unavailable,
 //     beyond_end_of_file, or any unknown unavailable/unattributed kind -> Degraded.
 func QualifyBlast(blast *devmap.Blast, blastErr error, headSHA string) BlastQualification {
+	return QualifyBlastWithMap(blast, blastErr, headSHA, nil)
+}
+
+// QualifyBlastWithMap validates a DevMap blast result against headSHA, maps
+// ChangedFiles, Seeds, and Impacted symbols to deterministic DevMap subsystems
+// and architectural layers (using m when available, or directory/layer fallback
+// otherwise), and classifies completeness signals fail-closed.
+func QualifyBlastWithMap(blast *devmap.Blast, blastErr error, headSHA string, m *repomap.Map) BlastQualification {
 	q := BlastQualification{
 		AffectedTests: []string{},
 		Degraded:      []DegradedItem{},
@@ -101,6 +113,8 @@ func QualifyBlast(blast *devmap.Blast, blastErr error, headSHA string) BlastQual
 	q.SeedsCount = len(blast.Seeds)
 	q.ImpactedCount = len(blast.Impacted)
 	q.UnattributedCount = len(blast.Unattributed)
+
+	q.AffectedSubsystems, q.AffectedLayers = summarizeBlastSubsystems(blast, m)
 
 	seenTests := make(map[string]struct{}, len(blast.Tests))
 	for _, t := range blast.Tests {
@@ -192,4 +206,75 @@ func QualifyBlast(blast *devmap.Blast, blastErr error, headSHA string) BlastQual
 	q.Degraded = sortDegradedItems(q.Degraded)
 	q.Notices = sortNoticeItems(q.Notices)
 	return q
+}
+
+func summarizeBlastSubsystems(blast *devmap.Blast, m *repomap.Map) ([]SubsystemBlast, []string) {
+	bySub := map[string]*SubsystemBlast{}
+	layers := map[string]struct{}{}
+
+	resolve := func(p string) (subsystem, layer string) {
+		if p == "" {
+			return "", ""
+		}
+		if policy.SecretPathSpelling(p) {
+			return policy.WithheldSecretPath, "secret"
+		}
+		if m != nil {
+			if area, l, ok := m.SubsystemForPath(p); ok && area != "" {
+				return area, l
+			}
+		}
+		dir := path.Dir(strings.TrimPrefix(strings.ReplaceAll(p, "\\", "/"), "./"))
+		if dir == "" || dir == "." {
+			dir = "."
+		}
+		return dir, repomap.InferLayer(dir)
+	}
+
+	entry := func(p string) *SubsystemBlast {
+		sub, layer := resolve(p)
+		if sub == "" {
+			return nil
+		}
+		e, ok := bySub[sub]
+		if !ok {
+			e = &SubsystemBlast{Subsystem: sub, Layer: layer}
+			bySub[sub] = e
+		}
+		if layer != "" {
+			layers[layer] = struct{}{}
+		}
+		return e
+	}
+
+	for _, f := range blast.ChangedFiles {
+		if e := entry(f.Path); e != nil {
+			e.ChangedFiles++
+		}
+	}
+	for _, s := range blast.Seeds {
+		if e := entry(s.FilePath); e != nil {
+			e.Seeds++
+		}
+	}
+	for _, imp := range blast.Impacted {
+		if e := entry(imp.FilePath); e != nil {
+			e.Impacted++
+		}
+	}
+
+	subsystems := make([]SubsystemBlast, 0, len(bySub))
+	for _, e := range bySub {
+		subsystems = append(subsystems, *e)
+	}
+	sort.Slice(subsystems, func(i, j int) bool {
+		return subsystems[i].Subsystem < subsystems[j].Subsystem
+	})
+
+	layerList := make([]string, 0, len(layers))
+	for l := range layers {
+		layerList = append(layerList, l)
+	}
+	sort.Strings(layerList)
+	return subsystems, layerList
 }

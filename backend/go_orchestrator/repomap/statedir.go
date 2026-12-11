@@ -29,6 +29,8 @@ const (
 	LegacyStateDir = ".devcouncil"
 	// CodeGraphRelPath is the symbol-level graph, relative to the state dir.
 	CodeGraphRelPath = "graph/code_graph.json"
+	// RepoMapRelPath is the authoritative subsystem manifest, relative to the state dir.
+	RepoMapRelPath = "graph/repo_map.json"
 )
 
 // ResolveStateDir is the precedence itself, with the environment value and the
@@ -67,4 +69,9 @@ func StateDir(root string) string {
 // CodeGraphPath is where DevMap writes root's code graph.
 func CodeGraphPath(root string) string {
 	return filepath.Join(StateDir(root), filepath.FromSlash(CodeGraphRelPath))
+}
+
+// RepoMapPath is where DevMap writes root's authoritative subsystem manifest.
+func RepoMapPath(root string) string {
+	return filepath.Join(StateDir(root), filepath.FromSlash(RepoMapRelPath))
 }

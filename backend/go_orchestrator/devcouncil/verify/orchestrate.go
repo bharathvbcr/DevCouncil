@@ -1175,6 +1175,14 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 			readOnlyOracles = append(readOnlyOracles, pf.Path)
 		}
 	}
+	var devMapCone *DevMapConeEvidence
+	if HasDevMapIndex(root) || devMapEnvOverride().Path != "" {
+		dm := DevMapClient(root)
+		if dm != nil {
+			defer dm.Close()
+		}
+		devMapCone = CollectDevMapCone(ctx, dm, root, state.Changed, task.PlannedFiles, "")
+	}
 	in := Input{
 		Requirements:    linked,
 		RequirementsErr: linkedErr,
@@ -1183,6 +1191,7 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 		Task:            task,
 		Sandbox:         resolvedSandbox,
 		OraclePaths:     readOnlyOracles,
+		DevMapCone:      devMapCone,
 		GateMode:        gate.Mode,
 		GateOrigin:      gate.Origin,
 		GateConfigPath:  gate.ConfigPath,

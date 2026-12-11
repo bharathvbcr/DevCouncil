@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/stopgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 )
 
 // ToolBehaviour is (readOnly, destructive, idempotent, openWorld).
@@ -62,13 +63,36 @@ type Registry struct {
 // NewRegistry builds the MCP registry. Store/Gate may be nil when the project
 // is not initialized; tools then fail closed with not_initialized.
 func NewRegistry(root string, storeClient *store.Client, g *gate.Gate) *Registry {
-	lease := &LeaseService{Store: storeClient, Root: root}
-	return &Registry{
+	reg := &Registry{
 		Root:  root,
 		Store: storeClient,
 		Gate:  g,
-		Lease: lease,
 	}
+	reg.Lease = &LeaseService{
+		Store:         storeClient,
+		Root:          root,
+		AreasProvider: reg.SubsystemAreas,
+	}
+	return reg
+}
+
+// SubsystemAreas returns the repository's DevMap subsystem areas from the
+// active write gate's unified repomap (or loaded from disk when no gate map is
+// attached), giving orchestration and write gating one authoritative view.
+func (r *Registry) SubsystemAreas() []repomap.AreaSummary {
+	if g, err := r.CurrentGate(); err == nil && g != nil {
+		if m, ok := g.Subsystems.(*repomap.Map); ok && m != nil {
+			return m.Areas()
+		}
+	}
+	if r.Root == "" {
+		return nil
+	}
+	m, err := repomap.LoadForRoot(r.Root)
+	if err != nil || m == nil {
+		return nil
+	}
+	return m.Areas()
 }
 
 // Specs returns every advertised tool. tools/list is generated from this so

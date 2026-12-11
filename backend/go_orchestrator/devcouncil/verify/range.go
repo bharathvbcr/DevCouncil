@@ -8,7 +8,9 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gating"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
@@ -59,6 +61,7 @@ const (
 	DegradedSensitivePathChanged    = "sensitive_path_changed"
 	DegradedStubASTFallback         = "stub_ast_degraded"
 	DegradedBinarySecretScanSkipped = "binary_secret_scan_skipped"
+	DegradedDevMapConeIncomplete    = "devmap_cone_incomplete"
 )
 
 // RangeDegraded is one structured degradation observed during range verification.
@@ -97,6 +100,9 @@ type RangeInput struct {
 	GitErr       error
 	Rigor        *dcverify.Client
 	CoveragePath string
+	DevMap       *devmap.Client
+	PlannedFiles []dc.PlannedFile
+	DevMapCone   *DevMapConeEvidence
 }
 
 // RangeResult is the deterministic outcome of verifying a commit range.
@@ -572,6 +578,10 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 			}
 			binaryPlanned = binaryPlanned[:maxToolStateBinaryPaths]
 		}
+		devMapCone := in.DevMapCone
+		if devMapCone == nil && in.DevMap != nil {
+			devMapCone = CollectDevMapCone(ctx, in.DevMap, in.Root, in.State.Changed, in.PlannedFiles, in.BaseSHA)
+		}
 		inner := Input{
 			Root:         in.Root,
 			GateMode:     mode,
@@ -581,6 +591,18 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 			DiffEmpty:    in.State.Empty,
 			Rigor:        in.Rigor,
 			CoveragePath: in.CoveragePath,
+			DevMapCone:   devMapCone,
+		}
+		if inner.DevMapCone != nil {
+			cone := VerifyDevMapCone(taskID, *inner.DevMapCone)
+			gaps = append(gaps, cone.Gaps...)
+			meta.DegradedReasons = append(meta.DegradedReasons, cone.DegradedReasons...)
+			for _, reason := range cone.DegradedReasons {
+				res.Degraded = append(res.Degraded, RangeDegraded{
+					Code:   DegradedDevMapConeIncomplete,
+					Detail: reason,
+				})
+			}
 		}
 		rigor := runDiffRigorGates(ctx, inner, taskID, binaryPlanned)
 		gaps = append(gaps, rigor.gaps...)
