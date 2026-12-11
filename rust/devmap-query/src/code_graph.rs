@@ -798,6 +798,24 @@ fn graph_core(
     let mut ordered: Vec<&Extraction> = extractions.iter().collect();
     ordered.sort_by(|left, right| left.file_path.cmp(&right.file_path));
 
+    let file_paths: BTreeSet<&str> = ordered.iter().map(|ext| ext.file_path.as_str()).collect();
+    let manifest_roots = repo_root
+        .map(|root| {
+            crate::inventory::discover_manifest_roots_for_files(
+                Path::new(root),
+                file_paths.iter().copied(),
+            )
+        })
+        .unwrap_or_default();
+    let hierarchy = crate::hierarchy::build_hierarchy(
+        &file_paths,
+        edges,
+        &[],
+        &manifest_roots,
+        repo_root.is_some(),
+        None,
+    );
+
     let mut nodes: Vec<Value> = Vec::new();
     let mut node_index: BTreeMap<String, (u32, &'static str)> = BTreeMap::new();
 
@@ -816,6 +834,15 @@ fn graph_core(
             provenance.files_without_readable_source += 1;
         }
         let area = file_area(&ext.file_path);
+        let file_hierarchy = hierarchy.resolve_file(&ext.file_path);
+        let hierarchy_path_val = Value::Array(
+            file_hierarchy
+                .hierarchy_path
+                .iter()
+                .map(|part| Value::String(part.clone()))
+                .collect(),
+        );
+        let layer_val = Value::String(file_hierarchy.layer.clone());
         let community = communities
             .get(ext.file_path.as_str())
             .copied()
@@ -898,6 +925,8 @@ fn graph_core(
                     extras.insert("liveness_reason".to_string(), Value::String(why));
                 }
             }
+            extras.insert("hierarchy_path".to_string(), hierarchy_path_val.clone());
+            extras.insert("layer".to_string(), layer_val.clone());
 
             let kind = node_kind_label(symbol.kind);
             node_index.insert(symbol.qualified_name.clone(), (line, kind));
@@ -988,6 +1017,9 @@ fn graph_core(
                     ),
                 );
             }
+
+            extras.insert("hierarchy_path".to_string(), hierarchy_path_val.clone());
+            extras.insert("layer".to_string(), layer_val.clone());
 
             let kind = node_kind_label(SymbolKind::Route);
             node_index.insert(id.clone(), (line, kind));

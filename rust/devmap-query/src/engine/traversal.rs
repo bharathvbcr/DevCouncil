@@ -611,6 +611,7 @@ fn pack_radius(
         unmatched_targets,
         layers: budget_take(layers, band_budget, blast_layer_tokens),
         total_impacted,
+        architectural_layers: Vec::new(),
     }
 }
 
