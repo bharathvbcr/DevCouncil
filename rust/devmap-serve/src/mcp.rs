@@ -1271,6 +1271,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("devmap_workspace_search", "workspace_search"),
     ("devmap_workspace_links", "workspace_links"),
     ("devmap_federate_impact", "federate_impact"),
+    ("devmap_semantic_conflicts", "semantic_conflicts"),
 ];
 
 /// The declared tool names, in published order.
@@ -1995,6 +1996,26 @@ writes nothing.",
                 "additionalProperties": false
             }),
         ),
+        "semantic_conflicts" => (
+            "Compare two git branches/revisions or worktree directory paths for semantic conflicts against the shared base CSR graph. Intersects `--unified=0` diff hunks with innermost indexed symbol spans (falling back to file-wide marking only for deleted files or hunks outside indexed symbol spans) and checks direct symbol overlaps plus 1-hop caller/callee adjacency. Returns symbol-level diagnostics (`direct_symbols` and `caller_callee_links`) aligned with GitPulse's semantic radar, or a degraded report with `csr_graph_available: false` when the CSR sidecar is absent.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "target_a": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "First branch/revision name or worktree directory path."},
+                    "target_b": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Second branch/revision name or worktree directory path."},
+                    "base_ref": {"type": "string", "maxLength": 4096,
+                        "description": "Optional base commit or ref to diff against (defaults to the indexed generation's HEAD SHA)."},
+                    "limit": {"type": "integer", "minimum": 1,
+                        "maximum": devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT,
+                        "default": devmap_query::DEFAULT_SEMANTIC_CONFLICTS_LIMIT,
+                        "description": "Maximum symbol diagnostic entries returned per category."}
+                },
+                "required": ["target_a", "target_b"],
+                "additionalProperties": false
+            }),
+        ),
         "literals" => (
             "Where a string constant is written. Matches the literal text, not a symbol name. \
 By default the value contains the query anywhere, so sky-time matches --sky-time and session. \
@@ -2636,6 +2657,31 @@ Candidate list to verify, not a delete list.",
             },
             "required": ["links", "shown", "total", "truncated", "registry_root",
                          "root_confinement", "unavailable", "complete"],
+            "additionalProperties": true
+        }),
+        "semantic_conflicts" => json!({
+            "type": "object",
+            "properties": {
+                "target_a": {"type": "string"},
+                "target_b": {"type": "string"},
+                "base_head_sha": {"type": ["string", "null"]},
+                "csr_graph_available": {"type": "boolean"},
+                "csr_generation": {"type": ["integer", "null"]},
+                "degraded_reason": {"type": ["string", "null"]},
+                "has_conflicts": {"type": "boolean"},
+                "relation": {"type": ["string", "null"]},
+                "direct_dirty_node_overlap": {"type": "integer"},
+                "caller_callee_linked_nodes": {"type": "integer"},
+                "direct_symbols": {"type": "array"},
+                "caller_callee_links": {"type": "array"},
+                "diagnostics_truncated": {"type": "boolean"},
+                "truncated": {"type": "boolean"}
+            },
+            "required": [
+                "target_a", "target_b", "csr_graph_available", "has_conflicts",
+                "direct_dirty_node_overlap", "caller_callee_linked_nodes",
+                "direct_symbols", "caller_callee_links", "diagnostics_truncated", "truncated"
+            ],
             "additionalProperties": true
         }),
         "federate_impact" => json!({
@@ -6079,5 +6125,214 @@ mod cache_open_stat_and_poison_tests {
         let after_mid = slot.get().expect("fresh store after recover_from_poison");
         assert!(!Arc::ptr_eq(&before_mid, &after_mid));
         assert!(!after_mid.is_poisoned());
+    }
+
+    #[tokio::test]
+    async fn devmap_semantic_conflicts_tool_advertised_and_detects_branch_and_worktree_conflicts() {
+        let scratch_dir = scratch("mcp-semantic-conflicts");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+
+        let callee_src = "\
+pub fn helper() -> i32 {
+    1
+}
+
+pub fn unrelated() -> i32 {
+    99
+}
+";
+        let caller_src = "\
+use crate::callee::helper;
+
+pub fn entry() -> i32 {
+    helper() + 1
+}
+";
+        std::fs::write(repo.join("src/callee.rs"), callee_src).unwrap();
+        std::fs::write(repo.join("src/caller.rs"), caller_src).unwrap();
+
+        let run_git = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        let head = run_git(&repo, &["rev-parse", "HEAD"]);
+
+        let db_path = repo.join(".devcouncil/devmap/index.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        {
+            let store = Store::open(&db_path).unwrap();
+            store.bind_repo_root(&repo).unwrap();
+            let exts = vec![
+                devmap_extract::extract_file("src/callee.rs", callee_src),
+                devmap_extract::extract_file("src/caller.rs", caller_src),
+            ];
+            let mut resolver = devmap_resolve::Resolver::new();
+            resolver.index_extractions(&exts);
+            let res = resolver.resolve_all(&exts).unwrap();
+            let analysis = devmap_analyze::analyze(&exts, &res);
+            store
+                .save_generation_with_metadata(
+                    &exts,
+                    &res,
+                    &analysis,
+                    devmap_store::GenerationWriteOpts::default(),
+                    &head,
+                )
+                .unwrap();
+            let _ = store.write_latest_csr_sidecar().unwrap();
+        }
+
+        // Branch pair
+        run_git(&repo, &["checkout", "-b", "branch-a"]);
+        std::fs::write(
+            repo.join("src/callee.rs"),
+            callee_src.replace("1\n}", "10\n}"),
+        )
+        .unwrap();
+        run_git(&repo, &["commit", "-am", "edit helper"]);
+
+        run_git(&repo, &["checkout", "main"]);
+        run_git(&repo, &["checkout", "-b", "branch-b"]);
+        std::fs::write(
+            repo.join("src/caller.rs"),
+            caller_src.replace("helper() + 1", "helper() + 2"),
+        )
+        .unwrap();
+        run_git(&repo, &["commit", "-am", "edit entry"]);
+        run_git(&repo, &["checkout", "main"]);
+
+        // Worktree pair
+        let wt_a = root.join("wt-a");
+        let wt_b = root.join("wt-b");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "wt-a-br",
+                wt_a.to_str().unwrap(),
+                "main",
+            ],
+        );
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "wt-b-br",
+                wt_b.to_str().unwrap(),
+                "main",
+            ],
+        );
+        std::fs::write(
+            wt_a.join("src/callee.rs"),
+            callee_src.replace("1\n}", "11\n}"),
+        )
+        .unwrap();
+        std::fs::write(
+            wt_b.join("src/caller.rs"),
+            caller_src.replace("helper() + 1", "helper() + 3"),
+        )
+        .unwrap();
+
+        let slot = Arc::new(StoreSlot::new(&db_path));
+
+        // 1. tools/list advertises devmap_semantic_conflicts
+        let list_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+        })
+        .to_string();
+        let list_reply = handle_line(&slot, &list_frame).await.expect("list reply");
+        let tools = list_reply["result"]["tools"]
+            .as_array()
+            .expect("tools array");
+        assert!(
+            tools
+                .iter()
+                .any(|t| t["name"] == json!("devmap_semantic_conflicts")),
+            "devmap_semantic_conflicts must be listed in tools/list"
+        );
+
+        // 2. tools/call for branch pair
+        let branch_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_semantic_conflicts",
+                "arguments": {
+                    "target_a": "branch-a",
+                    "target_b": "branch-b",
+                    "base_ref": "main"
+                }
+            }
+        })
+        .to_string();
+        let branch_reply = handle_line(&slot, &branch_frame)
+            .await
+            .expect("branch reply");
+        assert_eq!(
+            branch_reply["result"]["isError"],
+            json!(false),
+            "branch call failed: {branch_reply}"
+        );
+        let sc = &branch_reply["result"]["structuredContent"];
+        assert_eq!(sc["csr_graph_available"], json!(true));
+        assert!(
+            sc["caller_callee_linked_nodes"].as_u64().unwrap_or(0) >= 1,
+            "expected caller/callee conflict for branch pair: {sc}"
+        );
+
+        // 3. tools/call for worktree pair
+        let wt_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_semantic_conflicts",
+                "arguments": {
+                    "target_a": wt_a.to_str().unwrap(),
+                    "target_b": wt_b.to_str().unwrap()
+                }
+            }
+        })
+        .to_string();
+        let wt_reply = handle_line(&slot, &wt_frame).await.expect("wt reply");
+        assert_eq!(
+            wt_reply["result"]["isError"],
+            json!(false),
+            "worktree call failed: {wt_reply}"
+        );
+        let wt_sc = &wt_reply["result"]["structuredContent"];
+        assert_eq!(wt_sc["csr_graph_available"], json!(true));
+        assert!(
+            wt_sc["caller_callee_linked_nodes"].as_u64().unwrap_or(0) >= 1,
+            "expected caller/callee conflict for worktree pair: {wt_sc}"
+        );
     }
 }
