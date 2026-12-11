@@ -253,27 +253,6 @@ fn relative_qualname(symbol: &ExtractedSymbol, file_path: &str) -> String {
         .unwrap_or_else(|| symbol.name.clone())
 }
 
-/// File path to community name, smallest name winning a tie.
-///
-/// `CommunityReport::members` is derived from clustering and a file can appear
-/// in more than one report; picking by sorted name rather than by iteration
-/// order is what keeps two cold builds byte-identical.
-fn community_by_file(analysis: &AnalysisSummary) -> BTreeMap<&str, &str> {
-    let mut ordered: Vec<&_> = analysis.communities.iter().collect();
-    ordered.sort_by(|left, right| {
-        left.name
-            .cmp(&right.name)
-            .then_with(|| left.community_id.cmp(&right.community_id))
-    });
-    let mut by_file: BTreeMap<&str, &str> = BTreeMap::new();
-    for community in ordered {
-        for member in &community.members {
-            by_file.entry(member.as_str()).or_insert(&community.name);
-        }
-    }
-    by_file
-}
-
 /// Files nothing imports, that wiring does not explain.
 ///
 /// Python's `file_liveness` answers this by discounting test-only importers, so
@@ -793,7 +772,28 @@ fn graph_core(
     let coverage = devmap_analyze::extraction_coverage(extractions);
     provenance.regex_fallback_files = coverage.pattern_recovered_files;
     provenance.parse_failed_files = coverage.parse_failed_files;
-    let communities = community_by_file(analysis);
+    let dendrogram = crate::hierarchy::LouvainDendrogram::from_communities(&analysis.communities);
+    let owned_file_paths: BTreeSet<String> = extractions
+        .iter()
+        .map(|ext| ext.file_path.clone())
+        .collect();
+    let manifest_paths = crate::hierarchy::discover_manifest_paths_for_files(
+        &owned_file_paths,
+        repo_root.map(Path::new),
+        None,
+    );
+    let containment_tree =
+        crate::hierarchy::ContainmentTree::build(&owned_file_paths, &manifest_paths);
+    let initial_areas: BTreeSet<String> = owned_file_paths
+        .iter()
+        .map(|path| file_area(path))
+        .collect();
+    let architectural_layers = crate::hierarchy::ArchitecturalLayers::compute(
+        &initial_areas,
+        edges
+            .iter()
+            .map(|edge| (edge.source_file.as_str(), edge.target_file.as_str())),
+    );
 
     let mut ordered: Vec<&Extraction> = extractions.iter().collect();
     ordered.sort_by(|left, right| left.file_path.cmp(&right.file_path));
@@ -816,10 +816,10 @@ fn graph_core(
             provenance.files_without_readable_source += 1;
         }
         let area = file_area(&ext.file_path);
-        let community = communities
-            .get(ext.file_path.as_str())
-            .copied()
-            .unwrap_or_default();
+        let community = dendrogram.leaf_name_for_file(&ext.file_path);
+        let louvain_path = dendrogram.path_for_file(&ext.file_path);
+        let containment_path = containment_tree.containment_path_for_file(&ext.file_path);
+        let layer_info = architectural_layers.assignment_for_area(&area);
         // Published on the file node so the picture can say what the lists
         // already say. Every isolated config file becomes its own singleton
         // community and is drawn as an unexplained lone dot; a reader who has
@@ -898,6 +898,12 @@ fn graph_core(
                     extras.insert("liveness_reason".to_string(), Value::String(why));
                 }
             }
+
+            extras.insert("containment_path".to_string(), json!(containment_path));
+            extras.insert("louvain_path".to_string(), json!(louvain_path));
+            extras.insert("layer".to_string(), Value::String(layer_info.layer.clone()));
+            extras.insert("layer_rank".to_string(), json!(layer_info.layer_rank));
+            extras.insert("in_cycle".to_string(), Value::Bool(layer_info.in_cycle));
 
             let kind = node_kind_label(symbol.kind);
             node_index.insert(symbol.qualified_name.clone(), (line, kind));
@@ -988,6 +994,12 @@ fn graph_core(
                     ),
                 );
             }
+
+            extras.insert("containment_path".to_string(), json!(containment_path));
+            extras.insert("louvain_path".to_string(), json!(louvain_path));
+            extras.insert("layer".to_string(), Value::String(layer_info.layer.clone()));
+            extras.insert("layer_rank".to_string(), json!(layer_info.layer_rank));
+            extras.insert("in_cycle".to_string(), Value::Bool(layer_info.in_cycle));
 
             let kind = node_kind_label(SymbolKind::Route);
             node_index.insert(id.clone(), (line, kind));
@@ -2339,6 +2351,7 @@ mod tests {
                 name: "beta".to_string(),
                 members: (0..20).map(|i| format!("mod{i:03}.py")).collect(),
                 cohesion_score: 0.5,
+                ..Default::default()
             },
             // Overlapping membership: the winner must be chosen by sorted name,
             // not by iteration order.
@@ -2347,6 +2360,7 @@ mod tests {
                 name: "alpha".to_string(),
                 members: (0..40).map(|i| format!("mod{i:03}.py")).collect(),
                 cohesion_score: 0.5,
+                ..Default::default()
             },
         ];
         let summary = analysis(Vec::new(), communities);

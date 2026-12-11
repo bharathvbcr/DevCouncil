@@ -611,6 +611,7 @@ fn pack_radius(
         unmatched_targets,
         layers: budget_take(layers, band_budget, blast_layer_tokens),
         total_impacted,
+        architectural_layers: Vec::new(),
     }
 }
 
@@ -765,6 +766,91 @@ pub(super) fn blast_radius_from_edges(
     );
     radius.layers.walk_incomplete = walk_incomplete;
     radius
+}
+
+/// Group reached symbols from a [`BlastRadius`] into deterministic
+/// SCC-condensed architectural layers derived from the generation's file
+/// dependency graph, bounded by `remaining_budget`.
+pub(super) fn architectural_layers_for_blast(
+    index: &devmap_store::GenerationEdges,
+    blast_radius: &BlastRadius,
+    remaining_budget: u32,
+) -> Vec<crate::model::ArchitecturalLayerImpact> {
+    let mut reached_symbols: BTreeSet<&str> = BTreeSet::new();
+    for band in &blast_radius.layers.items {
+        for symbol in &band.nodes {
+            reached_symbols.insert(symbol.as_str());
+        }
+    }
+    if reached_symbols.is_empty() {
+        return Vec::new();
+    }
+
+    let mut initial_areas: BTreeSet<String> = BTreeSet::new();
+    for seed in &blast_radius.seeds {
+        let file = seed.split("::").next().unwrap_or(seed.as_str());
+        initial_areas.insert(crate::artifacts::file_area(file));
+    }
+    for &symbol in &reached_symbols {
+        let file = symbol.split("::").next().unwrap_or(symbol);
+        initial_areas.insert(crate::artifacts::file_area(file));
+    }
+
+    let arch_layers = crate::hierarchy::ArchitecturalLayers::compute(
+        &initial_areas,
+        (0..index.len() as u32).map(|id| (index.source_file(id), index.target_file(id))),
+    );
+
+    // Group reached symbols by (layer_rank, layer_name).
+    type LayerGroupBucket = (bool, BTreeSet<String>, BTreeSet<String>);
+    let mut grouped: BTreeMap<(usize, String), LayerGroupBucket> = BTreeMap::new();
+    for &symbol in &reached_symbols {
+        let file = symbol.split("::").next().unwrap_or(symbol);
+        let area = crate::artifacts::file_area(file);
+        let assignment = arch_layers.assignment_for_area(&area);
+        let entry = grouped
+            .entry((assignment.layer_rank, assignment.layer))
+            .or_insert_with(|| (false, BTreeSet::new(), BTreeSet::new()));
+        entry.0 |= assignment.in_cycle;
+        entry.1.insert(area);
+        entry.2.insert(symbol.to_string());
+    }
+
+    let bytes_per_token = super::BYTES_PER_TOKEN as usize;
+    let mut spent = 0u32;
+    let mut out = Vec::with_capacity(grouped.len());
+    for ((layer_rank, layer), (in_cycle, areas, symbols)) in grouped {
+        let node_count = u32::try_from(symbols.len()).unwrap_or(u32::MAX);
+        let header_cost = ((layer.len() + areas.iter().map(String::len).sum::<usize>())
+            / bytes_per_token) as u32
+            + 4;
+        if spent.saturating_add(header_cost) > remaining_budget && !out.is_empty() {
+            break;
+        }
+        spent = spent.saturating_add(header_cost);
+
+        let mut sampled_nodes = Vec::new();
+        for sym in symbols.into_iter().take(BLAST_LAYER_NODE_SAMPLE) {
+            let sym_cost = (sym.len() / bytes_per_token) as u32 + 2;
+            if spent.saturating_add(sym_cost) > remaining_budget {
+                break;
+            }
+            spent = spent.saturating_add(sym_cost);
+            sampled_nodes.push(sym);
+        }
+        let nodes_omitted =
+            node_count.saturating_sub(u32::try_from(sampled_nodes.len()).unwrap_or(u32::MAX));
+        out.push(crate::model::ArchitecturalLayerImpact {
+            layer,
+            layer_rank,
+            in_cycle,
+            areas: areas.into_iter().collect(),
+            nodes: sampled_nodes,
+            node_count,
+            nodes_omitted,
+        });
+    }
+    out
 }
 
 #[cfg(test)]

@@ -349,6 +349,25 @@ pub fn build_payload(graph: &Value, options: &VizOptions) -> Value {
                 .and_then(|extras| extras.get("liveness_reason"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            let containment_path = extras
+                .and_then(|extras| extras.get("containment_path"))
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            let louvain_path = extras
+                .and_then(|extras| extras.get("louvain_path"))
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            let layer = extras
+                .and_then(|extras| extras.get("layer"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let layer_rank = extras
+                .and_then(|extras| extras.get("layer_rank"))
+                .and_then(Value::as_u64);
+            let in_cycle = extras
+                .and_then(|extras| extras.get("in_cycle"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             json!({
                 "id": id,
                 "name": node.get("name").and_then(Value::as_str).unwrap_or(id),
@@ -356,6 +375,11 @@ pub fn build_payload(graph: &Value, options: &VizOptions) -> Value {
                 "path": path,
                 "area": node.get("area").and_then(Value::as_str).unwrap_or(""),
                 "community": node.get("community").and_then(Value::as_str).unwrap_or(""),
+                "containment_path": containment_path,
+                "louvain_path": louvain_path,
+                "layer": layer,
+                "layer_rank": layer_rank,
+                "in_cycle": in_cycle,
                 "language": node.get("language").and_then(Value::as_str).unwrap_or(""),
                 "liveness": liveness,
                 "liveness_reason": liveness_reason,
@@ -393,13 +417,19 @@ pub fn build_payload(graph: &Value, options: &VizOptions) -> Value {
         .collect();
 
     let mut communities: Map<String, Value> = Map::new();
+    let mut layers: Map<String, Value> = Map::new();
     for node in &nodes {
         if let Some(name) = node.get("community").and_then(Value::as_str) {
-            if name.is_empty() {
-                continue;
+            if !name.is_empty() {
+                let entry = communities.entry(name.to_string()).or_insert(json!(0));
+                *entry = json!(entry.as_u64().unwrap_or(0) + 1);
             }
-            let entry = communities.entry(name.to_string()).or_insert(json!(0));
-            *entry = json!(entry.as_u64().unwrap_or(0) + 1);
+        }
+        if let Some(layer_name) = node.get("layer").and_then(Value::as_str) {
+            if !layer_name.is_empty() {
+                let entry = layers.entry(layer_name.to_string()).or_insert(json!(0));
+                *entry = json!(entry.as_u64().unwrap_or(0) + 1);
+            }
         }
     }
 
@@ -419,6 +449,7 @@ pub fn build_payload(graph: &Value, options: &VizOptions) -> Value {
             "max_nodes": options.max_nodes,
         },
         "communities": communities,
+        "layers": layers,
         "unresolved_handoffs": unresolved.listed,
         "unresolved_handoffs_total": unresolved.total,
         "unresolved_handoffs_by_subsystem": unresolved.by_subsystem,

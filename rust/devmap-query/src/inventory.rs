@@ -117,6 +117,11 @@ const SKIP_DIR_ANY_DEPTH: &[&str] = &["target", "node_modules", "vendor", "__pyc
 /// root.
 const SKIP_DIR_TOP_LEVEL: &[&str] = &["dist", "build", "out"];
 
+/// Marker basenames that anchor package/crate containment boundaries anywhere
+/// in the repository tree.
+pub const CONTAINMENT_MANIFEST_NAMES: &[&str] =
+    &["Cargo.toml", "go.mod", "package.json", "pyproject.toml"];
+
 /// Marker basenames the walk records wherever it finds them.
 ///
 /// A nested one is real evidence: this repository's `Cargo.toml` is at
@@ -199,6 +204,10 @@ pub struct RepoInventory {
     pub files_total: Option<usize>,
     /// Total failures; `unreadable` is a bounded sample of this many failures.
     pub unreadable_count: usize,
+    /// Normalized repo-relative paths of discovered build manifests
+    /// (`Cargo.toml`, `go.mod`, `package.json`, `pyproject.toml`) for
+    /// deterministic containment hierarchy construction.
+    pub manifest_paths: BTreeSet<String>,
 }
 
 impl RepoInventory {
@@ -225,6 +234,7 @@ impl RepoInventory {
 struct Markers {
     top_level: BTreeSet<String>,
     nested: BTreeSet<String>,
+    manifest_paths: BTreeSet<String>,
     has_python_test: bool,
     truncated: bool,
     directories_visited: usize,
@@ -258,6 +268,16 @@ impl Markers {
         }
         if NESTED_MARKERS.contains(&name) {
             self.nested.insert(name.to_string());
+        }
+        if CONTAINMENT_MANIFEST_NAMES.contains(&name) {
+            let normalized = relative
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_string();
+            if !normalized.is_empty() {
+                self.manifest_paths.insert(normalized);
+            }
         }
         if !self.has_python_test && name.ends_with(".py") {
             self.has_python_test = devmap_extract::languages::is_test_path_with_fixtures(
@@ -752,6 +772,7 @@ pub fn scan(root: &Path) -> RepoInventory {
         entries_examined: markers.entries_examined,
         files_total: markers.files_total,
         unreadable_count,
+        manifest_paths: markers.manifest_paths,
     }
 }
 

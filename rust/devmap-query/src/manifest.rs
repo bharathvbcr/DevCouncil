@@ -211,7 +211,18 @@ fn lean_manifest(
     entry_roots.truncate(ENTRY_ROOT_CAP);
     important_files.truncate(IMPORTANT_FILE_CAP);
 
-    let mut sorted_comms = analysis.communities.clone();
+    let leaf_level = analysis
+        .communities
+        .iter()
+        .map(|c| c.level)
+        .min()
+        .unwrap_or(0);
+    let mut sorted_comms: Vec<CommunityReport> = analysis
+        .communities
+        .iter()
+        .filter(|c| c.level == leaf_level)
+        .cloned()
+        .collect();
     sorted_comms.sort_by(|a, b| {
         b.members
             .len()
@@ -269,6 +280,30 @@ fn consumer_manifest_json(
     inventory: &crate::inventory::RepoInventory,
     inventory_capped_from: Option<usize>,
 ) -> String {
+    let owned_file_paths: BTreeSet<String> = extractions
+        .iter()
+        .map(|ext| ext.file_path.clone())
+        .collect();
+    let manifest_paths = crate::hierarchy::discover_manifest_paths_for_files(
+        &owned_file_paths,
+        None,
+        Some(&inventory.manifest_paths),
+    );
+    let containment_tree =
+        crate::hierarchy::ContainmentTree::build(&owned_file_paths, &manifest_paths);
+    let initial_areas: BTreeSet<String> = owned_file_paths
+        .iter()
+        .map(|path| file_area(path))
+        .collect();
+    let architectural_layers = crate::hierarchy::ArchitecturalLayers::compute(
+        &initial_areas,
+        edges
+            .iter()
+            .map(|edge| (edge.source_file.as_str(), edge.target_file.as_str())),
+    );
+    let louvain_dendrogram =
+        crate::hierarchy::LouvainDendrogram::from_communities(&analysis.communities);
+
     let mut languages: BTreeSet<String> = BTreeSet::new();
     // Frameworks, from the routes that prove them.
     //
@@ -305,11 +340,18 @@ fn consumer_manifest_json(
         // (which reads `summary` off *subsystems*, a different structure that
         // keeps its own). A field that always holds the same empty value is
         // bytes in a file agents are told to open, and nothing else.
+        let area = file_area(&ext.file_path);
+        let containment_path = containment_tree.containment_path_for_file(&ext.file_path);
+        let layer_info = architectural_layers.assignment_for_area(&area);
         files.push(json!({
             "path": ext.file_path,
-            "area": file_area(&ext.file_path),
+            "area": area,
             "kind": file_kind(&ext.file_path, lang),
             "language": lang,
+            "containment_path": containment_path,
+            "layer": layer_info.layer,
+            "layer_rank": layer_info.layer_rank,
+            "in_cycle": layer_info.in_cycle,
         }));
     }
     files.sort_by(|left, right| {
@@ -465,6 +507,8 @@ fn consumer_manifest_json(
             let (buckets, bucket_counts) = role_buckets(&area_files, &lowered_paths);
             role_files_shown += buckets.values().map(Vec::len).sum::<usize>();
             role_files_total += bucket_counts.values().sum::<usize>();
+            let containment = containment_tree.node(area);
+            let layer_info = architectural_layers.assignment_for_area(area);
             json!({
                 "area": area,
                 "summary": subsystem_summary(area, &area_files, &bucket_counts, extractions),
@@ -478,15 +522,58 @@ fn consumer_manifest_json(
                 // subsystem has four tests" to every consumer that does not
                 // know about the cap.
                 "role_file_counts": bucket_counts,
+                "parent_area": containment.and_then(|c| c.parent_area.clone()),
+                "child_areas": containment.map(|c| c.child_areas.clone()).unwrap_or_default(),
+                "containment_path": containment
+                    .map(|c| c.containment_path.clone())
+                    .unwrap_or_else(|| crate::hierarchy::area_ancestry(area)),
+                "kind": containment.map(|c| c.kind.as_str()).unwrap_or("module"),
+                "manifest": containment.and_then(|c| c.manifest.clone()),
+                "layer": layer_info.layer,
+                "layer_rank": layer_info.layer_rank,
+                "in_cycle": layer_info.in_cycle,
+                "scc_id": layer_info.scc_id,
             })
         })
         .collect();
+    let containment_tree_json: Vec<Value> = containment_tree
+        .nodes
+        .values()
+        .map(|node| {
+            let layer_info = architectural_layers.assignment_for_area(&node.area);
+            json!({
+                "area": node.area,
+                "kind": node.kind,
+                "parent_area": node.parent_area,
+                "child_areas": node.child_areas,
+                "containment_path": node.containment_path,
+                "manifest": node.manifest,
+                "file_count": node.file_count,
+                "layer": layer_info.layer,
+                "layer_rank": layer_info.layer_rank,
+                "in_cycle": layer_info.in_cycle,
+                "scc_id": layer_info.scc_id,
+            })
+        })
+        .collect();
+    let architectural_layers_json = architectural_layers.to_summary_json();
+    let community_dendrogram_json = louvain_dendrogram.to_json();
     // Two independent narrowings, reported as two numbers. `SUBSYSTEM_CAP` cuts
     // the ranked communities; the filter above then drops the ones with no
     // directory area to join against. `total - shown` alone would blame the cap
     // for both, and a reader deciding whether to ask for a bigger map needs to
     // know which one it was.
-    let subsystems_total = analysis.communities.len();
+    let leaf_level = analysis
+        .communities
+        .iter()
+        .map(|c| c.level)
+        .min()
+        .unwrap_or(0);
+    let subsystems_total = analysis
+        .communities
+        .iter()
+        .filter(|c| c.level == leaf_level)
+        .count();
     let subsystems_dropped_no_area = lean.subsystems.len().saturating_sub(subsystems.len());
     let important_files_total = important_file_paths(extractions).len();
 
@@ -570,6 +657,9 @@ fn consumer_manifest_json(
         "important_files": lean.important_files,
         "files": files,
         "subsystems": subsystems,
+        "containment_tree": containment_tree_json,
+        "architectural_layers": architectural_layers_json,
+        "community_dendrogram": community_dendrogram_json,
         "dependents": dependents,
         "dependents_total": dependents_total,
         // Caller-supplied when available, empty otherwise — the same rule the

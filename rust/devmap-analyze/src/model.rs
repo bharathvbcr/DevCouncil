@@ -133,12 +133,23 @@ pub struct OverLimitFile {
     pub limit: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CommunityReport {
     pub community_id: u32,
     pub name: String,
     pub members: Vec<String>,
     pub cohesion_score: f32, // R6: every community reports cohesion
+    /// Louvain dendrogram level: `0` is the finest leaf partition, and higher
+    /// values are progressively coarser aggregation passes.
+    #[serde(default)]
+    pub level: u32,
+    /// Parent community at `level + 1` in the Louvain dendrogram, or `None` at
+    /// the coarsest level (or for legacy summaries persisted before this field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<u32>,
+    /// Direct child communities at `level - 1`, sorted by ascending id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_ids: Vec<u32>,
 }
 
 /// The scalar half of [`AnalysisSummary`]: what a coverage disclosure needs.
