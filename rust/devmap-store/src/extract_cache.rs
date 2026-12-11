@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use devmap_extract::cache::{cache_admits, CacheKey};
+use devmap_extract::cache::CacheKey;
 use devmap_extract::{detect_language, extract_file, Extraction};
 use rayon::prelude::*;
 
@@ -214,7 +214,7 @@ fn extract_one_cached_with(
         }
     }
     let ext = extractor(path, src);
-    if admission == CacheAdmission::Immediate && cache_admits(&ext.parse_outcome) {
+    if admission == CacheAdmission::Immediate && !ext.is_parse_failure() {
         store.admit_cached_extraction(&key, &ext)?;
     }
     Ok((ext, false))
@@ -737,8 +737,14 @@ mod tests {
                 ext.engine
             );
             assert!(
-                matches!(ext.parse_outcome, ParseOutcome::Skipped { .. }),
-                "{} expected Skipped outcome, got {:?}",
+                !ext.is_parse_failure(),
+                "{} must not be treated as a parse failure: {:?}",
+                ext.file_path,
+                ext.parse_outcome
+            );
+            assert!(
+                matches!(ext.parse_outcome, ParseOutcome::Failed { .. }),
+                "{} expected Failed outcome with NotApplicable engine, got {:?}",
                 ext.file_path,
                 ext.parse_outcome
             );

@@ -1074,12 +1074,11 @@ impl Store {
             //
             // One identity can name several payloads since v28 (another output
             // for the same version strings is another payload), so the newest
-            // generation's is the one served, and a failed parse is never
-            // served: the cache does not admit one (`cache_admits`), and a
-            // generation built under a wall-clock refusal would otherwise
-            // hand it back as a hit for bytes that parse. Legacy `NotApplicable`
-            // rows (prose/data) are still admitted so existing stores hit cache
-            // immediately.
+            // generation's is the one served, and a genuine parse failure is
+            // never served: the cache does not admit one (`is_parse_failure`),
+            // and a generation built under a wall-clock refusal would otherwise
+            // hand it back as a hit for bytes that parse. `NotApplicable` rows
+            // (prose/data) are admitted so they hit cache on warm builds.
             match payload {
                 Some(found) => Some(("extraction_cache", found)),
                 None => Self::query_generation_files_fallback(&conn, path, key, &what)?
@@ -1131,7 +1130,7 @@ impl Store {
         key: &devmap_extract::cache::CacheKey,
         ext: &devmap_extract::model::Extraction,
     ) -> Result<()> {
-        if !devmap_extract::cache::cache_admits(&ext.parse_outcome) {
+        if ext.is_parse_failure() {
             return self.record_extraction_retry(key, "ParseOutcome::Failed");
         }
         let now = std::time::SystemTime::now()
@@ -2076,25 +2075,10 @@ mod cached_read_tests {
 
         save_batch(&store, &[prose, broken]);
 
-        // Simulate a legacy store written before prose emitted `ParseOutcome::Skipped`:
-        // `parse_outcome_json` is `{"Failed":...}` while `engine_json` is `{"NotApplicable":...}`.
-        {
-            let conn = lock_conn(&store.conn).expect("conn");
-            let updated = conn
-                .execute(
-                    "UPDATE file_payloads
-                     SET parse_outcome_json = '{\"Failed\":{\"reason\":\"legacy prose\"}}'
-                     WHERE engine_json LIKE '{\"NotApplicable\":%'",
-                    [],
-                )
-                .expect("rewrite prose outcome to legacy Failed");
-            assert_eq!(updated, 1);
-        }
-
         let prose_hit = store
             .try_get_cached_extraction_for_path("docs/notes.md", &prose_key)
-            .expect("read legacy prose")
-            .expect("legacy NotApplicable row must hit cache");
+            .expect("read prose")
+            .expect("NotApplicable+Failed row must hit cache");
         assert_eq!(prose_hit.file_path, "docs/notes.md");
 
         assert!(
