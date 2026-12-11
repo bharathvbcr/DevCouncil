@@ -328,22 +328,47 @@ fn inline_text(raw: &str) -> String {
     out
 }
 
-/// The "important surfaces" list: the first few subsystems, else the important
-/// files, else an honest pointer at the artifact itself.
+/// The "important surfaces" list: all top-level subsystems grouped by inferred
+/// architectural layer, else the important files, else an honest pointer at
+/// the artifact itself.
 fn important_surfaces(map: &Value, map_rel: &str) -> Vec<String> {
-    let mut lines: Vec<String> = subsystems(map)
-        .take(6)
-        .enumerate()
-        .filter_map(|(index, sub)| {
-            let area = inline_text(sub.get("area").and_then(Value::as_str)?);
-            let summary = inline_text(sub.get("summary").and_then(Value::as_str).unwrap_or(""));
-            Some(if summary.is_empty() {
-                format!("{}. `{area}/`", index + 1)
+    let mut grouped: std::collections::BTreeMap<(usize, &'static str), Vec<(String, String)>> =
+        std::collections::BTreeMap::new();
+
+    for sub in subsystems(map) {
+        let Some(raw_area) = sub.get("area").and_then(Value::as_str) else {
+            continue;
+        };
+        let area = inline_text(raw_area);
+        if area.is_empty() {
+            continue;
+        }
+        let summary = inline_text(sub.get("summary").and_then(Value::as_str).unwrap_or(""));
+        let explicit_layer = sub.get("layer").and_then(Value::as_str);
+        let role_counts = sub.get("role_file_counts").and_then(Value::as_object);
+        let layer = crate::architecture::infer_layer_for_guide_subsystem(
+            raw_area,
+            explicit_layer,
+            role_counts,
+        );
+        grouped
+            .entry((crate::architecture::layer_rank(layer), layer))
+            .or_default()
+            .push((area, summary));
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    for ((_, layer), entries) in grouped {
+        let layer_label = inline_text(layer);
+        lines.push(format!("- **{layer_label}**:"));
+        for (index, (area, summary)) in entries.into_iter().enumerate() {
+            if summary.is_empty() {
+                lines.push(format!("  {}. `{area}/`", index + 1));
             } else {
-                format!("{}. `{area}/` — {summary}", index + 1)
-            })
-        })
-        .collect();
+                lines.push(format!("  {}. `{area}/` — {summary}", index + 1));
+            }
+        }
+    }
 
     if lines.is_empty() {
         lines = map
@@ -352,7 +377,6 @@ fn important_surfaces(map: &Value, map_rel: &str) -> Vec<String> {
             .map(|files| files.as_slice())
             .unwrap_or(&[])
             .iter()
-            .take(6)
             .filter_map(Value::as_str)
             .enumerate()
             .map(|(index, path)| format!("{}. `{}`", index + 1, inline_text(path)))
@@ -429,6 +453,7 @@ pub const NAVIGATION_COMMANDS: &[&str] = &[
     "- One symbol's callers, callees and blast radius: `devmap explore <name>`.",
     "- How two symbols connect: `devmap trace <a> <b>`.",
     "- Tests that reach a file or symbol: `devmap affected <file-or-symbol>`.",
+    "- Layers, subsystems and cross-subsystem edges: `devmap architecture`.",
 ];
 
 /// What an answer's caveats mean, said once so an agent neither trusts a cut
@@ -500,7 +525,8 @@ or reading files:"
     lines.extend([
         String::new(),
         "The MCP tools answer the same questions (`devmap_impact`, `devmap_search`, \
-`devmap_ask_evidence`, `devmap_explore`, `devmap_trace`, `devmap_affected_tests`); pass the \
+`devmap_ask_evidence`, `devmap_explore`, `devmap_trace`, `devmap_affected_tests`, \
+`devmap_architecture`); pass the \
 absolute `repo_path` on every call and check `repository.root` in the answer."
             .to_string(),
         String::new(),
@@ -574,10 +600,10 @@ tool config; how many were left out, and why, is in `liveness_meta.unwired.exclu
 empty list means nothing is unwired rather than that the filter swallowed the repository."
             .to_string(),
         format!(
-            "8. Prefer DevMap MCP tools (`devmap_explore`, `devmap_search`, `devmap_ask_evidence`, `devmap_impact`, \
+            "8. Prefer DevMap MCP tools (`devmap_architecture`, `devmap_explore`, `devmap_search`, `devmap_ask_evidence`, `devmap_impact`, \
 `devmap_trace`, `devmap_neighbors`, `devmap_dead_symbols`, `devmap_affected_tests`, \
 `devmap_blast`, `devmap_suspects`) \
-or the matching `devmap` CLI commands: `devmap explore <name>`, `devmap search`, \
+or the matching `devmap` CLI commands: `devmap architecture`, `devmap explore <name>`, `devmap search`, \
 `devmap ask --evidence \"<question>\"`, \
 `devmap impact`, `devmap trace <a> <b>`, `devmap dead`, `devmap affected <target>`, \
 `devmap blast --since <rev>`, `devmap suspects <symptom> --since <rev>`. \
@@ -594,7 +620,7 @@ On an `impact` answer read `unresolved_namesakes` before trusting the caller lis
 call sites that name the target but were never bound to it — an untyped receiver, a \
 module loaded by file path — are listed there as candidates to verify, and pass \
 `layers: true` to separate the direct callers (band 1) from the rest of the walk. \
-The Dev Map plugin serves only `devmap_explore`, `devmap_search`, `devmap_ask_evidence`, \
+The Dev Map plugin serves only `devmap_architecture`, `devmap_explore`, `devmap_search`, `devmap_ask_evidence`, \
 `devmap_impact`, `devmap_trace`, `devmap_affected_tests` and `devmap_status` \
 (`DEVMAP_MCP_TOOLS=core`); the CLI answers the rest. \
 Always pass `repo_path` (the absolute repository path) on every `devmap_*` call, and \
@@ -2513,5 +2539,63 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn agent_reference_renders_all_subsystems_grouped_by_layer_without_six_item_cap() {
+        let map = serde_json::json!({
+            "schema_version": "0.1.0",
+            "repo_root": "/tmp/demo",
+            "subsystem_fields_computed": true,
+            "subsystems": [
+                {"area": "rust/devmap-cli", "file_count": 12, "neighbors": ["rust/devmap-query"]},
+                {"area": "web/ui", "file_count": 10, "neighbors": ["rust/devmap-serve"]},
+                {"area": "rust/devmap-serve", "file_count": 15, "neighbors": ["rust/devmap-query"]},
+                {"area": "rust/devmap-query", "file_count": 20, "neighbors": ["rust/devmap-store"]},
+                {"area": "rust/devmap-analyze", "file_count": 9, "neighbors": []},
+                {"area": "rust/devmap-store", "file_count": 18, "neighbors": []},
+                {"area": "rust/devmap-watcher", "file_count": 7, "neighbors": ["rust/devmap-store"]},
+                {"area": "tests/e2e", "file_count": 6, "neighbors": ["rust/devmap-cli"]},
+            ]
+        });
+
+        let guide = agent_guide_body(&map, "m.json", "g.json", "s.sqlite");
+        assert!(
+            guide.contains("devmap architecture"),
+            "always-loaded guide must list `devmap architecture`: {guide}"
+        );
+        assert!(
+            guide.len() < 2_000,
+            "always-loaded guide must stay compact (<2000 bytes), got {}",
+            guide.len()
+        );
+
+        let reference = agent_reference_body(&map, "m.json", "g.json", "s.sqlite");
+        for area in [
+            "rust/devmap-cli",
+            "web/ui",
+            "rust/devmap-serve",
+            "rust/devmap-query",
+            "rust/devmap-analyze",
+            "rust/devmap-store",
+            "rust/devmap-watcher",
+            "tests/e2e",
+        ] {
+            assert!(
+                reference.contains(&format!("`{area}/`")),
+                "agent_reference.md dropped subsystem {area} (6-item cap regression?):\n{reference}"
+            );
+        }
+        // Layer headings must appear in canonical order.
+        let entry_pos = reference.find("**entry**").expect("entry layer heading");
+        let api_pos = reference.find("**api**").expect("api layer heading");
+        let app_pos = reference
+            .find("**application**")
+            .expect("application layer heading");
+        let data_pos = reference.find("**data**").expect("data layer heading");
+        let tests_pos = reference.find("**tests**").expect("tests layer heading");
+        assert!(
+            entry_pos < api_pos && api_pos < app_pos && app_pos < data_pos && data_pos < tests_pos
+        );
     }
 }

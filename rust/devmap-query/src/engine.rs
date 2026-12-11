@@ -2526,6 +2526,31 @@ impl<'a> StoreQueryEngine<'a> {
     /// did not see everything", it is already rendered by the CLI and already
     /// read by `DevMapClient._budgeted`, and a second shape for the same
     /// statement is a second thing for a consumer to miss.
+    /// Project live repository architecture (layers, subsystems, entry points,
+    /// and cross-subsystem edges) over the current generation and optional
+    /// stacked delta overlay, filtered and budgeted by `filter`.
+    pub fn architecture(
+        &self,
+        filter: &crate::architecture::ArchitectureFilter,
+    ) -> anyhow::Result<crate::architecture::ArchitectureResponse> {
+        self.exit(|| {
+            let projection =
+                crate::architecture::project_architecture(self.store, self.stacked, &self.cancel)?;
+            Ok(projection.query(filter, SourceFreshness::unverified("stamped on exit")))
+        })
+    }
+
+    /// Filter and budget a precomputed (e.g. daemon-cached)
+    /// [`crate::architecture::ArchitectureProjection`] while stamping the live
+    /// source-freshness verdict through [`Self::exit`].
+    pub fn architecture_from_projection(
+        &self,
+        projection: &crate::architecture::ArchitectureProjection,
+        filter: &crate::architecture::ArchitectureFilter,
+    ) -> anyhow::Result<crate::architecture::ArchitectureResponse> {
+        self.exit(|| Ok(projection.query(filter, SourceFreshness::unverified("stamped on exit"))))
+    }
+
     pub fn dead_symbols(
         &self,
         token_budget: u32,

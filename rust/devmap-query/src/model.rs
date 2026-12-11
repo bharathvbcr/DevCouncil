@@ -20,6 +20,9 @@ impl Budget {
     /// `affected` returns one row per test file plus its blast radius; the rows
     /// are small, so the single-answer default is the right size.
     pub const AFFECTED: u32 = 2000;
+    /// `architecture` returns projected layers, subsystems, and cross-subsystem
+    /// edges; 2000 tokens fits a typical repository overview cleanly.
+    pub const ARCHITECTURE: u32 = 2000;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

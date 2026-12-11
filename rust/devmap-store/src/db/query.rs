@@ -9,7 +9,7 @@ use super::{
 use crate::edge_index::{EdgeOrder, GenerationEdges, GenerationEdgesBuilder};
 use devmap_analyze::clones::CloneCandidate;
 use devmap_analyze::model::{
-    AnalysisDisclosure, DeadEvidence, DeadSymbolReport, ExcludedPopulation,
+    AnalysisDisclosure, CommunityReport, DeadEvidence, DeadSymbolReport, ExcludedPopulation,
 };
 use devmap_analyze::DeadClusterScan;
 use devmap_extract::model::{Extraction, SymbolKind};
@@ -1541,6 +1541,59 @@ impl Store {
         serde_json::from_str::<DeadClusterScan>(&raw)
             .map(Some)
             .map_err(|error| refusal(format!("stored dead-cluster scan is invalid: {error}")))
+    }
+
+    /// The communities recorded in one generation's analysis blob.
+    ///
+    /// Read with its own `json_extract` rather than through
+    /// [`Self::analysis_disclosure_in`], which intentionally strips
+    /// `$.communities` so unrelated search, edge, and status queries never
+    /// materialize large community arrays.
+    fn communities_in(
+        snapshot: &Connection,
+        generation: u32,
+    ) -> Result<Option<Vec<CommunityReport>>> {
+        let raw: Option<String> = snapshot
+            .query_row(
+                "SELECT json_extract(analysis_json, '$.communities')
+                 FROM generations WHERE id = ?1",
+                params![generation],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        serde_json::from_str::<Vec<CommunityReport>>(&raw)
+            .map(Some)
+            .map_err(|error| {
+                refusal(format!(
+                    "stored generation communities are invalid: {error}"
+                ))
+            })
+    }
+
+    /// Read stored communities for a specific generation via `json_extract`,
+    /// returning `None` if the generation has no stored communities.
+    pub fn communities_in_generation(
+        &self,
+        generation: u32,
+    ) -> Result<Option<Vec<CommunityReport>>> {
+        let conn = lock_conn(&self.conn)?;
+        Self::communities_in(&conn, generation)
+    }
+
+    /// Read stored communities for the latest generation via `json_extract`.
+    pub fn latest_communities(&self) -> Result<Option<(u32, Vec<CommunityReport>)>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+            return Ok(None);
+        };
+        let Some(communities) = Self::communities_in(&snapshot, generation)? else {
+            return Ok(None);
+        };
+        Ok(Some((generation, communities)))
     }
 
     /// The dead-symbol rows and the analysis that qualifies them, against one
