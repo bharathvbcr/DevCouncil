@@ -2757,6 +2757,271 @@ impl<'a> StoreQueryEngine<'a> {
         })
     }
 
+    /// Rank structural bloat and complexity diagnostics over the latest
+    /// generation: oversized symbols, god files, high-arity functions,
+    /// high-complexity bodies, and deeply nested bodies.
+    pub fn bloat(
+        &self,
+        token_budget: u32,
+        kind: Option<devmap_analyze::BloatCategory>,
+        thresholds: devmap_analyze::BloatThresholds,
+        under: Option<&str>,
+    ) -> anyhow::Result<BloatReport> {
+        self.exit(|| {
+            if self.store.latest_generation_id()?.is_none() {
+                let reason = "no persisted generation is available";
+                let avail = || ResolutionAvailability::Unavailable {
+                    reason: reason.to_string(),
+                };
+                return Ok(BloatReport {
+                    oversized_symbols: unavailable_response(avail()),
+                    god_files: unavailable_response(avail()),
+                    high_arity: unavailable_response(avail()),
+                    high_complexity: unavailable_response(avail()),
+                    deep_nesting: unavailable_response(avail()),
+                    measured_symbols: 0,
+                    unmeasured_symbols: 0,
+                    thresholds,
+                });
+            }
+            self.cancel.check()?;
+            let (rows, unmeasured) = if let Some(stacked) = self.stacked {
+                stacked.latest_symbol_metrics()?
+            } else {
+                self.store.latest_symbol_metrics()?
+            };
+            self.cancel.check()?;
+            let under = match under {
+                None => None,
+                Some(raw) => {
+                    let root = self.latest_repo_root()?;
+                    let scope = clone_path_scope(raw, root.as_deref())
+                        .map_err(|message| anyhow::Error::new(InvalidParameter { message }))?;
+                    let indexed = rows
+                        .iter()
+                        .any(|row| devmap_analyze::path_is_under(&row.file_path, &scope))
+                        || self.latest_scope_inputs()?.is_some_and(|(_, _, files)| {
+                            files
+                                .iter()
+                                .any(|(path, _)| devmap_analyze::path_is_under(path, &scope))
+                        });
+                    if !indexed {
+                        return Err(anyhow::Error::new(InvalidParameter {
+                            message: format!(
+                                "bloat path {raw:?}: no indexed file is under {scope:?}; name a \
+                                 repository-relative file or directory the index holds"
+                            ),
+                        }));
+                    }
+                    Some(scope)
+                }
+            };
+            let summary =
+                devmap_analyze::analyze_bloat(&rows, unmeasured, &thresholds, under.as_deref());
+            // Split the budget evenly across active sections when querying all
+            // categories, or dedicate the full budget to the single requested kind.
+            let section_budget = if kind.is_some() {
+                token_budget
+            } else {
+                (token_budget / 5).max(1)
+            };
+            let keep = |cat: devmap_analyze::BloatCategory| kind.is_none() || kind == Some(cat);
+
+            let oversized_symbols = if keep(devmap_analyze::BloatCategory::OversizedSymbol) {
+                budget_take(
+                    summary.oversized_symbols,
+                    section_budget,
+                    symbol_bloat_tokens,
+                )
+            } else {
+                budget_take(Vec::new(), section_budget, symbol_bloat_tokens)
+            };
+            let god_files = if keep(devmap_analyze::BloatCategory::GodFile) {
+                budget_take(summary.god_files, section_budget, god_file_tokens)
+            } else {
+                budget_take(Vec::new(), section_budget, god_file_tokens)
+            };
+            let high_arity = if keep(devmap_analyze::BloatCategory::HighArity) {
+                budget_take(summary.high_arity, section_budget, symbol_bloat_tokens)
+            } else {
+                budget_take(Vec::new(), section_budget, symbol_bloat_tokens)
+            };
+            let high_complexity = if keep(devmap_analyze::BloatCategory::HighComplexity) {
+                budget_take(summary.high_complexity, section_budget, symbol_bloat_tokens)
+            } else {
+                budget_take(Vec::new(), section_budget, symbol_bloat_tokens)
+            };
+            let deep_nesting = if keep(devmap_analyze::BloatCategory::DeepNesting) {
+                budget_take(summary.deep_nesting, section_budget, symbol_bloat_tokens)
+            } else {
+                budget_take(Vec::new(), section_budget, symbol_bloat_tokens)
+            };
+
+            Ok(BloatReport {
+                oversized_symbols,
+                god_files,
+                high_arity,
+                high_complexity,
+                deep_nesting,
+                measured_symbols: summary.measured_symbols,
+                unmeasured_symbols: summary.unmeasured_symbols,
+                thresholds,
+            })
+        })
+    }
+
+    /// Interactive graph-intelligence report: god nodes (with AST size and
+    /// complexity context), circular imports (barrel-exempted, confidence-filtered),
+    /// and churn × coupling hotspots (import + call fan-in).
+    pub fn graph_intel(
+        &self,
+        token_budget: u32,
+        kind: Option<GraphIntelKind>,
+        under: Option<&str>,
+    ) -> anyhow::Result<GraphIntelReport> {
+        self.exit(|| {
+            if self.store.latest_generation_id()?.is_none() {
+                let reason = "no persisted generation is available";
+                let avail = || ResolutionAvailability::Unavailable {
+                    reason: reason.to_string(),
+                };
+                return Ok(GraphIntelReport {
+                    god_nodes: unavailable_response(avail()),
+                    circular_imports: unavailable_response(avail()),
+                    hotspots: unavailable_response(avail()),
+                    hotspots_computed: false,
+                    hotspots_unavailable_reason: reason.to_string(),
+                    hotspots_churn_truncated: false,
+                });
+            }
+            self.cancel.check()?;
+            let (metric_rows, _) = if let Some(stacked) = self.stacked {
+                stacked.latest_symbol_metrics()?
+            } else {
+                self.store.latest_symbol_metrics()?
+            };
+            self.cancel.check()?;
+            let under = match under {
+                None => None,
+                Some(raw) => {
+                    let root = self.latest_repo_root()?;
+                    let scope = clone_path_scope(raw, root.as_deref())
+                        .map_err(|message| anyhow::Error::new(InvalidParameter { message }))?;
+                    let indexed = metric_rows
+                        .iter()
+                        .any(|row| devmap_analyze::path_is_under(&row.file_path, &scope))
+                        || self.latest_scope_inputs()?.is_some_and(|(_, _, files)| {
+                            files
+                                .iter()
+                                .any(|(path, _)| devmap_analyze::path_is_under(path, &scope))
+                        });
+                    if !indexed {
+                        return Err(anyhow::Error::new(InvalidParameter {
+                            message: format!(
+                                "graph-intel path {raw:?}: no indexed file is under {scope:?}; \
+                                 name a repository-relative file or directory the index holds"
+                            ),
+                        }));
+                    }
+                    Some(scope)
+                }
+            };
+
+            let stored_edges = self.store.latest_edges(0.0)?;
+            let mut edges = Vec::with_capacity(stored_edges.len());
+            for (idx, edge) in stored_edges.into_iter().enumerate() {
+                self.cancel.check_every(idx + 1)?;
+                edges.push(resolved_edge_from_stored(edge)?);
+            }
+            self.cancel.check()?;
+
+            let known_owned: Vec<String> = self
+                .latest_scope_inputs()?
+                .map(|(_, _, files)| files.into_iter().map(|(p, _)| p).collect())
+                .unwrap_or_else(|| metric_rows.iter().map(|r| r.file_path.clone()).collect());
+            let known_files: std::collections::BTreeSet<&str> =
+                known_owned.iter().map(String::as_str).collect();
+
+            let repo_root = self.latest_repo_root()?;
+            let churn = match repo_root.as_deref() {
+                Some(root) => crate::inventory::churn(Path::new(root)),
+                None => devmap_analyze::FileChurn::unavailable(
+                    "no repository root was recorded for this generation, so no history was read",
+                ),
+            };
+            let metrics_map: std::collections::BTreeMap<&str, &devmap_analyze::SymbolMetricsRow> =
+                metric_rows
+                    .iter()
+                    .map(|row| (row.qualified_name.as_str(), row))
+                    .collect();
+            let intel = devmap_analyze::graph_intel_with_metrics(
+                &edges,
+                &churn,
+                &known_files,
+                &metrics_map,
+            );
+
+            let section_budget = if kind.is_some() {
+                token_budget
+            } else {
+                (token_budget / 3).max(1)
+            };
+            let keep = |k: GraphIntelKind| kind.is_none() || kind == Some(k);
+
+            let god_nodes_items: Vec<_> = if keep(GraphIntelKind::GodNodes) {
+                intel
+                    .god_nodes
+                    .into_iter()
+                    .filter(|node| {
+                        under
+                            .as_deref()
+                            .is_none_or(|scope| devmap_analyze::path_is_under(&node.path, scope))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let cycle_items: Vec<_> = if keep(GraphIntelKind::Cycles) {
+                intel
+                    .circular_imports
+                    .into_iter()
+                    .filter(|cycle| {
+                        under.as_deref().is_none_or(|scope| {
+                            cycle
+                                .nodes
+                                .iter()
+                                .any(|p| devmap_analyze::path_is_under(p, scope))
+                        })
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let hotspot_items: Vec<_> = if keep(GraphIntelKind::Hotspots) {
+                intel
+                    .hotspots
+                    .into_iter()
+                    .filter(|h| {
+                        under
+                            .as_deref()
+                            .is_none_or(|scope| devmap_analyze::path_is_under(&h.path, scope))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            Ok(GraphIntelReport {
+                god_nodes: budget_take(god_nodes_items, section_budget, god_node_tokens),
+                circular_imports: budget_take(cycle_items, section_budget, import_cycle_tokens),
+                hotspots: budget_take(hotspot_items, section_budget, hotspot_tokens),
+                hotspots_computed: intel.hotspots_computed,
+                hotspots_unavailable_reason: intel.hotspots_unavailable_reason,
+                hotspots_churn_truncated: intel.hotspots_churn_truncated,
+            })
+        })
+    }
+
     /// Definitions in one file as signature plus span — never the body.
     ///
     /// An empty file and a path the index does not contain are different
@@ -4222,6 +4487,28 @@ pub fn parse_clone_kind(name: &str) -> Option<devmap_analyze::CloneKind> {
     }
 }
 
+/// Parse a bloat category filter from a caller-supplied string.
+pub fn parse_bloat_kind(name: &str) -> Option<devmap_analyze::BloatCategory> {
+    match name {
+        "oversized" | "oversized_symbol" => Some(devmap_analyze::BloatCategory::OversizedSymbol),
+        "god_files" | "god_file" => Some(devmap_analyze::BloatCategory::GodFile),
+        "arity" | "high_arity" => Some(devmap_analyze::BloatCategory::HighArity),
+        "complexity" | "high_complexity" => Some(devmap_analyze::BloatCategory::HighComplexity),
+        "nesting" | "deep_nesting" => Some(devmap_analyze::BloatCategory::DeepNesting),
+        _ => None,
+    }
+}
+
+/// Parse a graph-intelligence section filter from a caller-supplied string.
+pub fn parse_graph_intel_kind(name: &str) -> Option<GraphIntelKind> {
+    match name {
+        "god_nodes" => Some(GraphIntelKind::GodNodes),
+        "cycles" | "circular_imports" => Some(GraphIntelKind::Cycles),
+        "hotspots" => Some(GraphIntelKind::Hotspots),
+        _ => None,
+    }
+}
+
 /// The repository-relative path a `clones` report is narrowed to, or why the
 /// one asked for cannot narrow it.
 ///
@@ -4306,6 +4593,26 @@ pub fn clone_group_tokens(group: &devmap_analyze::CloneGroup) -> u32 {
     /// One member line: a path, a symbol name, and a span.
     const MEMBER_TOKENS: u32 = 25;
     HEADER_TOKENS + group.members.len() as u32 * MEMBER_TOKENS
+}
+
+fn symbol_bloat_tokens(_finding: &devmap_analyze::SymbolBloatFinding) -> u32 {
+    32
+}
+
+fn god_file_tokens(_finding: &devmap_analyze::GodFileFinding) -> u32 {
+    28
+}
+
+fn god_node_tokens(_node: &devmap_analyze::GodNode) -> u32 {
+    32
+}
+
+fn import_cycle_tokens(cycle: &devmap_analyze::ImportCycle) -> u32 {
+    10 + cycle.nodes.len() as u32 * 14
+}
+
+fn hotspot_tokens(_hotspot: &devmap_analyze::Hotspot) -> u32 {
+    24
 }
 
 fn edge_node_matches(file: &str, symbol: &str, query: &str) -> bool {

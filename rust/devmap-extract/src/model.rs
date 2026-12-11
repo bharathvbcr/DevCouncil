@@ -1014,6 +1014,20 @@ pub struct BodySignature {
     /// Non-comment nodes hashed. The weight behind a match — a 500-node
     /// collision is evidence, a 24-node one is a coincidence waiting to happen.
     pub nodes: u32,
+    /// Inclusive 1-based line count of the symbol's AST node (`end_row - start_row + 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_span: Option<u32>,
+    /// Declared parameter count for callable symbols (`Function`/`Method`), excluding
+    /// implicit receiver parameters (`self`/`&self` in Rust, leading `self`/`cls` in Python
+    /// methods). `None` for non-callables or unsupported grammar constructs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param_arity: Option<u32>,
+    /// Number of control-flow decision points inside the symbol body (0 for linear code).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_count: Option<u32>,
+    /// Maximum control-flow nesting depth inside the symbol body (0 for flat code).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_nesting: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

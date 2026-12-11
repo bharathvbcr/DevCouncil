@@ -957,7 +957,12 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// them are removed. The grammar identity in the cache key already moves
 /// with the crate; the number moves too because the repair pass a v108 row
 /// went through no longer exists.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "109";
+///
+/// v110 extends `BodySignature` with AST complexity metrics (`line_span`,
+/// `param_arity`, `branch_count`, `max_nesting`) computed in the single-pass
+/// `clonesig` worklist walk so incremental builds re-extract payloads to
+/// populate schema v31's `payload_nodes` metric columns.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "110";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

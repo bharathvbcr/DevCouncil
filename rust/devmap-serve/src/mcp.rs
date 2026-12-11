@@ -1258,6 +1258,8 @@ const TOOLS: &[(&str, &str)] = &[
     ("devmap_dead_symbols", "dead"),
     ("devmap_skeleton", "skeleton"),
     ("devmap_clones", "clones"),
+    ("devmap_bloat", "bloat"),
+    ("devmap_graph_intel", "graph_intel"),
     ("devmap_preview", "preview"),
     ("devmap_explore", "explore"),
     ("devmap_literals", "literals"),
@@ -1777,6 +1779,52 @@ indexed root is read as the relative path it denotes): only the groups holding a
 with every member listed. Omit for the whole corpus. Refused, never answered empty: a path naming the \
 whole repository, a `..` component, an absolute path outside the root, and a path no indexed file is \
 under."}
+                },
+                "additionalProperties": false
+            }),
+        ),
+        "bloat" => (
+            "Structural bloat and AST complexity diagnostics: oversized symbols, god files, \
+             high-arity functions, high-complexity bodies, and deeply nested bodies.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "budget": budget_prop(2000),
+                    "kind": {"type": "string",
+                        "enum": ["oversized", "god_files", "arity", "complexity", "nesting"],
+                        "description": "Restrict to one diagnostic category. Omit for all five."},
+                    "path": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Repository-relative file or directory (or absolute path under the indexed root) to scope findings."},
+                    "min_lines": {"type": "integer", "minimum": 1,
+                        "description": "Minimum symbol line span for oversized_symbols (default 80)."},
+                    "min_nodes": {"type": "integer", "minimum": 1,
+                        "description": "Minimum AST body_nodes for oversized_symbols (default 400)."},
+                    "min_arity": {"type": "integer", "minimum": 1,
+                        "description": "Minimum parameter count for high_arity (default 6)."},
+                    "min_branches": {"type": "integer", "minimum": 1,
+                        "description": "Minimum control-flow branch count for high_complexity (default 10)."},
+                    "min_nesting": {"type": "integer", "minimum": 1,
+                        "description": "Minimum control-flow nesting depth for deep_nesting (default 4)."},
+                    "min_file_symbols": {"type": "integer", "minimum": 1,
+                        "description": "Minimum symbol count per file for god_files (default 30)."},
+                    "min_file_lines": {"type": "integer", "minimum": 1,
+                        "description": "Minimum cumulative symbol line span per file for god_files (default 500)."}
+                },
+                "additionalProperties": false
+            }),
+        ),
+        "graph_intel" => (
+            "Graph intelligence: confidence-filtered god nodes with AST complexity context, \
+             barrel-exempted circular imports, and churn x coupling hotspots.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "budget": budget_prop(2000),
+                    "kind": {"type": "string",
+                        "enum": ["god_nodes", "cycles", "hotspots"],
+                        "description": "Restrict to one graph-intelligence section. Omit for all three."},
+                    "path": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Repository-relative file or directory (or absolute path under the indexed root) to scope results."}
                 },
                 "additionalProperties": false
             }),
@@ -2343,6 +2391,61 @@ Candidate list to verify, not a delete list.",
         with this large means 'we could not look', not 'there is no duplication'."}
             },
             "required": ["groups", "signed_symbols", "unsigned_symbols"],
+            "additionalProperties": true
+        }),
+        "bloat" => json!({
+            "type": "object",
+            "properties": {
+                "oversized_symbols": {"type": "object",
+                    "description": "Budgeted envelope of oversized symbols ranked by line_span and body_nodes."},
+                "god_files": {"type": "object",
+                    "description": "Budgeted envelope of god files ranked by cumulative line span and symbol count."},
+                "high_arity": {"type": "object",
+                    "description": "Budgeted envelope of high-arity callables ranked by param_arity."},
+                "high_complexity": {"type": "object",
+                    "description": "Budgeted envelope of high-complexity bodies ranked by branch_count."},
+                "deep_nesting": {"type": "object",
+                    "description": "Budgeted envelope of deeply nested bodies ranked by max_nesting."},
+                "measured_symbols": {"type": "integer",
+                    "description": "Symbols with persisted schema-v31 AST metrics."},
+                "unmeasured_symbols": {"type": "integer",
+                    "description": "Symbols lacking schema-v31 AST metrics."},
+                "thresholds": {"type": "object",
+                    "description": "Effective thresholds used to score this report."}
+            },
+            "required": [
+                "oversized_symbols",
+                "god_files",
+                "high_arity",
+                "high_complexity",
+                "deep_nesting",
+                "measured_symbols",
+                "unmeasured_symbols",
+                "thresholds"
+            ],
+            "additionalProperties": true
+        }),
+        "graph_intel" => json!({
+            "type": "object",
+            "properties": {
+                "god_nodes": {"type": "object",
+                    "description": "Budgeted envelope of deduplicated high-degree hubs with optional AST complexity metrics."},
+                "circular_imports": {"type": "object",
+                    "description": "Budgeted envelope of confidence-filtered, barrel-exempted file import cycles."},
+                "hotspots": {"type": "object",
+                    "description": "Budgeted envelope of churn x coupling hotspots combining import and call fan-in."},
+                "hotspots_computed": {"type": "boolean"},
+                "hotspots_unavailable_reason": {"type": "string"},
+                "hotspots_churn_truncated": {"type": "boolean"}
+            },
+            "required": [
+                "god_nodes",
+                "circular_imports",
+                "hotspots",
+                "hotspots_computed",
+                "hotspots_unavailable_reason",
+                "hotspots_churn_truncated"
+            ],
             "additionalProperties": true
         }),
         "preview" => json!({

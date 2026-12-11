@@ -1279,7 +1279,33 @@ pub fn build_code_graph_value(
         .iter()
         .map(|ext| ext.file_path.as_str())
         .collect();
-    let intel = devmap_analyze::graph_intel(edges, &churn, &known_files);
+    let symbol_metric_rows: Vec<devmap_analyze::SymbolMetricsRow> = extractions
+        .iter()
+        .flat_map(|ext| {
+            ext.symbols
+                .iter()
+                .map(move |sym| devmap_analyze::SymbolMetricsRow {
+                    file_path: ext.file_path.clone(),
+                    symbol_name: sym.name.clone(),
+                    qualified_name: sym.qualified_name.clone(),
+                    kind: sym.kind,
+                    span_start: sym.span.start_byte,
+                    span_end: sym.span.end_byte,
+                    body_nodes: sym.body_signature.map(|s| s.nodes),
+                    line_span: sym.body_signature.and_then(|s| s.line_span),
+                    param_arity: sym.body_signature.and_then(|s| s.param_arity),
+                    branch_count: sym.body_signature.and_then(|s| s.branch_count),
+                    max_nesting: sym.body_signature.and_then(|s| s.max_nesting),
+                })
+        })
+        .collect();
+    let symbol_metrics_map: std::collections::BTreeMap<&str, &devmap_analyze::SymbolMetricsRow> =
+        symbol_metric_rows
+            .iter()
+            .map(|row| (row.qualified_name.as_str(), row))
+            .collect();
+    let intel =
+        devmap_analyze::graph_intel_with_metrics(edges, &churn, &known_files, &symbol_metrics_map);
 
     let payload = json!({
         "schema_version": CODE_GRAPH_SCHEMA_VERSION,

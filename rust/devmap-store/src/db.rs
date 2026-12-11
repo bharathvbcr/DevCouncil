@@ -2952,6 +2952,10 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "body_exact",
             "body_structural",
             "body_nodes",
+            "line_span",
+            "param_arity",
+            "branch_count",
+            "max_nesting",
         ],
     ),
     (

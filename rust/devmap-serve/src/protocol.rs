@@ -705,6 +705,41 @@ pub enum IpcCommand {
         #[serde(default)]
         path: Option<String>,
     },
+    /// Structural bloat and complexity diagnostics: oversized symbols, god
+    /// files, high-arity functions, high-complexity bodies, and deep nesting.
+    Bloat {
+        #[serde(default = "default_budget")]
+        budget: u32,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        min_lines: Option<u32>,
+        #[serde(default)]
+        min_nodes: Option<u32>,
+        #[serde(default)]
+        min_arity: Option<u32>,
+        #[serde(default)]
+        min_branches: Option<u32>,
+        #[serde(default)]
+        min_nesting: Option<u32>,
+        #[serde(default)]
+        min_file_symbols: Option<u32>,
+        #[serde(default)]
+        min_file_lines: Option<u32>,
+    },
+    /// Interactive graph intelligence: confidence-filtered god nodes with AST
+    /// complexity context, barrel-exempted import cycles, and churn × coupling
+    /// hotspots (import + call fan-in).
+    GraphIntel {
+        #[serde(default = "default_budget")]
+        budget: u32,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        path: Option<String>,
+    },
 }
 
 fn default_preview_confidence() -> f32 {
@@ -1185,6 +1220,40 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             // Refused here when the rule can decide without the store: an
             // empty path, `.` or `/`, or a `..` component. An absolute path
             // needs the indexed root, which the engine reads.
+            if let Some(path) = path.as_deref() {
+                if !std::path::Path::new(path).is_absolute() {
+                    devmap_query::clone_path_scope(path, None)?;
+                }
+            }
+            (path.as_deref().unwrap_or(""), *budget, 1, None)
+        }
+        IpcCommand::Bloat {
+            budget, kind, path, ..
+        } => {
+            if let Some(kind) = kind {
+                if devmap_query::parse_bloat_kind(kind).is_none() {
+                    return Err(format!(
+                        "bloat kind must be one of 'oversized', 'god_files', 'arity', \
+                         'complexity', or 'nesting', got '{kind}'"
+                    ));
+                }
+            }
+            if let Some(path) = path.as_deref() {
+                if !std::path::Path::new(path).is_absolute() {
+                    devmap_query::clone_path_scope(path, None)?;
+                }
+            }
+            (path.as_deref().unwrap_or(""), *budget, 1, None)
+        }
+        IpcCommand::GraphIntel { budget, kind, path } => {
+            if let Some(kind) = kind {
+                if devmap_query::parse_graph_intel_kind(kind).is_none() {
+                    return Err(format!(
+                        "graph_intel kind must be one of 'god_nodes', 'cycles', or 'hotspots', \
+                         got '{kind}'"
+                    ));
+                }
+            }
             if let Some(path) = path.as_deref() {
                 if !std::path::Path::new(path).is_absolute() {
                     devmap_query::clone_path_scope(path, None)?;
@@ -2071,6 +2140,58 @@ pub(crate) fn dispatch_with_stacked(
                 budget,
                 wanted,
                 min_nodes,
+                path.as_deref(),
+            )?)?)
+        }
+        IpcCommand::Bloat {
+            budget,
+            kind,
+            path,
+            min_lines,
+            min_nodes,
+            min_arity,
+            min_branches,
+            min_nesting,
+            min_file_symbols,
+            min_file_lines,
+        } => {
+            let wanted = kind.as_deref().and_then(devmap_query::parse_bloat_kind);
+            let mut thresholds = devmap_analyze::BloatThresholds::default();
+            if let Some(v) = min_lines {
+                thresholds.min_symbol_lines = v;
+            }
+            if let Some(v) = min_nodes {
+                thresholds.min_symbol_nodes = v;
+            }
+            if let Some(v) = min_arity {
+                thresholds.min_arity = v;
+            }
+            if let Some(v) = min_branches {
+                thresholds.min_branches = v;
+            }
+            if let Some(v) = min_nesting {
+                thresholds.min_nesting = v;
+            }
+            if let Some(v) = min_file_symbols {
+                thresholds.min_file_symbols = v;
+            }
+            if let Some(v) = min_file_lines {
+                thresholds.min_file_lines = v;
+            }
+            Ok(serde_json::to_value(engine.bloat(
+                budget,
+                wanted,
+                thresholds,
+                path.as_deref(),
+            )?)?)
+        }
+        IpcCommand::GraphIntel { budget, kind, path } => {
+            let wanted = kind
+                .as_deref()
+                .and_then(devmap_query::parse_graph_intel_kind);
+            Ok(serde_json::to_value(engine.graph_intel(
+                budget,
+                wanted,
                 path.as_deref(),
             )?)?)
         }
