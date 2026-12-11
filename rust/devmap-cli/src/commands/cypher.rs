@@ -51,7 +51,11 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         // A refusal is an error exit, not a zero-row success: a caller
         // that scripts this must be able to tell "your query was not
         // run" from "your query matched nothing".
-        anyhow::bail!("{}", result["error"].as_str().unwrap_or("query refused"));
+        let err = result["error"].as_str().unwrap_or("query refused");
+        if let Some(example) = result["recovery"]["suggestions"][0].as_str() {
+            anyhow::bail!("{err}\nexample: {example}");
+        }
+        anyhow::bail!("{err}");
     }
     Ok(())
 }

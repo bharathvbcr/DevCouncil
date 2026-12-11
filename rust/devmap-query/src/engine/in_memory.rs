@@ -53,6 +53,7 @@ impl<'a> QueryEngine<'a> {
                 unresolved_namesakes: None,
                 note: None,
                 scope: None,
+                recovery: None,
             };
         }
         let q_lower = req.query.to_lowercase();
@@ -165,6 +166,16 @@ impl<'a> QueryEngine<'a> {
                 empty_result_gap(response.total, &req.query),
             ),
         );
+        if response.total == 0 && !req.query.trim().is_empty() {
+            let hint = crate::recovery::search_empty_hint(req.query.trim());
+            if req.query.split_whitespace().count() <= 1 {
+                response.note = devmap_analyze::combine_reasons(
+                    response.note.take(),
+                    Some(hint.message.clone()),
+                );
+            }
+            response.recovery = Some(hint);
+        }
         response
     }
 

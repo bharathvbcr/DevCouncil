@@ -1,5 +1,7 @@
 use crate::cli::Cli;
-use crate::output::{emit_truncation, emit_walk_incomplete, open_for_read, WIDEN_BUDGET};
+use crate::output::{
+    emit_recovery, emit_truncation, emit_walk_incomplete, open_for_read, WIDEN_BUDGET,
+};
 
 #[derive(clap::Args)]
 #[group(id = "Literals")]
@@ -59,4 +61,5 @@ fn emit_literals(report: &devmap_query::LiteralReport, verbose: bool) {
     if let Some(reason) = &report.walk_incomplete {
         emit_walk_incomplete(reason, verbose);
     }
+    emit_recovery(report.recovery.as_ref(), None);
 }

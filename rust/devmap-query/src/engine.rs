@@ -435,6 +435,15 @@ impl<'a> StoreQueryEngine<'a> {
                     devmap_analyze::combine_reasons(response.walk_incomplete.take(), outside.note);
                 if let Some(reason) = outside.reason {
                     response.resolution = ResolutionAvailability::Unavailable { reason };
+                } else if !req.query.trim().is_empty() {
+                    let hint = crate::recovery::search_empty_hint(req.query.trim());
+                    if req.query.split_whitespace().count() <= 1 {
+                        response.note = devmap_analyze::combine_reasons(
+                            response.note.take(),
+                            Some(hint.message.clone()),
+                        );
+                    }
+                    response.recovery = Some(hint);
                 }
             }
             response.scope = scope;
@@ -668,7 +677,12 @@ impl<'a> StoreQueryEngine<'a> {
             traversal::refuse_ambiguous(target, &named.iter().cloned().collect::<Vec<_>>())?;
         }
         if named.is_empty() {
-            return Ok(not_indexed());
+            let suggestions =
+                crate::recovery::suggest_symbols_from_edges(&index, target, &self.cancel)?;
+            let (reason, hint) = crate::recovery::symbol_miss_hint(target, suggestions, None);
+            let mut response = unavailable_response(ResolutionAvailability::Unavailable { reason });
+            response.recovery = Some(hint);
+            return Ok(response);
         }
         self.cancel.check()?;
         let call_blind = self.call_blind_starts(named.iter().map(|(_, file)| file.as_str()))?;
@@ -1260,23 +1274,77 @@ impl<'a> StoreQueryEngine<'a> {
                 devmap_analyze::combine_reasons(corpus, attribution),
                 call_blind.reason(),
             );
-            let unavailable = |reason: String| {
-                let mut response =
-                    unavailable_response(ResolutionAvailability::Unavailable { reason });
-                response.walk_incomplete = coverage_gap.clone();
-                response
-            };
+            let unavailable_with_recovery =
+                |reason: String, recovery: Option<crate::model::RecoveryHint>| {
+                    let mut response =
+                        unavailable_response(ResolutionAvailability::Unavailable { reason });
+                    response.walk_incomplete = coverage_gap.clone();
+                    response.recovery = recovery;
+                    response
+                };
             let path = match search {
                 PathSearch::Found(path) => path,
-                // The only outcome that is a claim about the graph.
+                // Before claiming "no indexed path", verify both endpoints exist
+                // in the built index so a typo reports the absent endpoint with
+                // near-match candidates instead of falsely claiming no path.
                 PathSearch::NoPath => {
-                    return Ok(unavailable(format!(
-                        "no indexed path from {from:?} to {to:?}"
-                    )))
+                    let from_present =
+                        !indexed_traversal_starts(&index, from, false, 0.0, &self.cancel)?
+                            .is_empty()
+                            || !indexed_traversal_starts(&index, from, true, 0.0, &self.cancel)?
+                                .is_empty();
+                    let to_present =
+                        !indexed_traversal_starts(&index, to, false, 0.0, &self.cancel)?.is_empty()
+                            || !indexed_traversal_starts(&index, to, true, 0.0, &self.cancel)?
+                                .is_empty();
+                    if !from_present || !to_present {
+                        let from_candidates = if !from_present {
+                            crate::recovery::suggest_symbols_from_edges(&index, from, &self.cancel)?
+                        } else {
+                            Vec::new()
+                        };
+                        let to_candidates = if !to_present {
+                            crate::recovery::suggest_symbols_from_edges(&index, to, &self.cancel)?
+                        } else {
+                            Vec::new()
+                        };
+                        // Interleave candidates when both endpoints are missing so
+                        // neither endpoint's suggestions are starved by the 5-item cap.
+                        let mut suggestions = Vec::new();
+                        let max_len = from_candidates.len().max(to_candidates.len());
+                        for i in 0..max_len {
+                            if suggestions.len() >= crate::recovery::MAX_RECOVERY_SUGGESTIONS {
+                                break;
+                            }
+                            if let Some(candidate) = from_candidates.get(i) {
+                                if !suggestions.contains(candidate) {
+                                    suggestions.push(candidate.clone());
+                                }
+                            }
+                            if suggestions.len() >= crate::recovery::MAX_RECOVERY_SUGGESTIONS {
+                                break;
+                            }
+                            if let Some(candidate) = to_candidates.get(i) {
+                                if !suggestions.contains(candidate) {
+                                    suggestions.push(candidate.clone());
+                                }
+                            }
+                        }
+                        let (reason, hint) = crate::recovery::endpoint_miss_hint(
+                            (!from_present).then_some(from),
+                            (!to_present).then_some(to),
+                            suggestions,
+                        );
+                        return Ok(unavailable_with_recovery(reason, Some(hint)));
+                    }
+                    return Ok(unavailable_with_recovery(
+                        format!("no indexed path from {from:?} to {to:?}"),
+                        None,
+                    ));
                 }
                 // A limit stopped the walk, so the graph was never asked. Saying
                 // "no path" here is how an agent concludes two symbols are
-                // unrelated when the path is merely longer than `--depth`.
+                // unrelated when the path is merely longer than `max_depth`.
                 PathSearch::Exhausted {
                     depth_capped,
                     node_capped,
@@ -1296,11 +1364,9 @@ impl<'a> StoreQueryEngine<'a> {
                     } else {
                         limits.join(" and ")
                     };
-                    return Ok(unavailable(format!(
-                        "search from {from:?} to {to:?} stopped at {limits} after visiting \
-                         {visited} nodes without reaching the target; whether a path exists \
-                         is unknown — retry with a larger --depth"
-                    )));
+                    let (reason, hint) =
+                        crate::recovery::path_exhausted_hint(from, to, &limits, visited);
+                    return Ok(unavailable_with_recovery(reason, Some(hint)));
                 }
             };
             let mut response = atomic_budget_take(path, req.token_budget, |_| 25);
@@ -1797,15 +1863,19 @@ impl<'a> StoreQueryEngine<'a> {
                 });
                 return Ok((response, bands));
             }
-            let reason = match call_blind.reason() {
-                Some(blind) => format!("{target} has no indexed traversal start: {blind}"),
-                None => format!("{target} has no indexed traversal start"),
-            };
+            let suggestions =
+                crate::recovery::suggest_symbols_from_edges(index, target, &self.cancel)?;
+            let (reason, hint) = crate::recovery::symbol_miss_hint(
+                target,
+                suggestions,
+                call_blind.reason().as_deref(),
+            );
             let coverage_gap = unscoped_gap;
             let mut response = unavailable_response(ResolutionAvailability::Unavailable {
                 reason: reason.clone(),
             });
             response.walk_incomplete = coverage_gap.clone();
+            response.recovery = Some(hint.clone());
             // "Nothing looked" and "nothing was found" must not render alike on
             // either half: the bands go out `Unavailable` with the target named,
             // never as a radius of zero.
@@ -1816,6 +1886,7 @@ impl<'a> StoreQueryEngine<'a> {
                     let mut layers =
                         unavailable_response(ResolutionAvailability::Unavailable { reason });
                     layers.walk_incomplete = coverage_gap.clone();
+                    layers.recovery = Some(hint);
                     layers
                 },
                 seeds_total: 0,
@@ -2776,7 +2847,7 @@ impl<'a> StoreQueryEngine<'a> {
                 // Distinguish "no generation at all" from "this path is absent".
                 // Both look like an empty list; only the latter is a finding about
                 // the path the caller named.
-                if self.store.latest_generation_id()?.is_none() {
+                let Some(gen_id) = self.store.latest_generation_id()? else {
                     return Ok(SkeletonReport {
                         file: path,
                         presence: SkeletonPresence::NotInIndex,
@@ -2788,8 +2859,18 @@ impl<'a> StoreQueryEngine<'a> {
                         resolution: ResolutionAvailability::Unavailable {
                             reason: "no persisted generation is available".to_string(),
                         },
+                        recovery: None,
                     });
-                }
+                };
+                let suggestions = match self.latest_scope_inputs()? {
+                    Some((scope_gen_id, _, files)) if scope_gen_id == gen_id => {
+                        let paths: Vec<String> =
+                            files.into_iter().map(|(file_path, _)| file_path).collect();
+                        crate::recovery::suggest_paths(&paths, &path, &self.cancel)?
+                    }
+                    _ => Vec::new(),
+                };
+                let recovery = Some(crate::recovery::file_not_in_index_hint(&path, suggestions));
                 return Ok(SkeletonReport {
                     file: path,
                     presence: SkeletonPresence::NotInIndex,
@@ -2799,6 +2880,7 @@ impl<'a> StoreQueryEngine<'a> {
                     truncated: false,
                     source_freshness: freshness,
                     resolution: ResolutionAvailability::Available,
+                    recovery,
                 });
             };
 
@@ -2812,6 +2894,7 @@ impl<'a> StoreQueryEngine<'a> {
                     truncated: false,
                     source_freshness: freshness,
                     resolution: ResolutionAvailability::Available,
+                    recovery: None,
                 });
             }
 
@@ -2890,6 +2973,7 @@ impl<'a> StoreQueryEngine<'a> {
                 truncated: packed.truncated,
                 source_freshness: freshness,
                 resolution: ResolutionAvailability::Available,
+                recovery: None,
             })
         })
     }
@@ -3055,6 +3139,7 @@ impl<'a> StoreQueryEngine<'a> {
                 truncated: false,
                 tokens_used: 0,
                 walk_incomplete: Some("no persisted generation is available".to_string()),
+                recovery: None,
             });
         };
         let fetched = page.rows.len();
@@ -3092,6 +3177,7 @@ impl<'a> StoreQueryEngine<'a> {
                     "literal page cap of {LITERAL_PAGE_CAP} cut the read; {total} sites match and {fetched} were loaded"
                 )
             });
+        let recovery = (total == 0).then(|| crate::recovery::literals_empty_hint(query, exact));
         Ok(LiteralReport {
             query: query.to_string(),
             exact,
@@ -3102,6 +3188,7 @@ impl<'a> StoreQueryEngine<'a> {
             truncated: hidden > 0,
             tokens_used,
             walk_incomplete,
+            recovery,
         })
     }
 
@@ -3189,6 +3276,16 @@ impl<'a> StoreQueryEngine<'a> {
         if symbols.is_empty() || query.trim().is_empty() {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
             response.walk_incomplete = coverage_gap;
+            if !query.trim().is_empty() {
+                let hint = crate::recovery::semantic_empty_hint(query.trim());
+                if query.split_whitespace().count() <= 1 {
+                    response.note = devmap_analyze::combine_reasons(
+                        response.note.take(),
+                        Some(hint.message.clone()),
+                    );
+                }
+                response.recovery = Some(hint);
+            }
             return Ok(response);
         }
         // Both names, so a query can match either the bare symbol or the path
@@ -3244,6 +3341,16 @@ impl<'a> StoreQueryEngine<'a> {
                 .then(|| index.coverage_note(query, &head))
                 .flatten(),
         );
+        if response.total == 0 && !query.trim().is_empty() {
+            let hint = crate::recovery::semantic_empty_hint(query.trim());
+            if query.split_whitespace().count() <= 1 {
+                response.note = devmap_analyze::combine_reasons(
+                    response.note.take(),
+                    Some(hint.message.clone()),
+                );
+            }
+            response.recovery = Some(hint);
+        }
         Ok(response)
     }
 
@@ -3530,6 +3637,16 @@ impl<'a> StoreQueryEngine<'a> {
         if symbols.is_empty() || query.trim().is_empty() {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
             response.walk_incomplete = coverage_gap;
+            if !query.trim().is_empty() {
+                let hint = crate::recovery::ask_empty_hint(query.trim());
+                if query.split_whitespace().count() <= 1 {
+                    response.note = devmap_analyze::combine_reasons(
+                        response.note.take(),
+                        Some(hint.message.clone()),
+                    );
+                }
+                response.recovery = Some(hint);
+            }
             return Ok((response, Vec::new()));
         }
 
@@ -3559,6 +3676,16 @@ impl<'a> StoreQueryEngine<'a> {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
             response.walk_incomplete =
                 devmap_analyze::combine_reasons(coverage_gap, empty_ask_gap(query));
+            if !query.trim().is_empty() {
+                let hint = crate::recovery::ask_empty_hint(query.trim());
+                if query.split_whitespace().count() <= 1 {
+                    response.note = devmap_analyze::combine_reasons(
+                        response.note.take(),
+                        Some(hint.message.clone()),
+                    );
+                }
+                response.recovery = Some(hint);
+            }
             return Ok((response, Vec::new()));
         }
         // The evidence shape puts implementation ahead of tests on both paths
@@ -3898,6 +4025,7 @@ impl<'a> StoreQueryEngine<'a> {
                 unresolved_namesakes: None,
                 note: None,
                 scope: None,
+                recovery: None,
             };
 
             // `Skipped` is here for the same reason `Failed` is, and the reason is
